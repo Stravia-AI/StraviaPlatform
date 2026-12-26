@@ -1,5 +1,23 @@
 # Kiro CLI 请求对齐调研
 
+## 2026-12-26：3.14.0 模式切换、工具及检查点
+
+[stable 清单](https://prod.download.cli.kiro.dev/stable/latest/manifest.json)指向 [3.14.0（12 月 22 日发布）](https://kiro.dev/changelog/cli/3-14/)。[Linux x86_64 GNU 包](https://prod.download.cli.kiro.dev/stable/3.14.0/kirocli-x86_64-linux.tar.gz)的 SHA-256 为 `bd4b2664823f832994701aca7658d58ba6fd438c35f1146b6e34f5feed424852`，与清单相符。用 `install.sh --no-modify-path` 安装，`kiro-cli --version` 确认版本。另用下节相同摘要的 3.13.0 包作对照。两版 CLI 均在独立 Linux 命名空间运行，只开启 loopback，隔离 HOME、XDG、工作区和测试 CA。登录、目录、额度、AWS EventStream 都由不转发的 HTTPS mock 响应，未验证生产服务或真实账号。
+
+### 启动与主请求
+
+两版各两次 V3 TUI 启动，使用同一合成目录。3.14.0 的 `x-amzn-kiro-mode-identifier` 和顶层 `agentMode` 从 `vibe` 同步变为 `default-v2`，`conversationState.agentTaskType` 仍为 `vibe`。CLI/KAS 从 `3.13.0/0.66.179` 升到 `3.14.0/0.66.182`，Node 仍是 `22.23.4`。两版都报告 `os/linux#6.18.70`，这是本机内核标签，不是版本差异。插件按[本次直连样本](../../backend/crates/stravia-vendor-kiro/kiro-cli-http-contract.json)更新双 UA 和模式。TUI 默认工具清单缩短并出现 `tool_call`；插件仍只投影调用者声明的工具，不补发 CLI 内置工具。
+
+- `ListAvailableModels`、`GetUsageLimits`、`GenerateAssistantResponse` 均为 HTTP/1.1 `POST /`、AWS JSON 1.0，显式 `content-length`，无 chunked。两版头序及尝试次数一致；目录和推理 `max=3`，额度 `max=1`。KAS 目录、额度均带 `origin`、`profileArn`；原生登录阶段额度还带 `isEmailRequired`，插件保留该项。主推理收到两段文本和结束帧，TUI 显示完整答案。[TLS 对照](kiro-cli-tls.md)未发现 KAS 形态变化。
+- `--use-device-flow` 下，`--license free`、`--social google` 和 `--social github` 实际都使用 Builder ID start URL，依次访问区域 OIDC 的 `/client/register`、`/device_authorization`、`/token`。`--license pro` 加自定义 Start URL 和 region 后另有 `ListAvailableProfiles`。不能把这四次启动当成四套已验证身份。插件的 Google（通道 ID `oauth`）及 GitHub 浏览器授权未实测。合成登录后 KAS 主请求没有 `TokenType`，但包内 `acp-server.js` 仍有 `IdC → SSO_OIDC` 映射；未验证真实身份元数据，不据此删除插件两个 AWS 通道的 `TokenType`，也不改变授权流程。
+
+### 多轮与分支
+
+- 四次独立 TUI 只预批 `read_file`。mock 第一轮并列返回两个调用，第二轮返回第三个调用，均读取工作区内的合成文件。三次主请求共用 `sess_` 会话、根与 `agentContinuationId`。当前消息按 ID 回传 `success` 和文本，上一批结果进入下一轮用户历史；助手历史同时带 `toolUses` 和 `reasoningContent.reasoningText` 的文本与签名。[脱敏夹具](../../backend/crates/stravia-vendor-kiro/kiro-cli-turns.json)用合成标签替换正文与标识，不据此推断工具的实际调度并发度。
+- 两次 `acp --agent-engine=v3 --workspace-trust=untrusted` 都声明 `sessionCapabilities.fork._meta.kiro.messageId`。父会话完成两轮后，将第一轮 `turnEnd` 对应的 `messageId` 传给 `session/fork` 的 `_meta.kiro`，再发两轮子请求、第三轮父请求，最后 `session/load` 子会话并再发一轮。六次均 `end_turn`，共用根但分支 ID 不同，续接 ID 每轮不同。子会话仅继承第一轮及其签名，不含父第二轮；父会话不见子消息，子重载后仍有两轮子历史。夹具 `prior` 按主请求从 1 编号，不计系统消息对。父 effort 为 high，子为目录默认 medium。
+- 本版 TUI 的回退命令是 `/rewind`，未找到独立 `/fork` 命令。两次实测从第二个提示处回退后提交替代消息，根不变，分支轮换，旧第二轮回答和签名被裁掉。重启 `chat --v3 --resume` 后仍走分支；一次在答案显示后立即结束进程，恢复时末条助手记录不完整，因此签名重放断言取自完整结束的 ACP 样本。
+- 插件不操作 CLI 会话，历史由宿主提交。`trajectory_epoch == 0` 保持原 `sess_` 根；非零世代使用宿主 `execution_session_id` 作 UUIDv5 派生输入而非裸发。显式分叉且线程亲和标识变化时，`fork_session` 优先从当前根和线程标识派生子 ID。同线程回退时，宿主以 `atomic_lineage_branched` 标记分叉，插件从当前根和 `atomic_admission_id` 派生稳定的 UUIDv5，重试不再换号。分支 ID 随会话检查点继承，根轮换后不沿用旧分支。此派生规则是本地隔离策略，不是对 CLI 内部算法的推断。
+
 ## 2026-12-20：3.13.0 本地 TUI 与工具续接
 
 [默认安装脚本](https://cli.kiro.dev/install)的 `stable` [发布清单](https://prod.download.cli.kiro.dev/stable/latest/manifest.json)指向 [3.13.0（12 月 18 日发布）](https://kiro.dev/changelog/cli/3-13/)。[Linux x86_64 GNU 包](https://prod.download.cli.kiro.dev/stable/3.13.0/kirocli-x86_64-linux.tar.gz)的 SHA-256 为 `d7a4507e621ed295be888c23b51107d1d2f1ec8e5e1b221a59fad7c3e987ac15`，与清单相符。用包内 `install.sh --no-modify-path` 安装到临时 HOME，`kiro-cli --version` 返回 3.13.0。客户端运行在仅启用 loopback 的独立用户、网络和挂载命名空间，使用隔离的 XDG 目录、工作区、测试 CA 和不转发的 HTTPS mock。设备登录、目录、额度和 AWS EventStream 响应均由 mock 合成。
@@ -44,7 +62,7 @@
 
 [Kiro 官方认证说明](https://kiro.dev/docs/getting-started/authentication/)公开的是 Kiro 自有客户端的浏览器登录和 device flow。[官方 CLI API key](https://kiro.dev/docs/getting-started/authentication/#api-key-authentication-cli)面向无交互使用。设备授权、刷新和推理所用的上游协议没有面向第三方的稳定性承诺；是否允许设备登录、发行哪个 profile、是否有权使用模型，由账户和组织策略决定。
 
-旧版 HTTP 夹具以 3.4.0 直连 TUI 脱敏请求为基线，仅将 CLI、KAS 版本替换为 3.10.2 本地 mock 观测值；现已更新至上文的 3.13.0 TUI 样本。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
+旧版 HTTP 夹具以 3.4.0 直连 TUI 脱敏请求为基线，仅将 CLI、KAS 版本替换为 3.10.2 本地 mock 观测值；现已更新至上文的 3.14.0 TUI 样本。Wasm 契约覆盖设备授权、刷新及区域路由，网关验收对照 OAuth 分支的 HTTP 字段顺序与 JSON 形状。设备授权契约使用合成凭据，不是实际账户授权。插件不再提供 API key 通道；下文的 API key 记录仅是历史实验和协议对照。
 
 #### 四种设备码通道
 

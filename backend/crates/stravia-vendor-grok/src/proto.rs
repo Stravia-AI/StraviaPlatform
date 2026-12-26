@@ -1,7 +1,7 @@
 //! Minimal protobuf wire codec and ConnectRPC framing for Cursor / Grok Build unified.
 //!
 //! Wire field numbers match the protobuf descriptors extracted from
-//! Grok Build 2.0.15 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
+//! Grok Build 2.0.25 (`xai-grok-agent-host.cjs`, `aiserver.v1.*`).
 
 use std::io::Read as _;
 

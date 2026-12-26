@@ -1155,6 +1155,8 @@ async fn inference_defaults_follow_model_effort_and_beta_capabilities() {
         ("claude-sonnet-4-6", Some("high"), false, false),
         ("claude-sonnet-5", Some("high"), false, false),
         ("claude-sonnet-5-5", Some("medium"), true, true),
+        ("claude-sonnet-5-6", Some("medium"), true, true),
+        ("claude-opus-5-6", Some("medium"), true, true),
         ("claude-opus-4-5", Some("high"), false, false),
         ("claude-opus-4-7", Some("xhigh"), false, false),
         ("claude-opus-4-8", Some("high"), false, true),
@@ -1195,6 +1197,19 @@ async fn inference_defaults_follow_model_effort_and_beta_capabilities() {
         let requests = services.requests.lock();
         let sent = &requests[0];
         let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        if matches!(model, "claude-sonnet-5-6" | "claude-opus-5-6") {
+            let sample: Value =
+                serde_json::from_str(include_str!("fixtures/claude-code-tools.json")).unwrap();
+            assert_eq!(sample["beta"], wire_header(sent, "anthropic-beta"));
+            assert_eq!(
+                wire_header(sent, "user-agent"),
+                "claude-cli/2.1.358 (external, cli)"
+            );
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"adaptive","display":"updates"})
+            );
+        }
         assert_eq!(body["output_config"]["effort"].as_str(), effort, "{model}");
         if matches!(
             model,
@@ -1821,6 +1836,7 @@ async fn signed_thinking_fork_and_parent_continue_from_their_own_replies() {
         history.push(json!({"role":"user","content":prompt}));
         let content = json!([
             {"type":"thinking","thinking":format!("reason {reply}"),"signature":format!("sig_{reply}")},
+            {"type":"redacted_thinking","data":format!("opaque_{reply}")},
             {"type":"text","text":format!("answer {reply}")}
         ]);
         services.script.lock().push_back((
@@ -1868,6 +1884,14 @@ async fn signed_thinking_fork_and_parent_continue_from_their_own_replies() {
             assert_eq!(
                 body["messages"][1]["content"][0]["signature"],
                 "sig_msg_first"
+            );
+            assert_eq!(
+                body["messages"][1]["content"][1]["data"],
+                "opaque_msg_first"
+            );
+            assert_eq!(
+                body["messages"][3]["content"][1]["data"],
+                "opaque_msg_second"
             );
             assert_eq!(
                 body["messages"][3]["content"][0]["signature"],
@@ -2194,7 +2218,7 @@ async fn authorization_code_exchange_fills_identity_from_bootstrap() {
     assert_eq!(token["redirect_uri"], "http://localhost:54545/callback");
     assert_eq!(
         requests[1].url,
-        "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-sonnet-5-5"
+        "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-5-6"
     );
 }
 

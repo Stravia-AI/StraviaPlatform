@@ -82,7 +82,8 @@ async fn opencode_real_wasm_inference_matches_interactive_tls_and_http() -> anyh
             .head
             .starts_with("POST /inference/openai/v1/chat/completions HTTP/1.1\r\n")
     );
-    let request: Value = serde_json::from_slice(&captured.body)?;
+    let request: Value =
+        serde_json::from_reader(flate2::read::GzDecoder::new(captured.body.as_slice()))?;
     for field in ["model", "stream", "stream_options", "max_completion_tokens"] {
         assert_eq!(request[field], expected["request"][field], "{field}");
     }

@@ -463,7 +463,7 @@ async fn claude_inference_uses_genuine_tls_shape_and_ordered_http1() -> anyhow::
             .any(|(name, value)| *name == "Authorization" && *value == format!("Bearer {TOKEN}"))
     );
     // 历史样本仅用于 TLS 和头序；业务版本由本次 CLI 采样确定。
-    assert!(fields.contains(&("User-Agent", "claude-cli/2.1.346 (external, cli)")));
+    assert!(fields.contains(&("User-Agent", "claude-cli/2.1.358 (external, cli)")));
     assert!(
         fields
             .iter()

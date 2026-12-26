@@ -839,6 +839,7 @@ async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor
         atomic_state.principal.clone(),
         admission_id.clone(),
         lease_id.clone(),
+        None,
     );
     let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
         .with_atomic_lease(Some(lease.clone()));
@@ -992,6 +993,7 @@ async fn fallback_atomic_lease_resolves_provider_changed_without_mutating_cursor
         atomic_state.principal.clone(),
         admission_id.clone(),
         lease_id.clone(),
+        None,
     );
     let mut tx = pool.begin_write().await?;
     sqlx::query(
@@ -1068,6 +1070,7 @@ async fn fallback_atomic_lease_memory_mirror_rejects_stale_and_marks_lease_faile
         atomic_state.principal.clone(),
         admission_id.clone(),
         lease_id.clone(),
+        None,
     );
     let registration = ModelTurnRegistration::new("turn-1".into(), atomic_state.clone())
         .with_atomic_lease(Some(lease.clone()));
@@ -1240,6 +1243,7 @@ async fn execute_prepared_vendor_once_strips_forged_provider_changed_and_preserv
         atomic_state.principal.clone(),
         admission_id.clone(),
         lease_id.clone(),
+        None,
     );
 
     let run_turn = |turn_id: &str, provider_id: &str, forged: bool| {
@@ -1481,6 +1485,7 @@ async fn execute_prepared_vendor_once_a_b_a_rotates_trajectory_and_strips_forged
         atomic_state.principal.clone(),
         admission_id.clone(),
         lease_id.clone(),
+        None,
     );
     let conversation_id = "0195c8a0-1111-7000-8000-000000000001";
 

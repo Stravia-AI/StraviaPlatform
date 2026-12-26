@@ -2,9 +2,9 @@
   "name": "opencode-google-ai-ultra",
   "revision": 1,
   "source": {
-    "client": "opencode 2.6.4",
+    "client": "opencode 2.6.7",
     "runtime": "Bun BoringSSL linux x86_64",
-    "captured": "2026-12-19",
+    "captured": "2026-12-26",
     "ja4": "t13d1713h1_5b57614c22b0_7f527383e249"
   },
   "tls": {

@@ -1,0 +1,84 @@
+{
+  "version": "2.6.7",
+  "scenario": "local TUI: FIRST + read, SECOND, /undo SECOND -> BRANCH, undo twice -> NEWROOT",
+  "headers": {
+    "User-Agent": "opencode/2.6.7",
+    "x-opencode-client": "cli"
+  },
+  "turns": [
+    {
+      "trace": 0,
+      "span": 1,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "user_input"
+      ],
+      "signedThought": false,
+      "prompt": "FIRST"
+    },
+    {
+      "trace": 0,
+      "span": 4,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "user_input",
+        "thought",
+        "function_call",
+        "function_result"
+      ],
+      "signedThought": true,
+      "prompt": "FIRST"
+    },
+    {
+      "trace": 5,
+      "span": 6,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "user_input",
+        "thought",
+        "function_call",
+        "function_result",
+        "model_output",
+        "user_input"
+      ],
+      "signedThought": true,
+      "prompt": "SECOND"
+    },
+    {
+      "trace": 7,
+      "span": 8,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "user_input",
+        "thought",
+        "function_call",
+        "function_result",
+        "model_output",
+        "user_input"
+      ],
+      "signedThought": true,
+      "prompt": "BRANCH"
+    },
+    {
+      "trace": 9,
+      "span": 10,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "user_input"
+      ],
+      "signedThought": false,
+      "prompt": "NEWROOT"
+    }
+  ],
+  "equalSessionHeaders": [
+    "x-opencode-session-id",
+    "x-opencode-session",
+    "x-session-id",
+    "x-session-affinity"
+  ]
+}

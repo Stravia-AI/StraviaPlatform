@@ -29,8 +29,8 @@ use crate::proto::{
     ProtoWriter, RoutingMessage, RunInferenceServerMessage,
 };
 use crate::{
-    GROK_CLIENT_VERSION, MAX_JSON_BODY, access_token, api_base_url, cursor_client_key,
-    grok_net_options, net_fields,
+    GROK_CLIENT_VERSION, GROK_TUI_APP, MAX_JSON_BODY, access_token, api_base_url,
+    cursor_client_key, grok_net_options, net_fields,
 };
 
 const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
@@ -602,48 +602,38 @@ pub(crate) fn streaming_headers(
     client_key: &str,
     request_id: &str,
 ) -> Vec<(String, String)> {
-    let trace = traceparent();
-    vec![
-        ("authorization".into(), format!("Bearer {token}")),
-        ("backend-traceparent".into(), trace.clone()),
-        ("connect-accept-encoding".into(), "gzip".into()),
-        ("connect-content-encoding".into(), "gzip".into()),
-        ("connect-protocol-version".into(), "1".into()),
-        ("content-type".into(), "application/connect+proto".into()),
-        ("traceparent".into(), trace),
-        ("user-agent".into(), CONNECT_USER_AGENT.into()),
-        ("x-cursor-client-arch".into(), "x64".into()),
-        ("x-cursor-client-key".into(), client_key.into()),
-        ("x-cursor-client-os".into(), "linux".into()),
-        ("x-cursor-client-type".into(), "cli".into()),
-        (
-            "x-cursor-client-version".into(),
-            agent_host_client_version(),
-        ),
-        (
-            "x-cursor-host-app-name".into(),
-            "grok-build-headless".into(),
-        ),
-        (
-            "x-cursor-host-app-version".into(),
-            GROK_CLIENT_VERSION.into(),
-        ),
-        ("x-cursor-streaming".into(), "true".into()),
-        ("x-original-request-id".into(), request_id.into()),
-        ("x-request-id".into(), request_id.into()),
-        ("cookie".into(), String::new()),
-    ]
+    connect_headers(token, client_key, request_id, true)
 }
 
 fn unary_headers(token: &str, client_key: &str, request_id: &str) -> Vec<(String, String)> {
+    connect_headers(token, client_key, request_id, false)
+}
+
+fn connect_headers(
+    token: &str,
+    client_key: &str,
+    request_id: &str,
+    streaming: bool,
+) -> Vec<(String, String)> {
     let trace = traceparent();
-    vec![
+    let mut headers = vec![
         ("authorization".into(), format!("Bearer {token}")),
         ("backend-traceparent".into(), trace.clone()),
+    ];
+    let content_type = if streaming {
+        headers.push(("connect-accept-encoding".into(), "gzip".into()));
+        headers.push(("connect-content-encoding".into(), "gzip".into()));
+        "application/connect+proto"
+    } else {
+        "application/proto"
+    };
+    headers.extend([
         ("connect-protocol-version".into(), "1".into()),
-        ("content-type".into(), "application/proto".into()),
+        ("content-type".into(), content_type.into()),
         ("traceparent".into(), trace),
         ("user-agent".into(), CONNECT_USER_AGENT.into()),
+        ("x-cursor-app-domain".into(), "agent".into()),
+        ("x-cursor-client-app".into(), "cli".into()),
         ("x-cursor-client-arch".into(), "x64".into()),
         ("x-cursor-client-key".into(), client_key.into()),
         ("x-cursor-client-os".into(), "linux".into()),
@@ -652,18 +642,21 @@ fn unary_headers(token: &str, client_key: &str, request_id: &str) -> Vec<(String
             "x-cursor-client-version".into(),
             agent_host_client_version(),
         ),
-        (
-            "x-cursor-host-app-name".into(),
-            "grok-build-headless".into(),
-        ),
+        ("x-cursor-host-app-name".into(), GROK_TUI_APP.into()),
         (
             "x-cursor-host-app-version".into(),
             GROK_CLIENT_VERSION.into(),
         ),
+    ]);
+    if streaming {
+        headers.push(("x-cursor-streaming".into(), "true".into()));
+    }
+    headers.extend([
         ("x-original-request-id".into(), request_id.into()),
         ("x-request-id".into(), request_id.into()),
         ("cookie".into(), String::new()),
-    ]
+    ]);
+    headers
 }
 
 // The unified agent-host builds this label from the current UTC day, not the release date.
@@ -781,8 +774,10 @@ pub(crate) fn encode_inference_stream_request(request: &AiRequest) -> Result<Vec
     {
         w.write_message(1, &encode_text_message(ROLE_SYSTEM, instructions));
     }
+    // 工具名只来自本次历史中已出现的调用，分支和回退不共享映射。
+    let mut tool_names = HashMap::new();
     for item in &request.items {
-        let msg = encode_item_message(item)?;
+        let msg = encode_item_message(item, &mut tool_names)?;
         w.write_message(1, &msg);
     }
 
@@ -845,7 +840,10 @@ fn encode_text_message(role: i32, text: &str) -> Vec<u8> {
     w.into_bytes()
 }
 
-fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
+fn encode_item_message<'a>(
+    item: &'a AiItem,
+    tool_names: &mut HashMap<&'a str, &'a str>,
+) -> Result<Vec<u8>, PluginError> {
     let role = match item.role {
         Role::System | Role::Developer => ROLE_SYSTEM,
         Role::User => ROLE_USER,
@@ -883,7 +881,7 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
                     {
                         let part = encode_tool_result_part(
                             tool_use_id.as_str(),
-                            "",
+                            tool_names,
                             content,
                             is_error.unwrap_or(false),
                         );
@@ -893,7 +891,8 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
             }
             other => {
                 let text = collect_plain_text(other);
-                let part = encode_tool_result_part(call_id, "", &Value::String(text), false);
+                let part =
+                    encode_tool_result_part(call_id, tool_names, &Value::String(text), false);
                 tool_content.write_message(1, &part);
             }
         }
@@ -969,6 +968,7 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
                     ContentBlock::ToolUse {
                         id, name, input, ..
                     } => {
+                        tool_names.insert(id.as_str(), name);
                         tool_calls_encoded.push(encode_tool_call(id.as_str(), name, input));
                     }
                     ContentBlock::ToolResult {
@@ -979,7 +979,7 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
                     } => {
                         tool_results_encoded.push(encode_tool_result_part(
                             tool_use_id.as_str(),
-                            "",
+                            tool_names,
                             content,
                             is_error.unwrap_or(false),
                         ));
@@ -996,6 +996,7 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
             } else {
                 serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()))
             };
+            tool_names.insert(call.id.as_str(), &call.name);
             tool_calls_encoded.push(encode_tool_call(call.id.as_str(), &call.name, &args));
         }
     }
@@ -1061,7 +1062,13 @@ fn encode_tool_call(id: &str, name: &str, args: &Value) -> Vec<u8> {
     inner.into_bytes()
 }
 
-fn encode_tool_result_part(id: &str, name: &str, result: &Value, is_error: bool) -> Vec<u8> {
+fn encode_tool_result_part(
+    id: &str,
+    tool_names: &HashMap<&str, &str>,
+    result: &Value,
+    is_error: bool,
+) -> Vec<u8> {
+    let name = tool_names.get(id).copied().unwrap_or_default();
     let mut inner = ProtoWriter::new();
     inner.write_string(1, id);
     inner.write_string(2, name);
@@ -1688,6 +1695,31 @@ mod trajectory_tests {
             ),
         ])));
         assert_eq!(first_a.id, legacy.id);
+        let wire = |conversation: &proto::RunConversation| {
+            proto::encode_run_request(conversation, "grok-4.6", false, &[], &[])
+        };
+        assert_eq!(wire(&first_a), wire(&legacy));
+        let seed_epoch1 = uuid::Uuid::new_v4().to_string();
+        let switched = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::from(conv)),
+            ("transport_affinity".into(), Value::from("trans-a")),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                Value::from("trans-parent"),
+            ),
+            ("trajectory_epoch".into(), Value::from(1)),
+            (
+                "execution_session_id".into(),
+                Value::from(seed_epoch1.clone()),
+            ),
+        ])));
+        let rotated = uuid::Uuid::new_v5(&conv_uuid, seed_epoch1.as_bytes());
+        assert_eq!(
+            switched.id,
+            uuid::Uuid::new_v5(&rotated, b"trans-a").to_string()
+        );
+        assert_ne!(switched.id, first_a.id);
+        assert_eq!(switched.fork_source, None);
         assert_eq!(
             first_a.id,
             uuid::Uuid::new_v5(&conv_uuid, b"trans-a").to_string()
@@ -1771,6 +1803,64 @@ mod plain_text_and_meta_tests {
     use stravia_protocol_contract::protocol::ir::AiItemMetadata;
 
     #[test]
+    fn parallel_and_sequential_reads_keep_call_ids_names_and_thinking() {
+        fn fields(bytes: &[u8], tag: u32) -> Vec<&[u8]> {
+            let mut reader = proto::ProtoReader::new(bytes);
+            let mut out = Vec::new();
+            while let Some((number, value)) = reader.next_field().unwrap() {
+                if number == tag {
+                    out.push(value.as_bytes().unwrap());
+                }
+            }
+            out
+        }
+        let captures: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/grok-tools.json")).unwrap();
+        let mut request = AiRequest::new("grok-4.6", vec![]);
+        let batches = [vec![], vec!["call-1", "call-2"], vec!["call-3"]];
+        assert_eq!(captures.len(), batches.len());
+        for (batch, sample) in batches.into_iter().zip(&captures) {
+            if !batch.is_empty() {
+                request.items.push(AiItem::reasoning(
+                    vec![],
+                    vec!["thinking-tools".into()],
+                    None,
+                ));
+            }
+            for &id in &batch {
+                request
+                    .items
+                    .push(AiItem::function_call(ToolCall::json(id, "Read", "{}")));
+            }
+            for id in batch {
+                request
+                    .items
+                    .push(AiItem::function_call_output(id, Value::from("readback")));
+            }
+            let bytes = encode_inference_stream_request(&request).unwrap();
+            let mut calls = Vec::new();
+            let mut results = Vec::new();
+            let mut thinking = 0;
+            for message in fields(&bytes, 1) {
+                for call in fields(message, 4) {
+                    calls.push(std::str::from_utf8(fields(call, 1)[0]).unwrap());
+                }
+                for result in fields(message, 6)
+                    .into_iter()
+                    .flat_map(|part| fields(part, 1))
+                {
+                    results.push(std::str::from_utf8(fields(result, 1)[0]).unwrap());
+                    assert_eq!(fields(result, 2), [b"Read"]);
+                }
+                thinking += fields(message, 7).len();
+            }
+            assert_eq!(serde_json::json!(calls), sample["tool_calls"]);
+            assert_eq!(serde_json::json!(results), sample["tool_results"]);
+            assert_eq!(thinking, sample["thinking_parts"]);
+        }
+    }
+
+    #[test]
     fn grok_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
         let mut item = AiItem::function_call(ToolCall::plain_text(
             "call_grok_1",
@@ -1792,7 +1882,7 @@ mod plain_text_and_meta_tests {
         .unwrap();
         item.meta = Some(Box::new(meta));
 
-        let bytes = encode_item_message(&item).expect("encode grok item");
+        let bytes = encode_item_message(&item, &mut HashMap::new()).expect("encode grok item");
         let lossy = String::from_utf8_lossy(&bytes);
         assert!(lossy.contains("view.cjs"), "PlainText input preserved");
         assert!(

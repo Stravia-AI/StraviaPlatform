@@ -17,16 +17,17 @@ pub(crate) fn execute(
     let credential = super::api_key(provider)?;
     // The billing control plane is fixed even when inference uses a custom base URL.
     let base_url = DEFAULT_BASE_URL.to_string();
+    let zdr = crate::zdr_enabled(provider);
     let whoami = execute_request(
         host,
-        commandcode_request(&base_url, credential, "/alpha/whoami", &[]),
+        commandcode_request(&base_url, credential, zdr, "/v1/whoami", &[]),
     )?;
     let org_id = commandcode_org_id(&whoami);
     let org_param = org_id.as_deref().map(|value| ("orgId", value));
     let params = org_param.into_iter().collect::<Vec<_>>();
     let credits = execute_request(
         host,
-        commandcode_request(&base_url, credential, "/alpha/billing/credits", &params),
+        commandcode_request(&base_url, credential, zdr, "/v1/billing/credits", &params),
     )?;
     let mut parsed = parse_credits(&credits).ok_or_else(invalid_response)?;
     parsed.account_label = commandcode_account_label(&whoami);
@@ -36,7 +37,8 @@ pub(crate) fn execute(
         commandcode_request(
             &base_url,
             credential,
-            "/alpha/billing/subscriptions",
+            zdr,
+            "/v1/billing/subscriptions",
             &params,
         ),
     );
@@ -61,7 +63,8 @@ pub(crate) fn execute(
             commandcode_request(
                 &base_url,
                 credential,
-                "/alpha/usage/summary",
+                zdr,
+                "/v1/usage/summary",
                 &summary_params,
             ),
         ) && let Some(spent) = commandcode_summary_cost(&summary)
@@ -91,6 +94,7 @@ pub(crate) fn execute(
 pub(super) fn commandcode_request(
     base_url: &str,
     credential: &str,
+    zdr: bool,
     path: &str,
     params: &[(&str, &str)],
 ) -> stravia_vendor_sdk::net::Request {
@@ -109,16 +113,15 @@ pub(super) fn commandcode_request(
     stravia_vendor_sdk::net::Request {
         method: "GET".into(),
         url,
-        headers: crate::net_fields(vec![
-            ("authorization".into(), format!("Bearer {credential}")),
-            ("accept".into(), "application/json".into()),
-            ("user-agent".into(), "cli".into()),
-            (
-                "x-command-code-version".into(),
-                crate::PROTOCOL_VERSION.into(),
-            ),
-            ("x-cli-environment".into(), "production".into()),
-        ]),
+        headers: crate::net_fields(crate::client_headers(
+            credential,
+            zdr,
+            if path == "/v1/whoami" {
+                crate::ClientRequest::Whoami
+            } else {
+                crate::ClientRequest::Billing
+            },
+        )),
         body: vec![],
     }
 }
@@ -289,7 +292,7 @@ fn billing_for_plan(plan: Option<&str>) -> Option<AllowanceBilling> {
         })
     };
     // 价格来源：https://commandcode.ai/pricing（2026-11-02 核对，页面标注为每月美元价）；
-    // /alpha/billing/subscriptions 只返回 planId、status、currentPeriodStart、currentPeriodEnd，
+    // /v1/billing/subscriptions 只返回 planId、status、currentPeriodStart、currentPeriodEnd，
     // 没有金额、币种或计费周期字段，因此只能按 planId 映射官方公布的固定月费。
     match plan? {
         "individual-go" => subscription(Some("1")),

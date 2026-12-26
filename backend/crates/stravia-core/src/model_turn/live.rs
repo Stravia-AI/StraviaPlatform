@@ -169,6 +169,8 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                     |failure| ModelTurnError::new("atomic_state_unavailable", failure.to_string()),
                 )
         };
+        // 外层 select 可在 attempt 尚未返回时取消它，此时没有 AttemptFailure 可供分类。
+        let mut active_upstream = None;
         let result = if input.cancellation.is_cancelled() {
             Err(interruption(&input.deadline))
         } else if input.deadline.is_exceeded() {
@@ -219,6 +221,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         sealed_lineage,
                         model_turn_id.clone(),
                         routing_estimate,
+                        &mut active_upstream,
                     )
                     .await?;
                     turn.output = self.gateway.redaction.restore_stream(turn.output, mappings, trace.clone(), observer.as_ref());
@@ -289,6 +292,9 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                 } => result,
             }
         };
+        if let Some(lease) = &lease_failure {
+            settle_turn_fork(lease, result.is_ok(), active_upstream.as_deref()).await;
+        }
         if let Err(error) = &result {
             terminal
                 .as_mut()
@@ -711,6 +717,7 @@ fn execute_inner(
     lineage: crate::generation_chain::SealedTurnLineage,
     model_turn_id: String,
     routing_estimate: u64,
+    active_upstream: &mut Option<Arc<AtomicU8>>,
 ) -> impl Future<Output = Result<ModelTurn, ModelTurnError>> + Send {
     // 在构造边界装箱，避免把准备、重试和派发状态逐层嵌入外层 select 的栈帧。
     Box::pin(async move {
@@ -877,6 +884,7 @@ fn execute_inner(
                         // after Vendor transport has started. Local preparation
                         // and user cancellation do not consume the failure budget.
                         let upstream_state = prepared.upstream_state.clone();
+                        *active_upstream = Some(upstream_state.clone());
                         let deadline_guard = AttemptDeadlineGuard::armed(
                             &attempts,
                             &target,
@@ -954,6 +962,12 @@ fn execute_inner(
                     }
                     Err(failure) => Err(failure),
                 };
+                if let Some(state) = active_upstream.take()
+                    && let Some(lease) = lineage.atomic_lease()
+                    && !matches!(&result, Err(failure) if is_clean_pre_output_failure(failure, &state))
+                {
+                    lease.mark_fork_tainted();
+                }
                 if input.cancellation.is_cancelled() {
                     return Err(interruption_error(&input.deadline));
                 }
@@ -1197,6 +1211,7 @@ const UPSTREAM_STARTED: u8 = 1;
 const UPSTREAM_FINISHED: u8 = 2;
 const UPSTREAM_LOCAL_WORK: u8 = 4;
 const UPSTREAM_LOCAL_DEADLINE: u8 = 8;
+const UPSTREAM_RESPONSE_SEEN: u8 = 16;
 const UPSTREAM_FAILURE_MASK: u8 =
     UPSTREAM_STARTED | UPSTREAM_FINISHED | UPSTREAM_LOCAL_WORK | UPSTREAM_LOCAL_DEADLINE;
 
@@ -1206,14 +1221,64 @@ pub(super) fn upstream_request_started(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) & UPSTREAM_STARTED == UPSTREAM_STARTED
 }
 
+fn is_clean_pre_output_failure(failure: &AttemptFailure, upstream_state: &AtomicU8) -> bool {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    let state = upstream_state.load(Ordering::Acquire);
+    if state & UPSTREAM_RESPONSE_SEEN != 0 {
+        return false;
+    }
+    state & UPSTREAM_STARTED == 0
+        || (state & UPSTREAM_FINISHED != 0
+            && failure.is_upstream()
+            && matches!(
+                failure.diagnostic.status_code,
+                Some(400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 | 502 | 503 | 529)
+            )
+            && !matches!(
+                failure.error.upstream_error_kind,
+                Some(AiErrorKind::Timeout | AiErrorKind::UnexpectedEof)
+            )
+            && failure.transport_failure.is_none())
+}
+
+// 下次 run 会重置进度，刷新失败还会替换错误；先保留原请求的不确定结果。
+fn record_retry_failure(
+    lease: Option<&crate::plugin::atomic_lease::AtomicLeaseGuard>,
+    state: &AtomicU8,
+    failure: &AttemptFailure,
+) {
+    if let Some(lease) = lease
+        && !is_clean_pre_output_failure(failure, state)
+    {
+        lease.mark_fork_tainted();
+    }
+}
+
+async fn settle_turn_fork(
+    lease: &crate::plugin::atomic_lease::AtomicLeaseGuard,
+    accepted: bool,
+    interrupted: Option<&AtomicU8>,
+) {
+    if accepted || interrupted.is_some_and(upstream_request_started) {
+        lease.mark_fork_tainted();
+    } else if !lease.is_fork_tainted() {
+        lease.release_uncommitted_fork().await;
+    }
+}
+
 struct UpstreamLocalWork<'a> {
     state: &'a AtomicU8,
     deadline: Deadline,
 }
 
 impl<'a> UpstreamLocalWork<'a> {
-    fn begin(state: &'a AtomicU8, deadline: Deadline) -> Self {
-        state.fetch_or(UPSTREAM_LOCAL_WORK, Ordering::AcqRel);
+    fn begin(state: &'a AtomicU8, deadline: Deadline, delta: &AiStreamDelta) -> Self {
+        // 非 2xx 拒收也可能只产生一个 StreamError，不能当作已开始响应。
+        let progress = match delta {
+            AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof => 0,
+            _ => UPSTREAM_RESPONSE_SEEN,
+        };
+        state.fetch_or(UPSTREAM_LOCAL_WORK | progress, Ordering::AcqRel);
         Self { state, deadline }
     }
 }
@@ -2303,6 +2368,10 @@ async fn drive_vendor_attempt(
             outcome
         };
 
+        let atomic_lease = prepared
+            .model_turn_registration
+            .as_deref()
+            .and_then(ModelTurnRegistration::atomic_lease);
         let committed_upstream_failure = !parent_cancellation.is_cancelled()
             && lifecycle.committed()
             && matches!(&outcome, Err(failure) if failure.is_upstream());
@@ -2435,6 +2504,7 @@ async fn drive_vendor_attempt(
                         target.target_cooldown_ms,
                     ) =>
             {
+                record_retry_failure(atomic_lease, &prepared.upstream_state, &failure);
                 attempt.finish(
                     "failed",
                     failure.diagnostic.status_code,
@@ -2499,6 +2569,7 @@ async fn drive_vendor_attempt(
                     )
                     .retry_eligible_for_code(failure.error.code.as_str()) =>
             {
+                record_retry_failure(atomic_lease, &prepared.upstream_state, &failure);
                 // 明确未执行的续接拒绝只让优化失效，不提前结算 attempt 或健康。
                 // 恢复仍经完整媒体交付、固定组件租约和发送门禁，真实失败才结算。
                 if let Some(fallback) = prepared.continuation_fallback.take() {

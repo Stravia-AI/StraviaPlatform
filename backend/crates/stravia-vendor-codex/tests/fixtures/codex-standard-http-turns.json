@@ -1,0 +1,268 @@
+{
+  "version": "0.180.0",
+  "mode": "app-server, use_responses_lite=false, list_agent_models; integer references denote equality only",
+  "projection": {
+    "body_keys": [
+      "client_metadata",
+      "include",
+      "input",
+      "model",
+      "parallel_tool_calls",
+      "prompt_cache_key",
+      "reasoning",
+      "store",
+      "stream",
+      "text",
+      "tool_choice",
+      "tools"
+    ],
+    "metadata_keys": [
+      "guardian_credits_requested",
+      "originator",
+      "root_turn_id",
+      "session_id",
+      "thread_id",
+      "turn_id",
+      "x-codex-installation-id",
+      "x-codex-turn-metadata",
+      "x-codex-window-id"
+    ],
+    "header_turn_keys": [
+      "agent_name",
+      "analytics_enabled",
+      "auto_review_enabled",
+      "context_window_id",
+      "history_initialization",
+      "installation_id",
+      "model",
+      "node_repl_auto_review_required",
+      "node_repl_disabled",
+      "reasoning_effort",
+      "request_kind",
+      "root_turn_id",
+      "sandbox",
+      "sandbox_mode",
+      "session_id",
+      "thread_id",
+      "turn_id",
+      "turn_started_at_unix_ms",
+      "window_id",
+      "window_number"
+    ],
+    "turn_keys": [
+      "agent_name",
+      "analytics_enabled",
+      "auto_review_enabled",
+      "context_window_id",
+      "history_initialization",
+      "installation_id",
+      "model",
+      "node_repl_auto_review_required",
+      "node_repl_disabled",
+      "predecessor_response_ids",
+      "reasoning_effort",
+      "request_kind",
+      "root_turn_id",
+      "sampling_request_id",
+      "sandbox",
+      "sandbox_mode",
+      "session_id",
+      "thread_id",
+      "turn_id",
+      "turn_started_at_unix_ms",
+      "window_id",
+      "window_number"
+    ],
+    "tool_names": [
+      "exec",
+      "wait",
+      "request_user_input_async",
+      "send_message_to_user_async",
+      "clock",
+      "list_agent_models",
+      "collaboration",
+      "web_search"
+    ],
+    "parallel_tool_calls": true,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "originator": "mock-client",
+    "sampling_version": 4
+  },
+  "turns": [
+    {
+      "phase": "single",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 2,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 4
+      },
+      "sampling_ref": 3,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 7
+      },
+      "sampling_ref": 6,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 9
+      },
+      "sampling_ref": 8,
+      "predecessors": [
+        7
+      ],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [
+        1,
+        2
+      ],
+      "encrypted": true
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 11
+      },
+      "sampling_ref": 10,
+      "predecessors": [
+        9
+      ],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [
+        1,
+        2,
+        3
+      ],
+      "encrypted": true
+    },
+    {
+      "phase": "revert",
+      "history": "cold_resume",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 12,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 14
+      },
+      "sampling_ref": 13,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "fork",
+      "history": "warm_fork",
+      "refs": {
+        "session": 15,
+        "thread": 15,
+        "turn": 16,
+        "cache": 15,
+        "request": 15,
+        "previous": null,
+        "header_session": 15,
+        "header_thread": 15,
+        "response": 18
+      },
+      "sampling_ref": 17,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE",
+        "DELTA"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "resume",
+      "history": "cold_resume",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 19,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 21
+      },
+      "sampling_ref": 20,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE",
+        "ECHO"
+      ],
+      "outputs": [],
+      "encrypted": false
+    }
+  ]
+}

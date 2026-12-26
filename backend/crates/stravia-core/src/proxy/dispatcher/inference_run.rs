@@ -1191,7 +1191,10 @@ pub(super) struct RunInput {
     pub context: RequestContext,
 }
 
-pub(super) fn execute(input: RunInput) -> impl std::future::Future<Output = Response> {
+pub(super) fn execute(
+    input: RunInput,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send>> {
+    // Erase the run future so callers do not have to prove Send across the entire vendor runtime.
     // Keep the complete run state out of each caller's async frame, including
     // callers that poll directly rather than spawning a separately boxed task.
     Box::pin(async move {

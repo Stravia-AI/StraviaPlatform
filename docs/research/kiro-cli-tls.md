@@ -2,6 +2,12 @@
 
 调研日期：2026-11-18。此记录仅用于兼容性研究，不用于绕过访问控制或仿冒设备、安装标识。
 
+## 2026-12-26：3.14.0 复测
+
+[3.14.0 隔离实验](kiro-cli-request-alignment.md)中，分别取两次单轮 TUI、四次工具 TUI、两次 ACP 的目录、额度和主推理，共 42 条独立连接（不计标题生成）。本地服务在握手前读取同连接 ClientHello，并对照下方夹具。除随机数、会话 ID、密钥材料和随目标变化的 SNI 外，密码套件、扩展顺序、固定扩展字节、密钥共享组与长度一致。JA4 仍为 `t13d521100_b262b3658495_8e6e362c5eac`，TLS 1.3，无 ALPN。保持 `kiro-cli-3-4-0` revision 1 和原始采集来源。
+
+原生 Rust 登录阶段的 OIDC 与额度连接另有 10 个套件、10 个扩展且扩展顺序变化，不属于上述 KAS/Node 样本。此对照不表示认证栈与 KAS 使用相同 ClientHello。
+
 ## 测量方法与范围
 
 使用官方下载的 Linux x86_64 3.4.0 包内 KAS ACP server 和其 Node.js 22.23.4，KAS 报告版本 0.66.111。ACP 驱动以合成 `kiro-cli` clientInfo 初始化，创建会话，选用本机 stub 提供的合成模型并发送合成提示。临时 HOME、XDG 和工作目录，`KIRO_API_KEY` 仅为合成占位值；明确指定区域，并把 runtime 和 control-plane endpoint 均覆盖到 `https://localhost`。客户端以 `NODE_EXTRA_CA_CERTS` 信任本机临时证书，并非禁用证书验证。进程在 Linux 用户及网络命名空间内运行，仅开启 loopback，未连接公网模型或真实账号。

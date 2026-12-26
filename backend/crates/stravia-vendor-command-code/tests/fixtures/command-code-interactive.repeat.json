@@ -1,27 +1,29 @@
 {
   "provenance": {
     "client": "command-code",
-    "version": "1.82.1",
-    "runtime": "Node.js 24.21.0",
+    "version": "1.100.3",
+    "runtime": "Node.js 24.22.3",
     "os": "linux",
     "arch": "x86_64",
     "mode": "interactive",
-    "operation": "POST /alpha/generate",
+    "operation": "POST /v1/generate",
     "invocation": "cmd --trust --skip-onboarding --no-auto-update",
     "input": "PTY 120x40; type Reply OK, then press Enter",
-    "network_isolation": "Linux user, mount and network namespaces; loopback only; host nscd socket hidden; fresh HOME, XDG and workspace",
+    "network_isolation": "Linux user, mount and network namespaces; loopback only; nscd hidden; isolated HOME, XDG and workspace",
     "auth_mode": "COMMAND_CODE_API_KEY placeholder; bearer",
     "configuration": "COMMANDCODE_SANDBOX=true; COMMANDCODE_API_URL local HTTPS; NODE_EXTRA_CA_CERTS local CA; no upstream forwarding; CMD_ZDR=1; project settings.local.json tasteLearning=false",
     "capture_tool": "local loopback TLS server; hello-decode from capture-client module; same TLS socket for ClientHello and request",
     "capture_round": 2,
-    "response": "local HTTP 401; process stopped after capture",
-    "model": "deepseek/deepseek-v4-flash",
-    "operation_classification": "Main agent request: 13 tool definitions, structured system, user message Reply OK, stream=true, standard permission mode; no mode key"
+    "response": "local HTTP 200 NDJSON text-delta + finish",
+    "model": "deepseek/deepseek-v4.1-flash",
+    "operation_classification": "Interactive main agent; synthetic prompt; auxiliary generation requests excluded",
+    "captured": "2026-12-26"
   },
   "clienthello": {
     "alpn": [
       "http/1.1"
     ],
+    "certificate_compression": [],
     "cipher_suites": [
       4866,
       4867,
@@ -330,6 +332,16 @@
           "groups": [
             4588,
             29
+          ],
+          "shares": [
+            {
+              "group": 4588,
+              "length": 1216
+            },
+            {
+              "group": 29,
+              "length": 32
+            }
           ]
         },
         "length": 1258,
@@ -358,8 +370,21 @@
       4588,
       29
     ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 29,
+        "length": 32
+      }
+    ],
     "legacy_version": 771,
     "padding_length": null,
+    "psk_modes": [
+      1
+    ],
     "signature_algorithms": [
       2309,
       2310,
@@ -388,6 +413,7 @@
       1282,
       1538
     ],
+    "signature_algorithms_cert": [],
     "sni_present": true,
     "supported_groups": [
       4588,
@@ -408,7 +434,7 @@
     "headers": [
       {
         "name": "host",
-        "value": "localhost:<ephemeral-port>"
+        "value": "<redacted>"
       },
       {
         "name": "connection",
@@ -424,11 +450,15 @@
       },
       {
         "name": "x-command-code-version",
-        "value": "1.82.1"
+        "value": "1.100.3"
       },
       {
         "name": "x-cli-environment",
         "value": "production"
+      },
+      {
+        "name": "x-cli-surface",
+        "value": "cli"
       },
       {
         "name": "x-project-slug",
@@ -472,10 +502,10 @@
       },
       {
         "name": "content-length",
-        "value": "<body-length>"
+        "value": "<redacted>"
       }
     ],
-    "raw_head": "POST /alpha/generate HTTP/1.1\r\nhost: localhost:<ephemeral-port>\r\nconnection: keep-alive\r\ncontent-type: application/json, application/json\r\nUser-Agent: cli\r\nx-command-code-version: 1.82.1\r\nx-cli-environment: production\r\nx-project-slug: <redacted>\r\nx-taste-learning: false\r\nx-session-id: <redacted>\r\nAuthorization: <redacted>\r\nx-cmd-zdr: 1\r\ntraceparent: <redacted>\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\naccept-encoding: br, gzip, deflate\r\ncontent-length: <body-length>\r\n\r\n"
+    "raw_head": "POST /v1/generate HTTP/1.1\r\nhost: <redacted>\r\nconnection: keep-alive\r\ncontent-type: application/json, application/json\r\nUser-Agent: cli\r\nx-command-code-version: 1.100.3\r\nx-cli-environment: production\r\nx-cli-surface: cli\r\nx-project-slug: <redacted>\r\nx-taste-learning: false\r\nx-session-id: <redacted>\r\nAuthorization: <redacted>\r\nx-cmd-zdr: 1\r\ntraceparent: <redacted>\r\naccept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\naccept-encoding: br, gzip, deflate\r\ncontent-length: <redacted>\r\n\r\n"
   },
   "ws": null,
   "body_pattern": {
@@ -496,10 +526,28 @@
       "max_tokens",
       "stream"
     ],
-    "model": "deepseek/deepseek-v4-flash",
+    "model": "deepseek/deepseek-v4.1-flash",
+    "max_tokens": 64000,
     "stream": true,
     "prompt": "Reply OK",
-    "tool_count": 13,
+    "tool_count": 15,
+    "tool_names": [
+      "read_file",
+      "write_file",
+      "edit_file",
+      "read_directory",
+      "glob",
+      "grep",
+      "shell_command",
+      "schedule_wakeup",
+      "activate_skill",
+      "agent",
+      "agent_output",
+      "ask_user_question",
+      "list_sessions",
+      "send_message",
+      "search_tools"
+    ],
     "permission_mode": "standard",
     "mode_present": false
   }

@@ -1,0 +1,71 @@
+{
+  "version": "1.6.4",
+  "scenario": "prompt, follow-up, read feedback, fork, resume parent; equality classes replace identifiers",
+  "turns": [
+    {
+      "step": "0",
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signature": false,
+      "read_ok": false
+    },
+    {
+      "step": "2",
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signature": true,
+      "read_ok": false
+    },
+    {
+      "step": "4",
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "parts": [
+        [
+          "functionResponse"
+        ]
+      ],
+      "signature": true,
+      "read_ok": true
+    },
+    {
+      "step": "2",
+      "cascade": 3,
+      "trajectory": 4,
+      "session": 5,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signature": true,
+      "read_ok": false
+    },
+    {
+      "step": "6",
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signature": true,
+      "read_ok": true
+    }
+  ]
+}

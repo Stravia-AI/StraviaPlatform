@@ -2,6 +2,7 @@ mod auth;
 mod family;
 mod selector;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::devin_connect::request::{SessionShape, encode_prepared_request};
@@ -28,8 +29,21 @@ const DEFAULT_BASE_URL: &str = "https://server.codeium.com";
 const CATALOG_PATH: &str = "/exa.api_server_pb.ApiServerService/GetCliModelConfigs";
 const MAX_UNARY_BODY: usize = 16 * 1024 * 1024;
 
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionBinding {
+    epoch: u64,
+    // 显式 fork 后用子分支的原生映射识别后续轮次，线上仍发送检查点的两个 ID。
+    base_trajectory: String,
+    trajectory_id: String,
+    cascade_id: String,
+    rotated_admission_id: Option<String>,
+    last_turn: Option<(String, u64)>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PrivateState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<SessionBinding>,
     // These are live upstream bindings, not disposable cache entries. No
     // lifecycle signal proves a scoped affinity dead, so capacity exhaustion
     // must reject a new write rather than silently reset another session.
@@ -40,15 +54,66 @@ struct PrivateState {
 }
 
 impl PrivateState {
+    fn prepare_session(&mut self, provider: &ProviderSnapshot, seed: &str) -> SessionShape {
+        let meta = &provider.operation_metadata;
+        let epoch = common::trajectory_epoch(provider);
+        let base = session_shape(Some(seed));
+        let branched = meta.get("atomic_lineage_branched").and_then(Value::as_bool) == Some(true);
+        let has_fork_source = meta
+            .get("forked_from_thread_transport_affinity")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let admission = admission_id(provider);
+        let mut revert = None;
+        if let Some(binding) = &mut self.binding
+            && binding.epoch == epoch
+        {
+            let same_thread = binding.base_trajectory == base.trajectory_id;
+            let fork = has_fork_source && !same_thread;
+            let rewind =
+                branched && same_thread && binding.rotated_admission_id.as_deref() != admission;
+            if fork {
+                binding.base_trajectory = base.trajectory_id.clone();
+                binding.rotated_admission_id = admission.map(str::to_owned);
+            }
+            if fork || (same_thread && !rewind) {
+                return SessionShape {
+                    trajectory_id: binding.trajectory_id.clone(),
+                    cascade_id: binding.cascade_id.clone(),
+                    step_index: 0,
+                };
+            }
+            if rewind {
+                revert = admission;
+            }
+        }
+        let base_trajectory = base.trajectory_id.clone();
+        let shape = match revert {
+            Some(id) => session_shape(Some(&format!("{seed}\0revert\0{id}"))),
+            None => base,
+        };
+        self.next_steps.clear();
+        self.assignments.clear();
+        self.binding = Some(SessionBinding {
+            epoch,
+            base_trajectory,
+            trajectory_id: shape.trajectory_id.clone(),
+            cascade_id: shape.cascade_id.clone(),
+            rotated_admission_id: revert.map(str::to_owned),
+            last_turn: None,
+        });
+        shape
+    }
+
     fn record_assignment(&mut self, key: &str, assignment: &ModelAssignmentState) {
         self.assignments.insert(key.to_owned(), assignment.clone());
     }
 
-    /// First native step is absent; index 1 belongs to CLI title generation.
+    /// 首步省略 #15.2；下一次请求（包括工具回传）直接使用 1。
     fn advance_session(&mut self, mut shape: SessionShape) -> SessionShape {
         shape.step_index = match self.next_steps.get_mut(&shape.trajectory_id) {
             None => {
-                self.next_steps.insert(shape.trajectory_id.clone(), 2);
+                self.next_steps.insert(shape.trajectory_id.clone(), 1);
                 0
             }
             Some(next) => {
@@ -205,6 +270,48 @@ pub(crate) fn execute(
     }
 }
 
+fn admission_id(provider: &ProviderSnapshot) -> Option<&str> {
+    provider
+        .operation_metadata
+        .get("atomic_admission_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn turn_id(provider: &ProviderSnapshot) -> Option<&str> {
+    provider
+        .operation_metadata
+        .get("model_turn_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| admission_id(provider))
+}
+
+fn session_seed(provider: &ProviderSnapshot) -> Option<Cow<'_, str>> {
+    let affinity = provider
+        .operation_metadata
+        .get("transport_affinity")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let epoch = common::trajectory_epoch(provider);
+    if epoch == 0 {
+        return affinity.map(Cow::Borrowed);
+    }
+    // 同一执行世代内的检查点分叉也必须隔离步数和分配凭据。
+    match (common::execution_session_id(provider), affinity) {
+        (Some(seed), Some(key)) => Some(Cow::Owned(format!("{seed}\0{key}"))),
+        (Some(seed), None) => Some(Cow::Borrowed(seed)),
+        (None, Some(key))
+            if !provider
+                .operation_metadata
+                .contains_key("execution_session_id") =>
+        {
+            Some(Cow::Owned(format!("{key}:epoch:{epoch}")))
+        }
+        _ => None,
+    }
+}
+
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
@@ -250,15 +357,17 @@ fn infer(
     normalize_tool_results(&mut request)?;
     request.stream.enabled = true;
 
-    let affinity = provider
-        .operation_metadata
-        .get("transport_affinity")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+    let affinity = session_seed(&provider);
     // Random, request-local identities can never be resumed. Persisting their
     // counters or cascade assignments only consumes capacity for dead records.
-    let state = affinity.map(|_| read_state(host)).transpose()?;
-    let shape = session_shape(affinity);
+    let (state, shape) = match (affinity.as_deref(), admission_id(&provider)) {
+        (Some(seed), Some(_)) => {
+            let cell = read_state()?;
+            let (shape, cached) = prepare_session(&cell, &provider, seed, &request.model)?;
+            (Some((cell, cached)), shape)
+        }
+        _ => (None, session_shape(affinity.as_deref())),
+    };
 
     let router_known = table
         .as_ref()
@@ -266,6 +375,8 @@ fn infer(
         .map(|routers| routers.iter().any(|router| router == &request.model));
     let assignment = if router_known == Some(false) {
         None
+    } else if let Some((_, Some(cached))) = &state {
+        Some(cached.clone())
     } else {
         resolve_assignment(
             host,
@@ -273,7 +384,7 @@ fn infer(
             token,
             (&request.model, &shape.cascade_id),
             platform,
-            state.as_ref().map(|(cell, state)| (cell, state)),
+            state.as_ref().map(|(cell, _)| cell),
             router_known == Some(true),
         )?
     };
@@ -281,7 +392,7 @@ fn infer(
         request.model = assignment.model_uid.clone();
     }
     let shape = match &state {
-        Some((cell, _)) => advance_session(cell, shape)?,
+        Some((cell, _)) => advance_session(cell, shape, turn_id(&provider))?,
         None => shape,
     };
 
@@ -444,13 +555,9 @@ fn resolve_assignment(
     token: &str,
     (router_uid, cascade_id): (&str, &str),
     platform: DevinClientPlatform,
-    state: Option<(&stravia_vendor_sdk::state::Cell, &PrivateState)>,
+    cell: Option<&stravia_vendor_sdk::state::Cell>,
     required: bool,
 ) -> Result<Option<ModelAssignmentState>, PluginError> {
-    let key = format!("{router_uid}|{cascade_id}");
-    if let Some(assignment) = state.and_then(|(_, state)| state.assignments.get(&key)) {
-        return Ok(Some(assignment.clone()));
-    }
     let response = host.http_start(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
@@ -499,7 +606,8 @@ fn resolve_assignment(
             format!("Devin AssignModel({router_uid}) returned an empty assignment"),
         ));
     }
-    if let (Some(assignment), Some((cell, _))) = (&assignment, state) {
+    if let (Some(assignment), Some(cell)) = (&assignment, cell) {
+        let key = format!("{router_uid}|{cascade_id}");
         update_state(cell, |state| {
             state.record_assignment(&key, assignment);
         })?;
@@ -682,38 +790,25 @@ impl BusinessCell for stravia_vendor_sdk::state::Cell {
     }
 }
 
-fn read_state(
-    host: &GuestHost,
-) -> Result<(stravia_vendor_sdk::state::Cell, PrivateState), PluginError> {
+fn read_state() -> Result<stravia_vendor_sdk::state::Cell, PluginError> {
     use stravia_vendor_sdk::state::{self, Scope};
 
-    let cell = state::open(Scope::Provider, "devin-business-v1").map_err(PluginError::from)?;
-    let state = initialize_state(&cell, || host.read_private_state())?;
-    Ok((cell, state))
+    // devin-business-v1 和旧 OAuth 私有状态没有检查点归属，不能把最新步数或 JWT
+    // 注入任意历史分支。独立 cell 从首次准入开始计步，不读写旧状态或更改其格式。
+    state::open(Scope::Conversation, "devin-session-v1").map_err(PluginError::from)
 }
 
-fn initialize_state(
+fn prepare_session(
     cell: &impl BusinessCell,
-    legacy: impl FnOnce() -> Result<Option<Vec<u8>>, PluginError>,
-) -> Result<PrivateState, PluginError> {
-    let snapshot = cell.load().map_err(PluginError::from)?;
-    if snapshot.revision == 0 && snapshot.payload.is_none() {
-        // Publish the legacy snapshot once. After a competing initializer wins,
-        // reload its value rather than importing stale private state again.
-        // The obsolete source is not rewritten: OAuth also uses private state,
-        // and its non-CAS API cannot safely clear only the old business fields.
-        let legacy = legacy()?;
-        let state = decode_state(legacy.as_deref())?;
-        let bytes = encode_state(&state)?;
-        match cell.compare_exchange(0, &bytes) {
-            Ok(()) => return Ok(state),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        return decode_state(snapshot.payload.as_deref());
-    }
-    decode_state(snapshot.payload.as_deref())
+    provider: &ProviderSnapshot,
+    seed: &str,
+    router: &str,
+) -> Result<(SessionShape, Option<ModelAssignmentState>), PluginError> {
+    update_state(cell, |state| {
+        let shape = state.prepare_session(provider, seed);
+        let key = format!("{router}|{}", shape.cascade_id);
+        (shape, state.assignments.get(&key).cloned())
+    })
 }
 
 fn update_state<T>(
@@ -725,6 +820,9 @@ fn update_state<T>(
         let mut state = decode_state(snapshot.payload.as_deref())?;
         let result = update(&mut state);
         let bytes = encode_state(&state)?;
+        if snapshot.payload.as_deref() == Some(bytes.as_slice()) {
+            return Ok(result);
+        }
         match cell.compare_exchange(snapshot.revision, &bytes) {
             Ok(()) => return Ok(result),
             Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
@@ -736,13 +834,25 @@ fn update_state<T>(
 fn advance_session(
     cell: &impl BusinessCell,
     shape: SessionShape,
+    turn: Option<&str>,
 ) -> Result<SessionShape, PluginError> {
     update_state(cell, |state| {
-        state.advance_session(SessionShape {
+        let mut current = SessionShape {
             trajectory_id: shape.trajectory_id.clone(),
             cascade_id: shape.cascade_id.clone(),
             step_index: shape.step_index,
-        })
+        };
+        if let Some((last, step)) = state.binding.as_ref().and_then(|b| b.last_turn.as_ref())
+            && Some(last.as_str()) == turn
+        {
+            current.step_index = *step;
+            return current;
+        }
+        let current = state.advance_session(current);
+        if let Some(binding) = &mut state.binding {
+            binding.last_turn = turn.map(|id| (id.to_owned(), current.step_index));
+        }
+        current
     })
 }
 
@@ -868,30 +978,25 @@ mod session_tests {
     }
 
     #[test]
-    fn business_state_imports_legacy_only_before_first_publication() {
-        let cell = TestCell::new(0, None);
-        let imported =
-            initialize_state(&cell, || Ok(Some(br#"{"next_steps":{"old":9}}"#.to_vec()))).unwrap();
-        assert_eq!(imported.next_steps["old"], 9);
-        let reopened = initialize_state(&cell, || panic!("legacy must not be read again")).unwrap();
-        assert_eq!(reopened.next_steps["old"], 9);
-        let deleted = TestCell::new(8, None);
-        let state =
-            initialize_state(&deleted, || panic!("tombstone must not reimport legacy")).unwrap();
-        assert!(state.next_steps.is_empty());
-        assert!(state.assignments.is_empty());
-    }
-
-    #[test]
-    fn competing_initializer_wins_without_reimporting_legacy() {
-        let cell = TestCell::new(0, None);
-        *cell.concurrent_payload.borrow_mut() = Some(br#"{"next_steps":{"published":4}}"#.to_vec());
-        let state = initialize_state(&cell, || {
-            Ok(Some(br#"{"next_steps":{"stale":2}}"#.to_vec()))
-        })
-        .unwrap();
-        assert_eq!(state.next_steps["published"], 4);
-        assert!(!state.next_steps.contains_key("stale"));
+    fn checkpoint_revert_is_distinct_per_admission_and_survives_cas_conflict() {
+        let parent = TestCell::new(0, None);
+        checkpoint_turn(&parent, "a", "first", None);
+        let checkpoint = parent.load().unwrap();
+        let sibling = TestCell::new(checkpoint.revision, checkpoint.payload.clone());
+        let (left, _) = checkpoint_turn(&parent, "left", "edit", Some("revert"));
+        let (right, _) = checkpoint_turn(&sibling, "right", "edit", Some("revert"));
+        assert_ne!(left.trajectory_id, right.trajectory_id);
+        assert_ne!(left.cascade_id, right.cascade_id);
+        let retry = TestCell::new(checkpoint.revision, checkpoint.payload);
+        *retry.concurrent_payload.borrow_mut() = sibling.load().unwrap().payload;
+        let (retried, assigned) = checkpoint_turn(&retry, "right", "edit", Some("revert"));
+        assert_eq!(retried.trajectory_id, right.trajectory_id);
+        assert_eq!(wire_step(&retried), None);
+        assert!(!assigned);
+        let (tool, assigned) = checkpoint_turn(&retry, "right", "tool", Some("revert"));
+        assert_eq!(tool.cascade_id, right.cascade_id);
+        assert_eq!(wire_step(&tool), Some(1));
+        assert!(!assigned);
     }
 
     #[test]
@@ -908,7 +1013,7 @@ mod session_tests {
             },
         );
         *cell.concurrent_payload.borrow_mut() = Some(encode_state(&other).unwrap());
-        let current = advance_session(&cell, session_shape(Some("current"))).unwrap();
+        let current = advance_session(&cell, session_shape(Some("current")), None).unwrap();
         assert_eq!(current.step_index, 0);
         let mut state = decode_state(cell.load().unwrap().payload.as_deref()).unwrap();
         assert_eq!(state.assignments[&key].jwt, "other-jwt");
@@ -916,14 +1021,46 @@ mod session_tests {
             state
                 .advance_session(session_shape(Some("other")))
                 .step_index,
-            2
+            1
         );
         assert_eq!(
             state
                 .advance_session(session_shape(Some("current")))
                 .step_index,
-            2
+            1
         );
+    }
+
+    #[test]
+    fn unary_headers_and_tool_steps_match_independent_captures() {
+        for sample in [
+            include_str!("../tests/fixtures/devin-rpc.json"),
+            include_str!("../tests/fixtures/devin-rpc.repeat.json"),
+        ] {
+            let sample: Value = serde_json::from_str(sample).unwrap();
+            for (operation, headers) in [
+                ("assign", connect_headers("placeholder", false, false)),
+                ("catalog", catalog_headers("placeholder")),
+            ] {
+                let expected = sample[operation]["headers"].as_array().unwrap();
+                // H2 伪头和最终 content-length 由宿主添加。
+                assert_eq!(expected.len(), headers.len() + 5);
+                for ((name, value), captured) in headers.iter().zip(&expected[4..]) {
+                    assert_eq!(name, captured["name"].as_str().unwrap());
+                    if name != "authorization" {
+                        assert_eq!(value, captured["value"].as_str().unwrap());
+                    }
+                }
+            }
+            let mut state = PrivateState::default();
+            let rounds = sample["tool_rounds"].as_array().unwrap();
+            assert_eq!(rounds.len(), 2);
+            assert_eq!(rounds[1]["tool_result_matches"], true);
+            for round in rounds {
+                let shape = state.advance_session(session_shape(Some("tool-round")));
+                assert_eq!(round["step_index"], shape.step_index);
+            }
+        }
     }
 
     #[test]
@@ -1001,6 +1138,175 @@ mod session_tests {
         assert!(uncommitted_stream_error(&partial, false).is_none());
     }
 
+    fn checkpoint_turn(
+        cell: &TestCell,
+        admission: &str,
+        turn: &str,
+        branch: Option<&str>,
+    ) -> (SessionShape, bool) {
+        let child = matches!(branch, Some("fork" | "first-fork"));
+        let mut provider: ProviderSnapshot = serde_json::from_value(serde_json::json!({
+            "provider_id":"devin", "channel":"devin", "base_url":"", "protocol":"devin",
+            "operation_metadata": {"transport_affinity": if child {"child"} else {"parent"},
+                "atomic_lineage_branched": matches!(branch, Some("fork" | "revert")), "atomic_admission_id": admission, "model_turn_id": turn}
+        })).unwrap();
+        if child {
+            provider.operation_metadata.insert(
+                "forked_from_thread_transport_affinity".into(),
+                "parent".into(),
+            );
+        }
+        let seed = session_seed(&provider).unwrap();
+        let (shape, cached) = prepare_session(cell, &provider, &seed, "router").unwrap();
+        let key = format!("router|{}", shape.cascade_id);
+        let assigned = update_state(cell, |state| {
+            if cached.is_some() {
+                return false;
+            }
+            state.record_assignment(
+                &key,
+                &ModelAssignmentState {
+                    jwt: String::new(),
+                    model_uid: turn.into(),
+                },
+            );
+            true
+        })
+        .unwrap();
+        (
+            advance_session(cell, shape, turn_id(&provider)).unwrap(),
+            assigned,
+        )
+    }
+
+    #[test]
+    fn checkpoint_revert_rotates_once_and_refreshes_assignment() {
+        let cell = TestCell::new(0, None);
+        let (first, _) = checkpoint_turn(&cell, "a", "one", None);
+        let checkpoint = cell.load().unwrap();
+        let (second, assigned) = checkpoint_turn(&cell, "b", "two", None);
+        assert_eq!(wire_step(&second), Some(1));
+        assert!(!assigned);
+        let reverted = TestCell::new(checkpoint.revision, checkpoint.payload);
+        let (new, assigned) = checkpoint_turn(&reverted, "c", "edit", Some("revert"));
+        assert_ne!(new.trajectory_id, first.trajectory_id);
+        assert_ne!(new.cascade_id, first.cascade_id);
+        assert_eq!(wire_step(&new), None);
+        assert!(assigned);
+        let (retry, assigned) = checkpoint_turn(&reverted, "c", "edit", Some("revert"));
+        assert_eq!(retry.trajectory_id, new.trajectory_id);
+        assert_eq!(retry.cascade_id, new.cascade_id);
+        assert_eq!(wire_step(&retry), None);
+        assert!(!assigned);
+        let (next, assigned) = checkpoint_turn(&reverted, "d", "next", None);
+        assert_eq!(next.trajectory_id, new.trajectory_id);
+        assert_eq!(wire_step(&next), Some(1));
+        assert!(!assigned);
+    }
+
+    #[test]
+    fn first_fork_inherits_parent_even_without_prior_sibling() {
+        let cell = TestCell::new(0, None);
+        let (parent, _) = checkpoint_turn(&cell, "a", "one", None);
+        let (child, assigned) = checkpoint_turn(&cell, "b", "two", Some("first-fork"));
+        assert_eq!(child.trajectory_id, parent.trajectory_id);
+        assert_eq!(child.cascade_id, parent.cascade_id);
+        assert_eq!(wire_step(&child), Some(1));
+        assert!(!assigned);
+    }
+
+    #[test]
+    fn sticky_fork_source_does_not_prevent_child_rewind() {
+        let cell = TestCell::new(0, None);
+        checkpoint_turn(&cell, "a", "one", None);
+        let (child, _) = checkpoint_turn(&cell, "b", "two", Some("fork"));
+        let (retry, assigned) = checkpoint_turn(&cell, "b", "two", Some("fork"));
+        assert_eq!(retry.trajectory_id, child.trajectory_id);
+        assert!(!assigned);
+        let (edited, assigned) = checkpoint_turn(&cell, "c", "edit", Some("fork"));
+        assert_ne!(edited.trajectory_id, child.trajectory_id);
+        assert_ne!(edited.cascade_id, child.cascade_id);
+        assert_eq!(wire_step(&edited), None);
+        assert!(assigned);
+    }
+
+    #[test]
+    fn checkpoint_fork_keeps_parent_ids_step_and_assignment() {
+        let cell = TestCell::new(0, None);
+        let (first, _) = checkpoint_turn(&cell, "a", "one", None);
+        let checkpoint = cell.load().unwrap();
+        checkpoint_turn(&cell, "b", "two", None);
+        let fork = TestCell::new(checkpoint.revision, checkpoint.payload);
+        let (child, assigned) = checkpoint_turn(&fork, "c", "fork", Some("fork"));
+        assert_eq!(child.trajectory_id, first.trajectory_id);
+        assert_eq!(child.cascade_id, first.cascade_id);
+        assert_eq!(wire_step(&child), Some(1));
+        assert!(!assigned);
+    }
+
+    #[test]
+    fn execution_epochs_rotate_native_ids_and_reset_steps_on_a_b_a() {
+        let mut state = PrivateState::default();
+        let legacy = session_shape(Some("scoped-a"));
+        let mut previous = Vec::new();
+        for (epoch, affinity, seed) in [
+            (0, "scoped-a", "00000000-0000-4000-8000-000000000000"),
+            (1, "scoped-b", "00000000-0000-4000-8000-000000000001"),
+            (2, "scoped-a", "00000000-0000-4000-8000-000000000002"),
+        ] {
+            let mut provider: ProviderSnapshot = serde_json::from_value(serde_json::json!({
+                "provider_id":"devin", "channel":"devin", "base_url":"", "protocol":"devin",
+                "operation_metadata": {"transport_affinity":affinity, "trajectory_epoch":epoch,
+                                       "execution_session_id":seed}
+            }))
+            .unwrap();
+            let mut send = |provider: &ProviderSnapshot| {
+                let shape = state.prepare_session(provider, &session_seed(provider).unwrap());
+                state.advance_session(shape)
+            };
+            let first = send(&provider);
+            let next = send(&provider);
+            assert_eq!(wire_step(&first), None);
+            assert_eq!(wire_step(&next), Some(1));
+            assert_eq!(first.trajectory_id, next.trajectory_id);
+            assert_eq!(first.cascade_id, next.cascade_id);
+            if epoch == 0 {
+                assert_eq!(first.trajectory_id, legacy.trajectory_id);
+                assert_eq!(first.cascade_id, legacy.cascade_id);
+            } else {
+                let expected = session_shape(Some(&format!("{seed}\0{affinity}")));
+                assert_eq!(first.trajectory_id, expected.trajectory_id);
+                assert_eq!(first.cascade_id, expected.cascade_id);
+                provider
+                    .operation_metadata
+                    .insert("transport_affinity".into(), "fork".into());
+                let fork = send(&provider);
+                assert_ne!(fork.trajectory_id, first.trajectory_id);
+                assert_ne!(fork.cascade_id, first.cascade_id);
+                assert_eq!(wire_step(&fork), None);
+                provider.operation_metadata.remove("transport_affinity");
+                assert_eq!(session_seed(&provider).as_deref(), Some(seed));
+                provider
+                    .operation_metadata
+                    .insert("transport_affinity".into(), affinity.into());
+                provider.operation_metadata.remove("execution_session_id");
+                let rotated = format!("{affinity}:epoch:{epoch}");
+                assert_eq!(session_seed(&provider).as_deref(), Some(rotated.as_str()));
+                for invalid in ["0195C8A0-0000-4000-8000-000000000022", "malformed"] {
+                    provider
+                        .operation_metadata
+                        .insert("execution_session_id".into(), invalid.into());
+                    assert!(session_seed(&provider).is_none());
+                }
+            }
+            for id in [first.trajectory_id, first.cascade_id] {
+                assert_ne!(id, seed);
+                assert!(!previous.contains(&id));
+                previous.push(id);
+            }
+        }
+    }
+
     #[test]
     fn persisted_state_preserves_native_steps_across_restart_and_principal_boundaries() {
         let affinity = Some("principal-a/target-a/session");
@@ -1012,14 +1318,14 @@ mod session_tests {
         let bytes = serde_json::to_vec(&state).unwrap();
         let mut restored: PrivateState = serde_json::from_slice(&bytes).unwrap();
         let second = restored.advance_session(session_shape(affinity));
-        assert_eq!(second.step_index, 2);
-        assert_eq!(wire_step(&second), Some(2));
+        assert_eq!(second.step_index, 1);
+        assert_eq!(wire_step(&second), Some(1));
         assert_eq!(second.cascade_id, first.cascade_id);
         let bytes = serde_json::to_vec(&restored).unwrap();
         let mut restored: PrivateState = serde_json::from_slice(&bytes).unwrap();
         let third = restored.advance_session(session_shape(affinity));
-        assert_eq!(third.step_index, 3);
-        assert_eq!(wire_step(&third), Some(3));
+        assert_eq!(third.step_index, 2);
+        assert_eq!(wire_step(&third), Some(2));
         assert_eq!(third.trajectory_id, first.trajectory_id);
         assert_eq!(
             restored
@@ -1065,20 +1371,20 @@ mod session_tests {
             );
         }
         let resumed = state.advance_session(session_shape(Some("scoped/0")));
-        assert_eq!(resumed.step_index, 2);
+        assert_eq!(resumed.step_index, 1);
         let fresh = state.advance_session(session_shape(Some("scoped/new")));
         assert_eq!(fresh.step_index, 0);
         assert_eq!(
             state
                 .advance_session(session_shape(Some("scoped/0")))
                 .step_index,
-            3
+            2
         );
         assert_eq!(
             state
                 .advance_session(session_shape(Some("scoped/new")))
                 .step_index,
-            2
+            1
         );
     }
 
@@ -1108,7 +1414,7 @@ mod session_tests {
         assert_eq!(restored.assignments[&first_key].model_uid, "active-model");
         let resumed = restored.advance_session(session_shape(Some("active-session")));
         assert_eq!(resumed.cascade_id, first.cascade_id);
-        assert_eq!(resumed.step_index, 2);
+        assert_eq!(resumed.step_index, 1);
     }
 
     #[test]

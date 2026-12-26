@@ -1,0 +1,61 @@
+{
+  "/v1/billing/subscriptions": [
+    ["host","<redacted>"],
+    ["connection","keep-alive"],
+    ["content-type","application/json, application/json"],
+    ["x-cli-environment","production"],
+    ["x-cli-surface","cli"],
+    ["Authorization","<redacted>"],
+    ["User-Agent","cli"],
+    ["x-command-code-version","1.100.3"],
+    ["x-cmd-zdr","1"],
+    ["accept","*/*"],
+    ["accept-language","*"],
+    ["sec-fetch-mode","cors"],
+    ["accept-encoding","br, gzip, deflate"]
+  ],
+  "/v1/fingerprint/record": [
+    ["host","<redacted>"],
+    ["connection","keep-alive"],
+    ["content-type","application/json"],
+    ["Authorization","<redacted>"],
+    ["x-cli-environment","production"],
+    ["x-command-code-version","1.100.3"],
+    ["User-Agent","cli"],
+    ["x-cmd-zdr","1"],
+    ["accept","*/*"],
+    ["accept-language","*"],
+    ["sec-fetch-mode","cors"],
+    ["accept-encoding","br, gzip, deflate"],
+    ["content-length","<redacted>"]
+  ],
+  "/v1/lifecycle-events": [
+    ["host","<redacted>"],
+    ["connection","keep-alive"],
+    ["content-type","application/json, application/json"],
+    ["x-cli-environment","production"],
+    ["Authorization","<redacted>"],
+    ["User-Agent","cli"],
+    ["x-command-code-version","1.100.3"],
+    ["x-cmd-zdr","1"],
+    ["accept","*/*"],
+    ["accept-language","*"],
+    ["sec-fetch-mode","cors"],
+    ["accept-encoding","br, gzip, deflate"],
+    ["content-length","<redacted>"]
+  ],
+  "/v1/whoami": [
+    ["host","<redacted>"],
+    ["connection","keep-alive"],
+    ["content-type","application/json, application/json"],
+    ["x-cli-environment","production"],
+    ["Authorization","<redacted>"],
+    ["User-Agent","cli"],
+    ["x-command-code-version","1.100.3"],
+    ["x-cmd-zdr","1"],
+    ["accept","*/*"],
+    ["accept-language","*"],
+    ["sec-fetch-mode","cors"],
+    ["accept-encoding","br, gzip, deflate"]
+  ]
+}

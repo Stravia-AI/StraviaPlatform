@@ -13,7 +13,7 @@ macro_rules! cli_agent {
     ($sdk:literal) => {
         concat!(
             "aws-sdk-js/1.0.0 ", $sdk,
-            "KiroCLI/3.13.0 KAS/0.66.179 os/linux md/appVersion-3.13.0 app/AmazonQ-For-CLI acp-client/kiro-cli"
+            "KiroCLI/3.14.0 KAS/0.66.182 os/linux md/appVersion-3.14.0 app/AmazonQ-For-CLI acp-client/kiro-cli"
         )
     };
 }
@@ -21,9 +21,9 @@ macro_rules! cli_agent {
 pub(crate) const SDK_X_AMZ_USER_AGENT: &str = cli_agent!("");
 pub(crate) const SDK_USER_AGENT: &str = cli_agent!("lang/js m/N ");
 const RUNTIME_AGENT: &str =
-    cli_agent!("ua/2.1 os/linux#6.18.68 lang/js md/nodejs#22.23.4 api/kiroruntime#1.0.0 m/N ");
+    cli_agent!("ua/2.1 os/linux#6.18.70 lang/js md/nodejs#22.23.4 api/kiroruntime#1.0.0 m/N ");
 const MANAGEMENT_AGENT: &str = cli_agent!(
-    "ua/2.1 os/linux#6.18.68 lang/js md/nodejs#22.23.4 api/kirocontrolplanebearer#1.0.0 m/N,E "
+    "ua/2.1 os/linux#6.18.70 lang/js md/nodejs#22.23.4 api/kirocontrolplanebearer#1.0.0 m/N,E "
 );
 
 #[derive(Clone, Copy)]
@@ -73,7 +73,7 @@ pub(super) fn rpc(
     }
     if inference {
         headers.append("x-amzn-kiro-client-attribution", "kiro-cli");
-        headers.append("x-amzn-kiro-mode-identifier", "vibe");
+        headers.append("x-amzn-kiro-mode-identifier", crate::request::AGENT_MODE);
         headers.append("x-amzn-kiro-fallback", "0;max=0");
     }
     headers.append("x-amz-user-agent", SDK_X_AMZ_USER_AGENT);

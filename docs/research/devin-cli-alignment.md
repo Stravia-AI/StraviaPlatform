@@ -1,5 +1,29 @@
 # Devin CLI 登录、模型发现与 Connect 协议
 
+## `3000.18.13`：隔离 H2 Mock（2026-12-26）
+
+[官方 current 清单](https://static.devin.ai/cli/current/manifest.json) 指向 [Linux x86_64 发行包](https://static.devin.ai/cli/3000.18.13/devin-3000.18.13-x86_64-unknown-linux.tar.gz)，实算 SHA-256 `1edcb419fd3b1327624c2458d7d08db653a7619a6b57831076a7fe6c89f3589d` 与清单一致；`devin --version` 为 `3000.18.13 (ff4183aacc5a)`。[Stable 发布说明](https://docs.devin.ai/cli/changelog/stable) 日期为 **2026-12-25**，修复 `--continue` / `--resume` 忽略命令行 `--permission-mode` 的问题。相对 `3000.17.16`，中间版本还修复了会话时间戳、长会话大请求及续接参数冲突等问题，增加 `computer` 工具和 daemon 自启动等功能。这些发布说明未定义 RPC 协议。
+
+### Mock 实抓
+
+使用未改动的官方程序、隔离 HOME/XDG、空工作区（只读工具场景加入测试文件）、临时 CA 和仅启用 loopback 的网络命名空间，隐藏 nscd，模拟 `server.codeium.com`，不转发。交互测试使用 PTY、`--process-model in-process` 及独立合成凭据；不是登录成功后取得的真实账号。各路径重复两次。[夹具目录](../../backend/crates/stravia-vendor-devin/tests/fixtures/) 中 `devin-interactive{,.repeat}.json` 与 `.resumed` 对照记录同连接握手和推理，`devin-rpc{,.repeat}.json` 汇总不同运行的一元 RPC、工具及分支；分组数字只表示同一组观测内的 ID 相等关系，不是线上 ID。
+
+- **A · 传输**：相对 `3000.15.14`，冷握手 `supported_groups` 从 `[29,23,24,4588]` 变为 `[4588,29,23,24]`，`key_share` 从 `[29]` 变为 `[4588,29]`，因此 [shape](../../backend/crates/stravia-vendor-devin/egress-shape.json) 升到 **revision 3**。票据复用也提供这两个 share。cipher、签名算法、随机扩展顺序策略、ALPN `h2,http/1.1`、H2 SETTINGS、窗口更新及伪头序与下方历史样本一致；冷握手 JA4 `t13d1011h2_61a7ad8aa9b6_f9531d972513`，复用 `t13d1011h2_61a7ad8aa9b6_35d235a1c490`。JA4 未变不代表组顺序和 share 未变。
+- **A · 认证**：`auth login --force-manual-token-flow` 的备用流程发出 `ExchangeDevinCLIPKCECode`（`application/proto`，#1、#2），继而 `GetUserStatus`。合成套餐仍触发 `The Devin CLI requires a paid plan`，未完成登录。`chisel` 状态查询的 metadata #12 为 `chisel`，无 #28；交互过程中另有 `devin-cli` 状态查询带 #28。二者 #2、#7 均为 `3000.18.13`。未据此切换插件主登录流程。
+- **A · 发现与推理**：未见 HTTP User-Agent。`GetCliModelConfigs` 的 #30 仍为 `[3,4,6,7,8]`；Mock 的 #22 selector 和 #23.#25 router 标记能驱动 `AssignModel`，首次 #1、#2、#3，另一次附带 #5。两个请求 #3 均与随后 `GetChatMessage` #16 相同，后者带 #26。交互推理有 26 个工具定义，#15、#16、#21、#22、#28 均存在；实测大帧为 `application/connect+proto`，flag 1、四字节大端长度、gzip，头序同历史 §1.2。未重测 8192 字节临界点。
+- **B · 工具**：Mock 返回 #9 思考、#6 `read`（`file_path` 指向隔离测试文件）、#5=10 及 Connect 结束帧。下一请求中助手 #6、#11 同在，工具结果 #7 与原调用 ID 一致，#3 含测试文件内容。#15.1 与 #16 不变，#15.2 从省略到 1，再到 2，未看到预留标题步。插件新轨迹据此从 0 连续递增，不改写已保存的 `next_steps`。
+- **C · 分支**：两次独立执行 `初始请求 → /fork 1 → 分支请求 → /revert 1 → 新请求 → 重启 --continue → 续问`。终端分别确认 `Session forked` 和 `Reverted`。在这个分叉点，分支请求沿用两项 ID，步数 1；回退后两项均换新，步数 0；重启续接携带历史，但又换两项 ID，步数 0。未单独实测 `--resume <id>`，不能外推到所有分叉点。TLS 票据复用与会话续接互不等价。
+
+### 静态证据与插件边界
+
+对照已验哈希的 `3000.17.16` 和 `3000.18.13` Linux 二进制，两者均含上述五条 RPC 路径、`https://server.codeium.com`、`application/connect+proto`、`/forkFromStep` 与 `/revert/execute` 字符串。新版 ELF 已剥离符号，未取得完整 protobuf 描述符；上述字段来自请求解帧或合成响应触发的行为。未确认 `AssignModel` #5、推理 #22/#28 的完整语义，未伪造这些字段。模型目录由上游动态返回，未验证生产模型、付费权益、主登录或真实服务接受度。
+
+宿主已按世代隔离 `transport_affinity`。普通请求在 epoch 0 保留原生 ID 派生；epoch ≥ 1 将 `execution_session_id` 与可用的 `transport_affinity` 组合，通过原有两个独立命名空间派生 ID。执行键缺失时用亲和键与世代号，显式非法时不复用会话。A→B→A 不复用旧步数和 cascade 绑定。
+
+插件用 `Scope::Conversation` 的 `devin-session-v1` 随检查点保存两项 ID、下一步、路由分配和重试标识。同一世代内，显式 fork 继承检查点状态；同会话回退重发则把 `atomic_admission_id` 加入派生种子，换新两项 ID，从第 0 步重新分配路由。同一 `model_turn_id` 重试不重复推进步数。旧 `Scope::Provider` 的 `devin-business-v1` 无法证明数据属于哪个检查点，保留原值但不导入；升级前没有新快照的会话从第 0 步开始。
+
+跨签发域剥离由宿主负责，单测用共享 replay 变换验证剥离后 #12、#18 不回流，明文 #11 和工具配对保留；未实连跨账号服务。
+
 ## `3000.17.16`：离线模拟（2026-12-12）
 
 [官方安装脚本](https://cli.devin.ai/install.sh) 默认读取的 [current 清单](https://static.devin.ai/cli/current/manifest.json) 与 [Stable 发布说明](https://docs.devin.ai/cli/changelog/stable) 一致：`3000.17.16`，发布日期 **2026-12-09**。[Linux x86_64 发行包](https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-unknown-linux.tar.gz) 实算 SHA-256 `5cba0c2d804949ef864fc6933efd61fddfd0b413fbc4d66e8c9a966895f6b9f1` 与清单一致，`devin --version` 输出 `3000.17.16 (fd34b432f577)`。
@@ -13,7 +37,7 @@
 - 采样日期：`2026-11-28`
 - 采样目标：官方 Devin CLI（`chisel`）`3000.15.14`（commit `cfa79668e1a5`，Linux x86_64 压缩包 SHA-256 `d219f885…13f28`）
 - 对照基线：`3000.11.3`，出站形态 `revision: 1`。
-- [插件实现](../../backend/crates/stravia-vendor-devin/) · [出站形态](../../backend/crates/stravia-vendor-devin/egress-shape.json) · [历史捕获与重复样本](../../backend/crates/stravia-vendor-devin/tests/fixtures/)
+- [插件实现](../../backend/crates/stravia-vendor-devin/) · 下文为当时的取样结果；同名夹具与出站形态已更新至本文首节版本。
 
 ### 1. 传输层与出站形态（TLS / HTTP/2 / Connect-RPC）
 

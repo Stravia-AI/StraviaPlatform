@@ -2,9 +2,9 @@
   "name": "command-code",
   "revision": 1,
   "source": {
-    "client": "Command Code 1.82.1 interactive",
-    "runtime": "Node.js 24.21.0 OpenSSL linux x86_64",
-    "captured": "2026-11-07",
+    "client": "Command Code 1.100.3 interactive",
+    "runtime": "Node.js 24.22.3 OpenSSL linux x86_64",
+    "captured": "2026-12-26",
     "ja4": "t13d5212h1_b262b3658495_8e6e362c5eac"
   },
   "tls": {

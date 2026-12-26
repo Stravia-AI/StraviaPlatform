@@ -1091,6 +1091,9 @@ fn prepare_orchestration<'a>(
             ctx.extensions
                 .insert(InferenceAdmission::new(Arc::clone(&gw.instance_window)));
         }
+        let admitted_lease = generation_chain_write
+            .as_ref()
+            .and_then(|write| write.atomic_lease());
         let inherited_media_turns = generation_chain_write
             .as_ref()
             .map(|write| write.inherited_media_turns().to_vec())
@@ -1192,6 +1195,9 @@ fn prepare_orchestration<'a>(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    if let Some(lease) = admitted_lease {
+                        lease.release_uncommitted_fork().await;
+                    }
                     return OrchestrationPreparation::Finished(coded_error_response(
                         StatusCode::BAD_REQUEST,
                         error.code(),
@@ -1247,6 +1253,9 @@ fn prepare_orchestration<'a>(
             crate::generation_chain::GenerationChainWrite::processed_input_items,
         );
         let Some(&processed_input_items) = history_boundary_gaps.get(processed_source_items) else {
+            if let Some(lease) = admitted_lease {
+                lease.release_uncommitted_fork().await;
+            }
             return OrchestrationPreparation::Finished(hook_failure_response(
                 "processed history cannot be projected into the request",
             ));
@@ -1311,6 +1320,9 @@ fn prepare_orchestration<'a>(
             ) {
                 Ok(run) => run,
                 Err(error) => {
+                    if let Some(lease) = admitted_lease {
+                        lease.release_uncommitted_fork().await;
+                    }
                     return OrchestrationPreparation::Finished(hook_failure_response(error));
                 }
             },
@@ -1365,6 +1377,11 @@ pub(super) async fn orchestrate(
         mut projection,
         ledger,
     } = *prepared;
+    // 覆盖首个 Model Turn 之前的 hook、媒体投影和取消错误；已执行的轮次由共享租约保护。
+    let admitted_lease = generation
+        .write
+        .as_ref()
+        .and_then(|write| write.atomic_lease());
     let response = dispatch_pipeline_inner(DispatchContext {
         gw: gw.clone(),
         executor,
@@ -1398,6 +1415,9 @@ pub(super) async fn orchestrate(
             });
         })
     } else {
+        if let Some(lease) = admitted_lease {
+            lease.release_uncommitted_fork().await;
+        }
         response
     }
 }

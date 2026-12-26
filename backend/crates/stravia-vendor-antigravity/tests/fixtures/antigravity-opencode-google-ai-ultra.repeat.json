@@ -32,7 +32,7 @@
         "decoded": {
           "server_name_present": true
         },
-        "length": 14,
+        "length": 38,
         "payload_omitted": "extension payload may contain sensitive or unrecognized data",
         "type": 0
       },
@@ -310,6 +310,8 @@
     ]
   },
   "h1": {
+    "method": "POST",
+    "version": "HTTP/1.1",
     "headers": [
       {
         "name": "Authorization",
@@ -321,7 +323,7 @@
       },
       {
         "name": "User-Agent",
-        "value": "opencode/2.6.4"
+        "value": "opencode/2.6.7"
       },
       {
         "name": "b3",
@@ -333,7 +335,7 @@
       },
       {
         "name": "x-opencode-client",
-        "value": "<redacted>"
+        "value": "cli"
       },
       {
         "name": "x-opencode-project",
@@ -376,62 +378,79 @@
         "value": "<redacted>"
       }
     ],
-    "method": "POST",
+    "target": "<redacted>",
     "normalizations": [
       {
         "header_index": 0,
-        "reason": "credential_or_dynamic"
+        "reason": "redacted"
       },
       {
         "header_index": 3,
-        "reason": "unclassified"
+        "reason": "redacted"
       },
       {
         "header_index": 4,
-        "reason": "credential_or_dynamic"
-      },
-      {
-        "header_index": 5,
-        "reason": "unclassified"
+        "reason": "redacted"
       },
       {
         "header_index": 6,
-        "reason": "unclassified"
+        "reason": "redacted"
       },
       {
         "header_index": 7,
-        "reason": "credential_or_dynamic"
+        "reason": "redacted"
       },
       {
         "header_index": 8,
-        "reason": "credential_or_dynamic"
+        "reason": "redacted"
       },
       {
         "header_index": 9,
-        "reason": "credential_or_dynamic"
+        "reason": "redacted"
       },
       {
         "header_index": 10,
-        "reason": "credential_or_dynamic"
+        "reason": "redacted"
       },
       {
         "header_index": 13,
-        "reason": "unclassified"
+        "reason": "redacted"
       },
       {
         "header_index": 15,
-        "reason": "unclassified"
+        "reason": "redacted"
       }
     ],
-    "raw_head": "POST <redacted> HTTP/1.1\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: opencode/2.6.4\r\nb3: <redacted>\r\ntraceparent: <redacted>\r\nx-opencode-client: <redacted>\r\nx-opencode-project: <redacted>\r\nx-opencode-session: <redacted>\r\nx-opencode-session-id: <redacted>\r\nx-session-affinity: <redacted>\r\nx-session-id: <redacted>\r\nConnection: keep-alive\r\nAccept: */*\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n",
-    "target": "<redacted>",
-    "version": "HTTP/1.1"
+    "raw_head": "POST <redacted> HTTP/1.1\r\nAuthorization: <redacted>\r\nContent-Type: application/json\r\nUser-Agent: opencode/2.6.7\r\nb3: <redacted>\r\ntraceparent: <redacted>\r\nx-opencode-client: cli\r\nx-opencode-project: <redacted>\r\nx-opencode-session: <redacted>\r\nx-opencode-session-id: <redacted>\r\nx-session-affinity: <redacted>\r\nx-session-id: <redacted>\r\nConnection: keep-alive\r\nAccept: */*\r\nHost: <redacted>\r\nAccept-Encoding: gzip, deflate, br, zstd\r\nContent-Length: <redacted>\r\n\r\n\r\n"
+  },
+  "request": {
+    "path": "/v1beta/interactions:createPerUserQuota",
+    "model": "gemini-helium",
+    "stream": true,
+    "tool_names": [
+      "edit",
+      "glob",
+      "grep",
+      "question",
+      "read",
+      "shell",
+      "skill",
+      "subagent",
+      "webfetch",
+      "websearch",
+      "write",
+      "execute"
+    ]
   },
   "provenance": {
-    "arch": "x86_64",
-    "captured_at": "2026-12-19T04:32:22.351813402+00:00",
-    "client": "opencode",
+    "client": "OpenCode",
+    "version": "2.6.7",
     "os": "linux",
-    "version": "2.6.4"
+    "arch": "x86_64",
+    "mode": "run --standalone",
+    "captured_at": "2026-12-26T05:00:23.033134+00:00",
+    "capture_round": 2,
+    "capture": "Isolated HOME/XDG and network namespace, loopback TLS mock, synthetic inputs and responses. Same connection ClientHello and redacted HTTP/1.1 head.",
+    "path": "/v1beta/interactions:createPerUserQuota"
   }
 }

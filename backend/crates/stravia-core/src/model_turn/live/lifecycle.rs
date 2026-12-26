@@ -679,7 +679,7 @@ impl Operation<'_, '_> {
         let parent_cancellation = self.lifecycle.parent_cancellation;
         let operation_cancellation = self.lifecycle.operation_cancellation;
         let deadline = self.lifecycle.deadline;
-        let _local_work = UpstreamLocalWork::begin(upstream_state, deadline.clone());
+        let _local_work = UpstreamLocalWork::begin(upstream_state, deadline.clone(), &delta);
         if matches!(&delta, AiStreamDelta::ItemDone { .. }) {
             let normalization = tokio::select! {
                 biased;

@@ -1,0 +1,133 @@
+{
+  "version": "2.6.7",
+  "scenario": "prompt, follow-up, read feedback, fork, resume parent; equality classes replace identifiers",
+  "turns": [
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "user_input"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "user_input",
+        "model_output",
+        "user_input"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "user_input",
+        "model_output",
+        "user_input",
+        "thought",
+        "function_call",
+        "function_call",
+        "function_result",
+        "function_result"
+      ],
+      "blocks": [
+        [
+          "arguments",
+          "id",
+          "name",
+          "signature",
+          "type"
+        ],
+        [
+          "arguments",
+          "id",
+          "name",
+          "signature",
+          "type"
+        ],
+        [
+          "call_id",
+          "is_error",
+          "name",
+          "result",
+          "type"
+        ],
+        [
+          "call_id",
+          "is_error",
+          "name",
+          "result",
+          "type"
+        ]
+      ]
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        2,
+        0,
+        0
+      ],
+      "roles": [
+        "user_input",
+        "model_output",
+        "user_input",
+        "thought",
+        "function_call",
+        "function_call",
+        "function_result",
+        "function_result",
+        "model_output",
+        "user_input",
+        "user_input"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "user_input",
+        "model_output",
+        "user_input",
+        "thought",
+        "function_call",
+        "function_call",
+        "function_result",
+        "function_result",
+        "model_output",
+        "user_input"
+      ],
+      "blocks": []
+    }
+  ]
+}

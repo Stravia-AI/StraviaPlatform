@@ -10,11 +10,15 @@ async fn command_code_discovery_returns_subscription_models_with_native_efforts(
 -> anyhow::Result<()> {
     let (base_url, server) = local_upstream(3, |request| {
         MockResponse::json(match request.path.as_str() {
-            "/alpha/whoami" => json!({"org":{"id":"org-local"}}),
-            "/alpha/billing/subscriptions?orgId=org-local" => {
+            "/v1/whoami" => json!({"org":{"id":"org-local"}}),
+            "/v1/billing/subscriptions?orgId=org-local" => {
+                assert_eq!(request.headers.get("x-cli-surface").map(String::as_str), Some("cli"));
                 json!({"success":true,"data":{"planId":"individual-go","status":"active"}})
             }
-            "/provider/v1/models?view=client" => json!({"schemaVersion":1,"data":[
+            "/provider/v1/models?view=client" => {
+                assert!(!request.headers.contains_key("authorization"));
+                assert_eq!(request.headers.get("user-agent").map(String::as_str), Some("node"));
+                json!({"schemaVersion":1,"data":[
                 {
                     "id":"deepseek/deepseek-v4.1-flash",
                     "name":"DeepSeek V4.1 Flash (latest)",
@@ -26,7 +30,7 @@ async fn command_code_discovery_returns_subscription_models_with_native_efforts(
                 },
                 {"id":"claude-sonnet-5-5","category":"opensource","minimumPlan":"individual-goat"},
                 {"id":"claude-opus-5-5","category":"premium","minimumPlan":"individual-provider"}
-            ]}),
+            ]})},
             _ => json!({"data":[
                 {"id":"deepseek/deepseek-v4.1-flash"},
                 {"id":"claude-sonnet-5-5"},
@@ -92,7 +96,7 @@ async fn command_code_discovery_returns_subscription_models_with_native_efforts(
 async fn command_code_replays_unmatched_responses_reasoning_before_tool_continuation()
 -> anyhow::Result<()> {
     let (base_url, server) = local_upstream(3, |request| {
-        if request.path == "/alpha/generate" {
+        if request.path == "/v1/generate" {
             MockResponse::bytes(
                 "text/event-stream",
                 b"{\"type\":\"text-delta\",\"text\":\"continued\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n".to_vec(),
@@ -160,7 +164,7 @@ async fn command_code_replays_unmatched_responses_reasoning_before_tool_continua
     let requests = server.await??;
     let generated = requests
         .iter()
-        .find(|request| request.path == "/alpha/generate")
+        .find(|request| request.path == "/v1/generate")
         .expect("continuation reached the local upstream");
     let body: Value = serde_json::from_slice(&generated.body)?;
     let messages = body["params"]["messages"].as_array().expect("messages");
@@ -256,9 +260,9 @@ async fn command_code_admin_option_reaches_initialization_and_inference_headers(
     let requests = server.await??;
     assert_eq!(requests.len(), 6);
     for path in [
-        "/alpha/fingerprint/record",
-        "/alpha/lifecycle-events",
-        "/alpha/generate",
+        "/v1/fingerprint/record",
+        "/v1/lifecycle-events",
+        "/v1/generate",
     ] {
         assert_eq!(
             requests
@@ -285,12 +289,12 @@ async fn command_code_admin_option_reaches_initialization_and_inference_headers(
     assert!(
         requests
             .iter()
-            .any(|request| request.path == "/alpha/fingerprint/record")
+            .any(|request| request.path == "/v1/fingerprint/record")
     );
     assert!(
         requests
             .iter()
-            .any(|request| request.path == "/alpha/lifecycle-events")
+            .any(|request| request.path == "/v1/lifecycle-events")
     );
     assert!(
         requests
@@ -334,7 +338,7 @@ async fn command_code_admin_option_reaches_initialization_and_inference_headers(
         b"{\"type\":\"reasoning-delta\",\"text\":\"because\"}\n{\"type\":\"text-delta\",\"text\":\"done\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\",\"totalUsage\":{\"inputTokens\":7,\"outputTokens\":3}}\n",
         "the actual builtin Wasm transport must retain raw NDJSON response bytes"
     );
-    for path in ["/alpha/fingerprint/record", "/alpha/lifecycle-events"] {
+    for path in ["/v1/fingerprint/record", "/v1/lifecycle-events"] {
         let response = records
             .iter()
             .filter(|record| {

@@ -1,0 +1,47 @@
+{
+  "version": "1.100.3",
+  "fork_resume": {
+    "threads": [
+      0,
+      1,
+      0
+    ],
+    "histories": [
+      [
+        "A"
+      ],
+      [
+        "A",
+        "OK",
+        "B"
+      ],
+      [
+        "A",
+        "OK",
+        "C"
+      ]
+    ]
+  },
+  "rewind": {
+    "threads": [
+      0,
+      0,
+      0
+    ],
+    "histories": [
+      [
+        "First"
+      ],
+      [
+        "First",
+        "OK",
+        "Second"
+      ],
+      [
+        "First",
+        "OK",
+        "AlternateSecond"
+      ]
+    ]
+  }
+}

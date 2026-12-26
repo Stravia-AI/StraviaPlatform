@@ -52,6 +52,8 @@ pub(crate) struct WireContext {
 pub(crate) struct Plan {
     pub context: WireContext,
     pub mode: ThreadMode,
+    admission_id: Option<String>,
+    reset_thread: bool,
     scope: String,
     planned_ms: i64,
     fixed: Hash,
@@ -63,6 +65,8 @@ pub(crate) struct Plan {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ThreadTip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admission_id: Option<String>,
     fixed: String,
     chain: String,
     count: usize,
@@ -260,6 +264,8 @@ impl SessionStore {
             },
             scope: scope.to_owned(),
             mode,
+            admission_id: None,
+            reset_thread: false,
             planned_ms: now_ms,
             fixed,
             input_chain: chain,
@@ -267,6 +273,21 @@ impl SessionStore {
             turn_chain,
             turn_count,
         })
+    }
+
+    /// 同会话回退只继承诊断链。只有本次准入成功写出的 tip 才能在分支内继续使用。
+    pub(crate) fn apply_admission(&self, plan: &mut Plan, id: Option<&str>, rewind: bool) {
+        let id = id.filter(|id| valid_id(id));
+        plan.admission_id = id.map(str::to_owned);
+        plan.reset_thread = rewind
+            && self
+                .sessions
+                .get(&plan.scope)
+                .and_then(|entry| entry.thread_tip_v2.as_ref())
+                .is_some_and(|tip| id.is_none() || tip.admission_id.as_deref() != id);
+        if plan.reset_thread && matches!(plan.mode, ThreadMode::Continue { .. }) {
+            plan.mode = ThreadMode::Create;
+        }
     }
 
     /// Record diagnostic and prompt lineage facts after a successful response.
@@ -310,13 +331,14 @@ impl SessionStore {
             && response_messages[0].get("role").and_then(Value::as_str) == Some("assistant")
         {
             input_count.checked_add(1).map(|count| ThreadTip {
+                admission_id: plan.admission_id.clone(),
                 fixed: hex(fixed),
                 chain: hex(&chain_step(input_chain, &response_messages[0])),
                 count,
                 message_id: response_id.to_owned(),
                 at_ms: now_ms,
             })
-        } else if *mode == ThreadMode::Off && disabled_at.is_none() {
+        } else if *mode == ThreadMode::Off && disabled_at.is_none() && !plan.reset_thread {
             old.as_ref()
                 .filter(|e| e.session_id == context.session_id)
                 .and_then(|e| e.thread_tip_v2.clone())
@@ -896,6 +918,60 @@ mod tests {
                 .get("disabled")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restored_checkpoint_and_fork_follow_captured_diagnostics() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/claude-code-branches.json"))
+                .unwrap();
+        let mut parent = SessionStore::from_bytes(None).unwrap();
+        let mut branch = SessionStore::from_bytes(None).unwrap();
+        let mut checkpoint = Vec::new();
+        for (index, turn) in capture["turns"].as_array().unwrap().iter().enumerate() {
+            let n = index + 1;
+            let child = turn["session"] == 4;
+            let scope = if child { "child" } else { "parent" };
+            // /rewind 由宿主恢复父会话的检查点；子会话有独立的状态副本。
+            if n == 4 {
+                branch = SessionStore::from_bytes(Some(&parent.to_bytes().unwrap())).unwrap();
+            } else if n == 5 {
+                parent = SessionStore::from_bytes(Some(&checkpoint)).unwrap();
+            }
+            let store = if child { &mut branch } else { &mut parent };
+            let mut messages = Vec::new();
+            for prior in turn["signed_and_redacted_replay"].as_array().unwrap() {
+                messages.push(json!({"role":"user","content":format!("turn {prior}")}));
+                messages.push(json!({"role":"assistant","content":format!("reply {prior}")}));
+            }
+            messages.push(json!({"role":"user","content":format!("turn {n}")}));
+            let plan = store
+                .plan(
+                    scope,
+                    scope.into(),
+                    child.then_some(("parent", "parent")),
+                    &json!({"messages":messages}),
+                    n as i64,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                plan.context.previous_message_id,
+                turn["previous"].as_u64().map(|id| format!("msg_{id}"))
+            );
+            store
+                .commit(
+                    &plan,
+                    &[json!({"role":"assistant","content":format!("reply {n}")})],
+                    &format!("msg_{n}"),
+                    None,
+                    n as i64,
+                )
+                .unwrap();
+            if n == 2 {
+                checkpoint = store.to_bytes().unwrap();
+            }
+        }
     }
 
     #[test]

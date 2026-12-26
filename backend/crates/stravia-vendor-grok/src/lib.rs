@@ -1,6 +1,6 @@
 //! Dedicated Grok Build unified Wasm vendor guest.
 //!
-//! Aligns with Grok Build 2.0.15 (`unified` channel):
+//! Aligns with Grok Build 2.0.25 (`unified` channel):
 //! - Authentication: Cursor DeepControl PKCE (`cursor.com/loginDeepControl` +
 //!   `POST api2.cursor.sh/auth/poll`, refresh via `POST api2.cursor.sh/oauth/token`)
 //! - Model discovery: `POST api2.cursor.sh/aiserver.v1.AiService/AvailableModels`
@@ -37,7 +37,8 @@ use stravia_vendor_sdk::{
 pub(crate) const VENDOR_ID: &str = "xai-grok";
 pub(crate) const CHANNEL_ID: &str = "grok";
 pub(crate) const CURSOR_RUN_INFERENCE_PROTOCOL: &str = "cursor-run-inference-v1";
-pub(crate) const GROK_CLIENT_VERSION: &str = "2.0.15";
+pub(crate) const GROK_CLIENT_VERSION: &str = "2.0.25";
+pub(crate) const GROK_TUI_APP: &str = "grok-build-tui";
 pub(crate) const CURSOR_SHELL_CLIENT_VERSION: &str = "cli-2026.08.11";
 pub(crate) const DEFAULT_CURSOR_BASE_URL: &str = "https://api2.cursor.sh";
 pub(crate) const CURSOR_LOGIN_BASE_URL: &str = "https://cursor.com";
@@ -878,33 +879,23 @@ mod tests {
     }
 
     #[test]
-    fn streaming_headers_match_captured_209_order_and_names() {
-        let hdrs = infer::streaming_headers("tok", "a".repeat(64).as_str(), "req-1");
-        let names: Vec<&str> = hdrs.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "authorization",
-                "backend-traceparent",
-                "connect-accept-encoding",
-                "connect-content-encoding",
-                "connect-protocol-version",
-                "content-type",
-                "traceparent",
-                "user-agent",
-                "x-cursor-client-arch",
-                "x-cursor-client-key",
-                "x-cursor-client-os",
-                "x-cursor-client-type",
-                "x-cursor-client-version",
-                "x-cursor-host-app-name",
-                "x-cursor-host-app-version",
-                "x-cursor-streaming",
-                "x-original-request-id",
-                "x-request-id",
-                "cookie",
-            ]
-        );
+    fn streaming_headers_match_unified_tui_captures() {
+        let headers = infer::streaming_headers("tok", &"a".repeat(64), "req-1");
+        for sample in [
+            include_str!("../tests/fixtures/grok-interactive.json"),
+            include_str!("../tests/fixtures/grok-interactive.repeat.json"),
+        ] {
+            let capture: Value = serde_json::from_str(sample).unwrap();
+            let fields = capture["h2"]["headers"].as_array().unwrap();
+            let expected = &fields[4..]; // H2 pseudo-headers belong to the transport.
+            assert_eq!(headers.len(), expected.len());
+            for ((name, value), field) in headers.iter().zip(expected) {
+                assert_eq!(name, &field["name"]);
+                if field["value"] != "<redacted>" && name != "x-cursor-client-version" {
+                    assert_eq!(value, &field["value"], "{name}");
+                }
+            }
+        }
     }
 
     fn decode_requested_model(bytes: &[u8]) -> (String, bool, Vec<proto::ModelParameter>) {

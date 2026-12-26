@@ -518,6 +518,7 @@ impl NativeSession {
                 installation_id.clone().into(),
             );
         }
+        metadata.insert("originator".into(), ORIGINATOR.into());
         metadata.insert("session_id".into(), self.thread_id.clone().into());
         metadata.insert("thread_id".into(), self.thread_id.clone().into());
         metadata.insert("x-codex-window-id".into(), self.window_id.clone().into());
@@ -1095,7 +1096,7 @@ fn retain_control_fields(value: Option<&mut Value>, fields: &[&str]) {
     }
 }
 
-/// Header order follows the official 0.177.3 HTTP capture: core/src/client.rs
+/// Header order follows the official 0.180.0 HTTP capture: core/src/client.rs
 /// request headers, transport headers, then codex-api auth and identity.
 pub(super) fn append_runtime_headers(
     provider: &ProviderSnapshot,
@@ -2448,6 +2449,61 @@ mod tests {
     }
 
     #[test]
+    fn standard_tool_followups_keep_call_ids_and_transport_specific_history() {
+        for (operation, capture) in [
+            (
+                BodyOperation::Http,
+                include_str!("../tests/fixtures/codex-standard-http-turns.json"),
+            ),
+            (
+                BodyOperation::WebSocket,
+                include_str!("../tests/fixtures/codex-standard-ws-turns.json"),
+            ),
+        ] {
+            let capture: Value = serde_json::from_str(capture).unwrap();
+            let session = NativeSession::new(&lite_provider(), operation);
+            let mut checked = 0;
+            for step in capture["turns"].as_array().unwrap().iter().filter(|step| {
+                step["phase"] == "tools" && !step["outputs"].as_array().unwrap().is_empty()
+            }) {
+                let mut request = turn_body();
+                request.as_object_mut().unwrap().remove("instructions");
+                let mut input = Vec::new();
+                if step["encrypted"] == true {
+                    input.push(
+                        json!({"type":"reasoning","encrypted_content":"synthetic","summary":[]}),
+                    );
+                }
+                for id in step["outputs"].as_array().unwrap() {
+                    input.push(json!({"type":"function_call_output","call_id":format!("call_{id}"),"output":"ok"}));
+                }
+                request["input"] = json!(input);
+                if !step["refs"]["previous"].is_null() {
+                    request["previous_response_id"] = "resp_prior".into();
+                }
+                let body = project(&session, request);
+                assert_eq!(body["input"], json!(input));
+                assert_eq!(
+                    body.get("previous_response_id").is_some(),
+                    operation == BodyOperation::WebSocket
+                );
+                assert_eq!(
+                    body["parallel_tool_calls"],
+                    capture["projection"]["parallel_tool_calls"]
+                );
+                assert_eq!(body["include"], capture["projection"]["include"]);
+                assert_eq!(body["client_metadata"]["originator"], ORIGINATOR);
+                assert_eq!(
+                    body["prompt_cache_key"],
+                    body["client_metadata"]["thread_id"]
+                );
+                checked += 1;
+            }
+            assert_eq!(checked, 2);
+        }
+    }
+
+    #[test]
     fn websocket_continuation_sends_only_the_appended_items() {
         let session = NativeSession::new(&lite_provider(), BodyOperation::WebSocket);
         let mut body = turn_body();
@@ -2976,7 +3032,11 @@ mod tests {
         let session = NativeSession::new(&provider, BodyOperation::Http);
         let body = project(
             &session,
-            json!({"model":"gpt-6-astra", "input":[], "client_metadata":{"session_id":"spoofed"}}),
+            json!({"model":"gpt-6-astra", "input":[], "client_metadata":{
+                "session_id":"spoofed", "originator":"spoofed",
+                "ws_request_header_oai_client_session":"spoofed",
+                "x-codex-turn-metadata":"spoofed"
+            }}),
         );
         let mut headers = vec![
             ("session_id".into(), "codec-raw-session".into()),
@@ -2986,7 +3046,7 @@ mod tests {
             ("content-type".into(), "application/json".into()),
         ];
         append_runtime_headers(&provider, &body, &session, &mut headers).unwrap();
-        // Official 0.177.3 HTTP capture order (before http_fields appends accept-encoding/cookie).
+        // Official 0.180.0 HTTP capture order (before http_fields appends accept-encoding/cookie).
         assert_eq!(
             headers
                 .iter()
@@ -3043,11 +3103,11 @@ mod tests {
             format!("{}:0", headers["thread-id"])
         );
         assert_eq!(headers["x-codex-beta-features"], "remote_compaction_v2");
-        assert_eq!(headers["version"], "0.177.3");
+        assert_eq!(headers["version"], "0.180.0");
         assert_eq!(headers["originator"], "codex-tui");
         assert_eq!(
             headers["user-agent"],
-            "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)"
+            "codex-tui/0.180.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.180.0)"
         );
         assert_eq!(headers["x-codex-routing-hint"], "model=gpt-6-astra");
         let turn = turn_metadata(&body["client_metadata"]);
@@ -3061,6 +3121,12 @@ mod tests {
             7
         );
         assert!(turn.get("custom_hint").is_none());
+        assert_eq!(body["client_metadata"]["originator"], headers["originator"]);
+        assert!(
+            body["client_metadata"]
+                .get("ws_request_header_oai_client_session")
+                .is_none()
+        );
         assert!(body["client_metadata"].get("custom_hint").is_none());
 
         // The opening handshake carries its turn snapshot; later frames on the
@@ -3238,6 +3304,19 @@ mod tests {
                 .get_version_num(),
             7
         );
+
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(1));
+        let rotated = project(
+            &NativeSession::new(&provider, BodyOperation::WebSocket),
+            turn_body(),
+        );
+        let mapped = native_uuid("openai-codex:conversation", epoch0_seed);
+        assert_ne!(mapped, epoch0_seed);
+        assert_eq!(rotated["client_metadata"]["session_id"], mapped);
+        assert_eq!(rotated["client_metadata"]["thread_id"], mapped);
+        assert_eq!(rotated["prompt_cache_key"], mapped);
 
         // A -> B -> A 切回（epoch == 2）：client_conversation_id 保持稳定，轮换种子经 native_uuid 映射为规范 UUIDv7。
         let epoch2_seed = "0195c8a0-0000-4000-8000-000000000012";

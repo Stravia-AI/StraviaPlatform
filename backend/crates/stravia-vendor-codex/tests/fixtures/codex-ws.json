@@ -1,6 +1,120 @@
 {
+  "provenance": {
+    "client": "codex",
+    "version": "0.180.0",
+    "mode": "interactive",
+    "operation": "response.create",
+    "prompt_present": true,
+    "authorization_scheme": "Bearer",
+    "account_header_present": true,
+    "captured": "2026-12-26",
+    "model": "gpt-6.3-astra",
+    "network_isolation": "Linux user/mount/network namespaces, loopback only, synthetic local test account, temporary CA, isolated HOME and XDG",
+    "capture_round": 1,
+    "invocation": "TUI PTY, read-only sandbox, analytics disabled, synthetic ALPHA prompt",
+    "transport": "ws",
+    "release_asset_sha256": "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008",
+    "response": "Local mock only; WebSocket warmup and generation",
+    "body": {
+      "body_keys": [
+        "client_metadata",
+        "include",
+        "input",
+        "model",
+        "parallel_tool_calls",
+        "previous_response_id",
+        "prompt_cache_key",
+        "reasoning",
+        "store",
+        "stream",
+        "stream_options",
+        "text",
+        "tool_choice",
+        "type"
+      ],
+      "metadata_keys": [
+        "guardian_credits_requested",
+        "originator",
+        "root_turn_id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "ws_request_header_x_openai_internal_codex_responses_lite",
+        "x-codex-installation-id",
+        "x-codex-turn-metadata",
+        "x-codex-window-id",
+        "x-codex-ws-stream-request-start-ms"
+      ],
+      "turn_keys": [
+        "agent_name",
+        "analytics_enabled",
+        "auto_review_enabled",
+        "context_window_id",
+        "history_initialization",
+        "installation_id",
+        "model",
+        "node_repl_auto_review_required",
+        "node_repl_disabled",
+        "predecessor_response_ids",
+        "reasoning_effort",
+        "request_kind",
+        "root_turn_id",
+        "sampling_request_id",
+        "sandbox",
+        "sandbox_mode",
+        "session_id",
+        "thread_id",
+        "thread_source",
+        "turn_id",
+        "turn_started_at_unix_ms",
+        "turn_trigger",
+        "window_id",
+        "window_number",
+        "workspace_kind"
+      ],
+      "header_turn_keys": [
+        "agent_name",
+        "analytics_enabled",
+        "auto_review_enabled",
+        "context_window_id",
+        "history_initialization",
+        "installation_id",
+        "model",
+        "node_repl_auto_review_required",
+        "node_repl_disabled",
+        "reasoning_effort",
+        "request_kind",
+        "sandbox",
+        "sandbox_mode",
+        "session_id",
+        "thread_id",
+        "thread_source",
+        "turn_id",
+        "window_id",
+        "window_number"
+      ],
+      "originator": "codex-tui",
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
+      "parallel_tool_calls": false,
+      "input_types": [
+        "additional_tools",
+        "message",
+        "message",
+        "message",
+        "message",
+        "message",
+        "message"
+      ]
+    }
+  },
   "clienthello": {
-    "legacy_version": 771,
+    "alpn": [],
+    "certificate_compression": [],
     "cipher_suites": [
       4866,
       4865,
@@ -13,46 +127,99 @@
       52392,
       255
     ],
-    "extensions": [
-      35,
-      13,
-      0,
-      5,
-      45,
-      11,
-      43,
-      51,
-      10,
-      23
+    "ec_point_formats": [
+      0
     ],
     "extension_details": [
       {
-        "type": 35,
-        "length": 0,
-        "decoded": null,
         "body": null,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+        "decoded": null,
+        "length": 0,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 35
       },
       {
-        "type": 13,
-        "length": 28,
+        "body": [
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
         "decoded": {
-          "algorithms": [
-            1283,
-            1027,
-            1539,
-            2055,
-            2054,
-            2053,
-            2052,
-            1537,
-            1281,
-            1025,
-            2308,
-            2309,
-            2310
+          "status_request": true
+        },
+        "length": 5,
+        "payload_omitted": null,
+        "type": 5
+      },
+      {
+        "body": [],
+        "decoded": {
+          "extended_master_secret": true
+        },
+        "length": 0,
+        "payload_omitted": null,
+        "type": 23
+      },
+      {
+        "body": [
+          0,
+          8,
+          17,
+          236,
+          0,
+          29,
+          0,
+          23,
+          0,
+          24
+        ],
+        "decoded": {
+          "groups": [
+            4588,
+            29,
+            23,
+            24
           ]
         },
+        "length": 10,
+        "payload_omitted": null,
+        "type": 10
+      },
+      {
+        "body": [
+          1,
+          0
+        ],
+        "decoded": {
+          "point_formats": [
+            0
+          ]
+        },
+        "length": 2,
+        "payload_omitted": null,
+        "type": 11
+      },
+      {
+        "body": [
+          4,
+          3,
+          4,
+          3,
+          3
+        ],
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
+        "length": 5,
+        "payload_omitted": null,
+        "type": 43
+      },
+      {
         "body": [
           0,
           26,
@@ -83,81 +250,29 @@
           9,
           6
         ],
-        "payload_omitted": null
+        "decoded": {
+          "algorithms": [
+            1283,
+            1027,
+            1539,
+            2055,
+            2054,
+            2053,
+            2052,
+            1537,
+            1281,
+            1025,
+            2308,
+            2309,
+            2310
+          ]
+        },
+        "length": 28,
+        "payload_omitted": null,
+        "type": 13
       },
       {
-        "type": 0,
-        "length": 16,
-        "decoded": {
-          "server_name_present": true
-        },
         "body": null,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
-      },
-      {
-        "type": 5,
-        "length": 5,
-        "decoded": {
-          "status_request": true
-        },
-        "body": [
-          1,
-          0,
-          0,
-          0,
-          0
-        ],
-        "payload_omitted": null
-      },
-      {
-        "type": 45,
-        "length": 2,
-        "decoded": {
-          "psk_key_exchange_modes": [
-            1
-          ]
-        },
-        "body": [
-          1,
-          1
-        ],
-        "payload_omitted": null
-      },
-      {
-        "type": 11,
-        "length": 2,
-        "decoded": {
-          "point_formats": [
-            0
-          ]
-        },
-        "body": [
-          1,
-          0
-        ],
-        "payload_omitted": null
-      },
-      {
-        "type": 43,
-        "length": 5,
-        "decoded": {
-          "versions": [
-            772,
-            771
-          ]
-        },
-        "body": [
-          4,
-          3,
-          4,
-          3,
-          3
-        ],
-        "payload_omitted": null
-      },
-      {
-        "type": 51,
-        "length": 1258,
         "decoded": {
           "groups": [
             4588,
@@ -174,52 +289,67 @@
             }
           ]
         },
-        "body": null,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data"
+        "length": 1258,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 51
       },
       {
-        "type": 10,
-        "length": 10,
+        "body": [
+          1,
+          1
+        ],
         "decoded": {
-          "groups": [
-            4588,
-            29,
-            23,
-            24
+          "psk_key_exchange_modes": [
+            1
           ]
         },
-        "body": [
-          0,
-          8,
-          17,
-          236,
-          0,
-          29,
-          0,
-          23,
-          0,
-          24
-        ],
-        "payload_omitted": null
+        "length": 2,
+        "payload_omitted": null,
+        "type": 45
       },
       {
-        "type": 23,
-        "length": 0,
+        "body": null,
         "decoded": {
-          "extended_master_secret": true
+          "server_name_present": true
         },
-        "body": [],
-        "payload_omitted": null
+        "length": 16,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 0
       }
     ],
-    "supported_groups": [
-      4588,
-      29,
+    "extensions": [
+      35,
+      5,
       23,
-      24
-    ],
-    "ec_point_formats": [
+      10,
+      11,
+      43,
+      13,
+      51,
+      45,
       0
+    ],
+    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,35-5-23-10-11-43-13-51-45-0,4588-29-23-24,0",
+    "ja3_hash": "b87dc9aa3fdff4cb00d0c584f223d454",
+    "ja4": "t13d101000_61a7ad8aa9b6_0d308c48d2a3",
+    "key_share_groups": [
+      4588,
+      29
+    ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 29,
+        "length": 32
+      }
+    ],
+    "legacy_version": 771,
+    "padding_length": null,
+    "psk_modes": [
+      1
     ],
     "signature_algorithms": [
       1283,
@@ -236,39 +366,22 @@
       2309,
       2310
     ],
+    "signature_algorithms_cert": [],
+    "sni_present": true,
+    "supported_groups": [
+      4588,
+      29,
+      23,
+      24
+    ],
     "supported_versions": [
       772,
       771
-    ],
-    "key_share_groups": [
-      4588,
-      29
-    ],
-    "key_shares": [
-      {
-        "group": 4588,
-        "length": 1216
-      },
-      {
-        "group": 29,
-        "length": 32
-      }
-    ],
-    "signature_algorithms_cert": [],
-    "certificate_compression": [],
-    "psk_modes": [
-      1
-    ],
-    "padding_length": null,
-    "sni_present": true,
-    "alpn": [],
-    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,35-13-0-5-45-11-43-51-10-23,4588-29-23-24,0",
-    "ja3_hash": "c123c61ed5899ed3fa22d1cd091a80e3",
-    "ja4": "t13d101000_61a7ad8aa9b6_0d308c48d2a3"
+    ]
   },
   "h1": {
     "method": "GET",
-    "target": "<redacted>",
+    "target": "/backend-api/codex/responses",
     "version": "HTTP/1.1",
     "headers": [
       {
@@ -301,7 +414,7 @@
       },
       {
         "name": "user-agent",
-        "value": "codex-tui/0.177.3 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.177.3)"
+        "value": "codex-tui/0.180.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
       },
       {
         "name": "originator",
@@ -313,7 +426,7 @@
       },
       {
         "name": "version",
-        "value": "0.177.3"
+        "value": "0.180.0"
       },
       {
         "name": "x-codex-exclude-stream-fields",
@@ -349,7 +462,7 @@
       },
       {
         "name": "x-codex-routing-hint",
-        "value": "model=gpt-6.3-astra"
+        "value": "<redacted>"
       },
       {
         "name": "openai-beta",
@@ -360,337 +473,6 @@
         "value": "permessage-deflate; client_max_window_bits"
       }
     ],
-    "raw_head": "GET <redacted> HTTP/1.1\r\nHost: <redacted>\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: <redacted>\r\nchatgpt-account-id: <redacted>\r\nauthorization: <redacted>\r\nuser-agent: codex-tui/0.177.3 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.177.3)\r\noriginator: codex-tui\r\nx-codex-installation-id: <redacted>\r\nversion: 0.177.3\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nx-codex-beta-features: remote_compaction_v2\r\nx-client-request-id: <redacted>\r\nsession-id: <redacted>\r\nthread-id: <redacted>\r\nx-codex-window-id: <redacted>\r\nx-codex-turn-metadata: <redacted>\r\nx-codex-routing-hint: model=gpt-6.3-astra\r\nopenai-beta: responses_websockets=2026-02-06\r\nsec-websocket-extensions: permessage-deflate; client_max_window_bits\r\n\r\n",
-    "normalizations": [
-      {
-        "header_index": 0,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 4,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 5,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 6,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 9,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 14,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 15,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 16,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 17,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      },
-      {
-        "header_index": 18,
-        "reason": "credential, ephemeral endpoint, or per-session value"
-      }
-    ]
-  },
-  "provenance": {
-    "client": "codex",
-    "version": "0.177.3",
-    "mode": "interactive",
-    "capture_round": 1,
-    "os": "linux",
-    "arch": "x86_64",
-    "network_isolation": "Linux user, mount and network namespaces; loopback only; chatgpt.com mapped to 127.0.0.1:443 by namespace-local hosts; host HOME hidden by namespace-local /home tmpfs; host nscd socket hidden; fresh HOME, CODEX_HOME and XDG; empty working directory",
-    "authentication": "Built-in openai provider using synthetic auth.json produced by official 0.177.3 browser OAuth login against namespace-local mock authorize/callback/token endpoints with PKCE verification; no real credentials or online account queried; account header redacted",
-    "invocation": "codex --no-alt-screen --model gpt-6.3-astra --sandbox read-only --ask-for-approval never -c log_dir=\"<isolated-directory>/logs\" -c chatgpt_base_url=\"https://chatgpt.com:443/backend-api\" -c openai_base_url=\"https://chatgpt.com:443/backend-api/codex\" \"Reply OK\"",
-    "pty": "Normal TUI with initial Reply OK prompt; terminal capability queries answered by local PTY driver",
-    "trust": "Local capture CA bind-mounted over system CA bundle inside mount namespace; SSL_CERT_FILE and CODEX_CA_CERTIFICATE unset; TLS verification enabled",
-    "capture_tool": "same-socket loopback TLS server with ClientHello parser matching capture_client/hello.rs",
-    "connection_id": 26,
-    "operation": "response.create",
-    "model": "gpt-6.3-astra",
-    "prompt_present": true,
-    "body_keys": [
-      "client_metadata",
-      "include",
-      "input",
-      "model",
-      "parallel_tool_calls",
-      "previous_response_id",
-      "prompt_cache_key",
-      "reasoning",
-      "store",
-      "stream",
-      "stream_options",
-      "text",
-      "tool_choice",
-      "type"
-    ],
-    "transport": "WebSocket",
-    "warmup": "generate=false response.create answered locally before prompt inference on same socket",
-    "response": "Local mock SSE or WebSocket completed assistant response after each independent user input; no production API called",
-    "authorization_scheme": "Bearer",
-    "account_header_present": true,
-    "release_asset": "codex-x86_64-unknown-linux-musl.tar.gz",
-    "release_asset_sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a",
-    "captured": "2026-12-12",
-    "mock_inference_turns": [
-      {
-        "turn": 1,
-        "model": "gpt-6.3-astra",
-        "contains_first_user_prompt": true,
-        "contains_second_user_prompt": false,
-        "body_keys": [
-          "client_metadata",
-          "include",
-          "input",
-          "model",
-          "parallel_tool_calls",
-          "previous_response_id",
-          "prompt_cache_key",
-          "reasoning",
-          "store",
-          "stream",
-          "stream_options",
-          "text",
-          "tool_choice",
-          "type"
-        ],
-        "stream_options": {
-          "reasoning_summary_delivery": "sequential_cutoff"
-        },
-        "include": [
-          "reasoning.encrypted_content"
-        ],
-        "previous_response_id_present": true,
-        "previous_response_id_matches_mock_warmup": true,
-        "previous_response_id_matches_prior_completion": false,
-        "prompt_cache_key_matches_first": true,
-        "mcp_attribution_present": false,
-        "instructions_present": false,
-        "instruction_prefixes": [
-          {
-            "role": "developer",
-            "prefix": "You are Codex, an agent based on GPT-6. You and the user share a workspace, and your job is to collaborate with them unt"
-          },
-          {
-            "role": "developer",
-            "prefix": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Be"
-          },
-          {
-            "role": "developer",
-            "prefix": "<multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.\n\nAt "
-          },
-          {
-            "role": "developer",
-            "prefix": "<multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-"
-          }
-        ],
-        "reasoning": {
-          "effort": "low",
-          "summary": "auto",
-          "context": "all_turns"
-        },
-        "input_types": [
-          "additional_tools",
-          "message",
-          "message",
-          "message",
-          "message",
-          "message",
-          "message"
-        ],
-        "client_metadata_keys": [
-          "guardian_credits_requested",
-          "root_turn_id",
-          "session_id",
-          "thread_id",
-          "turn_id",
-          "ws_request_header_x_openai_internal_codex_responses_lite",
-          "x-codex-installation-id",
-          "x-codex-turn-metadata",
-          "x-codex-window-id",
-          "x-codex-ws-stream-request-start-ms"
-        ],
-        "header_names": [
-          "Host",
-          "Connection",
-          "Upgrade",
-          "Sec-WebSocket-Version",
-          "Sec-WebSocket-Key",
-          "chatgpt-account-id",
-          "authorization",
-          "user-agent",
-          "originator",
-          "x-codex-installation-id",
-          "version",
-          "x-codex-exclude-stream-fields",
-          "x-codex-exclude",
-          "x-codex-beta-features",
-          "x-client-request-id",
-          "session-id",
-          "thread-id",
-          "x-codex-window-id",
-          "x-codex-turn-metadata",
-          "x-codex-routing-hint",
-          "openai-beta",
-          "sec-websocket-extensions"
-        ],
-        "connection_id": 26
-      },
-      {
-        "turn": 2,
-        "model": "gpt-6.3-astra",
-        "contains_first_user_prompt": false,
-        "contains_second_user_prompt": true,
-        "body_keys": [
-          "client_metadata",
-          "include",
-          "input",
-          "model",
-          "parallel_tool_calls",
-          "previous_response_id",
-          "prompt_cache_key",
-          "reasoning",
-          "store",
-          "stream",
-          "stream_options",
-          "text",
-          "tool_choice",
-          "type"
-        ],
-        "stream_options": {
-          "reasoning_summary_delivery": "sequential_cutoff"
-        },
-        "include": [
-          "reasoning.encrypted_content"
-        ],
-        "previous_response_id_present": true,
-        "previous_response_id_matches_mock_warmup": false,
-        "previous_response_id_matches_prior_completion": true,
-        "prompt_cache_key_matches_first": true,
-        "mcp_attribution_present": false,
-        "instructions_present": false,
-        "instruction_prefixes": [],
-        "reasoning": {
-          "effort": "low",
-          "summary": "auto",
-          "context": "all_turns"
-        },
-        "input_types": [
-          "message"
-        ],
-        "client_metadata_keys": [
-          "guardian_credits_requested",
-          "root_turn_id",
-          "session_id",
-          "thread_id",
-          "turn_id",
-          "ws_request_header_x_openai_internal_codex_responses_lite",
-          "x-codex-installation-id",
-          "x-codex-turn-metadata",
-          "x-codex-window-id",
-          "x-codex-ws-stream-request-start-ms"
-        ],
-        "header_names": [
-          "Host",
-          "Connection",
-          "Upgrade",
-          "Sec-WebSocket-Version",
-          "Sec-WebSocket-Key",
-          "chatgpt-account-id",
-          "authorization",
-          "user-agent",
-          "originator",
-          "x-codex-installation-id",
-          "version",
-          "x-codex-exclude-stream-fields",
-          "x-codex-exclude",
-          "x-codex-beta-features",
-          "x-client-request-id",
-          "session-id",
-          "thread-id",
-          "x-codex-window-id",
-          "x-codex-turn-metadata",
-          "x-codex-routing-hint",
-          "openai-beta",
-          "sec-websocket-extensions"
-        ],
-        "connection_id": 26
-      }
-    ],
-    "mock_warmups": [
-      {
-        "model": "gpt-6.3-astra",
-        "body_keys": [
-          "client_metadata",
-          "generate",
-          "include",
-          "input",
-          "model",
-          "parallel_tool_calls",
-          "prompt_cache_key",
-          "reasoning",
-          "store",
-          "stream",
-          "stream_options",
-          "text",
-          "tool_choice",
-          "type"
-        ],
-        "connection_id": 26
-      },
-      {
-        "model": "gpt-5.6-luna",
-        "body_keys": [
-          "client_metadata",
-          "generate",
-          "include",
-          "input",
-          "model",
-          "parallel_tool_calls",
-          "prompt_cache_key",
-          "reasoning",
-          "store",
-          "stream",
-          "text",
-          "tool_choice",
-          "type"
-        ],
-        "connection_id": 30
-      }
-    ],
-    "mock_auxiliary_requests": [
-      {
-        "model": "gpt-5.6-luna",
-        "body_keys": [
-          "client_metadata",
-          "include",
-          "input",
-          "model",
-          "parallel_tool_calls",
-          "prompt_cache_key",
-          "reasoning",
-          "store",
-          "stream",
-          "text",
-          "tool_choice",
-          "type"
-        ],
-        "connection_id": 30
-      }
-    ],
-    "second_user_input_after_first_completion": true
+    "raw_head": "GET /backend-api/codex/responses HTTP/1.1\r\nHost: <redacted>\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: <redacted>\r\nchatgpt-account-id: <redacted>\r\nauthorization: <redacted>\r\nuser-agent: codex-tui/0.180.0 (NixOS 26.5.0; x86_64) xterm-256color (codex-tui; 0.180.0)\r\noriginator: codex-tui\r\nx-codex-installation-id: <redacted>\r\nversion: 0.180.0\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nx-codex-beta-features: remote_compaction_v2\r\nx-client-request-id: <redacted>\r\nsession-id: <redacted>\r\nthread-id: <redacted>\r\nx-codex-window-id: <redacted>\r\nx-codex-turn-metadata: <redacted>\r\nx-codex-routing-hint: <redacted>\r\nopenai-beta: responses_websockets=2026-02-06\r\nsec-websocket-extensions: permessage-deflate; client_max_window_bits\r\n\r\n"
   }
 }

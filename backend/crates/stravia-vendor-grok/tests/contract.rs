@@ -131,7 +131,36 @@ impl HostServices for GrokMock {
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         assert_eq!(request.method, "POST");
         let path = request.url.strip_prefix("https://api2.cursor.sh").unwrap();
-        if path != "/auth/poll" {
+        let header = |name: &str| std::str::from_utf8(request.headers.get(name).unwrap()).unwrap();
+        if path == "/auth/poll" {
+            assert_eq!(header("user-agent"), "grok-shell/2.0.25 (linux; x86_64)");
+        } else {
+            assert_eq!(header("x-cursor-host-app-name"), "grok-build-tui");
+            if path.ends_with("/AvailableModels") {
+                assert_eq!(header("x-cursor-client-version"), "cli-2026.08.11");
+                assert_eq!(
+                    header("user-agent"),
+                    "grok-pager/2.0.25 grok-shell/2.0.25 (linux; x86_64)"
+                );
+            } else {
+                assert_eq!(header("user-agent"), "connect-es/1.6.1");
+                assert_eq!(header("x-cursor-host-app-version"), "2.0.25");
+                assert_eq!(header("x-cursor-client-app"), "cli");
+                assert_eq!(header("x-cursor-app-domain"), "agent");
+                let streaming = path.ends_with("/RunInferenceSSE");
+                assert_eq!(
+                    request.headers.get("x-cursor-streaming").is_some(),
+                    streaming
+                );
+                assert_eq!(
+                    header("content-type"),
+                    if streaming {
+                        "application/connect+proto"
+                    } else {
+                        "application/proto"
+                    }
+                );
+            }
             assert_eq!(
                 request.headers.get("authorization").unwrap(),
                 b"Bearer mock-access"
@@ -344,15 +373,18 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
     });
     let mut history = Vec::new();
     let mut parent = None;
-    for (prompt, answer, fork) in [
-        ("first-turn", "first-answer", false),
-        ("second-turn", "second-answer", false),
-        ("child-turn", "child-answer", true),
-        ("parent-turn", "parent-answer", false),
-        ("independent-turn", "independent-answer", false),
-    ] {
+    let captures: Vec<Value> = serde_json::from_str(include_str!("fixtures/grok-branches.json"))?;
+    assert_eq!(captures.len(), 5);
+    for turn in ["root", "resume", "fork", "return", "rewind", "independent"] {
+        let prompt = format!("turn-{turn}");
+        let answer = format!("answer-{turn}");
+        let fork = turn == "fork";
         let mut profile = provider.clone();
-        let independent = prompt == "independent-turn";
+        let independent = turn == "independent";
+        if turn == "rewind" {
+            // 宿主撤回最近一问一答；插件不应从上次请求补回已撤销的历史。
+            history.truncate(history.len() - 2);
+        }
         if independent {
             history.clear();
         }
@@ -382,13 +414,13 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
                 Some("opaque-cipher".into()),
             ));
         }
-        items.push(message(Role::User, prompt));
+        items.push(message(Role::User, &prompt));
         let mut request = AiRequest::new("grok-4.6", items);
         request.reasoning.target_control = Some(TargetThinkingControl::Effort {
             value: "high".into(),
         });
         request.parameters.session.forked_from_id = Some("untrusted-source".into());
-        *host.answer.lock() = answer.into();
+        *host.answer.lock() = answer.clone();
         let result = execute(OperationInput::Infer {
             provider: profile,
             request,
@@ -407,7 +439,7 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
         assert!(
             deltas
                 .iter()
-                .any(|d| matches!(d, AiStreamDelta::TextDelta(s) if s == answer))
+                .any(|d| matches!(d, AiStreamDelta::TextDelta(s) if s == &answer))
         );
         assert!(
             matches!(deltas.last(), Some(AiStreamDelta::Done { stop_reason }) if stop_reason == "stop")
@@ -432,19 +464,37 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
         assert_eq!(field(effort, 2), Some("high".as_bytes()));
         let invoke = field(field(&appends[1], 4).unwrap(), 2).unwrap();
         let body = String::from_utf8_lossy(field(invoke, 2).unwrap());
-        assert!(body.contains(prompt));
-        assert_eq!(body.contains("first-answer"), !history.is_empty());
-        assert_eq!(body.contains("second-answer"), history.len() == 4);
-        assert_eq!(body.contains("child-turn"), fork);
-        assert!(!body.contains("child-answer"));
+        assert!(body.contains(&prompt));
+        if !independent {
+            let capture = captures.iter().find(|row| row["turn"] == turn).unwrap();
+            assert_eq!(current == root, capture["conversation"] == "parent");
+            assert_eq!(
+                field(run, 28).is_some(),
+                capture["prompt_cache_key"] == "parent"
+            );
+            assert_eq!(mode, capture["turn_agent_mode"]);
+            let expected = capture["history"].as_array().unwrap();
+            for row in &captures {
+                for prefix in ["turn", "answer"] {
+                    let marker = format!("{prefix}-{}", row["turn"].as_str().unwrap());
+                    assert_eq!(
+                        body.contains(&marker),
+                        expected.contains(&json!(marker)),
+                        "{turn}: {marker}"
+                    );
+                }
+            }
+        } else {
+            assert!(!body.contains("answer-root"));
+        }
         assert_eq!(
             body.matches("public summary\npublic detail").count(),
             usize::from(fork)
         );
         assert!(!body.contains("opaque-cipher"));
         if !fork {
-            history.push(message(Role::User, prompt));
-            history.push(message(Role::Assistant, answer));
+            history.push(message(Role::User, &prompt));
+            history.push(message(Role::Assistant, &answer));
         }
     }
     Ok(())

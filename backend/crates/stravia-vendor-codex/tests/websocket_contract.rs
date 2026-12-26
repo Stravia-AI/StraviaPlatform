@@ -741,7 +741,8 @@ async fn http_case(case: &'static str) {
             header("x-codex-turn-metadata"),
             body["client_metadata"]["x-codex-turn-metadata"].as_str()
         );
-        assert_eq!(header("version"), Some("0.177.3"));
+        assert_eq!(header("version"), Some("0.180.0"));
+        assert_eq!(body["client_metadata"]["originator"], "codex-tui");
         assert_eq!(header("originator"), Some("codex-tui"));
         assert_eq!(
             header("x-codex-beta-features"),
@@ -2429,8 +2430,8 @@ impl HostServices for MockServices {
                 assert_eq!(supplied, challenge);
                 serde_json::json!({"access_token":mock_access_token(), "expires_in":3600})
             }
-            ("GET", "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3") => {
-                assert_eq!(request.headers.get("version"), Some(&b"0.177.3"[..]));
+            ("GET", "https://chatgpt.com/backend-api/codex/models?client_version=0.180.0") => {
+                assert_eq!(request.headers.get("version"), Some(&b"0.180.0"[..]));
                 assert_eq!(
                     request.headers.get("chatgpt-account-id"),
                     Some(MOCK_ACCOUNT.as_bytes())

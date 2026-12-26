@@ -1,16 +1,14 @@
 {
   "provenance": {
     "client": "devin",
-    "client_version": "3000.15.14 (cfa79668e1a5)",
+    "client_version": "3000.18.13 (ff4183aacc5a)",
     "mode": "interactive",
-    "invocation": "devin; PTY trust Enter, local capture only + Enter",
-    "operation": "Foreground POST /exa.api_server_pb.ApiServerService/GetChatMessage (cold): 25 offered tools; Connect+proto gzip envelope (proto >= 8192 bytes) over HTTP/2.",
-    "environment": "fresh HOME and placeholder credentials.toml; user/mount/network namespaces; local CA; loopback only; nscd hidden; h2 selected, no TLS tickets",
-    "connection_id": 3,
+    "operation": "GetChatMessage",
+    "environment": "isolated HOME/XDG, loopback H2 mock with temporary CA and synthetic credentials",
+    "connection_id": 6,
     "stream_id": 11,
     "tls_session_reused": false,
-    "normalization": "ClientHello decoder omits random/session/keyshare/SNI/PSK payloads; authorization, :authority and sentry-trace replaced; body summarized without prompt or system text. Content-Length preserved.",
-    "limitations": "Local server supplies model catalog and Connect-RPC responses; no production service."
+    "normalization": "Only static headers and structural protobuf metadata; TLS identifiers, secrets and key material omitted."
   },
   "clienthello": {
     "alpn": [
@@ -34,6 +32,43 @@
     ],
     "extension_details": [
       {
+        "body": null,
+        "decoded": {
+          "groups": [
+            4588,
+            29
+          ]
+        },
+        "length": 1258,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 51
+      },
+      {
+        "body": [
+          0,
+          8,
+          17,
+          236,
+          0,
+          29,
+          0,
+          23,
+          0,
+          24
+        ],
+        "decoded": {
+          "groups": [
+            4588,
+            29,
+            23,
+            24
+          ]
+        },
+        "length": 10,
+        "payload_omitted": null,
+        "type": 10
+      },
+      {
         "body": [],
         "decoded": {
           "extended_master_secret": true
@@ -41,32 +76,6 @@
         "length": 0,
         "payload_omitted": null,
         "type": 23
-      },
-      {
-        "body": null,
-        "decoded": {
-          "groups": [
-            29
-          ]
-        },
-        "length": 38,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 51
-      },
-      {
-        "body": [
-          1,
-          0,
-          0,
-          0,
-          0
-        ],
-        "decoded": {
-          "status_request": true
-        },
-        "length": 5,
-        "payload_omitted": null,
-        "type": 5
       },
       {
         "body": [
@@ -85,13 +94,6 @@
         "length": 5,
         "payload_omitted": null,
         "type": 43
-      },
-      {
-        "body": null,
-        "decoded": null,
-        "length": 0,
-        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
-        "type": 35
       },
       {
         "body": [
@@ -164,6 +166,13 @@
         "type": 16
       },
       {
+        "body": null,
+        "decoded": null,
+        "length": 0,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 35
+      },
+      {
         "body": [
           1,
           0
@@ -178,38 +187,28 @@
         "type": 11
       },
       {
+        "body": [
+          1,
+          0,
+          0,
+          0,
+          0
+        ],
+        "decoded": {
+          "status_request": true
+        },
+        "length": 5,
+        "payload_omitted": null,
+        "type": 5
+      },
+      {
         "body": null,
         "decoded": {
           "server_name_present": true
         },
-        "length": 14,
+        "length": 23,
         "payload_omitted": "extension payload may contain sensitive or unrecognized data",
         "type": 0
-      },
-      {
-        "body": [
-          0,
-          8,
-          0,
-          29,
-          0,
-          23,
-          0,
-          24,
-          17,
-          236
-        ],
-        "decoded": {
-          "groups": [
-            29,
-            23,
-            24,
-            4588
-          ]
-        },
-        "length": 10,
-        "payload_omitted": null,
-        "type": 10
       },
       {
         "body": [
@@ -227,21 +226,22 @@
       }
     ],
     "extensions": [
-      23,
       51,
-      5,
+      10,
+      23,
       43,
-      35,
       13,
       16,
+      35,
       11,
+      5,
       0,
-      10,
       45
     ],
-    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,23-51-5-43-35-13-16-11-0-10-45,29-23-24-4588,0",
+    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,51-10-23-43-13-16-35-11-5-0-45,4588-29-23-24,0",
     "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
     "key_share_groups": [
+      4588,
       29
     ],
     "legacy_version": 771,
@@ -258,10 +258,10 @@
       1025
     ],
     "supported_groups": [
+      4588,
       29,
       23,
-      24,
-      4588
+      24
     ],
     "supported_versions": [
       772,
@@ -280,7 +280,7 @@
       },
       {
         "name": ":authority",
-        "value": "<loopback-host>"
+        "value": "<redacted>"
       },
       {
         "name": ":path",
@@ -288,11 +288,11 @@
       },
       {
         "name": "authorization",
-        "value": "Basic <placeholder>-<placeholder>"
+        "value": "<redacted>"
       },
       {
         "name": "sentry-trace",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "connect-content-encoding",
@@ -355,25 +355,19 @@
         "type": 1,
         "flags": 4,
         "stream_id": 1,
-        "length": 183
+        "length": 124
       },
       {
         "type": 1,
         "flags": 4,
         "stream_id": 3,
-        "length": 130
+        "length": 81
       },
       {
         "type": 0,
         "flags": 1,
         "stream_id": 1,
-        "length": 558
-      },
-      {
-        "type": 0,
-        "flags": 1,
-        "stream_id": 3,
-        "length": 570
+        "length": 353
       },
       {
         "type": 4,
@@ -385,43 +379,49 @@
         "type": 1,
         "flags": 4,
         "stream_id": 5,
-        "length": 130
-      },
-      {
-        "type": 1,
-        "flags": 4,
-        "stream_id": 7,
-        "length": 130
+        "length": 81
       },
       {
         "type": 0,
         "flags": 1,
-        "stream_id": 7,
-        "length": 570
+        "stream_id": 3,
+        "length": 459
       },
       {
         "type": 0,
         "flags": 1,
         "stream_id": 5,
-        "length": 570
+        "length": 447
+      },
+      {
+        "type": 1,
+        "flags": 4,
+        "stream_id": 7,
+        "length": 81
       },
       {
         "type": 1,
         "flags": 4,
         "stream_id": 9,
-        "length": 130
+        "length": 81
+      },
+      {
+        "type": 0,
+        "flags": 1,
+        "stream_id": 7,
+        "length": 459
       },
       {
         "type": 0,
         "flags": 1,
         "stream_id": 9,
-        "length": 570
+        "length": 459
       },
       {
         "type": 1,
         "flags": 4,
         "stream_id": 11,
-        "length": 215
+        "length": 166
       },
       {
         "type": 0,
@@ -433,17 +433,11 @@
         "type": 0,
         "flags": 1,
         "stream_id": 11,
-        "length": 3619
+        "length": 3439
       }
     ]
   },
   "body_pattern": {
-    "wire": "connect+proto",
-    "content_type": "application/connect+proto",
-    "envelope_flag": 1,
-    "envelope_length_matches": true,
-    "body_len": 20003,
-    "decompressed_len": 53944,
     "top_level_field_numbers": [
       1,
       2,
@@ -477,6 +471,7 @@
       10,
       10,
       10,
+      10,
       15,
       16,
       20,
@@ -484,18 +479,45 @@
       22,
       28
     ],
-    "tool_definition_count": 25,
-    "message_record_count": 3,
     "client_metadata": {
       "field_1": "devin-cli",
-      "field_2": "3000.15.14",
-      "field_3": "<placeholder>",
+      "field_2": "3000.18.13",
       "field_4": "en",
       "field_5": "linux",
-      "field_7": "3000.15.14",
+      "field_7": "3000.18.13",
       "field_12": "chisel",
       "field_28": "chisel",
-      "field_31_hex_length": 450
-    }
+      "field_31_hex_length": 376
+    },
+    "wire": "connect+proto",
+    "content_type": "application/connect+proto",
+    "envelope_flag": 1,
+    "envelope_length_matches": true,
+    "body_len": 19823,
+    "decompressed_len": 53763,
+    "tool_definition_count": 26,
+    "message_record_count": 3,
+    "step_index": 0,
+    "trajectory_group": 0,
+    "cascade_group": 1,
+    "message_fields": [
+      [
+        1,
+        2,
+        3
+      ],
+      [
+        1,
+        2,
+        3,
+        8
+      ],
+      [
+        1,
+        2,
+        3
+      ]
+    ],
+    "tool_result_matches": false
   }
 }

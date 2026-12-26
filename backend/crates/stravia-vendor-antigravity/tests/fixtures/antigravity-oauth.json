@@ -1,23 +1,9 @@
 {
-  "provenance": {
-    "client": "official Antigravity CLI",
-    "version": "1.6.1",
-    "os": "linux",
-    "arch": "amd64",
-    "mode": "login",
-    "run": "run1",
-    "captured_at": "2026-12-20T12:16:15.086924+00:00",
-    "invocation": "agy login --no-browser",
-    "capture": "独立网络命名空间、空 HOME/XDG 和工作区；仅 loopback，临时 CA，合成账号及响应。ClientHello 和 HTTP 首部来自同一连接。",
-    "operation": "authorization_code",
-    "status": 200,
-    "normalization": "不保留 TLS 随机数、密钥材料、ECH GREASE 值、凭据、标识符、正文或动态长度。",
-    "limitations": "scope 和阶段 UA 汇总本轮 consumer 登录、项目接入与 models；不包含 Business 授权。"
-  },
   "clienthello": {
     "alpn": [
       "http/1.1"
     ],
+    "certificate_compression": [],
     "cipher_suites": [
       49195,
       49199,
@@ -289,6 +275,8 @@
       }
     ],
     "legacy_version": 771,
+    "padding_length": null,
+    "psk_modes": [],
     "signature_algorithms": [
       2308,
       2309,
@@ -346,7 +334,18 @@
         "value": "gzip"
       }
     ],
-    "raw_head": "POST /token HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: <redacted>\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept-Encoding: gzip\r\n\r\n"
+    "raw_head": "POST /token HTTP/1.1\r\nHost: <redacted>\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: <redacted>\r\nContent-Type: application/x-www-form-urlencoded\r\nAccept-Encoding: gzip\r\n\r\n\r\n"
+  },
+  "provenance": {
+    "client": "Antigravity CLI",
+    "version": "1.6.4",
+    "os": "linux",
+    "arch": "x86_64",
+    "mode": "login --no-browser",
+    "captured_at": "2026-12-26T05:00:55.623320+00:00",
+    "capture_round": 1,
+    "capture": "Isolated HOME/XDG and network namespace, loopback TLS mock, synthetic inputs and responses. Same connection ClientHello and redacted HTTP/1.1 head.",
+    "path": "/token"
   },
   "body_pattern": {
     "authorization_scope": "https://www.googleapis.com/auth/flexible-api",
@@ -354,7 +353,7 @@
     "profile_scope": "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
     "consumer_scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs https://www.googleapis.com/auth/aicode",
     "profile_path": "/oauth2/v2/userinfo",
-    "login_user_agent": "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266)",
-    "inventory_user_agent": "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266; auth_method=consumer)"
+    "login_user_agent": "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885)",
+    "inventory_user_agent": "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
   }
 }

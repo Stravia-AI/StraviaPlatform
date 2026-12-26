@@ -44,7 +44,7 @@ pub(crate) fn apply(
     let b3 = format!("{trace_id}-{span_id}-1-{parent_span_id}");
     let traceparent = format!("00-{trace_id}-{span_id}-01");
 
-    // 顺序与官方 OpenCode 2.4.2（Bun 1.4.4 Fetch）两次独立抓包的线上头序一致。
+    // 顺序与官方 OpenCode 2.6.7（Bun 1.4.4 Fetch）两次独立抓包的线上头序一致。
     crate::set_header(headers, "User-Agent", crate::CLIENT_USER_AGENT.to_owned());
     crate::set_header(headers, "b3", b3);
     crate::set_header(headers, "traceparent", traceparent);
@@ -476,6 +476,14 @@ mod tests {
         );
         let first_a = extract(&provider);
         assert_eq!(first_a, legacy);
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), serde_json::json!(1));
+        let fork = extract(&provider);
+        assert_ne!(fork.0, legacy.0);
+        assert_ne!(fork.1, legacy.1);
+        assert!(fork.0.starts_with("ses_"));
+        assert_eq!(fork, extract(&provider));
 
         // A -> B -> A 切回 (epoch == 2)：client_conversation_id 不变，经原 encode_id / project_id_for_uuid 轮换。
         let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000052";

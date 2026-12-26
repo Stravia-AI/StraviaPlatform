@@ -16,8 +16,8 @@ use stravia_vendor_sdk::{
 
 use crate::proto::ModelParameter;
 use crate::{
-    CURSOR_SHELL_CLIENT_VERSION, MAX_JSON_BODY, access_token, api_base_url, grok_shell_user_agent,
-    net_fields, shell_net_options,
+    CURSOR_SHELL_CLIENT_VERSION, GROK_CLIENT_VERSION, GROK_TUI_APP, MAX_JSON_BODY, access_token,
+    api_base_url, grok_shell_user_agent, net_fields, shell_net_options,
 };
 
 /// Parameter IDs used by Grok Build / Cursor for reasoning effort tiers
@@ -509,12 +509,15 @@ pub(crate) fn available_models_request(
             "x-cursor-client-version".into(),
             CURSOR_SHELL_CLIENT_VERSION.into(),
         ),
-        (
-            "x-cursor-host-app-name".into(),
-            "grok-build-headless".into(),
-        ),
+        ("x-cursor-host-app-name".into(), GROK_TUI_APP.into()),
         ("accept".into(), "*/*".into()),
-        ("user-agent".into(), grok_shell_user_agent()),
+        (
+            "user-agent".into(),
+            format!(
+                "grok-pager/{GROK_CLIENT_VERSION} {}",
+                grok_shell_user_agent()
+            ),
+        ),
         ("accept-encoding".into(), "gzip, br, zstd, deflate".into()),
     ];
     let body = br#"{"useModelParameters":true,"doNotUseMarkdown":true}"#.to_vec();

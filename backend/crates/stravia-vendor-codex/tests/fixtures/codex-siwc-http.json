@@ -1,0 +1,731 @@
+{
+  "provenance": {
+    "client": "codex",
+    "version": "0.180.0",
+    "mode": "app-server with openai_base_url override; not a SIWC login",
+    "operation": "responses",
+    "prompt_present": true,
+    "authorization_scheme": "Bearer",
+    "account_header_present": true,
+    "captured": "2026-12-26",
+    "model": "gpt-6.3-astra",
+    "network_isolation": "Linux user/mount/network namespaces, loopback only, synthetic app-server account, local CA and mock responses",
+    "body": {
+      "body_keys": [
+        "client_metadata",
+        "include",
+        "input",
+        "model",
+        "parallel_tool_calls",
+        "prompt_cache_key",
+        "reasoning",
+        "store",
+        "stream",
+        "text",
+        "tool_choice",
+        "tools"
+      ],
+      "metadata_keys": [
+        "guardian_credits_requested",
+        "originator",
+        "root_turn_id",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "x-codex-installation-id",
+        "x-codex-turn-metadata",
+        "x-codex-window-id"
+      ],
+      "header_turn_keys": [
+        "agent_name",
+        "analytics_enabled",
+        "auto_review_enabled",
+        "context_window_id",
+        "history_initialization",
+        "installation_id",
+        "model",
+        "node_repl_auto_review_required",
+        "node_repl_disabled",
+        "reasoning_effort",
+        "request_kind",
+        "root_turn_id",
+        "sandbox",
+        "sandbox_mode",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "turn_started_at_unix_ms",
+        "window_id",
+        "window_number"
+      ],
+      "turn_keys": [
+        "agent_name",
+        "analytics_enabled",
+        "auto_review_enabled",
+        "context_window_id",
+        "history_initialization",
+        "installation_id",
+        "model",
+        "node_repl_auto_review_required",
+        "node_repl_disabled",
+        "predecessor_response_ids",
+        "reasoning_effort",
+        "request_kind",
+        "root_turn_id",
+        "sampling_request_id",
+        "sandbox",
+        "sandbox_mode",
+        "session_id",
+        "thread_id",
+        "turn_id",
+        "turn_started_at_unix_ms",
+        "window_id",
+        "window_number"
+      ],
+      "tool_names": [
+        "exec",
+        "wait",
+        "request_user_input_async",
+        "send_message_to_user_async",
+        "clock",
+        "list_agent_models",
+        "collaboration",
+        "web_search"
+      ],
+      "parallel_tool_calls": true,
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "originator": "mock-client",
+      "sampling_version": 4
+    }
+  },
+  "clienthello": {
+    "alpn": [],
+    "certificate_compression": [],
+    "cipher_suites": [
+      4866,
+      4867,
+      4865,
+      49196,
+      49200,
+      159,
+      52393,
+      52392,
+      52394,
+      49195,
+      49199,
+      158,
+      49188,
+      49192,
+      107,
+      49187,
+      49191,
+      103,
+      49162,
+      49172,
+      57,
+      49161,
+      49171,
+      51,
+      157,
+      156,
+      61,
+      60,
+      53,
+      47
+    ],
+    "ec_point_formats": [
+      0
+    ],
+    "extension_details": [
+      {
+        "body": [
+          0
+        ],
+        "decoded": {
+          "renegotiation_info": true
+        },
+        "length": 1,
+        "payload_omitted": null,
+        "type": 65281
+      },
+      {
+        "body": null,
+        "decoded": {
+          "server_name_present": true
+        },
+        "length": 19,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 0
+      },
+      {
+        "body": [
+          1,
+          0
+        ],
+        "decoded": {
+          "point_formats": [
+            0
+          ]
+        },
+        "length": 2,
+        "payload_omitted": null,
+        "type": 11
+      },
+      {
+        "body": [
+          0,
+          16,
+          17,
+          236,
+          0,
+          29,
+          0,
+          23,
+          0,
+          30,
+          0,
+          24,
+          0,
+          25,
+          1,
+          0,
+          1,
+          1
+        ],
+        "decoded": {
+          "groups": [
+            4588,
+            29,
+            23,
+            30,
+            24,
+            25,
+            256,
+            257
+          ]
+        },
+        "length": 18,
+        "payload_omitted": null,
+        "type": 10
+      },
+      {
+        "body": null,
+        "decoded": null,
+        "length": 0,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 35
+      },
+      {
+        "body": [],
+        "decoded": {
+          "encrypt_then_mac": true
+        },
+        "length": 0,
+        "payload_omitted": null,
+        "type": 22
+      },
+      {
+        "body": [],
+        "decoded": {
+          "extended_master_secret": true
+        },
+        "length": 0,
+        "payload_omitted": null,
+        "type": 23
+      },
+      {
+        "body": [
+          0,
+          52,
+          9,
+          5,
+          9,
+          6,
+          9,
+          4,
+          4,
+          3,
+          5,
+          3,
+          6,
+          3,
+          8,
+          7,
+          8,
+          8,
+          8,
+          26,
+          8,
+          27,
+          8,
+          28,
+          8,
+          9,
+          8,
+          10,
+          8,
+          11,
+          8,
+          4,
+          8,
+          5,
+          8,
+          6,
+          4,
+          1,
+          5,
+          1,
+          6,
+          1,
+          3,
+          3,
+          3,
+          1,
+          3,
+          2,
+          4,
+          2,
+          5,
+          2,
+          6,
+          2
+        ],
+        "decoded": {
+          "algorithms": [
+            2309,
+            2310,
+            2308,
+            1027,
+            1283,
+            1539,
+            2055,
+            2056,
+            2074,
+            2075,
+            2076,
+            2057,
+            2058,
+            2059,
+            2052,
+            2053,
+            2054,
+            1025,
+            1281,
+            1537,
+            771,
+            769,
+            770,
+            1026,
+            1282,
+            1538
+          ]
+        },
+        "length": 54,
+        "payload_omitted": null,
+        "type": 13
+      },
+      {
+        "body": [
+          4,
+          3,
+          4,
+          3,
+          3
+        ],
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
+        "length": 5,
+        "payload_omitted": null,
+        "type": 43
+      },
+      {
+        "body": [
+          1,
+          1
+        ],
+        "decoded": {
+          "psk_key_exchange_modes": [
+            1
+          ]
+        },
+        "length": 2,
+        "payload_omitted": null,
+        "type": 45
+      },
+      {
+        "body": null,
+        "decoded": {
+          "groups": [
+            4588,
+            29
+          ],
+          "shares": [
+            {
+              "group": 4588,
+              "length": 1216
+            },
+            {
+              "group": 29,
+              "length": 32
+            }
+          ]
+        },
+        "length": 1258,
+        "payload_omitted": "extension payload may contain sensitive or unrecognized data",
+        "type": 51
+      }
+    ],
+    "extensions": [
+      65281,
+      0,
+      11,
+      10,
+      35,
+      22,
+      23,
+      13,
+      43,
+      45,
+      51
+    ],
+    "ja3": "771,4866-4867-4865-49196-49200-159-52393-52392-52394-49195-49199-158-49188-49192-107-49187-49191-103-49162-49172-57-49161-49171-51-157-156-61-60-53-47,65281-0-11-10-35-22-23-13-43-45-51,4588-29-23-30-24-25-256-257,0",
+    "ja3_hash": "0b85eb0d4981e69064e40753e4f0ac5f",
+    "ja4": "t13d301100_1d37bd780c83_8e6e362c5eac",
+    "key_share_groups": [
+      4588,
+      29
+    ],
+    "key_shares": [
+      {
+        "group": 4588,
+        "length": 1216
+      },
+      {
+        "group": 29,
+        "length": 32
+      }
+    ],
+    "legacy_version": 771,
+    "padding_length": null,
+    "psk_modes": [
+      1
+    ],
+    "signature_algorithms": [
+      2309,
+      2310,
+      2308,
+      1027,
+      1283,
+      1539,
+      2055,
+      2056,
+      2074,
+      2075,
+      2076,
+      2057,
+      2058,
+      2059,
+      2052,
+      2053,
+      2054,
+      1025,
+      1281,
+      1537,
+      771,
+      769,
+      770,
+      1026,
+      1282,
+      1538
+    ],
+    "signature_algorithms_cert": [],
+    "sni_present": true,
+    "supported_groups": [
+      4588,
+      29,
+      23,
+      30,
+      24,
+      25,
+      256,
+      257
+    ],
+    "supported_versions": [
+      772,
+      771
+    ]
+  },
+  "h1": {
+    "method": "POST",
+    "target": "/v1/responses",
+    "version": "HTTP/1.1",
+    "headers": [
+      {
+        "name": "version",
+        "value": "0.180.0"
+      },
+      {
+        "name": "x-codex-exclude-stream-fields",
+        "value": "delta.sequence_number,reasoning.added.encrypted_content"
+      },
+      {
+        "name": "x-codex-exclude",
+        "value": "tools,usage.attribution"
+      },
+      {
+        "name": "x-codex-beta-features",
+        "value": "remote_compaction_v2"
+      },
+      {
+        "name": "x-codex-window-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "x-codex-turn-metadata",
+        "value": "<redacted>"
+      },
+      {
+        "name": "x-codex-routing-hint",
+        "value": "<redacted>"
+      },
+      {
+        "name": "x-codex-installation-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "x-client-request-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "session-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "thread-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "accept",
+        "value": "text/event-stream"
+      },
+      {
+        "name": "content-encoding",
+        "value": "zstd"
+      },
+      {
+        "name": "content-type",
+        "value": "application/json"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "chatgpt-account-id",
+        "value": "<redacted>"
+      },
+      {
+        "name": "originator",
+        "value": "mock-client"
+      },
+      {
+        "name": "user-agent",
+        "value": "mock-client/0.180.0 (NixOS 26.5.0; x86_64) xterm-256color (mock-client; 1.0)"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "zstd,gzip"
+      },
+      {
+        "name": "host",
+        "value": "<redacted>"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "raw_head": "POST /v1/responses HTTP/1.1\r\nversion: 0.180.0\r\nx-codex-exclude-stream-fields: delta.sequence_number,reasoning.added.encrypted_content\r\nx-codex-exclude: tools,usage.attribution\r\nx-codex-beta-features: remote_compaction_v2\r\nx-codex-window-id: <redacted>\r\nx-codex-turn-metadata: <redacted>\r\nx-codex-routing-hint: <redacted>\r\nx-codex-installation-id: <redacted>\r\nx-client-request-id: <redacted>\r\nsession-id: <redacted>\r\nthread-id: <redacted>\r\naccept: text/event-stream\r\ncontent-encoding: zstd\r\ncontent-type: application/json\r\nauthorization: <redacted>\r\nchatgpt-account-id: <redacted>\r\noriginator: mock-client\r\nuser-agent: mock-client/0.180.0 (NixOS 26.5.0; x86_64) xterm-256color (mock-client; 1.0)\r\naccept-encoding: zstd,gzip\r\nhost: <redacted>\r\ncontent-length: <redacted>\r\n\r\n"
+  },
+  "turns": [
+    {
+      "phase": "single",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 2,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 4
+      },
+      "sampling_ref": 3,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 7
+      },
+      "sampling_ref": 6,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 9
+      },
+      "sampling_ref": 8,
+      "predecessors": [
+        7
+      ],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [
+        1,
+        2
+      ],
+      "encrypted": true
+    },
+    {
+      "phase": "tools",
+      "history": "new",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 5,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 11
+      },
+      "sampling_ref": 10,
+      "predecessors": [
+        9
+      ],
+      "prompts": [
+        "ALPHA",
+        "BRAVO"
+      ],
+      "outputs": [
+        1,
+        2,
+        3
+      ],
+      "encrypted": true
+    },
+    {
+      "phase": "revert",
+      "history": "cold_resume",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 12,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 14
+      },
+      "sampling_ref": 13,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "fork",
+      "history": "warm_fork",
+      "refs": {
+        "session": 15,
+        "thread": 15,
+        "turn": 16,
+        "cache": 15,
+        "request": 15,
+        "previous": null,
+        "header_session": 15,
+        "header_thread": 15,
+        "response": 18
+      },
+      "sampling_ref": 17,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE",
+        "DELTA"
+      ],
+      "outputs": [],
+      "encrypted": false
+    },
+    {
+      "phase": "resume",
+      "history": "cold_resume",
+      "refs": {
+        "session": 1,
+        "thread": 1,
+        "turn": 19,
+        "cache": 1,
+        "request": 1,
+        "previous": null,
+        "header_session": 1,
+        "header_thread": 1,
+        "response": 21
+      },
+      "sampling_ref": 20,
+      "predecessors": [],
+      "prompts": [
+        "ALPHA",
+        "CHARLIE",
+        "ECHO"
+      ],
+      "outputs": [],
+      "encrypted": false
+    }
+  ]
+}

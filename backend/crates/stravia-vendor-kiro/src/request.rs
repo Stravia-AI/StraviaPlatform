@@ -76,6 +76,8 @@ fn append_instructions(target: &mut String, items: &[AiItem]) -> Result<(), Plug
 // Matches KAS 3.4.0 insertMsg0Separator (pV / IKe) in CustomAgentExecutionDefinition.
 const SYSTEM_PROMPT_ACK: &str = "I will follow these instructions.";
 
+pub(super) const AGENT_MODE: &str = "default-v2";
+
 // By default, injects leading instructions as history[0] (userInputMessage) +
 // history[1] (assistantResponseMessage) without using the top-level systemPrompt field,
 // matching Kiro CLI 3.4.0 Custom Agent behavior when system_field_injection is false.
@@ -330,7 +332,7 @@ pub(super) fn encode(
     state["currentMessage"] = current;
     state["history"] = Value::Array(messages);
     let mut body = Map::new();
-    body.insert("agentMode".into(), Value::String("vibe".into()));
+    body.insert("agentMode".into(), Value::String(AGENT_MODE.into()));
     body.insert("conversationState".into(), state);
     if let Some(fields) = additional_model_request_fields(request, model_metadata)? {
         body.insert("additionalModelRequestFields".into(), fields);
@@ -1015,7 +1017,10 @@ mod tests {
             state["history"][2]["userInputMessage"]["origin"],
             "KIRO_CLI"
         );
-        assert_eq!(state["agentTaskType"], "vibe");
+        let tui: Value =
+            serde_json::from_str(include_str!("../kiro-cli-http-contract.json")).unwrap();
+        assert_eq!(body["agentMode"], tui["agentMode"]);
+        assert_eq!(state["agentTaskType"], tui["agentTaskType"]);
         assert_eq!(
             state["history"][3]["assistantResponseMessage"]["content"],
             "Hi"
@@ -1208,6 +1213,37 @@ mod tests {
             context["tools"][0]["toolSpecification"]["inputSchema"]["json"]["type"],
             "object"
         );
+    }
+
+    #[test]
+    fn successive_reads_move_parallel_results_into_history() {
+        let turns: Value = serde_json::from_str(include_str!("../kiro-cli-turns.json")).unwrap();
+        let req = request(json!([
+            {"role":"user","content":"Read"},
+            {"role":"assistant","content":"First","tool_calls":[
+                {"id":"call1","name":"read_file","arguments":"{\"path\":\"f1.txt\"}"},
+                {"id":"call2","name":"read_file","arguments":"{\"path\":\"f2.txt\"}"}
+            ]},
+            {"role":"tool","tool_call_id":"call1","content":"fixture1"},
+            {"role":"tool","tool_call_id":"call2","content":"fixture2"},
+            {"role":"assistant","content":"Second","tool_calls":[
+                {"id":"call3","name":"read_file","arguments":"{\"path\":\"f3.txt\"}"}
+            ]},
+            {"role":"tool","tool_call_id":"call3","content":"fixture3"}
+        ]));
+        let body = encode(&req, "model", "session").unwrap();
+        let state = &body["conversationState"];
+        for (index, message) in [&state["history"][2], &state["currentMessage"]]
+            .iter()
+            .enumerate()
+        {
+            let results = &message["userInputMessage"]["userInputMessageContext"]["toolResults"];
+            assert_eq!(results, &turns["toolResults"][index]);
+            let calls = &state["history"][index * 2 + 1]["assistantResponseMessage"]["toolUses"];
+            for (i, result) in results.as_array().unwrap().iter().enumerate() {
+                assert_eq!(calls[i]["toolUseId"], result["toolUseId"]);
+            }
+        }
     }
 
     #[test]

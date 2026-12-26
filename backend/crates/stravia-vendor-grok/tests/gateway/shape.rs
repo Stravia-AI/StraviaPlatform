@@ -325,7 +325,6 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
                         .all(|part| part.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 );
             }
-            "x-cursor-host-app-version" => assert_eq!(value, "2.0.15"),
             "x-cursor-client-version" => {
                 // 运行时 UTC 日期，不是历史 TLS 样本的采集日；请求可能跨过午夜。
                 let date = chrono::NaiveDate::parse_from_str(value, "cli-%Y.%m.%d-agent-host")?;
@@ -335,7 +334,8 @@ async fn grok_real_wasm_inference_matches_interactive_tls_and_http2() -> anyhow:
                 assert_eq!(value.len(), 64);
                 assert!(value.bytes().all(|b| b.is_ascii_hexdigit()));
             }
-            _ if field["value"] == "<dynamic>" => {
+            "cookie" => assert!(value.is_empty()),
+            "x-request-id" | "x-original-request-id" => {
                 uuid::Uuid::parse_str(value)?;
             }
             _ => assert_eq!(value, field["value"].as_str().unwrap(), "{name}"),

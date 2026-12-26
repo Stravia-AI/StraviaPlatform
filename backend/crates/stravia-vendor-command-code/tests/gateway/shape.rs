@@ -72,7 +72,7 @@ async fn command_capture_server() -> anyhow::Result<(
                 received.extend_from_slice(&buffer[..count]);
             }
             let head = String::from_utf8(received[..head_end].to_vec())?;
-            let inference = head.starts_with("POST /alpha/generate HTTP/1.1\r\n");
+            let inference = head.starts_with("POST /v1/generate HTTP/1.1\r\n");
             let response = if inference {
                 LocalResponse {
                     status: "200 OK", content_type: "application/x-ndjson",
@@ -123,7 +123,7 @@ async fn command_code_real_wasm_inference_matches_interactive_tls_and_http() -> 
         },
     )
     .await?;
-    let model = "deepseek/deepseek-v4-flash";
+    let model = "deepseek/deepseek-v4.1-flash";
     let key = route_key(&gateway, &provider.id, model, "command-wire").await?;
     let response = with_real_time_limit(
         stravia_core::proxy::server::create_router(gateway).oneshot(
@@ -160,22 +160,23 @@ async fn command_code_real_wasm_inference_matches_interactive_tls_and_http() -> 
     assert_eq!(
         paths,
         [
-            "POST /alpha/fingerprint/record HTTP/1.1",
-            "POST /alpha/lifecycle-events HTTP/1.1",
-            "POST /alpha/generate HTTP/1.1"
+            "POST /v1/fingerprint/record HTTP/1.1",
+            "POST /v1/lifecycle-events HTTP/1.1",
+            "POST /v1/generate HTTP/1.1"
         ]
         .into_iter()
         .collect()
     );
     let lifecycle = captures
         .iter()
-        .find(|capture| capture.head.starts_with("POST /alpha/lifecycle-events "))
+        .find(|capture| capture.head.starts_with("POST /v1/lifecycle-events "))
         .context("lifecycle request")?;
     let lifecycle: Value = serde_json::from_slice(&lifecycle.body)?;
     assert_eq!(lifecycle["eventType"], "cli_session_exists");
+    assert_eq!(lifecycle["metadata"]["cliVersion"], "1.100.3");
     let captured = captures
         .iter()
-        .find(|capture| capture.head.starts_with("POST /alpha/generate "))
+        .find(|capture| capture.head.starts_with("POST /v1/generate "))
         .context("inference request")?;
     let fixture = include_str!("../fixtures/command-code-interactive.json");
     let repeat = include_str!("../fixtures/command-code-interactive.repeat.json");
@@ -234,7 +235,24 @@ async fn command_code_real_wasm_inference_matches_interactive_tls_and_http() -> 
                 _ => assert_eq!(*value, field["value"].as_str().unwrap(), "field {name}"),
             }
         }
-        assert_eq!(request["params"]["model"], model);
+        assert_eq!(
+            request["params"]["model"],
+            expected["body_pattern"]["model"]
+        );
+        let keys = request
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected_keys: std::collections::BTreeSet<_> =
+            expected["body_pattern"]["top_level_keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| key.as_str().unwrap())
+                .collect();
+        assert_eq!(keys, expected_keys);
         assert_eq!(request["params"]["stream"], true);
         assert_eq!(request["permissionMode"], "standard");
         assert!(request["mode"].is_null());

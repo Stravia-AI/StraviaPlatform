@@ -87,8 +87,13 @@ impl HostServices for MockServices {
     fn http_start(
         &self,
         request: HttpRequest,
-        _options: Options,
+        options: Options,
     ) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
+        let encoding = options
+            .iter()
+            .find(|(key, _)| *key == net::keys::REQUEST_ENCODING)
+            .map(|(_, value)| value);
+        assert_eq!(encoding, (request.method == "POST").then_some("gzip"));
         let rejects_tool_choice = request.method == "POST"
             && serde_json::from_slice::<Value>(&request.body).is_ok_and(|body| {
                 let model = body["model"].as_str().unwrap_or_default();
@@ -427,7 +432,8 @@ async fn prompt_and_session_identity_survive_component_stores_without_private_st
     assert_ne!(trace_id(0), trace_id(2));
     assert_ne!(trace_id(2), trace_id(3));
     for index in 0..4 {
-        assert_eq!(header(index, "User-Agent"), "opencode/latest/2.4.2/cli");
+        assert_eq!(header(index, "User-Agent"), "opencode/latest/2.6.7/cli");
+        assert_eq!(header(index, "Content-Encoding"), "gzip");
         assert_eq!(header(index, "x-opencode-client"), "cli");
         assert!(requests[index].headers.get("x-opencode-request").is_none());
         let session = header(index, "x-opencode-session");
@@ -689,6 +695,10 @@ impl HostServices for RealServices {
             .map_err(|_| HostFailure::new(ErrorKind::Invalid, "bad method"))?;
         let mut builder = client.request(method, request.url).body(request.body);
         for field in request.headers.into_vec() {
+            // 此 opt-in 探针不经过宿主编码器，发送的是原始 JSON，不能声明 gzip。
+            if field.name.eq_ignore_ascii_case("content-encoding") && field.bytes == b"gzip" {
+                continue;
+            }
             // `headers.slot("Host")` / `headers.slot("Content-Length")` 是供宿主
             // HTTP/1.1 排序写入器填充的空占位符，不能原样作为空头传给 reqwest。
             if field.bytes.is_empty()

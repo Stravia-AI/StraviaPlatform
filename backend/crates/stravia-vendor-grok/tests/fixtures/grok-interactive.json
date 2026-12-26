@@ -1,6 +1,6 @@
 {
-  "client": "Grok Build 2.0.9 unified interactive TUI",
-  "capture_date": "2026-12-04",
+  "client": "Grok Build 2.0.25 unified interactive TUI",
+  "capture_date": "2026-12-26",
   "runtime": "Node.js OpenSSL linux x86_64",
   "clienthello": {
     "alpn": [
@@ -381,7 +381,7 @@
       772,
       771
     ],
-    "sni": "api2.cursor.sh"
+    "sni": "<redacted>"
   },
   "h2": {
     "alpn": "h2",
@@ -398,6 +398,24 @@
         "flags": 1,
         "stream_id": 0,
         "length": 0
+      },
+      {
+        "type": 6,
+        "flags": 0,
+        "stream_id": 0,
+        "length": 8
+      },
+      {
+        "type": 6,
+        "flags": 0,
+        "stream_id": 0,
+        "length": 8
+      },
+      {
+        "type": 6,
+        "flags": 0,
+        "stream_id": 0,
+        "length": 8
       }
     ],
     "headers": [
@@ -411,7 +429,7 @@
       },
       {
         "name": ":authority",
-        "value": "api2.cursor.sh:443"
+        "value": "<redacted>"
       },
       {
         "name": ":scheme",
@@ -419,11 +437,11 @@
       },
       {
         "name": "authorization",
-        "value": "Bearer <placeholder>"
+        "value": "<redacted>"
       },
       {
         "name": "backend-traceparent",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "connect-accept-encoding",
@@ -443,11 +461,19 @@
       },
       {
         "name": "traceparent",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "user-agent",
         "value": "connect-es/1.6.1"
+      },
+      {
+        "name": "x-cursor-app-domain",
+        "value": "agent"
+      },
+      {
+        "name": "x-cursor-client-app",
+        "value": "cli"
       },
       {
         "name": "x-cursor-client-arch",
@@ -455,7 +481,7 @@
       },
       {
         "name": "x-cursor-client-key",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "x-cursor-client-os",
@@ -467,15 +493,15 @@
       },
       {
         "name": "x-cursor-client-version",
-        "value": "cli-2026.12.04-agent-host"
+        "value": "cli-2026.12.26-agent-host"
       },
       {
         "name": "x-cursor-host-app-name",
-        "value": "grok-build-headless"
+        "value": "grok-build-tui"
       },
       {
         "name": "x-cursor-host-app-version",
-        "value": "2.0.9"
+        "value": "2.0.25"
       },
       {
         "name": "x-cursor-streaming",
@@ -483,15 +509,15 @@
       },
       {
         "name": "x-original-request-id",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "x-request-id",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "cookie",
-        "value": ""
+        "value": "<redacted>"
       }
     ]
   }

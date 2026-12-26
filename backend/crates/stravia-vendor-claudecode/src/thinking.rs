@@ -103,12 +103,13 @@ impl<'a> ModelProfile<'a> {
                 self.profile.known_revision
             ),
             (Some("opus" | "sonnet" | "haiku"), Some([5, 5, 0]))
+                | (Some("opus" | "sonnet"), Some([5, 6, 0]))
                 | (Some("fable"), Some([5, 1, 0]))
                 | (Some("fable" | "mythos"), Some([5, 2, 0]))
         ))
     }
 
-    // 2.1.346 的 Sonnet 5 发送 system-clear-at，但不发送 tool-changes。
+    // 2.1.358 的 Sonnet 5 发送 system-clear-at，但不发送 tool-changes。
     // 两项能力允许目录独立覆盖；明确禁用 mid_conv_system 时两者都不发送。
     pub(crate) fn mid_conversation_system(&self) -> bool {
         self.caps.mid_conversation_system.unwrap_or_else(|| {
@@ -125,8 +126,8 @@ impl<'a> ModelProfile<'a> {
                     self.profile.known_family.as_deref(),
                     self.profile.known_revision
                 ),
-                (Some("opus"), Some([4, 8, 0] | [5, 0, 0] | [5, 5, 0]))
-                    | (Some("sonnet"), Some([5, 1, 0] | [5, 5, 0]))
+                (Some("opus"), Some([4, 8, 0] | [5, 0, 0] | [5, 5..=6, 0]))
+                    | (Some("sonnet"), Some([5, 1, 0] | [5, 5..=6, 0]))
                     | (Some("haiku"), Some([5, 0, 0] | [5, 5, 0]))
                     | (Some("fable" | "mythos"), Some([5, 0..=2, 0]))
                     | (Some("fable"), Some([5, 3..=4, 0]))

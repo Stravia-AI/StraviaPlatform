@@ -456,6 +456,11 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
             Some(tui_header(&tui, name).as_bytes())
         );
     }
+    assert_eq!(body(infer)["agentMode"], tui["agentMode"]);
+    assert_eq!(
+        body(infer)["conversationState"]["agentTaskType"],
+        tui["agentTaskType"]
+    );
     let management = &tui["management"];
     for (request, action) in [(discover, "ListAvailableModels"), (quota, "GetUsageLimits")] {
         assert_eq!(
@@ -813,17 +818,27 @@ async fn reasoning_history_is_isolated_after_checkpoint_fork() {
     let mut child = Vec::new();
     let mut branch_id = None;
     let mut other_root = Vec::new();
-    for (index, (fork, prompt, prior, root)) in [
-        (false, "base-alpha", &[][..], 1),
-        (false, "parent-beta", &["base-alpha"][..], 1),
-        (true, "child-delta", &["base-alpha"][..], 1),
-        (true, "child-final", &["base-alpha", "child-delta"][..], 1),
-        (false, "parent-final", &["base-alpha", "parent-beta"][..], 1),
-        (true, "other-fork", &["base-alpha"][..], 2),
-    ]
-    .into_iter()
-    .enumerate()
+    let turns: Value = serde_json::from_str(include_str!("../kiro-cli-turns.json")).unwrap();
+    let prompts = [
+        "base-alpha",
+        "parent-beta",
+        "child-delta",
+        "child-final",
+        "parent-final",
+        "child-resumed",
+    ];
+    let acp = turns["acp"].as_array().unwrap();
+    assert_eq!(acp.len(), prompts.len());
+    // Repeat the first child request on another root with the same affinity.
+    for (index, (prompt, sample)) in prompts
+        .into_iter()
+        .zip(acp)
+        .chain([("other-fork", &acp[2])])
+        .enumerate()
     {
+        let root = if index == acp.len() { 2 } else { 1 };
+        let fork = sample["branch"].as_bool().unwrap();
+        let prior = sample["prior"].as_array().unwrap();
         let history = if root == 2 {
             &mut other_root
         } else if fork {
@@ -913,7 +928,7 @@ async fn reasoning_history_is_isolated_after_checkpoint_fork() {
             state["currentMessage"]["userInputMessage"]["content"],
             prompt
         );
-        let effort = if fork { "medium" } else { "high" };
+        let effort = &sample["effort"];
         assert_eq!(
             body["additionalModelRequestFields"],
             json!({"output_config":{"effort":effort},"thinking":{"type":"adaptive"}})
@@ -921,7 +936,8 @@ async fn reasoning_history_is_isolated_after_checkpoint_fork() {
         let sent = state["history"].as_array().unwrap();
         assert_eq!(sent.len(), prior.len() * 2);
         for (pair, expected) in sent.as_chunks::<2>().0.iter().zip(prior) {
-            assert_eq!(pair[0]["userInputMessage"]["content"], *expected);
+            let prior_index = expected.as_u64().unwrap() as usize - 1;
+            assert_eq!(pair[0]["userInputMessage"]["content"], prompts[prior_index]);
             assert_eq!(
                 pair[1]["assistantResponseMessage"]["reasoningContent"],
                 json!({"reasoningText":{"text":"test thought","signature":"synthetic-signature"}})

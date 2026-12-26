@@ -1,11 +1,11 @@
-//! Google AI Ultra connection check and OpenCode 2.6.4 model roster discovery.
+//! Google AI Ultra connection check and OpenCode 2.6.7 model roster discovery.
 //!
 //! - Connection check uses read-only `GET https://www.googleapis.com/oauth2/v3/userinfo`
 //!   (since the Google AI Ultra OAuth token only has `openid email profile` and
 //!   `generative-language.peruserquota` scopes, and `/v1beta/models` returns 403).
-//! - Model discovery exposes OpenCode 2.6.4's exact `google-ai-plan` release model
+//! - Model discovery exposes OpenCode 2.6.7's exact `google-ai-plan` release model
 //!   IDs (`packages/core/src/plugin/provider/google-ai-plan.ts`), ordered with
-//!   Google's recommended default (`gemini-4-hydrogen`) first. Modalities,
+//!   Google's recommended default (`gemini-helium`) first. Modalities,
 //!   reasoning efforts, token limits, and official API reference pricing are
 //!   intentionally omitted here so the host enriches them from the channel's
 //!   `google` Provider Catalog scope (`https://models.stravia.cn/providers/google/models.json`).
@@ -23,9 +23,10 @@ use stravia_vendor_sdk::{
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v3/userinfo";
 const MAX_BODY: usize = 2 * 1024 * 1024;
 
-// Exact release models & fallback display names from OpenCode 2.6.4
+// Exact release models & fallback display names from OpenCode 2.6.7
 // (`packages/core/src/plugin/provider/google-ai-plan.ts`), Google's default first.
 const STATIC_MODELS: &[(&str, &str)] = &[
+    ("gemini-helium", "Gemini Helium"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
     ("gemini-4-neon", "Gemini 4 Neon"),
     ("gemini-4-carbon", "Gemini 4 Carbon"),
@@ -163,6 +164,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
+                "gemini-helium",
                 "gemini-4-hydrogen",
                 "gemini-4-neon",
                 "gemini-4-carbon",
@@ -170,7 +172,7 @@ mod tests {
                 "gemini-flash-lite-latest",
             ]
         );
-        assert_eq!(models[0].display_name, "Gemini 4 Hydrogen");
+        assert_eq!(models[0].display_name, "Gemini Helium");
         for model in &models {
             assert!(
                 model.metadata.is_empty(),

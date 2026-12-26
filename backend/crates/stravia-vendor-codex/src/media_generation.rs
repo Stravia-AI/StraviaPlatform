@@ -14,11 +14,11 @@ use super::{
     unsupported,
 };
 
-/// Official Codex CLI 0.177.3 (`codex-rs/ext/image-generation/src/tool.rs`)
+/// Official Codex CLI 0.180.0 (`codex-rs/ext/image-generation/src/tool.rs`)
 /// image model identifier sent to `/backend-api/codex/images/{generations,edits}`.
 pub(crate) const IMAGE_MODEL: &str = "gpt-image-2";
 
-/// Official Codex CLI 0.177.3 (`MAX_EDIT_IMAGES`) cap applied uniformly to all
+/// Official Codex CLI 0.180.0 (`MAX_EDIT_IMAGES`) cap applied uniformly to all
 /// Codex image generation models.
 pub(crate) const IMAGE_REFERENCE_LIMIT: usize = 5;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -96,7 +96,7 @@ fn encode_request(
             "Codex image editing accepts at most {IMAGE_REFERENCE_LIMIT} reference images"
         )));
     }
-    // Official Codex CLI 0.177.3 (`tool.rs:request_for_call_args`) always sends
+    // Official Codex CLI 0.180.0 (`tool.rs:request_for_call_args`) always sends
     // `quality: "auto"`, `size: "auto"`, and `background: "transparent" | "opaque"`.
     // When the caller specifies an aspect ratio, append it to the prompt so
     // `gpt-image-2-codex` selects the requested canvas proportions under `size: "auto"`.
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_generate_matches_official_0_177_3_wire_shape() {
+    fn encode_generate_matches_official_wire_shape() {
         let request = MediaImageRequest {
             prompt: "A simple blue circle".into(),
             references: Vec::new(),

@@ -1,16 +1,14 @@
 {
   "provenance": {
     "client": "devin",
-    "client_version": "3000.15.14 (cfa79668e1a5)",
+    "client_version": "3000.18.13 (ff4183aacc5a)",
     "mode": "interactive",
-    "invocation": "devin; PTY trust Enter, local capture only + Enter",
-    "operation": "Foreground POST /exa.api_server_pb.ApiServerService/GetChatMessage (resumed repeat): 25 offered tools; Connect+proto gzip envelope (proto >= 8192 bytes) over HTTP/2.",
-    "environment": "fresh HOME and placeholder credentials.toml; user/mount/network namespaces; local CA; loopback only; nscd hidden; h2 selected, TLS tickets enabled and resumed via GOAWAY reconnect",
-    "connection_id": 6,
+    "operation": "GetChatMessage",
+    "environment": "isolated HOME/XDG, loopback H2 mock with temporary CA and synthetic credentials",
+    "connection_id": 7,
     "stream_id": 5,
     "tls_session_reused": true,
-    "normalization": "ClientHello decoder omits random/session/keyshare/SNI/PSK payloads; authorization, :authority and sentry-trace replaced; body summarized without prompt or system text. Content-Length preserved.",
-    "limitations": "Local server supplies model catalog and Connect-RPC responses; no production service."
+    "normalization": "Only static headers and structural protobuf metadata; TLS identifiers, secrets and key material omitted."
   },
   "clienthello": {
     "alpn": [
@@ -47,21 +45,30 @@
       },
       {
         "body": [
-          4,
-          3,
-          4,
-          3,
-          3
+          0,
+          12,
+          2,
+          104,
+          50,
+          8,
+          104,
+          116,
+          116,
+          112,
+          47,
+          49,
+          46,
+          49
         ],
         "decoded": {
-          "versions": [
-            772,
-            771
+          "protocols": [
+            "h2",
+            "http/1.1"
           ]
         },
-        "length": 5,
+        "length": 14,
         "payload_omitted": null,
-        "type": 43
+        "type": 16
       },
       {
         "body": [
@@ -79,24 +86,62 @@
       },
       {
         "body": [
-          1,
-          1
+          0,
+          8,
+          17,
+          236,
+          0,
+          29,
+          0,
+          23,
+          0,
+          24
         ],
         "decoded": {
-          "psk_key_exchange_modes": [
-            1
+          "groups": [
+            4588,
+            29,
+            23,
+            24
           ]
         },
-        "length": 2,
+        "length": 10,
         "payload_omitted": null,
-        "type": 45
+        "type": 10
+      },
+      {
+        "body": [],
+        "decoded": {
+          "extended_master_secret": true
+        },
+        "length": 0,
+        "payload_omitted": null,
+        "type": 23
+      },
+      {
+        "body": [
+          4,
+          3,
+          4,
+          3,
+          3
+        ],
+        "decoded": {
+          "versions": [
+            772,
+            771
+          ]
+        },
+        "length": 5,
+        "payload_omitted": null,
+        "type": 43
       },
       {
         "body": null,
         "decoded": {
           "server_name_present": true
         },
-        "length": 14,
+        "length": 23,
         "payload_omitted": "extension payload may contain sensitive or unrecognized data",
         "type": 0
       },
@@ -159,88 +204,41 @@
         "type": 5
       },
       {
-        "body": [],
-        "decoded": {
-          "extended_master_secret": true
-        },
-        "length": 0,
-        "payload_omitted": null,
-        "type": 23
-      },
-      {
         "body": [
-          0,
-          12,
-          2,
-          104,
-          50,
-          8,
-          104,
-          116,
-          116,
-          112,
-          47,
-          49,
-          46,
-          49
+          1,
+          1
         ],
         "decoded": {
-          "protocols": [
-            "h2",
-            "http/1.1"
+          "psk_key_exchange_modes": [
+            1
           ]
         },
-        "length": 14,
+        "length": 2,
         "payload_omitted": null,
-        "type": 16
-      },
-      {
-        "body": [
-          0,
-          8,
-          0,
-          29,
-          0,
-          23,
-          0,
-          24,
-          17,
-          236
-        ],
-        "decoded": {
-          "groups": [
-            29,
-            23,
-            24,
-            4588
-          ]
-        },
-        "length": 10,
-        "payload_omitted": null,
-        "type": 10
+        "type": 45
       },
       {
         "body": null,
         "decoded": null,
-        "length": 267,
+        "length": 283,
         "payload_omitted": "extension payload may contain sensitive or unrecognized data",
         "type": 41
       }
     ],
     "extensions": [
       51,
-      43,
+      16,
       11,
-      45,
+      10,
+      23,
+      43,
       0,
       13,
       5,
-      23,
-      16,
-      10,
+      45,
       41
     ],
-    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,51-43-11-45-0-13-5-23-16-10-41,29-23-24-4588,0",
+    "ja3": "771,4866-4865-4867-49196-49195-52393-49200-49199-52392-255,51-16-11-10-23-43-0-13-5-45-41,4588-29-23-24,0",
     "ja4": "t13d1011h2_61a7ad8aa9b6_35d235a1c490",
     "key_share_groups": [
       4588,
@@ -260,10 +258,10 @@
       1025
     ],
     "supported_groups": [
+      4588,
       29,
       23,
-      24,
-      4588
+      24
     ],
     "supported_versions": [
       772,
@@ -282,7 +280,7 @@
       },
       {
         "name": ":authority",
-        "value": "<loopback-host>"
+        "value": "<redacted>"
       },
       {
         "name": ":path",
@@ -290,11 +288,11 @@
       },
       {
         "name": "authorization",
-        "value": "Basic <placeholder>-<placeholder>"
+        "value": "<redacted>"
       },
       {
         "name": "sentry-trace",
-        "value": "<dynamic>"
+        "value": "<redacted>"
       },
       {
         "name": "connect-content-encoding",
@@ -357,25 +355,25 @@
         "type": 1,
         "flags": 4,
         "stream_id": 1,
-        "length": 183
+        "length": 136
       },
       {
         "type": 1,
         "flags": 4,
         "stream_id": 3,
-        "length": 130
-      },
-      {
-        "type": 0,
-        "flags": 1,
-        "stream_id": 1,
-        "length": 570
+        "length": 81
       },
       {
         "type": 0,
         "flags": 1,
         "stream_id": 3,
-        "length": 570
+        "length": 459
+      },
+      {
+        "type": 0,
+        "flags": 1,
+        "stream_id": 1,
+        "length": 459
       },
       {
         "type": 4,
@@ -387,7 +385,7 @@
         "type": 1,
         "flags": 4,
         "stream_id": 5,
-        "length": 216
+        "length": 166
       },
       {
         "type": 0,
@@ -399,17 +397,11 @@
         "type": 0,
         "flags": 1,
         "stream_id": 5,
-        "length": 3618
+        "length": 3440
       }
     ]
   },
   "body_pattern": {
-    "wire": "connect+proto",
-    "content_type": "application/connect+proto",
-    "envelope_flag": 1,
-    "envelope_length_matches": true,
-    "body_len": 20002,
-    "decompressed_len": 53941,
     "top_level_field_numbers": [
       1,
       2,
@@ -443,6 +435,7 @@
       10,
       10,
       10,
+      10,
       15,
       16,
       20,
@@ -450,18 +443,45 @@
       22,
       28
     ],
-    "tool_definition_count": 25,
-    "message_record_count": 3,
     "client_metadata": {
       "field_1": "devin-cli",
-      "field_2": "3000.15.14",
-      "field_3": "<placeholder>",
+      "field_2": "3000.18.13",
       "field_4": "en",
       "field_5": "linux",
-      "field_7": "3000.15.14",
+      "field_7": "3000.18.13",
       "field_12": "chisel",
       "field_28": "chisel",
-      "field_31_hex_length": 450
-    }
+      "field_31_hex_length": 376
+    },
+    "wire": "connect+proto",
+    "content_type": "application/connect+proto",
+    "envelope_flag": 1,
+    "envelope_length_matches": true,
+    "body_len": 19824,
+    "decompressed_len": 53773,
+    "tool_definition_count": 26,
+    "message_record_count": 3,
+    "step_index": 0,
+    "trajectory_group": 0,
+    "cascade_group": 1,
+    "message_fields": [
+      [
+        1,
+        2,
+        3
+      ],
+      [
+        1,
+        2,
+        3,
+        8
+      ],
+      [
+        1,
+        2,
+        3
+      ]
+    ],
+    "tool_result_matches": false
   }
 }
