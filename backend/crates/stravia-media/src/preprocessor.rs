@@ -28,18 +28,12 @@ pub const JPEG_QUALITY: u8 = 85;
 #[derive(Debug, Clone)]
 pub struct NormalizedImage {
     pub bytes: Bytes,
-    #[cfg(any(test, feature = "test-support"))]
-    pub width: u32,
-    #[cfg(any(test, feature = "test-support"))]
-    pub height: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct PreparedImage {
     pub source: ArtifactRef,
     pub derivative: ArtifactRef,
-    #[cfg(any(test, feature = "test-support"))]
-    pub derivative_bytes: Bytes,
 }
 
 /// An embedded image declared by a document manifest.
@@ -98,15 +92,6 @@ impl PreparedMedia {
             Self::Document(document) => &document.manifest_artifact,
         }
     }
-
-    /// Image-source normalized JPEG bytes for test introspection.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn derivative_bytes(&self) -> Option<&Bytes> {
-        match self {
-            Self::Image(image) => Some(&image.derivative_bytes),
-            Self::Document(_) => None,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -121,21 +106,6 @@ impl MediaInputPreprocessor {
             store,
             derivative_retention,
         }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub async fn preprocess(
-        &self,
-        principal: &Principal,
-        source_ids: &[ArtifactId],
-    ) -> Result<Vec<PreparedMedia>, MediaPreprocessError> {
-        self.preprocess_until(
-            principal,
-            source_ids,
-            &stravia_runtime_contract::CancellationToken::new(),
-            Instant::now() + Duration::from_secs(24 * 60 * 60),
-        )
-        .await
     }
 
     pub async fn preprocess_until(
@@ -291,12 +261,7 @@ impl MediaInputPreprocessor {
             if derivative_total > MAX_TURN_DERIVATIVE_BYTES {
                 return Err(MediaPreprocessError::DerivativeAggregateTooLarge);
             }
-            prepared.push(PreparedMedia::Image(PreparedImage {
-                source,
-                derivative,
-                #[cfg(any(test, feature = "test-support"))]
-                derivative_bytes,
-            }));
+            prepared.push(PreparedMedia::Image(PreparedImage { source, derivative }));
         }
         check_normalization_budget(cancellation, deadline)?;
         Ok(prepared)
@@ -424,19 +389,6 @@ impl From<MediaStoreError> for MediaPreprocessError {
             }
         }
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn normalize_image(
-    source: &[u8],
-    declared_mime: &str,
-) -> Result<NormalizedImage, MediaPreprocessError> {
-    normalize_image_until(
-        source,
-        declared_mime,
-        &stravia_runtime_contract::CancellationToken::new(),
-        Instant::now() + Duration::from_secs(24 * 60 * 60),
-    )
 }
 
 /// Runs media CPU work on the blocking pool with cooperative cancellation and
@@ -609,10 +561,6 @@ pub fn normalize_image_with_options_until(
     }
     Ok(NormalizedImage {
         bytes: Bytes::from(encoded),
-        #[cfg(any(test, feature = "test-support"))]
-        width,
-        #[cfg(any(test, feature = "test-support"))]
-        height,
     })
 }
 

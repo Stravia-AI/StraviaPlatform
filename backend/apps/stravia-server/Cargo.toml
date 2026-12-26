@@ -14,7 +14,7 @@ workspace = true
 default = ["embed-webui"]
 embed-webui = ["dep:rust-embed"]
 bundled-vendors = ["stravia-core/bundled-vendors"]
-test-harness = ["dep:reqwest", "stravia-core/test-support", "stravia-admin/test-support"]
+test-harness = ["dep:reqwest", "stravia-core/test-support", "stravia-admin/desktop-e2e"]
 
 [[bin]]
 name = "stravia-storage-test-harness"
@@ -97,7 +97,7 @@ jsonschema = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 tower = { workspace = true }
-stravia-admin = { workspace = true, features = ["test-support"] }
+stravia-admin-test-support = { path = "../../crates/stravia-admin-test-support" }
 stravia-core = { workspace = true, features = ["test-support"] }
 stravia-web-access-contract = { workspace = true }
 stravia-worker-contract = { workspace = true }

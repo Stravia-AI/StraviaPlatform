@@ -1,0 +1,14 @@
+[package]
+name = "stravia-media-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+stravia-media = { workspace = true }
+stravia-runtime-contract = { workspace = true }

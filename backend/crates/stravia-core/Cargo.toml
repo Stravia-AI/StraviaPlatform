@@ -151,7 +151,7 @@ reqwest-websocket = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 office_oxide = { workspace = true }
-stravia-media = { workspace = true, features = ["test-support"] }
+stravia-media-test-support = { path = "../stravia-media-test-support" }
 jsonschema = { workspace = true }
 
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

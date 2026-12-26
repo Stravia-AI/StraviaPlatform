@@ -1233,6 +1233,7 @@ mod tests {
         GatewayAdminExt,
         identity::{AuthorizationDenied, SingleAdminAuthorizer},
     };
+    use stravia_admin_test_support::seed_observation_input;
 
     async fn gateway_fixture() -> Result<(tempfile::TempDir, stravia_core::Gateway, AdminPrincipal)>
     {
@@ -1301,8 +1302,9 @@ mod tests {
                 Ok(())
             }
         }
-        let (_dir, admin, user) = fixture().await?;
-        admin.seed_observation_input("owner", "hello").await?;
+        let (_dir, gateway, user) = gateway_fixture().await?;
+        let admin = gateway.admin();
+        seed_observation_input(&gateway, "owner", "hello").await?;
         let denied = Denied(AtomicUsize::new(0), AtomicUsize::new(0));
         let registry = crate::admin_routes::operations().into_registered()?;
         let commands = registry
@@ -1345,7 +1347,7 @@ mod tests {
         let admin = gateway.admin();
         let op = gateway.start_platform_op("mcp", None, None);
         op.finish_error("failed", "failed", Some(500), false).await;
-        let seed = admin.seed_observation_input("owner", "hello").await?;
+        let seed = seed_observation_input(&gateway, "owner", "hello").await?;
         let policy = Only(seed.interaction_id);
         let registry = crate::admin_routes::operations().into_registered()?;
         let view = registry

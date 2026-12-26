@@ -1,4 +1,5 @@
 use super::*;
+use stravia_admin_test_support::{seed_credential_mapping, seed_observation_input};
 
 #[tokio::test]
 async fn observation_scope_is_identical_for_cookie_and_oauth() -> anyhow::Result<()> {
@@ -210,10 +211,7 @@ async fn get_contents(
 async fn project_observation_requests_exclude_unattributed_history() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let (gateway, app, token) = contents_fixture(directory.path()).await?;
-    let seeded = gateway
-        .admin()
-        .seed_observation_input("unknown", "unassigned")
-        .await?;
+    let seeded = seed_observation_input(&gateway, "unknown", "unassigned").await?;
     let id = seeded.interaction_id;
     for (path, status) in [
         (
@@ -261,13 +259,10 @@ const CONTENT_SECRET_ROTATED: &str = "sk-live-0123456789abcdefghijklmnop";
 async fn observation_contents_scope_visibility_and_mask_per_owner() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let (gateway, app, token) = contents_fixture(directory.path()).await?;
-    let admin = gateway.admin();
     let text = format!("use {CONTENT_SECRET} for the call");
-    let owner = admin.seed_observation_input("owner-a", &text).await?;
-    let other = admin.seed_observation_input("owner-b", &text).await?;
-    admin
-        .seed_credential_mapping("owner-a", CONTENT_SECRET)
-        .await?;
+    let owner = seed_observation_input(&gateway, "owner-a", &text).await?;
+    let other = seed_observation_input(&gateway, "owner-b", &text).await?;
+    seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET).await?;
     let owner_id = owner.input_content_ids[0];
     let other_id = other.input_content_ids[0];
     assert_ne!(owner_id, other_id, "不同主体的相同正文不共享内容行");
@@ -325,10 +320,8 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
     let (gateway, app, native) = contents_fixture(dir.path()).await?;
     let token = desktop_cli_token(&gateway, &native).await?;
     let admin = gateway.admin();
-    let denied = admin
-        .seed_observation_input("a", "X-Auth-Token private")
-        .await?;
-    let other = admin.seed_observation_input("b", "public").await?;
+    let denied = seed_observation_input(&gateway, "a", "X-Auth-Token private").await?;
+    let other = seed_observation_input(&gateway, "b", "public").await?;
     let ids = denied.input_content_ids;
     let old = format!("\"{}\"", admin.observation_contents(&ids, None).await?.etag);
     let (status, etag, body) = get_contents(&app, &token, &ids, Some(&old)).await?;
@@ -379,13 +372,9 @@ async fn observation_contents_enforce_owner_before_cache_validation() -> anyhow:
 async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let (gateway, app, token) = contents_fixture(directory.path()).await?;
-    let admin = gateway.admin();
-    let seeded = admin
-        .seed_observation_input("owner-a", &format!("use {CONTENT_SECRET}"))
-        .await?;
-    admin
-        .seed_credential_mapping("owner-a", CONTENT_SECRET)
-        .await?;
+    let seeded =
+        seed_observation_input(&gateway, "owner-a", &format!("use {CONTENT_SECRET}")).await?;
+    seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET).await?;
     let ids = seeded.input_content_ids;
 
     let (status, etag, first) = get_contents(&app, &token, &ids, None).await?;
@@ -432,9 +421,7 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
     assert_eq!(status, StatusCode::NOT_MODIFIED);
 
     // 映射版本变化后，旧 ETag 失效，客户端必须重新拉取遮蔽后的正文。
-    admin
-        .seed_credential_mapping("owner-a", CONTENT_SECRET_ROTATED)
-        .await?;
+    seed_credential_mapping(&gateway, "owner-a", CONTENT_SECRET_ROTATED).await?;
     let (status, changed, _) = get_contents(&app, &token, &ids, Some(&etag)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_ne!(changed.as_deref(), Some(etag.as_str()));
@@ -445,10 +432,7 @@ async fn observation_contents_etag_tracks_bodies_and_mapping_version() -> anyhow
 async fn observation_contents_responses_require_revalidation_before_reuse() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let (gateway, app, token) = contents_fixture(directory.path()).await?;
-    let seeded = gateway
-        .admin()
-        .seed_observation_input("owner-a", "cacheable body")
-        .await?;
+    let seeded = seed_observation_input(&gateway, "owner-a", "cacheable body").await?;
     let uri = format!(
         "/api/v1/observations/contents?ids={}",
         seeded.input_content_ids[0]

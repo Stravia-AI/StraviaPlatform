@@ -1512,7 +1512,7 @@ impl UpdateService {
         serde_json::from_str(&raw).context("stored product update state is invalid")
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "desktop-e2e"))]
     async fn save_state(&self, state: &PersistedUpdateState) -> anyhow::Result<()> {
         let value = serde_json::to_string(state)?;
         self.storage.settings().set(&self.state_key, &value).await
@@ -1579,7 +1579,7 @@ impl UpdateService {
     }
 
     /// 供桌面 E2E 持 check_lock 写入当前时钟的新鲜候选状态，与后台自动检查互斥并命中缓存。
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "desktop-e2e"))]
     pub(crate) async fn seed_e2e_available_update(
         &self,
         version: &str,
@@ -1639,7 +1639,7 @@ impl AdminService {
         self.update_service().check(mode).await
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "desktop-e2e"))]
     pub async fn seed_e2e_available_update(
         &self,
         version: &str,

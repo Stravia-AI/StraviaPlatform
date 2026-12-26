@@ -35,10 +35,6 @@ mod projects;
 pub(crate) use oauth::runtime::OAuthRefreshRuntime;
 mod observability;
 mod observation_masking;
-#[cfg(feature = "test-support")]
-mod observation_test_support;
-#[cfg(feature = "test-support")]
-pub use observation_test_support::SeededInteraction;
 pub mod provider_account_hold;
 pub mod provider_allowance;
 mod provider_connection;

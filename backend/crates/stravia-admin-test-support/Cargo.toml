@@ -1,0 +1,17 @@
+[package]
+name = "stravia-admin-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+stravia-core = { workspace = true }
+stravia-credential-protection = { workspace = true }
+stravia-runtime-contract = { workspace = true }
+uuid = { workspace = true }

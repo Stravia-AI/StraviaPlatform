@@ -712,7 +712,6 @@ mod tests {
                         mime_type: "image/jpeg".into(),
                         size: 32,
                     },
-                    derivative_bytes: bytes::Bytes::from_static(&[]),
                 },
             )
         };

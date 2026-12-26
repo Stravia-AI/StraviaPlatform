@@ -7561,7 +7561,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "stravia-admin",
  "stravia-core",
  "stravia-credential-protection",
  "stravia-media",
@@ -7590,6 +7589,17 @@ dependencies = [
  "wat",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "stravia-admin-test-support"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "stravia-core",
+ "stravia-credential-protection",
+ "stravia-runtime-contract",
+ "uuid",
 ]
 
 [[package]]
@@ -7706,6 +7716,7 @@ dependencies = [
  "stravia-credential-protection",
  "stravia-db",
  "stravia-media",
+ "stravia-media-test-support",
  "stravia-observation",
  "stravia-protocol-codec",
  "stravia-runtime-contract",
@@ -7900,6 +7911,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-media-test-support"
+version = "0.8.4"
+dependencies = [
+ "stravia-media",
+ "stravia-runtime-contract",
+]
+
+[[package]]
 name = "stravia-observation"
 version = "0.8.4"
 dependencies = [
@@ -8023,6 +8042,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "stravia-admin",
+ "stravia-admin-test-support",
  "stravia-api-contract",
  "stravia-core",
  "stravia-credential-protection",

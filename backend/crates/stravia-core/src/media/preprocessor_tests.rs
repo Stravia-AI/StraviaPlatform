@@ -7,6 +7,7 @@ use stravia_runtime_contract::Principal;
 use stravia_media::store::MediaDerivativeStore;
 
 use stravia_media::preprocessor::*;
+use stravia_media_test_support::{MediaPreprocessorExt, normalize_image};
 
 #[cfg(test)]
 mod tests {
@@ -83,12 +84,13 @@ mod tests {
     #[test]
     fn transparent_png_is_composited_on_white_without_upscaling() {
         let normalized = normalize_image(TRANSPARENT_PNG, "image/png").expect("normalized PNG");
-        assert_eq!((normalized.width, normalized.height), (2, 1));
+        let image = decode_jpeg(&normalized.bytes);
+        assert_eq!(image.dimensions(), (2, 1));
         assert_eq!(
             image::guess_format(&normalized.bytes).unwrap(),
             image::ImageFormat::Jpeg
         );
-        let image = decode_jpeg(&normalized.bytes).to_rgb8();
+        let image = image.to_rgb8();
         let transparent = image.get_pixel(1, 0).0;
         assert!(transparent.iter().all(|channel| *channel > 220));
     }
@@ -96,7 +98,7 @@ mod tests {
     #[test]
     fn static_webp_is_accepted_but_animation_is_rejected() {
         let normalized = normalize_image(STATIC_WEBP, "image/webp").expect("static WebP");
-        assert_eq!((normalized.width, normalized.height), (2, 1));
+        assert_eq!(decode_jpeg(&normalized.bytes).dimensions(), (2, 1));
         assert_eq!(
             normalize_image(ANIMATED_WEBP, "image/webp").unwrap_err(),
             MediaPreprocessError::AnimatedWebp
@@ -106,7 +108,7 @@ mod tests {
     #[test]
     fn exif_orientation_is_applied_and_derivative_has_no_metadata() {
         let normalized = normalize_image(ORIENTED_JPEG, "image/jpeg").expect("oriented JPEG");
-        assert_eq!((normalized.width, normalized.height), (1, 2));
+        assert_eq!(decode_jpeg(&normalized.bytes).dimensions(), (1, 2));
         assert!(
             !normalized
                 .bytes
@@ -130,7 +132,6 @@ mod tests {
     fn large_image_is_resized_once_to_the_bounded_longest_edge() {
         let source = encode_jpeg(4000, 1000, &vec![127; 4000 * 1000 * 3]);
         let normalized = normalize_image(&source, "image/jpeg").expect("normalized JPEG");
-        assert_eq!((normalized.width, normalized.height), (3072, 768));
         assert_ne!(normalized.bytes.as_ref(), source.as_slice());
         assert_eq!(decode_jpeg(&normalized.bytes).dimensions(), (3072, 768));
     }
@@ -240,13 +241,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [second.id.clone(), first.id.clone()]
         );
-        assert!(prepared.iter().all(|media| {
-            media.derivative().mime_type == "image/jpeg"
-                && matches!(
-                    image::guess_format(media.derivative_bytes().expect("image derivative")),
-                    Ok(image::ImageFormat::Jpeg)
+        for media in &prepared {
+            assert_eq!(media.derivative().mime_type, "image/jpeg");
+            let (_, bytes) = store
+                .read_artifact_bounded(
+                    &principal,
+                    &media.derivative().id,
+                    MAX_DERIVATIVE_BYTES as u64,
                 )
-        }));
+                .await
+                .expect("image derivative");
+            assert_eq!(
+                image::guess_format(&bytes).unwrap(),
+                image::ImageFormat::Jpeg
+            );
+        }
 
         let reused = preprocessor
             .preprocess(&principal, &[second.id.clone(), first.id.clone()])

@@ -7,6 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use stravia_admin::identity::AdminAuth;
+use stravia_admin_test_support::{seed_credential_mapping, seed_observation_input};
 use stravia_core::config::{GatewayConfig, StorageBackendKind};
 use stravia_core::db::models::DEFAULT_PROJECT_ID;
 use stravia_core::{Gateway, ProjectLifecycleHook, ResourceBlocker};
@@ -1912,10 +1913,9 @@ async fn principals_in_same_project_remain_strictly_isolated() -> anyhow::Result
     // Seed observation content & redaction mapping for Key A only; Key B must remain isolated.
     let secret = "sk-live-sharedprojectsecret1234567890";
     let text = format!("token is {secret}");
-    let admin = gw.admin();
-    let obs_a = admin.seed_observation_input(&key_a_id, &text).await?;
-    let obs_b = admin.seed_observation_input(&key_b_id, &text).await?;
-    admin.seed_credential_mapping(&key_a_id, secret).await?;
+    let obs_a = seed_observation_input(&gw, &key_a_id, &text).await?;
+    let obs_b = seed_observation_input(&gw, &key_b_id, &text).await?;
+    seed_credential_mapping(&gw, &key_a_id, secret).await?;
 
     assert_ne!(
         obs_a.input_content_ids[0], obs_b.input_content_ids[0],
