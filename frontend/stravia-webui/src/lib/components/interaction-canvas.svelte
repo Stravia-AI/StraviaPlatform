@@ -583,7 +583,8 @@ export async function focusLatest(): Promise<void> {
     if (event.target instanceof Element && !event.target.closest('.canvas-progress')) activeOpen = false
   }}
   onpointermovecapture={(event) => {
-    if (!event.buttons && (event.movementX || event.movementY)) blockStationaryHover = false
+    // 首次移入时浏览器可能没有上一个坐标，movementX/Y 均为零。布局引起的 pointerenter 不会触发此处理器。
+    if (!event.buttons) blockStationaryHover = false
   }}
   onfocusin={revealKeyboardFocus}
   onfocusout={(event) => {
