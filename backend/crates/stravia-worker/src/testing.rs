@@ -2,10 +2,15 @@
 pub use crate::control_plane::outbound_queue_capacity;
 use crate::{
     AuthenticatedWorker, ControlFrame, WorkerControlPlane, WorkerControlPlaneConfig,
-    WorkerControlStream, WorkerRuntimeView,
+    WorkerControlStream, WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeView,
 };
-use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{
+    StreamExt,
+    future::{BoxFuture, abortable},
+    stream::FuturesUnordered,
+};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::Arc;
 use stravia_worker_contract::{
     CapabilitySlot, CapacityUpdate, ExtOutcome, ExtRequest, ExtResponse, HardwareSnapshot, Hello,
@@ -13,7 +18,10 @@ use stravia_worker_contract::{
     StorageSnapshot, WorkerCapability, WorkerToPlatformMessage, decode_platform_message,
     encode_worker_message,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
+
+type Connection = JoinHandle<anyhow::Result<()>>;
 
 type Handler = Arc<dyn Fn(ExtRequest) -> BoxFuture<'static, ExtOutcome> + Send + Sync>;
 
@@ -34,7 +42,7 @@ pub struct TestWorkerPeerBuilder {
 pub struct TestWorkerPeer {
     extensions: Arc<Extensions>,
     updates: Option<mpsc::Sender<Vec<CapabilitySlot>>>,
-    connection: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    connection: Option<Connection>,
 }
 
 impl TestWorkerPeer {
@@ -120,41 +128,116 @@ impl TestWorkerPeerBuilder {
         peer.sink
             .send(ControlFrame::Text(encode_worker_message(&hello)?))
             .await?;
+        let events = plane.subscribe_events();
         let control = plane.clone();
         let server = tokio::spawn(async move { control.serve_connection(self.auth, server).await });
-        let Some(ControlFrame::Text(text)) = peer.source.recv().await? else {
-            anyhow::bail!("missing HelloAck")
-        };
-        let PlatformToWorkerMessage::HelloAck(ack) = decode_platform_message(&text)? else {
-            anyhow::bail!("expected HelloAck")
-        };
-        if let HelloAck::Rejected { code, .. } = *ack {
-            anyhow::bail!("worker admission rejected: {code:?}")
-        }
-        anyhow::ensure!(
-            plane
-                .worker_runtime_state(&worker_id)
-                .is_some_and(|s| s.connection_state.is_online()
-                    && s.runtime_id.as_ref() == Some(&self.runtime_id)),
-            "worker no longer online"
-        );
         let extensions = Arc::new(Extensions {
             handler: Mutex::new(self.handler),
             requests: Mutex::new(Vec::new()),
         });
         let (updates, rx) = mpsc::channel(16);
-        let state = extensions.clone();
-        let connection = tokio::spawn(async move {
-            let result = serve(peer, rx, state).await;
-            server.await??;
-            result
-        });
+        let ready = async {
+            wait_for_publication(events, &worker_id, &self.runtime_id).await?;
+            anyhow::ensure!(
+                plane
+                    .worker_runtime_state(&worker_id)
+                    .is_some_and(|s| s.connection_state.is_online()
+                        && s.runtime_id.as_ref() == Some(&self.runtime_id)),
+                "worker no longer online"
+            );
+            Ok(())
+        };
+        let connection = start_peer(peer, server, rx, extensions.clone(), ready).await?;
         Ok(TestWorkerPeer {
             extensions,
             updates: Some(updates),
             connection: Some(connection),
         })
     }
+}
+
+async fn wait_for_publication(
+    mut events: broadcast::Receiver<WorkerEvent>,
+    id: &str,
+    runtime: &RuntimeId,
+) -> anyhow::Result<()> {
+    // 同一批初始事件中，任务通知排在容量通知之后，且二者都晚于租约确认。
+    let mut online_at = None;
+    loop {
+        match events.recv().await? {
+            WorkerEvent::WorkerState {
+                worker_id,
+                runtime_id: Some(runtime_id),
+                connection_state: WorkerRuntimeConnectionState::Online,
+                timestamp_ms,
+                ..
+            } if worker_id == id && &runtime_id == runtime => online_at = Some(timestamp_ms),
+            WorkerEvent::WorkerTasksChanged {
+                worker_id,
+                timestamp_ms,
+                ..
+            } if worker_id == id && Some(timestamp_ms) == online_at => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+async fn receive_ack(peer: &mut WorkerControlStream) -> anyhow::Result<()> {
+    let Some(ControlFrame::Text(text)) = peer.source.recv().await? else {
+        anyhow::bail!("missing HelloAck")
+    };
+    let PlatformToWorkerMessage::HelloAck(ack) = decode_platform_message(&text)? else {
+        anyhow::bail!("expected HelloAck")
+    };
+    if let HelloAck::Rejected { code, .. } = *ack {
+        anyhow::bail!("worker admission rejected: {code:?}")
+    }
+    Ok(())
+}
+
+async fn start_peer(
+    mut peer: WorkerControlStream,
+    mut server: Connection,
+    updates: mpsc::Receiver<Vec<CapabilitySlot>>,
+    extensions: Arc<Extensions>,
+    ready: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<Connection> {
+    let timeout = WorkerControlPlaneConfig::default().hello_timeout;
+    let ack = tokio::time::timeout(timeout, receive_ack(&mut peer)).await;
+    if let Err(error) = ack {
+        drop(peer);
+        server.abort();
+        match server.await {
+            Err(join) if join.is_cancelled() => {}
+            result => result??,
+        }
+        return Err(error.into());
+    }
+    if let Err(error) = ack? {
+        drop(peer);
+        server.await??;
+        return Err(error);
+    }
+    // 等待发布期间也要消费握手后的补发帧，避免双工队列填满后双方互等。
+    let mut client = Box::pin(serve(peer, updates, extensions));
+    let admission = tokio::select! {
+        result = &mut server => {
+            result??;
+            anyhow::bail!("control connection closed during admission");
+        }
+        result = &mut client => result.and(Err(anyhow::anyhow!("peer closed during admission"))),
+        result = async { tokio::time::timeout(timeout, ready).await? } => result,
+    };
+    if let Err(error) = admission {
+        drop(client);
+        server.await??;
+        return Err(error);
+    }
+    Ok(tokio::spawn(async move {
+        let result = client.await;
+        server.await??;
+        result
+    }))
 }
 
 fn hello(
@@ -208,6 +291,7 @@ async fn serve(
     extensions: Arc<Extensions>,
 ) -> anyhow::Result<()> {
     let mut pending = FuturesUnordered::new();
+    let mut cancellations = HashMap::new();
     let mut seq = 0;
     loop {
         let msg = tokio::select! {
@@ -216,10 +300,19 @@ async fn serve(
                 seq += 1;
                 WorkerToPlatformMessage::CapacityUpdate(CapacityUpdate {seq, capability_slots})
             }
-            Some(response) = pending.next(), if !pending.is_empty() => WorkerToPlatformMessage::ExtResponse(Box::new(response)),
+            Some(response) = pending.next(), if !pending.is_empty() => {
+                let Ok(response): Result<ExtResponse, _> = response else { continue };
+                cancellations.remove(&(response.request_id.clone(), response.namespace.clone()));
+                WorkerToPlatformMessage::ExtResponse(Box::new(response))
+            }
             frame = peer.source.recv() => match frame? {
                 None | Some(ControlFrame::Close(_)) => return Ok(()),
-                Some(ControlFrame::Ping(bytes)) => { peer.sink.send(ControlFrame::Pong(bytes)).await?; continue; }
+                Some(ControlFrame::Ping(bytes)) => {
+                    if peer.sink.send(ControlFrame::Pong(bytes)).await.is_err() {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 Some(ControlFrame::Pong(_)) => continue,
                 Some(ControlFrame::Binary(_)) => anyhow::bail!("unexpected binary control frame"),
                 Some(ControlFrame::Text(text)) => match decode_platform_message(&text)? {
@@ -227,18 +320,28 @@ async fn serve(
                     PlatformToWorkerMessage::ExtRequest(req) => {
                         extensions.requests.lock().push((*req).clone());
                         let handler = extensions.handler.lock().clone();
-                        pending.push(async move {
+                        let key = (req.request_id.clone(), req.namespace.clone());
+                        let (response, abort) = abortable(async move {
                             ExtResponse { request_id: req.request_id.clone(), namespace: req.namespace.clone(), outcome: handler(*req).await }
                         });
+                        cancellations.insert(key, abort);
+                        pending.push(response);
+                        continue;
+                    }
+                    PlatformToWorkerMessage::ExtCancel(cancel) => {
+                        if let Some(abort) = cancellations.remove(&(cancel.request_id, cancel.namespace)) {
+                            abort.abort();
+                        }
                         continue;
                     }
                     _ => continue,
                 }
             }
         };
-        peer.sink
-            .send(ControlFrame::Text(encode_worker_message(&msg)?))
-            .await?;
+        let text = encode_worker_message(&msg)?;
+        if peer.sink.send(ControlFrame::Text(text)).await.is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -248,6 +351,81 @@ mod tests {
     use stravia_worker_contract::{
         RequestId, TaskError, TaskErrorCode, decode_worker_message, encode_platform_message,
     };
+
+    fn state() -> Arc<Extensions> {
+        Arc::new(Extensions {
+            handler: Mutex::new(Arc::new(|_| Box::pin(std::future::pending()))),
+            requests: Mutex::new(vec![]),
+        })
+    }
+
+    #[tokio::test]
+    async fn rejected_or_malformed_ack_joins_the_server_before_returning() -> anyhow::Result<()> {
+        use stravia_worker_contract::HelloRejectCode;
+        let rejected = PlatformToWorkerMessage::HelloAck(Box::new(HelloAck::Rejected {
+            code: HelloRejectCode::WorkerDisabled,
+            message: "disabled".into(),
+            platform_protocol_version: ProtocolVersion::CURRENT,
+            retryable: false,
+        }));
+        for text in [encode_platform_message(&rejected)?, "not json".into()] {
+            let (mut server, peer) = WorkerControlStream::duplex(1);
+            let (done, mut closed) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                server.sink.send(ControlFrame::Text(text)).await?;
+                assert!(server.source.recv().await?.is_none());
+                done.send(()).unwrap();
+                Ok(())
+            });
+            let (_updates, rx) = mpsc::channel(1);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                start_peer(peer, task, rx, state(), std::future::pending()),
+            )
+            .await?;
+            assert!(result.is_err());
+            closed.try_recv()?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn publication_waits_for_matching_runtime_and_final_task_event() -> anyhow::Result<()> {
+        let (tx, events) = broadcast::channel(8);
+        let runtime = RuntimeId::new("current");
+        let published = wait_for_publication(events, "node", &runtime);
+        tokio::pin!(published);
+        let tasks = WorkerEvent::WorkerTasksChanged {
+            worker_id: "node".into(),
+            timestamp_ms: 1,
+            active_task_ids: vec![],
+        };
+        for id in ["previous", "current"] {
+            tx.send(WorkerEvent::WorkerState {
+                worker_id: "node".into(),
+                runtime_id: Some(RuntimeId::new(id)),
+                connection_state: WorkerRuntimeConnectionState::Online,
+                admin_state: None,
+                timestamp_ms: 1,
+            })?;
+            assert!(futures::poll!(&mut published).is_pending());
+            tx.send(tasks.clone())?;
+        }
+        assert!(futures::poll!(&mut published).is_ready());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replies_to_a_closed_server_are_normal_disconnects() -> anyhow::Result<()> {
+        let (mut server, peer) = WorkerControlStream::duplex(1);
+        let (_updates, rx) = mpsc::channel(1);
+        server
+            .sink
+            .send(ControlFrame::Ping(Default::default()))
+            .await?;
+        drop(server);
+        serve(peer, rx, state()).await
+    }
 
     #[tokio::test]
     async fn stalled_handler_does_not_block_another_request_or_disconnect() -> anyhow::Result<()> {

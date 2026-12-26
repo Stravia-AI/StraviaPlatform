@@ -327,11 +327,8 @@ fn make_registry(
     )))
 }
 
-#[tokio::test]
-async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<()> {
-    use stravia_worker::testing::TestWorkerPeer;
-    use stravia_worker_contract::FEATURE_EXTENSION_CHANNEL;
-
+async fn peer_fixture()
+-> anyhow::Result<(Arc<WorkerControlPlane>, stravia_worker::AuthenticatedWorker)> {
     let storage = test_storage();
     let plane = make_registry(storage.clone(), WorkerControlPlaneConfig::default(), vec![])?;
     let auth = WorkerAuthService::new(
@@ -353,6 +350,27 @@ async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<
     let auth = auth
         .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
         .await?;
+    Ok((plane, auth))
+}
+
+fn peer_request(op: &str) -> ExtRequest {
+    ExtRequest {
+        request_id: RequestId::new(op),
+        namespace: "ext.echo.v1".into(),
+        op: op.into(),
+        timeout_ms: 2000,
+        payload: serde_json::json!({"ping": true}),
+        transfer_grants: Default::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<()> {
+    use stravia_worker::testing::TestWorkerPeer;
+    use stravia_worker_contract::FEATURE_EXTENSION_CHANNEL;
+
+    let (plane, auth) = peer_fixture().await?;
+    let worker = auth.worker.clone();
     let mut peer = TestWorkerPeer::builder(auth)
         .runtime_id("peer-runtime")
         .features(vec![FEATURE_EXTENSION_CHANNEL])
@@ -376,14 +394,7 @@ async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<
             .capability_slots,
         slots
     );
-    let request = ExtRequest {
-        request_id: RequestId::new("peer-request"),
-        namespace: "ext.echo.v1".into(),
-        op: "ping".into(),
-        timeout_ms: 2000,
-        payload: serde_json::json!({"ping": true}),
-        transfer_grants: Default::default(),
-    };
+    let request = peer_request("ping");
     let reply = plane.ext_request(&worker.id, request.clone()).await?;
     assert!(matches!(reply.outcome, ExtOutcome::Ok {payload, ..} if payload == request.payload));
     peer.set_ext_handler(|_| async {
@@ -404,6 +415,59 @@ async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<
             .connection_state
             .is_online()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_worker_peer_cancels_in_flight_handler_and_accepts_server_close() -> anyhow::Result<()>
+{
+    use stravia_worker::testing::TestWorkerPeer;
+    use tokio::sync::{Barrier, mpsc, oneshot};
+
+    let (plane, auth) = peer_fixture().await?;
+    let id = auth.worker.id.clone();
+    let barrier = Arc::new(Barrier::new(2));
+    let (started, mut receivers) = mpsc::channel(1);
+    let mut peer = TestWorkerPeer::builder(auth)
+        .ext_handler(move |request| {
+            let barrier = barrier.clone();
+            let started = started.clone();
+            async move {
+                barrier.wait().await;
+                if request.op == "stall" {
+                    let (_held, released) = oneshot::channel::<()>();
+                    started.send(released).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+                ExtOutcome::Err {
+                    error: TaskError::new(TaskErrorCode::SlotBusy, "busy"),
+                }
+            }
+        })
+        .connect(&plane)
+        .await?;
+    let released = {
+        let stalled = plane.ext_request(&id, peer_request("stall"));
+        tokio::pin!(stalled);
+        tokio::select! {
+            result = &mut stalled => anyhow::bail!("stalled request ended early: {result:?}"),
+            result = plane.ext_request(&id, peer_request("fail")) => {
+                assert!(matches!(result?.outcome, ExtOutcome::Err {error} if error.code == TaskErrorCode::SlotBusy));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), receivers.recv())
+            .await?
+            .unwrap()
+    };
+    // 丢弃 RPC 触发 ExtCancel，必须在断连前释放挂起的 handler。
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), released)
+            .await?
+            .is_err()
+    );
+    plane.disconnect_worker(&id, None).await?;
+    peer.disconnect().await?;
+    assert_eq!(peer.recorded_ext_requests().len(), 2);
     Ok(())
 }
 

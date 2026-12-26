@@ -45,4 +45,5 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+stravia-worker = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

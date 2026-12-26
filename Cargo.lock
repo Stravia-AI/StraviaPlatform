@@ -8503,6 +8503,7 @@ dependencies = [
  "sha2 0.11.3",
  "stravia-media",
  "stravia-runtime-contract",
+ "stravia-worker",
  "stravia-worker-contract",
  "tempfile",
  "thiserror 2.0.21",
