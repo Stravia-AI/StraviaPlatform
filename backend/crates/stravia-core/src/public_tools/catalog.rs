@@ -46,6 +46,10 @@ impl ContributedCatalog {
     }
 }
 
+fn reserved(gateway: &crate::Gateway, name: &str) -> bool {
+    name.starts_with("agent_") || gateway.public_tool_registry.tools.contains_key(name)
+}
+
 fn catalog_conflict() -> ToolError {
     ToolError::new("tool_catalog_conflict", "Conflicting tool name in catalog")
 }
@@ -91,8 +95,7 @@ impl ContributedCatalog {
             for tool in contributor.list_visible_tools(gateway, context).await? {
                 let name = &tool.exposed_name;
                 if self.owner(name, scope)? != Some(index)
-                    || name.starts_with("agent_")
-                    || gateway.public_tool_registry.tools.contains_key(name)
+                    || reserved(gateway, name)
                     || !names.insert(name.clone())
                 {
                     return Err(catalog_conflict());
@@ -101,6 +104,43 @@ impl ContributedCatalog {
             }
         }
         Ok(tools)
+    }
+
+    // Key 可以跳过发现。仅复验目标名称，主目录无法确认是否重名时仍须拒绝执行。
+    async fn check_contribution(
+        &self,
+        gateway: &crate::Gateway,
+        name: &str,
+        context: &ToolContext,
+        scope: &str,
+        index: usize,
+    ) -> Result<(), ToolError> {
+        if reserved(gateway, name)
+            || self
+                .primary
+                .list_visible_tools(gateway, context, scope)
+                .await?
+                .iter()
+                .any(|tool| tool.exposed_name == name)
+        {
+            return Err(catalog_conflict());
+        }
+        let contributor = &self.contributors[index];
+        if matches!(context.subject, ToolSubject::Cli { .. })
+            && !contributor.exposes_cli_extension(name)
+        {
+            return Err(ToolError::new("tool_not_found", "Unknown tool"));
+        }
+        let tools = contributor.list_visible_tools(gateway, context).await?;
+        match tools
+            .iter()
+            .filter(|tool| tool.exposed_name == name)
+            .count()
+        {
+            0 => Err(ToolError::new("tool_not_found", "Unknown tool")),
+            1 => Ok(()),
+            _ => Err(catalog_conflict()),
+        }
     }
 
     pub(super) async fn call_visible_tool(
@@ -117,15 +157,8 @@ impl ContributedCatalog {
                 .call_visible_tool(gateway, name, arguments, context, scope)
                 .await;
         };
-        // Key 可直接调用而不先发现。执行前重新确认名称归属、冲突和可见性。
-        if !self
-            .list_visible_tools(gateway, context, scope)
-            .await?
-            .iter()
-            .any(|tool| tool.exposed_name == name)
-        {
-            return Err(ToolError::new("tool_not_found", "Unknown tool"));
-        }
+        self.check_contribution(gateway, name, context, scope, index)
+            .await?;
         self.contributors[index]
             .call_visible_tool(gateway, name, arguments, context)
             .await
@@ -232,6 +265,26 @@ impl PlatformTool for CatalogCall {
 }
 
 impl AuthorizedTools {
+    // CLI 在根准入或文件收存前检查可见性；交接执行时仍须再次复验。
+    pub(super) async fn check_cli_visibility(&self, name: &str) -> Result<(), ToolError> {
+        let catalog = &self.gateway.tool_catalog_provider;
+        if let Some(index) = catalog.owner(name, &self.scope)? {
+            return catalog
+                .check_contribution(&self.gateway, name, &self.context, &self.scope, index)
+                .await;
+        }
+        if self
+            .list()
+            .await?
+            .iter()
+            .any(|tool| tool.exposed_name == name)
+        {
+            Ok(())
+        } else {
+            Err(ToolError::new("tool_not_found", "Unknown tool"))
+        }
+    }
+
     pub(super) async fn call_catalog(
         &self,
         name: &str,

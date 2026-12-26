@@ -9,12 +9,35 @@ mod media_generation;
 mod snapshots;
 mod tool_executions;
 
-struct Contribution(&'static str);
+#[derive(Clone)]
+struct Contribution {
+    name: &'static str,
+    copies: usize,
+    cli: bool,
+    discoveries: Arc<AtomicUsize>,
+    fail: bool,
+}
+
+impl Contribution {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            copies: 1,
+            cli: false,
+            discoveries: Default::default(),
+            fail: false,
+        }
+    }
+}
 
 #[async_trait]
 impl ToolCatalogContributor for Contribution {
     fn owns(&self, name: &str) -> bool {
-        self.0 == name
+        self.name == name
+    }
+
+    fn exposes_cli_extension(&self, name: &str) -> bool {
+        self.cli && self.owns(name)
     }
 
     async fn list_visible_tools(
@@ -22,12 +45,19 @@ impl ToolCatalogContributor for Contribution {
         _: &Gateway,
         _: &ToolContext,
     ) -> Result<Vec<ResolvedTool>, ToolError> {
-        Ok(vec![ResolvedTool {
-            exposed_name: self.0.into(),
-            description: None,
-            input_schema: json!({"type":"object"}),
-            output_schema: None,
-        }])
+        self.discoveries.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(ToolError::new("catalog_offline", "Discovery failed"));
+        }
+        Ok(vec![
+            ResolvedTool {
+                exposed_name: self.name.into(),
+                description: None,
+                input_schema: json!({"type":"object"}),
+                output_schema: None,
+            };
+            self.copies
+        ])
     }
 
     async fn call_visible_tool(
@@ -37,15 +67,15 @@ impl ToolCatalogContributor for Contribution {
         _: Value,
         _: &ToolContext,
     ) -> Result<ToolOutput, ToolError> {
-        assert_eq!(name, self.0);
-        Ok(ToolOutput::success(json!(self.0)))
+        assert_eq!(name, self.name);
+        Ok(ToolOutput::success(json!(self.name)))
     }
 }
 
 #[async_trait]
 impl crate::GatewayExtension for Contribution {
     async fn install(&self, _: &Gateway, ext: &mut crate::GatewayExtensions) -> anyhow::Result<()> {
-        ext.tool_catalog_contributors.push(Arc::new(Self(self.0)));
+        ext.tool_catalog_contributors.push(Arc::new(self.clone()));
         Ok(())
     }
 }
@@ -54,8 +84,8 @@ impl crate::GatewayExtension for Contribution {
 async fn contributors_extend_the_authorized_catalog_without_granting_cli_access() {
     let app = test_app_with_builder(Default::default(), |builder| {
         builder
-            .extension(Arc::new(Contribution("second")))
-            .tool_catalog_contributor(Arc::new(Contribution("first")))
+            .extension(Arc::new(Contribution::new("second")))
+            .tool_catalog_contributor(Arc::new(Contribution::new("first")))
     })
     .await;
     let tools = app.tools().await;
@@ -100,7 +130,7 @@ async fn contributors_extend_the_authorized_catalog_without_granting_cli_access(
 #[tokio::test]
 async fn contributor_cannot_shadow_an_existing_tool_even_without_discovery() {
     let app = test_app_with_builder(Default::default(), |builder| {
-        builder.extension(Arc::new(Contribution("echo")))
+        builder.extension(Arc::new(Contribution::new("echo")))
     })
     .await;
     let tools = app.tools().await;
@@ -116,6 +146,154 @@ async fn contributor_cannot_shadow_an_existing_tool_even_without_discovery() {
         tools.list().await.unwrap_err().code,
         "tool_catalog_conflict"
     );
+}
+
+struct Primary(Contribution);
+
+#[async_trait]
+impl ToolCatalogProvider for Primary {
+    async fn authorize_scope(
+        &self,
+        _: &Gateway,
+        _: &ToolContext,
+        _: &str,
+    ) -> Result<(), ToolAccessError> {
+        Ok(())
+    }
+    async fn list_visible_tools(
+        &self,
+        gateway: &Gateway,
+        context: &ToolContext,
+        _: &str,
+    ) -> Result<Vec<ResolvedTool>, ToolError> {
+        self.0.list_visible_tools(gateway, context).await
+    }
+    async fn call_visible_tool(
+        &self,
+        _: &Gateway,
+        _: &str,
+        _: Value,
+        _: &ToolContext,
+        _: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        Err(ToolError::new("tool_not_found", "Unknown tool"))
+    }
+}
+
+#[tokio::test]
+async fn contributor_calls_ignore_unrelated_discovery_failures_and_duplicates() {
+    for fail in [true, false] {
+        let unrelated = Contribution {
+            fail,
+            copies: 2,
+            ..Contribution::new("other")
+        };
+        let app = test_app_with_builder(Default::default(), |builder| {
+            builder
+                .extension(Arc::new(unrelated.clone()))
+                .extension(Arc::new(Contribution {
+                    cli: true,
+                    ..Contribution::new("healthy")
+                }))
+        })
+        .await;
+        let key = app.tools().await;
+        let cli = app
+            .gateway
+            .authorize_tools(
+                ToolContext::cli("owner".into(), "default".into()),
+                "unified",
+            )
+            .await
+            .unwrap();
+        for tools in [&key, &cli] {
+            let result = tools
+                .call("healthy", json!({}), Default::default())
+                .await
+                .unwrap();
+            assert_eq!(result.structured_content, json!("healthy"));
+        }
+        assert_eq!(unrelated.discoveries.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            key.list().await.unwrap_err().code,
+            if fail {
+                "catalog_offline"
+            } else {
+                "tool_catalog_conflict"
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn contributor_calls_fail_closed_on_ambiguous_hidden_or_unverifiable_targets() {
+    let app = test_app().await;
+    let context = app.tools().await.context;
+    for (primary, copies, owners, expected) in [
+        (Contribution::new("primary"), 1, 2, "tool_catalog_conflict"),
+        (Contribution::new("primary"), 2, 1, "tool_catalog_conflict"),
+        (Contribution::new("primary"), 0, 1, "tool_not_found"),
+        (Contribution::new("target"), 1, 1, "tool_catalog_conflict"),
+        (
+            Contribution {
+                fail: true,
+                ..Contribution::new("primary")
+            },
+            1,
+            1,
+            "catalog_offline",
+        ),
+    ] {
+        let contributors = (0..owners)
+            .map(|_| {
+                Arc::new(Contribution {
+                    copies,
+                    ..Contribution::new("target")
+                }) as Arc<dyn ToolCatalogContributor>
+            })
+            .collect();
+        let catalog = ContributedCatalog::new(Some(Arc::new(Primary(primary))), contributors);
+        let result = catalog
+            .call_visible_tool(&app.gateway, "target", json!({}), &context, "unified")
+            .await;
+        assert_eq!(result.unwrap_err().code, expected);
+    }
+}
+
+#[tokio::test]
+async fn cli_opt_in_is_limited_to_unified_scope() {
+    let app = test_app_with_builder(Default::default(), |builder| {
+        builder
+            .tool_catalog_provider(Arc::new(Primary(Contribution::new("primary"))))
+            .extension(Arc::new(Contribution {
+                cli: true,
+                ..Contribution::new("extra")
+            }))
+    })
+    .await;
+    let context = ToolContext::cli("owner".into(), "default".into());
+    for scope in ["unified", "custom"] {
+        let tools = app
+            .gateway
+            .authorize_tools(context.clone(), scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            tools
+                .list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|tool| tool.exposed_name == "extra"),
+            scope == "unified"
+        );
+        let result = tools.call("extra", json!({}), Default::default()).await;
+        if scope == "unified" {
+            assert_eq!(result.unwrap().structured_content, json!("extra"));
+        } else {
+            assert_eq!(result.unwrap_err().code, "tool_not_found");
+        }
+    }
 }
 
 struct EchoTool;

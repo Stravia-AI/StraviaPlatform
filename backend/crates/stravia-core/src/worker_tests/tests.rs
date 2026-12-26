@@ -232,8 +232,10 @@ async fn ce_seams_and_extension_registry_enforce_neutral_contracts() -> anyhow::
     assert_eq!(bundle.generation, 7);
     assert!(bundle.official_grant.is_none());
 
+    #[derive(Default)]
     struct TestExtHandler {
         ns: String,
+        disconnect_order: Option<Arc<AtomicU64>>,
         events: AtomicU64,
         responses: AtomicU64,
         disconnected: AtomicBool,
@@ -296,24 +298,27 @@ async fn ce_seams_and_extension_registry_enforce_neutral_contracts() -> anyhow::
         ) -> anyhow::Result<()> {
             assert_eq!(epoch, None);
             self.disconnected.store(true, Ordering::SeqCst);
+            // 注册表不保证遍历顺序，令实际第一个执行者失败。
+            if let Some(order) = &self.disconnect_order {
+                anyhow::ensure!(
+                    order.fetch_add(1, Ordering::SeqCst) != 0,
+                    "first cleanup failed"
+                );
+            }
             Ok(())
         }
     }
 
     let handler = Arc::new(TestExtHandler {
         ns: "custom.ext".to_owned(),
-        events: AtomicU64::new(0),
-        responses: AtomicU64::new(0),
-        disconnected: AtomicBool::new(false),
+        ..Default::default()
     });
     assert!(
         WorkerExtensionRegistry::new(vec![
             handler.clone(),
             Arc::new(TestExtHandler {
                 ns: "custom.ext".to_owned(),
-                events: AtomicU64::new(0),
-                responses: AtomicU64::new(0),
-                disconnected: AtomicBool::new(false),
+                ..Default::default()
             })
         ])
         .is_err(),
@@ -405,6 +410,26 @@ async fn ce_seams_and_extension_registry_enforce_neutral_contracts() -> anyhow::
     assert_eq!(handler.events.load(Ordering::SeqCst), 1);
     assert_eq!(handler.responses.load(Ordering::SeqCst), 1);
     assert!(handler.disconnected.load(Ordering::SeqCst));
+
+    let calls = Arc::new(AtomicU64::new(0));
+    let handlers = ["custom.a", "custom.b"].map(|ns| {
+        Arc::new(TestExtHandler {
+            ns: ns.into(),
+            disconnect_order: Some(calls.clone()),
+            ..Default::default()
+        })
+    });
+    let registry = WorkerExtensionRegistry::new(vec![handlers[0].clone(), handlers[1].clone()])?;
+    let error = registry
+        .on_worker_disconnected("w1", Some(&rt_id), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "first cleanup failed");
+    assert!(
+        handlers
+            .iter()
+            .all(|handler| handler.disconnected.load(Ordering::SeqCst))
+    );
 
     let eph_dir = tempfile::tempdir()?;
     let cleaner = LocalEphemeralTransferCleaner::new(eph_dir.path());

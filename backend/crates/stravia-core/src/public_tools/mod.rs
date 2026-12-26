@@ -791,16 +791,11 @@ impl AuthorizedTools {
                 }
             }
             // 不让已收回的扩展或只在其他作用域存在的同名工具进入根准入。
-            if !self.cli_exposes(name)
-                || (files.is_none()
-                    && catalog::is_catalog_call(name)
-                    && !self
-                        .list()
-                        .await?
-                        .iter()
-                        .any(|tool| tool.exposed_name == name))
-            {
+            if !self.cli_exposes(name) {
                 return Err(ToolError::new("tool_not_found", "Unknown tool"));
+            }
+            if files.is_none() && catalog::is_catalog_call(name) {
+                self.check_cli_visibility(name).await?;
             }
         }
         context.request_cancellation = Some(cancellation);

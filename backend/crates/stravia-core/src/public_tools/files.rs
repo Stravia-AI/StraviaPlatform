@@ -170,14 +170,7 @@ impl AuthorizedTools {
         if total > MAX_PRINCIPAL_STAGING_BYTES {
             return Err(invalid());
         }
-        if !self
-            .list()
-            .await?
-            .iter()
-            .any(|tool| tool.exposed_name == name)
-        {
-            return Err(ToolError::new("tool_not_found", "Unknown tool"));
-        }
+        self.check_cli_visibility(name).await?;
         let owner = self.context.execution_principal();
         let store = self
             .gateway

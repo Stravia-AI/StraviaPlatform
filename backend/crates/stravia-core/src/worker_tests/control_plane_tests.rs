@@ -1278,6 +1278,7 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     struct TrackExt {
         disconnects: AtomicUsize,
         last_rt: Mutex<Option<String>>,
+        last_epoch: parking_lot::Mutex<Option<u64>>,
     }
     #[async_trait]
     impl WorkerExtensionHandler for TrackExt {
@@ -1312,8 +1313,9 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
             &self,
             _worker_id: &str,
             runtime_id: Option<&RuntimeId>,
-            _: Option<u64>,
+            epoch: Option<u64>,
         ) -> anyhow::Result<()> {
+            *self.last_epoch.lock() = epoch;
             self.disconnects.fetch_add(1, Ordering::SeqCst);
             *self.last_rt.lock().await = runtime_id.map(|r| r.as_str().to_owned());
             Ok(())
@@ -1324,20 +1326,32 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     let ext = Arc::new(TrackExt {
         disconnects: AtomicUsize::new(0),
         last_rt: Mutex::new(None),
+        last_epoch: Default::default(),
     });
     let auth = WorkerAuthService::new(
         Arc::clone(&storage),
         Arc::from("inst-grace"),
         SidecarBootstrapManager::new(),
     );
-    let registry = make_registry(
+    let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
         Arc::clone(&storage),
+        "inst-grace".into(),
+        WorkerControlSeams {
+            admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
+                EpochTracker::default(),
+            ))),
+            entitlement_provider: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
+                CeWorkerEntitlementProvider,
+            ))),
+            extension_registry: Arc::new(parking_lot::RwLock::new(WorkerExtensionRegistry::new(
+                vec![ext.clone()],
+            )?)),
+        },
         WorkerControlPlaneConfig {
             reconnect_grace: Duration::from_millis(120),
             ..Default::default()
         },
-        vec![ext.clone()],
-    )?;
+    ));
 
     let w = storage
         .workers()
@@ -1544,6 +1558,12 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     assert_eq!(ext.disconnects.load(Ordering::SeqCst), 0);
 
     // Scenario B: Submit task-3, disconnect, reconnect immediately with DIFFERENT runtime_id -> immediate EngineCrashed!
+    let old_epoch = registry
+        .worker_runtime_state(&w.id)
+        .await
+        .unwrap()
+        .connection_epoch
+        .unwrap();
     let handle3 = registry.submit_task(&w.id, submit_req("task-3")).await?;
     let _ = recv_platform_msg(&mut c2).await?;
     drop(c2);
@@ -1561,6 +1581,14 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     }
     assert_eq!(ext.disconnects.load(Ordering::SeqCst), 1);
     assert_eq!(ext.last_rt.lock().await.as_deref(), Some("rt-1"));
+    let new_epoch = registry
+        .worker_runtime_state(&w.id)
+        .await
+        .unwrap()
+        .connection_epoch
+        .unwrap();
+    assert_ne!(new_epoch, old_epoch);
+    assert_eq!(*ext.last_epoch.lock(), Some(old_epoch));
 
     // Scenario C: Submit task-4, disconnect, wait for 120ms grace expiry -> task-4 fails, Offline, download preserved in DB!
     let handle4 = registry.submit_task(&w.id, submit_req("task-4")).await?;
@@ -1582,6 +1610,7 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
         WorkerRuntimeConnectionState::Offline
     );
     assert_eq!(ext.disconnects.load(Ordering::SeqCst), 2);
+    assert_eq!(*ext.last_epoch.lock(), Some(new_epoch));
     let db_dl = storage.workers().get_download_job(&dl.id).await?.unwrap();
     assert_eq!(db_dl.status, WorkerDownloadJobStatus::Queued);
     Ok(())

@@ -41,10 +41,32 @@ impl WorkerDeleteGuard for Subscriber {
 }
 
 #[async_trait::async_trait]
+impl ProjectLifecycleHook for Subscriber {
+    async fn before_delete_project(&self, id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+        self.check_delete(id).await
+    }
+    async fn on_project_deleted(&self, _: &str) -> anyhow::Result<()> {
+        self.record()
+    }
+}
+
+#[async_trait::async_trait]
+impl MaintenanceSweepHook for Subscriber {
+    async fn sweep_short_lived(&self, _: i64) -> anyhow::Result<()> {
+        self.record()
+    }
+    async fn sweep_retention(&self, _: i64, _: Duration) -> anyhow::Result<()> {
+        self.record()
+    }
+}
+
+#[async_trait::async_trait]
 impl GatewayExtension for Subscriber {
     async fn install(&self, _: &Gateway, ext: &mut GatewayExtensions) -> anyhow::Result<()> {
         ext.resource_lifecycle_hooks.push(Arc::new(self.clone()));
         ext.worker_delete_guards.push(Arc::new(self.clone()));
+        ext.project_lifecycle_hooks.push(Arc::new(self.clone()));
+        ext.maintenance_sweep_hooks.push(Arc::new(self.clone()));
         Ok(())
     }
 }
@@ -67,24 +89,37 @@ async fn subscriptions_keep_builder_and_extension_hooks_and_fail_closed() -> any
         .extension(subscriber("second"))
         .worker_delete_guard(subscriber(first))
         .resource_lifecycle_hook(subscriber(first))
+        .project_lifecycle_hook(subscriber(first))
+        .maintenance_sweep_hook(subscriber(first))
         .extension(subscriber("third"))
         .build()
         .await?;
+        let check = |failed| {
+            assert_eq!(failed, first == "broken");
+            assert_eq!(
+                std::mem::take(&mut *events.lock()),
+                [first, "second", "third"]
+            );
+        };
+        let project = gateway.project_lifecycle_hook();
+        check(project.before_delete_project("project").await.is_err());
+        check(project.on_project_deleted("project").await.is_err());
+        let maintenance = gateway.maintenance_sweep_hook();
+        check(maintenance.sweep_short_lived(1).await.is_err());
+        check(
+            maintenance
+                .sweep_retention(1, Duration::from_secs(60))
+                .await
+                .is_err(),
+        );
         let notification = gateway
             .resource_lifecycle_hook()
             .unwrap()
             .history_released()
             .await;
-        assert_eq!(notification.is_err(), first == "broken");
-        assert_eq!(
-            std::mem::take(&mut *events.lock()),
-            [first, "second", "third"]
-        );
+        check(notification.is_err());
         let blockers = gateway.worker_delete_guard().check_delete("worker").await;
-        assert_eq!(
-            std::mem::take(&mut *events.lock()),
-            [first, "second", "third"]
-        );
+        check(blockers.is_err());
         if first == "broken" {
             assert_eq!(blockers.unwrap_err().to_string(), "subscriber failed");
         } else {
