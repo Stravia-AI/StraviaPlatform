@@ -118,6 +118,8 @@ pub enum RouteTargetStatus {
         credential_invalid: bool,
         /// Provider allowance guard or this exact upstream model is suspended.
         allowance_suspended: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model_routing_hold: Option<stravia_core::gateway::ModelRoutingHoldInfo>,
         cooldown_remaining_ms: Option<u64>,
     },
     Worker {
@@ -308,6 +310,7 @@ impl RouteModule<'_> {
             BTreeMap::new();
 
         let space_id = self.text_space_id(&route).await?;
+        let routing_holds = self.gw.model_routing_holds();
         let mut statuses = Vec::with_capacity(route.targets.len());
         for target in route.targets {
             let key = stravia_core::router::persisted_target_key(&target);
@@ -354,7 +357,19 @@ impl RouteModule<'_> {
                         } else {
                             false
                         };
+                    let model_routing_hold = if routing_holds.is_empty() {
+                        None
+                    } else {
+                        self.gw
+                            .storage
+                            .provider_models()
+                            .find(provider_id.as_str(), model_id.as_str())
+                            .await?
+                            .filter(|m| m.effective_available())
+                            .and_then(|m| routing_holds.get(&(m.provider_id, m.model_id)).cloned())
+                    };
                     statuses.push(RouteTargetStatus::Provider {
+                        model_routing_hold,
                         target_id: target.id.into(),
                         provider_id: provider_id.into(),
                         model: model_id.into(),

@@ -682,6 +682,9 @@ impl Gateway {
             worker_storage,
             Arc::clone(&worker_connection_registry),
         ));
+        let fingerprints = Arc::new(crate::fingerprint::Runtime::new(
+            paths.fingerprint_bank_dir(),
+        ));
         let route_policy_state = router::RoutePolicyState::new(runtime_cache.clone());
         let cache_affinity = route_policy_state.affinity().clone();
         let mut gw = Self {
@@ -747,6 +750,9 @@ impl Gateway {
             _sqlite_pool: sqlite_pool,
             _postgres_pool: postgres_pool,
             history_marker_execution_gate: Arc::new(tokio::sync::RwLock::new(())),
+            fingerprints,
+            model_routing_hold_provider: Default::default(),
+            allowance_suspension_observer: Default::default(),
             lifecycle: Arc::new(GatewayLifecycle::new()),
             resources: Arc::default(),
             provider_model_sync: Arc::new(
@@ -822,6 +828,19 @@ impl Gateway {
         if let Some(sink) = ext.attempt_usage_sink.take() {
             gw.observation.install_attempt_usage_sink(sink)?;
         }
+        if let Some(source) = ext.model_routing_hold_provider {
+            gw.model_routing_hold_provider.get_or_init(|| source);
+        }
+        if let Some(observer) = ext.allowance_suspension_observer {
+            gw.allowance_suspension_observer.get_or_init(|| observer);
+        }
+        gw.refresh_model_routing_holds();
+        let runtime = gw.fingerprints.clone();
+        gw.lifecycle.spawn(async move {
+            if let Err(error) = runtime.banks.open().await {
+                tracing::warn!(%error,"fingerprint bank unavailable");
+            }
+        });
         gw.project_lifecycle_hook = Arc::new(extensions::Fanout(ext.project_lifecycle_hooks));
         if !ext.resource_lifecycle_hooks.is_empty() {
             gw.resource_lifecycle_hook =

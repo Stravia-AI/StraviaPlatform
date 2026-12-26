@@ -36,6 +36,10 @@ impl<'a> DataPaths<'a> {
         self.root
     }
 
+    pub fn fingerprint_bank_dir(&self) -> PathBuf {
+        self.root().join("fingerprint-bank")
+    }
+
     pub fn database_dir(&self) -> PathBuf {
         self.root.join("db")
     }

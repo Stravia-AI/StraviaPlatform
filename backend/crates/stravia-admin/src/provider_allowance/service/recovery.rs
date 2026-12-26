@@ -83,6 +83,7 @@ impl ResetBaselines {
 }
 
 pub(super) struct ModelRecovery<'a> {
+    pub gateway: Option<&'a stravia_core::Gateway>,
     pub providers: &'a dyn ProviderStore,
     pub samples: &'a AllowanceSampleStore,
     pub identity: &'a str,
@@ -143,6 +144,9 @@ impl ModelRecovery<'_> {
                 .await
             {
                 Ok(true) => {
+                    if let Some(gw) = self.gateway {
+                        gw.notify_allowance_suspension_changed(provider_id, None);
+                    }
                     tracing::info!(%provider_id, fetch_started_at, "resumed models after allowance increase")
                 }
                 Ok(false) => {

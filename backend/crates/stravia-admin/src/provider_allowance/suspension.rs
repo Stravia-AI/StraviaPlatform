@@ -85,6 +85,11 @@ async fn submit_inner(
     let written = store
         .write_allowance_suspension(&snapshot.provider_id, expected, &state, &guards)
         .await?;
+    if written {
+        admin
+            .gw
+            .notify_allowance_suspension_changed(&snapshot.provider_id, None);
+    }
     let changed = written && previous.as_ref().is_some_and(|state| state.suspended) != suspended;
     if changed {
         tracing::info!(provider_id = %snapshot.provider_id, suspended, "provider allowance suspension changed");

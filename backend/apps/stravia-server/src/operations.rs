@@ -59,7 +59,15 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
                 .unwrap_or(CommitState::Unknown)
         };
         let committed = matches!(commit_state, CommitState::Committed);
-        let (code, message) = if auth {
+        let (code, message) = if status == axum::http::StatusCode::BAD_GATEWAY
+            && payload["code"] == "fingerprint_bank_refresh_failed"
+            && matches!(commit_state, CommitState::None)
+        {
+            (
+                "fingerprint_bank_refresh_failed",
+                "Fingerprint bank refresh failed.",
+            )
+        } else if auth {
             ("auth_unavailable", "Authentication service unavailable.")
         } else if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
             && payload["code"] == "upstream_unavailable"
@@ -683,7 +691,9 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
     if id.starts_with("route_") {
         codes.push("ROUTE_NOT_FOUND");
     }
-    if id.starts_with("provider_") {
+    if id.starts_with("provider_fingerprint_") {
+        codes.push("provider_not_found");
+    } else if id.starts_with("provider_") {
         codes.push("PROVIDER_NOT_FOUND");
     }
     if id.starts_with("provider_allowance_") {
@@ -696,6 +706,22 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
     let specific: &[&str] = match id {
+        "provider_fingerprint_get" => &["provider_model_not_found"],
+        "provider_fingerprint_target_update" => &[
+            "provider_model_not_found",
+            "invalid_fingerprint_policy",
+            "invalid_fingerprint_target",
+            "fingerprint_revision_conflict",
+        ],
+        "provider_fingerprint_probe" => &[
+            "provider_model_not_found",
+            "fingerprint_probe_in_progress",
+            "fingerprint_model_ineligible",
+        ],
+        "fingerprint_bank_refresh" => &[
+            "fingerprint_bank_unavailable",
+            "fingerprint_bank_refresh_failed",
+        ],
         "worker_model_card" => &["model_card_not_found", "upstream_unavailable"],
         "worker_model_hub_resolve" => &["upstream_unavailable"],
         "worker_model_check_update" => &[

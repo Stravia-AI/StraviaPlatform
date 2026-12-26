@@ -348,6 +348,8 @@ pub enum RouteTargetStatusView {
         provider_disabled: bool,
         credential_invalid: bool,
         allowance_suspended: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model_routing_hold: Option<stravia_core::gateway::ModelRoutingHoldInfo>,
     },
     Worker {
         worker_id: String,

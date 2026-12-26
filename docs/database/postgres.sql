@@ -2570,6 +2570,41 @@ CREATE TABLE public.provider_model_cost_rules (
 
 
 --
+-- Name: provider_model_fingerprints; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_model_fingerprints (
+    provider_id text NOT NULL,
+    model_id text NOT NULL,
+    target_mode text DEFAULT 'auto'::text NOT NULL,
+    manual_target_id text,
+    top_k integer DEFAULT 1 NOT NULL,
+    min_confidence double precision DEFAULT 0 NOT NULL,
+    reasoning_effort text DEFAULT 'low'::text NOT NULL,
+    last_run_id text,
+    last_checked_at_unix_ms bigint,
+    last_expected_target_id text,
+    last_target_match_kind text,
+    last_outcome text,
+    last_inconclusive_reason text,
+    last_top1_model_id text,
+    last_top1_confidence double precision,
+    last_scores_json text,
+    last_samples_json text,
+    last_bank_version text,
+    last_bank_sha256 text,
+    revision bigint DEFAULT 1 NOT NULL,
+    updated_at_unix_ms bigint NOT NULL,
+    CONSTRAINT provider_model_fingerprints_last_outcome_check CHECK ((last_outcome = ANY (ARRAY['passed'::text, 'mismatch'::text, 'inconclusive'::text]))),
+    CONSTRAINT provider_model_fingerprints_last_target_match_kind_check CHECK ((last_target_match_kind = ANY (ARRAY['exact'::text, 'normalized'::text, 'manual'::text, 'unmatched'::text]))),
+    CONSTRAINT provider_model_fingerprints_min_confidence_check CHECK (((min_confidence >= (0)::double precision) AND (min_confidence <= (1)::double precision))),
+    CONSTRAINT provider_model_fingerprints_reasoning_effort_check CHECK ((reasoning_effort = ANY (ARRAY['off'::text, 'minimal'::text, 'low'::text, 'medium'::text, 'high'::text]))),
+    CONSTRAINT provider_model_fingerprints_target_mode_check CHECK ((target_mode = ANY (ARRAY['auto'::text, 'manual'::text]))),
+    CONSTRAINT provider_model_fingerprints_top_k_check CHECK (((top_k >= 1) AND (top_k <= 5)))
+);
+
+
+--
 -- Name: provider_model_sync_state; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -5230,6 +5265,14 @@ ALTER TABLE ONLY public.provider_model_cost_rules
 
 
 --
+-- Name: provider_model_fingerprints provider_model_fingerprints_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_fingerprints
+    ADD CONSTRAINT provider_model_fingerprints_pkey PRIMARY KEY (provider_id, model_id);
+
+
+--
 -- Name: provider_model_sync_state provider_model_sync_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -7505,6 +7548,14 @@ ALTER TABLE ONLY public.provider_model_allowance_suspensions
 
 ALTER TABLE ONLY public.provider_model_cost_rules
     ADD CONSTRAINT provider_model_cost_rules_provider_id_model_id_fkey FOREIGN KEY (provider_id, model_id) REFERENCES public.provider_models(provider_id, model_id) ON DELETE CASCADE;
+
+
+--
+-- Name: provider_model_fingerprints provider_model_fingerprints_provider_id_model_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.provider_model_fingerprints
+    ADD CONSTRAINT provider_model_fingerprints_provider_id_model_id_fkey FOREIGN KEY (provider_id, model_id) REFERENCES public.provider_models(provider_id, model_id) ON DELETE CASCADE;
 
 
 --

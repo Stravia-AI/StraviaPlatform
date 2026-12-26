@@ -55,6 +55,8 @@ impl ExtensionSetup {
                 )* };
             }
             merge_slots!(
+                model_routing_hold_provider,
+                allowance_suspension_observer,
                 tool_catalog_provider,
                 policy_resolver,
                 window_policy_provider,

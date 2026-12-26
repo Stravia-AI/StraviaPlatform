@@ -21,6 +21,12 @@ pub struct ProviderModelList {
     pub models: Vec<ProviderModelSummary>,
     /// Active model-specific allowance suspensions: exact upstream model ID to Unix milliseconds.
     pub allowance_suspensions: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub fingerprint_statuses:
+        std::collections::HashMap<String, stravia_core::fingerprint::FingerprintStatusProjection>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub model_routing_holds:
+        std::collections::HashMap<String, stravia_core::gateway::ModelRoutingHoldInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,7 +101,10 @@ impl AdminService {
             .storage
             .providers()
             .clear_model_allowance_suspensions(provider_id, model_id, observed_through_micros)
-            .await
+            .await?;
+        self.gw
+            .notify_allowance_suspension_changed(provider_id, model_id);
+        Ok(())
     }
 
     /// Read the Provider inventory plus active, exact-ID model suspension deadlines.
@@ -311,7 +320,20 @@ impl RouteModule<'_> {
             .filter(|(_, until)| **until > now_ms)
             .map(|(model_id, until)| (model_id.clone(), *until))
             .collect();
+        let fingerprint_statuses = self
+            .gw
+            .fingerprint_statuses(provider_id, models.iter().map(|m| m.id.clone()).collect())
+            .await?;
+        let model_routing_holds = self
+            .gw
+            .model_routing_holds()
+            .iter()
+            .filter(|((p, _), _)| p == provider_id)
+            .map(|((_, m), v)| (m.clone(), v.clone()))
+            .collect();
         Ok(ProviderModelList {
+            fingerprint_statuses,
+            model_routing_holds,
             models,
             allowance_suspensions,
         })

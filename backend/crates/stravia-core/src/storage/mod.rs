@@ -1,4 +1,5 @@
 pub mod cli_grants;
+pub mod fingerprints;
 pub mod maintenance;
 pub mod memory;
 mod memory_workers;
@@ -11,6 +12,7 @@ mod prompt_admission_tests;
 mod spend;
 pub mod sql;
 pub mod sqlite;
+pub use fingerprints::FingerprintStore;
 pub mod traits;
 #[cfg(test)]
 mod worker_tests;

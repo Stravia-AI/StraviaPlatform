@@ -1130,6 +1130,11 @@ pub struct ProviderInventory {
     items: Vec<ProviderModelSummary>,
     total: usize,
     allowance_suspensions: BTreeMap<String, i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fingerprint_statuses:
+        Option<BTreeMap<String, stravia_core::fingerprint::FingerprintStatusProjection>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_routing_holds: Option<BTreeMap<String, stravia_core::gateway::ModelRoutingHoldInfo>>,
 }
 
 #[derive(Serialize, ToSchema)]

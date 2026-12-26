@@ -657,6 +657,8 @@ impl AdminService {
             .providers()
             .replace_guarded_allowance_keys(provider_id, &keys)
             .await?;
+        self.gw
+            .notify_allowance_suspension_changed(provider_id, None);
         self.provider_allowance_state().notify_changed();
         if was_suspended
             && self
@@ -1748,6 +1750,7 @@ async fn register_allowance_fetch(
                         }
                         let samples = admin.allowance_samples();
                         let recovery = recovery::ModelRecovery {
+                            gateway:Some(&admin.gw),
                             providers: admin.gw.storage.providers(),
                             samples: &samples,
                             identity: sample_identity,
@@ -3117,6 +3120,7 @@ mod tests {
         samples.record_snapshot_at("first", &current, now).await?;
         current.allowances[0].remaining.as_mut().unwrap().value += 1.0;
         let recovery = recovery::ModelRecovery {
+            gateway: None,
             providers,
             samples: &samples,
             identity: "first",

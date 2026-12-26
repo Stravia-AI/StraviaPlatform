@@ -149,6 +149,8 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
         .expect("invalid API key operations")
         .merge(models::operations())
         .expect("invalid route operations")
+        .merge(fingerprints::operations())
+        .expect("invalid fingerprint operations")
         .merge(providers::operations())
         .expect("invalid provider operations")
         .merge(workers::operations())
@@ -371,6 +373,7 @@ mod api_keys;
 mod credential_protection;
 #[path = "../../../credential_text.rs"]
 mod credential_text;
+mod fingerprints;
 mod media_generation;
 mod models;
 #[path = "../../../observation_output.rs"]

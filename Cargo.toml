@@ -135,6 +135,7 @@ mimalloc = { version = "0.1.52", features = ["no_thp"] }
 tinyufo = { package = "TinyUFO", version = "=0.9.1" }
 redis = { version = "=1.8.4", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots", "script"] }
 tempfile = "3"
+lmfpd = "0.4.0"
 regex = "1.13.2"
 # 凭据检测关键词预筛选的多模式匹配；与 regex 已依赖的版本相同，不引入新的构建产物。
 aho-corasick = "1.1.5"

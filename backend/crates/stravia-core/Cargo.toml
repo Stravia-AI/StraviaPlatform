@@ -15,6 +15,9 @@ no-bundled-vendors = []
 test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support", "stravia-db/test-harness"]
 
 [dependencies]
+lmfpd = { workspace = true }
+utoipa = { workspace = true }
+hex = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 stravia-db = { workspace = true }
 stravia-protocol-codec = { workspace = true }

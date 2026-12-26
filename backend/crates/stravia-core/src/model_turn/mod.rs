@@ -70,7 +70,9 @@ async fn suspend_model_allowance(
                 observed_at,
                 until_ms,
             )
-            .await
+            .await?;
+        gateway.notify_allowance_suspension_changed(provider_id.as_str(), Some(&model.model_id));
+        Ok::<_, anyhow::Error>(())
     }
     .await;
     match result {
