@@ -231,7 +231,7 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
     const body = route.request().postDataJSON()
     expect(body.revision).toBe(revision)
     revision++
-    if (revision === 2) return route.fulfill({ status: 409, json: { code: 'conflict' } })
+    if (revision === 2) return route.fulfill({ status: 409, json: { code: 'fingerprint_revision_conflict' } })
     top = body.top_k
     return route.fulfill({
       json: {

@@ -719,6 +719,7 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             "fingerprint_model_ineligible",
         ],
         "fingerprint_bank_refresh" => &[
+            "fingerprint_probe_in_progress",
             "fingerprint_bank_unavailable",
             "fingerprint_bank_refresh_failed",
         ],
