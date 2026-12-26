@@ -2758,15 +2758,17 @@ fn forecast_allowance(
     if current_amount.value <= 0.0 {
         return ExhaustionForecast::default();
     }
-    if let Some(exhausts_at) = line.zero_at().map(|value| value.round() as i64)
-        && now < exhausts_at
-        && exhausts_at <= now.saturating_add(7 * 86_400_000)
-    {
-        return ExhaustionForecast {
-            status: ExhaustionForecastStatus::WillExhaust,
-            projected_remaining_percent: None,
-            exhausts_at: Some(exhausts_at),
-        };
+    if let Some(exhausts_at) = line.zero_at().map(|value| value.round() as i64) {
+        if exhausts_at <= now {
+            return ExhaustionForecast::default();
+        }
+        if exhausts_at <= now.saturating_add(7 * 86_400_000) {
+            return ExhaustionForecast {
+                status: ExhaustionForecastStatus::WillExhaust,
+                projected_remaining_percent: None,
+                exhausts_at: Some(exhausts_at),
+            };
+        }
     }
     ExhaustionForecast {
         status: ExhaustionForecastStatus::NoRisk,
@@ -3621,14 +3623,14 @@ mod tests {
             forecast_allowance(&snapshot.allowances[0], &slow, second_at).status,
             ExhaustionForecastStatus::NoRisk
         );
-        assert_ne!(
+        assert_eq!(
             forecast_allowance(
                 &snapshot.allowances[0],
                 &samples,
                 second_at + MIN_FORECAST_SPAN_MILLIS
             )
             .status,
-            ExhaustionForecastStatus::WillExhaust
+            ExhaustionForecastStatus::Unknown
         );
         for (offset, value) in [(1, -0.75), (2, 0.0), (3, 110.0)] {
             snapshot.allowances[0].remaining.as_mut().unwrap().value = value;

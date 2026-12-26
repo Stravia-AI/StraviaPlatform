@@ -435,6 +435,9 @@ impl ProviderStore for SqliteProviderStore {
         &self,
         provider_ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        if provider_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let rows: Vec<(String,String)> = sqlx::query_as("SELECT provider_id, allowance_key FROM provider_allowance_guards WHERE provider_id IN (SELECT value FROM json_each(?)) ORDER BY provider_id, allowance_key")
             .bind(serde_json::to_string(provider_ids)?).fetch_all(&self.pool).await?;
         let mut grouped = std::collections::HashMap::new();

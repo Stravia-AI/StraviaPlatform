@@ -21,7 +21,9 @@ fn window(item: &Allowance) -> Option<(Option<String>, u64)> {
         .filter(|v| *v > 0)
         .or(match item.key.as_str() {
             "5h" => Some(18_000),
+            "1d" | "daily" => Some(86_400),
             "7d" | "weekly" => Some(604_800),
+            "30d" | "monthly" => Some(30 * 86_400),
             _ => None,
         })?;
     Some((group, seconds))
@@ -66,6 +68,31 @@ pub(super) fn map_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn monthly_exhaustion_blocks_daily_and_session_windows_without_durations() {
+        for keys in [
+            &["daily", "monthly"][..],
+            &["5h", "weekly", "monthly"],
+            &["1d", "30d"],
+        ] {
+            let (parent, children) = keys.split_last().unwrap();
+            let raw = keys
+                .iter()
+                .map(|key| {
+                    serde_json::from_value(serde_json::json!({
+                        "kind":"quota_window", "key": key, "label":key,
+                        "condition":if key==parent {"exhausted"} else {"normal"}
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            let items = map_group(raw).unwrap();
+            for item in &items[..children.len()] {
+                assert_eq!(item.blocked_by.as_deref(), Some(*parent), "{}", item.key);
+            }
+        }
+    }
+
     #[test]
     fn latest_exhausted_parent_wins_only_within_its_pool() {
         let item = |key: &str, seconds: u64, reset: i64, condition: &str| serde_json::json!({"key":key,"kind":"quota_window","label":key,"window_seconds":seconds,"resets_at_unix_ms":reset,"condition":condition,"used_percent":"100"});

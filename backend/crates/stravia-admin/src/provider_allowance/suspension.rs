@@ -1,4 +1,4 @@
-use super::{AllowanceCondition, ProviderAllowanceSnapshot, ProviderAllowanceStatus};
+use super::{Allowance, AllowanceCondition, ProviderAllowanceSnapshot, ProviderAllowanceStatus};
 use crate::AdminService;
 use stravia_core::db::models::{AllowanceSuspensionState, ProviderCredentialVersion};
 
@@ -79,11 +79,7 @@ async fn submit_inner(
             None
         },
         triggered_keys: exhausted.iter().map(|item| item.key.clone()).collect(),
-        earliest_reset_at: exhausted
-            .iter()
-            .filter(|item| item.blocked_by.is_none())
-            .filter_map(|item| item.reset_at)
-            .min(),
+        earliest_reset_at: earliest_reset(&exhausted, &snapshot.allowances),
         evidence_completed_at: completed_at,
     };
     let written = store
@@ -117,6 +113,30 @@ async fn submit_inner(
         op.record_step("allowance_suspension", outcome, details);
     }
     Ok(())
+}
+
+fn earliest_reset(exhausted: &[&Allowance], items: &[Allowance]) -> Option<i64> {
+    exhausted
+        .iter()
+        .filter_map(|item| {
+            item.blocked_by
+                .as_ref()
+                .and_then(|key| items.iter().find(|parent| &parent.key == key))
+                .and_then(|parent| parent.reset_at)
+                .or(item.reset_at)
+        })
+        .min()
+}
+
+#[test]
+fn guarded_short_window_wakes_on_unguarded_parent_reset() {
+    let mut items: Vec<Allowance> = serde_json::from_value(serde_json::json!([
+        {"key":"5h","label":"Session","kind":"quota_window","condition":"exhausted","guarded":true,"forecast":{"status":"unknown"},"blocked_by":"weekly","reset_at":100},
+        {"key":"weekly","label":"Week","kind":"quota_window","condition":"exhausted","guarded":false,"forecast":{"status":"unknown"},"reset_at":500}
+    ])).unwrap();
+    assert_eq!(earliest_reset(&[&items[0]], &items), Some(500));
+    items[1].reset_at = None;
+    assert_eq!(earliest_reset(&[&items[0]], &items), Some(100));
 }
 
 pub(super) async fn decorate(

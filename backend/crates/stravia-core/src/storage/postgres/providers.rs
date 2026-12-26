@@ -455,6 +455,9 @@ impl ProviderStore for PostgresProviderStore {
         &self,
         provider_ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        if provider_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let rows: Vec<(String,String)> = sqlx::query_as("SELECT provider_id, allowance_key FROM provider_allowance_guards WHERE provider_id = ANY($1) ORDER BY provider_id, allowance_key")
             .bind(provider_ids).fetch_all(&self.pool).await?;
         let mut grouped = std::collections::HashMap::new();
