@@ -1,7 +1,7 @@
 //! Claude 订阅（Claude Code OAuth）专用供应商插件。
 //!
 //! 使用 Claude Pro/Max 账号的 OAuth 令牌调用 Anthropic Messages API。请求以
-//! 官方 2.1.346 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
+//! 官方 2.1.358 的第一方交互流量为基准，并保留自定义工具的 `_` 名称隔离
 //! （见 [`request`]）；客户端仍使用原始工具名。
 
 mod allowance;
@@ -825,19 +825,20 @@ fn effective_fork_parent_scope(
 }
 
 fn fallback_session_id(provider: &ProviderSnapshot) -> String {
-    // 优先消费宿主 transport_affinity 并经 native_session_id 映射：
-    // 宿主保证 epoch == 0 不变、epoch >= 1 自动混入世代轮换，同时与 parent_session_id / fork_parent_session_id 同源一致；
-    // 仅当 transport_affinity 缺省时回退 execution_session_id 并同样喂入 native_session_id。
-    let Some(affinity) = provider
+    // 首代延续原有亲和键；后续世代优先使用宿主轮换的执行会话，不能裸发宿主 UUID。
+    let transport = provider
         .operation_metadata
         .get("transport_affinity")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .or_else(|| common::execution_session_id(provider))
-    else {
-        return uuid::Uuid::new_v4().to_string();
+        .filter(|value| !value.is_empty());
+    let execution = common::execution_session_id(provider);
+    let seed = if common::trajectory_epoch(provider) == 0 {
+        transport.or(execution)
+    } else {
+        execution.or(transport)
     };
-    native_session_id(affinity)
+    seed.map(native_session_id)
+        .unwrap_or_else(|| native_session_id(&uuid::Uuid::new_v4().to_string()))
 }
 
 /// A host-scoped parent label is lineage only, not proof that a parent session
@@ -1275,10 +1276,7 @@ mod tests {
             .operation_metadata
             .insert("model_turn_provider_changed".into(), true.into());
         let return_session = fallback_session_id(&provider);
-        assert_eq!(
-            return_session,
-            native_session_id("rotated-epoch-2-affinity")
-        );
+        assert_eq!(return_session, native_session_id(epoch2_seed));
         assert_ne!(return_session, epoch2_seed);
         assert_ne!(return_session, first_session);
         let return_scope = diagnostics_scope(&provider, &return_session);

@@ -899,6 +899,60 @@ mod tests {
     }
 
     #[test]
+    fn restored_checkpoint_and_fork_follow_captured_diagnostics() {
+        let capture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/claude-code-branches.json"))
+                .unwrap();
+        let mut parent = SessionStore::from_bytes(None).unwrap();
+        let mut branch = SessionStore::from_bytes(None).unwrap();
+        let mut checkpoint = Vec::new();
+        for (index, turn) in capture["turns"].as_array().unwrap().iter().enumerate() {
+            let n = index + 1;
+            let child = turn["session"] == 4;
+            let scope = if child { "child" } else { "parent" };
+            // /rewind 由宿主恢复父会话的检查点；子会话有独立的状态副本。
+            if n == 4 {
+                branch = SessionStore::from_bytes(Some(&parent.to_bytes().unwrap())).unwrap();
+            } else if n == 5 {
+                parent = SessionStore::from_bytes(Some(&checkpoint)).unwrap();
+            }
+            let store = if child { &mut branch } else { &mut parent };
+            let mut messages = Vec::new();
+            for prior in turn["signed_and_redacted_replay"].as_array().unwrap() {
+                messages.push(json!({"role":"user","content":format!("turn {prior}")}));
+                messages.push(json!({"role":"assistant","content":format!("reply {prior}")}));
+            }
+            messages.push(json!({"role":"user","content":format!("turn {n}")}));
+            let plan = store
+                .plan(
+                    scope,
+                    scope.into(),
+                    child.then_some(("parent", "parent")),
+                    &json!({"messages":messages}),
+                    n as i64,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                plan.context.previous_message_id,
+                turn["previous"].as_u64().map(|id| format!("msg_{id}"))
+            );
+            store
+                .commit(
+                    &plan,
+                    &[json!({"role":"assistant","content":format!("reply {n}")})],
+                    &format!("msg_{n}"),
+                    None,
+                    n as i64,
+                )
+                .unwrap();
+            if n == 2 {
+                checkpoint = store.to_bytes().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn fork_inherits_parent_diagnostics_starts_fresh_thread_and_then_continues() {
         let mut store = SessionStore::from_bytes(None).unwrap();
         let turn1 = json!({"messages":[{"role":"user","content":"first"}]});

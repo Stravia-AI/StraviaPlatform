@@ -18,7 +18,7 @@ use crate::thinking::{self, ModelProfile};
 use crate::xxhash::Xxh64;
 
 /// 未配置覆盖值时上报的 Claude Code CLI 正式发行版本。
-pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.346";
+pub(crate) const DEFAULT_CLIENT_VERSION: &str = "2.1.358";
 /// 与该 Claude Code 发布包内的 `@anthropic-ai/sdk` 身份保持一致。
 pub(crate) const SDK_VERSION: &str = "0.128.0";
 const RUNTIME_VERSION: &str = "v26.12.1";
@@ -45,7 +45,7 @@ const CCH_SYSTEM_PREFIX: &[u8] = b"[{\"type\":\"text\",\"text\":\"x-anthropic-bi
 /// 官方只在 system 值起点之后这么多字节内寻找占位符。
 const CCH_SEARCH_WINDOW: usize = 300;
 
-/// CLI 2.1.319 first-party beta names; feature-dependent betas are selected below.
+/// CLI 2.1.358 first-party beta names; feature-dependent betas are selected below.
 const TOOL_SEARCH_BETA: &str = "advanced-tool-use-2025-11-20";
 const EFFORT_BETA: &str = "effort-2025-11-24";
 const CACHE_DIAGNOSIS_BETA: &str = "cache-diagnosis-2026-04-07";
@@ -892,11 +892,11 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
     if !claude_3 && caps.thinking != Some(false) {
         betas.push("thinking-token-count-2026-05-13");
     }
-    if profile.is_some_and(|profile| profile.mid_conversation_system()) {
-        betas.push("mid-conversation-system-clear-at-2026-08-21");
-    }
     if has_deferred_tools {
         betas.push(TOOL_SEARCH_BETA);
+    }
+    if profile.is_some_and(|profile| profile.mid_conversation_system()) {
+        betas.push("mid-conversation-system-clear-at-2026-08-21");
     }
     if has_effort {
         betas.push(EFFORT_BETA);
@@ -914,6 +914,9 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
         .is_some()
     {
         betas.push("structured-outputs-2025-12-15");
+    }
+    if object.contains_key("safeguards") {
+        betas.push("dangerous-tool-use-2026-09-03");
     }
     if thinking {
         betas.push("thinking-binding-controls-2026-08-01");
@@ -945,10 +948,6 @@ fn beta_header(object: &Map<String, Value>, caps: &ModelCapabilities) -> String 
         (
             object.get("speed").and_then(Value::as_str) == Some("fast"),
             "fast-mode-2026-02-01",
-        ),
-        (
-            object.contains_key("safeguards"),
-            "dangerous-tool-use-2026-09-03",
         ),
         (
             object.contains_key("fallbacks"),
@@ -1820,6 +1819,45 @@ mod tests {
     }
 
     #[test]
+    fn parallel_read_replay_keeps_result_order_and_protected_blocks() {
+        let sample: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/claude-code-tools.json")).unwrap();
+        for model in ["claude-opus-5-5", "claude-sonnet-5-6", "claude-opus-5-6"] {
+            let (body, shaped) = created(json!({
+                "model":model, "max_tokens":128000,
+                "tools":[{"name":"Read","input_schema":{"type":"object"}}],
+                "messages":[
+                    {"role":"user","content":"read"},
+                    {"role":"assistant","content":[
+                        {"type":"thinking","thinking":"mock","signature":"signed"},
+                        {"type":"redacted_thinking","data":"opaque"},
+                        {"type":"tool_use","id":"call_1","name":"Read","input":{}},
+                        {"type":"tool_use","id":"call_2","name":"Read","input":{}}
+                    ]},
+                    {"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":"call_2","content":"b"},
+                        {"type":"tool_result","tool_use_id":"call_1","content":"a"}
+                    ]}
+                ]
+            }));
+            assert_eq!(sample["beta"], shaped.betas, "{model}");
+            let assistant = &body["messages"][1]["content"];
+            assert_eq!(assistant[0]["signature"], "signed");
+            assert_eq!(assistant[1]["data"], "opaque");
+            for (i, call) in sample["turns"][1]["result_call_order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                let tool = &assistant[1 + call.as_u64().unwrap() as usize];
+                assert_eq!(tool["name"], "_Read");
+                assert_eq!(body["messages"][2]["content"][i]["tool_use_id"], tool["id"]);
+            }
+        }
+    }
+
+    #[test]
     fn eager_input_streaming_marks_only_non_deferred_custom_tools() {
         let prepared = prep(json!({
             "model": "m", "max_tokens": 1,
@@ -1915,6 +1953,31 @@ mod tests {
         assert!(!beta.contains("thinking-token-count-2026-05-13"));
         assert!(!beta.contains("context-management-2025-06-27"));
         assert!(beta.contains("interleaved-thinking-2025-05-14"));
+    }
+
+    #[test]
+    fn interactive_wire_matches_both_358_captures() {
+        stravia_vendor_common::ensure_native_platform();
+        for sample in [
+            include_str!("../tests/fixtures/claude-code.json"),
+            include_str!("../tests/fixtures/claude-code.repeat.json"),
+        ] {
+            let fixture: Value = serde_json::from_str(sample).unwrap();
+            let mut body = fixture["request"]["body_shape"].clone();
+            body["tools"] = json!([{"name":"ToolSearch"}]);
+            let beta = beta_header(body.as_object().unwrap(), &ModelCapabilities::default());
+            let headers =
+                inference_headers("", DEFAULT_CLIENT_VERSION, &context(), beta, "[]".into());
+            let captured = fixture["h1"]["headers"].as_array().unwrap();
+            assert_eq!(captured.len(), headers.len());
+            assert_eq!(captured.last().unwrap()["name"], "Content-Length");
+            for ((name, value), field) in headers.iter().zip(captured) {
+                assert_eq!(field["name"], *name);
+                if field["value"] != "<redacted>" {
+                    assert_eq!(field["value"], *value, "{name}");
+                }
+            }
+        }
     }
 
     #[test]

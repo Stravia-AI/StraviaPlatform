@@ -21,7 +21,7 @@ use crate::{auth_error, invalid, unsupported};
 const AUTHORIZE_URL: &str = "https://claude.com/cai/oauth/authorize";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const BOOTSTRAP_URL: &str =
-    "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-sonnet-5-5";
+    "https://api.anthropic.com/api/claude_cli/bootstrap?entrypoint=cli&model=claude-opus-5-6";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const SCOPE: &str = "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins user:privacy_consents:write";
 const MAX_TOKEN_BODY: usize = 512 * 1024;
