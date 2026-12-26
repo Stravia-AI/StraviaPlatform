@@ -141,12 +141,6 @@ impl Source {
         if dirty.invalid_rows > 0 {
             bail!(dirty);
         }
-        ensure!(
-            src.count("SELECT count(*) FROM provider_model_fingerprints")
-                .await?
-                == 0,
-            "provider_model_fingerprints: no CE v2 destination for v1 migration 0112; migration stopped"
-        );
         // 相同起点按 id 可确定先后，但 v2 WITHOUT OVERLAPS 不允许把较早的计划写为空区间。
         ensure!(
             src.count(

@@ -60,6 +60,7 @@ impl Layout {
         let run = root.join("pg-run");
         let data = root.join(RELATIVE_DATA);
         for dir in [&run, &root.join("pg-data")] {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {

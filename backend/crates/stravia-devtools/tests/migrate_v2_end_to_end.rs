@@ -135,7 +135,11 @@ fn command(cmd: &str, pg: bool, source: &str, target: &str, failure: Option<&str
         ensure!(output.status.success(), "{cmd}: {msg}");
         assert_eq!(
             report["tables"].as_object().expect("table summaries").len(),
-            86
+            87
+        );
+        assert_eq!(
+            report["tables"]["provider_model_fingerprints"][0]["summary"]["metrics"]["rows"],
+            "2"
         );
         assert_eq!(
             report["tables"]["spend_ledgers"][2]["summary"]["metrics"]["custom"],
@@ -179,7 +183,13 @@ const FIXTURE:&str="
  INSERT INTO redaction_mapping_gc VALUES ('mapping');
  INSERT INTO vendor_plugin_check_sequence(id,generation) VALUES(1,98) ON CONFLICT(id) DO UPDATE SET generation=98;
  INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('p','p','openai','','');
- INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES ('p','m','manual','present','{}');
+ INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES ('p','m','manual','present','{}'),('p','idle','manual','present','{}');
+ INSERT INTO provider_model_fingerprints(provider_id,model_id,updated_at_unix_ms) VALUES ('p','idle',0);
+ INSERT INTO provider_model_fingerprints(provider_id,model_id,target_mode,manual_target_id,top_k,min_confidence,reasoning_effort,
+    last_run_id,last_checked_at_unix_ms,last_expected_target_id,last_target_match_kind,last_outcome,last_inconclusive_reason,
+    last_top1_model_id,last_top1_confidence,last_scores_json,last_samples_json,last_bank_version,last_bank_sha256,revision,updated_at_unix_ms)
+ VALUES ('p','m','manual','模型''甲',5,1,'high','run',-1,'模型''甲','manual','mismatch',NULL,
+    'other',0.12345678901234567,'[ {\"score\":0.25, \"id\":\"模型\"} ]','[null, {\"n\":9007199254740993}]','v1','digest',9007199254740993,1706745600123);
  INSERT INTO provider_model_allowance_suspensions(provider_id,model_id,observed_at_micros,until_ms) VALUES ('p','m',1706745600000001,1706745601001);
  INSERT INTO provider_allowance_guards(provider_id,allowance_key) VALUES ('p','q');
  INSERT INTO provider_allowance_samples(id,provider_id,allowance_key,sampled_at) VALUES ('sample','p','v1:opaque',1706745600001);
@@ -217,6 +227,33 @@ async fn roundtrip(pg: bool, source: &str) -> Result<()> {
         AND (SELECT effective_to='2024-02-01T00:00:01Z' FROM provider_cost_plans WHERE id='a')
         AND (SELECT effective_to IS NULL FROM provider_cost_plans WHERE id='b')").fetch_one(&pool).await?;
     assert!(gc);
+    let fingerprints: bool = sqlx::query_scalar(
+        r#"SELECT (SELECT target_mode='auto' AND top_k=1 AND min_confidence=0 AND reasoning_effort='low'
+                    AND last_checked_at IS NULL AND last_scores_json IS NULL AND revision=1 AND updated_at=to_timestamp(0)
+                   FROM provider_model_fingerprints WHERE provider_id='p' AND model_id='idle')
+           AND (SELECT target_mode='manual' AND manual_target_id='模型''甲' AND top_k=5 AND min_confidence=1
+                    AND last_top1_confidence=0.12345678901234567::float8 AND last_inconclusive_reason IS NULL
+                    AND last_scores_json='[{"id":"模型","score":0.25}]'::jsonb
+                    AND last_samples_json='[null,{"n":9007199254740993}]'::jsonb AND revision=9007199254740993
+                    AND extract(epoch FROM last_checked_at)*1000=-1 AND extract(epoch FROM updated_at)*1000=1706745600123
+                FROM provider_model_fingerprints WHERE provider_id='p' AND model_id='m')"#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(fingerprints);
+    sqlx::query("UPDATE provider_model_fingerprints SET last_samples_json='[]' WHERE provider_id='p' AND model_id='m'")
+        .execute(&pool)
+        .await?;
+    command(
+        "verify-v2",
+        pg,
+        source,
+        &url,
+        Some("provider_model_fingerprints: row count, aggregate or SHA-256 mismatch"),
+    )?;
+    sqlx::query(r#"UPDATE provider_model_fingerprints SET last_samples_json='[null,{"n":9007199254740993}]' WHERE provider_id='p' AND model_id='m'"#)
+        .execute(&pool)
+        .await?;
     sqlx::query("CREATE TABLE _stravia_ee_migrations(version int)")
         .execute(&pool)
         .await?;

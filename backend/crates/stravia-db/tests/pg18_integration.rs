@@ -143,6 +143,14 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
     );
     assert_eq!(first_apply.sha256, second_apply.sha256);
 
+    let mut conn = pool.direct().acquire().await.expect("CE ledger connection");
+    assert!(
+        stravia_db::baseline::check_ce_migrations_applied(&mut conn)
+            .await
+            .expect("validate CE migration checksums")
+    );
+    drop(conn);
+
     let not_valid_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM pg_constraint WHERE NOT convalidated")
             .fetch_one(pool.direct())

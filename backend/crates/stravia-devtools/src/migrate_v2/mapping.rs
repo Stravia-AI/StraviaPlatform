@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 
 // 与基线外键方向一致。自引用表一次 INSERT SELECT，避免跨批次依赖。
 pub const SAME:&str="settings instance_window_counts admin_identity admin_sessions projects api_keys cli_grants user_rpm_limits agent_definition_revisions
-providers provider_oauth_credentials provider_models provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets
+providers provider_oauth_credentials provider_models provider_model_fingerprints provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets
 content_scopes contents vendor_plugins vendor_plugin_sources vendor_plugin_catalogs vendor_plugin_seen_digests vendor_private_state vendor_atomic_lineages vendor_atomic_provider_fences vendor_atomic_leases vendor_atomic_cells vendor_atomic_checkpoints vendor_atomic_checkpoint_cells vendor_atomic_journal_nodes vendor_atomic_journal_pins vendor_atomic_boundary_facts
 turn_nodes turn_node_contents history_markers history_marker_contents turn_node_markers public_tool_executions tool_child_deliveries native_compactions native_compaction_sources native_compaction_states turn_node_compactions prompt_admission_epoch prompt_admissions history_retention_watermarks artifacts artifact_download_grants worker_transfer_grants credential_custom_rules reversible_redaction_mappings turn_node_redaction_mappings
 interaction_observations inference_run_observations model_turn_observations target_attempt_observations rejected_request_observations observation_events observation_event_contents observation_tail_sources credential_mapping_reuses history_search_segments";
@@ -222,9 +222,14 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
             format!("s.\"{c}\"")
         } else if let Some(value) = special(table, &c) {
             value.to_string()
-        } else if let Some(name) = [c.clone(), format!("{c}_ms"), format!("{c}_micros")]
-            .into_iter()
-            .find(|n| source_cols.contains(n))
+        } else if let Some(name) = [
+            c.clone(),
+            format!("{c}_ms"),
+            format!("{c}_micros"),
+            format!("{c}_unix_ms"),
+        ]
+        .into_iter()
+        .find(|n| source_cols.contains(n))
         {
             let value = format!("s.\"{name}\"");
             match ty.as_str() {

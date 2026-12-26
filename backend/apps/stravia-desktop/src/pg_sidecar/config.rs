@@ -167,6 +167,7 @@ fn tuning(memory: u64) -> String {
 work_mem = 4MB
 maintenance_work_mem = 32MB
 effective_cache_size = 256MB
+lc_messages = 'C'
 max_connections = 16
 max_wal_size = 256MB
 min_wal_size = 64MB

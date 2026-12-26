@@ -39,6 +39,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0002_allowance_v2.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 3,
+        description: "0003_provider_model_fingerprints",
+        sql: include_str!("../../../migrations/postgres-v2/0003_provider_model_fingerprints.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -320,6 +326,7 @@ mod tests {
         validate_migration_versions(CE_MIGRATIONS).expect("ordered CE migrations");
         assert_eq!(CE_MIGRATIONS[0].version, 1);
         assert_eq!(CE_MIGRATIONS[1].version, 2);
+        assert_eq!(CE_MIGRATIONS[2].version, 3);
     }
 
     #[test]
