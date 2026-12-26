@@ -12,11 +12,11 @@ let
     ) dependencies;
   rustBin = inputs.rust-overlay.lib.mkRustBin { } pkgs.buildPackages;
   releaseToolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
-  # 仅开发环境使用固定日期 nightly；CI、发布与显式 stable 回归沿用仓库工具链。
-  devToolchain = rustBin.fromRustupToolchain (releaseToolchain // {
-    channel = "nightly-2026-12-10";
-    profile = "minimal";
-    components = lib.unique (releaseToolchain.components ++ [ "rust-src" ]);
+  # 随 devenv.lock 中的 rust-overlay 滚动，选择组件和目标齐全的最新 nightly。
+  # CI、发布与显式 stable 回归沿用仓库工具链。
+  devToolchain = rustBin.selectLatestNightlyWith (nightly: nightly.minimal.override {
+    extensions = lib.unique (releaseToolchain.components ++ [ "rust-src" ]);
+    inherit (releaseToolchain) targets;
   });
   # 只替换聚合包传播的编译器，不改变预编译 Rust 组件及其运行库。
   rustToolchain = devToolchain.overrideAttrs (old: {
