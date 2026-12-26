@@ -403,7 +403,7 @@ async fn claim_setup(
     headers: HeaderMap,
     Json(input): Json<ClaimInput>,
 ) -> Response {
-    if let Err(response) = validate_web_request(Some(origin.as_str()), &headers, true) {
+    if let Err(response) = validate_web_request(Some(&origin), &headers, true) {
         return *response;
     }
     let mut token = runtime.setup_token.lock().await;
@@ -413,7 +413,7 @@ async fn claim_setup(
     token.take();
     let session = Uuid::new_v4().simple().to_string();
     *runtime.setup_session.lock().await = Some(session.clone());
-    let secure = origin.secure();
+    let secure = origin.is_secure();
     let secure = if secure { "; Secure" } else { "" };
     let value =
         format!("{SETUP_COOKIE}={session}; Path=/api/v1; HttpOnly; SameSite=Strict{secure}");
@@ -585,7 +585,7 @@ async fn complete_setup(
 }
 
 fn clear_setup_cookie(origin: &RequestOrigin, mut response: Response) -> Response {
-    let secure = if origin.secure() { "; Secure" } else { "" };
+    let secure = if origin.is_secure() { "; Secure" } else { "" };
     let value =
         format!("{SETUP_COOKIE}=; Path=/api/v1; HttpOnly; SameSite=Strict; Max-Age=0{secure}");
     if let Ok(value) = HeaderValue::from_str(&value) {
@@ -600,7 +600,7 @@ async fn authorize_setup(
     headers: &HeaderMap,
     json: bool,
 ) -> Result<(), Box<Response>> {
-    validate_web_request(Some(origin.as_str()), headers, json)?;
+    validate_web_request(Some(origin), headers, json)?;
     let session = runtime.setup_session.lock().await;
     if cookie(headers, SETUP_COOKIE)
         .zip(session.as_deref())

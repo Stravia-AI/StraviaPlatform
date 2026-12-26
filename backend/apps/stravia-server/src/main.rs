@@ -5,10 +5,6 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "test-harness")]
 use stravia_server::{HttpAppExtensions, host::ServerCommonArgs, test_cli_catalog};
 
-// 请求与后台写入跨线程交接大型历史树；及时复用释放页，避免逐线程 arena 驻留。
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 #[derive(clap::Args)]
 struct ExtraArgs {
     // 性能与 HTTP 测试必须走真实目录装配，但不能访问生产目录。
@@ -53,6 +49,9 @@ struct Hooks;
 impl ServerHostHooks for Hooks {
     type ExtraArgs = ExtraArgs;
 
+    // 请求与后台写入跨线程交接大型历史树；及时复用释放页，避免逐线程 arena 驻留。
+    stravia_server::server_mimalloc!();
+
     #[cfg(feature = "test-harness")]
     fn build_gateway_config(
         &self,
@@ -91,4 +90,16 @@ impl ServerHostHooks for Hooks {
 
 fn main() -> anyhow::Result<()> {
     host::run_with(ServerHostConfig::community_default(), Hooks)
+}
+
+#[test]
+fn configure_allocator_sets_immediate_purge_delay_by_default() {
+    unsafe extern "C" {
+        fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+    }
+    Hooks::configure_allocator();
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        // SAFETY: 本二进制选择了 mimalloc，15 为其 purge delay 选项。
+        assert_eq!(unsafe { mi_option_get(15) }, 0);
+    }
 }

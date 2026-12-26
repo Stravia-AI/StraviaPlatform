@@ -46,11 +46,6 @@ impl RequestOrigin {
         self.0.starts_with("https://")
     }
 
-    /// 初始化会话使用的 Cookie Secure 标记。
-    pub fn secure(&self) -> bool {
-        self.is_secure()
-    }
-
     /// 请求头必须已经是序列化来源，不接受配置解析允许的等价写法。
     pub fn matches_header(&self, raw_origin: &str) -> bool {
         self.as_str() == raw_origin
@@ -98,11 +93,11 @@ mod tests {
         ] {
             assert!(!origin.matches_header(raw), "{raw}");
         }
-        assert_eq!(
-            RequestOrigin::parse("http://[::1]:8080").unwrap().as_str(),
-            "http://[::1]:8080"
-        );
+        let ipv6 = RequestOrigin::parse("http://[0:0:0:0:0:0:0:1]:8080").unwrap();
+        assert!(ipv6.matches_header("http://[::1]:8080"));
+        assert!(!ipv6.matches_header("http://[0:0:0:0:0:0:0:1]:8080"));
         for raw in [
+            "null",
             "ws://a",
             "https://",
             "http://a:",

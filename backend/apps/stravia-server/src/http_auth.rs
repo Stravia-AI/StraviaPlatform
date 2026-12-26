@@ -86,9 +86,16 @@ pub(crate) fn admin_action(method: &Method) -> AdminAction {
     }
 }
 
+fn origin_header(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    let origin = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(origin)
+}
+
 fn ws_origin_rejection(request: &Request) -> Option<Response> {
-    if request.method() != Method::GET
-        || !request
+    // HTTP/2 扩展 CONNECT 不携带 Upgrade 头。管理面没有其他隧道用途。
+    let upgrade = request.method() == Method::GET
+        && request
             .headers()
             .get_all(header::UPGRADE)
             .iter()
@@ -97,17 +104,14 @@ fn ws_origin_rejection(request: &Request) -> Option<Response> {
                     .as_bytes()
                     .split(|b| *b == b',')
                     .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"websocket"))
-            })
-    {
+            });
+    if !upgrade && request.method() != Method::CONNECT {
         return None;
     }
-    let mut values = request.headers().get_all(header::ORIGIN).iter();
-    let origin = values.next().and_then(|value| value.to_str().ok());
-    if values.next().is_none()
-        && request
-            .extensions()
-            .get::<AdminOriginContext>()
-            .is_some_and(|context| context.allows_origin_header(origin))
+    if request
+        .extensions()
+        .get::<AdminOriginContext>()
+        .is_some_and(|context| context.allows_origin_header(origin_header(request.headers())))
     {
         return None;
     }
@@ -142,10 +146,7 @@ pub(crate) async fn require_admin(
     if state.mode == AdminMode::Server
         && request.method() != Method::GET
         && let Err(response) = validate_web_request(
-            request
-                .extensions()
-                .get::<RequestOrigin>()
-                .map(RequestOrigin::as_str),
+            request.extensions().get::<RequestOrigin>(),
             request.headers(),
             false,
         )
@@ -300,11 +301,7 @@ async fn login(
     if state.mode != AdminMode::Server {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(response) = validate_web_request(
-        origin.as_ref().map(|origin| origin.as_str()),
-        &headers,
-        true,
-    ) {
+    if let Err(response) = validate_web_request(origin.as_deref(), &headers, true) {
         return *response;
     }
     match state
@@ -315,7 +312,7 @@ async fn login(
         Ok(tokens) => {
             session_response(
                 &state,
-                origin.as_ref().is_some_and(|origin| origin.secure()),
+                origin.as_deref().is_some_and(RequestOrigin::is_secure),
                 tokens,
             )
             .await
@@ -335,11 +332,7 @@ async fn refresh(
     if state.mode != AdminMode::Server {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(response) = validate_web_request(
-        origin.as_ref().map(|origin| origin.as_str()),
-        &headers,
-        false,
-    ) {
+    if let Err(response) = validate_web_request(origin.as_deref(), &headers, false) {
         return *response;
     }
     let Some(token) = cookie(&headers, REFRESH_COOKIE) else {
@@ -349,7 +342,7 @@ async fn refresh(
         Ok(tokens) => {
             session_response(
                 &state,
-                origin.as_ref().is_some_and(|origin| origin.secure()),
+                origin.as_deref().is_some_and(RequestOrigin::is_secure),
                 tokens,
             )
             .await
@@ -366,11 +359,7 @@ async fn logout(
     if state.mode != AdminMode::Server {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(response) = validate_web_request(
-        origin.as_ref().map(|origin| origin.as_str()),
-        &headers,
-        false,
-    ) {
+    if let Err(response) = validate_web_request(origin.as_deref(), &headers, false) {
         return *response;
     }
     let session_id = if let Some(token) = cookie(&headers, ACCESS_COOKIE) {
@@ -400,7 +389,7 @@ async fn logout(
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
     clear_session_cookies(
-        origin.as_ref().is_some_and(|origin| origin.secure()),
+        origin.as_deref().is_some_and(RequestOrigin::is_secure),
         response.headers_mut(),
     );
     response
@@ -415,11 +404,7 @@ async fn change_credentials(
     if state.mode != AdminMode::Server {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(response) = validate_web_request(
-        origin.as_ref().map(|origin| origin.as_str()),
-        &headers,
-        true,
-    ) {
+    if let Err(response) = validate_web_request(origin.as_deref(), &headers, true) {
         return *response;
     }
     let Some(token) = cookie(&headers, ACCESS_COOKIE) else {
@@ -442,7 +427,7 @@ async fn change_credentials(
         Ok(result) if result.sessions_revoked => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             clear_session_cookies(
-                origin.as_ref().is_some_and(|origin| origin.secure()),
+                origin.as_deref().is_some_and(RequestOrigin::is_secure),
                 response.headers_mut(),
             );
             response
@@ -493,7 +478,7 @@ async fn session_response(state: &AdminHttpState, secure: bool, tokens: SessionT
 }
 
 pub(crate) fn validate_web_request(
-    expected_origin: Option<&str>,
+    expected_origin: Option<&RequestOrigin>,
     headers: &HeaderMap,
     json_body: bool,
 ) -> Result<(), Box<Response>> {
@@ -503,14 +488,7 @@ pub(crate) fn validate_web_request(
             "origin_required",
         )));
     };
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = origins
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|value| RequestOrigin::parse(value).ok());
-    if origins.next().is_some()
-        || origin.as_ref().map(RequestOrigin::as_str) != Some(expected_origin)
-    {
+    if !origin_header(headers).is_some_and(|raw| expected_origin.matches_header(raw)) {
         return Err(Box::new(auth_error(
             StatusCode::FORBIDDEN,
             "origin_mismatch",

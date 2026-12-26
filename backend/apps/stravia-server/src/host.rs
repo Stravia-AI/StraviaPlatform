@@ -1,4 +1,4 @@
-//! 同步服务入口。最终二进制声明 `#[global_allocator]`，再由这里配置分配器并启动运行时。
+//! 同步服务入口。最终二进制选择分配器，宿主随后初始化运行时。
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,6 @@ use crate::{
     StartupHttpApp, recover_admin_with_hook, standalone_local_origins, start_http_server,
 };
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-#[cfg(test)]
-use mimalloc as _;
 use stravia_core::config::GatewayConfig;
 use stravia_core::data_paths::{DataPaths, resolve_data_dir};
 
@@ -57,6 +55,9 @@ impl ServerHostConfig {
 #[async_trait::async_trait]
 pub trait ServerHostHooks: Send + Sync {
     type ExtraArgs: clap::Args + Send + Sync + 'static;
+
+    /// 默认沿用进程的分配器。使用 mimalloc 的二进制可在此实现中调用 `server_mimalloc!()`。
+    fn configure_allocator() {}
 
     fn build_gateway_config(
         &self,
@@ -104,28 +105,32 @@ pub trait ServerHostHooks: Send + Sync {
     async fn on_before_shutdown(&self) {}
 }
 
-// mimalloc v2/v3 的 `mi_option_purge_delay` 枚举值均为 15（v3 默认 1000ms）。
-// 空闲 worker 不再触发惰性回收时会长期滞留已释放页；在多线程启动前将默认延迟设为 0，
-// 同时保留用户通过 `MIMALLOC_PURGE_DELAY` 显式覆盖的能力。
-const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+/// 在最终二进制的 `impl ServerHostHooks` 中选择 mimalloc，并配置空闲页回收。
+/// 二进制须直接依赖 `mimalloc`，不要再单独声明 `#[global_allocator]`。
+/// 宏只在调用方展开，其他链接服务库的进程不会引入分配器或其原生符号。
+#[macro_export]
+macro_rules! server_mimalloc {
+    () => {
+        fn configure_allocator() {
+            #[global_allocator]
+            static ALLOCATOR: ::mimalloc::MiMalloc = ::mimalloc::MiMalloc;
+
+            unsafe extern "C" {
+                fn mi_option_set_default(option: ::std::ffi::c_int, value: ::std::ffi::c_long);
+            }
+            // mimalloc v2/v3 的 mi_option_purge_delay 均为 15。空闲线程及时归还释放页，
+            // 同时保留用户通过 MIMALLOC_PURGE_DELAY 显式覆盖默认值的能力。
+            const MI_OPTION_PURGE_DELAY: ::std::ffi::c_int = 15;
+            // SAFETY: MiMalloc 链接对应的原生实现，入口在启动工作线程前设置默认值。
+            unsafe { mi_option_set_default(MI_OPTION_PURGE_DELAY, 0) }
+        }
+    };
+}
+
 // 限制每个常驻工作线程各自保留的压缩上下文、序列化缓冲和分配器工作集。
 // 高并发部署仍可用 TOKIO_WORKER_THREADS 显式覆盖，不限制 blocking 线程池。
 const DEFAULT_MAX_WORKER_THREADS: usize = 8;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
-
-unsafe extern "C" {
-    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
-    #[cfg(test)]
-    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
-}
-
-fn configure_allocator() {
-    // SAFETY: 在 `main` 单线程入口、尚未启动 Tokio 线程前调用，且 `libmimalloc-sys` 已随
-    // `MiMalloc` 静态链接；`mi_option_set_default` 仅在未设置环境变量时更新默认值。
-    unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 0);
-    }
-}
 
 fn resolve_worker_threads(env_override: Option<&str>, available_parallelism: usize) -> usize {
     if let Some(threads) = env_override
@@ -278,9 +283,9 @@ enum Command {
     RecoverAdmin,
 }
 
-/// 在进程入口、启动任何线程之前调用。最终二进制应使用 `mimalloc::MiMalloc`。
+/// 在进程入口、启动任何线程之前调用。未选择分配器的宿主无原生链接要求。
 pub fn run_with<H: ServerHostHooks>(config: ServerHostConfig, hooks: H) -> anyhow::Result<()> {
-    configure_allocator();
+    H::configure_allocator();
     load_dotenv()?;
     let mut matches = Args::<H::ExtraArgs>::cli(&config).get_matches();
     let args = Args::<H::ExtraArgs>::from_arg_matches_mut(&mut matches)
@@ -322,16 +327,10 @@ async fn async_main<H: ServerHostHooks>(
         )
         .await;
     }
-    if hooks
-        .run_command(&args, &extra, &config_path, &gateway)
-        .await?
-    {
-        return Ok(());
-    }
-    run_server(&config, &mut hooks, &args, &extra, config_path, gateway).await
+    run_command_or_server(&config, &mut hooks, &args, &extra, config_path, gateway).await
 }
 
-async fn run_server<H: ServerHostHooks>(
+async fn run_command_or_server<H: ServerHostHooks>(
     config: &ServerHostConfig,
     hooks: &mut H,
     args: &ServerCommonArgs,
@@ -339,6 +338,12 @@ async fn run_server<H: ServerHostHooks>(
     config_path: PathBuf,
     gateway: GatewayConfig,
 ) -> anyhow::Result<()> {
+    if hooks
+        .run_command(args, extra, &config_path, &gateway)
+        .await?
+    {
+        return Ok(());
+    }
     if std::env::var_os("STRAVIA_PUBLIC_ORIGIN").is_some() {
         anyhow::bail!(
             "STRAVIA_PUBLIC_ORIGIN was removed; migrate the entry restriction to STRAVIA_ADMIN_ORIGINS"
@@ -485,8 +490,8 @@ fn repository_root() -> &'static Path {
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, Command, DEFAULT_MAX_WORKER_THREADS, MI_OPTION_PURGE_DELAY, ServerHostConfig,
-        configure_allocator, mi_option_get, repository_root, resolve_worker_threads,
+        Args, Command, DEFAULT_MAX_WORKER_THREADS, ServerHostConfig, repository_root,
+        resolve_worker_threads,
     };
     use clap::FromArgMatches;
     use std::path::Path;
@@ -580,7 +585,7 @@ mod tests {
         ])?;
         let args = Args::<Extra>::from_arg_matches_mut(&mut matches)?;
         let gateway = args.common.gateway_config(dir.path().to_owned());
-        let error = super::run_server(
+        let error = super::run_command_or_server(
             &config,
             &mut hooks,
             &args.common,
@@ -631,12 +636,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn configure_allocator_sets_immediate_purge_delay_by_default() {
-        configure_allocator();
-        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
-            let delay = unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) };
-            assert_eq!(delay, 0);
+    #[tokio::test]
+    async fn custom_command_uses_host_directory_and_skips_server_preparation() -> anyhow::Result<()>
+    {
+        struct Hooks;
+        #[async_trait::async_trait]
+        impl super::ServerHostHooks for Hooks {
+            type ExtraArgs = Extra;
+
+            async fn run_command(
+                &self,
+                _: &super::ServerCommonArgs,
+                extra: &Extra,
+                _: &Path,
+                _: &super::GatewayConfig,
+            ) -> anyhow::Result<bool> {
+                Ok(matches!(extra.action, Some(Action::Inspect)))
+            }
+
+            fn prepare_runtime(
+                &mut self,
+                _: &super::ServerCommonArgs,
+                _: &Extra,
+                _: &Path,
+            ) -> anyhow::Result<super::HttpAppExtensions> {
+                panic!("a completed command must not start the server")
+            }
         }
+        let config = ServerHostConfig {
+            default_data_dir: "custom-data",
+            debug_data_dir: Some("custom-debug"),
+            ..ServerHostConfig::community_default()
+        };
+        let mut matches = Args::<Extra>::cli(&config)
+            .mut_arg("data_dir", |arg| arg.env(None::<&str>))
+            .try_get_matches_from(["server", "inspect"])?;
+        let args = Args::<Extra>::from_arg_matches_mut(&mut matches)?;
+        assert_eq!(
+            args.common.data_dir,
+            if cfg!(debug_assertions) {
+                "custom-debug"
+            } else {
+                "custom-data"
+            }
+        );
+        let gateway = args
+            .common
+            .gateway_config(args.common.data_dir.clone().into());
+        let path = gateway.data_dir.join("server.toml");
+        super::run_command_or_server(
+            &config,
+            &mut Hooks,
+            &args.common,
+            &args.extra,
+            path,
+            gateway,
+        )
+        .await
     }
 }

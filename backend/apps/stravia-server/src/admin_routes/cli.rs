@@ -123,7 +123,7 @@ async fn decide(
     {
         Ok(uri) => {
             let mut response = success(json!({"redirect_uri": uri.as_str()}));
-            clear_root_access_cookie(origin.secure(), response.headers_mut());
+            clear_root_access_cookie(origin.is_secure(), response.headers_mut());
             response
         }
         Err(error) => failure(error),
