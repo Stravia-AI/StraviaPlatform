@@ -10,14 +10,30 @@ let
     map (dependency:
       if dependency.outPath == oldCompiler.outPath then nativeStdenv.cc else dependency
     ) dependencies;
+  rustBin = inputs.rust-overlay.lib.mkRustBin { } pkgs.buildPackages;
+  releaseToolchain = (builtins.fromTOML (builtins.readFile ./rust-toolchain.toml)).toolchain;
+  # 仅开发环境使用固定日期 nightly；CI、发布与显式 stable 回归沿用仓库工具链。
+  devToolchain = rustBin.fromRustupToolchain (releaseToolchain // {
+    channel = "nightly-2026-12-10";
+    profile = "minimal";
+    components = lib.unique (releaseToolchain.components ++ [ "rust-src" ]);
+  });
   # 只替换聚合包传播的编译器，不改变预编译 Rust 组件及其运行库。
-  rustToolchain = ((inputs.rust-overlay.lib.mkRustBin { } pkgs.buildPackages)
-    .fromRustupToolchainFile config.languages.rust.toolchainFile).overrideAttrs (old: {
+  rustToolchain = devToolchain.overrideAttrs (old: {
     depsHostHostPropagated = replaceRustCompiler
       pkgs.buildPackages.stdenv.cc old.depsHostHostPropagated;
     propagatedBuildInputs = replaceRustCompiler
       pkgs.pkgsTargetTarget.stdenv.cc old.propagatedBuildInputs;
   });
+  # 只给当前 nightly rustc 加前端线程参数，不向 stable、rustdoc 或交叉编译包装器传递 -Z。
+  devRustcWrapper = pkgs.writeShellScript "stravia-dev-rustc" ''
+    compiler=$(command -v "$1") || exit $?
+    shift
+    if [ "$compiler" -ef ${rustToolchain}/bin/rustc ]; then
+      exec "$compiler" -Zthreads=8 "$@"
+    fi
+    exec "$compiler" "$@"
+  '';
   # C 模块硬编码 pkgs.stdenv；保留它的开发工具，但由当前环境统一提供编译器。
   cDevelopmentPackages = with pkgs; [
     clang-tools
@@ -250,6 +266,15 @@ in
 
     # 放在实际 shell hook 中，避免 CLI 忽略初始化 task 的失败后继续启动。
     enterShell = ''
+      # 嵌套进入已激活的 devenv 时只撤回本项目自己的包装器。
+      case "''${RUSTC_WRAPPER:-}" in
+        /nix/store/*-stravia-dev-rustc) unset RUSTC_WRAPPER ;;
+      esac
+      if [ "''${STRAVIA_DEV_TOOLCHAIN:-}" = stable ]; then
+        export PATH="${rustBin.fromRustupToolchain releaseToolchain}/bin:$PATH"
+      elif [ -z "''${RUSTC_WRAPPER+x}" ]; then
+        export RUSTC_WRAPPER=${devRustcWrapper}
+      fi
       if [ -e "$DEVENV_ROOT/.git" ]; then
         (
           cd "$DEVENV_ROOT" || exit $?

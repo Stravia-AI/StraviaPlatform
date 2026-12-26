@@ -3,7 +3,8 @@
 
 设计要点（Plan C）：
 1. 集中只读 Seed 根目录位于工作树之外：
-   ${STRAVIA_CACHE_SEED_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/stravia/golden/ce}
+   ${STRAVIA_CACHE_SEED_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/stravia/golden/ce}/toolchains/<key>
+   每个 rustc 版本、包装器与 rustflags 组合独立滚动，不切换旧版或其他工具链的 current.ro。
    绝不放入任何 worktree（或其祖先目录），避免 `rm -rf` 遇到只读快照报 EROFS。
 2. 免疫 `cargo clean` 退化：
    在 Linux 6.18 + bcachefs 上，`rmdir` 空 subvolume 会直接销毁 subvolume；
@@ -48,7 +49,7 @@ from typing import Callable, Iterable
 if os.name == "posix":
     import fcntl
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PROFILES = ("debug", "release")
 HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 META_DIR_NAME = ".stravia-seed-meta"
@@ -117,6 +118,31 @@ def default_seed_dir() -> Path:
     xdg_state = os.environ.get("XDG_STATE_HOME")
     base = Path(xdg_state).expanduser() if xdg_state else (Path.home() / ".local/state")
     return base / "stravia/golden/ce"
+
+
+def toolchain_key(root: Path) -> str:
+    """只把摘要写入路径和清单；不记录可能含私有参数的 rustflags。"""
+    version = subprocess.check_output([os.environ.get("RUSTC") or "rustc", "-Vv"], cwd=root)
+    flags = {
+        k: v
+        for k, v in os.environ.items()
+        if k.endswith("RUSTFLAGS")
+        or k in {"RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_TARGET"}
+    }
+    config = root / ".cargo/config.toml"
+    digest = hashlib.sha256(version)
+    digest.update(json.dumps(flags, sort_keys=True).encode())
+    if config.is_file():
+        digest.update(config.read_bytes())
+    return digest.hexdigest()
+
+
+def toolchain_seed_dir(base: str, root: Path) -> Path:
+    base_dir = Path(base).expanduser().resolve()
+    directory = base_dir / "toolchains" / toolchain_key(root)
+    if directory.resolve() != directory:
+        raise SystemExit("Refusing a symlinked toolchain seed directory")
+    return directory
 
 
 def find_bcachefs_bin() -> str | None:
@@ -313,11 +339,55 @@ def _cp_reflink_mode(src: Path, dst_parent: Path) -> str:
     return "always" if is_same_bcachefs(src, dst_parent) else "auto"
 
 
+def cargo_unit_key(root: Path) -> tuple[int, list[str]]:
+    """通过无依赖离线探针读取 Cargo v2 的编译器标识和有效参数，不复刻 Cargo 的哈希算法。"""
+    with tempfile.TemporaryDirectory(prefix="stravia-seed-probe-") as tmp:
+        probe = Path(tmp)
+        manifest = probe / "Cargo.toml"
+        manifest.write_text(
+            '[workspace]\n[package]\nname="seed-probe"\nversion="0.0.0"\nedition="2021"\n[lib]\npath="lib.rs"\n'
+        )
+        (probe / "lib.rs").touch()
+        output = probe / "target"
+        subprocess.run(
+            [
+                "cargo",
+                "check",
+                "--offline",
+                "-q",
+                "--manifest-path",
+                str(manifest),
+                "--target-dir",
+                str(output),
+            ],
+            cwd=root,
+            env={**os.environ, "CARGO_BUILD_BUILD_DIR": str(output)},
+            check=True,
+        )
+        (fingerprint,) = output.rglob("lib-seed_probe.json")
+        data = json.loads(fingerprint.read_bytes())
+        return data["rustc"], data["rustflags"]
+
+
+def _matches_unit(unit: Path, expected: tuple[int, list[str]]) -> bool:
+    if not HEX16_RE.fullmatch(unit.name) or unit.is_symlink() or not unit.is_dir():
+        return False
+    for path in (unit / "fingerprint").glob("*.json"):
+        try:
+            data = json.loads(path.read_bytes())
+        except (FileNotFoundError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and (data.get("rustc"), data.get("rustflags")) == expected:
+            return True
+    return False
+
+
 def copy_filtered_target(
     source_target: Path,
     dest_target: Path,
     *,
     source_repo_root: Path,
+    unit_key: tuple[int, list[str]],
     profiles: Iterable[str] = DEFAULT_PROFILES,
     max_workers: int | None = None,
 ) -> dict[str, int]:
@@ -349,14 +419,23 @@ def copy_filtered_target(
             continue
         dst_build = dest_target / profile / "build"
         dst_build.mkdir(parents=True, exist_ok=True)
-        stats["build_crates"] += len(crates)
-
+        # 同一个 target 可能跨工具链使用。全匹配的第三方 crate 仍按整目录批量复制。
+        whole_crates = []
         for crate in crates:
-            if crate.name not in workspace_crates:
+            entries = list(crate.iterdir())
+            units = [unit for unit in entries if _matches_unit(unit, unit_key)]
+            if not units:
                 continue
-            for unit in crate.iterdir():
-                if not HEX16_RE.fullmatch(unit.name) or unit.is_symlink() or not unit.is_dir():
-                    continue
+            stats["build_crates"] += 1
+            if crate.name not in workspace_crates:
+                if len(units) == len(entries):
+                    whole_crates.append(crate)
+                else:
+                    dst = dst_build / crate.name
+                    dst.mkdir(exist_ok=True)
+                    tasks.append((units, dst, True))
+                continue
+            for unit in units:
                 out = unit / "out"
                 fingerprint = unit / "fingerprint"
                 if out.is_symlink() or fingerprint.is_symlink():
@@ -372,7 +451,7 @@ def copy_filtered_target(
                 dst.mkdir(parents=True, exist_ok=True)
                 parts = [p for p in unit.iterdir() if p.name in {"out", "run", "fingerprint"}]
                 tasks.append((parts, dst, True))
-        crates = [crate for crate in crates if crate.name not in workspace_crates]
+        crates = whole_crates
         # 轮询分片平衡大/小 crate，同时控制单次 cp 参数量。
         chunk_count = min(max(worker_count * 2, 1), len(crates))
         buckets: list[list[Path]] = [[] for _ in range(chunk_count)]
@@ -525,6 +604,7 @@ def compute_task_inputs_sha256(repo_root: Path, task_name: str) -> str | None:
         patterns, inputs = _vendor_inputs(
             repo_root, task_name == "build-vendors-all", manifest, packages
         )
+        inputs.append(toolchain_key(repo_root))
     matched: set[str] = set()
     root_str = str(repo_root)
     for pattern in patterns:
@@ -613,6 +693,7 @@ def save_seed_metadata(
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
+        "toolchain_key": toolchain_key(source_root),
         "created_at": datetime.now(timezone.utc).isoformat(),
         "source_root": str(source_root.resolve()),
         "profiles": list(profiles),
@@ -655,8 +736,11 @@ def prepare_staged_target_and_checksum_plan(
             and dest_fp == source_fp
             and _target_artifact_present(staged_target, task_name)
         )
+        # 主检出可能刚切换工具链。不能用当前 rustc 重新给旧 Wasm 成品背书。
+        payload = load_source_checksum(task_name) if matched else None
+        if task_name != "prepare-crates" and matched:
+            matched = payload is not None and payload[0] == source_fp.encode()
         if matched:
-            payload = load_source_checksum(task_name)
             if payload is not None:
                 to_restore[task_name] = payload
         else:
@@ -909,7 +993,7 @@ def cmd_refresh_seed(args: argparse.Namespace) -> int:
 
     # 先校验路径合法性（非本仓/其他 worktree 内、非其祖先目录），再执行 mkdir。
     forbidden_roots = _collect_repo_worktree_roots(source_root)
-    raw_seed_dir = Path(args.seed_dir).expanduser()
+    raw_seed_dir = toolchain_seed_dir(args.seed_dir, source_root)
     validate_seed_dir_outside_repo(raw_seed_dir, forbidden_roots)
     raw_seed_dir.mkdir(parents=True, exist_ok=True)
     seed_dir = raw_seed_dir.resolve(strict=True)
@@ -948,6 +1032,7 @@ def cmd_refresh_seed(args: argparse.Namespace) -> int:
                     source_target,
                     staging,
                     source_repo_root=source_root,
+                    unit_key=cargo_unit_key(source_root),
                     profiles=profiles,
                 )
                 save_seed_metadata(source_root, staging, profiles, stats)
@@ -1071,17 +1156,21 @@ def init_stravia_dev(main_root: Path, dest_root: Path, bcachefs_bin: str | None)
         return "snapshot" if snapshotted else "reflink"
 
 
-def _load_seed_fingerprints(staged_target: Path) -> dict[str, str | None]:
+def _load_seed_fingerprints(staged_target: Path, dest_root: Path) -> dict[str, str | None] | None:
     manifest_path = staged_target / META_DIR_NAME / "manifest.json"
-    if not manifest_path.is_file():
-        return {}
     try:
-        manifest = json.loads(manifest_path.read_text())
-    except Exception:
-        return {}
+        manifest = json.loads(manifest_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != SCHEMA_VERSION
+        or manifest.get("toolchain_key") != toolchain_key(dest_root)
+    ):
+        return None
     raw = manifest.get("task_input_fingerprints", {})
     if not isinstance(raw, dict):
-        return {}
+        return None
     return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
 
 
@@ -1122,7 +1211,9 @@ def init_target(
                     )
                     if res.returncode == 0:
                         tracked.append(staged)
-                        seed_fps = _load_seed_fingerprints(staged)
+                        seed_fps = _load_seed_fingerprints(staged, dest_root)
+                        if seed_fps is None:
+                            return "incompatible-seed"
                         checksums_dir = staged / META_DIR_NAME / "checksums"
                         to_restore, to_invalidate = prepare_staged_target_and_checksum_plan(
                             staged,
@@ -1159,6 +1250,7 @@ def init_target(
             source_target,
             staged,
             source_repo_root=main_root,
+            unit_key=cargo_unit_key(dest_root),
         )
         main_fps = {
             name: compute_task_inputs_sha256(main_root, name) for name in CHECKSUM_SPECS
@@ -1183,7 +1275,7 @@ def cmd_init_worktree(args: argparse.Namespace) -> int:
     main_root = Path(args.main_root).resolve(strict=True) if args.main_root else None
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
-    seed_dir = Path(args.seed_dir).expanduser()
+    seed_dir = toolchain_seed_dir(args.seed_dir, dest_root)
     bcachefs_bin = find_bcachefs_bin()
 
     print("Checking linked worktree initialization", file=sys.stderr, flush=True)
@@ -1205,7 +1297,7 @@ def cmd_init_worktree(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    seed_dir = Path(args.seed_dir).expanduser()
+    seed_dir = toolchain_seed_dir(args.seed_dir, Path.cwd())
     bcachefs_bin = find_bcachefs_bin()
     current = resolve_current_ro_seed(seed_dir) if seed_dir.is_dir() else None
     payload: dict[str, object] = {

@@ -244,19 +244,28 @@ with Path("runs").open("a") as log: log.write("x")
     def test_unrelated_change_keeps_staged_plugin_and_patch(self):
         self.prepare()
         self.put("target/vendor-plugins/manifest.json", "[]")
+        self.put(".task/checksum/build-vendors", self.fingerprint())
+        self.put("target/vendor-plugins-all/manifest.json", "[]")
+        self.put(".task/checksum/build-vendors-all", "other-toolchain")
         staging = self.root / "staging"
-        seed["copy_filtered_target"](self.root / "target", staging, source_repo_root=self.root)
+        seed["copy_filtered_target"](
+            self.root / "target", staging, source_repo_root=self.root, unit_key=(1, [])
+        )
         seed["save_seed_metadata"](self.root, staging, ("debug",), {})
         self.lock.write_text(self.lock.read_text().replace("other-v2", "other-v3"))
         _, invalid = seed["prepare_staged_target_and_checksum_plan"](
             staging,
             self.root,
-            source_fingerprints=seed["_load_seed_fingerprints"](staging),
-            load_source_checksum=lambda _: None,
+            source_fingerprints=seed["_load_seed_fingerprints"](staging, self.root),
+            load_source_checksum=lambda name: seed["_load_file_payload"](
+                staging / seed["META_DIR_NAME"] / "checksums" / name
+            ),
             bcachefs_bin=None,
         )
         self.assertNotIn("prepare-crates", invalid)
         self.assertNotIn("build-vendors", invalid)
+        self.assertIn("build-vendors-all", invalid)
+        self.assertFalse((staging / "vendor-plugins-all").exists())
         self.assertTrue((staging / "patch/tls-1.0.0/Cargo.toml").is_file())
         self.assertTrue((staging / "vendor-plugins/manifest.json").is_file())
 
@@ -268,12 +277,54 @@ with Path("runs").open("a") as log: log.write("x")
         self.lock.write_text(self.lock.read_text().replace("serde-v1", "serde-v2"))
         self.assertNotEqual(vendor, self.fingerprint())
 
+    def test_seed_namespaces_and_manifest_require_exact_toolchain(self):
+        base = str(self.root / "isolated-seeds")
+        old = self.put("isolated-seeds/current.ro", "legacy")
+        with patch("subprocess.check_output", return_value=b"rustc 1.100.1\\ncommit-hash: stable"):
+            stable = seed["toolchain_seed_dir"](base, self.root)
+            seed["save_seed_metadata"](self.root, stable, ("debug",), {})
+            self.assertEqual(seed["_load_seed_fingerprints"](stable, self.root), {})
+            vendor = self.fingerprint()
+            prepare = self.fingerprint("prepare-crates")
+        with patch("subprocess.check_output", return_value=b"rustc nightly\\ncommit-hash: abc"):
+            nightly = seed["toolchain_seed_dir"](base, self.root)
+            self.assertNotEqual(stable, nightly)
+            self.assertIsNone(seed["_load_seed_fingerprints"](stable, self.root))
+            self.assertNotEqual(self.fingerprint(), vendor)
+            self.assertEqual(self.fingerprint("prepare-crates"), prepare)
+            for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER"):
+                with patch.dict(os.environ, {key: "other"}):
+                    self.assertNotEqual(nightly, seed["toolchain_seed_dir"](base, self.root))
+        with patch("subprocess.check_output", return_value=b"rustc nightly\\ncommit-hash: def"):
+            self.assertNotEqual(nightly, seed["toolchain_seed_dir"](base, self.root))
+        self.assertEqual(old.read_text(), "legacy")
+
+    def test_mixed_target_keeps_only_compatible_units(self):
+        for i, data in enumerate(
+            (
+                '{"rustc":1,"rustflags":[]}',
+                '{"rustc":2,"rustflags":[]}',
+                '{"rustc":1,"rustflags":["-Copt-level=2"]}',
+            )
+        ):
+            self.put(f"target/debug/build/serde/{i:016x}/fingerprint/lib-serde.json", data)
+        dst = self.root / "staging"
+        seed["copy_filtered_target"](
+            self.root / "target", dst, source_repo_root=self.root, unit_key=(1, [])
+        )
+        self.assertEqual(
+            [p.name for p in (dst / "debug/build/serde").iterdir()], ["0000000000000000"]
+        )
+        self.assertEqual(len(list((self.root / "target/debug/build/serde").iterdir())), 3)
+
     def test_v2_seed_keeps_workspace_libraries_without_incremental(self):
         unit = "debug/build/stravia-base/0123456789abcdef"
         files = [f"{unit}/out/libstravia_base.{ext}" for ext in ("rlib", "rmeta")]
         files.append(f"{unit}/fingerprint/lib-stravia_base.json")
         for name in files:
-            self.put(f"target/{name}", name)
+            self.put(
+                f"target/{name}", '{"rustc":1,"rustflags":[]}' if name.endswith(".json") else name
+            )
         for extra in (
             "debug/incremental/x",
             f"{unit}/incremental/y",
@@ -282,7 +333,9 @@ with Path("runs").open("a") as log: log.write("x")
         ):
             self.put(f"target/{extra}")
         dst = self.root / "staging"
-        seed["copy_filtered_target"](self.root / "target", dst, source_repo_root=self.root)
+        seed["copy_filtered_target"](
+            self.root / "target", dst, source_repo_root=self.root, unit_key=(1, [])
+        )
         self.assertEqual(
             sorted(str(p.relative_to(dst)) for p in dst.rglob("*") if p.is_file()), sorted(files)
         )

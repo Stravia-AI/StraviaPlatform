@@ -108,7 +108,7 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 
 ## 验证（低输出）
 
-- 迭代：`cargo check -q -p <crate> --message-format=short`；单测：`cargo test -q -p <crate> --lib --message-format=short -- <filter> --exact -q`（IO/DB 用 `cargo nextest run -p <crate> --lib <filter> --status-level fail --final-status-level fail`）。
+- 迭代：`cargo check -q -p <crate> --message-format=short`；单测：`cargo test -q -p <crate> --lib --message-format=short -- <filter> --exact`（IO/DB 用 `cargo nextest run -p <crate> --lib <filter> --status-level fail --final-status-level fail`）。
 - 失败缺上下文时去掉 `--message-format=short` 复跑；收口前再按 `Taskfile.yml` / CI 跑受影响门禁。
 
 ## 数据库变更
