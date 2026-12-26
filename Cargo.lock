@@ -7476,7 +7476,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "stravia-admin"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7540,7 +7540,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-api-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -7575,7 +7575,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-core"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "TinyUFO",
  "ahash",
@@ -7688,7 +7688,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-credential-protection"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -7711,7 +7711,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-db"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -7730,7 +7730,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-desktop"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7785,7 +7785,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-devtools"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -7821,7 +7821,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-media"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7845,7 +7845,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-observation"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7892,7 +7892,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-protocol-codec"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7910,7 +7910,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-protocol-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -7919,7 +7919,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-runtime-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7940,7 +7940,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-server"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8002,7 +8002,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-sql"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "futures",
  "log 0.4.35",
@@ -8042,7 +8042,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-base"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "aws-credential-types",
@@ -8067,7 +8067,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-capability-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8146,7 +8146,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-common"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "stravia-protocol-contract",
@@ -8226,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-lifecycle-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8236,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-management-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8246,7 +8246,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-manual-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "flate2",
  "serde_json",
@@ -8255,7 +8255,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-net-1-0-compat-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "wit-bindgen 0.64.0",
@@ -8283,7 +8283,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-platform"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8298,7 +8298,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-runtime"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "libc",
@@ -8327,7 +8327,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-sdk"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64 0.23.1",
  "semver",
@@ -8340,7 +8340,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-state-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "stravia-vendor-sdk",
@@ -8348,7 +8348,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-access"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bytes",
  "dom_smoothie",
@@ -8373,7 +8373,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-access-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "serde",
@@ -8385,7 +8385,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-search"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8403,7 +8403,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-worker"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
