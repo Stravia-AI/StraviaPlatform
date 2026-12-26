@@ -25,14 +25,18 @@ fn clean_pre_output_failure_requires_a_definitive_rejection_after_send() {
     ));
     assert!(!is_clean_pre_output_failure(&cancelled, &started));
     for status in [400, 401, 402, 403, 404, 413, 422, 429, 502, 503, 529] {
-        let failure =
-            AttemptFailure::terminal("upstream_error", "rejected").with_status(Some(status));
+        let local = AttemptFailure::terminal("local_error", "failed").with_status(Some(status));
+        assert!(!is_clean_pre_output_failure(&local, &finished));
+        let failure = AttemptFailure::terminal("upstream_error", "rejected")
+            .upstream_origin()
+            .with_status(Some(status));
         assert!(is_clean_pre_output_failure(&failure, &finished));
         assert!(!is_clean_pre_output_failure(&failure, &started));
     }
     for status in [408, 500, 504, 524] {
-        let failure =
-            AttemptFailure::terminal("upstream_error", "uncertain").with_status(Some(status));
+        let failure = AttemptFailure::terminal("upstream_error", "uncertain")
+            .upstream_origin()
+            .with_status(Some(status));
         assert!(!is_clean_pre_output_failure(&failure, &finished));
     }
     for kind in [AiErrorKind::Timeout, AiErrorKind::UnexpectedEof] {
@@ -41,6 +45,103 @@ fn clean_pre_output_failure_requires_a_definitive_rejection_after_send() {
                 .with_status(Some(503));
         assert!(!is_clean_pre_output_failure(&failure, &finished));
     }
+}
+
+#[test]
+fn mapped_content_filter_is_not_a_definitive_rejection() {
+    for status in [Some(500), None] {
+        let failure = super::classify_upstream_failure(
+            Some(super::AiErrorKind::ContentFiltered),
+            status,
+            None,
+            None,
+            None,
+        );
+        assert!(!super::is_clean_pre_output_failure(
+            &failure,
+            &AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED)
+        ));
+    }
+}
+
+#[test]
+fn stream_rejection_after_message_start_keeps_fork() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+    for status in [429, 503] {
+        let error = AiStreamDelta::StreamError {
+            error: AiError::new(AiErrorKind::InvalidRequest, "rejected").with_status(status),
+        };
+        let failure = super::stream_delta_failure(&error, false);
+        for started in [false, true] {
+            let state = AtomicU8::new(UPSTREAM_STARTED);
+            let observe = |delta: &AiStreamDelta| {
+                drop(UpstreamLocalWork::begin(
+                    &state,
+                    Deadline::fixed(Instant::now() + Duration::from_secs(60)),
+                    delta,
+                ))
+            };
+            if started {
+                observe(&AiStreamDelta::MessageStart {
+                    id: "response".into(),
+                    model: "model".into(),
+                });
+            }
+            observe(&error);
+            state.fetch_or(UPSTREAM_FINISHED, std::sync::atomic::Ordering::Release);
+            assert_eq!(
+                super::is_clean_pre_output_failure(&failure, &state),
+                !started
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn uncertain_auth_failure_survives_refresh_rejection() -> anyhow::Result<()> {
+    check_retry_fork(stravia_vendor_sdk::ErrorKind::Auth, Some(503)).await
+}
+
+#[tokio::test]
+async fn uncertain_continuation_survives_replay_before_send_failure() -> anyhow::Result<()> {
+    check_retry_fork(stravia_vendor_sdk::ErrorKind::ContinuationNotFound, None).await
+}
+
+async fn check_retry_fork(
+    kind: stravia_vendor_sdk::ErrorKind,
+    refresh_status: Option<u16>,
+) -> anyhow::Result<()> {
+    use crate::plugin::atomic_lease::AtomicLeaseGuard;
+    use crate::storage::{MemoryStorage, Storage};
+    let storage = MemoryStorage::new(vec![], vec![], vec![]);
+    let store = storage.vendor_plugins();
+    let epoch = store.history_epoch().await?;
+    let root =
+        AtomicLeaseGuard::fork_at_epoch(store.clone(), "owner".into(), "root", None, epoch).await?;
+    root.checkpoint("parent").await?;
+    let lease = AtomicLeaseGuard::fork_at_epoch(
+        store.clone(),
+        "owner".into(),
+        "child",
+        Some("parent"),
+        epoch,
+    )
+    .await?;
+    let state = AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED);
+    let first = super::classify_vendor_kind(kind, None, None);
+    super::record_retry_failure(Some(&lease), &state, &first);
+    let last = if refresh_status.is_some() {
+        super::classify_vendor_kind(stravia_vendor_sdk::ErrorKind::Auth, refresh_status, None)
+    } else {
+        state.store(UPSTREAM_NOT_STARTED, std::sync::atomic::Ordering::Release);
+        super::AttemptFailure::terminal("cancelled", "cancelled")
+    };
+    assert!(super::is_clean_pre_output_failure(&last, &state));
+    super::settle_turn_fork(&lease, false, None).await;
+    store
+        .renew_atomic_state_lease("owner", "child", lease.lease_id())
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -62,8 +163,9 @@ async fn successful_leg_prevents_later_503_from_releasing_the_shared_fork() -> a
     )
     .await?;
     super::settle_turn_fork(&leg, true, None).await;
-    let failure =
-        super::AttemptFailure::terminal("upstream_error", "rejected").with_status(Some(503));
+    let failure = super::AttemptFailure::terminal("upstream_error", "rejected")
+        .upstream_origin()
+        .with_status(Some(503));
     assert!(super::is_clean_pre_output_failure(
         &failure,
         &AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED)
@@ -997,6 +1099,7 @@ fn expired_local_delivery_keeps_target_available_for_next_selection() {
         let _local_work = UpstreamLocalWork::begin(
             &guard.upstream_state,
             Deadline::fixed(Instant::now() - Duration::from_secs(1)),
+            &super::AiStreamDelta::UnexpectedEof,
         );
     }
     drop(guard);
@@ -1166,6 +1269,10 @@ fn vendor_invalid_request_preserves_upstream_200_prohibited_content_diagnostic_a
     assert_eq!(failure.error.code, "upstream_invalid_request");
     assert_eq!(failure.error.upstream_status, Some(400));
     assert_eq!(failure.diagnostic.status_code, Some(200));
+    assert!(!super::is_clean_pre_output_failure(
+        &failure,
+        &AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED)
+    ));
     assert_eq!(failure.diagnostic.message.as_deref(), Some(message));
 }
 

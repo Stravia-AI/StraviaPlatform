@@ -761,8 +761,10 @@ impl PluginStore {
                     .read()
                     .expect("history pool lock poisoned")
                     .clone();
-                if let Some(pool) = pool {
-                    release!(pool, false)?;
+                if let Some(pool) = pool
+                    && !release!(pool, false)?
+                {
+                    return Ok(false);
                 }
                 parent.fork_count = (parent.fork_count - 1).max(0);
                 data.atomic_leases.remove(&key);

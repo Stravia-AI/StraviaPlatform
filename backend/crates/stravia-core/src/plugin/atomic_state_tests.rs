@@ -1257,6 +1257,39 @@ async fn memory_acquire_does_not_recreate_missing_mirrored_lineage() -> anyhow::
 }
 
 #[tokio::test]
+async fn memory_release_requires_mirrored_lease() -> anyhow::Result<()> {
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+    store
+        .fork_atomic_state("alice", "root", None, ROOT_LEASE)
+        .await?;
+    store
+        .checkpoint_atomic_state("alice", "root", "parent", ROOT_LEASE)
+        .await?;
+    store
+        .fork_atomic_state("alice", "child", Some("parent"), A_LEASE)
+        .await?;
+    for (from, to, expected) in [(A_LEASE, B_LEASE, false), (B_LEASE, A_LEASE, true)] {
+        let mut tx = pool.begin_write().await?;
+        let changed = sqlx::query("UPDATE vendor_atomic_leases SET lease_id=$1 WHERE principal='alice' AND admission_id='child' AND lease_id=$2")
+            .bind(to).bind(from).execute(&mut *tx).await?;
+        assert_eq!(changed.rows_affected(), 1);
+        tx.commit().await?;
+        assert_eq!(
+            store
+                .release_uncommitted_fork("alice", "child", "parent", A_LEASE)
+                .await?,
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn memory_fork_rejects_mismatched_mirrored_checkpoint_provenance() -> anyhow::Result<()> {
     let pool = crate::test_support::migrated_sqlite_pool().await?;
     let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));

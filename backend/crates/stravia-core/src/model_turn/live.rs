@@ -1218,6 +1218,7 @@ const UPSTREAM_STARTED: u8 = 1;
 const UPSTREAM_FINISHED: u8 = 2;
 const UPSTREAM_LOCAL_WORK: u8 = 4;
 const UPSTREAM_LOCAL_DEADLINE: u8 = 8;
+const UPSTREAM_RESPONSE_SEEN: u8 = 16;
 const UPSTREAM_FAILURE_MASK: u8 =
     UPSTREAM_STARTED | UPSTREAM_FINISHED | UPSTREAM_LOCAL_WORK | UPSTREAM_LOCAL_DEADLINE;
 
@@ -1229,10 +1230,15 @@ pub(super) fn upstream_request_started(state: &AtomicU8) -> bool {
 
 fn is_clean_pre_output_failure(failure: &AttemptFailure, upstream_state: &AtomicU8) -> bool {
     use stravia_runtime_contract::protocol::ir::AiErrorKind;
-    !upstream_request_started(upstream_state)
-        || (upstream_state.load(Ordering::Acquire) & UPSTREAM_FINISHED == UPSTREAM_FINISHED
+    let state = upstream_state.load(Ordering::Acquire);
+    if state & UPSTREAM_RESPONSE_SEEN != 0 {
+        return false;
+    }
+    state & UPSTREAM_STARTED == 0
+        || (state & UPSTREAM_FINISHED != 0
+            && failure.is_upstream()
             && matches!(
-                failure.error.upstream_status,
+                failure.diagnostic.status_code,
                 Some(400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 | 502 | 503 | 529)
             )
             && !matches!(
@@ -1240,6 +1246,19 @@ fn is_clean_pre_output_failure(failure: &AttemptFailure, upstream_state: &Atomic
                 Some(AiErrorKind::Timeout | AiErrorKind::UnexpectedEof)
             )
             && failure.transport_failure.is_none())
+}
+
+// 下次 run 会重置进度，刷新失败还会替换错误；先保留原请求的不确定结果。
+fn record_retry_failure(
+    lease: Option<&crate::plugin::atomic_lease::AtomicLeaseGuard>,
+    state: &AtomicU8,
+    failure: &AttemptFailure,
+) {
+    if let Some(lease) = lease
+        && !is_clean_pre_output_failure(failure, state)
+    {
+        lease.mark_fork_tainted();
+    }
 }
 
 async fn settle_turn_fork(
@@ -1260,8 +1279,13 @@ struct UpstreamLocalWork<'a> {
 }
 
 impl<'a> UpstreamLocalWork<'a> {
-    fn begin(state: &'a AtomicU8, deadline: Deadline) -> Self {
-        state.fetch_or(UPSTREAM_LOCAL_WORK, Ordering::AcqRel);
+    fn begin(state: &'a AtomicU8, deadline: Deadline, delta: &AiStreamDelta) -> Self {
+        // 非 2xx 拒收也可能只产生一个 StreamError，不能当作已开始响应。
+        let progress = match delta {
+            AiStreamDelta::StreamError { .. } | AiStreamDelta::UnexpectedEof => 0,
+            _ => UPSTREAM_RESPONSE_SEEN,
+        };
+        state.fetch_or(UPSTREAM_LOCAL_WORK | progress, Ordering::AcqRel);
         Self { state, deadline }
     }
 }
@@ -2351,6 +2375,10 @@ async fn drive_vendor_attempt(
             outcome
         };
 
+        let atomic_lease = prepared
+            .model_turn_registration
+            .as_deref()
+            .and_then(ModelTurnRegistration::atomic_lease);
         let committed_upstream_failure = !parent_cancellation.is_cancelled()
             && lifecycle.committed()
             && matches!(&outcome, Err(failure) if failure.is_upstream());
@@ -2483,6 +2511,7 @@ async fn drive_vendor_attempt(
                         target.target_cooldown_ms,
                     ) =>
             {
+                record_retry_failure(atomic_lease, &prepared.upstream_state, &failure);
                 attempt.finish(
                     "failed",
                     failure.diagnostic.status_code,
@@ -2547,6 +2576,7 @@ async fn drive_vendor_attempt(
                     )
                     .retry_eligible_for_code(failure.error.code.as_str()) =>
             {
+                record_retry_failure(atomic_lease, &prepared.upstream_state, &failure);
                 // 明确未执行的续接拒绝只让优化失效，不提前结算 attempt 或健康。
                 // 恢复仍经完整媒体交付、固定组件租约和发送门禁，真实失败才结算。
                 if let Some(fallback) = prepared.continuation_fallback.take() {
