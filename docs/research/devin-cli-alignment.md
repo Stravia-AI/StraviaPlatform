@@ -18,7 +18,11 @@
 
 对照已验哈希的 `3000.17.16` 和 `3000.18.13` Linux 二进制，两者均含上述五条 RPC 路径、`https://server.codeium.com`、`application/connect+proto`、`/forkFromStep` 与 `/revert/execute` 字符串。新版 ELF 已剥离符号，未取得完整 protobuf 描述符；上述字段来自请求解帧或合成响应触发的行为。未确认 `AssignModel` #5、推理 #22/#28 的完整语义，未伪造这些字段。模型目录由上游动态返回，未验证生产模型、付费权益、主登录或真实服务接受度。
 
-宿主已按世代隔离 `transport_affinity`。插件在 epoch 0 保留原生 ID 派生；epoch ≥ 1 优先把宿主 `execution_session_id` 送入原有两个独立命名空间派生，缺失或非法时仍用宿主亲和键。A→B→A 不复用旧步数和 cascade 绑定；该策略不是对 CLI 本地 `/fork` 的机械复制。跨签发域剥离由宿主负责，单测用共享 replay 变换验证剥离后 #12、#18 不回流，明文 #11 和工具配对保留；未实连跨账号服务。
+宿主已按世代隔离 `transport_affinity`。普通请求在 epoch 0 保留原生 ID 派生；epoch ≥ 1 将 `execution_session_id` 与可用的 `transport_affinity` 组合，通过原有两个独立命名空间派生 ID。执行键缺失时用亲和键与世代号，显式非法时不复用会话。A→B→A 不复用旧步数和 cascade 绑定。
+
+插件用 `Scope::Conversation` 的 `devin-session-v1` 随检查点保存两项 ID、下一步、路由分配和重试标识。同一世代内，显式 fork 继承检查点状态；同会话回退重发则把 `atomic_admission_id` 加入派生种子，换新两项 ID，从第 0 步重新分配路由。同一 `model_turn_id` 重试不重复推进步数。旧 `Scope::Provider` 的 `devin-business-v1` 无法证明数据属于哪个检查点，保留原值但不导入；升级前没有新快照的会话从第 0 步开始。
+
+跨签发域剥离由宿主负责，单测用共享 replay 变换验证剥离后 #12、#18 不回流，明文 #11 和工具配对保留；未实连跨账号服务。
 
 ## `3000.17.16`：离线模拟（2026-12-12）
 
