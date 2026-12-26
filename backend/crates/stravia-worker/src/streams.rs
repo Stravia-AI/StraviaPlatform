@@ -11,10 +11,9 @@ use stravia_worker_contract::{
 use tokio::sync::oneshot;
 
 use crate::crypto::{generate_stream_token, new_uuid_v7, sha256_hex};
-use crate::registry::{
-    WorkerConnectionRegistry, WorkerDispatchError, WorkerRuntimeConnectionState,
-};
+use crate::registry::{WorkerDispatchError, WorkerRuntimeConnectionState};
 use crate::seams::{WorkerExtensionRegistry, WorkerStream};
+use crate::{WorkerControlPlane, WorkerRuntimeView};
 
 const MAX_STREAM_TOKEN_TTL_MS: u64 = 300_000;
 const STREAM_TOMBSTONE_RETENTION_MS: i64 = 5 * 60 * 1000;
@@ -367,13 +366,13 @@ impl WorkerStreamBroker {
     /// over the control-plane WS, and awaits the incoming zero-copy [`WorkerStream`].
     pub async fn open_core_stream(
         &self,
-        registry: &dyn WorkerConnectionRegistry,
+        registry: &WorkerControlPlane,
         worker_id: &str,
         request: OpenStreamRequest,
         ack_timeout: Duration,
         connect_timeout: Duration,
     ) -> Result<OpenedCoreStream, WorkerStreamOpenError> {
-        let runtime_id = Self::require_online_runtime(registry, worker_id).await?;
+        let runtime_id = Self::require_online_runtime(registry, worker_id)?;
         let prepared = self.prepare_core_stream(worker_id, Some(runtime_id), request)?;
         let stream_id = prepared.binding.stream_id.clone();
         let binding = prepared.binding.clone();
@@ -417,12 +416,12 @@ impl WorkerStreamBroker {
     /// and lets `/worker/v1/streams/{stream_token}` dispatch directly to [`WorkerExtensionRegistry`].
     pub async fn open_extension_stream(
         &self,
-        registry: &dyn WorkerConnectionRegistry,
+        registry: &WorkerControlPlane,
         worker_id: &str,
         request: OpenStreamRequest,
         ack_timeout: Duration,
     ) -> Result<OpenStream, WorkerStreamOpenError> {
-        let runtime_id = Self::require_online_runtime(registry, worker_id).await?;
+        let runtime_id = Self::require_online_runtime(registry, worker_id)?;
         let params = request.params.clone();
         let issued = self.issue_extension_stream_token(worker_id, Some(runtime_id), request)?;
         let open_stream = OpenStream {
@@ -444,11 +443,11 @@ impl WorkerStreamBroker {
         Ok(open_stream)
     }
 
-    async fn require_online_runtime(
-        registry: &dyn WorkerConnectionRegistry,
+    fn require_online_runtime(
+        registry: &WorkerControlPlane,
         worker_id: &str,
     ) -> Result<RuntimeId, WorkerStreamOpenError> {
-        let Some(state) = registry.worker_runtime_state(worker_id).await else {
+        let Some(state) = registry.worker_runtime_state(worker_id) else {
             return Err(WorkerStreamOpenError::Dispatch(
                 WorkerDispatchError::WorkerOffline {
                     worker_id: worker_id.to_owned(),

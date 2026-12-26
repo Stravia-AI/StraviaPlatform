@@ -17,9 +17,9 @@ use stravia_worker::{
     WorkerDownloadJobStatus, WorkerDownloadSettings, WorkerEnrollmentTokenRecord,
     WorkerHubCredentialSummary, WorkerHubCredentialsSummary, WorkerListFilter,
     WorkerModelSelectionPolicy, WorkerRecord, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
-    WorkerTelemetryGpuDeviceInfo, WorkerTelemetryHistoryView, WorkerTelemetryHistoryWindow,
-    build_telemetry_history_points, delete_hub_credential, floor_bucket_start_ms,
-    get_hub_credential_summaries, set_hub_credential,
+    WorkerRuntimeView, WorkerTelemetryGpuDeviceInfo, WorkerTelemetryHistoryView,
+    WorkerTelemetryHistoryWindow, build_telemetry_history_points, delete_hub_credential,
+    floor_bucket_start_ms, get_hub_credential_summaries, set_hub_credential,
 };
 
 /// Default TTL (15 minutes) for one-time `swe_` remote worker enrollment tokens.
@@ -663,11 +663,7 @@ impl AdminService {
         &self,
         exclude_worker_id: Option<&str>,
     ) -> anyhow::Result<Vec<OnlineWorkerRef>> {
-        let runtime_states = self
-            .gw
-            .worker_connection_registry()
-            .list_runtime_states()
-            .await;
+        let runtime_states = self.gw.worker_control_plane().list_runtime_states();
         let active_ids: Vec<String> = runtime_states
             .into_iter()
             .filter(|rt| {
@@ -711,8 +707,8 @@ impl AdminService {
     }
 
     async fn build_worker_detail(&self, worker: WorkerRecord) -> anyhow::Result<WorkerDetailView> {
-        let registry = self.gw.worker_connection_registry();
-        let runtime = registry.worker_runtime_state(&worker.id).await;
+        let registry = self.gw.worker_control_plane();
+        let runtime = registry.worker_runtime_state(&worker.id);
         let models = self
             .gw
             .storage
@@ -905,8 +901,8 @@ impl AdminService {
         now_ms: i64,
     ) -> anyhow::Result<WorkerTelemetryHistoryView> {
         let worker = self.require_worker(worker_id).await?;
-        let registry = self.gw.worker_connection_registry();
-        let runtime = registry.worker_runtime_state(&worker.id).await;
+        let registry = self.gw.worker_control_plane();
+        let runtime = registry.worker_runtime_state(&worker.id);
         let hardware = runtime
             .as_ref()
             .and_then(|r| r.hardware_snapshot.as_ref())
@@ -1013,11 +1009,7 @@ impl AdminService {
             .workers()
             .list_workers(WorkerListFilter::default())
             .await?;
-        let runtime_states = self
-            .gw
-            .worker_connection_registry()
-            .list_runtime_states()
-            .await;
+        let runtime_states = self.gw.worker_control_plane().list_runtime_states();
         let runtime_by_id: HashMap<String, WorkerRuntimeSnapshot> = runtime_states
             .into_iter()
             .map(|rt| (rt.worker_id.clone(), rt))
@@ -1174,7 +1166,7 @@ impl AdminService {
             .context(crate::OperationCommitted)?;
 
         self.gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .notify_worker_state_updated(&worker);
 
         let quota_warning = if let Some(max_online) =
@@ -1277,7 +1269,7 @@ impl AdminService {
                 message: format!("worker `{worker_id}` not found"),
             })?;
 
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         registry.notify_worker_state_updated(&updated);
         if policy_changed {
             match registry.push_entitlement_update(worker_id).await {
@@ -1314,7 +1306,7 @@ impl AdminService {
             .into());
         }
 
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         registry
             .disconnect_worker(
                 worker_id,
@@ -1342,7 +1334,7 @@ impl AdminService {
     ) -> anyhow::Result<WorkerDetailView> {
         let _ = self.require_worker(worker_id).await?;
         self.gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .send_drain_notice(worker_id, true, reason)
             .await
             .map_err(map_dispatch_error)?;
@@ -1383,7 +1375,7 @@ impl AdminService {
             }
         }
 
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         if worker.admin_state == WorkerAdminState::Draining {
             registry
                 .send_drain_notice(worker_id, false, None)
@@ -1446,34 +1438,37 @@ impl AdminService {
         current_id: &str,
         target_id: &str,
     ) -> anyhow::Result<()> {
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         // 与 Hello 的持久化复核、配额检查和发布互斥，避免旧代次在事务提交后重新上线。
-        let _admission = registry.admission_lock().lock().await;
-        let states = registry.list_runtime_states().await;
-        let occupies = |id: &str| {
-            states
-                .iter()
-                .any(|s| s.worker_id == id && s.connection_state.occupies_quota_slot())
-        };
-        if !occupies(current_id) || occupies(target_id) {
-            return Err(WorkerAdminError::Conflict {
-                code: "worker_switch_stale",
-                message: "Worker connections changed. Reload the workers before switching.".into(),
-            }
-            .into());
-        }
-        let (current, target) = self.gw.storage.workers()
-            .switch_remote_worker(current_id, target_id).await?
-            .ok_or_else(|| WorkerAdminError::Conflict {
-                code: "worker_switch_not_ready",
-                message: "Select distinct remote workers and an enrolled, activatable target with a valid credential. Manage local workers in Desktop.".into(),
-            })?;
-        registry.notify_worker_state_updated(&current);
-        registry.notify_worker_state_updated(&target);
         registry
-            .disconnect_worker(current_id, Some("worker switched by administrator".into()))
+            .with_admission_lock(|| async {
+                let states = registry.list_runtime_states();
+                let occupies = |id: &str| {
+                    states
+                        .iter()
+                        .any(|s| s.worker_id == id && s.connection_state.occupies_quota_slot())
+                };
+                if !occupies(current_id) || occupies(target_id) {
+                    return Err(WorkerAdminError::Conflict {
+                        code: "worker_switch_stale",
+                        message: "Worker connections changed. Reload the workers before switching.".into(),
+                    }
+                    .into());
+                }
+                let (current, target) = self.gw.storage.workers()
+                    .switch_remote_worker(current_id, target_id).await?
+                    .ok_or_else(|| WorkerAdminError::Conflict {
+                        code: "worker_switch_not_ready",
+                        message: "Select distinct remote workers and an enrolled, activatable target with a valid credential. Manage local workers in Desktop.".into(),
+                    })?;
+                registry.notify_worker_state_updated(&current);
+                registry.notify_worker_state_updated(&target);
+                registry
+                    .disconnect_worker(current_id, Some("worker switched by administrator".into()))
+                    .await
+                    .context(crate::OperationCommitted)
+            })
             .await
-            .context(crate::OperationCommitted)
     }
 
     pub async fn disable_worker(&self, worker_id: &str) -> anyhow::Result<WorkerDetailView> {
@@ -1503,7 +1498,7 @@ impl AdminService {
                 message: format!("worker `{worker_id}` not found"),
             })?;
 
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         registry.notify_worker_state_updated(&updated);
         registry
             .disconnect_worker(
@@ -1552,7 +1547,7 @@ impl AdminService {
             .await
             .context(crate::OperationCommitted)?;
 
-        let registry = self.gw.worker_connection_registry();
+        let registry = self.gw.worker_control_plane();
         registry.notify_worker_state_updated(&updated);
         registry
             .disconnect_worker(
@@ -1668,7 +1663,7 @@ impl AdminService {
     ) -> anyhow::Result<RotateWorkerCredentialResponse> {
         let issued = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .rotate_worker_credential(worker_id, None)
             .await
             .map_err(map_dispatch_error)?;
@@ -1763,9 +1758,8 @@ impl AdminService {
             .await?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
 
         let shared_bytes_by_key: HashMap<(String, String), Option<u64>> = runtime
             .as_ref()
@@ -1888,9 +1882,8 @@ impl AdminService {
 
         if let Some(rt) = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .worker_runtime_state(worker_id)
-            .await
         {
             let ts = rt.last_seen_at_ms.or(rt.connected_at_ms).unwrap_or(now_ms);
             for task_id in &rt.active_task_ids {
@@ -2132,7 +2125,7 @@ mod tests {
 
         let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
 
-        let registry = gw.worker_connection_registry().clone();
+        let registry = gw.worker_control_plane().clone();
         let handle =
             tokio::spawn(async move { registry.serve_connection(auth, server_stream).await });
 

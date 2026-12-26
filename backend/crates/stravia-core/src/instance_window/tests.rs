@@ -303,10 +303,9 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
         ) -> anyhow::Result<()> {
             if let Some(capacity) = self.0 {
                 assert_eq!(
-                    gateway
-                        .worker_connection_registry
-                        .config()
-                        .outbound_queue_capacity,
+                    stravia_worker::testing::outbound_queue_capacity(
+                        gateway.worker_control_plane()
+                    ),
                     capacity
                 );
             }

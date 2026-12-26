@@ -45,8 +45,8 @@ use crate::router::selector::{
 };
 use crate::rpm::RootRequest;
 use stravia_worker::{
-    IssueUploadGrantRequest, OpenStreamRequest, OpenedCoreStream, WorkerConnectionRegistry,
-    WorkerStreamFrame, WorkerStreamOpenError,
+    IssueUploadGrantRequest, OpenStreamRequest, OpenedCoreStream, WorkerControlPlane,
+    WorkerRuntimeView, WorkerStreamFrame, WorkerStreamOpenError,
 };
 
 pub const MAX_SPEECH_INPUT_CHARS: usize = 4096;
@@ -1522,7 +1522,7 @@ impl AudioSpeechService {
                             };
 
                             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                            let registry = self.gateway.worker_connection_registry.clone();
+                            let registry = self.gateway.worker_control_plane.clone();
                             let worker_id = target_ctx.worker_id.clone();
                             let stream_format = validated.stream_format;
                             let input_characters = validated.input_characters;
@@ -1699,7 +1699,7 @@ impl AudioSpeechService {
             self.gateway.route_policy_state.clone(),
             self.gateway.custom_currency.clone(),
         )
-        .with_worker_registry(self.gateway.worker_connection_registry.clone())
+        .with_worker_runtime_view(self.gateway.worker_control_plane.clone())
     }
 
     async fn load_worker_target_context(
@@ -1737,9 +1737,8 @@ impl AudioSpeechService {
 
         let runtime_snapshot = self
             .gateway
-            .worker_connection_registry
-            .worker_runtime_state(worker_id.as_str())
-            .await;
+            .worker_control_plane
+            .worker_runtime_state(worker_id.as_str());
 
         let live_caps = runtime_snapshot.as_ref().and_then(|snap| {
             snap.models
@@ -1857,7 +1856,7 @@ impl AudioSpeechService {
             .gateway
             .worker_stream_broker
             .open_core_stream(
-                self.gateway.worker_connection_registry.as_ref(),
+                self.gateway.worker_control_plane.as_ref(),
                 &target_ctx.worker_id,
                 open_req,
                 DEFAULT_STREAM_OPEN_ACK_TIMEOUT,
@@ -1886,7 +1885,7 @@ impl AudioSpeechService {
 
         let mut task_handle = match self
             .gateway
-            .worker_connection_registry
+            .worker_control_plane
             .submit_task(&target_ctx.worker_id, submit)
             .await
         {
@@ -1907,7 +1906,7 @@ impl AudioSpeechService {
                 _ = cancellation.cancelled() => {
                     let _ = self
                         .gateway
-                        .worker_connection_registry
+                        .worker_control_plane
                         .cancel_task(&target_ctx.worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                         .await;
                     let _ = opened_stream.stream.sink.close().await;
@@ -1916,7 +1915,7 @@ impl AudioSpeechService {
                 () = deadline.wait() => {
                     let _ = self
                         .gateway
-                        .worker_connection_registry
+                        .worker_control_plane
                         .cancel_task(&target_ctx.worker_id, &task_id, TaskCancelReason::ExecutionTimeout)
                         .await;
                     let _ = opened_stream.stream.sink.close().await;
@@ -2071,7 +2070,7 @@ impl AudioSpeechService {
 
         let task_handle = self
             .gateway
-            .worker_connection_registry
+            .worker_control_plane
             .submit_task(&target_ctx.worker_id, submit)
             .await
             .map_err(|e| e.to_task_error())?;
@@ -2081,7 +2080,7 @@ impl AudioSpeechService {
             _ = cancellation.cancelled() => {
                 let _ = self
                     .gateway
-                    .worker_connection_registry
+                    .worker_control_plane
                     .cancel_task(&target_ctx.worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                     .await;
                 return Err(TaskError::new(TaskErrorCode::Cancelled, "Caller disconnected"));
@@ -2089,7 +2088,7 @@ impl AudioSpeechService {
             () = deadline.wait() => {
                 let _ = self
                     .gateway
-                    .worker_connection_registry
+                    .worker_control_plane
                     .cancel_task(&target_ctx.worker_id, &task_id, TaskCancelReason::ExecutionTimeout)
                     .await;
                 return Err(TaskError::new(TaskErrorCode::QueueTimeout, "Speech task deadline exceeded"));
@@ -2274,7 +2273,7 @@ struct StartedStreamingAttempt {
 #[allow(clippy::too_many_arguments)]
 async fn drive_committed_tts_stream(
     tx: mpsc::Sender<Result<Bytes, AudioSpeechError>>,
-    registry: Arc<dyn WorkerConnectionRegistry>,
+    registry: Arc<WorkerControlPlane>,
     worker_id: String,
     task_id: TaskId,
     stream_format: SpeechStreamFormat,
@@ -2469,7 +2468,7 @@ async fn drive_committed_tts_stream(
 }
 
 async fn cancel_committed_stream(
-    registry: &Arc<dyn WorkerConnectionRegistry>,
+    registry: &Arc<WorkerControlPlane>,
     worker_id: &str,
     task_id: &TaskId,
     opened_stream: &mut OpenedCoreStream,

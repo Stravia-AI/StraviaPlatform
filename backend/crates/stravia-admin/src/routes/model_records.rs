@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use stravia_core::provider_models::ModelModalities;
 use stravia_core::proxy::security::VisibleModels;
 use stravia_core::router::TargetRuntimeState;
+use stravia_worker::WorkerRuntimeView;
 
 /// 每次投影单独创建；仅复用压缩探针的身份，不保留凭据、授权或模型资格。
 #[derive(Default)]
@@ -374,11 +375,7 @@ impl RouteModule<'_> {
                     let e_id = engine_id.as_str();
                     let m_id = model_id.as_str();
                     if !worker_runtime_cache.contains_key(w_id) {
-                        let runtime = self
-                            .gw
-                            .worker_connection_registry
-                            .worker_runtime_state(w_id)
-                            .await;
+                        let runtime = self.gw.worker_control_plane.worker_runtime_state(w_id);
                         worker_runtime_cache.insert(w_id.to_owned(), runtime);
                     }
                     if !worker_models_cache.contains_key(w_id) {

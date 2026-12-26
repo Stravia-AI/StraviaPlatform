@@ -28,7 +28,9 @@ use stravia_worker::transfers::{
     parse_upload_content_type, principal_from_grant_field, validate_upload_magic_and_mime,
 };
 use stravia_worker::types::DownloadTransferSource;
-use stravia_worker::{EphemeralStoreError, StreamTokenError, TransferServiceError};
+use stravia_worker::{
+    EphemeralStoreError, StreamTokenError, TransferServiceError, WorkerRuntimeView,
+};
 use stravia_worker_contract::{
     BINARY_STREAM_HEADER_LEN, EnrollRequest, MAX_BINARY_FRAME_PAYLOAD_BYTES,
     MAX_CONTROL_FRAME_BYTES, RuntimeId, WORKER_ENROLL_PATH, WORKER_STREAMS_PATH_PREFIX,
@@ -190,7 +192,7 @@ async fn worker_ws_handler(State(gateway): State<Gateway>, request: Request) -> 
             let worker_id = auth.worker.id.clone();
             let stream = axum_ws_to_control_stream(socket);
             if let Err(error) = gateway
-                .worker_connection_registry()
+                .worker_control_plane()
                 .serve_connection(auth, stream)
                 .await
             {
@@ -397,9 +399,8 @@ async fn worker_stream_ws_handler(
     };
 
     let actual_runtime_id = gateway
-        .worker_connection_registry()
+        .worker_control_plane()
         .worker_runtime_state(&auth.worker.id)
-        .await
         .and_then(|state| state.runtime_id);
 
     let delivery = match gateway.worker_stream_broker().consume_stream_token(

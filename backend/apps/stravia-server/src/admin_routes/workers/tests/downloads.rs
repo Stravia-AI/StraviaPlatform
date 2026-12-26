@@ -1,4 +1,5 @@
 use super::*;
+use stravia_worker::WorkerRuntimeView;
 
 #[tokio::test]
 async fn concurrent_enqueues_reveal_only_the_active_job_as_blocker() -> anyhow::Result<()> {
@@ -249,7 +250,7 @@ async fn http_reconnecting_legacy_worker_pauses_text_download_without_retrying_a
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(audio["data"]["status"], "queued");
     let job_id = JobId::new(text["data"]["id"].as_str().unwrap());
-    let mut events = gw.worker_connection_registry().subscribe_events();
+    let mut events = gw.worker_control_plane().subscribe_events();
     let progress = WorkerToPlatformMessage::ModelDownloadProgress(ModelDownloadProgress {
         job_id: job_id.clone(),
         stage: ModelDownloadStage::Downloading,

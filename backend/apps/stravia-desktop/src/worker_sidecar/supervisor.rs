@@ -23,7 +23,7 @@ use stravia_core::{
 };
 use stravia_worker::{
     CreateManagedSidecarWorker, UpdateWorker, WorkerEvent, WorkerListFilter,
-    WorkerRuntimeConnectionState,
+    WorkerRuntimeConnectionState, WorkerRuntimeView,
 };
 use stravia_worker_contract::{DeploymentMode, RedactedSecret, WorkerAdminState};
 use tauri::Emitter;
@@ -124,7 +124,7 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
     async fn notify_worker_draining(&self, worker_id: &str, reason: &str) {
         if let Err(error) = self
             .gateway
-            .worker_connection_registry()
+            .worker_control_plane()
             .send_drain_notice(worker_id, true, Some(reason.to_string()))
             .await
         {
@@ -133,7 +133,7 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
     }
 
     async fn notify_server_going_away(&self, worker_id: &str, reason: &str) {
-        let registry = self.gateway.worker_connection_registry();
+        let registry = self.gateway.worker_control_plane();
         registry
             .broadcast_server_going_away(0, Some(reason.to_string()))
             .await;
@@ -163,7 +163,7 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
         }
         if let Err(error) = self
             .gateway
-            .worker_connection_registry()
+            .worker_control_plane()
             .disconnect_worker(worker_id, Some(reason.to_string()))
             .await
         {
@@ -176,17 +176,17 @@ impl SidecarHostBridge for GatewaySidecarHostBridge {
     }
 
     fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
-        self.gateway.worker_connection_registry().subscribe_events()
+        self.gateway.worker_control_plane().subscribe_events()
     }
 
     async fn active_task_count(&self, worker_id: &str) -> usize {
-        let registry = self.gateway.worker_connection_registry();
-        if let Some(snapshot) = registry.worker_runtime_state(worker_id).await {
+        let registry = self.gateway.worker_control_plane();
+        if let Some(snapshot) = registry.worker_runtime_state(worker_id) {
             snapshot.active_task_ids.len()
                 + snapshot.active_component_job_ids.len()
                 + snapshot.active_download_job_ids.len()
         } else {
-            registry.active_task_ids(worker_id).await.len()
+            0
         }
     }
 
@@ -1431,7 +1431,7 @@ impl SupervisorActor {
             });
         }
 
-        // Start new version and verify HelloAck liveness via WorkerConnectionRegistry events.
+        // Start new version and verify HelloAck liveness via WorkerControlPlane events.
         match self.start_and_verify_hello_ack(&new_version).await {
             Ok(()) => {
                 staged.cleanup_backup();
@@ -3169,21 +3169,20 @@ sleep 60
                 .await;
             let _ = self
                 .gateway
-                .worker_connection_registry()
+                .worker_control_plane()
                 .disconnect_worker(worker_id, Some(reason.to_string()))
                 .await;
         }
 
         fn subscribe_worker_events(&self) -> broadcast::Receiver<WorkerEvent> {
-            self.gateway.worker_connection_registry().subscribe_events()
+            self.gateway.worker_control_plane().subscribe_events()
         }
 
         async fn active_task_count(&self, worker_id: &str) -> usize {
             self.gateway
-                .worker_connection_registry()
-                .active_task_ids(worker_id)
-                .await
-                .len()
+                .worker_control_plane()
+                .worker_runtime_state(worker_id)
+                .map_or(0, |state| state.active_task_ids.len())
         }
 
         async fn current_update_channel(&self) -> UpdateChannel {

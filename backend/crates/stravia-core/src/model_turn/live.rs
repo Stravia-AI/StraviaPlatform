@@ -60,7 +60,7 @@ impl LiveModelTurnExecutor {
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
         )
-        .with_worker_registry(gateway.worker_connection_registry.clone());
+        .with_worker_runtime_view(gateway.worker_control_plane.clone());
         Self {
             gateway,
             continuation,

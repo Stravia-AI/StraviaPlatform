@@ -24,8 +24,7 @@ use stravia_worker_contract::{
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::registry::{
-    WorkerConnectionRegistry, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
-    WorkerRuntimeSnapshot,
+    WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
 };
 use crate::settings::get_hub_credential_secret;
 use crate::store::DynWorkerStorage;
@@ -33,6 +32,7 @@ use crate::types::{
     TransitionDownloadJob, WorkerDownloadJobStage, WorkerDownloadJobStatus,
     WorkerModelDownloadJobRecord,
 };
+use crate::{WorkerControlPlane, WorkerRuntimeView};
 
 /// Maximum consecutive auto-resume attempts before a download job transitions to `failed`
 /// (preserving `.part` staging files for manual retry).
@@ -92,7 +92,7 @@ fn supports_text_downloads(runtime: &WorkerRuntimeSnapshot) -> bool {
     runtime
         .negotiated_protocol
         .as_ref()
-        .is_some_and(crate::in_memory::text_negotiated)
+        .is_some_and(crate::control_plane::text_negotiated)
 }
 
 // 快照检查之后可能发生连接替换；以控制面入队时持锁复查的拒绝为准。
@@ -104,12 +104,12 @@ fn text_feature_rejected(job: &WorkerModelDownloadJobRecord, error: &WorkerDispa
 /// Coordinates single-worker serial download scheduling and reconnect auto-resume.
 pub struct WorkerDownloadScheduler {
     storage: DynWorkerStorage,
-    registry: Arc<dyn WorkerConnectionRegistry>,
+    registry: Arc<WorkerControlPlane>,
     worker_locks: SyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl WorkerDownloadScheduler {
-    pub fn new(storage: DynWorkerStorage, registry: Arc<dyn WorkerConnectionRegistry>) -> Self {
+    pub fn new(storage: DynWorkerStorage, registry: Arc<WorkerControlPlane>) -> Self {
         Self {
             storage,
             registry,
@@ -211,7 +211,7 @@ impl WorkerDownloadScheduler {
         let lock = self.worker_lock(worker_id);
         let _guard = lock.lock().await;
 
-        let Some(runtime_state) = self.registry.worker_runtime_state(worker_id).await else {
+        let Some(runtime_state) = self.registry.worker_runtime_state(worker_id) else {
             return Ok(());
         };
         if runtime_state.connection_state != WorkerRuntimeConnectionState::Online {
@@ -337,7 +337,7 @@ impl WorkerDownloadScheduler {
         &self,
         worker_id: &str,
     ) -> anyhow::Result<Option<WorkerModelDownloadJobRecord>> {
-        let Some(runtime) = self.registry.worker_runtime_state(worker_id).await else {
+        let Some(runtime) = self.registry.worker_runtime_state(worker_id) else {
             return Ok(None);
         };
         if runtime.connection_state != WorkerRuntimeConnectionState::Online {

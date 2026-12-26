@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use stravia_worker_contract::{
     ActiveDownloadJobSnapshot, CapabilitySlot, ComponentId, ComponentInstall, ComponentOutcome,
@@ -28,9 +27,9 @@ use crate::auth::AuthenticatedWorker;
 use crate::crypto::new_uuid_v7;
 use crate::registry::{
     ControlCloseFrame, ControlFrame, ControlFrameSink, ControlFrameSource, ControlTransportError,
-    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
-    WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDispatchError,
-    WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot, WorkerTaskHandle,
+    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerControlPlaneConfig, WorkerControlSeams,
+    WorkerControlStream, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot, WorkerTaskHandle,
 };
 use crate::seams::{WorkerAdmissionPolicy, WorkerAdmissionRequest, WorkerEntitlementContext};
 use crate::store::DynWorkerStorage;
@@ -73,7 +72,7 @@ async fn send_shutdown_going_away(sink: &mut dyn ControlFrameSink) {
     .await;
 }
 
-pub struct InMemoryWorkerConnectionRegistry {
+pub struct WorkerControlPlane {
     storage: DynWorkerStorage,
     instance_id: Arc<str>,
     platform_process_id: PlatformProcessId,
@@ -466,7 +465,7 @@ impl Drop for ConnectionLease {
 
 // 只冻结旧连接的派发，保留在途任务和返回通道。失败或取消时仅解冻原连接。
 struct DispatchPause<'a> {
-    registry: &'a InMemoryWorkerConnectionRegistry,
+    registry: &'a WorkerControlPlane,
     worker_id: &'a str,
     conn_id: u64,
 }
@@ -489,7 +488,7 @@ impl Drop for DispatchPause<'_> {
 
 // 已发布的连接如果在握手回包或读循环中被取消，不能等到下一次重连才释放代次。
 struct PublishedConnection<'a> {
-    registry: &'a InMemoryWorkerConnectionRegistry,
+    registry: &'a WorkerControlPlane,
     worker_id: &'a str,
     conn_id: u64,
 }
@@ -600,7 +599,7 @@ enum LoopExitReason {
     ProtocolViolation { code: u16, reason: String },
 }
 
-impl InMemoryWorkerConnectionRegistry {
+impl WorkerControlPlane {
     pub fn new(
         storage: DynWorkerStorage,
         instance_id: Arc<str>,
@@ -1660,25 +1659,59 @@ impl InMemoryWorkerConnectionRegistry {
     }
 }
 
-#[async_trait]
-impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
-    fn admission_lock(&self) -> &AsyncMutex<()> {
-        &self.admission_lock
+/// 测试宿主装配时验证出站队列配置，不向生产调用方暴露控制面配置。
+#[cfg(feature = "test-support")]
+pub fn outbound_queue_capacity(plane: &WorkerControlPlane) -> usize {
+    plane.config.outbound_queue_capacity
+}
+
+impl crate::WorkerRuntimeView for WorkerControlPlane {
+    fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
+        self.state
+            .read()
+            .workers
+            .get(worker_id)
+            .map(WorkerSlotState::to_snapshot)
     }
 
-    fn platform_process_id(&self) -> &PlatformProcessId {
+    fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot> {
+        let mut list: Vec<WorkerRuntimeSnapshot> = self
+            .state
+            .read()
+            .workers
+            .values()
+            .map(WorkerSlotState::to_snapshot)
+            .collect();
+        list.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        list
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<WorkerEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn subscribe_capacity_changes(&self) -> broadcast::Receiver<WorkerCapacityChanged> {
+        self.capacity_tx.subscribe()
+    }
+}
+
+impl WorkerControlPlane {
+    /// 与 Hello 准入互斥；只在闭包内复核配额、提交管理态并摘除旧连接。
+    /// 不可重入，不得等待对端响应。
+    pub async fn with_admission_lock<F, Fut, T>(&self, f: F) -> T
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let _guard = self.admission_lock.lock().await;
+        f().await
+    }
+
+    pub fn platform_process_id(&self) -> &PlatformProcessId {
         &self.platform_process_id
     }
 
-    fn instance_id(&self) -> &str {
-        &self.instance_id
-    }
-
-    fn config(&self) -> &WorkerControlPlaneConfig {
-        &self.config
-    }
-
-    async fn serve_connection(
+    pub async fn serve_connection(
         &self,
         auth: AuthenticatedWorker,
         stream: WorkerControlStream,
@@ -1703,7 +1736,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         let _published;
         let admitted = {
-            let _adm_guard = self.admission_lock().lock().await;
+            let _adm_guard = self.admission_lock.lock().await;
 
             if self.shutdown.is_cancelled() {
                 drop(_adm_guard);
@@ -2548,60 +2581,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         Ok(())
     }
 
-    async fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
-        self.state
-            .read()
-            .workers
-            .get(worker_id)
-            .map(WorkerSlotState::to_snapshot)
-    }
-
-    async fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot> {
-        let mut list: Vec<WorkerRuntimeSnapshot> = self
-            .state
-            .read()
-            .workers
-            .values()
-            .map(WorkerSlotState::to_snapshot)
-            .collect();
-        list.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
-        list
-    }
-
-    async fn online_worker_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self
-            .state
-            .read()
-            .workers
-            .values()
-            .filter(|s| s.connection_state.is_online())
-            .map(|s| s.worker_id.clone())
-            .collect();
-        ids.sort();
-        ids
-    }
-
-    async fn active_task_ids(&self, worker_id: &str) -> Vec<TaskId> {
-        let mut ids = self
-            .state
-            .read()
-            .workers
-            .get(worker_id)
-            .map(|s| s.in_flight_tasks.keys().cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        ids
-    }
-
-    fn subscribe_events(&self) -> broadcast::Receiver<WorkerEvent> {
-        self.event_tx.subscribe()
-    }
-
-    fn subscribe_capacity_changes(&self) -> broadcast::Receiver<WorkerCapacityChanged> {
-        self.capacity_tx.subscribe()
-    }
-
-    fn notify_worker_state_updated(&self, worker: &WorkerRecord) {
+    pub fn notify_worker_state_updated(&self, worker: &WorkerRecord) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let event = {
             let mut guard = self.state.write();
@@ -2629,7 +2609,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn submit_task(
+    pub async fn submit_task(
         &self,
         worker_id: &str,
         submit: TaskSubmit,
@@ -2730,7 +2710,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         })
     }
 
-    async fn cancel_task(
+    pub async fn cancel_task(
         &self,
         worker_id: &str,
         task_id: &TaskId,
@@ -2757,7 +2737,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn open_stream(
+    pub async fn open_stream(
         &self,
         worker_id: &str,
         open: OpenStream,
@@ -2813,7 +2793,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn component_preflight(
+    pub async fn component_preflight(
         &self,
         worker_id: &str,
         req: ComponentPreflight,
@@ -2861,7 +2841,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn component_install(
+    pub async fn component_install(
         &self,
         worker_id: &str,
         install: ComponentInstall,
@@ -2876,7 +2856,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn component_uninstall(
+    pub async fn component_uninstall(
         &self,
         worker_id: &str,
         uninstall: ComponentUninstall,
@@ -2891,7 +2871,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn hub_resolve(
+    pub async fn hub_resolve(
         &self,
         worker_id: &str,
         req: HubResolveRequest,
@@ -2940,7 +2920,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn start_model_download(
+    pub async fn start_model_download(
         &self,
         worker_id: &str,
         start: ModelDownloadStart,
@@ -2963,7 +2943,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         Ok(())
     }
 
-    async fn pause_model_download(
+    pub async fn pause_model_download(
         &self,
         worker_id: &str,
         job_id: &JobId,
@@ -2976,7 +2956,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn resume_model_download(
+    pub async fn resume_model_download(
         &self,
         worker_id: &str,
         job_id: &JobId,
@@ -3000,7 +2980,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn cancel_model_download(
+    pub async fn cancel_model_download(
         &self,
         worker_id: &str,
         job_id: &JobId,
@@ -3017,7 +2997,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         )
     }
 
-    async fn delete_model(
+    pub async fn delete_model(
         &self,
         worker_id: &str,
         req: ModelDeleteRequest,
@@ -3065,7 +3045,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn probe_local_models(
+    pub async fn probe_local_models(
         &self,
         worker_id: &str,
         req: ModelProbeLocalRequest,
@@ -3114,7 +3094,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn import_local_models(
+    pub async fn import_local_models(
         &self,
         worker_id: &str,
         req: ModelImportLocalRequest,
@@ -3163,7 +3143,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn storage_gc(
+    pub async fn storage_gc(
         &self,
         worker_id: &str,
         req: StorageGcRequest,
@@ -3211,7 +3191,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn ext_request(
+    pub async fn ext_request(
         &self,
         worker_id: &str,
         req: ExtRequest,
@@ -3259,7 +3239,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
         // 外层 select!/超时会直接丢弃 Future，不能只在内部计时器触发时清理等待者。
         struct Pending<'a> {
-            registry: &'a InMemoryWorkerConnectionRegistry,
+            registry: &'a WorkerControlPlane,
             worker_id: &'a str,
             key: (RequestId, String),
             reason: Option<TaskCancelReason>,
@@ -3310,7 +3290,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn ext_cancel(
+    pub async fn ext_cancel(
         &self,
         worker_id: &str,
         cancel: ExtCancel,
@@ -3318,7 +3298,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         self.send_to_online_worker(worker_id, &PlatformToWorkerMessage::ExtCancel(cancel))
     }
 
-    async fn push_entitlement_update(
+    pub async fn push_entitlement_update(
         &self,
         worker_id: &str,
     ) -> Result<EffectiveEntitlementBundle, WorkerDispatchError> {
@@ -3393,7 +3373,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         Ok(bundle)
     }
 
-    async fn send_drain_notice(
+    pub async fn send_drain_notice(
         &self,
         worker_id: &str,
         draining: bool,
@@ -3462,7 +3442,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         Ok(())
     }
 
-    async fn disconnect_worker(
+    pub async fn disconnect_worker(
         &self,
         worker_id: &str,
         reason: Option<String>,
@@ -3554,7 +3534,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .map_err(|_| WorkerDispatchError::Internal("worker disconnect cleanup failed".into()))
     }
 
-    async fn rotate_worker_credential(
+    pub async fn rotate_worker_credential(
         &self,
         worker_id: &str,
         grace_period: Option<Duration>,
@@ -3631,12 +3611,16 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         Ok(issued)
     }
 
-    fn request_shutdown(&self) {
+    pub fn request_shutdown(&self) {
         let _guard = self.state.write();
         self.shutdown.cancel();
     }
 
-    async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>) {
+    pub async fn broadcast_server_going_away(
+        &self,
+        reconnect_after_ms: u64,
+        reason: Option<String>,
+    ) {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let frame_msg = PlatformToWorkerMessage::ServerGoingAway(ServerGoingAway {
             reconnect_after_ms,
@@ -3777,7 +3761,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         drop(retained_conns);
     }
 
-    fn worker_telemetry_memory_state(&self, worker_id: &str) -> WorkerTelemetryMemoryState {
+    pub fn worker_telemetry_memory_state(&self, worker_id: &str) -> WorkerTelemetryMemoryState {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let cutoff_ms = now_ms.saturating_sub(TELEMETRY_RING_WINDOW_MS);
         let guard = self.state.read();
@@ -3796,7 +3780,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn flush_stale_telemetry(&self, now_ms: i64) {
+    pub async fn flush_stale_telemetry(&self, now_ms: i64) {
         let current_bucket_ms = floor_bucket_start_ms(now_ms, TELEMETRY_BUCKET_MS);
         let stale: Vec<WorkerTelemetryBucketRecord> = {
             let mut guard = self.state.write();
@@ -3821,7 +3805,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn flush_pending_telemetry(&self) {
+    pub async fn flush_pending_telemetry(&self) {
         let pending: Vec<WorkerTelemetryBucketRecord> = {
             let mut guard = self.state.write();
             guard
@@ -3850,7 +3834,7 @@ async fn recv_close_signal(rx: &mut watch::Receiver<Option<(u16, String)>>) -> (
     }
 }
 
-impl InMemoryWorkerConnectionRegistry {
+impl WorkerControlPlane {
     fn dispatch_component_job(
         &self,
         worker_id: &str,

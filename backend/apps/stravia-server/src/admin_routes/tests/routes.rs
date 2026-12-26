@@ -1005,7 +1005,7 @@ async fn polymorphic_models_http_api_bind_unbind_target_statuses_and_409_blocker
 
     // Connect a live worker stream to verify live worker_online + active_queue_depth
     let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
-    let registry = gateway.worker_connection_registry().clone();
+    let registry = gateway.worker_control_plane().clone();
     let serve_handle =
         tokio::spawn(async move { registry.serve_connection(auth_worker, server_stream).await });
 

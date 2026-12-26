@@ -1,4 +1,5 @@
 use super::*;
+use stravia_worker::WorkerRuntimeView;
 
 #[derive(Default)]
 struct SwitchHooks {
@@ -132,10 +133,10 @@ async fn remote_switch_serializes_reconnect_competing_targets_and_reverse_switch
         WorkerAdminState::Disabled
     );
     assert!(
-        gw.worker_connection_registry()
-            .online_worker_ids()
-            .await
-            .is_empty()
+        gw.worker_control_plane()
+            .list_runtime_states()
+            .into_iter()
+            .all(|s| !s.connection_state.is_online())
     );
     // 已经完成第一阶段认证的旧凭据仍须在 Hello 时重新读取持久化状态。
     assert!(
@@ -147,7 +148,12 @@ async fn remote_switch_serializes_reconnect_competing_targets_and_reverse_switch
     admin.switch_remote_worker(bid, aid).await?;
     let _back = connect_legacy_worker(&gw, a.clone(), "back", vec![]).await?;
     assert_eq!(
-        gw.worker_connection_registry().online_worker_ids().await,
+        gw.worker_control_plane()
+            .list_runtime_states()
+            .into_iter()
+            .filter(|s| s.connection_state.is_online())
+            .map(|s| s.worker_id)
+            .collect::<Vec<_>>(),
         std::slice::from_ref(aid)
     );
     Ok(())

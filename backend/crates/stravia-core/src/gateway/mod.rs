@@ -192,7 +192,7 @@ pub struct Gateway {
     pub orphan_ephemeral_cleaner: Arc<ArcSwap<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>>,
     pub sidecar_bootstrap: stravia_worker::SidecarBootstrapManager,
     pub worker_auth: stravia_worker::WorkerAuthService,
-    pub worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry>,
+    pub worker_control_plane: Arc<stravia_worker::WorkerControlPlane>,
     pub worker_download_scheduler: Arc<stravia_worker::WorkerDownloadScheduler>,
     pub worker_stream_broker: stravia_worker::WorkerStreamBroker,
     pub ephemeral_transfer_store: stravia_worker::EphemeralTransferStore,
@@ -274,7 +274,7 @@ impl Gateway {
             orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
             sidecar_bootstrap: self.sidecar_bootstrap.clone(),
             worker_auth: self.worker_auth.clone(),
-            worker_connection_registry: Arc::clone(&self.worker_connection_registry),
+            worker_control_plane: Arc::clone(&self.worker_control_plane),
             worker_download_scheduler: Arc::clone(&self.worker_download_scheduler),
             worker_stream_broker: self.worker_stream_broker.clone(),
             ephemeral_transfer_store: self.ephemeral_transfer_store.clone(),
@@ -410,8 +410,8 @@ impl Gateway {
         &self.worker_auth
     }
 
-    pub fn worker_connection_registry(&self) -> &Arc<dyn stravia_worker::WorkerConnectionRegistry> {
-        &self.worker_connection_registry
+    pub fn worker_control_plane(&self) -> &Arc<stravia_worker::WorkerControlPlane> {
+        &self.worker_control_plane
     }
 
     pub fn worker_stream_broker(&self) -> &stravia_worker::WorkerStreamBroker {
@@ -494,7 +494,7 @@ impl Gateway {
             tracing::warn!(error = ?error, "maintenance sweep hook short_lived failed");
         }
 
-        self.worker_connection_registry
+        self.worker_control_plane
             .flush_stale_telemetry(now_ms)
             .await;
         Ok(())

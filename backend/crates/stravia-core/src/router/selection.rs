@@ -28,8 +28,8 @@ use crate::rpm::runtime::WaitVersion;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
 use stravia_worker::{
-    WorkerConnectionRegistry, WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy,
-    WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
+    WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot, WorkerRuntimeView,
 };
 
 use super::cache_affinity::RouteAffinityStore;
@@ -132,7 +132,7 @@ pub(crate) struct RouteSelector {
     /// Live currency snapshot shared with the Gateway; custom-currency price
     /// fields are converted into USD at this rate before deriving weights.
     custom_currency: Arc<arc_swap::ArcSwapOption<crate::pricing::CustomCurrency>>,
-    worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
+    worker_runtime_view: Option<Arc<dyn WorkerRuntimeView>>,
     image_requirements: Option<ImageRouteRequirements>,
 }
 
@@ -157,16 +157,16 @@ impl RouteSelector {
             continuation,
             policy_state,
             custom_currency,
-            worker_registry: None,
+            worker_runtime_view: None,
             image_requirements: None,
         }
     }
 
-    pub(crate) fn with_worker_registry(
+    pub(crate) fn with_worker_runtime_view(
         mut self,
-        worker_registry: Arc<dyn WorkerConnectionRegistry>,
+        worker_runtime_view: Arc<dyn WorkerRuntimeView>,
     ) -> Self {
-        self.worker_registry = Some(worker_registry);
+        self.worker_runtime_view = Some(worker_runtime_view);
         self
     }
 
@@ -543,7 +543,7 @@ impl RouteSelector {
     /// - Enters instance-scoped bounded wait queue (default 30s or `max_queue_wait_ms`,
     ///   clamped by deadline + cancellation) when no idle Target exists or a higher-priority
     ///   Worker explicitly configures `max_queue_wait_ms > 0`;
-    /// - Wakes all waiters on `WorkerConnectionRegistry` capacity/state notifications,
+    /// - Wakes all waiters on `WorkerRuntimeView` capacity/state notifications,
     ///   RPM config notifications, or cooldown recovery to avoid single-node deadlocks;
     /// - Returns `worker_slot_busy` on wait timeout and `worker_queue_full` when full.
     #[allow(clippy::too_many_arguments)]
@@ -580,10 +580,13 @@ impl RouteSelector {
             let rpm_version = rpm.version();
             let policy_version = self.policy_state.worker_release_version();
             let mut cap_rx = self
-                .worker_registry
+                .worker_runtime_view
                 .as_ref()
                 .map(|r| r.subscribe_capacity_changes());
-            let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
+            let mut ev_rx = self
+                .worker_runtime_view
+                .as_ref()
+                .map(|r| r.subscribe_events());
 
             let route = {
                 let guard = routes.load();
@@ -760,10 +763,13 @@ impl RouteSelector {
             let rpm_version = rpm.version();
             let policy_version = self.policy_state.worker_release_version();
             let mut cap_rx = self
-                .worker_registry
+                .worker_runtime_view
                 .as_ref()
                 .map(|r| r.subscribe_capacity_changes());
-            let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
+            let mut ev_rx = self
+                .worker_runtime_view
+                .as_ref()
+                .map(|r| r.subscribe_events());
 
             let route = {
                 let guard = routes.load();
@@ -1190,7 +1196,7 @@ impl RouteSelector {
         let Some((required_capability, _)) = worker_phase1_capability(purpose) else {
             return Ok(WorkerTargetSchedulingState::default());
         };
-        let Some(registry) = &self.worker_registry else {
+        let Some(registry) = &self.worker_runtime_view else {
             return Ok(WorkerTargetSchedulingState::default());
         };
 
@@ -1206,7 +1212,7 @@ impl RouteSelector {
         }
 
         if !worker_runtime_cache.contains_key(worker_id) {
-            let runtime = registry.worker_runtime_state(worker_id).await;
+            let runtime = registry.worker_runtime_state(worker_id);
             worker_runtime_cache.insert(worker_id.to_owned(), runtime);
         }
         let Some(Some(runtime)) = worker_runtime_cache.get(worker_id) else {
@@ -3305,23 +3311,17 @@ mod tests {
         gateway.shutdown().await;
     }
 
-    struct MockWorkerRegistry {
-        admission_lock: tokio::sync::Mutex<()>,
-        process_id: stravia_worker_contract::PlatformProcessId,
-        config: stravia_worker::WorkerControlPlaneConfig,
+    struct StubWorkerRuntimeView {
         snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
         events_tx: tokio::sync::broadcast::Sender<WorkerEvent>,
         capacity_tx: tokio::sync::broadcast::Sender<stravia_worker::WorkerCapacityChanged>,
     }
 
-    impl MockWorkerRegistry {
+    impl StubWorkerRuntimeView {
         fn new() -> Self {
             let (events_tx, _) = tokio::sync::broadcast::channel(64);
             let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
             Self {
-                admission_lock: tokio::sync::Mutex::new(()),
-                process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
-                config: stravia_worker::WorkerControlPlaneConfig::default(),
                 snapshots: parking_lot::RwLock::new(HashMap::new()),
                 events_tx,
                 capacity_tx,
@@ -3371,51 +3371,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl WorkerConnectionRegistry for MockWorkerRegistry {
-        fn admission_lock(&self) -> &tokio::sync::Mutex<()> {
-            &self.admission_lock
-        }
-
-        fn platform_process_id(&self) -> &stravia_worker_contract::PlatformProcessId {
-            &self.process_id
-        }
-
-        fn instance_id(&self) -> &str {
-            "test-instance"
-        }
-
-        fn config(&self) -> &stravia_worker::WorkerControlPlaneConfig {
-            &self.config
-        }
-
-        async fn serve_connection(
-            &self,
-            _auth: stravia_worker::AuthenticatedWorker,
-            _stream: stravia_worker::WorkerControlStream,
-        ) -> anyhow::Result<()> {
-            unreachable!()
-        }
-
-        async fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
+    impl WorkerRuntimeView for StubWorkerRuntimeView {
+        fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
             self.snapshots.read().get(worker_id).cloned()
         }
 
-        async fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot> {
+        fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot> {
             self.snapshots.read().values().cloned().collect()
-        }
-
-        async fn online_worker_ids(&self) -> Vec<String> {
-            self.snapshots
-                .read()
-                .iter()
-                .filter(|(_, s)| s.connection_state == WorkerRuntimeConnectionState::Online)
-                .map(|(id, _)| id.clone())
-                .collect()
-        }
-
-        async fn active_task_ids(&self, _worker_id: &str) -> Vec<stravia_worker_contract::TaskId> {
-            Vec::new()
         }
 
         fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<WorkerEvent> {
@@ -3426,210 +3388,6 @@ mod tests {
             &self,
         ) -> tokio::sync::broadcast::Receiver<stravia_worker::WorkerCapacityChanged> {
             self.capacity_tx.subscribe()
-        }
-
-        fn notify_worker_state_updated(&self, _worker: &stravia_worker::WorkerRecord) {}
-
-        async fn submit_task(
-            &self,
-            _worker_id: &str,
-            _submit: stravia_worker_contract::TaskSubmit,
-        ) -> Result<stravia_worker::WorkerTaskHandle, stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn cancel_task(
-            &self,
-            _worker_id: &str,
-            _task_id: &stravia_worker_contract::TaskId,
-            _reason: stravia_worker_contract::TaskCancelReason,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn open_stream(
-            &self,
-            _worker_id: &str,
-            _open: stravia_worker_contract::OpenStream,
-            _timeout: Duration,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn component_preflight(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::ComponentPreflight,
-            _timeout: Duration,
-        ) -> Result<
-            stravia_worker_contract::ComponentPreflightResult,
-            stravia_worker::WorkerDispatchError,
-        > {
-            unreachable!()
-        }
-
-        async fn component_install(
-            &self,
-            _worker_id: &str,
-            _install: stravia_worker_contract::ComponentInstall,
-        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn component_uninstall(
-            &self,
-            _worker_id: &str,
-            _uninstall: stravia_worker_contract::ComponentUninstall,
-        ) -> Result<stravia_worker::WorkerComponentJobHandle, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn hub_resolve(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::HubResolveRequest,
-        ) -> Result<stravia_worker_contract::HubResolveResponse, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn start_model_download(
-            &self,
-            _worker_id: &str,
-            _start: stravia_worker_contract::ModelDownloadStart,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn pause_model_download(
-            &self,
-            _worker_id: &str,
-            _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn resume_model_download(
-            &self,
-            _worker_id: &str,
-            _job_id: &stravia_worker_contract::JobId,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn cancel_model_download(
-            &self,
-            _worker_id: &str,
-            _job_id: &stravia_worker_contract::JobId,
-            _cleanup_staging: bool,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn delete_model(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::ModelDeleteRequest,
-            _timeout: Duration,
-        ) -> Result<stravia_worker_contract::ModelDeleteResponse, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn probe_local_models(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::ModelProbeLocalRequest,
-            _timeout: Duration,
-        ) -> Result<
-            stravia_worker_contract::ModelProbeLocalResponse,
-            stravia_worker::WorkerDispatchError,
-        > {
-            unreachable!()
-        }
-
-        async fn import_local_models(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::ModelImportLocalRequest,
-            _timeout: Duration,
-        ) -> Result<
-            stravia_worker_contract::ModelImportLocalResponse,
-            stravia_worker::WorkerDispatchError,
-        > {
-            unreachable!()
-        }
-
-        async fn storage_gc(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::StorageGcRequest,
-            _timeout: Duration,
-        ) -> Result<stravia_worker_contract::StorageGcResponse, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn ext_request(
-            &self,
-            _worker_id: &str,
-            _req: stravia_worker_contract::ExtRequest,
-        ) -> Result<stravia_worker_contract::ExtResponse, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn ext_cancel(
-            &self,
-            _worker_id: &str,
-            _cancel: stravia_worker_contract::ExtCancel,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn push_entitlement_update(
-            &self,
-            _worker_id: &str,
-        ) -> Result<
-            stravia_worker_contract::EffectiveEntitlementBundle,
-            stravia_worker::WorkerDispatchError,
-        > {
-            unreachable!()
-        }
-
-        async fn send_drain_notice(
-            &self,
-            _worker_id: &str,
-            _draining: bool,
-            _reason: Option<String>,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn disconnect_worker(
-            &self,
-            _worker_id: &str,
-            _reason: Option<String>,
-        ) -> Result<(), stravia_worker::WorkerDispatchError> {
-            unreachable!()
-        }
-
-        async fn rotate_worker_credential(
-            &self,
-            _worker_id: &str,
-            _grace_period: Option<Duration>,
-        ) -> Result<stravia_worker::IssuedWorkerCredential, stravia_worker::WorkerDispatchError>
-        {
-            unreachable!()
-        }
-
-        async fn broadcast_server_going_away(
-            &self,
-            _reconnect_after_ms: u64,
-            _reason: Option<String>,
-        ) {
         }
     }
 
@@ -3730,7 +3488,7 @@ mod tests {
     #[allow(clippy::too_many_arguments)]
     async fn setup_worker(
         storage: &DynStorage,
-        registry: &MockWorkerRegistry,
+        registry: &StubWorkerRuntimeView,
         name: &str,
         admin_state: WorkerAdminState,
         capability: WorkerCapability,
@@ -3784,16 +3542,16 @@ mod tests {
         record.id
     }
 
-    fn worker_fixture(storage: DynStorage, registry: Arc<MockWorkerRegistry>) -> Fixture {
+    fn worker_fixture(storage: DynStorage, registry: Arc<StubWorkerRuntimeView>) -> Fixture {
         let mut f = fixture(storage, no_continuation());
-        f.selector = f.selector.with_worker_registry(registry);
+        f.selector = f.selector.with_worker_runtime_view(registry);
         f
     }
 
     #[tokio::test]
     async fn worker_layered_eligibility_filtering() {
         let storage = memory();
-        let registry = Arc::new(MockWorkerRegistry::new());
+        let registry = Arc::new(StubWorkerRuntimeView::new());
         let f = worker_fixture(storage.clone(), registry.clone());
 
         // Helper worker that stays completely eligible (backup).
@@ -4033,7 +3791,7 @@ mod tests {
     async fn busy_worker_fast_failovers_with_zero_wait_when_idle_backup_exists() {
         tokio::time::pause();
         let storage = memory();
-        let registry = Arc::new(MockWorkerRegistry::new());
+        let registry = Arc::new(StubWorkerRuntimeView::new());
         let f = worker_fixture(storage.clone(), registry.clone());
 
         let w_busy = setup_worker(
@@ -4101,7 +3859,7 @@ mod tests {
     #[tokio::test]
     async fn solo_busy_worker_queues_and_wakes_on_capacity_update_and_local_release() {
         let storage = memory();
-        let registry = Arc::new(MockWorkerRegistry::new());
+        let registry = Arc::new(StubWorkerRuntimeView::new());
         let f = worker_fixture(storage.clone(), registry.clone());
 
         let w_solo = setup_worker(
@@ -4208,7 +3966,7 @@ mod tests {
     async fn preferred_busy_worker_with_max_queue_wait_ms_waits_then_falls_back_or_wins() {
         tokio::time::pause();
         let storage = memory();
-        let registry = Arc::new(MockWorkerRegistry::new());
+        let registry = Arc::new(StubWorkerRuntimeView::new());
         let f = worker_fixture(storage.clone(), registry.clone());
 
         let w_pref = setup_worker(
@@ -4310,7 +4068,7 @@ mod tests {
     #[tokio::test]
     async fn worker_queue_cancel_timeout_cooldown_wakeup_and_queue_full_errors() {
         let storage = memory();
-        let registry = Arc::new(MockWorkerRegistry::new());
+        let registry = Arc::new(StubWorkerRuntimeView::new());
         let f = worker_fixture(storage.clone(), registry.clone());
 
         let w_busy = setup_worker(

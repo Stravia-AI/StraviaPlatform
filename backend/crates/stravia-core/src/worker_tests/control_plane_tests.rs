@@ -33,11 +33,6 @@ use stravia_worker::auth::{
     query_contains_forbidden_credential,
 };
 use stravia_worker::bootstrap::SidecarBootstrapManager;
-use stravia_worker::in_memory::InMemoryWorkerConnectionRegistry;
-use stravia_worker::registry::{
-    ControlFrame, WorkerConnectionRegistry, WorkerControlPlaneConfig, WorkerControlSeams,
-    WorkerControlStream, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
-};
 use stravia_worker::seams::{
     CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider, WorkerExtensionContext,
     WorkerExtensionHandler, WorkerExtensionReconcileDecision, WorkerExtensionRegistry,
@@ -46,6 +41,11 @@ use stravia_worker::seams::{
 use stravia_worker::types::{
     CreateManagedSidecarWorker, CreateWorker, CreateWorkerModelDownloadJob, UpdateWorker,
     WorkerDownloadJobStage, WorkerDownloadJobStatus,
+};
+use stravia_worker::{
+    ControlFrame, WorkerControlPlane, WorkerControlPlaneConfig, WorkerControlSeams,
+    WorkerControlStream, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
+    WorkerRuntimeView,
 };
 
 fn test_storage() -> DynWorkerStorage {
@@ -212,7 +212,7 @@ impl SpeechWorker {
             .worker_auth()
             .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
             .await?;
-        let registry = Arc::clone(gateway.worker_connection_registry());
+        let registry = Arc::clone(gateway.worker_control_plane());
         let (server, mut peer) = WorkerControlStream::duplex(16);
         let connection = tokio::spawn(async move { registry.serve_connection(auth, server).await });
         let model = sample_model(model);
@@ -307,7 +307,7 @@ fn make_registry(
     storage: DynWorkerStorage,
     config: WorkerControlPlaneConfig,
     extension_handlers: Vec<Arc<dyn WorkerExtensionHandler>>,
-) -> anyhow::Result<Arc<InMemoryWorkerConnectionRegistry>> {
+) -> anyhow::Result<Arc<WorkerControlPlane>> {
     let seams = WorkerControlSeams {
         admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             CeSingleWorkerAdmissionPolicy,
@@ -319,12 +319,92 @@ fn make_registry(
             extension_handlers,
         )?)),
     };
-    Ok(Arc::new(InMemoryWorkerConnectionRegistry::new(
+    Ok(Arc::new(WorkerControlPlane::new(
         storage,
         Arc::from("inst-test-01"),
         seams,
         config,
     )))
+}
+
+#[tokio::test]
+async fn test_worker_peer_admits_dispatches_and_disconnects() -> anyhow::Result<()> {
+    use stravia_worker::testing::TestWorkerPeer;
+    use stravia_worker_contract::FEATURE_EXTENSION_CHANNEL;
+
+    let storage = test_storage();
+    let plane = make_registry(storage.clone(), WorkerControlPlaneConfig::default(), vec![])?;
+    let auth = WorkerAuthService::new(
+        storage.clone(),
+        "inst-test-01".into(),
+        SidecarBootstrapManager::new(),
+    );
+    let worker = storage
+        .workers()
+        .create_worker(new_remote_worker("peer"))
+        .await?;
+    let token = storage
+        .workers()
+        .issue_enrollment_token(&worker.id, 60_000, 1_000)
+        .await?;
+    let enrolled = auth
+        .enroll_worker_at(token.token.expose_secret(), None, 1_001)
+        .await?;
+    let auth = auth
+        .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
+        .await?;
+    let mut peer = TestWorkerPeer::builder(auth)
+        .runtime_id("peer-runtime")
+        .features(vec![FEATURE_EXTENSION_CHANNEL])
+        .capabilities(vec![WorkerCapability::Tts])
+        .connect(&plane)
+        .await?;
+    let state = plane.worker_runtime_state(&worker.id).unwrap();
+    assert!(state.connection_state.is_online());
+    assert_eq!(state.runtime_id.unwrap().as_str(), "peer-runtime");
+    assert_eq!(state.available_capabilities, [WorkerCapability::Tts]);
+    assert_eq!(
+        state.negotiated_protocol.unwrap().enabled_features,
+        [FEATURE_EXTENSION_CHANNEL]
+    );
+    let mut capacity = plane.subscribe_capacity_changes();
+    let slots = minimal_snapshot(vec![]).capability_slots;
+    peer.push_capacity_update(slots.clone()).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), capacity.recv())
+            .await??
+            .capability_slots,
+        slots
+    );
+    let request = ExtRequest {
+        request_id: RequestId::new("peer-request"),
+        namespace: "ext.echo.v1".into(),
+        op: "ping".into(),
+        timeout_ms: 2000,
+        payload: serde_json::json!({"ping": true}),
+        transfer_grants: Default::default(),
+    };
+    let reply = plane.ext_request(&worker.id, request.clone()).await?;
+    assert!(matches!(reply.outcome, ExtOutcome::Ok {payload, ..} if payload == request.payload));
+    peer.set_ext_handler(|_| async {
+        ExtOutcome::Err {
+            error: TaskError::new(TaskErrorCode::SlotBusy, "busy"),
+        }
+    });
+    let reply = plane.ext_request(&worker.id, request).await?;
+    assert!(
+        matches!(reply.outcome, ExtOutcome::Err {error} if error.code == TaskErrorCode::SlotBusy)
+    );
+    peer.disconnect().await?;
+    assert_eq!(peer.recorded_ext_requests().len(), 2);
+    assert!(
+        !plane
+            .worker_runtime_state(&worker.id)
+            .unwrap()
+            .connection_state
+            .is_online()
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -592,11 +672,8 @@ async fn cancelled_worker_exits_release_epochs_and_publish_capacity() -> anyhow:
         .build()
         .await?;
         let mut worker = SpeechWorker::connect(&gateway, "cancel-test").await?;
-        let registry = gateway.worker_connection_registry();
-        let previous = registry
-            .worker_runtime_state(&worker.worker_id)
-            .await
-            .unwrap();
+        let registry = gateway.worker_control_plane();
+        let previous = registry.worker_runtime_state(&worker.worker_id).unwrap();
         let mut events = registry.subscribe_events();
         let mut capacity = registry.subscribe_capacity_changes();
         if in_grace {
@@ -624,10 +701,7 @@ async fn cancelled_worker_exits_release_epochs_and_publish_capacity() -> anyhow:
         }
         assert_eq!(*tracker.disconnected_epoch.lock(), Some(1));
         assert_eq!(*tracker.released.lock(), [("disconnect", 1)]);
-        let state = registry
-            .worker_runtime_state(&worker.worker_id)
-            .await
-            .unwrap();
+        let state = registry.worker_runtime_state(&worker.worker_id).unwrap();
         assert_eq!(
             state.connection_state,
             WorkerRuntimeConnectionState::Offline
@@ -676,7 +750,7 @@ async fn worker_admission_shutdown_and_failed_ack_never_hold_slots() -> anyhow::
             Arc::new(CeSingleWorkerAdmissionPolicy)
         };
         let gate = Arc::new(EntitlementGate::default());
-        let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
+        let registry = Arc::new(WorkerControlPlane::new(
             storage,
             "inst".into(),
             WorkerControlSeams {
@@ -702,7 +776,7 @@ async fn worker_admission_shutdown_and_failed_ack_never_hold_slots() -> anyhow::
             }
             gate.resume.notify_one();
             tokio::time::timeout(Duration::from_secs(3), task).await???;
-            let state = registry.worker_runtime_state(&worker.id).await.unwrap();
+            let state = registry.worker_runtime_state(&worker.id).unwrap();
             assert_eq!(
                 state.connection_state,
                 WorkerRuntimeConnectionState::Offline
@@ -792,7 +866,7 @@ async fn connection_epoch_rejection_preserves_owner_and_replacement_releases_onl
         .await?;
     let policy = Arc::new(Policy::default());
     let gate = Arc::new(EntitlementGate::default());
-    let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
+    let registry = Arc::new(WorkerControlPlane::new(
         storage,
         Arc::from("instance"),
         WorkerControlSeams {
@@ -849,7 +923,7 @@ async fn connection_epoch_rejection_preserves_owner_and_replacement_releases_onl
                 .pause_model_download(&worker.id, &JobId::new("restored"))
                 .await?;
         }
-        let state = registry.worker_runtime_state(&worker.id).await.unwrap();
+        let state = registry.worker_runtime_state(&worker.id).unwrap();
         assert_eq!(state.connection_epoch, Some(expected));
         assert!(state.connection_state.is_online());
     }
@@ -875,7 +949,6 @@ async fn connection_epoch_rejection_preserves_owner_and_replacement_releases_onl
     assert_eq!(
         registry
             .worker_runtime_state(&worker.id)
-            .await
             .unwrap()
             .connection_epoch,
         None
@@ -1095,7 +1168,15 @@ async fn two_phase_admission_and_last_connect_wins_and_inventory_sync() -> anyho
     let close_a = tokio::time::timeout(Duration::from_secs(2), client_w1a.source.recv()).await??;
     assert!(matches!(close_a, Some(ControlFrame::Close(Some(c))) if c.code == 1000));
     task_w1a.await??;
-    assert_eq!(registry.online_worker_ids().await, vec![w1.id.clone()]);
+    assert_eq!(
+        registry
+            .list_runtime_states()
+            .into_iter()
+            .filter(|s| s.connection_state.is_online())
+            .map(|s| s.worker_id)
+            .collect::<Vec<_>>(),
+        vec![w1.id.clone()]
+    );
 
     drop(client_w1b);
     task_w1b.await??;
@@ -1161,7 +1242,7 @@ async fn ce_quota_rejects_second_worker_during_reconnecting_grace_and_allows_ori
     // Worker A disconnects -> enters ReconnectingGrace.
     drop(client_w1);
     task_w1.await??;
-    let snap_a = registry.worker_runtime_state(&w1.id).await.unwrap();
+    let snap_a = registry.worker_runtime_state(&w1.id).unwrap();
     assert_eq!(
         snap_a.connection_state,
         WorkerRuntimeConnectionState::ReconnectingGrace
@@ -1192,7 +1273,7 @@ async fn ce_quota_rejects_second_worker_during_reconnecting_grace_and_allows_ori
     assert!(
         matches!(ack_reconn, PlatformToWorkerMessage::HelloAck(b) if matches!(*b, HelloAck::Accepted { .. }))
     );
-    let snap_a2 = registry.worker_runtime_state(&w1.id).await.unwrap();
+    let snap_a2 = registry.worker_runtime_state(&w1.id).unwrap();
     assert_eq!(
         snap_a2.connection_state,
         WorkerRuntimeConnectionState::Online
@@ -1333,7 +1414,7 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
         Arc::from("inst-grace"),
         SidecarBootstrapManager::new(),
     );
-    let registry = Arc::new(InMemoryWorkerConnectionRegistry::new(
+    let registry = Arc::new(WorkerControlPlane::new(
         Arc::clone(&storage),
         "inst-grace".into(),
         WorkerControlSeams {
@@ -1425,7 +1506,6 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     assert_eq!(
         registry
             .worker_runtime_state(&w.id)
-            .await
             .unwrap()
             .connection_state,
         WorkerRuntimeConnectionState::ReconnectingGrace
@@ -1560,7 +1640,6 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     // Scenario B: Submit task-3, disconnect, reconnect immediately with DIFFERENT runtime_id -> immediate EngineCrashed!
     let old_epoch = registry
         .worker_runtime_state(&w.id)
-        .await
         .unwrap()
         .connection_epoch
         .unwrap();
@@ -1583,7 +1662,6 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     assert_eq!(ext.last_rt.lock().await.as_deref(), Some("rt-1"));
     let new_epoch = registry
         .worker_runtime_state(&w.id)
-        .await
         .unwrap()
         .connection_epoch
         .unwrap();
@@ -1604,7 +1682,6 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
     assert_eq!(
         registry
             .worker_runtime_state(&w.id)
-            .await
             .unwrap()
             .connection_state,
         WorkerRuntimeConnectionState::Offline
@@ -1709,16 +1786,16 @@ async fn unified_dispatch_ext_routing_models_downloads_and_shutdown() -> anyhow:
         .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
         .await?;
 
-    let mut events_rx = gateway.worker_connection_registry().subscribe_events();
+    let mut events_rx = gateway.worker_control_plane().subscribe_events();
 
     let (server, mut client) = WorkerControlStream::duplex(32);
-    let reg = Arc::clone(gateway.worker_connection_registry());
+    let reg = Arc::clone(gateway.worker_control_plane());
     let auth_c = authed.clone();
     let conn_task = tokio::spawn(async move { reg.serve_connection(auth_c, server).await });
     send_worker_msg(&mut client, &hello_msg("rt-disp", 1, Vec::new())).await?;
     let _ = recv_platform_msg(&mut client).await?;
 
-    let reg = gateway.worker_connection_registry();
+    let reg = gateway.worker_control_plane();
 
     // 1. ExtRequest + ExtResponse dual delivery + ExtEvent routing.
     let ext_fut = reg.ext_request(
@@ -1807,7 +1884,7 @@ async fn unified_dispatch_ext_routing_models_downloads_and_shutdown() -> anyhow:
 
     // 调用方取消后立即释放待处理 ID；连续复用同一测试 ID 不能被判为并发重复。
     for _ in 0..2 {
-        let mut request = reg.ext_request(
+        let mut request = Box::pin(reg.ext_request(
             &w.id,
             ExtRequest {
                 request_id: RequestId::new("req-ext-dropped"),
@@ -1817,7 +1894,7 @@ async fn unified_dispatch_ext_routing_models_downloads_and_shutdown() -> anyhow:
                 payload: serde_json::json!({}),
                 transfer_grants: Default::default(),
             },
-        );
+        ));
         tokio::select! {
             result = &mut request => panic!("unexpected early reply: {result:?}"),
             msg = recv_platform_msg(&mut client) => {

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use stravia_runtime_contract::identifier::{new_type_id, prefix};
 use stravia_runtime_contract::{Deadline, Principal};
-use stravia_worker::{WorkerConnectionRegistry, WorkerTaskHandle};
+use stravia_worker::{WorkerControlPlane, WorkerRuntimeView, WorkerTaskHandle};
 use stravia_worker_contract::{
     TaskCancelReason, TaskError, TaskErrorCode, TaskId, TaskOutcome, TaskSubmit, TextModelMetadata,
     WorkerAdminState, text_batch_limit,
@@ -71,9 +71,8 @@ impl TextRetrievalService<'_> {
             .await
             .map_err(|_| Error::internal())?;
         let runtime = gw
-            .worker_connection_registry
-            .worker_runtime_state(worker_id.as_str())
-            .await;
+            .worker_control_plane
+            .worker_runtime_state(worker_id.as_str());
         if !worker_model_ready(route.purpose, space.as_deref(), &model, runtime.as_ref()) {
             return Ok(None);
         }
@@ -126,7 +125,7 @@ impl TextRetrievalService<'_> {
             gw.route_policy_state.clone(),
             gw.custom_currency.clone(),
         )
-        .with_worker_registry(gw.worker_connection_registry.clone());
+        .with_worker_runtime_view(gw.worker_control_plane.clone());
         let root = RootRequest::default();
         let next = async |request: &mut Request, attempts: &mut Attempts, first: bool| {
             loop {
@@ -260,7 +259,7 @@ impl TextRetrievalService<'_> {
             };
             let Some(submitted) = reservation
                 .submit(
-                    gw.worker_connection_registry.submit_task(worker_id, submit),
+                    gw.worker_control_plane.submit_task(worker_id, submit),
                     &run.cancellation,
                     deadline,
                 )
@@ -296,7 +295,7 @@ impl TextRetrievalService<'_> {
                 },
             );
             let outcome = execute_task(
-                &gw.worker_connection_registry,
+                &gw.worker_control_plane,
                 worker_id,
                 submitted.map_err(|error| error.to_task_error()),
                 &attempt,
@@ -361,7 +360,7 @@ impl TextRetrievalService<'_> {
 }
 
 async fn execute_task(
-    registry: &Arc<dyn WorkerConnectionRegistry>,
+    registry: &Arc<WorkerControlPlane>,
     worker_id: &str,
     submitted: Result<WorkerTaskHandle, TaskError>,
     attempt: &AttemptObservation,
@@ -387,7 +386,7 @@ async fn execute_task(
 
 // HTTP 断连会直接丢弃整个 handler future，不能指望 future 内的 select! 再被轮询。
 struct ActiveTask<'a> {
-    registry: &'a Arc<dyn WorkerConnectionRegistry>,
+    registry: &'a Arc<WorkerControlPlane>,
     worker_id: &'a str,
     task_id: Option<TaskId>,
     attempt: &'a AttemptObservation,

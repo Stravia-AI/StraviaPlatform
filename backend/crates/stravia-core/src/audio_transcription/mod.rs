@@ -230,7 +230,7 @@ impl Drop for ActiveStreamCancelGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _ = gateway
-                    .worker_connection_registry()
+                    .worker_control_plane()
                     .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                     .await;
                 if let Some(mut cleanup) = cleanup {
@@ -979,7 +979,7 @@ async fn execute_transcription_on_route(
         gateway.route_policy_state.clone(),
         gateway.custom_currency.clone(),
     )
-    .with_worker_registry(gateway.worker_connection_registry().clone());
+    .with_worker_runtime_view(gateway.worker_control_plane().clone());
 
     let (route_billing, route_display_name) = {
         let guard = gateway.model_cache.load();
@@ -1334,7 +1334,7 @@ async fn execute_transcription_on_route(
             };
 
             let handle = match gateway
-                .worker_connection_registry()
+                .worker_control_plane()
                 .submit_task(&worker_id, submit)
                 .await
             {
@@ -1381,7 +1381,7 @@ async fn execute_transcription_on_route(
                     biased;
                     _ = cancellation.cancelled() => {
                         let _ = gateway
-                            .worker_connection_registry()
+                            .worker_control_plane()
                             .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                             .await;
                         attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);
@@ -1521,7 +1521,7 @@ async fn execute_transcription_on_route(
                         biased;
                         _ = cancellation.cancelled() => {
                             let _ = gateway
-                                .worker_connection_registry()
+                                .worker_control_plane()
                                 .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                                 .await;
                             attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);

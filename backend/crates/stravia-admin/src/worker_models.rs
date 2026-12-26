@@ -26,8 +26,9 @@ use stravia_worker::{
     ReportedWorkerModel, TransitionDownloadJob, UpdateWorkerModelOperations,
     UpsertWorkerEngineSpecCache, WorkerDispatchError, WorkerDownloadJobStage,
     WorkerDownloadJobStatus, WorkerModelDownloadJobRecord, WorkerModelLicenseAcceptanceRecord,
-    WorkerModelSelectionPolicy, get_hub_credential_secret, get_hub_credential_summaries,
-    official_hosts_for_hub, parse_hub_url_or_repo_id, sanitize_model_card_markdown,
+    WorkerModelSelectionPolicy, WorkerRuntimeView, get_hub_credential_secret,
+    get_hub_credential_summaries, official_hosts_for_hub, parse_hub_url_or_repo_id,
+    sanitize_model_card_markdown,
 };
 
 const MODEL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -865,7 +866,7 @@ impl AdminService {
 
         let resp = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .delete_model(
                 worker_id,
                 ModelDeleteRequest {
@@ -1116,9 +1117,8 @@ impl AdminService {
         if engine == Engine::LLAMA {
             let runtime = self
                 .gw
-                .worker_connection_registry()
-                .worker_runtime_state(worker_id)
-                .await;
+                .worker_control_plane()
+                .worker_runtime_state(worker_id);
             engine.require_support(runtime.as_ref())?;
         }
         Ok(engine)
@@ -1138,7 +1138,7 @@ impl AdminService {
         }
         let result = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .probe_local_models(
                 worker_id,
                 ModelProbeLocalRequest {
@@ -1202,7 +1202,7 @@ impl AdminService {
 
         let resp = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .import_local_models(
                 worker_id,
                 ModelImportLocalRequest {
@@ -1283,7 +1283,7 @@ impl AdminService {
     ) -> anyhow::Result<StorageGcResponse> {
         let _ = self.require_worker(worker_id).await?;
         self.gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .storage_gc(
                 worker_id,
                 StorageGcRequest {
@@ -1310,9 +1310,8 @@ impl AdminService {
         let worker = self.require_worker(worker_id).await?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
 
         let hardware = runtime
             .as_ref()
@@ -1600,9 +1599,8 @@ impl AdminService {
         let worker = self.require_worker(worker_id).await?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
         let hardware = runtime
             .as_ref()
             .and_then(|r| r.hardware_snapshot.as_ref())
@@ -1721,9 +1719,8 @@ impl AdminService {
         let worker = self.require_worker(worker_id).await?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
         let hardware = runtime
             .as_ref()
             .and_then(|r| r.hardware_snapshot.as_ref())
@@ -1961,9 +1958,8 @@ impl AdminService {
             }
             let runtime = self
                 .gw
-                .worker_connection_registry()
-                .worker_runtime_state(worker_id)
-                .await;
+                .worker_control_plane()
+                .worker_runtime_state(worker_id);
             if runtime
                 .as_ref()
                 .is_some_and(|rt| rt.connection_state.is_online())
@@ -2172,7 +2168,7 @@ impl AdminService {
         if job.status == WorkerDownloadJobStatus::Running {
             match self
                 .gw
-                .worker_connection_registry()
+                .worker_control_plane()
                 .pause_model_download(worker_id, &JobId::new(job.id.clone()))
                 .await
             {
@@ -2265,9 +2261,8 @@ impl AdminService {
         let needs_text_start = if job.engine_id == Engine::LLAMA.id && !never_dispatched {
             let runtime = self
                 .gw
-                .worker_connection_registry()
-                .worker_runtime_state(worker_id)
-                .await;
+                .worker_control_plane()
+                .worker_runtime_state(worker_id);
             job.error_code.as_deref() == Some("worker_feature_unavailable")
                 || !runtime
                     .as_ref()
@@ -2368,7 +2363,7 @@ impl AdminService {
 
         match self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .resume_model_download(worker_id, &JobId::new(resumed.id.clone()))
             .await
         {
@@ -2482,7 +2477,7 @@ impl AdminService {
         ) {
             match self
                 .gw
-                .worker_connection_registry()
+                .worker_control_plane()
                 .cancel_model_download(worker_id, &JobId::new(job.id.clone()), true)
                 .await
             {
@@ -2596,9 +2591,8 @@ impl AdminService {
                     // Try delegating to worker if online.
                     let is_online = self
                         .gw
-                        .worker_connection_registry()
+                        .worker_control_plane()
                         .worker_runtime_state(worker_id)
-                        .await
                         .is_some_and(|s| {
                             s.connection_state
                                 == stravia_worker::WorkerRuntimeConnectionState::Online
@@ -2628,7 +2622,7 @@ impl AdminService {
 
         let resp = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .hub_resolve(
                 worker_id,
                 HubResolveRequest {

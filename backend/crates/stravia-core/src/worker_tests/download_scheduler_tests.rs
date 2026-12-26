@@ -12,15 +12,14 @@ use std::sync::Arc;
 use stravia_worker::auth::WorkerAuthService;
 use stravia_worker::bootstrap::SidecarBootstrapManager;
 use stravia_worker::download_scheduler::*;
-use stravia_worker::in_memory::InMemoryWorkerConnectionRegistry;
-use stravia_worker::registry::{
-    ControlFrame, WorkerConnectionRegistry, WorkerControlPlaneConfig, WorkerControlSeams,
-    WorkerControlStream,
-};
 use stravia_worker::seams::{
     CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider, WorkerExtensionRegistry,
 };
 use stravia_worker::types::{CreateWorker, CreateWorkerModelDownloadJob, TransitionDownloadJob};
+use stravia_worker::{
+    ControlFrame, WorkerControlPlane, WorkerControlPlaneConfig, WorkerControlSeams,
+    WorkerControlStream,
+};
 use stravia_worker::{DynWorkerStorage, WorkerDownloadJobStage, WorkerDownloadJobStatus};
 
 #[tokio::test]
@@ -41,13 +40,12 @@ async fn reconnect_with_active_download_preserves_retry_count_and_avoids_duplica
             Vec::new(),
         )?)),
     };
-    let registry: Arc<dyn WorkerConnectionRegistry> =
-        Arc::new(InMemoryWorkerConnectionRegistry::new(
-            Arc::clone(&storage),
-            Arc::from("inst-dl"),
-            seams,
-            WorkerControlPlaneConfig::default(),
-        ));
+    let registry: Arc<WorkerControlPlane> = Arc::new(WorkerControlPlane::new(
+        Arc::clone(&storage),
+        Arc::from("inst-dl"),
+        seams,
+        WorkerControlPlaneConfig::default(),
+    ));
     let scheduler = WorkerDownloadScheduler::new(Arc::clone(&storage), Arc::clone(&registry));
 
     let worker = storage

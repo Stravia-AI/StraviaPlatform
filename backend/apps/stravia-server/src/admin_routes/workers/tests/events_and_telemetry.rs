@@ -441,7 +441,7 @@ async fn http_worker_telemetry_history_windows_stitching_and_retention() -> anyh
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let mem = gw
-                .worker_connection_registry()
+                .worker_control_plane()
                 .worker_telemetry_memory_state(&worker_id);
             if mem
                 .pending_bucket

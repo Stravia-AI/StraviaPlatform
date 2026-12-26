@@ -20,7 +20,7 @@ use stravia_worker::crypto::sha256_hex;
 use stravia_worker::types::{DownloadTransferSource, TransferGrantStatus};
 use stravia_worker::{
     CreateManagedSidecarWorker, CreateWorker, IssueDownloadGrantRequest, IssueUploadGrantRequest,
-    OpenStreamRequest, UpdateWorker,
+    OpenStreamRequest, UpdateWorker, WorkerRuntimeView,
 };
 use stravia_worker_contract::{
     CapabilitySlot, CredentialRotated, DeploymentMode, EnrollRequest, EnrollResponse, ExtEvent,
@@ -432,9 +432,12 @@ async fn ws_two_phase_rejection_sidecar_binding_and_last_connect_wins() -> anyho
     // Sidecar ws_sb must still be alive after invalid second handshake attempt!
     assert_eq!(
         gateway
-            .worker_connection_registry()
-            .online_worker_ids()
-            .await,
+            .worker_control_plane()
+            .list_runtime_states()
+            .into_iter()
+            .filter(|s| s.connection_state.is_online())
+            .map(|s| s.worker_id)
+            .collect::<Vec<_>>(),
         vec![sidecar.id.clone()]
     );
 
@@ -541,7 +544,7 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
 
     // 1. Dual-key rotation over real WS: old key works during grace, invalidated on confirm.
     let issued = gateway
-        .worker_connection_registry()
+        .worker_control_plane()
         .rotate_worker_credential(&w.id, Some(Duration::from_secs(60)))
         .await?;
     let cred2 = issued.credential.expose_secret().to_owned();
@@ -566,7 +569,7 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
     ));
 
     // 2. ExtRequest -> ExtResponse + ExtEvent over real WS.
-    let reg = gateway.worker_connection_registry();
+    let reg = gateway.worker_control_plane();
     let ext_fut = reg.ext_request(
         &w.id,
         ExtRequest {
@@ -647,7 +650,6 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
     for _ in 0..40 {
         if reg
             .worker_runtime_state(&w.id)
-            .await
             .is_some_and(|s| s.connection_state == WorkerRuntimeConnectionState::ReconnectingGrace)
         {
             break;
@@ -655,10 +657,7 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(
-        reg.worker_runtime_state(&w.id)
-            .await
-            .unwrap()
-            .connection_state,
+        reg.worker_runtime_state(&w.id).unwrap().connection_state,
         WorkerRuntimeConnectionState::ReconnectingGrace
     );
 
@@ -1200,7 +1199,7 @@ async fn stream_bridge_single_use_zero_copy_extension_and_security() -> anyhow::
 
     // 1. Core TTS stream bridge via WorkerStreamBroker::open_core_stream.
     let broker = gateway.worker_stream_broker().clone();
-    let reg = gateway.worker_connection_registry().clone();
+    let reg = gateway.worker_control_plane().clone();
     let w1_id = w1.id.clone();
     let open_fut = tokio::spawn(async move {
         broker
@@ -1354,7 +1353,7 @@ async fn stream_bridge_single_use_zero_copy_extension_and_security() -> anyhow::
     // 2. Custom extension namespace handoff + verify permessage-deflate is NEVER negotiated.
     let ext_fut = {
         let broker = gateway.worker_stream_broker().clone();
-        let reg = gateway.worker_connection_registry().clone();
+        let reg = gateway.worker_control_plane().clone();
         let w1_id = w1.id.clone();
         tokio::spawn(async move {
             broker

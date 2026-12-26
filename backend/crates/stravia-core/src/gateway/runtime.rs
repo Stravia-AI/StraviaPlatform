@@ -215,7 +215,7 @@ impl Gateway {
     pub fn request_shutdown(&self) {
         self.lifecycle.cancellation.cancel();
         self.observation.close_subscriptions();
-        self.worker_connection_registry.request_shutdown();
+        self.worker_control_plane.request_shutdown();
     }
 
     #[cfg(test)]
@@ -225,12 +225,10 @@ impl Gateway {
     }
 
     pub async fn shutdown(&self) {
-        self.worker_connection_registry
+        self.worker_control_plane
             .broadcast_server_going_away(1000, Some("platform gateway shutting down".to_owned()))
             .await;
-        self.worker_connection_registry
-            .flush_pending_telemetry()
-            .await;
+        self.worker_control_plane.flush_pending_telemetry().await;
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
         self.runtime_cache.shutdown().await;
@@ -662,8 +660,8 @@ impl Gateway {
             Arc::clone(&instance_id),
             sidecar_bootstrap.clone(),
         );
-        let worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry> =
-            Arc::new(stravia_worker::InMemoryWorkerConnectionRegistry::new(
+        let worker_control_plane: Arc<stravia_worker::WorkerControlPlane> =
+            Arc::new(stravia_worker::WorkerControlPlane::new(
                 Arc::clone(&worker_storage),
                 Arc::clone(&instance_id),
                 stravia_worker::WorkerControlSeams {
@@ -680,7 +678,7 @@ impl Gateway {
             ));
         let worker_download_scheduler = Arc::new(stravia_worker::WorkerDownloadScheduler::new(
             worker_storage,
-            Arc::clone(&worker_connection_registry),
+            Arc::clone(&worker_control_plane),
         ));
         let route_policy_state = router::RoutePolicyState::new(runtime_cache.clone());
         let cache_affinity = route_policy_state.affinity().clone();
@@ -766,7 +764,7 @@ impl Gateway {
             orphan_ephemeral_cleaner,
             sidecar_bootstrap,
             worker_auth,
-            worker_connection_registry,
+            worker_control_plane,
             worker_download_scheduler,
             worker_stream_broker,
             ephemeral_transfer_store,

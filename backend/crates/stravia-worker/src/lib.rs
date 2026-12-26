@@ -2,10 +2,12 @@
 
 pub mod auth;
 pub mod bootstrap;
+mod control_plane;
 pub mod crypto;
 pub mod download_scheduler;
 pub mod ephemeral_store;
-pub mod in_memory;
+mod view;
+pub use view::WorkerRuntimeView;
 pub mod model_card_sanitizer;
 pub mod registry;
 pub mod seams;
@@ -13,6 +15,8 @@ pub mod settings;
 pub mod store;
 pub mod streams;
 pub mod telemetry;
+#[cfg(feature = "test-support")]
+pub mod testing;
 pub mod transfers;
 pub mod types;
 pub mod upstream_source;
@@ -22,6 +26,7 @@ pub use auth::{
     query_contains_forbidden_credential,
 };
 pub use bootstrap::SidecarBootstrapManager;
+pub use control_plane::WorkerControlPlane;
 pub use download_scheduler::{
     MAX_DOWNLOAD_RETRY_ATTEMPTS, PersistedDownloadRequestSpec, WorkerDownloadScheduler,
     official_hosts_for_hub,
@@ -30,15 +35,14 @@ pub use ephemeral_store::{
     EphemeralFileMetadata, EphemeralStagingGuard, EphemeralStoreError, EphemeralTransferStore,
     StoredEphemeralFile,
 };
-pub use in_memory::InMemoryWorkerConnectionRegistry;
 pub use model_card_sanitizer::{
     SanitizedModelCard, is_safe_markdown_link_url, sanitize_model_card_markdown,
 };
 pub use registry::{
     ControlCloseFrame, ControlFrame, ControlFrameSink, ControlFrameSource, ControlTransportError,
-    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerConnectionRegistry,
-    WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDispatchError,
-    WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot, WorkerTaskHandle,
+    WorkerCapacityChanged, WorkerComponentJobHandle, WorkerControlPlaneConfig, WorkerControlSeams,
+    WorkerControlStream, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot, WorkerTaskHandle,
 };
 pub use seams::{
     CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider,

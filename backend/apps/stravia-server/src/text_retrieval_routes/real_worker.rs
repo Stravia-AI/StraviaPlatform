@@ -5,6 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+use stravia_worker::WorkerRuntimeView;
 
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -71,7 +72,7 @@ async fn real_worker_offline_inventory_and_text_http() -> anyhow::Result<()> {
         .send()
         .await?
         .error_for_status()?;
-    let mut events = app.gateway.worker_connection_registry().subscribe_events();
+    let mut events = app.gateway.worker_control_plane().subscribe_events();
     let _worker = Node(command(&["run", "--platform-url", &app.url("")]).spawn()?);
     let component = format!("/api/v1/workers/{id}/components/{COMPONENT_ID_ENGINE_LLAMA}");
     let models_path = format!("/api/v1/workers/{id}/models");
@@ -103,7 +104,7 @@ async fn real_worker_offline_inventory_and_text_http() -> anyhow::Result<()> {
     }).await??;
     let mut capacities = app
         .gateway
-        .worker_connection_registry()
+        .worker_control_plane()
         .subscribe_capacity_changes();
     for (model, _) in MODELS {
         let path = assets.join(format!("{model}.gguf"));
@@ -128,8 +129,8 @@ async fn real_worker_offline_inventory_and_text_http() -> anyhow::Result<()> {
         }
     })
     .await??;
-    let registry = app.gateway.worker_connection_registry();
-    let runtime = registry.worker_runtime_state(id).await.unwrap();
+    let registry = app.gateway.worker_control_plane();
+    let runtime = registry.worker_runtime_state(id).unwrap();
     assert!(
         !runtime
             .available_capabilities
@@ -148,7 +149,6 @@ async fn real_worker_offline_inventory_and_text_http() -> anyhow::Result<()> {
                 && worker_id == id
                 && registry
                     .worker_runtime_state(id)
-                    .await
                     .unwrap()
                     .available_capabilities
                     .contains(&WorkerCapability::Embedding)

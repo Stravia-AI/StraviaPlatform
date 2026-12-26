@@ -9,6 +9,9 @@ description = "Worker control plane, authentication, transfers, telemetry, and d
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 stravia-media = { workspace = true }
 stravia-runtime-contract = { workspace = true }

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use stravia_worker::WorkerRuntimeView;
 
 use futures::stream;
 use stravia_worker::WorkerEvent;
@@ -128,7 +129,7 @@ impl AdminService {
         let filter_worker_id = worker_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let rx = self.gw.worker_connection_registry().subscribe_events();
+        let rx = self.gw.worker_control_plane().subscribe_events();
         let shutdown = self.gw.shutdown_token();
         let throttle = WorkerEventThrottleState::default();
 

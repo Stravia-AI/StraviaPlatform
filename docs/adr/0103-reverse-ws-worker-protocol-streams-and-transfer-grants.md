@@ -28,6 +28,12 @@ Platform 需要统一纳管位于 NAT/防火墙后的远程 GPU 节点与本机 
   - 取消传播严格对齐 [ADR-0082](0082-expose-queryable-tool-executions-after-bounded-wait.md)：平台工具在 `handed_off_at` 同步等待窗内断连立即下发 `TaskCancel`，转入后台交接后客户端断连绝不取消直至自然终态或 900 秒硬超时；非后台交接的同步音频网关接口在客户端断连时立即取消。
 - **面向多实例（HA）的最小协议不变量**：持久化 `instance_id` 与每进程临时 `platform_process_id` 分离；`task_id`、`stream_id`、`upload_receipt` 一律使用全局唯一 UUIDv7；`Worker Transfer Grant` 持久化令牌哈希且 `stream_token` 不依赖单进程裸内存指针；内部连接注册表抽象为异步 trait 供未来平滑替换为分布式路由。
 
+## 修订：控制面与运行态读取
+
+- 删除涵盖 38 个方法的连接注册表接口。`WorkerControlPlane` 统一负责准入、连接与派发；未来多副本的路由和转发也由它处理，不要求调用方选择实现。
+- 路由只依赖 `WorkerRuntimeView` 的四个同步方法：读取单个或全部本机快照、订阅状态或容量通知。事务内读取不等待外部 I/O，但快照不保证后续派发时仍有容量。
+- 管理操作通过 `with_admission_lock` 闭包与 Hello 串行，复核配额、提交切换并摘除旧连接。不向调用方暴露锁，也不在临界区等待对端响应。
+
 ## 备选方案与取舍
 
 - **在单一控制面 WS 内复用传输音视频流与大文件分片**：被否。高带宽媒体流阻塞心跳与取消控制帧易触发误断连，同时迫使 CE 通用协议层感知商业版实时视频丢帧背压逻辑。

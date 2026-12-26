@@ -5,25 +5,19 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use stravia_worker_contract::{
-    CREDENTIAL_ROTATION_GRACE_SECS, CapabilitySlot, ComponentId, ComponentInstall,
-    ComponentOutcome, ComponentPreflight, ComponentPreflightResult, ComponentProgress,
-    ComponentUninstall, EffectiveEntitlementBundle, ExtCancel, ExtRequest, ExtResponse,
-    FEATURE_BINARY_STREAMS, FEATURE_COMPONENT_LIFECYCLE, FEATURE_CREDENTIAL_ROTATION,
-    FEATURE_EXTENSION_CHANNEL, FEATURE_MODEL_DOWNLOAD, FEATURE_TRANSFER_GRANTS,
-    HEARTBEAT_INTERVAL_SECS, HEARTBEAT_TIMEOUT_SECS, HardwareSnapshot, HubResolveRequest,
-    HubResolveResponse, JobId, MAX_OUTBOUND_CONTROL_QUEUE, ModelDeleteRequest, ModelDeleteResponse,
-    ModelDownloadFinished, ModelDownloadProgress, ModelDownloadStart, ModelImportLocalRequest,
-    ModelImportLocalResponse, ModelProbeLocalRequest, ModelProbeLocalResponse, NegotiatedProtocol,
-    OpenStream, PlatformProcessId, RECONNECT_GRACE_SECS, RuntimeId, RuntimeSnapshot,
-    StorageGcRequest, StorageGcResponse, TaskCancelReason, TaskError, TaskErrorCode, TaskId,
-    TaskOutcome, TaskProgress, TaskSubmit, TelemetrySnapshot, WorkerAdminState, WorkerCapability,
-    WorkerConnectionState, WorkerEngineId, WorkerModelSnapshot,
+    CREDENTIAL_ROTATION_GRACE_SECS, CapabilitySlot, ComponentId, ComponentOutcome,
+    ComponentProgress, EffectiveEntitlementBundle, FEATURE_BINARY_STREAMS,
+    FEATURE_COMPONENT_LIFECYCLE, FEATURE_CREDENTIAL_ROTATION, FEATURE_EXTENSION_CHANNEL,
+    FEATURE_MODEL_DOWNLOAD, FEATURE_TRANSFER_GRANTS, HEARTBEAT_INTERVAL_SECS,
+    HEARTBEAT_TIMEOUT_SECS, HardwareSnapshot, JobId, MAX_OUTBOUND_CONTROL_QUEUE,
+    ModelDownloadFinished, ModelDownloadProgress, NegotiatedProtocol, RECONNECT_GRACE_SECS,
+    RuntimeId, RuntimeSnapshot, TaskError, TaskErrorCode, TaskId, TaskOutcome, TaskProgress,
+    TelemetrySnapshot, WorkerAdminState, WorkerCapability, WorkerConnectionState, WorkerEngineId,
+    WorkerModelSnapshot,
 };
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
-use crate::auth::AuthenticatedWorker;
 use crate::seams::{WorkerAdmissionPolicy, WorkerEntitlementProvider, WorkerExtensionRegistry};
-use crate::types::{IssuedWorkerCredential, WorkerRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -380,195 +374,4 @@ pub enum WorkerEvent {
         active_task_ids: Vec<TaskId>,
         timestamp_ms: i64,
     },
-}
-
-/// Transport-neutral control-plane connection registry abstraction.
-///
-/// First-wave single-instance implementation lives in [`crate::InMemoryWorkerConnectionRegistry`],
-/// maintaining HA-ready state keys (`worker_id`, `runtime_id`, `platform_process_id`,
-/// `task_id`, `stream_token`) for seamless multi-instance routing later.
-#[async_trait]
-pub trait WorkerConnectionRegistry: Send + Sync {
-    /// Hello 读取管理态到发布连接、远端切换复核配额到断开旧代次必须互斥。
-    fn admission_lock(&self) -> &tokio::sync::Mutex<()>;
-
-    fn platform_process_id(&self) -> &PlatformProcessId;
-
-    fn instance_id(&self) -> &str;
-
-    fn config(&self) -> &WorkerControlPlaneConfig;
-
-    /// Drive a newly authenticated WebSocket control connection through Phase 2
-    /// `Hello` admission, Last-Connect-Wins replacement, steady-state loop, and
-    /// 60s reconnect grace.
-    async fn serve_connection(
-        &self,
-        auth: AuthenticatedWorker,
-        stream: WorkerControlStream,
-    ) -> anyhow::Result<()>;
-
-    async fn worker_runtime_state(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot>;
-
-    async fn list_runtime_states(&self) -> Vec<WorkerRuntimeSnapshot>;
-
-    async fn online_worker_ids(&self) -> Vec<String>;
-
-    async fn active_task_ids(&self, worker_id: &str) -> Vec<TaskId>;
-
-    fn subscribe_events(&self) -> broadcast::Receiver<WorkerEvent>;
-
-    fn subscribe_capacity_changes(&self) -> broadcast::Receiver<WorkerCapacityChanged>;
-
-    fn notify_worker_state_updated(&self, worker: &WorkerRecord);
-
-    async fn submit_task(
-        &self,
-        worker_id: &str,
-        submit: TaskSubmit,
-    ) -> Result<WorkerTaskHandle, WorkerDispatchError>;
-
-    async fn cancel_task(
-        &self,
-        worker_id: &str,
-        task_id: &TaskId,
-        reason: TaskCancelReason,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn open_stream(
-        &self,
-        worker_id: &str,
-        open: OpenStream,
-        timeout: Duration,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn component_preflight(
-        &self,
-        worker_id: &str,
-        req: ComponentPreflight,
-        timeout: Duration,
-    ) -> Result<ComponentPreflightResult, WorkerDispatchError>;
-
-    async fn component_install(
-        &self,
-        worker_id: &str,
-        install: ComponentInstall,
-    ) -> Result<WorkerComponentJobHandle, WorkerDispatchError>;
-
-    async fn component_uninstall(
-        &self,
-        worker_id: &str,
-        uninstall: ComponentUninstall,
-    ) -> Result<WorkerComponentJobHandle, WorkerDispatchError>;
-
-    async fn hub_resolve(
-        &self,
-        worker_id: &str,
-        req: HubResolveRequest,
-    ) -> Result<HubResolveResponse, WorkerDispatchError>;
-
-    async fn start_model_download(
-        &self,
-        worker_id: &str,
-        start: ModelDownloadStart,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn pause_model_download(
-        &self,
-        worker_id: &str,
-        job_id: &JobId,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn resume_model_download(
-        &self,
-        worker_id: &str,
-        job_id: &JobId,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn cancel_model_download(
-        &self,
-        worker_id: &str,
-        job_id: &JobId,
-        cleanup_staging: bool,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn delete_model(
-        &self,
-        worker_id: &str,
-        req: ModelDeleteRequest,
-        timeout: Duration,
-    ) -> Result<ModelDeleteResponse, WorkerDispatchError>;
-
-    async fn probe_local_models(
-        &self,
-        worker_id: &str,
-        req: ModelProbeLocalRequest,
-        timeout: Duration,
-    ) -> Result<ModelProbeLocalResponse, WorkerDispatchError>;
-
-    async fn import_local_models(
-        &self,
-        worker_id: &str,
-        req: ModelImportLocalRequest,
-        timeout: Duration,
-    ) -> Result<ModelImportLocalResponse, WorkerDispatchError>;
-
-    async fn storage_gc(
-        &self,
-        worker_id: &str,
-        req: StorageGcRequest,
-        timeout: Duration,
-    ) -> Result<StorageGcResponse, WorkerDispatchError>;
-
-    async fn ext_request(
-        &self,
-        worker_id: &str,
-        req: ExtRequest,
-    ) -> Result<ExtResponse, WorkerDispatchError>;
-
-    async fn ext_cancel(
-        &self,
-        worker_id: &str,
-        cancel: ExtCancel,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn push_entitlement_update(
-        &self,
-        worker_id: &str,
-    ) -> Result<EffectiveEntitlementBundle, WorkerDispatchError>;
-
-    async fn send_drain_notice(
-        &self,
-        worker_id: &str,
-        draining: bool,
-        reason: Option<String>,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn disconnect_worker(
-        &self,
-        worker_id: &str,
-        reason: Option<String>,
-    ) -> Result<(), WorkerDispatchError>;
-
-    async fn rotate_worker_credential(
-        &self,
-        worker_id: &str,
-        grace_period: Option<Duration>,
-    ) -> Result<IssuedWorkerCredential, WorkerDispatchError>;
-
-    /// 请求控制面长连接协同停机：向在线 Worker 发送 `ServerGoingAway` 并关闭控制面连接。
-    /// 供宿主在 HTTP 排空阶段调用；默认空实现，生产实现幂等。
-    fn request_shutdown(&self) {}
-
-    async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>);
-
-    /// Read in-memory near-realtime 15s samples and the un-flushed 1-minute delta bucket.
-    fn worker_telemetry_memory_state(&self, _worker_id: &str) -> crate::WorkerTelemetryMemoryState {
-        crate::WorkerTelemetryMemoryState::default()
-    }
-
-    /// Flush any completed (past-minute) in-memory telemetry buckets to persistent storage.
-    async fn flush_stale_telemetry(&self, _now_ms: i64) {}
-
-    /// Flush all pending in-memory telemetry buckets (including the active minute) to storage.
-    async fn flush_pending_telemetry(&self) {}
 }

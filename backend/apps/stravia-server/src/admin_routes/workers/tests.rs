@@ -182,7 +182,7 @@ async fn connect_legacy_worker(
     tokio::task::JoinHandle<anyhow::Result<()>>,
 )> {
     let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
-    let registry = gw.worker_connection_registry().clone();
+    let registry = gw.worker_control_plane().clone();
     let handle = tokio::spawn(async move { registry.serve_connection(auth, server_stream).await });
 
     let hello = WorkerToPlatformMessage::Hello(Box::new(Hello {
@@ -543,7 +543,7 @@ async fn connect_mock_worker_session(
     runtime_id: &str,
 ) -> anyhow::Result<WorkerControlStream> {
     let (mut client_stream, server_stream) = WorkerControlStream::duplex(64);
-    let reg = Arc::clone(gw.worker_connection_registry());
+    let reg = Arc::clone(gw.worker_control_plane());
     tokio::spawn(async move {
         let _ = reg.serve_connection(auth, server_stream).await;
     });

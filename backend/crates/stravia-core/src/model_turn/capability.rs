@@ -245,7 +245,7 @@ impl Gateway {
             self.route_policy_state.clone(),
             self.custom_currency.clone(),
         )
-        .with_worker_registry(self.worker_connection_registry.clone())
+        .with_worker_runtime_view(self.worker_control_plane.clone())
         .with_image_requirements(
             &self.vendor_plugins,
             image_reference_count,

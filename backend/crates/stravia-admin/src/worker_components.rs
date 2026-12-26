@@ -16,7 +16,7 @@ use super::workers::{WorkerAdminError, map_dispatch_error};
 use stravia_core::error::{ResourceBlocker, ResourceInUseError};
 use stravia_worker::{
     EngineSpecSourceKind, UpstreamEngineRelease, UpstreamReleaseAsset, WorkerRuntimeSnapshot,
-    normalize_arch, normalize_os,
+    WorkerRuntimeView, normalize_arch, normalize_os,
 };
 
 const COMPONENT_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -433,9 +433,8 @@ impl AdminService {
         let worker = self.require_worker(worker_id).await?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
 
         let hardware = runtime
             .as_ref()
@@ -697,9 +696,8 @@ impl AdminService {
         if engine == Engine::LLAMA {
             let runtime = self
                 .gw
-                .worker_connection_registry()
-                .worker_runtime_state(worker_id)
-                .await;
+                .worker_control_plane()
+                .worker_runtime_state(worker_id);
             engine.require_support(runtime.as_ref())?;
             let hardware = runtime
                 .as_ref()
@@ -732,7 +730,7 @@ impl AdminService {
             required_disk_bytes: req.required_disk_bytes,
         };
         self.gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .component_preflight(worker_id, preflight, COMPONENT_PREFLIGHT_TIMEOUT)
             .await
             .map_err(map_dispatch_error)
@@ -750,9 +748,8 @@ impl AdminService {
 
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
         let hardware = runtime
             .as_ref()
             .and_then(|r| r.hardware_snapshot.as_ref())
@@ -816,7 +813,7 @@ impl AdminService {
 
         let _handle = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .component_install(worker_id, install)
             .await
             .map_err(map_dispatch_error)?;
@@ -842,9 +839,8 @@ impl AdminService {
         let engine = self.component_engine(component_id)?;
         let runtime = self
             .gw
-            .worker_connection_registry()
-            .worker_runtime_state(worker_id)
-            .await;
+            .worker_control_plane()
+            .worker_runtime_state(worker_id);
         engine.require_support(runtime.as_ref())?;
 
         if !req.force {
@@ -908,7 +904,7 @@ impl AdminService {
         };
         let _handle = self
             .gw
-            .worker_connection_registry()
+            .worker_control_plane()
             .component_uninstall(worker_id, uninstall)
             .await
             .map_err(map_dispatch_error)?;
