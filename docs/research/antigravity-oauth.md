@@ -229,7 +229,7 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 
 - `FIRST` 调用 `read_file` 并回传结果，随后 `SECOND` 得到正文。`/rewind` 打开 `Rewind Conversation`，选择 `SECOND`，把回填内容替换为 `BRANCH` 发送，再次调用工具。第三、四次请求的 `contents` 仅末项不同；首轮调用、结果、思考和 `thoughtSignature` 均保留。`cascade_id`、`root_cascade_id`、`sessionId`、`last_execution_id` 不变，只换 `trajectory_id`；没有 `fork_source_cascade_id` 或 `fork_boundary_step_index`。ACP `session/fork` 则同时换三项身份并带分叉标签。
 - `/undo` 打开同一选择器，选 `FIRST` 改发 `NEWROOT` 时，cascade、trajectory、sessionId 全换，未带上一执行号，只有新 user。六次 `last_step_index` 为 0、2、4、4、6、0，`request_id` 的 trajectory 后缀序号为 0、1、2、2、3、0。项目和推理 UA 不变。夹具中 ID 按相等关系编号，`signed` 为带签名的 `contents` 零基下标。
-- **插件差异**：`src/lifecycle.rs` 的 `State::begin_with_rotator` 对已生成过的 checkpoint 分支执行 ACP fork 轮换，`src/wire.rs` 再由 cascade 派生 sessionId。宿主 `plugin/store/atomic_lineage.rs` 用 `fork_count > 1` 生成 `atomic_lineage_branched`，只说明重复继承，不证明是原地回退还是独立分叉。`model_turn/preparer.rs` 的 `forked_from_thread_transport_affinity` 来自可选输入，缺失不能证明原地回退。宿主尚需给出可信操作类型或明确默认语义；本次未将所有分支改为原地回退，以免破坏已有 ACP 分叉隔离。
+- **插件映射**：宿主 `plugin/store/atomic_lineage.rs` 用 `fork_count > 1` 标记重复继承，`model_turn/preparer.rs` 和 `plugin/execution/dispatch.rs` 剥离自指的来源线程。`src/lifecycle.rs` 在 `atomic_lineage_branched=true` 时，只有同时存在 `forked_from_thread_transport_affinity` 才按 ACP `session/fork` 处理；缺失时默认按同会话回退，仅轮换 trajectory，清除分叉标签。`src/wire.rs` 仍由 cascade 派生 sessionId。两条路径均按 `atomic_admission_id` 防止重复轮换，继续沿用 checkpoint 计数及签名来源校验。无可继承前缀时按新会话处理，换连接时优先隔离上游身份。
 
 ### 2026-12-20：agy 1.6.1 隔离验证
 

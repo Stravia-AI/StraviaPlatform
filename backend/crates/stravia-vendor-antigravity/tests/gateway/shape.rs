@@ -859,10 +859,14 @@ impl ToolLoop {
         ids
     }
 
-    fn assert_new_session(&self, turn: usize, previous: usize) {
-        for (new, old) in self.session(turn).iter().zip(self.session(previous)) {
-            assert_ne!(*new, old);
-        }
+    fn assert_rewind(&self, turn: usize, previous: usize) {
+        let [cascade, trajectory, session] = self.session(turn);
+        let [old_cascade, old_trajectory, old_session] = self.session(previous);
+        assert_eq!(cascade, old_cascade);
+        assert_eq!(session, old_session);
+        assert_ne!(trajectory, old_trajectory);
+        assert!(self.label(turn, "fork_source_cascade_id").is_null());
+        assert!(self.label(turn, "fork_boundary_step_index").is_null());
     }
 }
 
@@ -884,9 +888,9 @@ fn tool_result(call: &Value, output: &str) -> Value {
     json!({"type":"function_call_output","call_id":call["call_id"],"output":output})
 }
 
-/// 客户端丢失 `encrypted_content` 的正常续聊必须留在原上游会话；从同一处接出的第二个续聊才更换。
+/// 丢失推理的正常续聊不换轨迹；回退改写工具结果时仅换轨迹。
 #[tokio::test]
-async fn antigravity_lossy_replay_keeps_cascade_until_a_real_fork() -> anyhow::Result<()> {
+async fn antigravity_lossy_replay_keeps_trajectory_until_rewind() -> anyhow::Result<()> {
     let mut client = ToolLoop::start().await?;
     let mut history = vec![json!({"role":"user","content":"tool-loop"})];
     // 只有第 2 轮有损；第 5 个请求改写第 2 轮的工具结果后重新续接。
@@ -918,17 +922,13 @@ async fn antigravity_lossy_replay_keeps_cascade_until_a_real_fork() -> anyhow::R
         );
         assert!(client.label(turn, "fork_source_cascade_id").is_null());
     }
-    client.assert_new_session(5, 1);
-    assert_eq!(
-        client.label(5, "fork_source_cascade_id"),
-        client.label(1, "cascade_id")
-    );
+    client.assert_rewind(5, 1);
     Ok(())
 }
 
-/// 客户端把上一轮回答整段换成别的内容：不是同一段对话，不能留在原上游会话。
+/// 改写第二轮回答仍有首轮 checkpoint，但不能继续第二轮的轨迹。
 #[tokio::test]
-async fn antigravity_rewritten_answer_leaves_the_upstream_session() -> anyhow::Result<()> {
+async fn antigravity_rewritten_answer_leaves_the_previous_trajectory() -> anyhow::Result<()> {
     let mut client = ToolLoop::start().await?;
     let mut history = vec![json!({"role":"user","content":"tool-loop"})];
     let [reasoning, call] = client.send(&history).await?;
@@ -938,7 +938,7 @@ async fn antigravity_rewritten_answer_leaves_the_upstream_session() -> anyhow::R
     history.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"A different answer without a tool call."}]}));
     history.push(json!({"role":"user","content":"Please explain your answer."}));
     client.send(&history).await?;
-    client.assert_new_session(3, 2);
+    client.assert_rewind(3, 2);
     Ok(())
 }
 
@@ -1171,17 +1171,17 @@ async fn antigravity_lifecycle_survives_gateway_restart_and_isolates_branches() 
     let sibling = with_real_time_limit(captured.recv())
         .await?
         .context("sibling inference")?;
-    // ACP session/fork rotates both upstream IDs and inherits the checkpoint counters.
+    // 同一 checkpoint 的再次续接未指定来源线程，属于同会话回退。
     let sibling_trajectory = sibling["request"]["labels"]["trajectory_id"]
         .as_str()
         .context("sibling trajectory")?;
     assert_ne!(sibling_trajectory, trajectory);
     let branch = &sibling["request"]["labels"];
-    assert_ne!(branch["cascade_id"], root_labels["cascade_id"]);
+    assert_eq!(branch["cascade_id"], root_labels["cascade_id"]);
     assert_eq!(branch["root_cascade_id"], branch["cascade_id"]);
-    assert_eq!(branch["fork_source_cascade_id"], root_labels["cascade_id"]);
-    assert_eq!(branch["fork_boundary_step_index"], "1");
-    assert_ne!(
+    assert!(branch.get("fork_source_cascade_id").is_none());
+    assert!(branch.get("fork_boundary_step_index").is_none());
+    assert_eq!(
         sibling["request"]["sessionId"],
         resumed["request"]["sessionId"]
     );

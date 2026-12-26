@@ -754,6 +754,12 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
             ("atomic_admission_id".into(), json!(text)),
             ("atomic_lineage_branched".into(), json!(fork)),
         ]);
+        if fork {
+            provider.operation_metadata.insert(
+                "forked_from_thread_transport_affinity".into(),
+                json!("parent-thread"),
+            );
+        }
         history.push(AiItem {
             role: Role::User,
             content: MessageContent::Text(text.to_owned().into()),
