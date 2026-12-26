@@ -138,13 +138,15 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
             .expect("query after rollback");
     assert!(after_rb.is_none(), "RollbackTestTx must leave zero rows");
 
-    // 验证带 extra_sql 的模板库支持自定义扩展 DDL。
-    let ext_tpl = TemplateDb::get_or_create(
-        cluster.admin_url(),
-        &["CREATE TABLE _test_harness_ext_marker (id INTEGER PRIMARY KEY);"],
-    )
-    .await
-    .expect("create extended TemplateDb");
+    // 验证带 extra_sql 的模板库支持自定义扩展 DDL（使用本测试独享 DDL，消除与并行测试共享 `&[]` 模板的竞态）。
+    const EXT_MARKER_SQL: &str = "CREATE TABLE _test_harness_ext_marker (id INTEGER PRIMARY KEY);";
+    let ext_tpl = TemplateDb::get_or_create(cluster.admin_url(), &[EXT_MARKER_SQL])
+        .await
+        .expect("create extended TemplateDb");
+    let ext_tpl2 = TemplateDb::get_or_create(cluster.admin_url(), &[EXT_MARKER_SQL])
+        .await
+        .expect("reuse extended TemplateDb");
+    assert_eq!(ext_tpl.template_name(), ext_tpl2.template_name());
     assert_ne!(ext_tpl.template_name(), tpl1.template_name());
     let ext_iso = ext_tpl.clone_isolated().await.expect("clone ext_iso");
     sqlx::query("INSERT INTO _test_harness_ext_marker (id) VALUES (42)")
@@ -166,8 +168,8 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
     iso_b.cleanup().await.expect("cleanup iso_b");
     ext_iso.cleanup().await.expect("cleanup ext_iso");
 
-    // 验证受引用计数保护的 drop_template：尚有并行持有者 tpl2 时返回 Ok(false) 且模板仍可克隆；
-    // 最后一位持有者释放时返回 Ok(true) 且彻底删库。
+    // 共享 `&[]` 模板：仍有并行持有者 tpl2 时必然返回 Ok(false) 且模板仍可克隆；
+    // 释放 tpl2 时不强断 Ok(true)，避免同进程并行测试仍持有共享 `&[]` 模板造成偶发误报。
     let dropped_early = tpl1
         .drop_template()
         .await
@@ -184,14 +186,33 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
         .cleanup()
         .await
         .expect("cleanup iso_after_early");
+    let _ = tpl2.drop_template().await.expect("drop tpl2 handle");
 
-    let dropped_last = tpl2.drop_template().await.expect("drop last tpl2 handle");
+    // 独享扩展模板：严格验证引用计数保护（早释放返回 Ok(false) 且仍可克隆）与最后持有者删库（Ok(true)）。
+    let ext_dropped_early = ext_tpl
+        .drop_template()
+        .await
+        .expect("drop ext_tpl while ext_tpl2 held");
     assert!(
-        dropped_last,
-        "final drop_template handle must drop the template database"
+        !ext_dropped_early,
+        "drop_template must not drop extended template while ext_tpl2 is held"
     );
-    let ext_dropped = ext_tpl.drop_template().await.expect("drop ext_tpl");
-    assert!(ext_dropped);
+    let ext_iso_after_early = ext_tpl2
+        .clone_isolated()
+        .await
+        .expect("ext_tpl2 must remain cloneable after sibling dropped its handle");
+    ext_iso_after_early
+        .cleanup()
+        .await
+        .expect("cleanup ext_iso_after_early");
+    let ext_dropped_last = ext_tpl2
+        .drop_template()
+        .await
+        .expect("drop last ext_tpl2 handle");
+    assert!(
+        ext_dropped_last,
+        "final drop_template handle on exclusive extended template must drop the template database"
+    );
 
     eprintln!(
         "[harness-bench] template_seed_ms={first_seed_ms}, cache_hit_ms={cache_hit_ms}, clone_ms={clone_a_ms}"

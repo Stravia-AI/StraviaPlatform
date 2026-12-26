@@ -12,10 +12,11 @@ workspace = true
 [features]
 bundled-vendors = []
 no-bundled-vendors = []
-test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support"]
+test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support", "dep:stravia-db"]
 
 [dependencies]
 stravia-runtime-contract = { workspace = true }
+stravia-db = { workspace = true, optional = true, features = ["test-harness"] }
 stravia-protocol-codec = { workspace = true }
 stravia-vendor-sdk = { workspace = true }
 stravia-vendor-runtime = { workspace = true }
@@ -90,7 +91,6 @@ sha2 = { workspace = true }
 minisign-verify = "=0.3.2"
 argon2 = { workspace = true }
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
-dashmap = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-sigv4 = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
@@ -142,6 +142,7 @@ stable_deref_trait = { workspace = true }
 
 [dev-dependencies]
 stravia-core = { path = ".", features = ["test-support"] }
+stravia-db = { workspace = true, features = ["test-harness"] }
 stravia-observation = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 reqwest-websocket = { workspace = true }

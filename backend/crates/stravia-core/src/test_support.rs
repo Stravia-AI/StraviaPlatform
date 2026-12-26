@@ -1297,6 +1297,80 @@ pub fn decode_zstd_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::decode_all(raw)
 }
 
+/// 基于 `stravia-db::test_harness` 的 PostgreSQL 18 Clean-Slate v2 测试数据库句柄（Layer 1–3）。
+///
+/// 与既有 SQLite / 106 迁移 [`IsolatedPostgresSchema`] 并行共存，供后续 `PR-2.x` 按域渐进切入，
+/// 不修改任何历史测试夹具行为。
+#[cfg(any(test, feature = "test-support"))]
+pub struct Pg18V2TestDb {
+    // 字段声明顺序决定 Drop 顺序：必须先释放隔离库连接，再停机可选的本地 PG 18 临时集群。
+    isolated: stravia_db::test_harness::IsolatedTestDb,
+    _local_cluster: Option<stravia_db::test_harness::LocalPg18Cluster>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Pg18V2TestDb {
+    /// 基于指定 PG 18 管理连接串，从进程级 [`stravia_db::test_harness::TemplateDb`] 瞬时克隆独立 v2 测试库。
+    pub async fn clone_from_admin_url(admin_url: &str, extra_sql: &[&str]) -> anyhow::Result<Self> {
+        let template =
+            stravia_db::test_harness::TemplateDb::get_or_create(admin_url, extra_sql).await?;
+        let isolated = template.clone_isolated().await?;
+        Ok(Self {
+            isolated,
+            _local_cluster: None,
+        })
+    }
+
+    /// 优先连接 `STRAVIA_TEST_PG18_URL`，未配置时自动拉起私有隔离 [`stravia_db::test_harness::LocalPg18Cluster`]
+    /// 并克隆独立 v2 测试库（Drop 时自动停机并清理临时数据目录）。
+    pub async fn open_from_env_or_local(extra_sql: &[&str]) -> anyhow::Result<Self> {
+        if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
+            && !url.trim().is_empty()
+        {
+            return Self::clone_from_admin_url(url.trim(), extra_sql).await;
+        }
+        let local = stravia_db::test_harness::LocalPg18Cluster::start()?;
+        let template =
+            stravia_db::test_harness::TemplateDb::get_or_create(local.admin_url(), extra_sql)
+                .await?;
+        let isolated = template.clone_isolated().await?;
+        Ok(Self {
+            isolated,
+            _local_cluster: Some(local),
+        })
+    }
+
+    pub fn pool(&self) -> &stravia_db::DbPool {
+        self.isolated.pool()
+    }
+
+    pub fn database_name(&self) -> &str {
+        self.isolated.database_name()
+    }
+
+    pub fn database_url(&self) -> &str {
+        self.isolated.database_url()
+    }
+
+    /// 开启 Layer 3 单连接强制回滚事务（不暴露 `commit()`）。
+    pub async fn begin_rollback_tx(
+        &self,
+    ) -> anyhow::Result<stravia_db::test_harness::RollbackTestTx<'_>> {
+        Ok(self.isolated.begin_rollback_tx().await?)
+    }
+
+    /// 显式关闭隔离库并删除数据库（若持有本地临时集群则一并停机清理）。
+    pub async fn cleanup(self) -> anyhow::Result<()> {
+        let Self {
+            isolated,
+            _local_cluster,
+        } = self;
+        isolated.cleanup().await?;
+        drop(_local_cluster);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod pg_template_chunk_tests {
     use super::split_pg_template_chunks;
