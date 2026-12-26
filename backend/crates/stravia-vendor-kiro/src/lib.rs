@@ -11,6 +11,7 @@ mod messages {
 
 use serde_json::Value;
 use stravia_vendor_common::common::plugin_error;
+use stravia_vendor_sdk::state::{self, Scope};
 use stravia_vendor_sdk::{
     AiRequest, AiStreamDelta, ConnectionCheckResponse, ConnectionCheckVerification, ErrorKind,
     GuestHost, Operation, OperationInput, OperationOutput, PluginError, ProviderSnapshot,
@@ -134,8 +135,7 @@ fn scoped_uuid(provider: &ProviderSnapshot, field: &str) -> Result<Option<Uuid>,
         .transpose()
 }
 
-// Checkpoint forks inherit the root conversation UUID. Only a distinct, host-scoped
-// thread on an explicit fork can name a branch; transport pools alone can be reused.
+// 显式 checkpoint fork 仅在来源与当前线程不同时按线程派生；普通传输池可复用。
 fn fork_session(provider: &ProviderSnapshot, root: Uuid) -> Option<Uuid> {
     let label = |key: &str| {
         provider
@@ -166,6 +166,68 @@ fn conversation_root(provider: &ProviderSnapshot) -> Result<Uuid, PluginError> {
         .unwrap_or_else(Uuid::new_v4))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct Branch {
+    root: Uuid,
+    conversation: Uuid,
+}
+
+fn checkpoint_branch(
+    provider: &ProviderSnapshot,
+    root: Uuid,
+    admission: &str,
+    inherited: Option<Branch>,
+) -> Option<Branch> {
+    let conversation = if let Some(fork) = fork_session(provider, root) {
+        fork
+    } else if provider.operation_metadata.get("atomic_lineage_branched") == Some(&Value::Bool(true))
+    {
+        // 同线程 rewind 以准入 ID 确定性派生，即使重试从旧 checkpoint 开始也得到同一分支。
+        Uuid::new_v5(&root, format!("rewind:{admission}").as_bytes())
+    } else {
+        // 世代变化时 root 已轮换，不继承旧分支。
+        return inherited.filter(|branch| branch.root == root);
+    };
+    Some(Branch { root, conversation })
+}
+
+fn conversation_branch(
+    provider: &ProviderSnapshot,
+    root: Uuid,
+) -> Result<Option<Uuid>, PluginError> {
+    let Some(admission) = provider.operation_metadata.get("atomic_admission_id") else {
+        return Ok(fork_session(provider, root));
+    };
+    let admission = admission
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| plugin_error(ErrorKind::Invalid, "invalid host atomic_admission_id"))?;
+    let cell = state::open(Scope::Conversation, "kiro-branch-v1")?;
+    loop {
+        let snapshot = cell.load()?;
+        let inherited = snapshot
+            .payload
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| plugin_error(ErrorKind::Trapped, "invalid Kiro branch state"))?;
+        let next = checkpoint_branch(provider, root, admission, inherited);
+        if next != inherited {
+            let payload = next
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()
+                .map_err(|_| plugin_error(ErrorKind::Trapped, "cannot encode Kiro branch state"))?;
+            match cell.compare_exchange(snapshot.revision, payload.as_deref()) {
+                Ok(()) => (),
+                Err(state::Error::Conflict) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Ok(next.map(|branch| branch.conversation));
+    }
+}
+
 fn infer(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -187,7 +249,7 @@ fn infer(
         provider.model_metadata.as_ref(),
         inject_system_prompt_as_user,
     )?;
-    if let Some(branch) = fork_session(provider, root) {
+    if let Some(branch) = conversation_branch(provider, root)? {
         body["conversationState"]["conversationId"] = Value::String(format!("sess_{branch}"));
     }
     body["conversationState"]["agentContinuationId"] = Value::String(turn.to_string());
@@ -247,6 +309,76 @@ mod trajectory_tests {
     }
 
     #[test]
+    fn rewind_rotates_once_and_continues_the_checkpoint_branch() {
+        let mut provider = snapshot(BTreeMap::from([
+            (
+                "client_conversation_id".into(),
+                "00000000-0000-7000-8000-000000000041".into(),
+            ),
+            ("transport_affinity".into(), "same-thread".into()),
+            ("atomic_lineage_branched".into(), true.into()),
+            ("atomic_admission_id".into(), "rewrite".into()),
+        ]));
+        let mut checkpoint = None;
+        let mut send = |provider: &ProviderSnapshot| {
+            let root = conversation_root(provider).unwrap();
+            let admission = provider.operation_metadata["atomic_admission_id"]
+                .as_str()
+                .unwrap();
+            checkpoint = checkpoint_branch(provider, root, admission, checkpoint);
+            (root, checkpoint.map_or(root, |branch| branch.conversation))
+        };
+        let (root, branch) = send(&provider);
+        assert_eq!(root.to_string(), "00000000-0000-7000-8000-000000000041");
+        assert_ne!(branch, root);
+        assert_eq!(branch.get_version_num(), 5);
+        assert_eq!(send(&provider), (root, branch));
+        provider
+            .operation_metadata
+            .insert("atomic_lineage_branched".into(), false.into());
+        provider
+            .operation_metadata
+            .insert("atomic_admission_id".into(), "continue".into());
+        assert_eq!(send(&provider), (root, branch));
+        provider
+            .operation_metadata
+            .insert("atomic_lineage_branched".into(), true.into());
+        provider
+            .operation_metadata
+            .insert("atomic_admission_id".into(), "rewrite-again".into());
+        let (same_root, next) = send(&provider);
+        assert_eq!(same_root, root);
+        assert_ne!(next, branch);
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 1.into());
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            "0195c8a0-0000-4000-8000-000000000041".into(),
+        );
+        provider
+            .operation_metadata
+            .insert("atomic_lineage_branched".into(), false.into());
+        let (rotated, current) = send(&provider);
+        assert_ne!(rotated, root);
+        assert_eq!(rotated.get_version_num(), 5);
+        assert_eq!(current, rotated);
+
+        // 同时出现两种信号时，显式 fork 仍使用当前线程的原生映射。
+        provider.operation_metadata.extend([
+            ("atomic_lineage_branched".into(), true.into()),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                "parent-thread".into(),
+            ),
+        ]);
+        assert_eq!(
+            send(&provider),
+            (rotated, Uuid::new_v5(&rotated, b"same-thread"))
+        );
+    }
+
+    #[test]
     fn conversation_root_rotates_on_execution_session_id_and_falls_back_for_legacy_host() {
         let conv = "00000000-0000-7000-8000-000000000041";
         let conv_uuid = Uuid::try_parse(conv).unwrap();
@@ -267,7 +399,7 @@ mod trajectory_tests {
             let conversation = format!("sess_{root}");
             let mut body =
                 request::encode(&req, "claude-sonnet-4", &conversation, None, true).unwrap();
-            if let Some(branch) = fork_session(provider, root) {
+            if let Some(branch) = conversation_branch(provider, root).unwrap() {
                 body["conversationState"]["conversationId"] =
                     Value::String(format!("sess_{branch}"));
             }

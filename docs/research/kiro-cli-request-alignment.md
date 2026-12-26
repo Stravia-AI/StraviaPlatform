@@ -16,7 +16,7 @@
 - 四次独立 TUI 只预批 `read_file`。mock 第一轮并列返回两个调用，第二轮返回第三个调用，均读取工作区内的合成文件。三次主请求共用 `sess_` 会话、根与 `agentContinuationId`。当前消息按 ID 回传 `success` 和文本，上一批结果进入下一轮用户历史；助手历史同时带 `toolUses` 和 `reasoningContent.reasoningText` 的文本与签名。[脱敏夹具](../../backend/crates/stravia-vendor-kiro/kiro-cli-turns.json)用合成标签替换正文与标识，不据此推断工具的实际调度并发度。
 - 两次 `acp --agent-engine=v3 --workspace-trust=untrusted` 都声明 `sessionCapabilities.fork._meta.kiro.messageId`。父会话完成两轮后，将第一轮 `turnEnd` 对应的 `messageId` 传给 `session/fork` 的 `_meta.kiro`，再发两轮子请求、第三轮父请求，最后 `session/load` 子会话并再发一轮。六次均 `end_turn`，共用根但分支 ID 不同，续接 ID 每轮不同。子会话仅继承第一轮及其签名，不含父第二轮；父会话不见子消息，子重载后仍有两轮子历史。夹具 `prior` 按主请求从 1 编号，不计系统消息对。父 effort 为 high，子为目录默认 medium。
 - 本版 TUI 的回退命令是 `/rewind`，未找到独立 `/fork` 命令。两次实测从第二个提示处回退后提交替代消息，根不变，分支轮换，旧第二轮回答和签名被裁掉。重启 `chat --v3 --resume` 后仍走分支；一次在答案显示后立即结束进程，恢复时末条助手记录不完整，因此签名重放断言取自完整结束的 ACP 样本。
-- 插件不操作 CLI 会话，历史由宿主提交。`trajectory_epoch == 0` 保持原 `sess_` 根；非零世代使用宿主 `execution_session_id` 作 UUIDv5 派生输入而非裸发。显式分叉且线程亲和标识变化时，`fork_session` 再从当前根派生子 ID。此派生规则是本地隔离策略，不是对 CLI 内部算法的推断。
+- 插件不操作 CLI 会话，历史由宿主提交。`trajectory_epoch == 0` 保持原 `sess_` 根；非零世代使用宿主 `execution_session_id` 作 UUIDv5 派生输入而非裸发。显式分叉且线程亲和标识变化时，`fork_session` 优先从当前根和线程标识派生子 ID。同线程回退时，宿主以 `atomic_lineage_branched` 标记分叉，插件从当前根和 `atomic_admission_id` 派生稳定的 UUIDv5，重试不再换号。分支 ID 随会话检查点继承，根轮换后不沿用旧分支。此派生规则是本地隔离策略，不是对 CLI 内部算法的推断。
 
 ## 2026-12-20：3.13.0 本地 TUI 与工具续接
 
