@@ -2,6 +2,7 @@
 pub mod batcher;
 pub mod billing;
 pub mod events;
+pub mod history_search;
 pub mod observations;
 pub mod retention;
 pub mod rollup_worker;
