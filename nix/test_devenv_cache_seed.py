@@ -6,14 +6,143 @@ import io
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("devenv-cache-seed.py")
 seed = runpy.run_path(str(SCRIPT))
+
+
+class AutoIncrementalTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.main = root / "main"
+        self.linked = root / "linked"
+        self.state = root / "state"
+        self.now = int(time.time())
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "XDG_STATE_HOME": str(self.state),
+                    "STRAVIA_DISABLE_AUTO_INC_CLEAN": "0",
+                    "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_NOSYSTEM": "1",
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(root),
+                },
+                clear=True,
+            )
+        )
+        git = ["git", "-c", "core.hooksPath=" + os.devnull]
+        subprocess.run([*git, "init", "-q", str(self.main)], check=True)
+        subprocess.run(
+            [*git, "-C", str(self.main), "worktree", "add", "-q", "--orphan", str(self.linked)],
+            check=True,
+        )
+        self.enterContext(contextlib.chdir(self.linked))
+        self.enterContext(patch("time.time", return_value=self.now))
+
+    def session(self, *, profile="debug", name="s-abc-123-def", age=7 * 86400, root=None):
+        path = (root or self.main) / "target" / profile / "incremental" / "sample-abc" / name
+        path.mkdir(parents=True)
+        cache = path / "dep-graph.bin"
+        cache.write_bytes(b"cache")
+        for entry in (cache, path):
+            os.utime(entry, (self.now - age,) * 2)
+        return path
+
+    def run_auto(self):
+        args = seed["build_parser"]().parse_args(["auto-clean-incremental"])
+        self.assertEqual(args.func(args), 0)
+
+    def test_linked_shell_only_collects_old_main_sessions(self):
+        old = self.session(profile="test-development/debug")
+        keep = [
+            self.session(age=7 * 86400 - 1),
+            self.session(root=self.linked),
+            self.session(profile="patch/debug"),
+            self.session(name="s-abc-123-working"),
+            self.session(name="not-a-session"),
+        ]
+        for ext in ("rlib", "rmeta"):
+            lib = self.main / f"target/debug/libtest.{ext}"
+            lib.touch()
+            keep.append(lib)
+        touched = self.session(name="s-abc-123-xyz")
+        (touched / "dep-graph.bin").touch()
+        keep.append(touched)
+        self.run_auto()
+        self.assertFalse(old.exists())
+        for path in keep:
+            self.assertTrue(path.exists(), path)
+
+    def test_stamp_and_sweep_lock(self):
+        self.session(age=0)
+        self.run_auto()
+        (stamp,) = self.state.rglob("*.stamp")
+        old = self.session(profile="release")
+        os.utime(stamp, (self.now - 86399,) * 2)
+        self.run_auto()
+        self.assertTrue(old.exists())
+        os.utime(stamp, (self.now - 86400,) * 2)
+        with stamp.with_suffix(".lock").open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.run_auto()
+            self.assertTrue(old.exists())
+        self.run_auto()
+        self.assertFalse(old.exists())
+
+    def test_cargo_busy(self):
+        old = self.session()
+        (self.main / "target/release").mkdir()
+        for name in (
+            ".cargo-lock",
+            ".cargo-build-lock",
+            "debug/.cargo-artifact-lock",
+            "debug/.cargo-build-lock",
+            "release/.cargo-lock",
+        ):
+            with (self.main / "target" / name).open("w") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self.run_auto()
+                self.assertTrue(old.exists())
+            (stamp,) = self.state.rglob("*.stamp")
+            os.utime(stamp, (self.now - 86400,) * 2)
+        self.run_auto()
+        self.assertFalse(old.exists())
+
+    def test_disabled(self):
+        old = self.session()
+        with patch.dict(os.environ, STRAVIA_DISABLE_AUTO_INC_CLEAN="1"):
+            self.run_auto()
+        self.assertTrue(old.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_symlinked_target(self):
+        old = self.session(root=self.linked)
+        (self.main / "target").symlink_to(self.linked / "target")
+        self.run_auto()
+        self.assertTrue(old.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_symlink_escape(self):
+        external = self.session(root=self.linked)
+        internal = self.session()
+        (internal / "escape").symlink_to(external)
+        os.utime(internal, (self.now - 8 * 86400,) * 2)
+        (internal.parent / "s-abc-123-link").symlink_to(external)
+        (self.main / "target/release").symlink_to(self.linked / "target/debug")
+        self.run_auto()
+        self.assertTrue(internal.exists())
+        self.assertTrue(external.exists())
 
 
 class CacheTests(unittest.TestCase):

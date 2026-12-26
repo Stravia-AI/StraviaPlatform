@@ -37,6 +37,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -695,6 +696,10 @@ def apply_checksum_plan(
             staged_file.replace(dst_checksum)
 
 
+class CargoTargetBusy(SystemExit):
+    """手动操作显式报错，后台清理遇忙直接退出。"""
+
+
 @contextmanager
 def check_cargo_target_idle(
     source_target: Path,
@@ -707,9 +712,9 @@ def check_cargo_target_idle(
         yield
         return
 
-    lock_candidates: list[Path] = [source_target / ".cargo-lock"]
+    lock_candidates: list[Path] = []
     seen_profiles: set[str] = set()
-    for profile in profiles:
+    for profile in (".", *profiles):
         if not profile or profile in seen_profiles:
             continue
         seen_profiles.add(profile)
@@ -728,7 +733,7 @@ def check_cargo_target_idle(
             if not lock_path.is_file():
                 continue
             try:
-                fd = os.open(lock_path, os.O_RDONLY)
+                fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
             except FileNotFoundError:
                 continue
             try:
@@ -736,7 +741,7 @@ def check_cargo_target_idle(
             except OSError as exc:
                 os.close(fd)
                 if exc.errno in (errno.EACCES, errno.EAGAIN):
-                    raise SystemExit(
+                    raise CargoTargetBusy(
                         f"Target cache is busy (Cargo holds {lock_path}); "
                         "wait for active Cargo builds to finish or pass --force."
                     ) from None
@@ -1217,6 +1222,133 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _incremental_candidates(target: Path, cutoff: float) -> tuple[set[str], list[Path]]:
+    """只认 rustc 已完成的 incremental/<crate>/s-<时间>-<随机值>-<摘要>，保留 working 和锁。"""
+    profiles: set[str] = set()
+    sessions: list[Path] = []
+    for base, dirs, files in os.walk(target, onerror=_raise_walk_error):
+        path = Path(base)
+        if "Cargo.toml" in files or ".git" in dirs or ".git" in files:
+            dirs.clear()
+            continue
+        if any(name.startswith(".cargo-") and name.endswith("lock") for name in files):
+            profiles.add(str(path.relative_to(target)))
+            # Cargo 的编译输出和 build.rs 的 OUT_DIR 不是独立 profile。
+            dirs[:] = [d for d in dirs if d not in {"build", "deps", ".fingerprint"}]
+        if "patch" in dirs:
+            dirs.remove("patch")
+        if path.name != "incremental":
+            continue
+        profiles.add(str(path.parent.relative_to(target)))
+        dirs.clear()
+        for crate in path.iterdir():
+            if crate.is_symlink() or not crate.is_dir() or crate.is_mount():
+                continue
+            for session in crate.glob("s-*-*-*"):
+                if not re.fullmatch(r"s-[a-z0-9]+-[a-z0-9]+-[a-z0-9]+", session.name):
+                    continue
+                if (
+                    session.name.endswith("-working")
+                    or session.is_symlink()
+                    or session.resolve() != session
+                ):
+                    continue
+                if (
+                    session.is_dir()
+                    and not session.is_mount()
+                    and session.stat().st_mtime <= cutoff
+                ):
+                    sessions.append(session.relative_to(target))
+    return profiles, sessions
+
+
+def _remove_idle_session(target: Path, session: Path, cutoff: float) -> None:
+    # 从 target 逐级打开并固定父目录，避免扫描后替换任意中间目录为软链。
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(target, flags)
+    try:
+        for component in session.parent.parts:
+            child = os.open(component, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        info = os.stat(session.name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_mtime > cutoff:
+            return
+        # 仅删除 rustc 扁平缓存文件；遇到新文件、软链、目录或未知产物就保留整个 session。
+        fd = os.open(session.name, flags, dir_fd=parent)
+        try:
+            names = []
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if (
+                        not entry.is_file(follow_symlinks=False)
+                        or not entry.name.endswith((".bin", ".o", ".dwo", ".obj"))
+                        or entry.stat(follow_symlinks=False).st_mtime > cutoff
+                    ):
+                        return
+                    names.append(entry.name)
+            for name in names:
+                os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+        os.rmdir(session.name, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def cmd_auto_clean_incremental(args: argparse.Namespace) -> int:
+    if os.environ.get("STRAVIA_DISABLE_AUTO_INC_CLEAN") == "1" or os.name != "posix":
+        return 0
+    # 不信任继承的 Git 定位变量，也不接受调用者提供的待删路径。
+    common = Path(
+        subprocess.check_output(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            text=True,
+        ).rstrip("\n")
+    )
+    if common.name != ".git" or common.resolve(strict=True) != common or not common.is_dir():
+        return 0
+    main = common.parent
+    target = main / "target"
+    if target.resolve() != target or not target.is_dir() or target.is_mount():
+        return 0
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not state.is_absolute() or state.resolve().is_relative_to(main):
+        return 0
+    state = state / "stravia/incremental-clean"
+    if state.resolve() != state:
+        return 0
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    key = hashlib.sha256(os.fsencode(main)).hexdigest()
+    stamp = state / f"{key}.stamp"
+    lock = os.open(state / f"{key}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        now = time.time()
+        if stamp.is_symlink() or (stamp.exists() and now - stamp.stat().st_mtime < 86400):
+            return 0
+        # 记录检查时间而非删除时间，Cargo 忙时当天不再反复扫描。
+        with tempfile.TemporaryDirectory(dir=state) as tmp:
+            done = Path(tmp) / "done"
+            done.touch()
+            done.replace(stamp)
+        cutoff = now - 7 * 86400
+        profiles, sessions = _incremental_candidates(target, cutoff)
+        try:
+            with check_cargo_target_idle(target, profiles=profiles, force=False):
+                for session in sessions:
+                    _remove_idle_session(target, session, cutoff)
+        except CargoTargetBusy:
+            return 0
+    finally:
+        os.close(lock)
+    return 0
+
+
 def cmd_clean_incremental(args: argparse.Namespace) -> int:
     """只删除归档副本中完整的 incremental 目录，拒绝 Git 检出和软链。"""
     if os.name != "posix" or not shutil.rmtree.avoids_symlink_attacks:
@@ -1264,6 +1396,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Manage StraviaPlatform bcachefs read-only golden Cargo cache seeds."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    auto = sub.add_parser("auto-clean-incremental", help="Sweep idle main checkout sessions daily.")
+    auto.set_defaults(func=cmd_auto_clean_incremental)
 
     clean = sub.add_parser(
         "clean-incremental", help="Preview idle target/{debug,release}/incremental directories."

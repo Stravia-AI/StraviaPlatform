@@ -304,6 +304,18 @@ EOF
                 ${pkgs.coreutils}/bin/ln -T "$staged" "$hooks_dir/$hook"
             ) || exit $?
           done
+
+          # 复用 Git 已定位的主检出。热路径只读外部时间戳，不启动 Python 或扫描 target。
+          if [ "''${STRAVIA_DISABLE_AUTO_INC_CLEAN:-}" != 1 ] && [ "''${common_dir##*/}" = .git ]; then
+            main_root="''${common_dir%/.git}"
+            digest=$(printf '%s' "$main_root" | ${pkgs.coreutils}/bin/sha256sum)
+            stamp="''${XDG_STATE_HOME:-$HOME/.local/state}/stravia/incremental-clean/''${digest%% *}.stamp"
+            last=$(${pkgs.coreutils}/bin/stat -c %Y -- "$stamp" 2>/dev/null || echo 0)
+            if [ $(( $(${pkgs.coreutils}/bin/date +%s) - last )) -ge 86400 ]; then
+              ${pkgs.coreutils}/bin/nohup ${lib.getExe pkgs.python3} ${./nix/devenv-cache-seed.py} \
+                auto-clean-incremental </dev/null >/dev/null 2>&1 &
+            fi
+          fi
         ) || exit $?
       fi
 
