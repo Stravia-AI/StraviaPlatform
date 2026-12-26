@@ -8177,7 +8177,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-antigravity"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "axum",
@@ -8237,7 +8237,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-claudecode"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -8287,7 +8287,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-command-code"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8316,7 +8316,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-devin"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -8341,7 +8341,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-grok"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8366,7 +8366,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-kiro"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "crc32fast",
@@ -8423,7 +8423,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-opencode-free"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "jsonschema",

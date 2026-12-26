@@ -10,7 +10,7 @@ bundled = true
 [[plugins]]
 vendor_id = "openai-codex"
 package = "stravia-vendor-codex"
-host_version_req = ">=0.8.4"
+host_version_req = ">=0.8.5"
 
 [[plugins]]
 vendor_id = "xai-grok"
@@ -25,7 +25,7 @@ host_version_req = ">=0.8.4"
 [[plugins]]
 vendor_id = "devin"
 package = "stravia-vendor-devin"
-host_version_req = ">=0.8.4"
+host_version_req = ">=0.8.5"
 
 [[plugins]]
 vendor_id = "opencode-free"
@@ -35,7 +35,7 @@ host_version_req = ">=0.8.4"
 [[plugins]]
 vendor_id = "claude-code"
 package = "stravia-vendor-claudecode"
-host_version_req = ">=0.8.4"
+host_version_req = ">=0.8.5"
 
 [[plugins]]
 vendor_id = "antigravity"
