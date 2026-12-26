@@ -1,5 +1,7 @@
 //! PG18 历史检索。每个 (UTC 日, Interaction) 独立追赶，索引与进度一起提交。
 //! 只返回定位信息；高亮和凭据替换仍由已授权的转录读取路径负责。
+//! xmin 是全库水位：长事务也会挡住无关交互。调度者须周期对账、监控积压，
+//! 并按部署规约配置 idle_in_transaction_session_timeout，不能只依赖事件通知。
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -8,7 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgTransaction};
+use sqlx::{FromRow, PgTransaction, Row};
 use stravia_db::{CE_GIN_PARTITION_TABLES, DbPool, PartitionMaintainer};
 use stravia_runtime_contract::protocol::ir::{AiItem, content::item_content_units};
 
@@ -48,7 +50,7 @@ pub struct Search<'a> {
     pub limit: u32,
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 pub struct Hit {
     pub partition_day: NaiveDate,
     pub interaction_id: String,
@@ -77,7 +79,7 @@ pub struct MissingPartition {
 pub trait HistorySearchIndexBackend: Send + Sync {
     /// 推进一批，返回本次实际提交进度的事件数。与同步单段写入路径互斥。
     async fn index_interaction(&self, key: InteractionKey<'_>) -> Result<usize>;
-    /// limit 作用于交互，不截断该页交互的命中片段。
+    /// 对最近 100 个符合授权与查询条件的交互按角色权重排序，limit 不截断页内片段。
     async fn search_interactions(&self, search: Search<'_>) -> Result<Vec<Hit>>;
     /// 由保留期维护者在源事件分区卸载之后调用。
     async fn prune_partition(&self, day: NaiveDate) -> Result<()>;
@@ -137,11 +139,14 @@ async fn bodies(
              AND c.scope_id=(SELECT id FROM content_scopes WHERE principal=$1)
              WHERE r.partition_day=$2 AND r.sequence=ANY($3) ORDER BY r.sequence,r.ordinal",
         )
-        .bind(key.principal)
+        .bind(stravia_runtime_contract::continuation_key_for(
+            key.principal,
+        ))
         .bind(key.day)
         .bind(sequences)
         .fetch_all(&mut **conn)
-        .await?;
+        .await
+        .context("missing or inaccessible history content")?;
         for (seq, id, digest, format, len, bytes) in rows {
             out.entry(seq)
                 .or_default()
@@ -223,9 +228,7 @@ impl Batch {
         }) else {
             return Ok(());
         };
-        let text = &index.text[..index.text.floor_char_boundary(64 * 1024)];
-        self.truncated |= text.len() != index.text.len();
-        let tokens = search_text::tokenize(text);
+        let tokens = search_text::tokenize(&index.text);
         // 每段最多 256 个 64 字节词元，远小于向量硬限。位置来自同一分词器，不经 PG 再分词。
         for (ordinal, start) in (0..tokens.len()).step_by(SEGMENT - OVERLAP).enumerate() {
             let end = tokens.len().min(start + SEGMENT);
@@ -276,25 +279,40 @@ impl PgTsvectorSearchBackend {
     }
 
     async fn consume(&self, key: InteractionKey<'_>) -> Result<usize> {
+        // 竞争者可能只看到了当前批次的前缀。必须从胜者留下的水位重读，不能误报已追平。
+        for _ in 0..3 {
+            if let Some(n) = self.try_consume(key).await? {
+                return Ok(n);
+            }
+        }
+        anyhow::bail!("history indexing progress changed concurrently")
+    }
+
+    async fn try_consume(&self, key: InteractionKey<'_>) -> Result<Option<usize>> {
         let mut tx = super::tier_b(&self.pool).await?;
-        let state = sqlx::query_as::<_,(String,String,i32)>("SELECT i.root_id,coalesce(h.last_commit_xid::text,'0'),coalesce(pg_column_size(strip(h.merged_tokens)),0)
+        let state = sqlx::query_as::<_,(String,String,i32,bool,DateTime<Utc>,i64)>("SELECT i.root_id,coalesce(h.last_commit_xid::text,'0'),coalesce(pg_column_size(strip(h.merged_tokens)),0),
+                (i.status NOT IN ('running','waiting_client')) IS DISTINCT FROM coalesce(h.indexed_terminal,false),i.started_at,coalesce(h.last_event_sequence,0)
             FROM interaction_observations i LEFT JOIN history_search_interactions h
             ON (h.partition_day,h.interaction_id)=(i.partition_day,i.id)
-            WHERE i.partition_day=$1 AND i.id=$2 AND i.principal=$3 AND (h.principal IS NULL OR h.principal=i.principal)")
+            WHERE i.partition_day=$1 AND i.id=$2 AND i.principal=$3 AND (h.principal IS NULL OR h.principal=i.principal)
+              AND EXISTS (SELECT FROM inference_run_observations r WHERE r.partition_day=i.partition_day AND r.id=i.root_run_id
+                  AND r.interaction_id=i.id AND r.ingress_protocol NOT IN ('mcp','cli'))")
             .bind(key.day).bind(key.interaction_id).bind(key.principal).fetch_optional(&mut *tx).await?;
-        let Some((root, previous, bytes)) = state else {
-            return Ok(0);
+        let Some((root, previous, bytes, status_changed, started, processed)) = state else {
+            return Ok(Some(0));
         };
         // IDENTITY 有连接级缓存，不能以 sequence 判断新旧。WITH TIES 不拆同一事务，
         // 因此即使下一事务的序号更小，最大序号与已完整消费的 xid 仍可独立单调推进。
         // 同 xid 内仍按序号固定截断顺序，不能依赖堆扫描顺序。
+        // 先按分区和交互定位，再做 xid 区间过滤，避免 generic plan 的 BitmapAnd 扫全天。
         let events = sqlx::query_as::<_, Event>(
-            "SELECT sequence,occurred_at,commit_xid::text AS xid,kind,attrs,complete,envelope FROM (
+            "WITH scoped AS MATERIALIZED (
             SELECT sequence,occurred_at,commit_xid,kind,
                 CASE WHEN kind IN ('user_input_recorded','client_tool_handoff','platform_tool_started') THEN attrs END AS attrs,
                 complete, CASE WHEN kind='client_visible_content' AND complete THEN envelope END AS envelope
-            FROM observation_events WHERE partition_day=$1 AND interaction_id=$2
-            AND commit_xid>$3::text::xid8 AND commit_xid<pg_snapshot_xmin(pg_current_snapshot())
+            FROM observation_events WHERE partition_day=$1 AND interaction_id=$2)
+            SELECT sequence,occurred_at,commit_xid::text AS xid,kind,attrs,complete,envelope FROM (
+            SELECT * FROM scoped WHERE commit_xid>$3::text::xid8 AND commit_xid<pg_snapshot_xmin(pg_current_snapshot())
             ORDER BY commit_xid FETCH FIRST $4 ROWS WITH TIES) pending ORDER BY commit_xid,sequence",
         )
         .bind(key.day)
@@ -303,9 +321,10 @@ impl PgTsvectorSearchBackend {
         .bind(BATCH as i64)
         .fetch_all(&mut *tx)
         .await?;
-        let Some(last) = events.last() else {
-            return Ok(0);
-        };
+        if events.is_empty() && !status_changed {
+            return Ok(Some(0));
+        }
+        let next = events.last().map_or(&previous, |e| &e.xid);
         let mut batch = Batch {
             bytes: bytes.try_into()?,
             ..Default::default()
@@ -317,22 +336,28 @@ impl PgTsvectorSearchBackend {
             }
         }
         // 乐观比较旧水位，竞争失败不写片段。新行和冲突更新都从权威交互再次核对归属。
+        // finish 可以不产生事件。仅当终态行的写事务已越过快照安全线、已覆盖交互
+        // 序号且没有可见的更新事件时封口。age 用 PG 的环形 xid 比较，不以 u32 比大小。
         let changed = sqlx::query("INSERT INTO history_search_interactions AS h
             (partition_day,interaction_id,principal,root_id,occurred_at,last_event_sequence,last_commit_xid,segment_count,truncated,merged_tokens,indexed_terminal)
             SELECT partition_day,id,principal,root_id,$5,$6,$7::text::xid8,$8,$9,array_to_tsvector($10),
-                status NOT IN ('running','waiting_client') AND NOT EXISTS (SELECT FROM observation_events e WHERE e.partition_day=$1 AND e.interaction_id=$2 AND e.commit_xid>$7::text::xid8)
+                status NOT IN ('running','waiting_client') AND age(xmin)>age(pg_snapshot_xmin(pg_current_snapshot())::xid)
+                AND last_event_sequence <= greatest($6,$12)
+                AND NOT EXISTS (SELECT FROM (SELECT commit_xid FROM observation_events WHERE partition_day=$1 AND interaction_id=$2 OFFSET 0) e
+                                WHERE e.commit_xid>$7::text::xid8)
             FROM interaction_observations WHERE partition_day=$1 AND id=$2 AND principal=$3 AND root_id=$4
             ON CONFLICT (partition_day,interaction_id) DO UPDATE SET
               occurred_at=greatest(h.occurred_at,excluded.occurred_at),last_event_sequence=greatest(h.last_event_sequence,excluded.last_event_sequence),
               last_commit_xid=excluded.last_commit_xid,segment_count=h.segment_count+excluded.segment_count,
               truncated=h.truncated OR excluded.truncated,merged_tokens=h.merged_tokens || excluded.merged_tokens,indexed_terminal=excluded.indexed_terminal
-            WHERE h.principal=$3 AND h.root_id=$4 AND h.last_commit_xid=$11::text::xid8 AND h.last_commit_xid<excluded.last_commit_xid")
+            WHERE h.principal=$3 AND h.root_id=$4 AND h.last_commit_xid=$11::text::xid8 AND h.last_commit_xid<=excluded.last_commit_xid")
             .bind(key.day).bind(key.interaction_id).bind(key.principal).bind(&root)
-            .bind(events.iter().map(|e|e.occurred_at).max()).bind(events.iter().map(|e|e.sequence).max()).bind(&last.xid)
-            .bind(i32::try_from(batch.segments.len())?).bind(batch.truncated).bind(batch.words.into_iter().collect::<Vec<_>>()).bind(previous)
+            .bind(events.iter().map(|e|e.occurred_at).max().unwrap_or(started)).bind(events.iter().map(|e|e.sequence).max().unwrap_or(0)).bind(next)
+            .bind(i32::try_from(batch.segments.len())?).bind(batch.truncated).bind(batch.words.into_iter().collect::<Vec<_>>()).bind(&previous).bind(processed)
             .execute(&mut *tx).await?.rows_affected();
         if changed == 0 {
-            return Ok(0);
+            tx.rollback().await?;
+            return Ok(None);
         }
         for chunk in batch.segments.chunks(BATCH) {
             sqlx::query("INSERT INTO history_search_segments
@@ -345,7 +370,7 @@ impl PgTsvectorSearchBackend {
                 .bind(chunk.iter().map(|s|s.vector.as_str()).collect::<Vec<_>>()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
-        Ok(events.len())
+        Ok(Some(events.len()))
     }
 }
 
@@ -381,6 +406,7 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
         let query = search_text::parse_query(s.query).map_err(anyhow::Error::msg)?;
         let mut words = Vec::new();
         let mut phrases = Vec::new();
+        let mut positional = Vec::new();
         for term in query.terms {
             let tokens = term
                 .tokens
@@ -388,27 +414,47 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
                 .map(|t| format!("'{}'{}", t.text, if term.prefix { ":*" } else { "" }))
                 .collect::<Vec<_>>();
             words.extend(tokens.iter().cloned());
-            phrases.push(tokens.join(" <-> "));
+            let phrase = tokens.join(" <-> ");
+            // 交互 GIN 先做跨事件 AND。短语在截取候选前按片段复核；单词无需重复验证。
+            if tokens.len() > 1 {
+                positional.push(phrase.clone());
+            }
+            phrases.push(phrase);
         }
-        // 汇总只做 AND 粗筛；短语必须在同一片段按位置复核，不能跨事件拼接。
-        // v1 的成员规则依赖唯一 Run id，PG18 还需把其两个子查询都限于同一日的当前交互。
-        let sql = format!("WITH hits AS MATERIALIZED (
-            SELECT h.partition_day,h.interaction_id,h.root_id,h.truncated,s.event_sequence,s.segment_ordinal,s.occurred_at,s.role_weight,s.byte_start,s.byte_end,
-                ARRAY(SELECT (n-1)::int FROM unnest($4::text[]) WITH ORDINALITY t(q,n) WHERE s.tokens @@ q::tsquery) AS terms
-            FROM history_search_interactions h JOIN history_search_segments s USING(partition_day,interaction_id,principal,root_id)
-            JOIN interaction_observations i ON (i.partition_day,i.id,i.principal,i.root_id)=(h.partition_day,h.interaction_id,h.principal,h.root_id)
-            WHERE h.principal=$1 AND s.principal=$1 AND h.merged_tokens @@ $2::tsquery AND s.tokens @@ $3::tsquery
-              AND i.last_active_at>$5 AND ($6::text IS NULL OR h.root_id=$6) AND h.interaction_id IS DISTINCT FROM $7
+        // 限制参与评分的近期交互数，按交互做小聚合；只有最终页才回填字节偏移与命中词项。
+        // OFFSET 0 保留参数化的日分区/交互索引扫描，避免宽词先拉取全天片段。
+        let sql = format!("WITH candidates AS MATERIALIZED (
+            SELECT h.partition_day,h.interaction_id,h.root_id,h.truncated
+            FROM (SELECT partition_day,interaction_id,root_id,truncated,occurred_at
+                  FROM history_search_interactions WHERE principal=$1 AND merged_tokens @@ $2::tsquery
+                    AND ($6::text IS NULL OR root_id=$6) AND interaction_id IS DISTINCT FROM $7
+                  ORDER BY occurred_at DESC,interaction_id,partition_day OFFSET 0) h
+            CROSS JOIN LATERAL (SELECT 1 FROM interaction_observations i
+              WHERE (i.partition_day,i.id,i.principal,i.root_id)=(h.partition_day,h.interaction_id,$1,h.root_id)
+              AND i.last_active_at>$5
               AND EXISTS (WITH inference_run_observations AS NOT MATERIALIZED (
                   SELECT * FROM inference_run_observations r WHERE r.partition_day=i.partition_day AND r.interaction_id=i.id)
-                  SELECT WHERE {})),
-            per_term AS (SELECT partition_day,interaction_id,term,max(role_weight) AS weight,max(occurred_at) AS latest
-                FROM hits CROSS JOIN LATERAL unnest(terms) term GROUP BY partition_day,interaction_id,term),
-            page AS (SELECT partition_day,interaction_id,sum(weight) AS score,max(latest) AS recent FROM per_term
-                GROUP BY partition_day,interaction_id HAVING count(*)=cardinality($4) ORDER BY score DESC,recent DESC,interaction_id,partition_day LIMIT $8)
-            SELECT hits.*,score FROM page JOIN hits USING(partition_day,interaction_id)
-            ORDER BY score DESC,recent DESC,interaction_id,partition_day,cardinality(terms) DESC,occurred_at DESC,event_sequence,segment_ordinal",eligible("i"));
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                  SELECT WHERE {}) OFFSET 0) member
+            WHERE NOT EXISTS (SELECT FROM unnest($9::text[]) q WHERE NOT EXISTS (
+                  SELECT FROM history_search_segments s WHERE s.principal=$1 AND s.partition_day=h.partition_day
+                  AND s.interaction_id=h.interaction_id AND s.root_id=h.root_id AND s.tokens @@ q::tsquery))
+            ORDER BY h.occurred_at DESC,h.interaction_id,h.partition_day LIMIT 100),
+            page AS MATERIALIZED (
+                SELECT c.*,r.score,r.recent FROM candidates c CROSS JOIN LATERAL (
+                    SELECT sum(weight) AS score,max(latest) AS recent FROM (
+                        SELECT n,max(s.role_weight) AS weight,max(s.occurred_at) AS latest
+                        FROM (SELECT tokens,role_weight,occurred_at FROM history_search_segments
+                              WHERE partition_day=c.partition_day AND interaction_id=c.interaction_id AND root_id=c.root_id AND principal=$1 OFFSET 0) s
+                        JOIN unnest($4::text[]::tsquery[]) WITH ORDINALITY t(q,n) ON s.tokens @@ q GROUP BY n
+                    ) matches HAVING count(*)=cardinality($4)
+                ) r ORDER BY score DESC,recent DESC,interaction_id,partition_day LIMIT $8)
+            SELECT * FROM (SELECT p.*,s.event_sequence,s.segment_ordinal,s.occurred_at,s.role_weight,s.byte_start,s.byte_end,
+                ARRAY(SELECT (n-1)::int FROM unnest($4::text[]) WITH ORDINALITY t(q,n) WHERE s.tokens @@ q::tsquery) AS terms
+            FROM page p CROSS JOIN LATERAL (
+                SELECT * FROM history_search_segments WHERE partition_day=p.partition_day AND interaction_id=p.interaction_id
+                    AND root_id=p.root_id AND principal=$1 AND tokens @@ $3::tsquery OFFSET 0) s) located
+            ORDER BY score DESC,recent DESC,interaction_id,partition_day,cardinality(terms) DESC,occurred_at DESC,event_sequence DESC,segment_ordinal DESC",eligible("i"));
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(s.principal)
             .bind(words.join(" & "))
             .bind(phrases.join(" | "))
@@ -417,8 +463,27 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
             .bind(s.root_id)
             .bind(s.exclude_interaction)
             .bind(i64::from(s.limit))
+            .bind(positional)
             .fetch_all(self.pool.primary())
-            .await?)
+            .await?
+            .into_iter()
+            .map(|r| {
+                Ok(Hit {
+                    partition_day: r.try_get("partition_day")?,
+                    interaction_id: r.try_get("interaction_id")?,
+                    root_id: r.try_get("root_id")?,
+                    score: r.try_get("score")?,
+                    truncated: r.try_get("truncated")?,
+                    event_sequence: r.try_get("event_sequence")?,
+                    segment_ordinal: r.try_get("segment_ordinal")?,
+                    occurred_at: r.try_get("occurred_at")?,
+                    role_weight: r.try_get("role_weight")?,
+                    byte_start: r.try_get("byte_start")?,
+                    byte_end: r.try_get("byte_end")?,
+                    terms: r.try_get("terms")?,
+                })
+            })
+            .collect()
     }
 
     async fn prune_partition(&self, day: NaiveDate) -> Result<()> {
@@ -428,11 +493,16 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
         );
         let maintainer = self.maintainer();
         let suffix = day.format("%Y%m%d");
+        let source = format!("observation_events_p{suffix}");
         ensure!(
             !maintainer
                 .list_child_partitions("observation_events")
                 .await?
-                .contains(&format!("observation_events_p{suffix}")),
+                .contains(&source)
+                && !maintainer
+                    .list_pending_detach_partitions("observation_events")
+                    .await?
+                    .contains(&source),
             "source partition is still active"
         );
         for parent in CE_GIN_PARTITION_TABLES.iter().rev() {
@@ -444,6 +514,16 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
             {
                 maintainer
                     .detach_and_drop_partition_concurrently(parent, &child)
+                    .await?;
+            } else if maintainer
+                .list_pending_detach_partitions(parent)
+                .await?
+                .contains(&child)
+            {
+                // 不按表名猜测孤表归属；只有目录确认仍隶属于白名单父表时才善后。
+                maintainer.finalize_pending_detach(parent, &child).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {child}")))
+                    .execute(self.pool.direct())
                     .await?;
             }
         }
