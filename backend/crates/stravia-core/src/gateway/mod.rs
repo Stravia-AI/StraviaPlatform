@@ -10,9 +10,6 @@ mod codex_image_provider;
 #[cfg(test)]
 #[path = "../../../../tests/vendor-acceptance/codex_shape.rs"]
 mod codex_shape_tests;
-#[cfg(any(test, feature = "test-support"))]
-pub mod extensions;
-#[cfg(not(any(test, feature = "test-support")))]
 mod extensions;
 mod icon;
 mod lifecycle;

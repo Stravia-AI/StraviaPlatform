@@ -249,10 +249,10 @@ impl WebProviderAdapter for FakeSearchProvider {
 async fn configured_adapters_observe_proxy_snapshot_empty_success_and_failover() {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let primary_factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("worker-web", true, false)
+        stravia_core_test_support::StubWebProviderFactory::new("worker-web", true, false)
             .with_requires_api_key(false),
     );
-    let secondary_factory = Arc::new(crate::test_support::StubWebProviderFactory::new(
+    let secondary_factory = Arc::new(stravia_core_test_support::StubWebProviderFactory::new(
         "remote-web",
         true,
         false,
@@ -600,15 +600,13 @@ async fn unavailable_factory_skips_offline_provider_while_retaining_available_so
         ..Default::default()
     })
     .web_provider_factory(Arc::new(
-        crate::test_support::StubWebProviderFactory::new("worker-web", true, true)
+        stravia_core_test_support::StubWebProviderFactory::new("worker-web", true, true)
             .with_requires_api_key(false)
             .with_availability(worker_available.clone(), "Worker is offline"),
     ))
-    .web_provider_factory(Arc::new(crate::test_support::StubWebProviderFactory::new(
-        "remote-web",
-        true,
-        true,
-    )))
+    .web_provider_factory(Arc::new(
+        stravia_core_test_support::StubWebProviderFactory::new("remote-web", true, true),
+    ))
     .build()
     .await
     .unwrap();
@@ -716,11 +714,9 @@ async fn legacy_switch_does_not_block_snapshots_and_source_changes_preserve_acti
         data_dir: data_dir.path().to_path_buf(),
         ..Default::default()
     })
-    .web_provider_factory(Arc::new(crate::test_support::StubWebProviderFactory::new(
-        "remote-web",
-        true,
-        true,
-    )))
+    .web_provider_factory(Arc::new(
+        stravia_core_test_support::StubWebProviderFactory::new("remote-web", true, true),
+    ))
     .build()
     .await
     .expect("gateway");
@@ -903,10 +899,10 @@ async fn fetch_retries_only_failed_urls_and_preserves_input_order() {
 async fn configured_fetch_retries_only_failed_urls_on_secondary_provider() {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     let primary_factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("worker-web", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("worker-web", false, true)
             .with_requires_api_key(false),
     );
-    let secondary_factory = Arc::new(crate::test_support::StubWebProviderFactory::new(
+    let secondary_factory = Arc::new(stravia_core_test_support::StubWebProviderFactory::new(
         "remote-web",
         false,
         true,

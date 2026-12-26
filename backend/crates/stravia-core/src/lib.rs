@@ -67,6 +67,11 @@ pub(crate) mod tool_execution;
 pub mod turn_chain;
 pub mod web_access;
 pub mod web_search;
+// 前缀迁移与取消发布依赖内部测试接口，不让集成测试反向开启整个 Core 的测试特性。
+#[cfg(test)]
+mod pg18_domain2_providers_routes;
+#[cfg(test)]
+mod route_output_modality;
 #[cfg(test)]
 mod worker_tests;
 

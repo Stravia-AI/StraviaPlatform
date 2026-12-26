@@ -657,7 +657,7 @@ async fn commit_search_turn(
 async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_selectors() {
     let directory = tempfile::tempdir().unwrap();
     let factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("stub-fetch", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("stub-fetch", false, true)
             .with_requires_api_key(false),
     );
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
@@ -1187,7 +1187,7 @@ async fn stage1_builtin_http_fetches_html_without_web_providers_and_records_diag
 async fn stage1_raw_download_404_410_and_proxy_errors_never_escalate_to_stage2() {
     let directory = tempfile::tempdir().unwrap();
     let factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("stub-fetch", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("stub-fetch", false, true)
             .with_requires_api_key(false),
     );
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
@@ -1316,7 +1316,7 @@ async fn stage1_raw_download_404_410_and_proxy_errors_never_escalate_to_stage2()
 async fn stage1_escalates_on_t1_triggers_records_worker_diagnostics_and_never_leaks() {
     let directory = tempfile::tempdir().unwrap();
     let factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("worker-fetch", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("worker-fetch", false, true)
             .with_requires_api_key(false),
     );
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
@@ -1449,7 +1449,7 @@ async fn stage1_escalates_on_t1_triggers_records_worker_diagnostics_and_never_le
 async fn read_public_url_enforces_explicit_fetch_proxy_without_direct_fallback_or_stage2() {
     let directory = tempfile::tempdir().unwrap();
     let factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("worker-fetch", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("worker-fetch", false, true)
             .with_requires_api_key(false),
     );
     let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {

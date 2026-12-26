@@ -34,7 +34,7 @@ use crate::{
 
 const DEFAULT_WAIT: Duration = DEFAULT_PLATFORM_TOOL_SYNC_WAIT;
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 async fn enter_handoff_test_barrier(
     address: std::net::SocketAddr,
     id: &str,
@@ -537,7 +537,7 @@ impl Gateway {
             .saturating_add(remaining.as_millis().min(i64::MAX as u128) as i64);
         let observer = crate::interaction_observation::scope::current();
         let wait_until = accepted + tool.synchronous_wait().unwrap_or(DEFAULT_WAIT);
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         let wait_until = if self.config.test_tool_wait_elapsed {
             accepted
         } else {
@@ -763,10 +763,10 @@ impl Gateway {
                 let task_principal = principal.clone();
                 let handoff_cancellation = caller_cancellation.clone();
                 let (handoff_tx, mut handoff_rx) = oneshot::channel();
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 let test_barrier = self.config.test_handoff_barrier;
                 self.lifecycle.spawn(async move {
-                    #[cfg(feature = "test-support")]
+                    #[cfg(any(test, feature = "test-support"))]
                     let mut probe = if let Some(address) = test_barrier {
                         match enter_handoff_test_barrier(address, &task_id).await {
                             Ok(stream) => Some(stream),
@@ -795,7 +795,7 @@ impl Gateway {
                         })
                     };
                     task_live.resolve_handoff(result.is_ok());
-                    #[cfg(feature = "test-support")]
+                    #[cfg(any(test, feature = "test-support"))]
                     if let Some(stream) = probe.as_mut() {
                         use tokio::io::AsyncWriteExt;
                         if let Err(error) = stream.write_all(&[u8::from(result.is_ok())]).await {

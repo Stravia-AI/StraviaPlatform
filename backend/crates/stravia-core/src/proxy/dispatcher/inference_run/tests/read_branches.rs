@@ -203,7 +203,7 @@ async fn fetched_pages_and_their_snapshots_require_fetch_not_query() {
 
     let dir = tempfile::tempdir().unwrap();
     let factory = Arc::new(
-        crate::test_support::StubWebProviderFactory::new("stub-fetch", false, true)
+        stravia_core_test_support::StubWebProviderFactory::new("stub-fetch", false, true)
             .with_requires_api_key(false),
     );
     let gateway = Gateway::builder(crate::config::GatewayConfig {

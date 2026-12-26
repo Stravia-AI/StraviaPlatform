@@ -12,9 +12,11 @@ workspace = true
 [features]
 bundled-vendors = []
 no-bundled-vendors = []
-test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support", "stravia-db/test-harness"]
+# 仅跨 crate 的网关注入、屏障与真实迁移适配；生产构建不链接测试夹具。
+test-support = ["dep:stravia-core-test-support", "stravia-observation/test-support"]
 
 [dependencies]
+stravia-core-test-support = { workspace = true, optional = true }
 stravia-runtime-contract = { workspace = true }
 stravia-db = { workspace = true }
 stravia-protocol-codec = { workspace = true }
@@ -144,13 +146,12 @@ stable_deref_trait = { workspace = true }
 
 [dev-dependencies]
 stravia-worker = { workspace = true, features = ["test-support"] }
-stravia-core = { path = ".", features = ["test-support"] }
-stravia-db = { workspace = true, features = ["test-harness"] }
 stravia-observation-test-support = { path = "../stravia-observation-test-support" }
+stravia-core-test-support = { workspace = true, features = ["pg18"] }
+stravia-observation = { workspace = true, features = ["test-support"] }
 crc32fast = { workspace = true }
 reqwest-websocket = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }
-sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 office_oxide = { workspace = true }
 stravia-media-test-support = { path = "../stravia-media-test-support" }
 jsonschema = { workspace = true }

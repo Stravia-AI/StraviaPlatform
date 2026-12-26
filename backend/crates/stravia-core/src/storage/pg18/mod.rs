@@ -37,9 +37,9 @@ fn parse_utc(value: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
         .context("invalid UTC timestamp")
 }
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn cancelled_binding_publication() -> anyhow::Result<crate::plugin::VendorPublicationFence> {
+#[cfg(test)]
+pub(crate) fn cancelled_binding_publication()
+-> anyhow::Result<crate::plugin::VendorPublicationFence> {
     use stravia_runtime_contract::{CancellationToken, Deadline};
     let operation =
         crate::plugin::lifecycle::VendorOperationTracker::default().begin("pg18-binding")?;

@@ -6,7 +6,5 @@ mod cross_protocol_redaction_matrix;
 mod passthrough_fidelity;
 #[path = "integration/provider_protocols.rs"]
 mod provider_protocols;
-#[path = "integration/route_output_modality.rs"]
-mod route_output_modality;
 #[path = "integration/target_required_model_migration.rs"]
 mod target_required_model_migration;

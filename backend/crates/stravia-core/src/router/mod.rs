@@ -5,9 +5,6 @@ pub(crate) mod selection;
 pub mod selector;
 pub(crate) mod vendor_rejection;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use continuation::stamp_previous_response_id;
-#[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use continuation::stamp_previous_response_id;
 pub(crate) use continuation::{
     ContinuationLookup, ContinuationTarget, GenerationParentTarget, clear_previous_response_id,

@@ -11,8 +11,8 @@ use stravia_core::{
         pg18::Pg18DomainStore,
         traits::{NewAdminIdentity, NewAdminSession, StorageBootstrap},
     },
-    test_support::Pg18V2TestDb,
 };
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_runtime_contract::{
     db::{DbError, DbValue, ExtensionTx},
     domain_view::{CeAdminAuthView, CeApiKeyView},

@@ -26,7 +26,7 @@ pub(crate) use sql::InlineAtomicCheckpoint;
 pub use sql::SqlTurnChainStore;
 
 #[cfg(any(test, feature = "test-support"))]
-pub async fn test_store() -> SqlTurnChainStore {
+pub(crate) async fn test_store() -> SqlTurnChainStore {
     let pool = crate::test_support::migrated_sqlite_pool()
         .await
         .expect("SQLite Turn Chain test database");

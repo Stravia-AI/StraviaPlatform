@@ -7562,6 +7562,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "stravia-core",
+ "stravia-core-test-support",
  "stravia-credential-protection",
  "stravia-media",
  "stravia-observation",
@@ -7714,7 +7715,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "stable_deref_trait",
- "stravia-core",
+ "stravia-core-test-support",
  "stravia-credential-protection",
  "stravia-db",
  "stravia-media",
@@ -7753,6 +7754,26 @@ dependencies = [
  "uuid",
  "winnow",
  "zip",
+ "zstd",
+]
+
+[[package]]
+name = "stravia-core-test-support"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "parking_lot 0.13.0",
+ "sha2 0.11.3",
+ "stravia-db",
+ "stravia-runtime-contract",
+ "stravia-sql",
+ "stravia-web-access",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
  "zstd",
 ]
 
@@ -8063,6 +8084,7 @@ dependencies = [
  "stravia-admin-test-support",
  "stravia-api-contract",
  "stravia-core",
+ "stravia-core-test-support",
  "stravia-credential-protection",
  "stravia-media",
  "stravia-runtime-contract",
