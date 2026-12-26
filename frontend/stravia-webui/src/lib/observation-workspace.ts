@@ -1154,6 +1154,11 @@ export class ObservationWorkspaceController {
     }
   }
 
+  async focusActive(item: InteractionSummary): Promise<void> {
+    this.pauseFollow()
+    await this.#hooks.focusNode(item.id)
+  }
+
   pauseFollow(): void {
     this.#followPaused = true
     this.#publish()

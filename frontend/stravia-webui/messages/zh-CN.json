@@ -2750,6 +2750,7 @@
   "observation_event_content_incomplete": "请求结束时该条目仍在生成，仅保留已收到的内容",
   "observation_event_unknown": "未识别的事件",
   "observation_diagnostics": "诊断",
+  "observation_root_id": "链路 ID",
   "observation_interaction_id": "交互 ID",
   "observation_chat_you": "你",
   "observation_chat_model": "模型",

@@ -1,6 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { Handle, Position, type NodeProps } from '@xyflow/svelte'
+import InteractionChainName from './interaction-chain-name.svelte'
+import { getInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import InteractionPreview from './interaction-preview.svelte'
 
 import { formatLogTime } from '#lib/format.js'
@@ -14,7 +16,9 @@ import type { InteractionNodeData } from '#lib/types.js'
 type InteractionNode = import('@xyflow/svelte').Node<InteractionNodeData, 'interaction'>
 let { data, selected }: NodeProps<InteractionNode> = $props()
 
+const canvas = getInteractionCanvasState()
 const interaction = $derived(data.interaction)
+const highlighted = $derived(canvas?.highlightedId === interaction.id)
 const title = $derived(interaction.first_model_display_name?.trim() || interaction.first_route_id)
 const displayStatus = $derived(interactionDisplayStatus(interaction))
 const statusLabel = $derived(observationStatusLabel(displayStatus))
@@ -45,9 +49,9 @@ const usage = $derived([
 <article
   class={[
     'interaction-card',
-    selected && 'node-selected',
+    (selected || highlighted) && 'node-selected',
     data.onSelectedPath && 'node-spine',
-    data.subdued && 'node-subdued',
+    data.subdued && !highlighted && 'node-subdued',
   ]}
   aria-label={cardLabel}>
   <header class="flex h-10 min-w-0 shrink-0 items-start justify-between gap-3">
@@ -57,7 +61,10 @@ const usage = $derived([
         datetime={new Date(interaction.started_at).toISOString()}>
         {formatLogTime(interaction.started_at)}
       </time>
-      <h3 class="font-structural mt-1 truncate text-sm font-semibold">{title}</h3>
+      <div class="mt-1 flex items-center gap-1.5">
+        <h3 class="font-structural truncate text-sm font-semibold">{title}</h3>
+        <InteractionChainName item={interaction} name={canvas?.chainNames.get(interaction.root_id)} />
+      </div>
     </div>
     <div class="status-group">
       <span class="status-label" data-status={displayStatus}>

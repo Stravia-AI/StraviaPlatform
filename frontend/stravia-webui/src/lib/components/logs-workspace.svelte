@@ -3,6 +3,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { onMount, tick, untrack } from 'svelte'
 import { afterNavigate, beforeNavigate, snapshot } from '$app/navigation'
 import { page } from '$app/state'
+import InteractionChainName from './interaction-chain-name.svelte'
 import { formatLogTime } from '#lib/format.js'
 import { interactionDisplayStatus, navigationOrder } from '#lib/observation-chain-visibility.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -647,7 +648,10 @@ async function refreshWindowAnchor(): Promise<void> {
               {@const name = item.first_model_display_name?.trim() || item.first_route_id}
               <Select.Item value={item.id} label={name}>
                 <span class="[overflow-wrap:anywhere]">
-                  {name} · {observationStatusLabel(interactionDisplayStatus(item))}
+                  {name}
+                  <InteractionChainName {item} name={ws.chainNames.get(item.root_id)} /> · {observationStatusLabel(
+                    interactionDisplayStatus(item),
+                  )}
                 </span>
                 <span class="font-technical text-xs text-muted-foreground">{formatLogTime(item.started_at)}</span>
               </Select.Item>

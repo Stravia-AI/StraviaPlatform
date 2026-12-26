@@ -956,6 +956,16 @@ describe('stream updates', () => {
     expect(h.focusNodeCalls).toEqual(['i3'])
   })
 
+  test('active navigation pauses follow and targets the waiting turn rather than the root', async () => {
+    const h = harness()
+    await h.controller.start()
+    const turn = summary('turn-3', { root_id: 'root-b', parent_interaction_id: 'turn-2', status: 'waiting_client' })
+    await h.controller.focusActive(turn)
+    expect(h.focusNodeCalls).toEqual(['turn-3'])
+    expect(h.snap().followPaused).toBe(true)
+    expect(h.snap().selectedInteraction).toBeUndefined()
+  })
+
   test('live_gap routes capacity gaps away from save-failure gaps', async () => {
     const h = harness()
     await h.controller.start()

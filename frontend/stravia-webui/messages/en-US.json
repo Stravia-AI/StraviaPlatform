@@ -2751,6 +2751,7 @@
   "observation_event_content_incomplete": "The request ended while this item was still streaming; only the received part is kept",
   "observation_event_unknown": "Unrecognized event",
   "observation_diagnostics": "Diagnostics",
+  "observation_root_id": "Chain ID",
   "observation_interaction_id": "Interaction ID",
   "observation_chat_you": "You",
   "observation_chat_model": "Model",

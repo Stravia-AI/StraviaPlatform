@@ -42,6 +42,7 @@ import {
 } from '#lib/observation-chain-visibility.js'
 import { observationStatusLabel } from '#lib/observation-labels.js'
 import type { ForestRoot, InteractionNodeData, InteractionSummary, ObservationOutputPreview } from '#lib/types.js'
+import InteractionChainName from './interaction-chain-name.svelte'
 import InteractionCanvasGrid from '#lib/components/interaction-canvas-grid.svelte'
 import InteractionNode from '#lib/components/interaction-node.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -51,6 +52,7 @@ type FlowInteractionNode = Node<InteractionNodeData, 'interaction'>
 
 interface Props {
   roots: ForestRoot[]
+  chainNames: ReadonlyMap<string, string>
   selectedId?: string
   selectedOutputPreview?: ObservationOutputPreview
   selectedOutputActive?: boolean
@@ -65,12 +67,14 @@ interface Props {
   onselect: (interaction: InteractionSummary) => void
   onloadmore: () => void
   onfitall: () => void
+  onactive: (interaction: InteractionSummary) => Promise<void>
   onmanualmove: () => void
   onfollow: () => void
 }
 
 let {
   roots,
+  chainNames,
   selectedId,
   selectedOutputPreview,
   selectedOutputActive = false,
@@ -85,6 +89,7 @@ let {
   onselect,
   onloadmore,
   onfitall,
+  onactive,
   onmanualmove,
   onfollow,
 }: Props = $props()
@@ -112,7 +117,15 @@ let blockStationaryHover = false
 let cameraSeq = 0
 let previewLocks = 0
 let activeOpen = $state(false)
+// 只高亮定位目标，不写入 XYFlow 的 selected，避免触发检查器。
+let activeTarget = $state<string>()
 setInteractionCanvasState({
+  get chainNames() {
+    return chainNames
+  },
+  get highlightedId() {
+    return activeTarget
+  },
   lockPreview() {
     previewLocks++
     return () => {
@@ -306,7 +319,12 @@ let edges = $derived.by<Edge[]>(() => {
     .toSorted((a, b) => a.id.localeCompare(b.id))
     .map((link) => {
       const onPath = selectedPath.has(link.source) && selectedPath.has(link.target)
-      const stroke = link.kind === 'native' ? 'var(--muted-foreground)' : onPath ? 'var(--primary)' : 'var(--border)'
+      const stroke =
+        link.kind === 'native'
+          ? 'var(--muted-foreground)'
+          : onPath
+            ? 'var(--primary)'
+            : 'color-mix(in oklab, var(--muted-foreground) 42%, var(--border))'
       const dash = link.kind === 'native' ? '3 3' : link.kind === 'inferred' ? '8 5' : undefined
       const style = `stroke: ${stroke}; stroke-width: 1.5${dash ? `; stroke-dasharray: ${dash}` : ''}`
       const label = link.kind === 'native' ? m.observation_ancestry_native() : undefined
@@ -397,10 +415,12 @@ async function fitLoaded(): Promise<void> {
   hasFramedViewport = true
   const { clientWidth: width, clientHeight: height } = canvasElement
   const bounds = getNodesBounds(nodes)
-  const viewport = getViewportForBounds(bounds, width, height, minZoom, 1, 0.16)
+  activeTarget = undefined
+  // XYFlow 的数值边距是像素并向下取整；留出真实边距，避免贴边。
+  const viewport = getViewportForBounds(bounds, width, height, minZoom, 1, 12)
   const { zoom } = viewport
   // 缩到下限仍放不下时，整图中心可能是空白。只在溢出的轴上对准实际卡片，保留另一轴的总览。
-  if (bounds.width * zoom > width || bounds.height * zoom > height) {
+  if (zoom === minZoom && (bounds.width * zoom > width || bounds.height * zoom > height)) {
     const anchor =
       (selectedId ? positions.get(selectedId) : undefined) ??
       (latestId ? positions.get(latestId) : undefined) ??
@@ -422,6 +442,7 @@ export async function focusNode(id: string, automatic = false): Promise<void> {
       (activeOpen && activeItems.length > 0) ||
       (!blockStationaryHover && !!canvasElement?.querySelector('.preview-trigger:hover')))
   if (blocked()) return
+  if (activeTarget !== id) activeTarget = undefined
   const seq = ++cameraSeq
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
   keyboardOrder = null
@@ -544,6 +565,7 @@ function revealKeyboardFocus(event: FocusEvent): void {
 }
 
 function chooseNode(node: FlowInteractionNode): void {
+  activeTarget = undefined
   const interaction = node.data.interaction
   cameraSeq++
   onmanualmove()
@@ -562,6 +584,7 @@ function chooseNode(node: FlowInteractionNode): void {
 }
 
 function resumeFollow(): void {
+  activeTarget = undefined
   activeOpen = false
   onfollow()
   if (latestId) void focusNode(latestId)
@@ -632,7 +655,10 @@ export async function focusLatest(): Promise<void> {
     }}
     onmovestart={handleMoveStart}
     onmoveend={handleMoveEnd}
-    onpaneclick={() => onmanualmove()}>
+    onpaneclick={() => {
+      activeTarget = undefined
+      onmanualmove()
+    }}>
     <InteractionCanvasGrid gap={24} />
     {#if minimapOpen}
       <MiniMap
@@ -656,10 +682,13 @@ export async function focusLatest(): Promise<void> {
             <button
               onclick={() => {
                 activeOpen = false
-                onmanualmove()
-                void focusNode(item.id)
+                activeTarget = item.id
+                void onactive(item)
               }}>
-              <span class="truncate">{item.first_model_display_name || item.first_route_id}</span>
+              <span class="active-name">
+                <span class="truncate">{item.first_model_display_name || item.first_route_id}</span>
+                <InteractionChainName {item} name={chainNames.get(item.root_id)} />
+              </span>
               <span>{observationStatusLabel(interactionDisplayStatus(item))}</span>
               <span>{formatLogTime(item.started_at)}</span>
             </button>
@@ -814,7 +843,11 @@ export async function focusLatest(): Promise<void> {
   padding: 0.45rem;
   text-align: left;
 }
-.active-list button span:first-child {
+.active-name {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
   flex: 1;
 }
 .active-list button:hover,

@@ -350,6 +350,7 @@ async function installObservationFixture(
   emptyRunningOutput = false,
   transformDetail?: (detail: InteractionDetail) => void,
   clockStart = startedAt,
+  initialRoots?: ForestRoot[],
 ): Promise<ObservationFixture> {
   await page.clock.setFixedTime(clockStart + 300_000)
   let releaseRemainingRoots!: () => void
@@ -383,7 +384,7 @@ async function installObservationFixture(
   )
   const delta = interaction('interaction-delta', 'root-b', null, 'Delta', routeIds.delta, 'completed', 180_000)
   const ember = interaction('interaction-ember', 'root-c', null, 'Ember', routeIds.ember, 'completed', 240_000)
-  const roots: ForestRoot[] = [
+  const roots: ForestRoot[] = initialRoots ?? [
     { id: 'root-a', last_active_at: cinder.last_active_at, interactions: [atlas, boreal, cinder, ...contextSiblings] },
     { id: 'root-b', last_active_at: delta.last_active_at, interactions: [delta] },
     { id: 'root-c', last_active_at: ember.last_active_at, interactions: [ember] },
@@ -5551,6 +5552,57 @@ test.describe('Interaction Observation canvas', () => {
       .getByRole('button', { name: /Boreal/ })
       .click()
     await expect.poll(() => offsetFromCenter('Boreal, Waiting for client')).toBeLessThan(6)
+  })
+
+  test('mobile fits four columns and active Code Maple targets its third turn even offscreen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const maple = 'MapleRidgeClearRiverStonePathOpen'
+    const roots = ['PineLane', maple, 'OakLane', 'ElmLane', 'BirchLane', 'AshLane'].map((id, index) => {
+      const interactions = Array.from({ length: [2, 3, 2, 1, 1, 1][index] }, (_, turn) =>
+        interaction(
+          `${index}-${turn}`,
+          id,
+          turn ? `${index}-${turn - 1}` : null,
+          'Code',
+          routeIds.cinder,
+          index === 1 && turn === 2 ? 'waiting_client' : index === 3 ? 'running' : 'completed',
+          index * 30000 + turn * 1000,
+        ),
+      )
+      return { id, interactions, last_active_at: interactions.at(-1)!.last_active_at }
+    })
+    const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, roots)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const pane = page.locator('.svelte-flow__pane')
+    const cards = page.locator('.svelte-flow__node')
+    await expect(cards).toHaveCount(10)
+    const bounds = (await pane.boundingBox())!
+    const boxes = await cards.evaluateAll((elements) => elements.map((e) => e.getBoundingClientRect().toJSON()))
+    const left = Math.min(...boxes.map((b) => b.left)) - bounds.x
+    const right = bounds.x + bounds.width - Math.max(...boxes.map((b) => b.right))
+    expect(Math.min(left, right)).toBeGreaterThan(4)
+    expect(Math.abs(left - right)).toBeLessThan(2)
+    const target = page.locator('.svelte-flow__node[data-id="1-2"]')
+    await expect(target.getByText('Maple', { exact: true })).toHaveAttribute('title', new RegExp(`${maple}.*1-2`, 's'))
+    await page.getByRole('combobox', { name: 'Locate interaction' }).click()
+    await expect(page.getByRole('option', { name: /Code.*Maple.*Waiting for client/ })).toHaveCount(1)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Back to latest', exact: true }).click()
+    await expect(target).toHaveCount(0)
+    await page.getByRole('button', { name: '2 active' }).click()
+    await page.getByRole('button', { name: /Code.*Maple.*Waiting for client/ }).click()
+    await expect(page.locator('.active-list')).toHaveCount(0)
+    await expect(target.locator('article')).toHaveClass(/node-selected/)
+    const box = (await target.boundingBox())!
+    expect(Math.abs(box.x + box.width / 2 - bounds.x - bounds.width / 2)).toBeLessThan(1)
+    expect(Math.abs(box.y + box.height / 2 - bounds.y - bounds.height / 2)).toBeLessThan(1)
+    const before = await viewportTransform(page)
+    emitNova(fixture)
+    await expect(page.getByRole('button', { name: 'New chains · Resume follow' })).toBeVisible()
+    expect(await viewportTransform(page)).toEqual(before)
+    expect(fixture.detailRequests).toHaveLength(0)
   })
 
   test('hovering a preview protects the camera when a new root arrives', async ({ page }) => {
