@@ -158,7 +158,7 @@ impl AdminService {
             .gw
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .filter(|route| {
                 scope.allows(route.id.as_str())

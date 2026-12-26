@@ -141,6 +141,11 @@ impl LocalArtifactStore {
         }
     }
 
+    /// 无锁读取当前生效的本地 Artifact 设置快照。
+    pub fn settings_snapshot(&self) -> Arc<ArtifactSettings> {
+        self.settings.load_full()
+    }
+
     pub(super) fn staging_dir(&self, upload_id: &str) -> PathBuf {
         self.root.join("staging").join(upload_id)
     }

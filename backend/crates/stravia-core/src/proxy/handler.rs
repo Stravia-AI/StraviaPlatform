@@ -36,7 +36,7 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
     let mut routes = gw
         .model_cache
         .load()
-        .models
+        .models()
         .iter()
         .filter(|model| access.allows(model.id.as_str()))
         .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
@@ -936,7 +936,7 @@ mod tests {
             .execute(&mut *writer).await.unwrap();
         writer.commit().await.unwrap();
         {
-            let mut models = gateway.model_cache.load().models.clone();
+            let mut models = gateway.model_cache.load().models().to_vec();
             let route = models
                 .iter_mut()
                 .find(|r| r.model_id.as_str() == "vision-route")
@@ -1230,7 +1230,7 @@ mod tests {
             })
             .await
             .expect("search route");
-        let mut models = gateway.model_cache.load().models.clone();
+        let mut models = gateway.model_cache.load().models().to_vec();
         models.push(search_route);
         gateway.store_model_cache(crate::router::RouteCache::from_models(models));
 

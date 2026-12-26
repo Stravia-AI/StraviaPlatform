@@ -1064,10 +1064,11 @@ impl SendAdmission {
         if state.last_publication > version {
             return Ok(SendDecision::Recheck);
         }
-        // 写者发布新路由快照后再递增 `last_publication`；在提交互斥锁内复核快照指针，
-        // 确保并发 `store_model_cache` 尚未递增版本时也不会放行基于旧快照的判定。
+        // 写者发布新路由快照后再递增 `last_publication`；在提交互斥锁内通过轻量无锁 `load()`
+        // 复核快照指针（本函数为同步临界区、无 `.await`），避免 `load_full()` 的额外原子计数开销，
+        // 同时确保并发 `store_model_cache` 尚未递增版本时也不会放行基于旧快照的判定。
         if let (Some(eligibility), Some(observed)) = (&self.eligibility, observed_routes)
-            && !Arc::ptr_eq(observed, &eligibility.routes.load_full())
+            && !Arc::ptr_eq(observed, &eligibility.routes.load())
         {
             return Ok(SendDecision::Recheck);
         }
@@ -1104,7 +1105,8 @@ impl SendAdmission {
                 ));
             }
         }
-        // 缓存发布被读锁阻止，并发发送共用此临界区；一次机会的占用与扣额原子完成。
+        // 并发发送共用此临界区；上方已通过 `last_publication` 与 `Arc::ptr_eq` 复核路由快照，
+        // 一次机会的占用与扣额原子完成。
         match TargetAdmission::record_send(&mut state, &current_key, Instant::now()) {
             Ok(()) => {
                 self.sent.store(true, std::sync::atomic::Ordering::Release);

@@ -169,6 +169,25 @@ impl TemplateDb {
         Ok(tpl)
     }
 
+    /// 创建不登记进全局进程缓存的独立模板库，专供生命周期随句柄结束的私有临时 [`LocalPg18Cluster`]
+    /// 使用，避免短命集群在静态 `TEMPLATE_REGISTRY` 中累积过期条目。
+    pub async fn create_unregistered(admin_url: &str, extra_sql: &[&str]) -> Result<Self, DbError> {
+        let normalized_admin = with_database_name(admin_url, "postgres")?;
+        let schema_hash = compute_schema_hash(extra_sql);
+        let suffix = &Uuid::new_v4().simple().to_string()[..8];
+        let template_name = format!("{TEMPLATE_DB_PREFIX}{}_{}", &schema_hash[..12], suffix);
+        validate_sql_identifier("template_db", &template_name)?;
+
+        create_template_database(&normalized_admin, &template_name, extra_sql).await?;
+
+        Ok(Self {
+            admin_url: normalized_admin,
+            template_name,
+            schema_hash,
+            clone_lock: AsyncRwLock::new(()),
+        })
+    }
+
     /// 模板库名称。
     pub fn template_name(&self) -> &str {
         &self.template_name

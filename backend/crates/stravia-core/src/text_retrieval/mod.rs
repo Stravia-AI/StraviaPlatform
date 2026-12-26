@@ -188,7 +188,7 @@ impl<'a> TextRetrievalService<'a> {
         let route = gw
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .find(|route| route.model_id == model && route.is_enabled)
             .cloned()

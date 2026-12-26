@@ -879,7 +879,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
         gateway
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .any(|route| route.model_id == "before"
                 && route.targets.iter().any(|target| target
@@ -910,7 +910,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
         !gateway
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .any(|r| r.model_id == "after")
     );
@@ -919,7 +919,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
         gateway
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .any(|r| r.model_id == "after" && r.targets.len() == 1)
     );

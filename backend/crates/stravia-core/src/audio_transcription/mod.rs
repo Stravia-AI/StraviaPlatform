@@ -694,7 +694,7 @@ pub async fn execute_gateway_transcription(
     let route = {
         let guard = gateway.model_cache.load();
         guard
-            .models
+            .models()
             .iter()
             .find(|r| r.model_id == request.fields.model && r.is_enabled)
             .cloned()
@@ -874,7 +874,7 @@ pub async fn transcribe_artifact_hidden(
     let route = {
         let guard = gateway.model_cache.load();
         guard
-            .models
+            .models()
             .iter()
             .find(|r| (r.id == req.route_id || r.model_id == req.route_id) && r.is_enabled)
             .cloned()

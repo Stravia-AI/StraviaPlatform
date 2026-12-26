@@ -315,25 +315,27 @@ impl Gateway {
     }
 
     /// 当尚未安装类型 `T` 的 `AdminRuntimeSeam` 时，原子安装由 `factory` 构造的实例。
+    ///
+    /// 并发首次安装竞争时，`factory` 可能被多个线程投机调用并丢弃落败结果；
+    /// 调用方必须保证 `factory` 仅执行纯内存构造，不产生后台任务或外部 I/O 副作用。
     pub fn install_admin_runtime_if_absent<T: 'static>(
         &self,
         factory: impl FnOnce() -> Arc<dyn crate::admin_seam::AdminRuntimeSeam>,
     ) {
-        if self.admin_runtime.load().as_any().is::<T>() {
+        let mut current = self.admin_runtime.load();
+        if current.as_any().is::<T>() {
             return;
         }
-        let mut built: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>> = None;
-        let mut factory = Some(factory);
-        self.admin_runtime.rcu(|current| {
-            if current.as_any().is::<T>() {
-                Arc::clone(current)
-            } else {
-                let runtime = built
-                    .get_or_insert_with(|| (factory.take().expect("factory called at most once"))())
-                    .clone();
-                Arc::new(runtime)
+        let candidate = Arc::new(factory());
+        loop {
+            let prev = self
+                .admin_runtime
+                .compare_and_swap(&current, Arc::clone(&candidate));
+            if Arc::ptr_eq(&prev, &current) || prev.as_any().is::<T>() {
+                return;
             }
-        });
+            current = prev;
+        }
     }
 
     /// 串行化 `model_cache` 写者的互斥锁（不阻塞无锁读路径）。

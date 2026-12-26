@@ -169,7 +169,7 @@ mod sse_tests {
         );
         assert_eq!(buffer, "data: trailing\r");
 
-        // 单独一个悬空 `\r` 紧接 `\r` 应构成 `\r\r` 分隔符；末尾再接 `\n` 属于下一帧前导。
+        // 单独一个悬空 `\r` 紧接 `\r` 构成 `\r\r` 帧分隔符，随后继续解析下一帧 `next`。
         super::consume_sse_frames(&mut buffer, "\rnext\n\n", |frame| {
             frames.push(frame.to_string());
             Ok(())
@@ -178,6 +178,17 @@ mod sse_tests {
         assert_eq!(frames.len(), 5);
         assert_eq!(frames[3], "data: trailing");
         assert_eq!(frames[4], "next");
+        assert!(buffer.is_empty());
+
+        // 悬空 `\r` 后紧接 `\r\n` 构成 3 字节 `\r\r\n` 分隔符，下一帧正文前不残留 `\n`。
+        buffer.push_str("data: cr-crlf\r");
+        let mut extra = Vec::new();
+        super::consume_sse_frames(&mut buffer, "\r\nnext-clean\n\n", |frame| {
+            extra.push(frame.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(extra, ["data: cr-crlf", "next-clean"]);
         assert!(buffer.is_empty());
     }
 }

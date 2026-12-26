@@ -351,7 +351,7 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
         let route = {
             let guard = self.0.model_cache.load();
             guard
-                .models
+                .models()
                 .iter()
                 .find(|r| (r.id == stt_route_id || r.model_id == stt_route_id) && r.is_enabled)
                 .cloned()

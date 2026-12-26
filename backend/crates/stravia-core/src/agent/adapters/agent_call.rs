@@ -255,7 +255,7 @@ impl PublicTool for AgentCallPublicTool {
             .gateway
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .find(|model| model.id == model_id || model.model_id == model_id)
             .cloned();

@@ -77,7 +77,7 @@ impl TextRetrievalService<'_> {
         if !worker_model_ready(route.purpose, space.as_deref(), &model, runtime.as_ref()) {
             return Ok(None);
         }
-        if !gw.model_cache.load().models.iter().any(|current| {
+        if !gw.model_cache.load().models().iter().any(|current| {
             current.id == route.id
                 && current.is_enabled
                 && current.purpose == route.purpose

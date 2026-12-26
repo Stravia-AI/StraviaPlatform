@@ -72,8 +72,27 @@ fn route_cache_o1_index_matches_linear_semantics_and_precedence() {
         Some("model-1")
     );
 
+    // 未命中、空字符串与仅 route.id 命中均在严格 O(1) 索引上精确返回。
+    assert!(cache.match_model("").is_none());
+    assert!(cache.get_by_id("").is_none());
+    assert!(cache.resolve("").is_none());
+    assert!(cache.match_model("rt-42").is_none());
+    assert_eq!(
+        cache.get_by_id("rt-42").map(|r| r.model_id.as_str()),
+        Some("model-42")
+    );
+    assert_eq!(cache.resolve("rt-42").map(|r| r.id.as_str()), Some("rt-42"));
+    assert!(cache.resolve("totally-missing").is_none());
+
+    let empty = RouteCache::from_models(Vec::new());
+    assert!(empty.models().is_empty());
+    assert!(empty.match_model("logical-a").is_none());
+    assert!(empty.get_by_id("route-a").is_none());
+    assert!(empty.resolve("logical-a").is_none());
+
     // 大表随机探针与线性扫描参考完全一致。
     for key in [
+        "",
         "logical-a",
         "route-a",
         "route-b",
@@ -90,7 +109,7 @@ fn route_cache_o1_index_matches_linear_semantics_and_precedence() {
         "missing",
     ] {
         let expected_match = cache
-            .models
+            .models()
             .iter()
             .find(|r| r.model_id == key)
             .map(|r| r.id.as_str());
@@ -99,10 +118,10 @@ fn route_cache_o1_index_matches_linear_semantics_and_precedence() {
             expected_match
         );
         let expected_resolve = cache
-            .models
+            .models()
             .iter()
             .find(|r| r.model_id == key)
-            .or_else(|| cache.models.iter().find(|r| r.id == key))
+            .or_else(|| cache.models().iter().find(|r| r.id == key))
             .map(|r| r.id.as_str());
         assert_eq!(cache.resolve(key).map(|r| r.id.as_str()), expected_resolve);
     }
@@ -121,7 +140,7 @@ async fn arc_swap_route_cache_supports_concurrent_lock_free_reads_and_atomic_swa
                     // 仅在同步局部块中读取 Guard，绝不跨 `.await`。
                     let hit = {
                         let snap = slot.load();
-                        snap.models.len()
+                        snap.models().len()
                     };
                     assert_eq!(hit, 1);
                     tokio::task::yield_now().await;
@@ -232,17 +251,39 @@ async fn local_artifact_store_settings_arc_swap_updates_and_rejects_invalid() ->
     let store =
         stravia_core::agent::artifact::LocalArtifactStore::sqlite(pool, dir.path().join("blobs"));
 
+    assert!(store.settings_snapshot().client_base_url.is_empty());
+
     let valid = ArtifactSettings {
         client_base_url: "https://example.invalid".to_owned(),
         ..Default::default()
     };
     store.configure(&valid).await?;
+    assert_eq!(
+        store.settings_snapshot().client_base_url,
+        "https://example.invalid"
+    );
 
+    // 校验失败不得覆盖或清空此前已生效的配置。
     let invalid = ArtifactSettings {
         client_base_url: "not-a-valid-url".to_owned(),
         ..Default::default()
     };
     assert!(store.configure(&invalid).await.is_err());
+    assert_eq!(
+        store.settings_snapshot().client_base_url,
+        "https://example.invalid"
+    );
+
+    // 再次写入新合法配置后读回立即反映新值。
+    let updated = ArtifactSettings {
+        client_base_url: "https://updated.invalid".to_owned(),
+        ..Default::default()
+    };
+    store.configure(&updated).await?;
+    assert_eq!(
+        store.settings_snapshot().client_base_url,
+        "https://updated.invalid"
+    );
 
     Ok(())
 }

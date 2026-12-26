@@ -109,7 +109,7 @@ pub async fn handler(
 
     let is_image_route = {
         let guard = gw.model_cache.load();
-        guard.models.iter().any(|route| {
+        guard.models().iter().any(|route| {
             route.model_id == model
                 && route.is_enabled
                 && route.purpose == Some(RoutePurpose::ImageGeneration)

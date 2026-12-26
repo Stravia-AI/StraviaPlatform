@@ -37,7 +37,7 @@ impl AdminService {
             .gw
             .model_cache
             .load()
-            .models
+            .models()
             .iter()
             .filter(|route| {
                 (route.purpose == Some(RoutePurpose::Inference)

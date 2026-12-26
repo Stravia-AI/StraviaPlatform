@@ -4,7 +4,7 @@ use crate::db::models::RouteConfig;
 use crate::storage::RouteStore;
 
 pub struct RouteCache {
-    pub models: Vec<RouteConfig>,
+    models: Vec<RouteConfig>,
     model_id_index: HashMap<String, usize>,
     route_id_index: HashMap<String, usize>,
 }
@@ -29,6 +29,11 @@ impl RouteCache {
         }
     }
 
+    /// 以只读切片返回全部已加载路由，确保内部 O(1) 哈希索引与 `models` 严格同步。
+    pub fn models(&self) -> &[RouteConfig] {
+        &self.models
+    }
+
     pub async fn load(store: &dyn RouteStore) -> anyhow::Result<Self> {
         let mut models = store.list_active().await?;
         for model in &mut models {
@@ -43,27 +48,20 @@ impl RouteCache {
     }
 
     pub(crate) fn match_model_indexed(&self, model: &str) -> Option<&RouteConfig> {
-        if let Some(&index) = self.model_id_index.get(model)
-            && let Some(route) = self.models.get(index)
-            && route.model_id == model
-        {
-            return Some(route);
-        }
-        match_model(&self.models, model)
+        self.model_id_index
+            .get(model)
+            .map(|&index| &self.models[index])
     }
 
     pub fn get_by_id(&self, route_id: &str) -> Option<&RouteConfig> {
-        if let Some(&index) = self.route_id_index.get(route_id)
-            && let Some(route) = self.models.get(index)
-            && route.id == route_id
-        {
-            return Some(route);
-        }
-        self.models.iter().find(|route| route.id == route_id)
+        self.route_id_index
+            .get(route_id)
+            .map(|&index| &self.models[index])
     }
 }
 
-pub fn match_model<'a>(models: &'a [RouteConfig], model: &str) -> Option<&'a RouteConfig> {
+#[cfg(test)]
+fn match_model<'a>(models: &'a [RouteConfig], model: &str) -> Option<&'a RouteConfig> {
     models.iter().find(|m| m.model_id == model)
 }
 
@@ -146,20 +144,36 @@ mod tests {
             cache.get_by_id("dup-id").map(|r| r.model_id.as_str()),
             Some("model-1")
         );
+        // 空字符串与不存在键均在 O(1) 内准确未命中。
+        assert!(cache.match_model("").is_none());
+        assert!(cache.get_by_id("").is_none());
+        assert!(cache.resolve("").is_none());
+        assert!(cache.match_model("rt-42").is_none());
+        assert_eq!(cache.resolve("rt-42").map(|r| r.id.as_str()), Some("rt-42"));
+
+        // 空缓存查询均返回 None。
+        let empty = RouteCache::from_models(Vec::new());
+        assert!(empty.models().is_empty());
+        assert!(empty.match_model("model-0").is_none());
+        assert!(empty.get_by_id("rt-0").is_none());
+        assert!(empty.resolve("model-0").is_none());
 
         // 大路由表与线性参考结果逐条一致。
         for key in [
+            "",
             "model-0",
             "model-127",
             "model-255",
             "rt-42",
             "rt-255",
+            "dup-model",
+            "dup-id",
             "absent",
         ] {
-            let linear_match = match_model(&cache.models, key).map(|r| r.id.as_str());
+            let linear_match = match_model(cache.models(), key).map(|r| r.id.as_str());
             assert_eq!(cache.match_model(key).map(|r| r.id.as_str()), linear_match);
-            let linear_resolve = match_model(&cache.models, key)
-                .or_else(|| cache.models.iter().find(|r| r.id == key))
+            let linear_resolve = match_model(cache.models(), key)
+                .or_else(|| cache.models().iter().find(|r| r.id == key))
                 .map(|r| r.id.as_str());
             assert_eq!(cache.resolve(key).map(|r| r.id.as_str()), linear_resolve);
         }

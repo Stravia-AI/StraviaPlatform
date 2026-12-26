@@ -1024,7 +1024,7 @@ impl AudioSpeechService {
         let route = {
             let guard = self.gateway.model_cache.load();
             guard
-                .models
+                .models()
                 .iter()
                 .find(|r| r.model_id == validated.model && r.is_enabled)
                 .cloned()
@@ -1163,7 +1163,7 @@ impl AudioSpeechService {
         let route = {
             let guard = self.gateway.model_cache.load();
             guard
-                .models
+                .models()
                 .iter()
                 .find(|r| {
                     (r.id == validated.model || r.model_id == validated.model) && r.is_enabled

@@ -1322,7 +1322,8 @@ impl Pg18V2TestDb {
     }
 
     /// 优先连接 `STRAVIA_TEST_PG18_URL`，未配置时自动拉起私有隔离 [`stravia_db::test_harness::LocalPg18Cluster`]
-    /// 并克隆独立 v2 测试库（Drop 时自动停机并清理临时数据目录）。
+    /// 并以无全局缓存的独立模板库克隆 v2 测试库（避免向进程级 `TEMPLATE_REGISTRY` 泄漏临时集群条目；
+    /// 建议测试结束时显式调用 [`Self::cleanup`]）。
     pub async fn open_from_env_or_local(extra_sql: &[&str]) -> anyhow::Result<Self> {
         if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
             && !url.trim().is_empty()
@@ -1331,7 +1332,7 @@ impl Pg18V2TestDb {
         }
         let local = stravia_db::test_harness::LocalPg18Cluster::start()?;
         let template =
-            stravia_db::test_harness::TemplateDb::get_or_create(local.admin_url(), extra_sql)
+            stravia_db::test_harness::TemplateDb::create_unregistered(local.admin_url(), extra_sql)
                 .await?;
         let isolated = template.clone_isolated().await?;
         Ok(Self {
