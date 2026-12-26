@@ -10,7 +10,7 @@
    若直接把主仓 `target` 设为 subvolume，一次 `cargo clean` 就会将其退化为普通目录。
    将 O(1) 快照源解耦到受控 RO Seed 后，主仓或 worktree 执行 `cargo clean` 均不影响预热。
 3. 1 代滚动 GC 与软链边界防护：
-   `refresh-seed` 在 staging RW 子卷中仅收集白名单第三方依赖、`target/patch`、
+   `refresh-seed` 在 staging RW 子卷中仅收集第三方依赖和工作区库、`target/patch`、
    `target/vendor-plugins*`（彻底排除 `incremental/`、历史 `stravia*`、废弃 1.99.1 目录
    与 `bench-phase-a`），创建只读快照 `seed.<ts>.<pid>.ro` 后原子切换 `current.ro` 软链，
    并立即 `bcachefs subvolume delete` 回收旧 RO 快照，绝不积压多代快照，且严禁对 seed_dir
@@ -18,7 +18,7 @@
 4. `init-worktree` 预热优先级：
    (1) 同挂载点 bcachefs `current.ro` -> O(1) RW 快照（~90ms），发布前按输入指纹清理不匹配的
        `patch` / `vendor-plugins*`，发布成功后再恢复匹配 `.task/checksum/*` 或清理过期 checksum；
-   (2) 无可用 Seed 时回退到精简并发 crate 级 reflink（同样排除 `incremental/`、`stravia*` 与废弃目录）；
+   (2) 无可用 Seed 时回退到精简并发 crate 级 reflink（同样排除 `incremental/` 与废弃目录）；
    (3) 保留 `.stravia-dev` 的 bcachefs snapshot/reflink 逻辑；不动 `node_modules`。
 """
 
@@ -29,7 +29,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
-import fcntl
 import glob
 import hashlib
 import json
@@ -41,16 +40,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
+import tomllib
 from typing import Callable, Iterable
 
-try:
-    import tomllib
-except ModuleNotFoundError:  # pragma: no cover - Python 3.11+ 内置
-    tomllib = None
+if os.name == "posix":
+    import fcntl
 
 SCHEMA_VERSION = 1
 DEFAULT_PROFILES = ("debug", "release")
-LEGACY_BUILD_DIR_RE = re.compile(r"^.+-[0-9a-f]{16}$")
 HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 META_DIR_NAME = ".stravia-seed-meta"
 CURRENT_SYMLINK_NAME = "current.ro"
@@ -60,65 +58,22 @@ CHECKSUM_SPECS: dict[str, dict[str, object]] = {
     "prepare-crates": {
         "required_target": ("patch", "dir"),
         "staged_cleanup": "patch",
-        "state_stamp": "prepare-crates.ok",
-        "globs": (
-            "Cargo.toml",
-            "Cargo.lock",
-            "Taskfile.yml",
-            "patches/*+*.patch",
-        ),
+        "globs": ("patches/*+*.patch",),
     },
     "build-vendors": {
         "required_target": ("vendor-plugins/manifest.json", "file"),
         "staged_cleanup": "vendor-plugins",
         "globs": (
-            "Cargo.toml",
-            "Cargo.lock",
             "rust-toolchain.toml",
-            "patches/*+*.patch",
-            "backend/crates/stravia-vendor-base/Cargo.toml",
-            "backend/crates/stravia-vendor-base/build.rs",
-            "backend/crates/stravia-vendor-base/src/**/*.rs",
-            "backend/crates/stravia-vendor-base/src/assets/**/*.svg",
+            ".cargo/config.toml",
             "frontend/stravia-webui/src/assets/icons/*.svg",
-            "backend/crates/stravia-vendor-base/messages/*.json",
             "backend/crates/stravia-core/assets/providers.stravia.json",
-            "backend/crates/stravia-vendor-common/Cargo.toml",
-            "backend/crates/stravia-vendor-common/src/**/*.rs",
-            "backend/crates/stravia-vendor-sdk/Cargo.toml",
-            "backend/crates/stravia-vendor-sdk/src/**/*.rs",
-            "backend/crates/stravia-vendor-sdk/build-support/**/*.rs",
-            "backend/crates/stravia-vendor-sdk/wit/**/*.wit",
-            "backend/vendor-plugins.toml",
             "backend/crates/stravia-devtools/src/bin/build_vendors.rs",
-            "backend/crates/stravia-protocol-contract/Cargo.toml",
-            "backend/crates/stravia-protocol-contract/src/**/*.rs",
         ),
     },
     "build-vendors-all": {
         "required_target": ("vendor-plugins-all/manifest.json", "file"),
         "staged_cleanup": "vendor-plugins-all",
-        "globs": (
-            "Cargo.toml",
-            "Cargo.lock",
-            "rust-toolchain.toml",
-            "patches/*+*.patch",
-            ".cargo/config.toml",
-            "backend/vendor-plugins.toml",
-            "backend/crates/stravia-devtools/src/bin/build_vendors.rs",
-            "backend/crates/stravia-vendor-*/Cargo.toml",
-            "backend/crates/stravia-vendor-*/build.rs",
-            "backend/crates/stravia-vendor-*/src/**/*.rs",
-            "backend/crates/stravia-vendor-*/src/assets/**/*.svg",
-            "backend/crates/stravia-vendor-*/egress-shape*.json",
-            "backend/crates/stravia-vendor-*/messages/*.json",
-            "frontend/stravia-webui/src/assets/icons/*.svg",
-            "backend/crates/stravia-vendor-sdk/build-support/**/*.rs",
-            "backend/crates/stravia-vendor-sdk/wit/**/*.wit",
-            "backend/crates/stravia-protocol-contract/Cargo.toml",
-            "backend/crates/stravia-protocol-contract/src/**/*.rs",
-            "backend/crates/stravia-core/assets/providers.stravia.json",
-        ),
     },
 }
 
@@ -307,7 +262,7 @@ def load_workspace_crate_names(repo_root: Path) -> set[str]:
     """从工作区 Cargo.toml 解析所有成员 crate 名称；不可解析时返回空集（仍叠加 stravia* 规则）。"""
     names: set[str] = set()
     cargo_toml = repo_root / "Cargo.toml"
-    if tomllib is None or not cargo_toml.is_file():
+    if not cargo_toml.is_file():
         return names
     try:
         workspace = tomllib.loads(cargo_toml.read_text()).get("workspace", {})
@@ -337,16 +292,6 @@ def _has_cargo_1_100_hash_children(crate_dir: Path) -> bool:
     return False
 
 
-def is_excluded_build_entry(entry: os.DirEntry[str], workspace_crates: set[str]) -> bool:
-    name = entry.name
-    if name in workspace_crates or name.startswith("stravia"):
-        return True
-    # 排除 Cargo 1.99.1 遗留的扁平 `<crate>-<16hex>` 构建脚本目录，同时避免误伤正常 crate。
-    if LEGACY_BUILD_DIR_RE.match(name) and not _has_cargo_1_100_hash_children(Path(entry.path)):
-        return True
-    return False
-
-
 def collect_filtered_build_crates(build_dir: Path, workspace_crates: set[str]) -> list[Path]:
     if not build_dir.is_dir():
         return []
@@ -355,9 +300,10 @@ def collect_filtered_build_crates(build_dir: Path, workspace_crates: set[str]) -
         for entry in it:
             if not entry.is_dir(follow_symlinks=False):
                 continue
-            if is_excluded_build_entry(entry, workspace_crates):
+            if entry.name.startswith("stravia") and entry.name not in workspace_crates:
                 continue
-            crates.append(Path(entry.path))
+            if entry.name != "incremental" and _has_cargo_1_100_hash_children(Path(entry.path)):
+                crates.append(Path(entry.path))
     crates.sort(key=lambda p: p.name)
     return crates
 
@@ -374,10 +320,13 @@ def copy_filtered_target(
     profiles: Iterable[str] = DEFAULT_PROFILES,
     max_workers: int | None = None,
 ) -> dict[str, int]:
-    """按白名单并行 reflink 拷贝干净的 Cargo target 缓存（排除 incremental / stravia* / 1.99.1 废弃目录）。"""
+    """只保留 v2 构建单元；工作区仅收集库和配套指纹，不带测试二进制。"""
     cp_bin = find_coreutils_bin("cp")
     dest_target.mkdir(parents=True, exist_ok=True)
     reflink_mode = _cp_reflink_mode(source_target, dest_target)
+    profiles = tuple(profiles)
+    if any(not re.fullmatch(r"[a-zA-Z0-9_-]+", name) for name in profiles):
+        raise ValueError("Invalid Cargo profile name")
     workspace_crates = load_workspace_crate_names(source_repo_root)
 
     tasks: list[tuple[list[Path], Path, bool]] = []
@@ -390,8 +339,7 @@ def copy_filtered_target(
             tasks.append(([src], dest_target / top_name, False))
             stats["top_dirs"] += 1
 
-    # 2. 按 crate 拆分并并行 reflink `<profile>/build/` 中的活跃第三方依赖；
-    #    明确跳过 `incremental`、`deps`、`.fingerprint`、`bench-phase-a`、`e2e`、`stravia*` 与废弃 1.99.1 目录。
+    # 2. Cargo 1.100 的 incremental 与 build 同级，不复制整个 profile。
     worker_count = max_workers or min(8, max(2, os.cpu_count() or 4))
     for profile in profiles:
         src_build = source_target / profile / "build"
@@ -402,6 +350,28 @@ def copy_filtered_target(
         dst_build.mkdir(parents=True, exist_ok=True)
         stats["build_crates"] += len(crates)
 
+        for crate in crates:
+            if crate.name not in workspace_crates:
+                continue
+            for unit in crate.iterdir():
+                if not HEX16_RE.fullmatch(unit.name) or unit.is_symlink() or not unit.is_dir():
+                    continue
+                out = unit / "out"
+                fingerprint = unit / "fingerprint"
+                if out.is_symlink() or fingerprint.is_symlink():
+                    continue
+                # 带 build.rs 的库还需要脚本及 OUT_DIR，否则 Cargo 会重新生成输入。
+                if not (
+                    any(out.glob("lib*.rlib"))
+                    or any(out.glob("lib*.rmeta"))
+                    or any(fingerprint.glob("*build-script-*.json"))
+                ):
+                    continue
+                dst = dst_build / crate.name / unit.name
+                dst.mkdir(parents=True, exist_ok=True)
+                parts = [p for p in unit.iterdir() if p.name in {"out", "run", "fingerprint"}]
+                tasks.append((parts, dst, True))
+        crates = [crate for crate in crates if crate.name not in workspace_crates]
         # 轮询分片平衡大/小 crate，同时控制单次 cp 参数量。
         chunk_count = min(max(worker_count * 2, 1), len(crates))
         buckets: list[list[Path]] = [[] for _ in range(chunk_count)]
@@ -447,17 +417,116 @@ def copy_filtered_target(
     elif tasks:
         _run_copy(tasks[0])
 
+    # 只在未发布的副本内过滤；不递归修改 build.rs 生成的任意 OUT_DIR 内容。
+    for profile in profiles:
+        build = dest_target / profile / "build"
+        for pattern in ("*/incremental", "*/*/incremental"):
+            for path in build.glob(pattern):
+                if path.is_dir() and path.resolve() == path.absolute():
+                    shutil.rmtree(path)
     return stats
 
 
+def _vendor_inputs(root: Path, all_plugins: bool, manifest: dict, packages: list[dict]):
+    """Seed 目标尚无 target/patch，不能运行 cargo metadata；沿 lock 已解析的边取保守闭包。"""
+    plugins = tomllib.loads((root / "backend/vendor-plugins.toml").read_text(encoding="utf-8"))[
+        "plugins"
+    ]
+    selected = [p for p in plugins if all_plugins or p.get("bundled")]
+    workspace = manifest["workspace"]
+    definitions = workspace.get("dependencies", {})
+    patterns = list(CHECKSUM_SPECS["build-vendors"]["globs"])
+    # Cargo.lock 的同名多版本依赖以 `name version` 区分；保留同版本不同源的所有候选。
+    index: dict[str, list[dict]] = {}
+    for pkg in packages:
+        name = pkg["name"]
+        index.setdefault(name, []).append(pkg)
+        index.setdefault(f"{name} {pkg['version']}", []).append(pkg)
+    pending = [p["package"] for p in selected]
+    subset = {}
+    inherited = {}
+    while pending:
+        key = pending.pop().split(" (", 1)[0]
+        if key in subset:
+            continue
+        subset[key] = []
+        for pkg in index.get(key, []):
+            name = pkg["name"]
+            edges = pkg.get("dependencies", [])
+            member = f"backend/crates/{name}"
+            if member in workspace["members"]:
+                local = tomllib.loads((root / member / "Cargo.toml").read_text(encoding="utf-8"))
+                local.pop("dev-dependencies", None)
+                targets = local.get("target", {})
+                targets.pop('cfg(not(target_arch = "wasm32"))', None)
+                direct = set()
+                for section in [local, *targets.values()]:
+                    for kind in ("dependencies", "build-dependencies"):
+                        for alias, spec in section.get(kind, {}).items():
+                            if isinstance(spec, dict) and spec.get("workspace"):
+                                spec = inherited[alias] = definitions[alias]
+                            direct.add(
+                                spec.get("package", alias) if isinstance(spec, dict) else alias
+                            )
+                edges = [edge for edge in edges if edge.split()[0] in direct]
+                pkg = dict(pkg, dependencies=edges, manifest=local)
+                patterns.extend(
+                    f"{member}/{part}"
+                    for part in (
+                        "src/**/*",
+                        "build.rs",
+                        "build-support/**/*",
+                        "wit/**/*",
+                        "messages/*.json",
+                        "egress-shape*.json",
+                    )
+                )
+            if name in manifest.get("patch", {}).get("crates-io", {}):
+                patterns.append(f"patches/{name}+*.patch")
+            subset[key].append(pkg)
+            pending.extend(edges)
+    names = {key.split()[0] for key in subset}
+    profiles = {}
+    for profile in ("release", "wasm-release"):
+        settings = manifest.get("profile", {}).get(profile, {}).copy()
+        overrides = settings.pop("package", {})
+        settings["package"] = {
+            k: v for k, v in overrides.items() if k == "*" or k.split("@")[0] in names
+        }
+        profiles[profile] = settings
+    return patterns, [
+        selected,
+        workspace.get("package"),
+        workspace.get("resolver"),
+        inherited,
+        profiles,
+        subset,
+    ]
+
+
 def compute_task_inputs_sha256(repo_root: Path, task_name: str) -> str | None:
-    """计算指定 Taskfile 任务输入集合的确定性 SHA-256 指纹。"""
-    spec = CHECKSUM_SPECS.get(task_name)
-    if not spec:
+    """Task 与 Seed 使用同一输入集合，不依赖工作树路径及 checkout 时间。"""
+    if task_name not in CHECKSUM_SPECS:
         return None
+    manifest = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+    packages = tomllib.loads((repo_root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+    if task_name == "prepare-crates":
+        patterns = CHECKSUM_SPECS[task_name]["globs"]
+        crates = manifest["workspace"]["metadata"]["patch"]["crates"]
+        names = {crate.split("@")[0] for crate in crates}
+        patches = manifest.get("patch", {}).get("crates-io", {})
+        inputs = [
+            crates,
+            {name: patches.get(name) for name in names},
+            [p for p in packages if p["name"] in names and "source" not in p],
+        ]
+    else:
+        patterns, inputs = _vendor_inputs(
+            repo_root, task_name == "build-vendors-all", manifest, packages
+        )
     matched: set[str] = set()
     root_str = str(repo_root)
-    for pattern in spec["globs"]:  # type: ignore[index]
+    for pattern in patterns:
         full_pattern = os.path.join(root_str, pattern)
         for hit in glob.iglob(full_pattern, recursive=True):
             if os.path.isfile(hit):
@@ -465,7 +534,7 @@ def compute_task_inputs_sha256(repo_root: Path, task_name: str) -> str | None:
     if not matched:
         return None
 
-    digest = hashlib.sha256()
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
     for rel in sorted(matched):
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
@@ -474,6 +543,44 @@ def compute_task_inputs_sha256(repo_root: Path, task_name: str) -> str | None:
                 digest.update(chunk)
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _patch_outputs(root: Path):
+    for patch in (root / "patches").glob("*+*.patch"):
+        yield patch, root / "target/patch" / patch.stem.replace("+", "-", 1)
+
+
+def cmd_run_task(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    name = args.task
+    checksum = root / ".task/checksum" / name
+    digest = compute_task_inputs_sha256(root, name)
+    outputs = list(_patch_outputs(root)) if name == "prepare-crates" else []
+    if not digest:
+        raise SystemExit(f"Missing inputs for {name}")
+    if (
+        checksum.is_file()
+        and checksum.read_bytes() == digest.encode()
+        and _target_artifact_present(root / "target", name)
+        and all((path / "Cargo.toml").is_file() for _, path in outputs)
+    ):
+        return 0
+    checksum.unlink(missing_ok=True)
+    subprocess.run(args.cmd, check=True)
+    for patch, directory in outputs:
+        # patch-crate --force 会重新解压全部包；只有对应补丁变化才推进源文件时间。
+        if directory.is_symlink() or not (directory / "Cargo.toml").is_file():
+            raise SystemExit(f"Invalid patch output: {directory}")
+        stamp = patch.stat().st_mtime_ns
+        for path in directory.rglob("*"):
+            if not path.is_symlink() and path.is_file() and ".git" not in path.parts:
+                os.utime(path, ns=(stamp, stamp))
+    checksum.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=checksum.parent) as tmp:
+        staged = Path(tmp) / name
+        staged.write_bytes(digest.encode())
+        staged.replace(checksum)
+    return 0
 
 
 def _target_artifact_present(target_dir: Path, task_name: str) -> bool:
@@ -533,7 +640,7 @@ def prepare_staged_target_and_checksum_plan(
 
     - 指纹匹配：保留 staged 对应产物，并将源 checksum 预读入内存（待 publish 成功后写入）；
     - 指纹不匹配（或源缺失指纹）：发布前直接移除 staged 内的过期 patch/vendor-plugins*，
-      并标记发布成功后清理 dest_root/.task/checksum/<task>（及 prepare-crates.ok）。
+      并标记发布成功后清理 dest_root/.task/checksum/<task>。
     """
     to_restore: dict[str, tuple[bytes, int, int]] = {}
     to_invalidate: list[str] = []
@@ -566,7 +673,6 @@ def prepare_staged_target_and_checksum_plan(
 
 def apply_checksum_plan(
     dest_root: Path,
-    state_dir: Path,
     to_restore: dict[str, tuple[bytes, int, int]],
     to_invalidate: list[str],
 ) -> None:
@@ -578,14 +684,6 @@ def apply_checksum_plan(
                 dst_checksum.unlink()
             except FileNotFoundError:
                 pass
-        stamp_name = CHECKSUM_SPECS[task_name].get("state_stamp")
-        if isinstance(stamp_name, str):
-            stamp_path = state_dir / stamp_name
-            if os.path.lexists(stamp_path):
-                try:
-                    stamp_path.unlink()
-                except FileNotFoundError:
-                    pass
 
     for task_name, (content, atime_ns, mtime_ns) in to_restore.items():
         dst_checksum = dest_root / ".task/checksum" / task_name
@@ -986,7 +1084,6 @@ def init_target(
     dest_root: Path,
     *,
     main_root: Path | None,
-    state_dir: Path,
     seed_dir: Path,
     bcachefs_bin: str | None,
 ) -> str:
@@ -1035,7 +1132,7 @@ def init_target(
                             # 冲突未发布：保留 staged 在 tracked，退出时 O(1) 删除子卷，且不触碰目标 checksum。
                             return "skipped-race"
                         tracked.remove(staged)
-                        apply_checksum_plan(dest_root, state_dir, to_restore, to_invalidate)
+                        apply_checksum_plan(dest_root, to_restore, to_invalidate)
                         return "ro-seed-snapshot"
         finally:
             if lock_fh is not None:
@@ -1044,7 +1141,7 @@ def init_target(
                 finally:
                     lock_fh.close()
 
-    # 优先级 2：回退到主仓 target 的精简并发 crate 级 reflink（同样排除 incremental / stravia* / 1.99.1 废弃目录）。
+    # 优先级 2：回退到与只读 Seed 相同的库级过滤。
     if main_root is None:
         return "no-source"
     source_target = main_root / "target"
@@ -1072,7 +1169,7 @@ def init_target(
         )
         if not _atomic_publish(staged, destination):
             return "skipped-race"
-    apply_checksum_plan(dest_root, state_dir, to_restore, to_invalidate)
+    apply_checksum_plan(dest_root, to_restore, to_invalidate)
     return "slim-reflink"
 
 
@@ -1093,7 +1190,6 @@ def cmd_init_worktree(args: argparse.Namespace) -> int:
         mode = init_target(
             dest_root,
             main_root=main_root,
-            state_dir=state_dir,
             seed_dir=seed_dir,
             bcachefs_bin=bcachefs_bin,
         )
@@ -1121,11 +1217,71 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_clean_incremental(args: argparse.Namespace) -> int:
+    """只删除归档副本中完整的 incremental 目录，拒绝 Git 检出和软链。"""
+    if os.name != "posix" or not shutil.rmtree.avoids_symlink_attacks:
+        raise SystemExit("Requires POSIX Cargo locks and symlink-safe rmtree")
+    if args.days < 1 or args.min_mib < 0:
+        raise SystemExit("Expected --days >= 1 and --min-mib >= 0")
+    root = Path(args.archive_root or ".").resolve(strict=True)
+    if args.apply and (
+        not args.archive_root
+        or any(os.path.lexists(parent / ".git") for parent in (root, *root.parents))
+    ):
+        raise SystemExit("--apply requires --archive-root outside any Git checkout")
+    target = root / "target"
+    cutoff = time.time() - args.days * 86400
+    for profile in DEFAULT_PROFILES:
+        cache = target / profile / "incremental"
+        if cache.resolve() != cache or cache.is_mount():
+            raise SystemExit(f"Refusing symlink or mount: {cache}")
+        if not cache.is_dir():
+            continue
+        with check_cargo_target_idle(target, profiles=[profile], force=False):
+            latest = cache.stat().st_mtime
+            size = 0
+            for base, dirs, files in os.walk(cache, onerror=_raise_walk_error):
+                for name in dirs + files:
+                    path = Path(base) / name
+                    if path.is_symlink() or (path.is_dir() and path.is_mount()):
+                        raise SystemExit(f"Refusing symlink or mount: {path}")
+                    stat = path.stat()
+                    latest = max(latest, stat.st_mtime)
+                    size += stat.st_size
+            if latest <= cutoff and size >= args.min_mib * 1024**2:
+                print(f"{'remove' if args.apply else 'dry-run'} {cache} ({size} bytes)")
+                if args.apply:
+                    shutil.rmtree(cache)
+    return 0
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Manage StraviaPlatform bcachefs read-only golden Cargo cache seeds."
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    clean = sub.add_parser(
+        "clean-incremental", help="Preview idle target/{debug,release}/incremental directories."
+    )
+    clean.add_argument(
+        "--archive-root", help="Closed archive containing target/, outside Git for --apply"
+    )
+    clean.add_argument("--days", type=int, default=14, help="Minimum idle days (default 14)")
+    clean.add_argument("--min-mib", type=int, default=0, help="Minimum size per profile in MiB")
+    mode = clean.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview only (default)")
+    mode.add_argument("--apply", action="store_true", help="Delete matching archived caches")
+    clean.set_defaults(func=cmd_clean_incremental)
+
+    p_task = sub.add_parser("run-task", help="Run a Cargo preparation task on cache miss.")
+    p_task.add_argument("task", choices=CHECKSUM_SPECS)
+    p_task.add_argument("cmd", nargs=argparse.REMAINDER)
+    p_task.set_defaults(func=cmd_run_task)
 
     p_refresh = sub.add_parser(
         "refresh-seed", help="Build and atomically publish a clean RO seed subvolume."

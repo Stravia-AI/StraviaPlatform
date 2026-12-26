@@ -297,13 +297,14 @@ codegen-units = 16
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
-split-debuginfo = "unpacked"
+# 沿用平台默认值：Linux off，macOS unpacked，MSVC 保留 PDB。
 incremental = true
 
 # 工作区 build.rs 保持不优化；第三方 proc-macro 因 package."*" 优先级高于 build-override，
 # 需在下方按 crate 显式覆盖，避免无法被 sccache 缓存的 proc-macro 在每次 CI 中以 -O3 重编。
 [profile.dev.build-override]
 opt-level = 0
+debug = 0
 
 [profile.dev.package."*"]
 opt-level = 1
@@ -317,10 +318,11 @@ debug = 0
 # 保证本地开发与测试运行速度；其余外部依赖维持 opt-level = 1 缩短冷编关键路径。
 [profile.dev.package.argon2]
 opt-level = 3
+# package 覆盖优先于 build-override；两个 AWS-LC 包都带构建脚本，避免连带以 -O3 编译。
 [profile.dev.package.aws-lc-rs]
-opt-level = 3
+opt-level = 2
 [profile.dev.package.aws-lc-sys]
-opt-level = 3
+opt-level = 2
 [profile.dev.package.blake2]
 opt-level = 3
 [profile.dev.package."sha2@0.11"]
@@ -413,17 +415,9 @@ opt-level = 0
 [profile.dev.package.zerovec-derive]
 opt-level = 0
 
-# Cargo 是否复用运行期产物会影响 bindgen 依赖的默认 debuginfo；
-# 固定这两个包，避免仅切换 workspace 成员就让原生 TLS 构建失效。
-[profile.dev.package."bitflags@2"]
-debug = true
-
 [patch.crates-io]
 rustls = { path = "target/patch/rustls-0.23.48" }
 rama-http-core = { path = "target/patch/rama-http-core-0.4.0" }
 rama-http-types = { path = "target/patch/rama-http-types-0.4.0" }
 TinyUFO = { path = "target/patch/TinyUFO-0.9.1" }
 tauri-plugin-updater = { path = "target/patch/tauri-plugin-updater-2.14.1" }
-
-[profile.dev.package.glob]
-debug = true

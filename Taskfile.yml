@@ -19,23 +19,18 @@ tasks:
     desc: Prepare patched Cargo dependencies before resolving the workspace.
     deps: [install:patch-crate]
     run: once
-    sources:
-      - Cargo.toml
-      - Cargo.lock
-      - Taskfile.yml
-      - patches/*+*.patch
-    generates:
-      - target/patch/rustls-0.23.48/Cargo.toml
-      - target/patch/rama-http-core-0.4.0/Cargo.toml
-      - target/patch/rama-http-types-0.4.0/Cargo.toml
-      - target/patch/TinyUFO-0.9.1/Cargo.toml
-      - target/patch/tauri-plugin-updater-2.14.1/Cargo.toml
+    # Task 与 Seed 共用内容指纹，不让 Task 再对完整锁文件做第二次判定。
     cmds:
       # 直接调用 Task 或从其他进程进入 devenv 时，也不能让补丁仓库继承宿主仓库的定位信息。
       - |
         local_vars=$(git rev-parse --local-env-vars) || exit $?
         unset $local_vars || exit $?
-        cargo patch-crate --force
+        python3 nix/devenv-cache-seed.py run-task prepare-crates -- cargo patch-crate --force
+
+  cache:incremental:
+    desc: Preview idle incremental caches; --apply only for a closed, archived checkout.
+    cmds:
+      - python3 nix/devenv-cache-seed.py clean-incremental {{.CLI_ARGS}}
 
   cache:refresh-seed:
     desc: Refresh the read-only bcachefs golden Cargo target seed for O(1) worktree prewarming.
@@ -63,60 +58,14 @@ tasks:
   build:vendors:
     desc: Build the bundled Stravia Base Providers Wasm component.
     deps: [prepare:crates]
-    sources:
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - patches/*+*.patch
-      - backend/crates/stravia-vendor-base/Cargo.toml
-      - backend/crates/stravia-vendor-base/build.rs
-      - backend/crates/stravia-vendor-base/src/**/*.rs
-      - backend/crates/stravia-vendor-base/src/assets/**/*.svg
-      - frontend/stravia-webui/src/assets/icons/*.svg
-      - backend/crates/stravia-vendor-base/messages/*.json
-      - backend/crates/stravia-core/assets/providers.stravia.json
-      - backend/crates/stravia-vendor-common/Cargo.toml
-      - backend/crates/stravia-vendor-common/src/**/*.rs
-      - backend/crates/stravia-vendor-sdk/Cargo.toml
-      - backend/crates/stravia-vendor-sdk/src/**/*.rs
-      - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
-      - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/vendor-plugins.toml
-      - backend/crates/stravia-devtools/src/bin/build_vendors.rs
-      - backend/crates/stravia-protocol-contract/Cargo.toml
-      - backend/crates/stravia-protocol-contract/src/**/*.rs
-    generates:
-      - target/vendor-plugins/manifest.json
     cmds:
-      - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors
+      - python3 nix/devenv-cache-seed.py run-task build-vendors -- cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors
 
   build:vendors:all:
     desc: Build standalone Wasm plugins for release assets and explicit integration tests.
     deps: [build:vendors]
-    sources:
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - patches/*+*.patch
-      - .cargo/config.toml
-      - backend/vendor-plugins.toml
-      - backend/crates/stravia-devtools/src/bin/build_vendors.rs
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/Cargo.toml
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/build.rs
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free,common,sdk}/src/**/*.rs
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/src/assets/**/*.svg
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/egress-shape*.json
-      - frontend/stravia-webui/src/assets/icons/*.svg
-      - backend/crates/stravia-vendor-{base,codex,claudecode,antigravity,grok,kiro,devin,command-code,opencode-free}/messages/*.json
-      - backend/crates/stravia-vendor-sdk/build-support/**/*.rs
-      - backend/crates/stravia-vendor-sdk/wit/**/*.wit
-      - backend/crates/stravia-protocol-contract/Cargo.toml
-      - backend/crates/stravia-protocol-contract/src/**/*.rs
-      - backend/crates/stravia-core/assets/providers.stravia.json
-    generates:
-      - target/vendor-plugins-all/manifest.json
     cmds:
-      - cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- --all
+      - python3 nix/devenv-cache-seed.py run-task build-vendors-all -- cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- --all
 
   build:vendor-fixtures:
     desc: Build real Wasm components for Gateway lifecycle and capability regressions.
@@ -357,9 +306,7 @@ tasks:
   check:clippy:
     desc: Run the workspace Clippy check with the bundled vendor prepared.
     deps: [build:vendors]
-    # 避免与并行的 dev/test 争用构建锁；显式指定的缓存目录优先。
-    env:
-      CARGO_TARGET_DIR: '{{.CARGO_TARGET_DIR | default (joinPath .ROOT_DIR "target" "clippy")}}'
+    # 默认复用 Seed；需要并行隔离时由调用方显式指定 CARGO_TARGET_DIR。
     cmds:
       - &workspace_clippy cargo clippy --locked --workspace --exclude stravia-vendor-capability-contract-fixture --exclude stravia-vendor-lifecycle-contract-fixture --exclude stravia-vendor-management-contract-fixture --exclude stravia-vendor-manual-contract-fixture --exclude stravia-vendor-net-1-0-compat-fixture --exclude stravia-vendor-state-contract-fixture --all-targets -- -D warnings
 

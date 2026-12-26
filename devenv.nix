@@ -320,44 +320,8 @@ EOF
       export STRAVIA_PORT
       unset _stravia_port_file _stravia_need_init
 
-      _stravia_patch_stamp="$DEVENV_STATE/prepare-crates.ok"
-      _stravia_need_prepare=0
-      if [ ! -f "$_stravia_patch_stamp" ]; then
-        _stravia_need_prepare=1
-      else
-        for _stravia_input in "$DEVENV_ROOT/Cargo.toml" "$DEVENV_ROOT/Cargo.lock" "$DEVENV_ROOT/Taskfile.yml"; do
-          if [ -e "$_stravia_input" ] && [ "$_stravia_input" -nt "$_stravia_patch_stamp" ]; then
-            _stravia_need_prepare=1
-            break
-          fi
-        done
-      fi
-      if [ "$_stravia_need_prepare" -eq 0 ]; then
-        _stravia_patch_found=0
-        for _stravia_patch in "$DEVENV_ROOT"/patches/*+*.patch; do
-          [ -e "$_stravia_patch" ] || break
-          _stravia_patch_found=1
-          if [ "$_stravia_patch" -nt "$_stravia_patch_stamp" ]; then
-            _stravia_need_prepare=1
-            break
-          fi
-          _stravia_crate="''${_stravia_patch##*/}"
-          _stravia_crate="''${_stravia_crate%.patch}"
-          _stravia_crate="''${_stravia_crate/+/-}"
-          if [ ! -s "$DEVENV_ROOT/target/patch/$_stravia_crate/Cargo.toml" ]; then
-            _stravia_need_prepare=1
-            break
-          fi
-        done
-        if [ "$_stravia_patch_found" -eq 0 ]; then
-          _stravia_need_prepare=1
-        fi
-      fi
-      if [ "$_stravia_need_prepare" -eq 1 ]; then
-        (cd "$DEVENV_ROOT" && task prepare:crates) || exit $?
-        mkdir -p "$DEVENV_STATE" && touch "$_stravia_patch_stamp"
-      fi
-      unset _stravia_patch_stamp _stravia_need_prepare _stravia_input _stravia_patch _stravia_patch_found _stravia_crate
+      # Task 与 Seed 共用内容指纹；不能只用输入 mtime 判定（例如切换分支或还原缓存）。
+      (cd "$DEVENV_ROOT" && task prepare:crates) || exit $?
     '' + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       # 未安装到系统目录的 GTK schema 仍须能被桌面进程找到。
       export XDG_DATA_DIRS="${lib.makeSearchPath "share/gsettings-schemas/${pkgs.gtk3.name}" [ pkgs.gtk3 ]}:${lib.makeSearchPath "share/gsettings-schemas/${pkgs.gsettings-desktop-schemas.name}" [ pkgs.gsettings-desktop-schemas ]}:''${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"

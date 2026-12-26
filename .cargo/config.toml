@@ -3,6 +3,8 @@
 rustc-wrapper = ""
 
 [env]
+# 与 devenv 的 Nix 默认时间戳一致；显式发布环境仍可覆盖。
+SOURCE_DATE_EPOCH = "315532800"
 # 未使用 SQLite 全局内存统计及 heap limit；避免独立数据库的分配争用同一把统计锁。
 LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0"
 
