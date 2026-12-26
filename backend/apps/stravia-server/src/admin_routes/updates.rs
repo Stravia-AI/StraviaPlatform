@@ -113,13 +113,14 @@ async fn status(gw: &Gateway, write: bool) -> axum::response::Response {
         if let Some(offer) = data["available_update"].as_object_mut() {
             for field in ["release_url", "manifest_url"] {
                 if let Some(serde_json::Value::String(url)) = offer.get_mut(field) {
-                    web_output::text(url, |s| s.to_owned());
+                    web_output::project_url(url);
                 }
             }
             if offer.get("download_error").is_some_and(|v| !v.is_null()) {
                 offer.insert("download_error".into(), json!("Download unavailable."));
             }
         }
+        web_output::scrub_public(&mut data);
         Ok::<_, anyhow::Error>(Json(json!({"data":data})).into_response())
     }
     .await;
@@ -150,7 +151,18 @@ async fn get_update_notes(
         .get_update_release_notes(query.version.as_deref())
         .await
     {
-        Ok(notes) => Json(serde_json::json!({ "data": notes })).into_response(),
+        Ok(notes) => {
+            let mut data = json!(notes);
+            if let Some(entries) = data["entries"].as_array_mut() {
+                for entry in entries {
+                    if let Some(serde_json::Value::String(url)) = entry.get_mut("release_url") {
+                        web_output::project_url(url);
+                    }
+                }
+            }
+            web_output::scrub_public(&mut data);
+            Json(json!({"data":data})).into_response()
+        }
         Err(error) => {
             let status = match error.code {
                 "UPDATE_VERSION_INVALID" => StatusCode::BAD_REQUEST,

@@ -79,8 +79,6 @@ pub(super) fn report_secret(key: &str) -> bool {
 fn sensitive(text: &str, report: bool) -> bool {
     let bytes = text.as_bytes();
     let mut authority = false;
-    let mut query = false;
-    let mut target_query = false;
     for (i, b) in bytes.iter().copied().enumerate() {
         if report {
             match b {
@@ -88,6 +86,10 @@ fn sensitive(text: &str, report: bool) -> bool {
                 b'/' => {
                     // 只检查连续斜杠的起点；词内命名空间允许 Unicode 和双斜杠。
                     if bytes.get(i.wrapping_sub(1)) != Some(&b'/')
+                        && !(bytes
+                            .get(i.wrapping_sub(1))
+                            .is_some_and(u8::is_ascii_whitespace)
+                            && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace))
                         && text[..i]
                             .chars()
                             .next_back()
@@ -117,19 +119,7 @@ fn sensitive(text: &str, report: bool) -> bool {
             b':' => authority = true,
             b'@' if authority => return true,
             b'/' | b'\\' => authority = false,
-            // 单遍等待查询正文，跳过纯尾标点和 Markdown 强调符。
-            b'?' => {
-                query = true;
-                target_query |= i > 0
-                    && (bytes[i - 1].is_ascii_alphanumeric() || b"-._~/".contains(&bytes[i - 1]));
-            }
-            b if target_query && (b.is_ascii_alphanumeric() || !b.is_ascii()) => return true,
-            b'=' if query => return true,
-            b if b.is_ascii_whitespace() => {
-                authority = false;
-                query = false;
-                target_query = false;
-            }
+            b if b.is_ascii_whitespace() => authority = false,
             _ => {}
         }
     }
@@ -152,6 +142,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(|v| scrub(v, redact_url)),
         Value::Object(fields) => {
+            fields.retain(|key, _| !credential_text::sensitive(key));
             for (key, v) in fields {
                 if v.is_null() {
                     continue;
@@ -172,12 +163,25 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
                     "error" | "authorization" | "password" | "api_key" | "token"
                     | "access_token" | "refresh_token" | "secret" | "credential"
                     | "credentials" => *v = Value::String("[redacted]".into()),
+                    _ if credential_text::secret_name(key)
+                        || matches!(
+                            key.as_str(),
+                            "key"
+                                | "headers"
+                                | "callback_url"
+                                | "authorization_code"
+                                | "vendor_options"
+                                | "proxy_url"
+                        ) =>
+                    {
+                        *v = Value::String("[redacted]".into())
+                    }
                     _ => scrub(v, redact_url),
                 }
             }
         }
         Value::String(text) => {
-            if sensitive(text, false) {
+            if sensitive(text, false) || credential_text::sensitive(text) {
                 *text = "[redacted]".into();
             } else {
                 links::scrub(text, redact_url);
@@ -270,6 +274,9 @@ mod tests {
             assert_eq!(label, "[redacted]");
         }
         for input in [
+            "OpenAI / Prod",
+            "Team A / Staging",
+            "Worker (GPU / 0)",
             "org/model#v1",
             "org//model#v1",
             "组织//model#v1",
@@ -291,9 +298,6 @@ mod tests {
             "Bearer private",
             "token=private",
             "repo?sig=private",
-            "repo?opaque",
-            "repo?*opaque",
-            "[link](repo?opaque)",
             "__Bearer private__",
             "__token=private__",
             "usr:private@host/repo",
@@ -318,9 +322,19 @@ mod tests {
             scrub(&mut data, |_| "[redacted]".into());
             assert_eq!(data["description"], "[redacted]", "{sample}");
         }
+        let mut link = serde_json::json!("[link](repo?opaque)");
+        scrub(&mut link, str::to_owned);
+        assert_eq!(link, "[link](repo?[redacted])");
+        let mut docs = serde_json::json!("See https://docs.example.com/setup?lang=en for help");
+        scrub(&mut docs, |_| "//[redacted]".into());
+        assert!(docs.as_str().unwrap().starts_with("See "));
+        assert!(docs.as_str().unwrap().ends_with(" for help"));
         assert!(valid_id("ghp_tools") && valid_id("fixture.lifecycle"));
         for sample in [
             "Basic Models",
+            "(?:foo)",
+            "a?b:c",
+            "支持吗?支持",
             "Why?",
             "Really?",
             "Really?!",

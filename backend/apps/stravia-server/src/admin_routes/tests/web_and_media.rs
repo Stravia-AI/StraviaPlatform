@@ -242,6 +242,86 @@ async fn web_provider_kinds_and_factory_availability_http_flow() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn audio_prompt_survives_save_reload_and_resubmit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = create_unprotected_router(
+        Gateway::new(GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        })
+        .await?,
+    );
+    let prompt = "Use basic punctuation, retain key details and ignore error chimes. See https://docs.example.test/terms";
+    let mut draft = serde_json::json!({"enabled":false,"default_prompt":prompt});
+    for language in ["en", "zh"] {
+        let read = app
+            .clone()
+            .oneshot(Request::get("/api/v1/media-understanding").body(Body::empty())?)
+            .await?;
+        assert_eq!(read.status(), StatusCode::OK);
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&to_bytes(read.into_body(), usize::MAX).await?)?;
+        let audio = &snapshot["data"]["audio"];
+        if language == "zh" {
+            assert_eq!(audio["default_prompt"], prompt);
+            draft["default_prompt"] = audio["default_prompt"].clone();
+        }
+        draft["revision"] = audio["revision"].clone();
+        draft["default_language"] = language.into();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put("/api/v1/media-understanding/audio")
+                    .header("content-type", "application/json")
+                    .body(Body::from(draft.to_string()))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        assert_eq!(saved["data"]["audio"]["default_prompt"], prompt);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_proxy_can_round_trip_with_credentials() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = create_unprotected_router(
+        Gateway::new(GatewayConfig {
+            data_dir: directory.path().to_owned(),
+            ..Default::default()
+        })
+        .await?,
+    );
+    let mut revision = 0;
+    // Core 禁止代理路径；双斜杠仅在公开 URL 投影边界测试。
+    let public = "http://127.0.0.1:8888/";
+    for (url, keep) in [
+        ("http://test:placeholder@127.0.0.1:8888", false),
+        (public, true),
+    ] {
+        let body = serde_json::json!({"revision":revision,"setting":{"key":"outbound_proxy","value":{"proxies":[{"id":"p1","name":"Edge","url":url,"keep_credentials":keep}]}}});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::put("/api/v1/settings/outbound_proxy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+        revision = result["data"]["revision"].as_u64().unwrap();
+        let proxy = &result["data"]["setting"]["value"]["proxies"][0];
+        assert_eq!(proxy["url"], public);
+        assert_eq!(proxy["has_credentials"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn web_access_settings_routes_validate_and_persist_fetch_proxy_mode() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let gateway = Gateway::new(GatewayConfig {

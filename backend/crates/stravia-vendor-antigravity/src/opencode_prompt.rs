@@ -101,7 +101,9 @@ impl<'a> PromptConfig<'a> {
 
     pub(crate) fn append_prompt(&self) -> String {
         if let Some(custom) = self.append_prompt.map(str::trim).filter(|value| {
-            !value.is_empty() && !crate::acp_config::contains_builtin_tools_placeholder(value)
+            !value.is_empty()
+                && *value != "[redacted]"
+                && !crate::acp_config::contains_builtin_tools_placeholder(value)
         }) {
             custom.to_owned()
         } else {

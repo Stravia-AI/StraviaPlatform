@@ -908,10 +908,12 @@ impl Operation {
             {
                 return Err(unknown(may_write));
             }
+        }
+        if web {
             web_output::scrub(&mut data, |_| "//[redacted]".into());
         }
         if media && !self.secret {
-            web_output::scrub_media(&mut data);
+            web_output::scrub_public(&mut data);
         }
         if worker_response {
             check_worker_result(&mut data, may_write)?;
@@ -920,8 +922,11 @@ impl Operation {
         if !self.secret && !report && !redaction && !self.system {
             if observation {
                 check_observation_result(&self.route, &mut data)?;
-            } else {
-                redact_result(&mut data, self.route.starts_with("workers/"));
+            } else if !(plugin || web || media || worker_response) {
+                redact_result(
+                    &mut data,
+                    self.route == "workers" || self.route.starts_with("workers/"),
+                );
             }
         }
         #[derive(serde::Serialize)]
@@ -1599,7 +1604,40 @@ fn system_receipt(
     } else {
         None
     };
-    web_output::scrub_media(&mut data);
+    // 回执校验不拒绝全部扩展字段。只投影已知地址，其余文本仍检查凭据。
+    fn project(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, child| {
+                    (key == "has_credentials" && child.is_boolean())
+                        || (key == "download_error"
+                            && (child.is_null() || child == "Download unavailable."))
+                        || (!web_output::sensitive_key(key) && !credential_text::sensitive(key))
+                });
+                for (key, child) in fields {
+                    if matches!(
+                        key.as_str(),
+                        "url"
+                            | "client_base_url"
+                            | "file_public_base_url"
+                            | "endpoint"
+                            | "detected_url"
+                            | "release_url"
+                            | "manifest_url"
+                    ) && let Value::String(url) = child
+                    {
+                        web_output::project_url(url);
+                    } else {
+                        project(child);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(project),
+            _ => {}
+        }
+    }
+    project(&mut data);
+    web_output::scrub_public(&mut data);
     if let Some(key) = setting_key {
         data["setting"]["key"] = key;
     }
@@ -1683,9 +1721,26 @@ fn check_worker_result(data: &mut Value, may_write: bool) -> Result<()> {
 fn redact_worker_data(data: &mut Value) {
     redact_metadata(
         data,
-        |text| worker_redaction::scrub(text, |_| "//[redacted]".into()),
+        |text| {
+            worker_redaction::scrub(text, |_| "//[redacted]".into());
+            if credential_text::sensitive(text) {
+                *text = "[redacted]".into();
+            }
+        },
         |key| {
-            key.to_ascii_lowercase().ends_with("api_key")
+            sensitive_key(key)
+                || credential_text::secret_name(key)
+                || matches!(
+                    key,
+                    "key"
+                        | "headers"
+                        | "adapter_credentials"
+                        | "callback_url"
+                        | "authorization_code"
+                        | "vendor_options"
+                        | "proxy_url"
+                )
+                || key.to_ascii_lowercase().ends_with("api_key")
                 || key.ends_with("_token")
                 || key == "error_message"
                 || key == "details"
@@ -2891,13 +2946,14 @@ fn worker_credential_metadata(value: &mut Value) {
                 "key_id" | "status" | "expires_at" | "created_at" | "last_used_at"
             ) && !value.is_object()
                 && !value.is_array()
+                && !value.as_str().is_some_and(sensitive_text)
         });
     } else {
         *value = Value::String("[redacted]".into());
     }
 }
 fn redact(value: &mut Value) {
-    redact_result(value, false);
+    redact_fields(value, false, true);
 }
 fn sensitive_key(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -2947,7 +3003,12 @@ fn authority(s: &str) -> bool {
     false
 }
 fn sensitive_text(text: &str) -> bool {
-    if worker_redaction::contains_hf_token(text) {
+    credential_text::sensitive(text)
+}
+
+// 未经服务端校验的预览与错误内容维持原有严格边界。
+fn sensitive_preview(text: &str) -> bool {
+    if sensitive_text(text) {
         return true;
     }
     let mut prior_api = false;
@@ -3015,15 +3076,27 @@ fn safe_worker_mirror_url(text: &str) -> bool {
     !(0..bytes.len()).any(|i| credential_text::credential_at(bytes, i, true))
 }
 fn redact_result(value: &mut Value, worker: bool) {
+    redact_fields(value, worker, false);
+}
+fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
+    let hide_text = if preview {
+        sensitive_preview
+    } else {
+        sensitive_text
+    };
     match value {
-        Value::Array(items) => items.iter_mut().for_each(redact),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_fields(item, worker, preview)),
         Value::Object(fields) => {
-            fields.retain(|name, v| !(v.is_null() && sensitive_key(name)));
+            fields.retain(|name, v| {
+                !(credential_text::sensitive(name) || v.is_null() && sensitive_key(name))
+            });
             for (name, value) in fields {
                 if value.is_null() {
                     continue;
                 }
-                if sensitive_key(name)
+                if (sensitive_key(name) || credential_text::secret_name(name))
                     && !(worker && matches!(name.as_str(), "credential" | "credentials"))
                 {
                     *value = json!("[redacted]");
@@ -3051,36 +3124,24 @@ fn redact_result(value: &mut Value, worker: bool) {
                         if let Some(url) = value.get_mut("url") {
                             *url = Value::String("[redacted]".into());
                         }
-                        redact(value);
+                        redact_fields(value, worker, preview);
                     }
-                    "key"
-                    | "raw_key"
-                    | "callback_url"
-                    | "authorization_code"
-                    | "api_key"
-                    | "api-key"
-                    | "token"
-                    | "access_token"
-                    | "refresh_token"
-                    | "password"
-                    | "secret"
-                    | "client_secret"
-                    | "credential"
-                    | "credentials"
-                    | "authorization"
-                    | "headers"
-                    | "cookie"
-                    | "vendor_options"
-                    | "base_url"
-                    | "proxy_url"
-                    | "adapter_credentials"
-                    | "base_url_override"
-                    | "models_source" => *value = Value::String("[redacted]".into()),
-                    _ => redact(value),
+                    "base_url" | "base_url_override" if !preview => {
+                        if let Value::String(url) = value {
+                            web_output::project_url(url);
+                        } else {
+                            *value = json!("[redacted]");
+                        }
+                    }
+                    "hf_mirrors" => redact_fields(value, worker, true),
+                    "vendor_options" | "models_source" if preview => *value = json!("[redacted]"),
+                    "key" | "callback_url" | "authorization_code" | "headers" | "base_url"
+                    | "proxy_url" | "base_url_override" => *value = json!("[redacted]"),
+                    _ => redact_fields(value, worker, preview),
                 }
             }
         }
-        Value::String(s) if sensitive_text(s) => *value = json!("[redacted]"),
+        Value::String(s) if hide_text(s) => *value = json!("[redacted]"),
         _ => (),
     }
 }
@@ -3088,6 +3149,82 @@ fn redact_result(value: &mut Value, worker: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_cli_worker_list_preserves_nested_metadata() {
+        let mut value = json!([{"nested":{"credentials":[{"key_id":"id","secret":"fixture"}],"hf_mirrors":["https://mirror.example.test", "https://mirror.example.test?token=fixture"]}}]);
+        redact_result(&mut value, true);
+        assert_eq!(value[0]["nested"]["credentials"][0], json!({"key_id":"id"}));
+        assert_eq!(
+            value[0]["nested"]["hf_mirrors"],
+            json!(["https://mirror.example.test", "[redacted]"])
+        );
+    }
+    #[test]
+    fn public_cli_metadata_retains_versions_and_contacts() {
+        let mut value = json!({"base_url":"https://api.example.test/v1", "models_source":"catalog", "vendor_options":{"mode":"Basic plan"},"ids":["claude-3.5/sonnet", "qwen2.5/72b", "v1.2/chat", "alice@example.test", "@org/pkg", "Basic plan", "token budget", "org/model#v1"]});
+        let expected = value.clone();
+        redact_result(&mut value, false);
+        assert_eq!(value, expected);
+        redact(&mut value);
+        assert_eq!(value["vendor_options"], "[redacted]");
+        assert_eq!(value["base_url"], "[redacted]");
+        for name in [
+            "secret",
+            "token",
+            "password",
+            "api_key",
+            "authorization",
+            "cookie",
+            "adapter_credentials",
+            "headers",
+        ] {
+            let mut raw = json!({"vendor_options":{(name):"fixture"}});
+            redact_result(&mut raw, false);
+            assert_eq!(raw["vendor_options"][name], "[redacted]");
+        }
+        for text in [
+            "https://u:placeholder@example.test",
+            "//u:placeholder@example.test",
+            "https://example.test/?sig=placeholder",
+            "https://example.test/#token=placeholder",
+            "Bearer placeholder",
+            "Basic dTpw",
+            "sk-test-placeholder-123",
+        ] {
+            assert!(sensitive_text(text));
+        }
+    }
+    #[test]
+    fn public_cli_receipts_project_urls_without_losing_update_notes() {
+        let url = "https://test:placeholder@example.test//pool?sig=placeholder#fragment";
+        let public = "https://example.test//pool";
+        let notes =
+            "## Basic token details and key error handling\nhttps://docs.example.test/notes";
+        let artifact=system_receipt(json!({"data":{"revision":1,"setting":{"key":"artifact_settings","value":{"client_base_url":url,"file_public_base_url":url,"external_signed_downloads":true,"worker_s3_presigned_downloads":false,"image_compression":{"enabled":true},"s3":{"bucket":"fixture","endpoint":url,"secret_access_key":"placeholder"}}}}}), false, "settings/{key}",Some("artifact_settings")).unwrap();
+        let config = &artifact["setting"]["value"];
+        assert_eq!(config["client_base_url"], public);
+        assert_eq!(config["file_public_base_url"], public);
+        assert_eq!(config["s3"]["endpoint"], public);
+        assert!(!config.to_string().contains("placeholder"));
+        let release=system_receipt(json!({"data":{"current_version":"1","target_version":"2","channel":"release","entries":[{"version":"2","release_url":url,"locales":{"en-US":notes,"zh-CN":"sk-test-placeholder"}}]}}),false,"updates/notes",None).unwrap();
+        assert_eq!(release["entries"][0]["release_url"], public);
+        assert_eq!(release["entries"][0]["locales"]["en-US"], notes);
+        assert_eq!(release["entries"][0]["locales"]["zh-CN"], "[redacted]");
+        let data = system_receipt(
+            json!({"data":{"source":"system","detected_url":url}}),
+            false,
+            "settings/outbound-proxy/system",
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["detected_url"], public);
+        let data = system_receipt(json!({"data":{"revision":1,"current_version":"1","channel":"release","check_status":"available","last_success_at":null,"last_failure":null,"skipped":false,"download_supported":false,"available_update":{"version":"2","release_url":url,"manifest_url":url,"notes":notes,"download_error":"Download unavailable."}}}),false,"updates",None).unwrap();
+        let offer = &data["available_update"];
+        assert_eq!(offer["notes"], notes);
+        assert_eq!(offer["download_error"], "Download unavailable.");
+        assert_eq!(offer["release_url"], public);
+        assert_eq!(offer["manifest_url"], public);
+    }
     #[test]
     fn account_redaction_and_event_errors() {
         let mut value = json!({"Set-Cookie":"private","x.accessToken":"private","secret":null,"name":"组织/路由","mode":"basic","error":null,"nested":["前缀　private.invalid/a?x=1","http:/private","路径：example.invalid/private","private.invalid/signed"]});

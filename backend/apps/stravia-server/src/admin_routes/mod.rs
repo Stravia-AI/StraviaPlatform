@@ -50,7 +50,7 @@ mod web_output;
 pub(crate) struct MediaParameters;
 fn media_response(data: impl serde::Serialize) -> axum::response::Response {
     let mut body = serde_json::json!({"data":data});
-    web_output::scrub_media(&mut body);
+    web_output::scrub_public(&mut body);
     Json(body).into_response()
 }
 fn media_write_error(code: &str) -> Option<axum::response::Response> {

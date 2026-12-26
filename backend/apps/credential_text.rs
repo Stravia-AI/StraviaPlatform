@@ -124,6 +124,132 @@ fn basic_credentials(input: &[u8]) -> bool {
     false
 }
 
+/// 结构化凭据名和显式赋值共用归一化后缀；不把孤立的普通单词当作凭据。
+pub(super) fn secret_name(name: &str) -> bool {
+    let reversed = name
+        .bytes()
+        .rev()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase());
+    [
+        "apikey",
+        "accesskey",
+        "accesskeyid",
+        "privatekey",
+        "authkey",
+        "secretkey",
+        "signingkey",
+        "sessionkey",
+        "rawkey",
+        "token",
+        "password",
+        "secret",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "cookies",
+        "ticket",
+        "signature",
+        "proxypass",
+        "proxyuser",
+        "proxyauth",
+        "apikeyvalue",
+    ]
+    .iter()
+    .any(|suffix| reversed.clone().take(suffix.len()).eq(suffix.bytes().rev()))
+}
+
+// 对不透明的签名、片段和无名查询保守处理；命名参数先按 URL 规则解码。
+pub(super) fn sensitive_query(query: &str) -> bool {
+    query.contains('#')
+        || url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+            value.is_empty()
+                || secret_name(&key)
+                || matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "key"
+                        | "sig"
+                        | "auth"
+                        | "code"
+                        | "code_verifier"
+                        | "session"
+                        | "jwt"
+                        | "pwd"
+                        | "pass"
+                        | "sas"
+                )
+                || contains_credential(&value)
+        })
+}
+
+pub(super) fn contains_credential(text: &str) -> bool {
+    super::worker_redaction::contains_hf_token(text)
+        || (0..text.len()).any(|i| credential_at(text.as_bytes(), i, true))
+}
+
+/// 不把自然词的 token 词尾（如 notoken）当成赋值键；保留分隔符和常见驼峰形式。
+fn assignment_key(key: &str) -> bool {
+    let last = key.rsplit(['-', '_', '.']).next().unwrap_or_default();
+    let last = last.to_ascii_lowercase();
+    if last.ends_with("token") {
+        return matches!(
+            last.as_str(),
+            "token"
+                | "accesstoken"
+                | "refreshtoken"
+                | "idtoken"
+                | "authtoken"
+                | "sessiontoken"
+                | "apitoken"
+                | "csrftoken"
+                | "bearertoken"
+                | "oauthtoken"
+                | "clienttoken"
+        );
+    }
+    secret_name(key) || matches!(last.as_str(), "key" | "auth" | "sig")
+}
+
+/// 自由文本保留链接、邮箱和普通术语，只检查凭据格式、赋值和链接中的敏感部分。
+pub(super) fn sensitive(text: &str) -> bool {
+    if contains_credential(text) {
+        return true;
+    }
+    for (i, _) in text.match_indices([':', '=']) {
+        let prefix =
+            text[..i].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'));
+        let key = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+            .next()
+            .unwrap_or_default();
+        if assignment_key(key) {
+            return true;
+        }
+    }
+    text.split_whitespace().any(|part| {
+        // 兼容协议相对地址、浏览器接受的单斜杠与反斜杠，以及无协议的 user:pass@host。
+        if let Some((prefix, _)) = part.rsplit_once('@')
+            && (prefix.contains("//") || prefix.contains('\\') || prefix.contains(':'))
+        {
+            return true;
+        }
+        if let Some((path, query)) = part.split_once('?')
+            && (path.contains(['/', '\\']) || query.contains('='))
+            && sensitive_query(query)
+        {
+            return true;
+        }
+        part.split_once('#').is_some_and(|(path, fragment)| {
+            (path.contains(":/")
+                || path.contains(":\\")
+                || path.starts_with("//")
+                || fragment.contains('='))
+                && sensitive_query(fragment)
+        })
+    })
+}
+
 pub(super) fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> bool {
     let b = bytes[i];
     let rest = &bytes[i..];

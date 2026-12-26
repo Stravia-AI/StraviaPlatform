@@ -112,7 +112,7 @@ export function mergeGeneratedGroupValues(
   const appliedKeys: string[] = []
 
   for (const [key, value] of Object.entries(generatedValues)) {
-    if (!allowedKeys.has(key) || typeof value !== 'string') continue
+    if (!allowedKeys.has(key) || typeof value !== 'string' || value.trim() === '[redacted]') continue
     nextValues[key] = value
     appliedKeys.push(key)
   }

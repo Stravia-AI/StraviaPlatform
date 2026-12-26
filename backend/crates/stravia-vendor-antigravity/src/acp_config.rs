@@ -250,7 +250,7 @@ pub(crate) fn needs_append_prompt_upgrade(value: Option<&str>) -> bool {
     let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    if contains_builtin_tools_placeholder(trimmed) {
+    if trimmed == "[redacted]" || contains_builtin_tools_placeholder(trimmed) {
         return true;
     }
     if LEGACY_CHINESE_APPEND_MARKERS
@@ -613,6 +613,21 @@ pub(crate) fn validate_config(request: &ConfigValidationRequest) -> ConfigValida
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_append_is_replaced_on_save_and_at_runtime() {
+        use crate::acp::PromptConfig;
+        let dirty = " [redacted] ";
+        assert!(needs_append_prompt_upgrade(Some(dirty)));
+        let config = PromptConfig {
+            append_prompt: Some(dirty),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.append_prompt(),
+            PromptConfig::default().append_prompt()
+        );
+    }
     use serde_json::json;
 
     #[test]

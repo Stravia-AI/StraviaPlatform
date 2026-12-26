@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import { localizeBackendErrorMessage } from '../src/lib/backend-error'
 import { logicalModelOption } from '../src/lib/logical-model'
+import { understanding } from '../src/lib/media-snapshot'
 import {
   audioRevisionAfterToggle,
   savedAudioBindingSignature,
@@ -74,6 +75,23 @@ function makeAudioConfig(overrides: Partial<MediaUnderstandingKindConfig> = {}):
     ...overrides,
   }
 }
+
+test('media snapshots preserve distinct token model IDs and editable STT prompts', () => {
+  const prompt = 'Use basic punctuation and highlight key details. See https://docs.example.test/terms'
+  const audio = makeAudioConfig({
+    mode: 'stt_bridge',
+    model_id: 'org/token',
+    default_prompt: prompt,
+    eligible_text_models: [
+      { ...textAnalysisModel, model_id: 'org/token' },
+      { ...textAnalysisModel, id: 'second', model_id: 'team.token' },
+    ],
+  })
+  const snapshot = understanding({ image: { ...makeAudioConfig(), revision: 1 }, audio: { ...audio, revision: 1 } })
+  const saved = normalizeAudioConfig(snapshot.audio)
+  expect(buildAudioTogglePayload(saved, true).default_prompt).toBe(prompt)
+  expect(buildAudioSavePayload(saved, createAudioDraft(snapshot.audio)).model_id).toBe('org/token')
+})
 
 describe('media understanding audio helpers', () => {
   test('defaults missing optional audio fields cleanly for legacy payloads', () => {

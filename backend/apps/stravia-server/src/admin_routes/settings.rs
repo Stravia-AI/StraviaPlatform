@@ -193,7 +193,7 @@ fn safe_url(value: &mut Value) {
         let bare_origin = text
             .split_once("://")
             .is_some_and(|(_, rest)| !rest.contains('/'));
-        web_output::text(text, |s| s.to_owned());
+        web_output::project_url(text);
         if bare_origin && text.ends_with('/') {
             text.pop();
         }
@@ -209,12 +209,11 @@ async fn snapshot(gw: &Gateway, key: &str) -> anyhow::Result<SettingSnapshot> {
                 serde_json::from_str(raw.as_deref().unwrap_or_default())?;
             let mut proxies = vec![];
             for entry in config.proxies {
-                let mut url = url::Url::parse(&entry.url)?;
-                let has_credentials = !url.username().is_empty() || url.password().is_some();
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.set_query(None);
-                url.set_fragment(None);
+                let original = url::Url::parse(&entry.url)?;
+                let has_credentials =
+                    !original.username().is_empty() || original.password().is_some();
+                let url = web_output::public_url(&entry.url)
+                    .ok_or_else(|| anyhow::anyhow!("invalid proxy"))?;
                 proxies.push(ProxyView {
                     id: entry.id,
                     name: entry.name,
@@ -290,11 +289,12 @@ async fn save(gw: &Gateway, key: &str, body: SettingChange) -> anyhow::Result<Se
                 let old = previous
                     .find(entry["id"].as_str().unwrap())
                     .ok_or_else(|| anyhow::anyhow!("proxy missing"))?;
-                let mut public = json!(old.url);
-                if let Value::String(url) = &mut public {
-                    web_output::text(url, |s| s.to_owned());
-                }
-                anyhow::ensure!(public == entry["url"], "proxy changed");
+                let public = web_output::public_url(&old.url)
+                    .ok_or_else(|| anyhow::anyhow!("invalid proxy"))?;
+                anyhow::ensure!(
+                    Some(public.as_str()) == entry["url"].as_str(),
+                    "proxy changed"
+                );
                 entry["url"] = json!(old.url);
             }
         }

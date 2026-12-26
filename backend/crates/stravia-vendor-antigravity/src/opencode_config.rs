@@ -284,7 +284,9 @@ fn validate_standard(request: &ConfigValidationRequest) -> ConfigValidationRespo
             server
         };
 
-    if let Some(append) = non_empty_str(&request.options, OPENCODE_APPEND_PROMPT_OPTION) {
+    if let Some(append) = non_empty_str(&request.options, OPENCODE_APPEND_PROMPT_OPTION)
+        .filter(|value| *value != "[redacted]")
+    {
         if contains_builtin_tools_placeholder(append) {
             issues.push(issue(
                 OPENCODE_APPEND_PROMPT_OPTION,
@@ -574,6 +576,33 @@ fn issue(field: &str, code: &str, en: impl AsRef<str>, zh: impl AsRef<str>) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_append_is_replaced_on_save_and_at_runtime() {
+        let dirty = " [redacted] ";
+        let result = validate_config(&ConfigValidationRequest {
+            mode: ConfigValidationMode::Standard,
+            options: BTreeMap::from([(
+                OPENCODE_APPEND_PROMPT_OPTION.into(),
+                Value::String(dirty.into()),
+            )]),
+        });
+        assert!(
+            result.normalized_options.unwrap()[OPENCODE_APPEND_PROMPT_OPTION]
+                .as_str()
+                .unwrap()
+                .contains("client_")
+        );
+        use crate::opencode_prompt::PromptConfig;
+        let config = PromptConfig {
+            append_prompt: Some(dirty),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.append_prompt(),
+            PromptConfig::default().append_prompt()
+        );
+    }
 
     #[test]
     fn fallback_group_always_passes_strict_generated_validation() {

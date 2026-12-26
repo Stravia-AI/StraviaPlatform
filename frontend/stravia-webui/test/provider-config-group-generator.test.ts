@@ -131,6 +131,16 @@ describe('current value collection and generated value merging', () => {
     expect(collected).toEqual({ workspace_dir: '/home/dev/project-a' })
   })
 
+  test('skips redacted placeholders without overwriting the draft', () => {
+    const result = mergeGeneratedGroupValues(
+      configFields,
+      { append_prompt: 'keep' },
+      { append_prompt: ' [redacted] ', workspace_dir: '/home/test' },
+    )
+    expect(result.values).toEqual({ append_prompt: 'keep', workspace_dir: '/home/test' })
+    expect(result.appliedKeys).toEqual(['workspace_dir'])
+  })
+
   test('merges only allowed non-secret string fields and preserves unrelated values', () => {
     const groupFields = configFields.filter((field) => field.group === 'prompt_profile')
     const merged = mergeGeneratedGroupValues(

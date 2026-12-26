@@ -287,7 +287,7 @@ impl<'a> PromptConfig<'a> {
 
     pub(crate) fn append_prompt(&self) -> &str {
         self.append_prompt
-            .filter(|s| !contains_builtin_tools_placeholder(s))
+            .filter(|s| s.trim() != "[redacted]" && !contains_builtin_tools_placeholder(s))
             .unwrap_or(DEFAULT_APPEND_PROMPT)
     }
 

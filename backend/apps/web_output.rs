@@ -1,5 +1,6 @@
 //! 工厂只导出公开配置；HTTP 和 CLI 都不信任嵌套诊断、凭据字段或 URL。
 
+use super::credential_text;
 use serde_json::Value;
 
 fn valid_scheme(s: &str) -> bool {
@@ -9,31 +10,37 @@ fn valid_scheme(s: &str) -> bool {
 }
 
 // 首个独立 // 之后的整段包含所有后续候选，标点和路径中的 // 都不是终点。
-fn inline_url(raw: &str) -> bool {
-    raw.split_whitespace().any(|segment| {
-        let mut previous_word = false;
-        for (i, ch) in segment.char_indices() {
-            if !previous_word && ch == '/' && segment[i + 1..].starts_with('/') {
-                return segment[i + 2..].contains(['?', '@', ':', '.', '#']);
-            }
-            // escape_debug 单字符会转义 Grapheme_Extend；U+0345 同时也是 Alphabetic，
-            // 必须先判断延续标记，不能让孤立标记充当基字符。
-            if !ch.is_ascii() && ch.escape_debug().next() == Some('\\') {
-                previous_word &= ch.is_alphabetic() || matches!(ch,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}');
-            } else {
-                previous_word = ch.is_alphanumeric();
-            }
+fn relative_url(segment: &str) -> bool {
+    let mut previous_word = false;
+    for (i, ch) in segment.char_indices() {
+        if !previous_word && ch == '/' && segment[i + 1..].starts_with('/') {
+            return segment[i + 2..].contains(['?', '@', ':', '.', '#']);
         }
-        false
-    }) || raw.match_indices(':').any(|(i, _)| {
-        raw[i + 1..].starts_with(['/', '\\'])
-            && valid_scheme(
-                raw[..i]
-                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
-                    .next()
-                    .unwrap_or_default(),
-            )
-    })
+        // escape_debug 单字符会转义 Grapheme_Extend；U+0345 同时也是 Alphabetic，
+        // 必须先判断延续标记，不能让孤立标记充当基字符。
+        if !ch.is_ascii() && ch.escape_debug().next() == Some('\\') {
+            previous_word &= ch.is_alphabetic()
+                || matches!(ch,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}');
+        } else {
+            previous_word = ch.is_alphanumeric();
+        }
+    }
+    false
+}
+
+fn inline_url(raw: &str) -> bool {
+    raw.split_whitespace().any(relative_url)
+        || raw.match_indices(':').any(|(i, _)| {
+            raw[i + 1..].starts_with(['/', '\\'])
+                && valid_scheme(
+                    raw[..i]
+                        .rsplit(|c: char| {
+                            !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.')
+                        })
+                        .next()
+                        .unwrap_or_default(),
+                )
+        })
 }
 
 pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
@@ -46,7 +53,7 @@ pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
     });
     // 说明文字可能夹带多个链接。不要猜测括号或引号是否结束了敏感部分。
     if !absolute {
-        if inline_url(raw) {
+        if inline_url(raw) || contains_credentials(raw) {
             *value = "[redacted]".into();
         }
         return;
@@ -55,126 +62,118 @@ pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
         *value = "[redacted]".into();
         return;
     }
-    let Ok(mut url) = url::Url::parse(raw) else {
-        *value = "[redacted]".into();
-        return;
-    };
-    if !url.has_host() {
-        *value = "[redacted]".into();
-        return;
+    *value = public_url(raw).map_or_else(|| "[redacted]".into(), |url| redact_url(url.as_str()));
+}
+
+/// 仅用于单个公开地址，不把说明文本的内联链接边界套到 URL 路径上。
+pub(super) fn public_url(raw: &str) -> Option<url::Url> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if !url.has_host() || raw.contains(char::is_whitespace) {
+        return None;
     }
     let _ = url.set_username("");
     let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
-    *value = redact_url(url.as_str());
+    (!credential_text::contains_credential(url.as_str())).then_some(url)
 }
 
-fn sensitive_key(key: &str) -> bool {
+pub(super) fn project_url(text: &mut String) {
+    if !text.is_empty() {
+        *text = public_url(text).map_or_else(|| "[redacted]".into(), Into::into);
+    }
+}
+
+pub(super) fn sensitive_key(key: &str) -> bool {
     // 逆向匹配归一化后缀，不为每个字段或内联赋值复制键名。
     let reversed = key
         .bytes()
         .rev()
         .filter(u8::is_ascii_alphanumeric)
         .map(|b| b.to_ascii_lowercase());
-    [
-        "key",
-        "ticket",
-        "token",
-        "password",
-        "secret",
-        "credential",
-        "credentials",
-        "authorization",
-        "headers",
-        "cookie",
-        "cookies",
-        "signature",
-        "diagnostic",
-        "diagnostics",
-        "passwordhash",
-        "username",
-        "accesskeyid",
-        "proxypass",
-        "proxyuser",
-        "proxyauth",
-        "auth",
-        "apikeyvalue",
-        "details",
-        "error",
-    ]
-    .iter()
-    .any(|suffix| reversed.clone().take(suffix.len()).eq(suffix.bytes().rev()))
+    credential_text::secret_name(key)
+        || [
+            "key",
+            "headers",
+            "diagnostic",
+            "diagnostics",
+            "passwordhash",
+            "username",
+            "auth",
+            "details",
+            "error",
+        ]
+        .iter()
+        .any(|suffix| reversed.clone().take(suffix.len()).eq(suffix.bytes().rev()))
 }
 
 // 非标识符字段和数组元素均可能是带说明的认证信息。
 fn contains_credentials(raw: &str) -> bool {
-    credentials(raw, false)
-}
-fn credentials(raw: &str, prompt: bool) -> bool {
-    if raw
-        .split_inclusive(['=', ':'])
-        .any(|part| part.ends_with(['=', ':']) && sensitive_key(part))
-    {
+    if credential_text::sensitive(raw) {
         return true;
     }
+    // 保留明确复合凭据标签的空格形式，不再匹配普通 key、error、basic 等单词。
     let mut words = raw.split_whitespace().peekable();
     while let Some(word) = words.next() {
-        // 空格分隔不是显式赋值：普通词尾 key（Monkey）及带标点的 token 不是字段名。
         let label = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
         if words.peek().is_some()
             && !label.eq_ignore_ascii_case("token")
-            && sensitive_key(label)
-            && !["monkey", "turkey", "donkey", "hockey", "jockey", "whiskey"]
-                .iter()
-                .any(|word| label.eq_ignore_ascii_case(word))
-        {
-            return true;
-        }
-        if word
-            .rsplit(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("basic"))
-            && words.peek().is_some()
+            && credential_text::secret_name(label)
+            && (label.contains(['-', '_', '.'])
+                || label.to_ascii_lowercase().ends_with("key")
+                || label.eq_ignore_ascii_case("accessToken"))
         {
             return true;
         }
     }
-    raw.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-        .any(|word| {
-            if prompt && word.eq_ignore_ascii_case("token") {
-                return false;
+    false
+}
+
+/// 媒体与平台生成结果保留字段身份；受控结构之外的凭据字段只遮值，不删除键。
+pub(super) fn scrub_public(value: &mut Value) {
+    match value {
+        Value::Object(fields) if fields.keys().any(|name| credential_text::sensitive(name)) => {
+            // 键本身夹带凭据时不能原样回传，也不能改名造成覆盖。
+            *value = Value::String("[redacted]".into());
+        }
+        Value::Object(fields) => {
+            for (name, child) in fields {
+                if child.is_boolean()
+                    && matches!(name.as_str(), "has_credentials" | "requires_api_key")
+                {
+                    continue;
+                }
+                if !child.is_null()
+                    && (credential_text::secret_name(name)
+                        || matches!(
+                            name.as_str(),
+                            "key"
+                                | "headers"
+                                | "adapter_credentials"
+                                | "callback_url"
+                                | "authorization_code"
+                        ))
+                {
+                    *child = Value::String("[redacted]".into());
+                } else {
+                    scrub_public(child);
+                }
             }
-            [
-                "bearer",
-                "password",
-                "token",
-                "secret",
-                "apikey",
-                "api_key",
-                "api-key",
-                "authorization",
-                "cookie",
-                "access_token",
-                "refresh_token",
-                "client_secret",
-                "x-api-key",
-            ]
-            .iter()
-            .any(|marker| word.eq_ignore_ascii_case(marker))
-        })
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_public),
+        Value::String(text)
+            if contains_credentials(text)
+                || text
+                    .split_whitespace()
+                    .any(|part| part.contains('#') && relative_url(part)) =>
+        {
+            *text = "[redacted]".into()
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
-    scrub_fields(value, redact_url, false)
-}
-
-// 媒体模型名与生成文本均来自外部，标签也不能豁免凭据检查。
-pub(super) fn scrub_media(value: &mut Value) {
-    scrub_fields(value, |_| "[redacted]".into(), true)
-}
-
-fn scrub_fields(value: &mut Value, redact_url: fn(&str) -> String, media: bool) {
     match value {
         Value::Object(fields) => fields.retain(|key, child| {
             if matches!(key.as_str(), "requires_api_key" | "has_credentials") && child.is_boolean()
@@ -194,39 +193,14 @@ fn scrub_fields(value: &mut Value, redact_url: fn(&str) -> String, media: bool) 
             }
             if sensitive_key(key)
                 || key.contains(['?', '#', '@'])
-                || (media
-                    && (key.eq_ignore_ascii_case("ticket")
-                        || contains_credentials(key)
-                        || inline_url(key)))
+                || credential_text::contains_credential(key)
             {
                 return false;
             }
-            if media
-                && key == "default_prompt"
-                && let Value::String(prompt) = child
-            {
-                if credentials(prompt, true) {
-                    *prompt = "[redacted]".into();
-                } else {
-                    text(prompt, redact_url);
-                }
-            } else if !media
-                && let Value::String(label) = child
-                && matches!(
-                    key.as_str(),
-                    "name" | "display_name" | "id" | "model_id" | "route_id"
-                )
-            {
-                text(label, redact_url);
-            } else {
-                scrub_fields(child, redact_url, media);
-            }
+            scrub(child, redact_url);
             true
         }),
-        Value::Array(items) => items
-            .iter_mut()
-            .for_each(|v| scrub_fields(v, redact_url, media)),
-        Value::String(s) if contains_credentials(s) => *s = "[redacted]".into(),
+        Value::Array(items) => items.iter_mut().for_each(|v| scrub(v, redact_url)),
         Value::String(s) => text(s, redact_url),
         _ => {}
     }
@@ -234,6 +208,53 @@ fn scrub_fields(value: &mut Value, redact_url: fn(&str) -> String, media: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_url_projection_is_idempotent_even_with_double_slashes() {
+        let mut url =
+            "socks5://test:placeholder@example.test:8080//pool?sig=placeholder#fragment".to_owned();
+        for _ in 0..2 {
+            project_url(&mut url);
+            assert_eq!(url, "socks5://example.test:8080//pool");
+        }
+    }
+
+    #[test]
+    fn public_media_and_web_text_survives_projection() {
+        let prompt = "Use basic punctuation, highlight key points, preserve details and ignore error chimes. See https://docs.example.test/terms?lang=en";
+        let expected = serde_json::json!({"values":{"preset_key":"Use file:// links and respect token limits", "prompt_details":"Basic rules"},"title":"OAuth callback error handling", "default_prompt":prompt,"routes":[{"model_id":"org/token"},{"model_id":"team.token"}], "display_name":"Basic Vision", "validation":{"image":{"message":"Invalid API key provided"}}});
+        let mut value = expected.clone();
+        scrub_public(&mut value);
+        assert_eq!(value, expected);
+        let mut tags = serde_json::json!([
+            "key node",
+            "error fallback",
+            "details and headers included",
+            "Basic auth setup",
+            "token count"
+        ]);
+        let original = tags.clone();
+        scrub(&mut tags, str::to_owned);
+        assert_eq!(tags, original);
+    }
+
+    #[test]
+    fn public_media_rejects_credential_material() {
+        for text in [
+            "sk-test-placeholder-123",
+            "Bearer placeholder",
+            "Basic dTpw",
+            "https://test:placeholder@example.test",
+            "//test:placeholder@example.test",
+            "https://example.test/?sig=placeholder",
+            "https://example.test/#access_token=placeholder",
+            &format!("ghp_{}", "Z".repeat(36)),
+        ] {
+            let mut value = serde_json::json!({"values":{"append_prompt":text}});
+            scrub_public(&mut value);
+            assert_eq!(value["values"]["append_prompt"], "[redacted]");
+        }
+    }
+
     #[test]
     fn media_credential_values_and_combining_mark_boundaries() {
         for text in [
@@ -246,8 +267,7 @@ mod tests {
             "apikey MARK",
             "sessionkey MARK",
             "signingkey MARK",
-            "customkey MARK",
-            "monkey=MARK",
+            "privatekey=MARK",
             "token=MARK",
             "x.api.key MARK",
             "Set-Cookie MARK",
@@ -256,7 +276,7 @@ mod tests {
             "see (\u{345}//host/a,b//c#MARK)",
         ] {
             let mut value = serde_json::json!({"default_prompt":text,"id":text});
-            scrub_media(&mut value);
+            scrub_public(&mut value);
             assert!(!value.to_string().contains("MARK"));
         }
         for text in [
@@ -265,6 +285,8 @@ mod tests {
             "组织//model#v1",
             "explain the token count",
             "Explain token, then continue",
+            "customkey MARK",
+            "monkey=MARK",
             "Monkey King",
             "turkey dinner",
             "donkey ride",
@@ -274,14 +296,14 @@ mod tests {
             "basic",
         ] {
             let mut value = serde_json::json!({"default_prompt":text});
-            scrub_media(&mut value);
+            scrub_public(&mut value);
             assert_eq!(value["default_prompt"], text);
         }
     }
     #[test]
     fn media_labels_reject_credentials_and_preserve_model_ids() {
         let mut data = serde_json::json!({"name":"Set-Cookie: MARK", "display_name":"accessToken=MARK", "ticket":"MARK", "auth-token":"MARK", "error":null,"id":"组织//model#v1", "model_id":"org//model#v1", "kind":"basic", "labels":["see (//host/a,//b?MARK)", "https:/u:MARK@host"]});
-        scrub_media(&mut data);
+        scrub_public(&mut data);
         assert!(!data.to_string().contains("MARK"));
         assert_eq!(data["id"], "组织//model#v1");
         assert_eq!(data["model_id"], "org//model#v1");
@@ -369,7 +391,7 @@ mod tests {
             data["models"],
             serde_json::json!(["org/search#v1", "org/search#v2"])
         );
-        assert_eq!(data["display_name"], "Bearer Search");
+        assert_eq!(data["display_name"], "[redacted]");
         assert_eq!(data["name"], "Bearer");
         assert_eq!(data["endpoint"], "https://host.test/");
         assert_eq!(data["url"], "https://host.test/path");

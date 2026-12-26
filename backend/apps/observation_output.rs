@@ -102,7 +102,31 @@ fn secret_key(key: &str) -> bool {
         }
 }
 
-// 仅放行独立且无尾随非安全续接内容的 `***`（CredentialMasker / ProtectedSecrets 的脱敏输出）。
+// flight_recorder 只产生小写 kind、十进制长度和 8 位小写十六进制指纹。
+fn recorder_placeholder(value: &str) -> bool {
+    let Some((kind, rest)) = value
+        .strip_prefix("<REDACTED:")
+        .and_then(|v| v.strip_suffix('>'))
+        .and_then(|v| v.split_once(":len="))
+    else {
+        return false;
+    };
+    let Some((len, fp)) = rest.split_once(":fp=") else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !len.is_empty()
+        && len.bytes().all(|b| b.is_ascii_digit())
+        && fp.len() == 8
+        && fp
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+// 仅放行完整的确定性指纹或严格有界的 `***`。
 // 永不豁免 `[redacted]`、多值头续接（如 `Cookie: ***; sid=...`）、换行/Unicode 空白或裸尾随 token。
 fn strict_masked_value(
     text: &str,
@@ -113,6 +137,9 @@ fn strict_masked_value(
     valid_json: &mut Option<bool>,
 ) -> bool {
     let rest = after_sep.trim_start_matches([' ', '\t']);
+    if recorder_placeholder(rest.trim_end_matches([' ', '\t'])) {
+        return true;
+    }
     if let Some(after_quote) = rest.strip_prefix("\"***\"") {
         let trimmed = after_quote.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() {
@@ -156,7 +183,16 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
     let mut prefix = false;
     let mut in_word = false;
     let mut valid_json: Option<bool> = None;
+    // 指纹只允许出现在末尾。预先确定唯一候选，避免每遇到 `<` 就重扫整个后缀。
+    let fingerprint = allow_masked_placeholder
+        .then(|| text.rfind("<REDACTED:"))
+        .flatten()
+        .filter(|&start| recorder_placeholder(text[start..].trim_end_matches([' ', '\t'])));
     for (i, ch) in text.char_indices() {
+        if Some(i) == fingerprint {
+            // 已校验到文本末尾；kind 本身可能是 access_token，不能再次作为赋值解析。
+            return false;
+        }
         if text[i..].starts_with("/observations/debug-bundles/") {
             return true;
         }
@@ -191,10 +227,11 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
                     && !(allow_masked_placeholder
                         && strict_masked_value(text, start, ch, None, rest, &mut valid_json))
                     && (name.contains(['.', '-', '_'])
-                        || name.eq_ignore_ascii_case("authorization")
-                        || name.eq_ignore_ascii_case("ticket")
-                        || compound_key(name)
-                        || (prefix && name.eq_ignore_ascii_case("key")))
+                        || (!allow_masked_placeholder
+                            && (name.eq_ignore_ascii_case("authorization")
+                                || name.eq_ignore_ascii_case("ticket")
+                                || compound_key(name)
+                                || (prefix && name.eq_ignore_ascii_case("key")))))
                 {
                     return true;
                 }
@@ -216,7 +253,15 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
         {
             url = true;
         } else if url && matches!(ch, '@' | '?' | '#') {
-            return true;
+            if ch != '?'
+                || !allow_masked_placeholder
+                || credential_text::sensitive_query(
+                    tail[1..].split_whitespace().next().unwrap_or_default(),
+                )
+            {
+                return true;
+            }
+            url = false;
         }
         match ch {
             ':' => userinfo = true,
@@ -244,7 +289,7 @@ pub(super) fn scrub(value: &mut Value) {
                 if sensitive(key) {
                     return false;
                 }
-                if v.is_null() {
+                if v.is_null() || v.as_str().is_some_and(recorder_placeholder) {
                     return true;
                 }
                 if secret_key(key) || (key == "error" && v.is_string()) {
@@ -264,6 +309,42 @@ pub(super) fn scrub(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_diagnostic_text_and_bounded_fingerprints() {
+        for message in [
+            "ticket=<REDACTED:a:len=1:fp=12345678> placeholder",
+            "Authorization: <REDACTED:authorization:len=1:fp=12345678>\nplaceholder",
+            "ticket=<REDACTED:a:len=1:fp=12345678>\u{00a0}placeholder",
+            "token=placeholder <REDACTED:a:len=1:fp=12345678>",
+        ] {
+            assert!(sensitive_value(message));
+        }
+        for message in [
+            "Invalid API key provided",
+            "Authorization failed with status 403",
+            "ticket expired",
+            "hotkey disabled",
+            "GET https://api.example.test/models?page=2 failed",
+            "access_token=<REDACTED:access_token:len=32:fp=12ab34cd>",
+            "Authorization: <REDACTED:authorization:len=0:fp=abcdef01>",
+        ] {
+            let mut value = serde_json::json!({"message":message});
+            scrub(&mut value);
+            assert_eq!(value["message"], message);
+        }
+        for message in [
+            "access_token=<REDACTED:access_token:len=32:fp=12ab34cd> sk-test-placeholder",
+            "ticket=<REDACTED:a:len=1:fp=12345678>tail",
+            "ticket=<REDACTED:A:len=1:fp=12345678>",
+            "ticket=<REDACTED:a:len=:fp=12345678>",
+            "ticket=<REDACTED:a:len=1:fp=1234567>",
+            "ticket=<REDACTED:a:len=1:fp=1234567G>",
+            "GET https://api.example.test/models?page=2&sig=placeholder",
+            "https://example.test/?%74oken=placeholder",
+        ] {
+            assert!(sensitive_value(message), "{message}");
+        }
+    }
     #[test]
     fn text_and_key_boundaries_are_shared_by_body_stream_and_preview() {
         for stem in [
