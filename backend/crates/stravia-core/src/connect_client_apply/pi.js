@@ -70,7 +70,7 @@ function registerStraviaCompaction(pi, config) {
 
 // Pi replays tool deltas from the transcript, including deserialized sessions.
 // Check ownership against the live registry, not the transcript's schema identity.
-function piStraviaStream(pi, baseUrl, search, image) {
+function piStraviaStream(pi, baseUrl, search, getImage) {
   return (model, context, options) => {
     const api = getApiProvider(model.api);
     // Pi routes both API entry points through the provider's streamSimple hook.
@@ -82,7 +82,7 @@ function piStraviaStream(pi, baseUrl, search, image) {
     const active = pi.getActiveTools();
     const enabled = tool => Boolean(tool && active.includes(tool.name) &&
       tools.some(entry => entry.name === tool.name && entry.parameters === tool.parameters));
-    const owned = { web_search: enabled(search), generate_image: enabled(image) };
+    const owned = { web_search: enabled(search), generate_image: enabled(getImage()) };
     if (!owned.web_search && !owned.generate_image) return stream(model, context, options);
     return stream(model, context, { ...options, fetch: straviaModelFetch(baseUrl, owned, options?.fetch) });
   };
@@ -94,6 +94,7 @@ function recoverPiCatalog(pi, provider, failure) {
   const refresh = provider.refreshModels;
   let timer, flight;
   let attempt = 0;
+  let started = false;
   let stopped = false;
 
   function stop() {
@@ -103,12 +104,14 @@ function recoverPiCatalog(pi, provider, failure) {
   }
 
   function schedule(error) {
-    if (stopped || timer || attempt >= 10 || (error?.status && error.status < 500)) return;
+    const status = error?.status;
+    if (stopped || timer || attempt >= 10 || error?.name === 'AbortError') return;
+    if (status && status < 500 && status !== 408 && status !== 429) return;
     const delay = Math.min(1000 * 2 ** attempt++, 8000);
     timer = setTimeout(async () => {
       timer = undefined;
       try {
-        await discover(false);
+        await discover(true);
       } catch (error) {
         schedule(error);
       }
@@ -116,34 +119,61 @@ function recoverPiCatalog(pi, provider, failure) {
     timer.unref?.();
   }
 
-  // A concurrent host refresh owns publication. Re-registering in that case
-  // would invalidate Pi's generation check for the very same request.
-  async function discover(manual, signal) {
-    signal?.throwIfAborted();
-    if (!flight) {
-      const controller = new AbortController();
-      flight = { controller, promise: refresh({ signal: controller.signal }) };
-    }
-    const current = flight;
-    if (manual) current.manual = true;
-    const cancel = () => current.controller.abort(signal.reason);
-    signal?.addEventListener('abort', cancel, { once: true });
+  // A host refresh can lose its generation after we return. Only a background
+  // waiter commits recovery, before releasing the flight to newer requests.
+  async function load(current) {
     try {
-      const models = await current.promise;
-      current.controller.signal.throwIfAborted();
-      if (!current.manual) pi.registerProvider('stravia', { ...provider, models, refreshModels: refresh });
-      stopped = true;
-      clearTimeout(timer);
+      const { signal } = current.controller;
+      const models = await refresh({ signal });
+      signal.throwIfAborted();
+      if (current.background) {
+        pi.registerProvider('stravia', { ...provider, models, refreshModels: refresh });
+        stopped = true;
+      }
       return models;
     } finally {
-      signal?.removeEventListener('abort', cancel);
       if (flight === current) flight = undefined;
     }
   }
 
-  provider.refreshModels = context => stopped ? refresh(context) : discover(true, context?.signal);
+  async function discover(background, signal) {
+    signal?.throwIfAborted();
+    if (!flight) {
+      flight = { controller: new AbortController(), waiters: 0 };
+      flight.promise = load(flight);
+    }
+    const current = flight;
+    if (background) current.background = true;
+    current.waiters++;
+    if (!signal) return current.promise;
+
+    // Detach synchronously on abort: Pi may start the replacement refresh
+    // before the old transport rejects, or while another waiter still needs it.
+    let cancel;
+    const cancelled = new Promise((_, reject) => {
+      cancel = () => {
+        if (--current.waiters === 0 && flight === current) {
+          flight = undefined;
+          current.controller.abort();
+        }
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+    });
+    try {
+      return await Promise.race([current.promise, cancelled]);
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  }
+
+  provider.refreshModels = async context => {
+    if (context?.allowNetwork === false) return;
+    return stopped ? refresh(context) : discover(false, context?.signal);
+  };
   pi.on('session_start', (_event, ctx) => {
-    if (stopped || attempt) return;
+    if (stopped || started) return;
+    started = true;
     schedule(failure);
     ctx.ui.notify(`Stravia: ${failure.message}`, 'error');
   });
@@ -164,7 +194,7 @@ export default async function stravia(pi) {
     catalog = { models: [], imageModels: [] };
     failure = error;
   }
-  const image = registerStraviaImageGeneration(pi, config, catalog.imageModels);
+  let image = registerStraviaImageGeneration(pi, config, catalog.imageModels);
   const baseUrl = `${config.host}/v1`;
   const provider = {
     name: 'Stravia',
@@ -173,8 +203,16 @@ export default async function stravia(pi) {
     apiKey: piLiteralConfigValue(config.apiKey),
     authHeader: true,
     headers: { 'X-Stravia-Client': 'pi' },
-    refreshModels: async context => (await fetchStraviaCatalog(config, context?.signal)).models.map(toPiModel),
-    streamSimple: search || image ? piStraviaStream(pi, baseUrl, search, image) : undefined,
+    async refreshModels(context) {
+      // Pi refreshes cached state first, including immediately after registration.
+      if (context?.allowNetwork === false) return;
+      const updated = await fetchStraviaCatalog(config, context?.signal);
+      context?.signal?.throwIfAborted();
+      if (failure && !image) image = registerStraviaImageGeneration(pi, config, updated.imageModels);
+      return updated.models.map(toPiModel);
+    },
+    streamSimple: search || image || (failure && config.imageGeneration)
+      ? piStraviaStream(pi, baseUrl, search, () => image) : undefined,
     models: catalog.models.map(toPiModel),
   };
   if (failure) recoverPiCatalog(pi, provider, failure);
