@@ -4,7 +4,7 @@ import { onMount, tick, untrack } from 'svelte'
 import { afterNavigate, beforeNavigate, snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import { formatLogTime } from '#lib/format.js'
-import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
+import { interactionDisplayStatus, navigationOrder } from '#lib/observation-chain-visibility.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import MaximizeIcon from '@lucide/svelte/icons/maximize'
 import MinimizeIcon from '@lucide/svelte/icons/minimize'
@@ -643,16 +643,14 @@ async function refreshWindowAnchor(): Promise<void> {
       <Select.Content>
         {#if locatorOpen}
           <Select.Group>
-            {#each ws.canvasRoots as root (root.id)}
-              {#each root.interactions as item (item.id)}
-                {@const name = item.first_model_display_name?.trim() || item.first_route_id}
-                <Select.Item value={item.id} label={name}>
-                  <span class="[overflow-wrap:anywhere]">
-                    {name} · {observationStatusLabel(interactionDisplayStatus(item))}
-                  </span>
-                  <span class="font-technical text-xs text-muted-foreground">{formatLogTime(item.started_at)}</span>
-                </Select.Item>
-              {/each}
+            {#each ws.canvasRoots.flatMap((root) => root.interactions).sort(navigationOrder) as item (item.id)}
+              {@const name = item.first_model_display_name?.trim() || item.first_route_id}
+              <Select.Item value={item.id} label={name}>
+                <span class="[overflow-wrap:anywhere]">
+                  {name} · {observationStatusLabel(interactionDisplayStatus(item))}
+                </span>
+                <span class="font-technical text-xs text-muted-foreground">{formatLogTime(item.started_at)}</span>
+              </Select.Item>
             {/each}
           </Select.Group>
         {/if}

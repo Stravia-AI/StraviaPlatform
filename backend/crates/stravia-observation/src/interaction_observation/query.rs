@@ -1686,8 +1686,9 @@ impl ObservationStore {
                     .into();
             }
         }
-        let next_cursor =
-            (root_rows.len() > limit as usize).then(|| root_rows[limit as usize - 1].0.clone());
+        let next_cursor = (root_rows.len() > limit as usize)
+            .then(|| serde_json::to_string(&root_rows[limit as usize - 1]))
+            .transpose()?;
         Ok(ForestPage {
             anchor_at: window.anchor,
             window_index: window.index,
@@ -2388,6 +2389,26 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
     b.push(")");
 }
 
+// 游标只作用于聚合后的根页，不裁剪成员，也不影响总数。
+macro_rules! forest_page {
+    ($builder:ident, $query:ident, $limit:ident) => {{
+        if let Some(cursor) = &$query.cursor {
+            anyhow::ensure!(cursor.len() <= 1024, ObservationQueryError::InvalidFilter);
+            let (id, latest): (String, i64) =
+                serde_json::from_str(cursor).map_err(|_| ObservationQueryError::InvalidFilter)?;
+            $builder
+                .push(" WHERE (latest, root_id) < (")
+                .push_bind(latest)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        $builder
+            .push(" ORDER BY latest DESC, root_id DESC LIMIT ")
+            .push_bind($limit + 1);
+    }};
+}
+
 async fn forest_roots_sqlite(
     connection: &mut sqlx::SqliteConnection<'_>,
     q: &ForestQuery,
@@ -2415,13 +2436,9 @@ async fn forest_roots_sqlite(
     }
     b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
         .push_bind(min_runs)
-        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
-    if let Some(cursor) = &q.cursor {
-        b.push(" AND root_id>").push_bind(cursor);
-    }
-    b.push(" ORDER BY root_id LIMIT ")
-        .push_bind(limit + 1)
-        .push(") p ON TRUE ORDER BY p.root_id");
+        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots");
+    forest_page!(b, q, limit);
+    b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
     let query = b.build_query_as::<(Option<String>, Option<i64>, i64)>();
     let mut stream = query.fetch(&mut *connection);
     let mut total = 0;
@@ -2457,18 +2474,16 @@ async fn forest_roots_unfiltered_sqlite(
         .fetch_one(&mut *connection)
         .await?;
     let mut page = QueryBuilder::<sqlx::Sqlite>::new(
-        "SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE 1=1",
+        "SELECT root_id,latest FROM (SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE 1=1",
     );
     add_root_filters_sqlite(&mut page, q);
-    if let Some(c) = &q.cursor {
-        page.push(" AND i.root_id>").push_bind(c);
-    }
     page.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
         .push_bind(start);
     if bounded_end {
         page.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    page.push(" ORDER BY i.root_id LIMIT ").push_bind(limit + 1);
+    page.push(") matched_roots");
+    forest_page!(page, q, limit);
     Ok((
         total,
         page.build_query_as().fetch_all(&mut *connection).await?,
@@ -2501,13 +2516,9 @@ async fn forest_roots_postgres(
     }
     b.push(" GROUP BY m.root_id), eligible_roots AS (SELECT c.root_id,c.latest FROM scope_roots c LEFT JOIN run_counts rc ON rc.root_id=c.root_id WHERE COALESCE(rc.run_count,0)>=")
         .push_bind(min_runs)
-        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots WHERE TRUE");
-    if let Some(cursor) = &q.cursor {
-        b.push(" AND root_id>").push_bind(cursor);
-    }
-    b.push(" ORDER BY root_id LIMIT ")
-        .push_bind(limit + 1)
-        .push(") p ON TRUE ORDER BY p.root_id");
+        .push(") SELECT p.root_id,p.latest,c.total FROM (SELECT COUNT(*) AS total FROM eligible_roots) c LEFT JOIN (SELECT root_id,latest FROM eligible_roots");
+    forest_page!(b, q, limit);
+    b.push(") p ON TRUE ORDER BY p.latest DESC, p.root_id DESC");
     let query = b.build_query_as::<(Option<String>, Option<i64>, i64)>();
     let mut stream = query.fetch(&mut *connection);
     let mut total = 0;
@@ -2543,18 +2554,16 @@ async fn forest_roots_unfiltered_postgres(
         .fetch_one(&mut *connection)
         .await?;
     let mut page = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE TRUE",
+        "SELECT root_id,latest FROM (SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE TRUE",
     );
     add_root_filters_postgres(&mut page, q);
-    if let Some(c) = &q.cursor {
-        page.push(" AND i.root_id>").push_bind(c);
-    }
     page.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
         .push_bind(start);
     if bounded_end {
         page.push(" AND MAX(i.last_active_at)<").push_bind(end);
     }
-    page.push(" ORDER BY i.root_id LIMIT ").push_bind(limit + 1);
+    page.push(") matched_roots");
+    forest_page!(page, q, limit);
     Ok((
         total,
         page.build_query_as().fetch_all(&mut *connection).await?,
@@ -4518,7 +4527,8 @@ mod tests {
             batched_debug_scenario(&store).await?;
             management_known_input_scenario(&store).await?;
             outside_window_run_scenario(&store).await?;
-            combined_filter_scenario(&store).await
+            combined_filter_scenario(&store).await?;
+            forest_activity_pages(&store).await
         }
         .await;
         let cleanup = isolated.close().await;
@@ -5043,6 +5053,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forest_activity_pages_sqlite() -> anyhow::Result<()> {
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        forest_activity_pages(&ObservationStore::Sqlite(
+            pool,
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        ))
+        .await
+    }
+
+    async fn forest_activity_pages(store: &ObservationStore) -> anyhow::Result<()> {
+        for (id, at) in [("page-z", 90100), ("page-b", 90200), ("page-a", 90200)] {
+            admit_chain_node(store, id, id, None, 90000).await?;
+            admit_chain_node(store, &format!("{id}-child"), id, Some(id), at).await?;
+        }
+        for min_runs in [None, Some(2)] {
+            let mut query = ForestQuery {
+                start_at: Some(90000),
+                end_at: Some(90300),
+                min_runs,
+                limit: Some(1),
+                ..Default::default()
+            };
+            for expected in ["page-b", "page-a", "page-z"] {
+                let page = store.query_forest(query.clone()).await?;
+                assert_eq!(page.root_total, 3);
+                assert_eq!(page.roots[0].id, expected);
+                query.cursor = page.next_cursor;
+            }
+            assert!(query.cursor.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn forest_hides_roots_below_chain_run_count() -> anyhow::Result<()> {
         let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
         let store = ObservationStore::Sqlite(
@@ -5164,7 +5208,7 @@ mod tests {
             })
             .await?;
         let first_ids: Vec<_> = first.roots.iter().map(|root| root.id.as_str()).collect();
-        assert_eq!(first_ids, ["root-0", "root-1"]);
+        assert_eq!(first_ids, ["root-2", "root-1"]);
         assert_eq!(first.root_total, 3);
         let cursor = first.next_cursor.clone().expect("more matching roots");
 
@@ -5176,7 +5220,7 @@ mod tests {
             })
             .await?;
         let second_ids: Vec<_> = second.roots.iter().map(|root| root.id.as_str()).collect();
-        assert_eq!(second_ids, ["root-2"]);
+        assert_eq!(second_ids, ["root-0"]);
         assert_eq!(second.root_total, 3);
         assert_eq!(second.next_cursor, None);
 
@@ -5662,10 +5706,8 @@ mod tests {
             })
             .await?;
         assert_eq!(first.root_total, 2);
-        assert_eq!(first.roots[0].id, "combo");
-        assert_eq!(first.roots[0].interactions.len(), 2);
-        assert!(first.roots[0].interactions.iter().all(|item| item.matched));
-        assert_eq!(first.next_cursor.as_deref(), Some("combo"));
+        assert_eq!(first.roots[0].id, "combo-2");
+        assert!(first.next_cursor.is_some());
         let second = store
             .query_forest(ForestQuery {
                 limit: Some(1),
@@ -5674,7 +5716,9 @@ mod tests {
             })
             .await?;
         assert_eq!(second.root_total, 2);
-        assert_eq!(second.roots[0].id, "combo-2");
+        assert_eq!(second.roots[0].id, "combo");
+        assert_eq!(second.roots[0].interactions.len(), 2);
+        assert!(second.roots[0].interactions.iter().all(|item| item.matched));
         assert_eq!(second.next_cursor, None);
 
         for mask in 0..16 {
@@ -5688,7 +5732,7 @@ mod tests {
             let expected_roots = if mask & 1 != 0 {
                 vec!["combo"]
             } else {
-                vec!["combo", "combo-2"]
+                vec!["combo-2", "combo"]
             };
             let expected_members = if mask == 0 {
                 vec!["combo-a", "combo-b"]
@@ -5720,7 +5764,12 @@ mod tests {
                 })
                 .await?;
             for members in [
-                &page.roots[0].interactions,
+                &page
+                    .roots
+                    .iter()
+                    .find(|root| root.id == "combo")
+                    .expect("matching combo")
+                    .interactions,
                 &detail.root.interactions,
                 &changes.changes[0].interactions,
             ] {

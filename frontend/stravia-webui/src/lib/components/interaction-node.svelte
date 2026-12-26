@@ -50,10 +50,10 @@ const usage = $derived([
     data.subdued && 'node-subdued',
   ]}
   aria-label={cardLabel}>
-  <header class="flex min-w-0 items-start justify-between gap-3">
+  <header class="flex h-10 min-w-0 shrink-0 items-start justify-between gap-3">
     <div class="min-w-0">
       <time
-        class="font-technical block text-[11px] text-muted-foreground"
+        class="font-technical block truncate text-[11px] text-muted-foreground tabular-nums"
         datetime={new Date(interaction.started_at).toISOString()}>
         {formatLogTime(interaction.started_at)}
       </time>
@@ -187,6 +187,7 @@ const usage = $derived([
   transform: rotate(45deg);
 }
 .usage-grid {
+  font-variant-numeric: tabular-nums;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-block: 1px solid var(--border);

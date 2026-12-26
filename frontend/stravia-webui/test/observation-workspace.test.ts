@@ -879,7 +879,7 @@ describe('stream updates', () => {
     expect(h.snap().selectedLiveBlocks.map((b) => b.block_id)).toEqual(['b2'])
   })
 
-  test('follow moves to the card whose input or output preview changed and ignores other updates', async () => {
+  test('follow batches first visible roots only, and remains paused after closing the latest inspector', async () => {
     let sequence = 10
     let changed: InteractionSummary[] = []
     const h = harness({
@@ -900,7 +900,7 @@ describe('stream updates', () => {
           reset_required: false,
           changes: [
             {
-              root_id: 'root1',
+              root_id: changed[0].root_id,
               last_active_at: 999_500,
               interactions: changed,
               removed_interaction_ids: [],
@@ -919,27 +919,41 @@ describe('stream updates', () => {
     // 状态等非预览变化只刷新卡片，不移动视口。
     await update(summary('i1', { status: 'running' }))
     expect(h.focusNodeCalls).toEqual([])
-    // 跟随有更新的卡片，而不是最新卡片：i2 的输出预览追加，i1 的用户输入预览出现。
     await update(summary('i2', { output: content('answer') }))
-    expect(h.focusNodeCalls).toEqual(['i2'])
     await update(summary('i1', { input: content('question') }))
-    expect(h.focusNodeCalls).toEqual(['i2', 'i1'])
-    // 预览文本没变的重复刷新不算更新。
-    await update(summary('i1', { input: content('question') }))
-    expect(h.focusNodeCalls).toEqual(['i2', 'i1'])
-    // 新卡片出现时还没有预览不抢视口；带上预览后才跟随。
-    await update(summary('i3'))
-    expect(h.focusNodeCalls).toEqual(['i2', 'i1'])
-    await update(summary('i3', { output: content('hello') }))
-    expect(h.focusNodeCalls).toEqual(['i2', 'i1', 'i3'])
-
-    // 暂停后只点亮「新活动·跟随」，不移动视口；非预览变化不点亮。
-    h.controller.pauseFollow()
-    await update(summary('i3', { status: 'running', output: content('hello') }))
-    expect(h.snap().hasNewActivity).toBe(false)
-    await update(summary('i3', { output: content('hello world') }))
+    await update(summary('child', { parent_interaction_id: 'i1' }))
+    await update(
+      summary('failure', { root_id: 'failed', status: 'failed', failed_request: true, client_output_delivered: false }),
+    )
+    await h.advance(200)
+    expect(h.focusNodeCalls).toEqual([])
+    const added = summary('i3', { root_id: 'r3', started_at: 999_900 })
+    await update(added)
+    await h.advance(100)
+    await update(summary('i4', { root_id: 'r4', started_at: 999_800 }))
+    await h.advance(99)
+    expect(h.focusNodeCalls).toEqual([])
+    await h.advance(1)
+    expect(h.focusNodeCalls).toEqual(['i3'])
+    await update({ ...added, output: content('hello') })
+    await h.advance(200)
+    expect(h.focusNodeCalls).toEqual(['i3'])
+    expect(h.snap().latestInteraction?.id).toBe('i3')
+    expect(h.snap().canvasRoots.map(({ id }) => id)).toEqual(['root1', 'r4', 'r3'])
+    await h.controller.selectInteraction(added)
+    h.controller.closeInspector()
+    expect(h.snap().followPaused).toBe(true)
+    await update(summary('i5', { root_id: 'r5' }))
+    await h.advance(200)
     expect(h.snap().hasNewActivity).toBe(true)
-    expect(h.focusNodeCalls).toEqual(['i2', 'i1', 'i3'])
+    expect(h.focusNodeCalls).toEqual(['i3'])
+    h.controller.resumeFollow()
+    expect(h.snap().followPaused).toBe(false)
+    expect(h.snap().hasNewActivity).toBe(false)
+    await update(summary('i6', { root_id: 'r6' }))
+    h.controller.pauseFollow()
+    await h.advance(200)
+    expect(h.focusNodeCalls).toEqual(['i3'])
   })
 
   test('live_gap routes capacity gaps away from save-failure gaps', async () => {
@@ -1844,7 +1858,7 @@ describe('bounded refresh orchestration', () => {
 })
 
 describe('live window clock', () => {
-  test('advanceClock reloads the forest when loaded roots aged out of the window', async () => {
+  test('advanceClock expires old roots locally without refocusing', async () => {
     const h = harness({ forest: () => Promise.resolve(forestPage([root('old', [summary('i1')], 500_000)])) })
     await h.controller.start()
     expect(h.calls.filter((c) => c.method === 'forest')).toHaveLength(1)
@@ -1852,7 +1866,10 @@ describe('live window clock', () => {
     h.controller.advanceClock()
     await Promise.resolve()
     await Promise.resolve()
-    expect(h.calls.filter((c) => c.method === 'forest')).toHaveLength(2)
+    expect(h.calls.filter((c) => c.method === 'forest')).toHaveLength(1)
+    expect(h.snap().canvasRoots).toEqual([])
+    expect(h.snap().rootTotal).toBe(0)
+    expect(h.focusLatestCalls).toHaveLength(1)
     expect(h.snap().windowStart).toBe(600_000)
   })
 

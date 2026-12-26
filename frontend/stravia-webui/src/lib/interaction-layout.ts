@@ -1,6 +1,11 @@
 import dagre from '@dagrejs/dagre'
 
-import { interactionNodeWidth as nodeWidth, interactionNodeHeight as nodeHeight } from './interaction-node-geometry'
+import {
+  rootGap,
+  shelfWidth,
+  interactionNodeWidth as nodeWidth,
+  interactionNodeHeight as nodeHeight,
+} from './interaction-node-geometry'
 import type { InteractionSummary } from '#lib/types.js'
 
 export interface LayoutPosition {
@@ -31,13 +36,16 @@ export interface CachedLayout {
   topology: string
   positions: LayoutPosition[]
   width: number
+  slot?: { x: number; y: number }
 }
-
-const rootGap = 160
 
 export function layoutForest(request: LayoutRequest, layouts: Map<string, CachedLayout>): LayoutPosition[] {
   const positions: LayoutPosition[] = []
   let columnX = 0
+  let rowY = 0
+  let rowHeight = 0
+  let previousSlot: CachedLayout['slot']
+  let retainSlots = true
   const roots = new Map(request.roots.map((root) => [root.id, root]))
   const nodeRoots = new Map(
     request.roots.flatMap((root) => root.interactions.map((interaction) => [interaction.id, root.id] as const)),
@@ -71,15 +79,15 @@ export function layoutForest(request: LayoutRequest, layouts: Map<string, Cached
     else componentMap.set(key, [root.id])
   }
   // 观察关联只合并画布布局分组，不改写后端的执行父链或根节点身份。
-  // 列顺序按根请求 started_at 新→左；不用 last_active_at，避免运行中的链左右跳动。
+  // 按组内最早请求从左到右、从上到下排列；不用 last_active_at，避免运行中的链左右跳动。
   const groups = [...componentMap.values()]
     .map((ids) => ({
       id: [...ids].sort()[0],
-      startedAt: Math.max(0, ...ids.map((id) => roots.get(id)?.startedAt ?? 0)),
+      startedAt: Math.min(...ids.map((id) => roots.get(id)?.startedAt ?? 0)),
       interactions: ids.flatMap((id) => roots.get(id)?.interactions ?? []),
       edges: ids.flatMap((id) => rootEdges.get(id) ?? []),
     }))
-    .toSorted((left, right) => right.startedAt - left.startedAt || left.id.localeCompare(right.id))
+    .toSorted((left, right) => left.startedAt - right.startedAt || left.id.localeCompare(right.id))
   const retainedIds = new Set(groups.map((group) => group.id))
   for (const id of layouts.keys()) if (!retainedIds.has(id)) layouts.delete(id)
 
@@ -105,7 +113,21 @@ export function layoutForest(request: LayoutRequest, layouts: Map<string, Cached
       layout = { topology, positions: relativePositions, width: maxX - minX }
       layouts.set(root.id, layout)
     }
-    for (const position of layout.positions) positions.push({ ...position, x: columnX + position.x })
+    // 淘汰时沿用幸存组的列和换行边界；整行消失才收回行高。插入历史或树变宽时重新装箱。
+    const slot = layout.slot
+    retainSlots &&=
+      !!slot && (!previousSlot || slot.y > previousSlot.y || (slot.y === previousSlot.y && slot.x > previousSlot.x))
+    if (columnX && (columnX + layout.width > shelfWidth || (retainSlots && previousSlot?.y !== slot?.y))) {
+      rowY += rowHeight + 64
+      columnX = rowHeight = 0
+    }
+    if (retainSlots && slot) columnX = slot.x
+    previousSlot = slot
+    layout.slot = { x: columnX, y: rowY }
+    for (const position of layout.positions) {
+      positions.push({ ...position, x: columnX + position.x, y: rowY + position.y })
+      rowHeight = Math.max(rowHeight, position.y + nodeHeight)
+    }
     columnX += layout.width + rootGap
   }
 

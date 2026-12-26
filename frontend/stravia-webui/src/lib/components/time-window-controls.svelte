@@ -110,6 +110,7 @@ let {
   flex-shrink: 1;
 }
 .range-label {
+  font-variant-numeric: tabular-nums;
   font-family: var(--font-technical);
   font-size: 0.75rem;
   white-space: normal;

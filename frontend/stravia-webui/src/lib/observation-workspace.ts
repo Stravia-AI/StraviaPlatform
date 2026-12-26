@@ -1,4 +1,3 @@
-import { contentRefsKey } from '#lib/observation-contents.js'
 import { CanvasLinkIndex } from '#lib/interaction-canvas-links.js'
 import { hiddenFailureNode } from '#lib/observation-chain-visibility.js'
 import { mergeObservationRuns, retainLiveBlocks, withoutCommittedBlocks } from '#lib/observation-state.js'
@@ -71,7 +70,7 @@ export interface ObservationWorkspacePersistedState extends ObservationFilters {
   windowEnd: number
 }
 
-export const OBSERVATION_BATCH_SIZE = 12
+export const OBSERVATION_BATCH_SIZE = 24
 export const OBSERVATION_MAX_WINDOW_MS = 86_400_000
 export const OBSERVATION_DEFAULT_WINDOW_MS = 10 * 60_000
 export const OBSERVATION_PRESET_MINUTES = [5, 10, 30, 60, 240, 720, 1440]
@@ -92,14 +91,16 @@ export function isValidObservationRange(startMs: number, endMs: number, maxEndMs
   )
 }
 
-// 卡片上的用户输入预览或模型输出预览是否有更新（引用的正文 id 序列变化）；新出现的卡片只在已带引用时算更新，
-// 避免刚创建、尚无内容的卡片抢走视口。
-function previewUpdated(before: InteractionSummary | undefined, after: InteractionSummary): boolean {
-  if (!before) return after.input.refs.length > 0 || after.output.refs.length > 0
-  return (
-    contentRefsKey(before.input) !== contentRefsKey(after.input) ||
-    contentRefsKey(before.output) !== contentRefsKey(after.output)
+const FOLLOW_BATCH_MS = 200
+
+function firstCard(root: ForestRoot): InteractionSummary {
+  return root.interactions.reduce((first, item) =>
+    item.started_at < first.started_at || (item.started_at === first.started_at && item.id < first.id) ? item : first,
   )
+}
+
+function newestFirst(a: InteractionSummary, b: InteractionSummary): number {
+  return b.started_at - a.started_at || a.id.localeCompare(b.id)
 }
 
 /** logs 页需要的 admin.observations 窄面；admin.observations 结构满足此接口。 */
@@ -129,7 +130,7 @@ export type ObservationWorkspaceSubscribeLive = (
 /** 控制器不触达 DOM：聚焦/适配由页面以 tick+canvas 实现；错误由页面 toast。 */
 export interface ObservationWorkspaceHooks {
   focusLatest(): void | Promise<void>
-  focusNode(id: string): void | Promise<void>
+  focusNode(id: string, automatic?: boolean): void | Promise<void>
   fitAfterAllLoaded(): void | Promise<void>
   onError(error: unknown): void
   clearContents?(refreshing: boolean): void
@@ -390,6 +391,11 @@ export class ObservationWorkspaceController {
 
   #followPaused = false
   #hasNewActivity = false
+  #seenRoots = new Set<string>()
+  #lastNewCardId?: string
+  #pendingFollow = new Set<string>()
+  #followTimer?: ReturnType<typeof setTimeout>
+  #followDeadline?: number
   #migratedRoots = new Set<string>()
   // 交互链路成员规则：零客户端可见输出且最终失败的交互默认不进画布；「失败的请求」页
   // 跳转、深链与跟随聚焦把它显式 reveal 后才可见。
@@ -570,11 +576,13 @@ export class ObservationWorkspaceController {
     this.#selectionVersion += 1
     this.#stream?.close()
     this.#liveStream?.close()
+    this.#cancelFollow()
     if (this.#refreshTimer) clearTimeout(this.#refreshTimer)
   }
 
-  /** 页面秒针：推进 live 窗口边界，窗口内过期内容触发整页重查而非本地过滤。 */
+  /** 秒针只在本地淘汰过期根；检查器和待同步的根留到下一次空闲时处理。 */
   advanceClock(): void {
+    if (this.#followDeadline !== undefined && this.#now() >= this.#followDeadline) this.#flushFollow()
     if (this.#resetRecoveryPending) {
       this.#updateLiveBounds()
       this.#publish()
@@ -589,7 +597,17 @@ export class ObservationWorkspaceController {
     if (!this.#liveWindow) return
     this.#updateLiveBounds()
     if (!this.#loading && !this.#loadingMore && this.#roots.some((root) => root.last_active_at < this.#windowStart)) {
-      void this.#loadForest(true)
+      const retained = this.#roots.filter(
+        (root) =>
+          root.last_active_at >= this.#windowStart ||
+          root.id === this.#selectedInteraction?.root_id ||
+          this.#pendingRoots.has(root.id) ||
+          this.#inFlightRoots.has(root.id),
+      )
+      if (retained.length !== this.#roots.length) {
+        this.#rootTotal = Math.max(retained.length, this.#rootTotal - (this.#roots.length - retained.length))
+        this.#roots = retained
+      }
     }
     if (
       this.#activeTab === 'client-errors' &&
@@ -778,7 +796,7 @@ export class ObservationWorkspaceController {
     this.#requestedInteractionId = interaction.id
     this.#openLive(interaction.id, selection)
     this.#detailLoading = true
-    if (interaction.id !== this.#latestInteraction()?.id) this.#followPaused = true
+    this.#followPaused = true
     this.#publish()
     const request = ++this.#detailRequest
     try {
@@ -815,6 +833,7 @@ export class ObservationWorkspaceController {
     keepDetail = false,
     propagate = false,
   ): Promise<void> {
+    this.#followPaused = true
     const detailVersion = state.beginDetail()
     state.selected = item
     if (!keepDetail) state.detail = undefined
@@ -916,6 +935,7 @@ export class ObservationWorkspaceController {
       this.#revealedFailures = new Set([...this.#revealedFailures, id])
       this.#roots = [...this.#roots.filter((root) => root.id !== snapshot.root.id), snapshot.root]
       this.#rootSequences.set(snapshot.root.id, snapshot.snapshot_sequence)
+      this.#trackVisibleRoots(false)
       this.#publish()
       await this.#hooks.focusNode(id)
     } catch (error) {
@@ -1095,12 +1115,53 @@ export class ObservationWorkspaceController {
     state.flight = flight
   }
 
+  #cancelFollow(): void {
+    clearTimeout(this.#followTimer)
+    this.#followTimer = undefined
+    this.#followDeadline = undefined
+    this.#pendingFollow.clear()
+  }
+
+  #flushFollow(): void {
+    const target = this.#canvasView()
+      .interactions.filter((item) => this.#pendingFollow.has(item.id))
+      .sort(newestFirst)[0]
+    this.#cancelFollow()
+    if (!target || !this.#liveWindow || this.#activeTab !== 'interactions') return
+    if (this.#followPaused) {
+      this.#hasNewActivity = true
+      this.#publish()
+    } else void this.#hooks.focusNode(target.id, true)
+  }
+
+  #trackVisibleRoots(liveChange: boolean): void {
+    for (const root of this.#canvasView().canvasRoots) {
+      if (this.#seenRoots.has(root.id)) continue
+      this.#seenRoots.add(root.id)
+      if (!liveChange || !this.#liveWindow) continue
+      const first = firstCard(root)
+      const last = this.#lastNewCardId && this.#rootIndex().byId.get(this.#lastNewCardId)
+      if (!last || newestFirst(first, last) < 0) this.#lastNewCardId = first.id
+      if (this.#followPaused) {
+        this.#hasNewActivity = true
+        continue
+      }
+      this.#pendingFollow.add(first.id)
+      if (this.#followTimer === undefined) {
+        this.#followDeadline = this.#now() + FOLLOW_BATCH_MS
+        this.#followTimer = setTimeout(() => this.#flushFollow(), FOLLOW_BATCH_MS)
+      }
+    }
+  }
+
   pauseFollow(): void {
     this.#followPaused = true
     this.#publish()
   }
 
   resumeFollow(): void {
+    if (this.#selectedInteraction || !this.#liveWindow) return
+    this.#cancelFollow()
     this.#followPaused = false
     this.#hasNewActivity = false
     this.#publish()
@@ -1169,6 +1230,7 @@ export class ObservationWorkspaceController {
         ),
       }))
       .filter((root) => root.interactions.length > 0)
+      .sort((a, b) => firstCard(a).started_at - firstCard(b).started_at || a.id.localeCompare(b.id))
     const next = {
       roots: this.#roots,
       revealed: this.#revealedFailures,
@@ -1179,13 +1241,17 @@ export class ObservationWorkspaceController {
     return next
   }
 
-  /** 单遍取最新：运行中优先，其次 last_active_at；同值时保留先出现的成员（与原稳定排序一致）。 */
+  /** 回到最新优先定位新入画布的根；初次加载时优先运行中的交互。 */
   #latestInteraction(): InteractionSummary | undefined {
     const view = this.#canvasView()
     const cached = this.#latestCache
     if (cached && cached.canvasRoots === view.canvasRoots) return cached.value
     let latest: InteractionSummary | undefined
     for (const interaction of view.interactions) {
+      if (interaction.id === this.#lastNewCardId) {
+        latest = interaction
+        break
+      }
       if (!latest) {
         latest = interaction
         continue
@@ -1245,6 +1311,7 @@ export class ObservationWorkspaceController {
     this.#roots = replace
       ? page.roots
       : [...this.#roots, ...page.roots.filter((root) => !this.#roots.some((known) => known.id === root.id))]
+    this.#trackVisibleRoots(false)
     if (replace || page.snapshot_sequence >= this.#rootTotalSequence) {
       this.#rootTotal = page.root_total
       this.#rootTotalSequence = page.snapshot_sequence
@@ -1327,7 +1394,7 @@ export class ObservationWorkspaceController {
       this.#applyPage(page, replace, advanceStream)
       this.#loadError = this.#rootErrors.values().next().value
       this.#publish()
-      if (replace && this.#liveWindow && !this.#followPaused) await this.#hooks.focusLatest()
+      if (replace && advanceStream && this.#liveWindow && !this.#followPaused) await this.#hooks.focusLatest()
     } catch (error) {
       if (version === this.#rangeVersion && request === this.#forestRequest && !this.#denied(error))
         this.#loadError = error
@@ -1500,7 +1567,13 @@ export class ObservationWorkspaceController {
     this.#liveTerminalEpoch += 1
   }
 
-  #resetRefreshState(clearRows = false): void {
+  #resetRefreshState(clearRows = false, preserveSeen = false): void {
+    this.#cancelFollow()
+    if (!preserveSeen) {
+      this.#seenRoots.clear()
+      this.#lastNewCardId = undefined
+      this.#hasNewActivity = false
+    }
     this.#pendingStream = undefined
     this.#rootBatchRequest = undefined
     this.#nextCursor = null
@@ -1571,7 +1644,7 @@ export class ObservationWorkspaceController {
     if (update.type === 'reset_required') {
       this.#rangeVersion += 1
       const version = this.#rangeVersion
-      this.#resetRefreshState()
+      this.#resetRefreshState(false, true)
       // 隐藏页签在重置期间不会被重查：清空其旧行，避免清空历史后残留过期 DOM（保留当前选中详情待下方校验）。
       if (this.#activeTab !== 'client-errors') {
         this.#clientErrorList.items = []
@@ -1770,7 +1843,6 @@ export class ObservationWorkspaceController {
         await this.#onStreamUpdate({ type: 'reset_required', snapshot_sequence: page.snapshot_sequence })
         return
       }
-      let updatedCard: InteractionSummary | undefined
       for (const change of page.changes) {
         if (page.snapshot_sequence < (this.#rootSequences.get(change.root_id) ?? 0)) continue
         const previous = this.#roots.find((root) => root.id === change.root_id)
@@ -1794,10 +1866,6 @@ export class ObservationWorkspaceController {
         const changesById = new Map(change.interactions.map((item) => [item.id, item]))
         const knownById = new Map(previous?.interactions.map((item) => [item.id, item]))
         const removed = new Set(change.removed_interaction_ids)
-        for (const item of change.interactions) {
-          if (removed.has(item.id) || !previewUpdated(knownById.get(item.id), item)) continue
-          if (!updatedCard || item.last_active_at >= updatedCard.last_active_at) updatedCard = item
-        }
         if (
           (!change.removal_reason || change.removal_reason === 'window') &&
           selection === this.#selectionVersion &&
@@ -1836,11 +1904,8 @@ export class ObservationWorkspaceController {
       this.#appliedSequence = Math.max(this.#appliedSequence, page.snapshot_sequence)
       ids.forEach((id) => this.#rootErrors.delete(id))
       this.#loadError = this.#rootErrors.values().next().value
-      // 自动跟随只响应卡片上用户输入预览或模型输出预览的变化；状态、用量、思考与工具调用
-      // 照常刷新卡片，但不点亮跟随入口，也不移动视口。
-      if (updatedCard && this.#followPaused) this.#hasNewActivity = true
+      this.#trackVisibleRoots(true)
       this.#publish()
-      if (updatedCard && !this.#followPaused && this.#liveWindow) void this.#hooks.focusNode(updatedCard.id)
     } catch (error) {
       if (version === this.#rangeVersion && !this.#denied(error)) {
         ids.forEach((id) => this.#rootErrors.set(id, error))

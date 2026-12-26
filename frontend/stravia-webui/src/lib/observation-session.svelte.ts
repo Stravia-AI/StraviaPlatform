@@ -13,7 +13,7 @@ export interface ObservationViewportHandle {
   readonly canvas?: {
     focusLatest(): Promise<void>
     fitAfterAllLoaded(): Promise<void>
-    focusNode(id: string): Promise<void>
+    focusNode(id: string, automatic?: boolean): Promise<void>
   }
   readonly platformPanel?: {
     readonly results: {
@@ -48,10 +48,10 @@ export function createObservationSession(
         await tick()
         await viewport()?.canvas?.focusLatest()
       },
-      focusNode: async (id) => {
+      focusNode: async (id, automatic) => {
         if (ws.activeTab !== 'interactions') return
         await tick()
-        await viewport()?.canvas?.focusNode(id)
+        await viewport()?.canvas?.focusNode(id, automatic)
       },
       fitAfterAllLoaded: async () => {
         if (ws.activeTab !== 'interactions') return
