@@ -644,17 +644,12 @@ async fn non_responses_plugins_omit_native_compaction_and_deliver_inference() ->
                 "response": {"id": "compaction-drop-gateway", "modelId": "upstream-model"}
             }),
         ),
-        (
-            "command-code",
-            "command-code",
-            "/alpha/generate",
-            Value::Null,
-        ),
+        ("command-code", "command-code", "/v1/generate", Value::Null),
     ] {
         let request_count = if vendor == "command-code" { 6 } else { 2 };
         let (base_url, server) = local_upstream(request_count, move |request| {
             if vendor == "command-code" {
-                if request.path == "/alpha/generate" {
+                if request.path == "/v1/generate" {
                     MockResponse::bytes(
                         "text/event-stream",
                         b"{\"type\":\"text-delta\",\"text\":\"done\"}\n{\"type\":\"finish\",\"finishReason\":\"stop\"}\n".to_vec(),

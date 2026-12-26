@@ -767,13 +767,13 @@ async fn provider_create_accepts_builtin_vendors_and_codes_catalog_mismatches() 
             axum::Router::new()
                 .route("/provider/v1/models", mock_models)
                 .route(
-                    "/alpha/whoami",
+                    "/v1/whoami",
                     axum::routing::get(|| async {
                         axum::Json(serde_json::json!({"org": {"id": "test-org"}}))
                     }),
                 )
                 .route(
-                    "/alpha/billing/subscriptions",
+                    "/v1/billing/subscriptions",
                     axum::routing::get(|| async {
                         axum::Json(serde_json::json!({
                             "success": true,
