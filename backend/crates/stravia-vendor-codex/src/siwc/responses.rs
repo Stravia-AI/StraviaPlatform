@@ -2,7 +2,11 @@ use super::*;
 use stravia_vendor_sdk::net::{Coding, Request};
 
 fn local_tool(tool: &Value) -> bool {
-    matches!(tool["type"].as_str(), Some("function" | "custom"))
+    // Responses 入口已将 namespace 成员限定为本地 function / custom；保留声明以匹配历史调用。
+    matches!(
+        tool["type"].as_str(),
+        Some("function" | "custom" | "namespace")
+    )
 }
 
 fn project_tools(fields: &mut serde_json::Map<String, Value>) -> Result<(), PluginError> {
@@ -10,7 +14,13 @@ fn project_tools(fields: &mut serde_json::Map<String, Value>) -> Result<(), Plug
     let tools = fields.get_mut("tools").and_then(Value::as_array_mut);
     let tools = match tools {
         Some(tools) => {
-            tools.retain(local_tool);
+            tools.retain(|tool| {
+                local_tool(tool)
+                    && (tool["type"] != "namespace"
+                        || tool["tools"]
+                            .as_array()
+                            .is_some_and(|members| !members.is_empty()))
+            });
             tools.as_slice()
         }
         None => &[],
@@ -256,6 +266,49 @@ fn classify(value: &Value, status: Option<u16>, headers: Option<&Fields>) -> Opt
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn outbound_namespace_matches_history_and_uses_plain_parameters() {
+        use stravia_protocol_codec::codec::open_responses::{
+            decoder::ResponsesDecoder, encoder::ResponsesEncoder,
+        };
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["message","encrypted"],
+            "properties":{"message":{"type":"string","description":"Task"},"encrypted":{"type":"boolean"}}
+        });
+        let mut annotated = schema.clone();
+        annotated["properties"]["message"]["encrypted"] = true.into();
+        let names = ["spawn_agent", "send_message", "followup_task"];
+        let members =
+            names.map(|name| json!({"type":"function","name":name,"parameters":annotated}));
+        let request = ResponsesDecoder.decode_request(json!({
+            "model":"test", "input":[
+                {"type":"function_call","call_id":"call_1","namespace":"collaboration","name":"spawn_agent","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_1","output":"ok"}
+            ],
+            "tools":[{"type":"namespace","name":"collaboration","tools":members}]
+        })).unwrap();
+        let payload = stravia_vendor_runtime::encode_request_payload(&request, "open-responses");
+        let guest: AiRequest = serde_json::from_slice(&payload.body).unwrap();
+        let codex = crate::codex::encode_tools(&guest, crate::codex::BodyOperation::Http);
+        let (mut body, _) = ResponsesEncoder.encode_request(guest).unwrap();
+        let check = |tools: &Value| {
+            assert_eq!(tools[0]["name"], "collaboration");
+            assert_eq!(
+                tools[0]["tools"],
+                json!(names.map(|name| json!({"type":"function","name":name,"parameters":schema})))
+            );
+        };
+        check(&body["tools"]);
+        check(&json!(codex));
+        project(&mut body).unwrap();
+        check(&body["tools"]);
+        assert_eq!(body["input"][0]["namespace"], "collaboration");
+        let (original, _) = ResponsesEncoder.encode_request(request).unwrap();
+        assert_eq!(original["tools"][0]["tools"], json!(members));
+        let mut empty = json!({"tools":[{"type":"namespace","name":"empty","tools":[]}],"tool_choice":"required"});
+        assert!(project(&mut empty).is_err());
+    }
+
     #[test]
     fn outbound_whitelist_preserves_function_schema() {
         let mut body = json!({"input":[{"type":"message","role":"system","content":"instructions"}],"tools":[{"type":"function","parameters":{"properties":{"temperature":{"type":"string"},"metadata":{}}}}]});

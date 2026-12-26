@@ -1,4 +1,6 @@
 //! Format-1 aliases are derived at the plugin boundary, never canonical state.
+mod tool_schema;
+
 use std::collections::BTreeMap;
 
 use serde::{
@@ -250,7 +252,8 @@ struct RequestView<'a> {
 impl Serialize for RequestView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let r = self.request;
-        let (variant, ext, ingress) = projection(r, self.family);
+        let (tools, native_tools) = tool_schema::outbound_tools(r);
+        let (variant, ext, ingress) = projection(r, self.family, &native_tools);
         let extension = variant.map(|name| BTreeMap::from([(name, Field::Object(ext))]));
         let mut map = serializer.serialize_map(None)?;
         macro_rules! field {
@@ -262,7 +265,7 @@ impl Serialize for RequestView<'_> {
         field!(items);
         field!(generation);
         field!(stream);
-        field!(tools);
+        map.serialize_entry("tools", &tools)?;
         if let Some(instructions) = &r.instructions {
             map.serialize_entry("instructions", instructions)?;
         }
@@ -280,6 +283,7 @@ impl Serialize for RequestView<'_> {
         map.serialize_entry(
             "parameters",
             &ParametersView {
+                native_tools: &native_tools,
                 request: r,
                 family: self.family,
             },
@@ -350,6 +354,7 @@ impl Serialize for ToolChoiceView<'_> {
     }
 }
 struct ParametersView<'a> {
+    native_tools: &'a [NativeTool],
     request: &'a AiRequest,
     family: Option<Protocol>,
 }
@@ -382,22 +387,22 @@ impl Serialize for ParametersView<'_> {
         {
             map.serialize_entry("context_management", &CompactionView { control })?;
         }
-        if !p.native_tools.is_empty() {
-            map.serialize_entry("native_tools", &p.native_tools)?;
+        if !self.native_tools.is_empty() {
+            map.serialize_entry("native_tools", self.native_tools)?;
         }
         map.serialize_entry("resets", &p.resets)?;
         if let Some(count) = p.logprobs {
             map.serialize_entry("logprobs", &true)?;
             map.serialize_entry("top_logprobs", &count)?;
         }
-        map.serialize_entry("hosted_tools", &HostedProjection(&p.native_tools))?;
+        map.serialize_entry("hosted_tools", &HostedProjection(self.native_tools))?;
         map.serialize_entry(
             "instructions_specified",
             &(self.request.instructions.is_some() || p.resets(ParameterReset::Instructions)),
         )?;
         map.serialize_entry(
             "hosted_tools_specified",
-            &(!p.native_tools.is_empty() || p.resets(ParameterReset::NativeTools)),
+            &(!self.native_tools.is_empty() || p.resets(ParameterReset::NativeTools)),
         )?;
         if let Some(user) = &p.end_user_id {
             map.serialize_entry("end_user", user)?;
@@ -557,10 +562,11 @@ fn format_fields(format: &ResponseFormat, chat: bool) -> Fields<'_> {
     }
     result
 }
-fn projection(
-    r: &AiRequest,
+fn projection<'a>(
+    r: &'a AiRequest,
     family: Option<Protocol>,
-) -> (Option<&'static str>, Fields<'_>, Fields<'_>) {
+    native_tools: &'a [NativeTool],
+) -> (Option<&'static str>, Fields<'a>, Fields<'a>) {
     let p = &r.parameters;
     let mut ext = Fields::new();
     let mut ingress = Fields::new();
@@ -579,8 +585,7 @@ fn projection(
                 String
             );
             optional!(ext, "verbosity", p.verbosity.map(verbosity), String);
-            if let Some(options) = p
-                .native_tools
+            if let Some(options) = native_tools
                 .iter()
                 .find_map(native_tool_to_chat_web_search_options)
             {
@@ -747,7 +752,7 @@ fn projection(
             ext.insert(
                 "passthrough_tools",
                 Field::Native(NativeProjection {
-                    tools: &p.native_tools,
+                    tools: native_tools,
                     family: NativeFamily::Responses,
                 }),
             );
@@ -784,7 +789,7 @@ fn projection(
             ext.insert(
                 "server_tools",
                 Field::Native(NativeProjection {
-                    tools: &p.native_tools,
+                    tools: native_tools,
                     family: NativeFamily::Anthropic,
                 }),
             );
@@ -913,6 +918,22 @@ mod tests {
             projected["meta"]["vendor"]["ingress"]["__anthropic_metadata"]["user_id"],
             "user"
         );
+    }
+
+    #[test]
+    fn tool_schema_policy_applies_to_legacy_aliases() {
+        let mut request = AiRequest::new("model", Vec::new());
+        request.parameters.native_tools.push(ir::native_tool_from_responses(&json!({
+            "type":"tool_search", "execution":"client", "parameters":{"type":"object", "encrypted":true}
+        })).unwrap());
+        let projected = value(&request, "open-responses");
+        for tool in [
+            &projected["parameters"]["native_tools"][0],
+            &projected["parameters"]["hosted_tools"][0]["definition"],
+            &projected["ext"]["OpenResponses"]["passthrough_tools"][0],
+        ] {
+            assert_eq!(tool["parameters"], json!({"type":"object"}));
+        }
     }
 
     #[test]

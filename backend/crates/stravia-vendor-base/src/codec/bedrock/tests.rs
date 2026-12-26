@@ -471,13 +471,7 @@ fn bedrock_omits_unrepresentable_tool_choices_and_native_tools() {
             }))
             .unwrap();
         request.tool_choice = Some(choice);
-        request.parameters.native_tools = vec![NativeTool::WebSearch(WebSearchTool {
-            max_uses: None,
-            allowed_domains: vec![],
-            blocked_domains: vec![],
-            user_location: None,
-            context_size: None,
-        })];
+        request.parameters.native_tools = vec![NativeTool::WebSearch(WebSearchTool::default())];
         let (body, _) = BedrockConverseV1.encode_request(request).unwrap();
         assert!(body["toolConfig"].get("toolChoice").is_none());
         assert_eq!(body["toolConfig"]["tools"].as_array().unwrap().len(), 1);
@@ -844,11 +838,17 @@ fn encodes_converse_tool_config_not_chat_completions() {
     request.tools = Some(vec![ToolSpec {
         name: "weather".into(),
         description: None,
-        parameters: json!({"type":"object"}),
+        parameters: json!({"type":"object","properties":{"message":{"type":"string","encrypted":true}}}),
         strict: None,
         defer_loading: None,
     }]);
-    let (body, _) = BedrockConverseV1.encode_request(request).unwrap();
+    let payload = stravia_vendor_runtime::encode_request_payload(&request, "bedrock");
+    let guest = serde_json::from_slice(&payload.body).unwrap();
+    let (body, _) = BedrockConverseV1.encode_request(guest).unwrap();
+    assert_eq!(
+        body["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"],
+        json!({"type":"object","properties":{"message":{"type":"string"}}})
+    );
     assert_eq!(
         body["toolConfig"]["tools"][0]["toolSpec"]["name"],
         "weather"

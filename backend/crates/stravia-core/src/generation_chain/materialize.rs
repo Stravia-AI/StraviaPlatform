@@ -1581,6 +1581,9 @@ fn native_tool_retained_bytes(tool: &NativeTool) -> usize {
     match tool {
         NativeTool::WebSearch(tool) => {
             let WebSearchTool {
+                external_web_access: _,
+                indexed_web_access: _,
+                search_content_types,
                 max_uses: _,
                 allowed_domains,
                 blocked_domains,
@@ -1589,6 +1592,7 @@ fn native_tool_retained_bytes(tool: &NativeTool) -> usize {
             } = tool;
             fixed
                 .saturating_add(std::mem::size_of::<WebSearchTool>())
+                .saturating_add(search_content_types.as_deref().map_or(0, string_vec_bytes))
                 .saturating_add(string_vec_bytes(allowed_domains))
                 .saturating_add(string_vec_bytes(blocked_domains))
                 .saturating_add(user_location.as_ref().map_or(0, |location| {

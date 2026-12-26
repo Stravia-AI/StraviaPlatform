@@ -34,6 +34,12 @@ pub enum NativeToolKind {
 #[serde(default)]
 pub struct WebSearchTool {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_web_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed_web_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_content_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
@@ -173,6 +179,7 @@ fn web_search(value: &Value) -> WebSearchTool {
         blocked_domains: strings(value.get("blocked_domains")),
         user_location: value.get("user_location").and_then(location),
         context_size: context_size(value),
+        ..Default::default()
     }
 }
 
@@ -202,6 +209,12 @@ pub fn native_tool_from_responses(value: &Value) -> Option<NativeTool> {
         | "web_search_2025_08_26"
         | "web_search_preview_2025_03_11" => {
             let mut tool = web_search(value);
+            tool.external_web_access = value.get("external_web_access").and_then(Value::as_bool);
+            tool.indexed_web_access = value.get("indexed_web_access").and_then(Value::as_bool);
+            tool.search_content_types = value
+                .get("search_content_types")
+                .filter(|types| types.is_array())
+                .map(|types| strings(Some(types)));
             tool.max_uses = None;
             tool.blocked_domains.clear();
             tool.allowed_domains = strings(
@@ -300,6 +313,15 @@ pub fn native_tool_to_responses(tool: &NativeTool) -> Option<Value> {
     Some(match tool {
         NativeTool::WebSearch(tool) => {
             let mut fields = search_options(tool);
+            if let Some(access) = tool.external_web_access {
+                fields.insert("external_web_access".into(), access.into());
+            }
+            if let Some(access) = tool.indexed_web_access {
+                fields.insert("indexed_web_access".into(), access.into());
+            }
+            if let Some(types) = &tool.search_content_types {
+                fields.insert("search_content_types".into(), json!(types));
+            }
             if !tool.allowed_domains.is_empty() {
                 fields.insert(
                     "filters".into(),
@@ -443,6 +465,8 @@ mod tests {
     fn responses_roundtrips_all_supported_variants() {
         let values = [
             json!({"type":"web_search","filters":{"allowed_domains":["example.com"]},"search_context_size":"high","user_location":{"type":"approximate","city":"Paris","timezone":"Europe/Paris"}}),
+            json!({"type":"web_search","external_web_access":false,"indexed_web_access":true,"search_content_types":["text","image"]}),
+            json!({"type":"web_search","search_content_types":[]}),
             json!({"type":"code_interpreter","container":"cntr_123"}),
             json!({"type":"code_interpreter","container":{"type":"auto"}}),
             json!({"type":"image_generation","action":"edit","output_format":"png","size":"1024x1024","quality":"high"}),
@@ -606,6 +630,7 @@ mod tests {
                 ..UserLocation::default()
             }),
             context_size: Some(SearchContextSize::Medium),
+            ..Default::default()
         });
         assert_eq!(
             native_tool_to_responses(&tool),

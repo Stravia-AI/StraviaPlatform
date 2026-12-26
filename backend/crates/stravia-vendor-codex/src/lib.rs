@@ -1303,6 +1303,9 @@ mod tests {
             .iter()
             .find(|tool| tool["type"] == "web_search")
             .unwrap();
+        assert_eq!(web["external_web_access"], false);
+        assert_eq!(web["indexed_web_access"], true);
+        assert_eq!(web["search_content_types"], json!(["text", "image"]));
         assert_eq!(web["filters"], json!({"allowed_domains":["example.test"]}));
         assert_eq!(
             web["user_location"],

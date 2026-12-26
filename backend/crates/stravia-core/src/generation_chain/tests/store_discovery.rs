@@ -37,10 +37,10 @@ fn native_generation_controls_inherit_without_inheriting_resets() {
     parent.cache.retention = Some(CacheRetention::Extended);
     parent.native_tools = vec![NativeTool::WebSearch(WebSearchTool {
         max_uses: Some(3),
-        allowed_domains: Vec::new(),
-        blocked_domains: Vec::new(),
-        user_location: None,
-        context_size: None,
+        external_web_access: Some(false),
+        indexed_web_access: Some(true),
+        search_content_types: Some(vec!["text".into()]),
+        ..Default::default()
     })];
     parent.reset(ParameterReset::Temperature);
     let mut root = responses_request(Vec::new());
