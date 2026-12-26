@@ -20,14 +20,14 @@ async fn sqlite_app_fixture(
 ) -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)> {
     stravia_core::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir()?;
-    let gateway = Gateway::new(GatewayConfig {
+    let mut builder = Gateway::builder(GatewayConfig {
         data_dir: dir.path().to_path_buf(),
         ..Default::default()
-    })
-    .await?;
+    });
     if let Some(hook) = hook {
-        gateway.set_project_lifecycle_hook(hook);
+        builder = builder.project_lifecycle_hook(hook);
     }
+    let gateway = builder.build().await?;
     let auth = AdminAuth::new(gateway.storage.clone());
     auth.ensure_native_admin().await?;
     let app = create_router(

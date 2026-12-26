@@ -507,6 +507,7 @@ impl stravia_worker::WorkerEntitlementProvider for EntitlementGate {
 struct EpochTracker {
     next: AtomicUsize,
     released: parking_lot::Mutex<Vec<(&'static str, u64)>>,
+    disconnected_epoch: parking_lot::Mutex<Option<u64>>,
     disconnected: tokio::sync::Notify,
 }
 
@@ -561,7 +562,13 @@ impl WorkerExtensionHandler for EpochTracker {
     ) -> anyhow::Result<()> {
         anyhow::bail!("unexpected stream")
     }
-    async fn on_worker_disconnected(&self, _: &str, _: Option<&RuntimeId>) -> anyhow::Result<()> {
+    async fn on_worker_disconnected(
+        &self,
+        _: &str,
+        _: Option<&RuntimeId>,
+        epoch: Option<u64>,
+    ) -> anyhow::Result<()> {
+        *self.disconnected_epoch.lock() = epoch;
         self.disconnected.notify_one();
         Ok(())
     }
@@ -615,6 +622,7 @@ async fn cancelled_worker_exits_release_epochs_and_publish_capacity() -> anyhow:
         if in_grace {
             tokio::time::resume();
         }
+        assert_eq!(*tracker.disconnected_epoch.lock(), Some(1));
         assert_eq!(*tracker.released.lock(), [("disconnect", 1)]);
         let state = registry
             .worker_runtime_state(&worker.worker_id)
@@ -1304,6 +1312,7 @@ async fn reconnect_grace_lossless_task_ack_crash_restart_and_grace_expiry() -> a
             &self,
             _worker_id: &str,
             runtime_id: Option<&RuntimeId>,
+            _: Option<u64>,
         ) -> anyhow::Result<()> {
             self.disconnects.fetch_add(1, Ordering::SeqCst);
             *self.last_rt.lock().await = runtime_id.map(|r| r.as_str().to_owned());
@@ -1623,6 +1632,7 @@ async fn unified_dispatch_ext_routing_models_downloads_and_shutdown() -> anyhow:
             &self,
             _worker_id: &str,
             _runtime_id: Option<&RuntimeId>,
+            _: Option<u64>,
         ) -> anyhow::Result<()> {
             Ok(())
         }

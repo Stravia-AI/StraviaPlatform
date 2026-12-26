@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use stravia_core::{
-    Gateway, GatewayExtensionFactory, GatewayExtensions,
+    Gateway, GatewayExtension, GatewayExtensions,
     public_tools::{
         BuiltinToolCatalogProvider, ResolvedTool, ToolAccessError, ToolCatalogProvider,
         ToolContext, ToolError, ToolOutput, ToolSubject,
@@ -17,9 +17,9 @@ pub struct Host {
     pub accounting: bool,
 }
 
-impl GatewayExtensionFactory for Host {
-    fn build_extensions(&self, _: &Gateway) -> GatewayExtensions {
-        let mut extensions = GatewayExtensions::default();
+#[async_trait::async_trait]
+impl GatewayExtension for Host {
+    async fn install(&self, _: &Gateway, extensions: &mut GatewayExtensions) -> anyhow::Result<()> {
         if let Some(path) = &self.catalog {
             extensions.tool_catalog_provider = Some(Arc::new(Catalog(path.clone())));
         }
@@ -28,7 +28,7 @@ impl GatewayExtensionFactory for Host {
                 .agent_definitions
                 .push(stravia_core::test_support::accounting_agent());
         }
-        extensions
+        Ok(())
     }
 }
 

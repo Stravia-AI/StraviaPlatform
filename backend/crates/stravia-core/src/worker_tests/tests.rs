@@ -11,7 +11,7 @@ use stravia_worker_contract::{
 
 use crate::config::GatewayConfig;
 use crate::error::ResourceBlocker;
-use crate::gateway::{Gateway, GatewayExtensionFactory, GatewayExtensions};
+use crate::gateway::{Gateway, GatewayExtension, GatewayExtensions};
 use crate::storage::MemoryStorage;
 use stravia_worker::*;
 
@@ -292,7 +292,9 @@ async fn ce_seams_and_extension_registry_enforce_neutral_contracts() -> anyhow::
             &self,
             _worker_id: &str,
             _runtime_id: Option<&RuntimeId>,
+            epoch: Option<u64>,
         ) -> anyhow::Result<()> {
+            assert_eq!(epoch, None);
             self.disconnected.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -397,7 +399,9 @@ async fn ce_seams_and_extension_registry_enforce_neutral_contracts() -> anyhow::
     );
 
     let rt_id = RuntimeId::new("rt-1");
-    registry.on_worker_disconnected("w1", Some(&rt_id)).await?;
+    registry
+        .on_worker_disconnected("w1", Some(&rt_id), None)
+        .await?;
     assert_eq!(handler.events.load(Ordering::SeqCst), 1);
     assert_eq!(handler.responses.load(Ordering::SeqCst), 1);
     assert!(handler.disconnected.load(Ordering::SeqCst));
@@ -488,15 +492,18 @@ async fn gateway_wires_persistent_instance_id_seams_and_dual_period_ttl_sweeps()
     });
 
     struct TestFactory(Arc<CustomSweepHook>);
-    impl GatewayExtensionFactory for TestFactory {
-        fn build_extensions(&self, _gateway: &Gateway) -> GatewayExtensions {
-            GatewayExtensions {
-                worker_delete_guard: Some(Arc::new(CustomGuard)),
-                maintenance_sweep_hook: Some(self.0.clone()),
-                worker_entitlement_provider: Some(Arc::new(CustomEntitlement)),
-                worker_admission_policy: Some(Arc::new(CustomAdmission)),
-                ..Default::default()
-            }
+    #[async_trait]
+    impl GatewayExtension for TestFactory {
+        async fn install(
+            &self,
+            _: &Gateway,
+            extensions: &mut GatewayExtensions,
+        ) -> anyhow::Result<()> {
+            extensions.worker_delete_guards.push(Arc::new(CustomGuard));
+            extensions.maintenance_sweep_hooks.push(self.0.clone());
+            extensions.worker_entitlement_provider = Some(Arc::new(CustomEntitlement));
+            extensions.worker_admission_policy = Some(Arc::new(CustomAdmission));
+            Ok(())
         }
     }
 

@@ -186,11 +186,19 @@ pub(super) async fn setup_web_search_gateway(
     stub_url: &str,
     stub_title: &str,
 ) -> (Gateway, tempfile::TempDir, Arc<AtomicUsize>) {
+    setup_web_search_gateway_with(stub_url, stub_title, std::convert::identity).await
+}
+
+pub(super) async fn setup_web_search_gateway_with(
+    stub_url: &str,
+    stub_title: &str,
+    configure: impl FnOnce(crate::GatewayBuilder) -> crate::GatewayBuilder,
+) -> (Gateway, tempfile::TempDir, Arc<AtomicUsize>) {
     let data_dir = tempfile::tempdir().expect("temp data dir");
-    let gateway = crate::GatewayBuilder::new(crate::config::GatewayConfig {
+    let gateway = configure(crate::GatewayBuilder::new(crate::config::GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
         ..Default::default()
-    })
+    }))
     .build()
     .await
     .expect("Gateway");

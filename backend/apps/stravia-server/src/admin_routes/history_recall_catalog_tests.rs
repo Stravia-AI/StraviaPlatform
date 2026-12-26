@@ -17,7 +17,7 @@ use stravia_core::public_tools::{
     AuthorizedTools, BuiltinToolCatalogProvider, ResolvedTool, ToolAccessError,
     ToolCatalogProvider, ToolContext, ToolError, ToolOutput,
 };
-use stravia_core::{Gateway, GatewayExtensionFactory, GatewayExtensions};
+use stravia_core::{Gateway, GatewayExtension, GatewayExtensions};
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::bytes_stream;
 use tower::ServiceExt;
@@ -25,7 +25,7 @@ use tower::ServiceExt;
 use crate::{AdminEntryPolicy, AdminMode, HttpAppConfig, HttpAppExtensions, build_http_app};
 
 async fn full_http_app_fixture(
-    gateway_extensions: Option<Arc<dyn GatewayExtensionFactory>>,
+    gateway_extensions: Option<Arc<dyn GatewayExtension>>,
 ) -> anyhow::Result<(tempfile::TempDir, Gateway, axum::Router, String)> {
     stravia_core::test_support::enable_shared_test_cache();
     let dir = tempfile::tempdir()?;
@@ -34,7 +34,7 @@ async fn full_http_app_fixture(
         ..Default::default()
     });
     if let Some(factory) = gateway_extensions {
-        builder = builder.extension_factory(factory);
+        builder = builder.extension(factory);
     }
     let gateway = builder.build().await?;
     let auth = AdminAuth::new(gateway.storage.clone());
@@ -516,14 +516,13 @@ impl ToolCatalogProvider for RecordingCatalogProvider {
     }
 }
 
-impl GatewayExtensionFactory for RecordingExtensionFactory {
-    fn build_extensions(&self, _gateway: &Gateway) -> GatewayExtensions {
-        GatewayExtensions {
-            tool_catalog_provider: Some(Arc::new(RecordingCatalogProvider {
-                authorize_calls: Arc::clone(&self.authorize_calls),
-            })),
-            ..Default::default()
-        }
+#[async_trait]
+impl GatewayExtension for RecordingExtensionFactory {
+    async fn install(&self, _: &Gateway, extensions: &mut GatewayExtensions) -> anyhow::Result<()> {
+        extensions.tool_catalog_provider = Some(Arc::new(RecordingCatalogProvider {
+            authorize_calls: Arc::clone(&self.authorize_calls),
+        }));
+        Ok(())
     }
 }
 

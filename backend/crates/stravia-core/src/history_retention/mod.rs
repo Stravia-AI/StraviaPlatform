@@ -35,8 +35,7 @@ pub struct HistoryMaintenance {
 
 impl HistoryMaintenance {
     async fn release_resources(&self) -> anyhow::Result<()> {
-        let hook = self.resource_lifecycle_hook.load().as_deref().cloned();
-        if let Some(hook) = hook {
+        if let Some(hook) = &self.resource_lifecycle_hook {
             hook.history_released().await?;
         }
         Ok(())

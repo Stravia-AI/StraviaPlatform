@@ -59,7 +59,12 @@ impl stravia_worker::WorkerExtensionHandler for SwitchHooks {
     ) -> anyhow::Result<()> {
         anyhow::bail!("unexpected stream")
     }
-    async fn on_worker_disconnected(&self, _: &str, _: Option<&RuntimeId>) -> anyhow::Result<()> {
+    async fn on_worker_disconnected(
+        &self,
+        _: &str,
+        _: Option<&RuntimeId>,
+        _: Option<u64>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.fail_extension, "private extension failure");
         Ok(())
     }

@@ -1008,7 +1008,7 @@ impl crate::resource_lifecycle::ResourceLifecycleHook for ResourceReferences {
     }
 }
 
-async fn resource_cleanup_tracks_real_admissions(fx: Fixture) {
+async fn resource_cleanup_tracks_real_admissions(mut fx: Fixture) {
     let admissions = &fx.maintenance.prompt_admissions;
     let root = admission("root", None, 1);
     admissions.insert(&root).await.unwrap();
@@ -1023,9 +1023,7 @@ async fn resource_cleanup_tracks_real_admissions(fx: Fixture) {
         retained: parking_lot::Mutex::new(vec!["root", "old", "child"]),
         fail: true.into(),
     });
-    fx.maintenance
-        .resource_lifecycle_hook
-        .store(Some(Arc::new(resources.clone())));
+    fx.maintenance.resource_lifecycle_hook = Some(resources.clone());
     let now = boundary + DAY + 1;
     let failure = fx.maintenance.sweep_history(now).await.unwrap_err();
     assert!(failure.to_string().contains("resource cleanup failed"));
@@ -1256,15 +1254,13 @@ both_backends!(
     history_clear_fences_inflight_admissions
 );
 
-async fn clear_history_reports_multiple_failures_after_clearing_admissions(fx: Fixture) {
+async fn clear_history_reports_multiple_failures_after_clearing_admissions(mut fx: Fixture) {
     let admissions = &fx.maintenance.prompt_admissions;
-    fx.maintenance
-        .resource_lifecycle_hook
-        .store(Some(Arc::new(Arc::new(ResourceReferences {
-            admissions: Arc::clone(admissions),
-            retained: parking_lot::Mutex::new(vec!["root"]),
-            fail: true.into(),
-        }))));
+    fx.maintenance.resource_lifecycle_hook = Some(Arc::new(ResourceReferences {
+        admissions: Arc::clone(admissions),
+        retained: parking_lot::Mutex::new(vec!["root"]),
+        fail: true.into(),
+    }));
     admissions
         .insert(&admission("root", None, 1))
         .await

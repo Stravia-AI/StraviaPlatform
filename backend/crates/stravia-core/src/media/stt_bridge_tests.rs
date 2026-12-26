@@ -1,16 +1,8 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
-
-use async_trait::async_trait;
 use bytes::Bytes;
+use std::time::{Duration, Instant};
 use stravia_media::admin::AudioUnderstandingMode;
 use stravia_media::host::{AudioSttBridgeHost, SttBridgeAudioConfig};
-use stravia_media::{
-    ExecutionLocation, MediaOffloadError, MediaPreprocessCapability, MediaPreprocessOutcome,
-    MediaPreprocessRequest, MediaPreprocessorBackend, OffloadPolicy, execute_with_offload_policy,
-};
-use stravia_runtime_contract::artifact::{ArtifactId, ArtifactRef};
+use stravia_runtime_contract::artifact::ArtifactRef;
 use stravia_runtime_contract::thinking::ThinkingLevel;
 use stravia_runtime_contract::{CancellationToken, Principal};
 use stravia_worker_contract::{
@@ -369,89 +361,4 @@ async fn stt_bridge_preflight_rejects_aiff_and_exceeded_duration_before_worker_c
         .await
         .expect_err("duration > max_audio_duration_sec must fail fast");
     assert_eq!(err.code, "audio_duration_exceeded");
-}
-
-#[tokio::test]
-async fn custom_media_preprocessor_backend_seam_is_wired_via_gateway_builder() {
-    struct MockMediaBackend {
-        calls: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl MediaPreprocessorBackend for MockMediaBackend {
-        async fn is_worker_available(&self, _capability: MediaPreprocessCapability) -> bool {
-            true
-        }
-
-        async fn offload(
-            &self,
-            request: MediaPreprocessRequest,
-            _cancellation: CancellationToken,
-            _deadline: Instant,
-        ) -> Result<MediaPreprocessOutcome, MediaOffloadError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MediaPreprocessOutcome {
-                execution_location: ExecutionLocation::RemoteWorker,
-                worker_id: Some("wrk-media-seam".into()),
-                fallback_reason: None,
-                payload: serde_json::json!({ "offloaded": request.capability.as_str() }),
-            })
-        }
-    }
-
-    let dir_default = tempfile::tempdir().expect("tempdir");
-    let default_gw = Gateway::builder(GatewayConfig {
-        data_dir: dir_default.path().to_path_buf(),
-        ..Default::default()
-    })
-    .build()
-    .await
-    .expect("default gateway");
-    assert!(
-        !default_gw
-            .media_preprocessor_backend()
-            .is_worker_available(MediaPreprocessCapability::AudioTranscode)
-            .await,
-        "CE default NoopMediaPreprocessorBackend must report unavailable"
-    );
-
-    let dir_custom = tempfile::tempdir().expect("tempdir");
-    let mock = Arc::new(MockMediaBackend {
-        calls: AtomicUsize::new(0),
-    });
-    let custom_gw = Gateway::builder(GatewayConfig {
-        data_dir: dir_custom.path().to_path_buf(),
-        ..Default::default()
-    })
-    .media_preprocessor_backend(mock.clone())
-    .build()
-    .await
-    .expect("custom gateway");
-
-    let backend = custom_gw.media_preprocessor_backend();
-    assert!(
-        backend
-            .is_worker_available(MediaPreprocessCapability::AudioTranscode)
-            .await
-    );
-    let outcome = execute_with_offload_policy(
-        backend.as_ref(),
-        OffloadPolicy::PreferWorker,
-        MediaPreprocessRequest {
-            principal: Principal::new("key-seam"),
-            capability: MediaPreprocessCapability::AudioTranscode,
-            source_artifact_id: ArtifactId::new("art_audio"),
-            mime_type: "audio/webm".into(),
-            size_bytes: 256,
-            options: serde_json::json!({}),
-        },
-        CancellationToken::new(),
-        Instant::now() + Duration::from_secs(10),
-        || async { panic!("heavy capability must use worker") },
-    )
-    .await
-    .expect("custom seam offload succeeds");
-    assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(outcome.execution_location, ExecutionLocation::RemoteWorker);
-    assert_eq!(outcome.worker_id.as_deref(), Some("wrk-media-seam"));
 }

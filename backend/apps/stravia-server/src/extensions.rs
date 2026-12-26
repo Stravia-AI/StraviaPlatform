@@ -11,7 +11,7 @@ use std::sync::Arc;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use stravia_admin::identity::{AdminAuthProvider, AdminAuthorizer};
-use stravia_core::{Gateway, GatewayExtensionFactory, PreparedGateway};
+use stravia_core::{Gateway, GatewayExtension, PreparedGateway};
 
 /// Distribution edition reported by `GET /api/v1/capabilities`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,7 +112,7 @@ pub struct HttpAppExtensions {
     pub extra_admin_routes: Option<Router<Gateway>>,
     pub extra_public_routes: Option<Router>,
     pub post_prepare_hook: Option<Arc<dyn PostPrepareHook>>,
-    pub gateway_extensions: Option<Arc<dyn GatewayExtensionFactory>>,
+    pub gateway_extensions: Option<Arc<dyn GatewayExtension>>,
 }
 
 impl HttpAppExtensions {
@@ -150,10 +150,10 @@ impl HttpAppExtensions {
         self
     }
 
-    /// Registers a [`GatewayExtensionFactory`] invoked when starting `Gateway` during
+    /// Registers a [`GatewayExtension`] invoked when starting `Gateway` during
     /// server startup and `/setup` completion.
-    pub fn with_gateway_extensions(mut self, factory: Arc<dyn GatewayExtensionFactory>) -> Self {
-        self.gateway_extensions = Some(factory);
+    pub fn with_gateway_extensions(mut self, extension: Arc<dyn GatewayExtension>) -> Self {
+        self.gateway_extensions = Some(extension);
         self
     }
 }

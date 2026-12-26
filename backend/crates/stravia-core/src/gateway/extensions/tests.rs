@@ -3,6 +3,133 @@ use crate::db::models::{CreateApiKey, CreateRoute, CreateTarget, UpdateRoute};
 use stravia_runtime_contract::Principal;
 use stravia_web_search::{ResolvedWebSearchBackend, SearchRunAuthorizer};
 
+#[derive(Clone)]
+struct Subscriber {
+    name: &'static str,
+    events: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+}
+
+impl Subscriber {
+    fn record(&self) -> anyhow::Result<()> {
+        self.events.lock().push(self.name);
+        anyhow::ensure!(self.name != "broken", "subscriber failed");
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceLifecycleHook for Subscriber {
+    async fn key_disabled(&self, _: &str) -> anyhow::Result<()> {
+        self.record()
+    }
+    async fn key_deleted(&self, _: &str) -> anyhow::Result<()> {
+        self.record()
+    }
+    async fn history_released(&self) -> anyhow::Result<()> {
+        self.record()
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerDeleteGuard for Subscriber {
+    async fn check_delete(&self, _: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+        self.record()?;
+        Ok(vec![ResourceBlocker::new(
+            "resource", self.name, self.name, None,
+        )])
+    }
+}
+
+#[async_trait::async_trait]
+impl GatewayExtension for Subscriber {
+    async fn install(&self, _: &Gateway, ext: &mut GatewayExtensions) -> anyhow::Result<()> {
+        ext.resource_lifecycle_hooks.push(Arc::new(self.clone()));
+        ext.worker_delete_guards.push(Arc::new(self.clone()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_keep_builder_and_extension_hooks_and_fail_closed() -> anyhow::Result<()> {
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let subscriber = |name| {
+        Arc::new(Subscriber {
+            name,
+            events: events.clone(),
+        })
+    };
+    for first in ["broken", "healthy"] {
+        let dir = tempfile::tempdir()?;
+        let gateway = Gateway::builder(GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        })
+        .extension(subscriber("second"))
+        .worker_delete_guard(subscriber(first))
+        .resource_lifecycle_hook(subscriber(first))
+        .extension(subscriber("third"))
+        .build()
+        .await?;
+        let notification = gateway
+            .resource_lifecycle_hook()
+            .unwrap()
+            .history_released()
+            .await;
+        assert_eq!(notification.is_err(), first == "broken");
+        assert_eq!(
+            std::mem::take(&mut *events.lock()),
+            [first, "second", "third"]
+        );
+        let blockers = gateway.worker_delete_guard().check_delete("worker").await;
+        assert_eq!(
+            std::mem::take(&mut *events.lock()),
+            [first, "second", "third"]
+        );
+        if first == "broken" {
+            assert_eq!(blockers.unwrap_err().to_string(), "subscriber failed");
+        } else {
+            assert_eq!(
+                blockers?.into_iter().map(|b| b.id).collect::<Vec<_>>(),
+                [first, "second", "third"]
+            );
+        }
+        gateway.shutdown().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_authority_is_rejected_across_all_registration_paths() -> anyhow::Result<()> {
+    struct Authority;
+    #[async_trait::async_trait]
+    impl GatewayExtension for Authority {
+        async fn install(&self, _: &Gateway, ext: &mut GatewayExtensions) -> anyhow::Result<()> {
+            ext.tool_catalog_provider =
+                Some(Arc::new(crate::public_tools::BuiltinToolCatalogProvider));
+            Ok(())
+        }
+    }
+    for registrations in [[true, true], [true, false], [false, true], [false, false]] {
+        let dir = tempfile::tempdir()?;
+        let mut builder = Gateway::builder(GatewayConfig {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        });
+        for direct in registrations {
+            builder = if direct {
+                builder.tool_catalog_provider(Arc::new(
+                    crate::public_tools::BuiltinToolCatalogProvider,
+                ))
+            } else {
+                builder.extension(Arc::new(Authority))
+            };
+        }
+        let error = builder.build().await.err().expect("duplicate provider");
+        assert_eq!(error.downcast::<SlotConflict>()?.0, "tool_catalog_provider");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn external_search_binding_uses_public_route_name_and_respects_enabled_state() {
     let directory = tempfile::tempdir().expect("temporary directory");

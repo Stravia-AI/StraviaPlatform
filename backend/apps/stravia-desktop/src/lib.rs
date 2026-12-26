@@ -703,7 +703,7 @@ async fn initialize_desktop(
                     // 计量 Agent 必须通过工厂在首次同步时注册，不能绕过宿主装配。
                     #[cfg(feature = "desktop-e2e")]
                     let builder = if parity {
-                        builder.extension_factory(Arc::new(stravia_server::test_cli_catalog::Host {
+                        builder.extension(Arc::new(stravia_server::test_cli_catalog::Host {
                             catalog: Some(data_dir.join("extensions.json")),
                             accounting: model.is_some(),
                         }))

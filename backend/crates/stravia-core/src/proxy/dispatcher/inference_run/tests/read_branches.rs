@@ -124,8 +124,12 @@ impl Reader {
 #[tokio::test]
 async fn query_and_search_turns_cannot_use_the_fetch_branch() {
     let url = "https://8.8.8.8/allowed-doc";
+    // A regression in the source guard must never reach the cited host.
     let (gateway, dir, searches) =
-        anthropic_web_search::setup_web_search_gateway(url, "Allowed Host Doc").await;
+        anthropic_web_search::setup_web_search_gateway_with(url, "Allowed Host Doc", |builder| {
+            builder.public_read_fetch_policy_hook(Arc::new(LocalWebProviderOnly))
+        })
+        .await;
     let reader = Reader::new(&gateway).await;
     let file = reader
         .own(
@@ -148,10 +152,6 @@ async fn query_and_search_turns_cannot_use_the_fetch_branch() {
         assert!(!description.contains("stravia://tool-executions/"));
         assert!(denied.contains("Basic reading was not exposed"), "{denied}");
     }
-    // A regression in the source guard must never reach the cited host.
-    gateway
-        .public_read_fetch_policy_hook
-        .store(Some(Arc::new(Arc::new(LocalWebProviderOnly))));
     let query = json!({"path":"stravia://search", "body":{"question":"allowed doc lookup"}});
     let (description, result) = reader
         .read(&gateway, "web_search.fetch", query.clone())

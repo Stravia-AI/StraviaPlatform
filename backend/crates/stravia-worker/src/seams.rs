@@ -417,6 +417,7 @@ pub trait WorkerExtensionHandler: Send + Sync {
         &self,
         _worker_id: &str,
         _runtime_id: Option<&RuntimeId>,
+        _connection_epoch: Option<u64>,
     ) -> anyhow::Result<()> {
         Ok(())
     }
@@ -535,13 +536,19 @@ impl WorkerExtensionRegistry {
         &self,
         worker_id: &str,
         runtime_id: Option<&RuntimeId>,
+        connection_epoch: Option<u64>,
     ) -> anyhow::Result<()> {
+        let mut result = Ok(());
         for handler in self.handlers.values() {
-            handler
-                .on_worker_disconnected(worker_id, runtime_id)
-                .await?;
+            if let Err(error) = handler
+                .on_worker_disconnected(worker_id, runtime_id, connection_epoch)
+                .await
+            {
+                tracing::warn!(worker_id, connection_epoch, namespace = handler.namespace(), %error, "worker disconnect handler failed");
+                result = result.and(Err(error));
+            }
         }
-        Ok(())
+        result
     }
 }
 

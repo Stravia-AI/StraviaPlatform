@@ -72,8 +72,8 @@ mod worker_tests;
 
 pub use error::{ResourceBlocker, ResourceInUseError};
 pub use gateway::{
-    Gateway, GatewayBuilder, GatewayExtensionFactory, GatewayExtensions, PreparedGateway,
-    RuntimeStorageKind,
+    Gateway, GatewayBuilder, GatewayExtension, GatewayExtensions, PreparedGateway,
+    RuntimeStorageKind, SlotConflict,
 };
 pub use project::{NoopProjectLifecycleHook, ProjectLifecycleHook};
 pub use project_features::{

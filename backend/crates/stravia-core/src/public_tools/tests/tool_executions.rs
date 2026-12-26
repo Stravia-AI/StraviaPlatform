@@ -33,8 +33,6 @@ async fn cli_fetch_host_policy_precedes_counting_and_never_falls_back_to_key() {
         }
     }
 
-    let app = test_app().await;
-    read::tests::enable_web_search_gate(&app.gateway, true).await;
     let stage1 = Decision::Stage1Only {
         metadata: Default::default(),
     };
@@ -45,11 +43,13 @@ async fn cli_fetch_host_policy_precedes_counting_and_never_falls_back_to_key() {
         (Some(Arc::new(AllowBuiltin(Decision::default()))), true),
         (Some(Arc::new(read::tests::FetchProjects::default())), false),
     ];
-    let mut total = 0;
     for (hook, allowed) in cases {
-        app.gateway
-            .public_read_fetch_policy_hook
-            .store(hook.map(Arc::new));
+        let app = test_app_with_builder(Default::default(), |builder| match hook {
+            Some(hook) => builder.public_read_fetch_policy_hook(hook),
+            None => builder,
+        })
+        .await;
+        read::tests::enable_web_search_gate(&app.gateway, true).await;
         let tools = app
             .gateway
             .authorize_tools(
@@ -68,13 +68,12 @@ async fn cli_fetch_host_policy_precedes_counting_and_never_falls_back_to_key() {
             .await;
         if allowed {
             assert!(result.unwrap().is_error);
-            total += 1;
         } else {
             assert_eq!(result.unwrap_err().code, "authorization_failed");
         }
         assert_eq!(
             app.gateway.instance_window_status().await.unwrap().total,
-            total
+            i64::from(allowed)
         );
     }
 }
@@ -205,12 +204,12 @@ impl crate::policy::PolicyResolver for FetchWait {
 
 #[tokio::test]
 async fn web_fetch_project_cannot_follow_key_rebinding_during_background_wait() {
-    let app = test_app().await;
-    read::tests::enable_web_search_gate(&app.gateway, true).await;
     let policy = Arc::new(read::tests::FetchProjects::default());
-    app.gateway
-        .public_read_fetch_policy_hook
-        .store(Some(Arc::new(policy.clone())));
+    let app = test_app_with_builder(Default::default(), |builder| {
+        builder.public_read_fetch_policy_hook(policy.clone())
+    })
+    .await;
+    read::tests::enable_web_search_gate(&app.gateway, true).await;
     let project = isolate_public_key_project(&app.gateway, &app.key_id, "A", vec![]).await;
     let args = json!({"path":"https://example.org/page"});
     let tools = app.tools().await;

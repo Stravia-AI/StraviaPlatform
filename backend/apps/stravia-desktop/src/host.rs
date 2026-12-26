@@ -313,7 +313,7 @@ pub trait DesktopHostHooks: Send + Sync + 'static {
         std::future::ready(Ok(()))
     }
 
-    /// 入参已安装共享 Admin 运行时。需要 GatewayExtensionFactory 时在此注册。
+    /// 入参已安装共享 Admin 运行时。需要 GatewayExtension 时在此注册。
     /// 独立迁移账本须通过 `GatewayBuilder::host_migrations` 注册，扩展工厂运行时迁移已完成。
     fn gateway_builder(&self, builder: GatewayBuilder) -> anyhow::Result<GatewayBuilder> {
         Ok(builder)
@@ -397,21 +397,22 @@ mod tests {
     async fn gateway_factory_runs_before_http_routes_are_assembled() {
         use axum::routing::get;
         use std::sync::OnceLock;
-        use stravia_core::{GatewayExtensionFactory, GatewayExtensions, config::GatewayConfig};
+        use stravia_core::{GatewayExtension, GatewayExtensions, config::GatewayConfig};
 
         #[derive(Clone, Default)]
         struct Hooks(Arc<OnceLock<()>>);
 
-        impl GatewayExtensionFactory for Hooks {
-            fn build_extensions(&self, _: &Gateway) -> GatewayExtensions {
+        #[async_trait::async_trait]
+        impl GatewayExtension for Hooks {
+            async fn install(&self, _: &Gateway, _: &mut GatewayExtensions) -> anyhow::Result<()> {
                 self.0.set(()).expect("gateway extensions installed twice");
-                GatewayExtensions::default()
+                Ok(())
             }
         }
 
         impl DesktopHostHooks for Hooks {
             fn gateway_builder(&self, builder: GatewayBuilder) -> anyhow::Result<GatewayBuilder> {
-                Ok(builder.extension_factory(Arc::new(self.clone())))
+                Ok(builder.extension(Arc::new(self.clone())))
             }
 
             fn http_extensions(&self, _: &Gateway) -> anyhow::Result<DesktopHttpExtensions> {

@@ -1,4 +1,4 @@
-//! 非内置复合工具的 OAuth 交接。作用域随受信调用一同持久化，不能由查询者指定。
+//! 作用域目录组合与非内置复合工具的 OAuth 交接。作用域随受信调用一同持久化，不能由查询者指定。
 use super::*;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -6,6 +6,131 @@ use stravia_runtime_contract::hook::{
     PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT, PlatformExecutionPolicy, PlatformTool, PlatformToolError,
     PlatformToolOutput, ToolExecutionContext, ToolId,
 };
+
+pub(crate) struct ContributedCatalog {
+    primary: Arc<dyn ToolCatalogProvider>,
+    contributors: Vec<Arc<dyn ToolCatalogContributor>>,
+}
+
+impl Default for ContributedCatalog {
+    fn default() -> Self {
+        Self::new(None, Vec::new())
+    }
+}
+
+impl ContributedCatalog {
+    pub(crate) fn new(
+        primary: Option<Arc<dyn ToolCatalogProvider>>,
+        contributors: Vec<Arc<dyn ToolCatalogContributor>>,
+    ) -> Self {
+        Self {
+            primary: primary.unwrap_or_else(|| Arc::new(BuiltinToolCatalogProvider)),
+            contributors,
+        }
+    }
+
+    fn owner(&self, name: &str, scope: &str) -> Result<Option<usize>, ToolError> {
+        if scope != "unified" {
+            return Ok(None);
+        }
+        let mut owners = self
+            .contributors
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.owns(name));
+        let owner = owners.next().map(|(index, _)| index);
+        if owners.next().is_some() {
+            return Err(catalog_conflict());
+        }
+        Ok(owner)
+    }
+}
+
+fn catalog_conflict() -> ToolError {
+    ToolError::new("tool_catalog_conflict", "Conflicting tool name in catalog")
+}
+
+impl ContributedCatalog {
+    pub(super) fn exposes_cli_extension(&self, name: &str, scope: &str) -> bool {
+        match self.owner(name, scope) {
+            Ok(Some(index)) => self.contributors[index].exposes_cli_extension(name),
+            Ok(None) => self.primary.exposes_cli_extension(name),
+            Err(_) => false,
+        }
+    }
+
+    pub(super) async fn authorize_scope(
+        &self,
+        gateway: &crate::Gateway,
+        context: &ToolContext,
+        scope: &str,
+    ) -> Result<(), ToolAccessError> {
+        self.primary.authorize_scope(gateway, context, scope).await
+    }
+
+    pub(super) async fn list_visible_tools(
+        &self,
+        gateway: &crate::Gateway,
+        context: &ToolContext,
+        scope: &str,
+    ) -> Result<Vec<ResolvedTool>, ToolError> {
+        let mut tools = self
+            .primary
+            .list_visible_tools(gateway, context, scope)
+            .await?;
+        if scope != "unified" || self.contributors.is_empty() {
+            return Ok(tools);
+        }
+        let mut names = std::collections::HashSet::new();
+        for tool in &tools {
+            if self.owner(&tool.exposed_name, scope)?.is_some() {
+                return Err(catalog_conflict());
+            }
+        }
+        for (index, contributor) in self.contributors.iter().enumerate() {
+            for tool in contributor.list_visible_tools(gateway, context).await? {
+                let name = &tool.exposed_name;
+                if self.owner(name, scope)? != Some(index)
+                    || name.starts_with("agent_")
+                    || gateway.public_tool_registry.tools.contains_key(name)
+                    || !names.insert(name.clone())
+                {
+                    return Err(catalog_conflict());
+                }
+                tools.push(tool);
+            }
+        }
+        Ok(tools)
+    }
+
+    pub(super) async fn call_visible_tool(
+        &self,
+        gateway: &crate::Gateway,
+        name: &str,
+        arguments: Value,
+        context: &ToolContext,
+        scope: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let Some(index) = self.owner(name, scope)? else {
+            return self
+                .primary
+                .call_visible_tool(gateway, name, arguments, context, scope)
+                .await;
+        };
+        // Key 可直接调用而不先发现。执行前重新确认名称归属、冲突和可见性。
+        if !self
+            .list_visible_tools(gateway, context, scope)
+            .await?
+            .iter()
+            .any(|tool| tool.exposed_name == name)
+        {
+            return Err(ToolError::new("tool_not_found", "Unknown tool"));
+        }
+        self.contributors[index]
+            .call_visible_tool(gateway, name, arguments, context)
+            .await
+    }
+}
 
 pub(crate) fn is_catalog_call(name: &str) -> bool {
     !matches!(

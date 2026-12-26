@@ -21,12 +21,11 @@ mod runtime;
 #[cfg(test)]
 pub(crate) use codex_image_provider::create_image_provider;
 
-pub use builder::GatewayBuilder;
+pub use builder::{GatewayBuilder, SlotConflict};
 use extensions::configure_gateway_extensions;
 use lifecycle::GatewayLifecycle;
 
-/// Optional runtime extensions supplied by an external host (such as Commercial Edition)
-/// during [`PreparedGateway::start_with_extensions`] or [`GatewayBuilder::extension_factory`].
+/// 每个扩展独立声明贡献。列表累加，多个来源占用同一单值槽会阻止启动。
 #[derive(Default)]
 pub struct GatewayExtensions {
     pub hooks: Vec<Arc<dyn Hook>>,
@@ -37,56 +36,34 @@ pub struct GatewayExtensions {
     /// 仍须显式启用、绑定路由，执行受当前主体的项目与模型权限限制。
     pub agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
     pub tool_catalog_provider: Option<Arc<dyn crate::public_tools::ToolCatalogProvider>>,
+    pub tool_catalog_contributors: Vec<Arc<dyn crate::public_tools::ToolCatalogContributor>>,
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     /// 在每次窗口事务内固定策略，未安装时沿用路由策略。
     pub window_policy_provider: Option<Arc<dyn crate::instance_window::WindowPolicyProvider>>,
     /// 在观测写事务内接收已结算尝试的累计用量；未安装时不额外读取或写入。
     pub attempt_usage_sink: Option<Arc<dyn interaction_observation::AttemptUsageSink>>,
-    pub project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
-    /// 可选的 Key 撤销及历史释放通知，不替代已有的项目与维护钩子。
-    pub resource_lifecycle_hook: Option<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>>,
-    pub worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
-    pub maintenance_sweep_hook: Option<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
+    pub project_lifecycle_hooks: Vec<Arc<dyn crate::project::ProjectLifecycleHook>>,
+    pub resource_lifecycle_hooks: Vec<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>>,
+    pub worker_delete_guards: Vec<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
+    pub maintenance_sweep_hooks: Vec<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
     pub worker_entitlement_provider: Option<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
     pub worker_admission_policy: Option<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
     pub worker_extension_handlers: Vec<Arc<dyn stravia_worker::WorkerExtensionHandler>>,
     pub worker_engine_upstream_source: Option<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
-    pub media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
     pub web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
     pub public_read_fetch_policy_hook:
         Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
 }
 
-/// Factory invoked with a background-owned [`Gateway`] clone after storage and pools are
-/// initialized, allowing external hosts to register hooks, dynamic tool loaders,
-/// custom [`crate::public_tools::ToolCatalogProvider`] implementations, and [`crate::policy::PolicyResolver`].
+/// 存储和持久实例 ID 就绪后执行一次。收到的是未安装任何扩展的后台句柄，
+/// 不应依赖其他扩展的安装顺序。安装失败会中止启动。
 #[async_trait::async_trait]
-pub trait GatewayExtensionFactory: Send + Sync {
-    /// 每次装配在持久实例 ID 就绪后执行一次。失败中止启动，不调用 `build_extensions`。
-    async fn prepare_extensions(&self, _gateway: &Gateway) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// 使用完成准备的同一后台句柄构造扩展。
-    fn build_extensions(&self, gateway: &Gateway) -> GatewayExtensions;
-}
-
-impl Gateway {
-    async fn host_extensions(
+pub trait GatewayExtension: Send + Sync {
+    async fn install(
         &self,
-        factory: &dyn GatewayExtensionFactory,
-    ) -> anyhow::Result<GatewayExtensions> {
-        let gateway = self.background_clone();
-        factory.prepare_extensions(&gateway).await?;
-        let mut ext = factory.build_extensions(&gateway);
-        if let Some(provider) = ext.window_policy_provider.take() {
-            self.instance_window.install_policy_provider(provider)?;
-        }
-        if let Some(sink) = ext.attempt_usage_sink.take() {
-            self.observation.install_attempt_usage_sink(sink)?;
-        }
-        Ok(ext)
-    }
+        gateway: &Gateway,
+        extensions: &mut GatewayExtensions,
+    ) -> anyhow::Result<()>;
 }
 
 use std::collections::HashMap;
@@ -179,7 +156,7 @@ pub struct Gateway {
     pub(crate) media_run_snapshots: stravia_media::MediaRunSnapshotStore,
     hook_runtime: HookRuntime,
     pub(crate) public_tool_registry: PublicToolRegistry,
-    pub(crate) tool_catalog_provider: Arc<dyn crate::public_tools::ToolCatalogProvider>,
+    pub(crate) tool_catalog_provider: Arc<crate::public_tools::ContributedCatalog>,
     pub(crate) history_markers: Arc<dyn history_marker::HistoryMarkerStore>,
     pub redaction: crate::reversible_redaction::ReversibleRedaction,
     pub(crate) turn_chains: Arc<dyn stravia_runtime_contract::turn_chain::TurnChainStore>,
@@ -191,8 +168,7 @@ pub struct Gateway {
     pub(crate) model_turn: Arc<dyn model_turn::ModelTurnExecutor>,
     pub(crate) web_access_run_snapshots: web_access::WebAccessRunSnapshotStore,
     pub web_provider_registry: Arc<stravia_web_access::WebProviderRegistry>,
-    pub(crate) public_read_fetch_policy_hook:
-        Arc<ArcSwapOption<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>>,
+    public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
     pub(crate) policy_resolver: Arc<dyn crate::policy::PolicyResolver>,
     pub(crate) web_search_runner_state:
         Arc<tokio::sync::RwLock<Option<stravia_web_search::WebSearchRunner>>>,
@@ -203,19 +179,17 @@ pub struct Gateway {
     pub lifecycle: Arc<GatewayLifecycle>,
     resources: Arc<crate::runtime_resources::RuntimeResources>,
     pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
-    pub project_lifecycle_hook: Arc<ArcSwap<Arc<dyn crate::project::ProjectLifecycleHook>>>,
+    project_lifecycle_hook: Arc<dyn crate::project::ProjectLifecycleHook>,
     resource_lifecycle_hook: crate::resource_lifecycle::ResourceLifecycleSlot,
-    pub worker_delete_guard: Arc<ArcSwap<Arc<dyn stravia_worker::WorkerDeleteGuard>>>,
-    pub maintenance_sweep_hook: Arc<ArcSwap<Arc<dyn stravia_worker::MaintenanceSweepHook>>>,
+    worker_delete_guard: Arc<dyn stravia_worker::WorkerDeleteGuard>,
+    maintenance_sweep_hook: Arc<dyn stravia_worker::MaintenanceSweepHook>,
     pub worker_entitlement_provider:
         Arc<ArcSwap<Arc<dyn stravia_worker::WorkerEntitlementProvider>>>,
     pub worker_admission_policy: Arc<ArcSwap<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>>,
     pub worker_extension_registry:
         Arc<parking_lot::RwLock<stravia_worker::WorkerExtensionRegistry>>,
-    pub worker_engine_upstream_source:
-        Arc<ArcSwap<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>>,
+    worker_engine_upstream_source: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
     pub orphan_ephemeral_cleaner: Arc<ArcSwap<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>>,
-    pub media_preprocessor_backend: Arc<ArcSwap<Arc<dyn stravia_media::MediaPreprocessorBackend>>>,
     pub sidecar_bootstrap: stravia_worker::SidecarBootstrapManager,
     pub worker_auth: stravia_worker::WorkerAuthService,
     pub worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry>,
@@ -279,7 +253,7 @@ impl Gateway {
             model_turn: Arc::clone(&self.model_turn),
             web_access_run_snapshots: self.web_access_run_snapshots.clone(),
             web_provider_registry: Arc::clone(&self.web_provider_registry),
-            public_read_fetch_policy_hook: Arc::clone(&self.public_read_fetch_policy_hook),
+            public_read_fetch_policy_hook: self.public_read_fetch_policy_hook.clone(),
             policy_resolver: Arc::clone(&self.policy_resolver),
             web_search_runner_state: Arc::clone(&self.web_search_runner_state),
             route_media_mutation: Arc::clone(&self.route_media_mutation),
@@ -290,7 +264,7 @@ impl Gateway {
             resources: Arc::clone(&self.resources),
             provider_model_sync: Arc::clone(&self.provider_model_sync),
             project_lifecycle_hook: Arc::clone(&self.project_lifecycle_hook),
-            resource_lifecycle_hook: Arc::clone(&self.resource_lifecycle_hook),
+            resource_lifecycle_hook: self.resource_lifecycle_hook.clone(),
             worker_delete_guard: Arc::clone(&self.worker_delete_guard),
             maintenance_sweep_hook: Arc::clone(&self.maintenance_sweep_hook),
             worker_entitlement_provider: Arc::clone(&self.worker_entitlement_provider),
@@ -298,7 +272,6 @@ impl Gateway {
             worker_extension_registry: Arc::clone(&self.worker_extension_registry),
             worker_engine_upstream_source: Arc::clone(&self.worker_engine_upstream_source),
             orphan_ephemeral_cleaner: Arc::clone(&self.orphan_ephemeral_cleaner),
-            media_preprocessor_backend: Arc::clone(&self.media_preprocessor_backend),
             sidecar_bootstrap: self.sidecar_bootstrap.clone(),
             worker_auth: self.worker_auth.clone(),
             worker_connection_registry: Arc::clone(&self.worker_connection_registry),
@@ -367,25 +340,18 @@ impl Gateway {
     pub fn public_read_fetch_policy_hook(
         &self,
     ) -> Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>> {
-        self.public_read_fetch_policy_hook
-            .load()
-            .as_deref()
-            .cloned()
+        self.public_read_fetch_policy_hook.clone()
     }
 
-    /// 取得宿主安装的资源生命周期钩子，未安装时返回 `None`。调用时不持有槽位锁。
+    /// 取得宿主安装的资源生命周期钩子，未安装时返回 `None`。
     pub fn resource_lifecycle_hook(
         &self,
     ) -> Option<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>> {
-        self.resource_lifecycle_hook.load().as_deref().cloned()
+        self.resource_lifecycle_hook.clone()
     }
 
     pub fn project_lifecycle_hook(&self) -> Arc<dyn crate::project::ProjectLifecycleHook> {
-        Arc::clone(self.project_lifecycle_hook.load().as_ref())
-    }
-
-    pub fn set_project_lifecycle_hook(&self, hook: Arc<dyn crate::project::ProjectLifecycleHook>) {
-        self.project_lifecycle_hook.store(Arc::new(hook));
+        Arc::clone(&self.project_lifecycle_hook)
     }
 
     pub fn effective_project_config(
@@ -395,11 +361,7 @@ impl Gateway {
     }
 
     pub fn worker_delete_guard(&self) -> Arc<dyn stravia_worker::WorkerDeleteGuard> {
-        Arc::clone(self.worker_delete_guard.load().as_ref())
-    }
-
-    pub fn media_preprocessor_backend(&self) -> Arc<dyn stravia_media::MediaPreprocessorBackend> {
-        Arc::clone(self.media_preprocessor_backend.load().as_ref())
+        Arc::clone(&self.worker_delete_guard)
     }
 
     pub async fn media_understanding_service(
@@ -409,7 +371,7 @@ impl Gateway {
     }
 
     pub fn maintenance_sweep_hook(&self) -> Arc<dyn stravia_worker::MaintenanceSweepHook> {
-        Arc::clone(self.maintenance_sweep_hook.load().as_ref())
+        Arc::clone(&self.maintenance_sweep_hook)
     }
 
     pub fn worker_entitlement_provider(
@@ -429,7 +391,7 @@ impl Gateway {
     pub fn worker_engine_upstream_source(
         &self,
     ) -> Arc<dyn stravia_worker::WorkerEngineUpstreamSource> {
-        Arc::clone(self.worker_engine_upstream_source.load().as_ref())
+        Arc::clone(&self.worker_engine_upstream_source)
     }
 
     pub fn worker_download_scheduler(&self) -> &Arc<stravia_worker::WorkerDownloadScheduler> {

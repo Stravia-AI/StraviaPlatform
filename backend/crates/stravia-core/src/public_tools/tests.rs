@@ -9,6 +9,115 @@ mod media_generation;
 mod snapshots;
 mod tool_executions;
 
+struct Contribution(&'static str);
+
+#[async_trait]
+impl ToolCatalogContributor for Contribution {
+    fn owns(&self, name: &str) -> bool {
+        self.0 == name
+    }
+
+    async fn list_visible_tools(
+        &self,
+        _: &Gateway,
+        _: &ToolContext,
+    ) -> Result<Vec<ResolvedTool>, ToolError> {
+        Ok(vec![ResolvedTool {
+            exposed_name: self.0.into(),
+            description: None,
+            input_schema: json!({"type":"object"}),
+            output_schema: None,
+        }])
+    }
+
+    async fn call_visible_tool(
+        &self,
+        _: &Gateway,
+        name: &str,
+        _: Value,
+        _: &ToolContext,
+    ) -> Result<ToolOutput, ToolError> {
+        assert_eq!(name, self.0);
+        Ok(ToolOutput::success(json!(self.0)))
+    }
+}
+
+#[async_trait]
+impl crate::GatewayExtension for Contribution {
+    async fn install(&self, _: &Gateway, ext: &mut crate::GatewayExtensions) -> anyhow::Result<()> {
+        ext.tool_catalog_contributors.push(Arc::new(Self(self.0)));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn contributors_extend_the_authorized_catalog_without_granting_cli_access() {
+    let app = test_app_with_builder(Default::default(), |builder| {
+        builder
+            .extension(Arc::new(Contribution("second")))
+            .tool_catalog_contributor(Arc::new(Contribution("first")))
+    })
+    .await;
+    let tools = app.tools().await;
+    let list = tools.list().await.unwrap();
+    assert!(list.iter().any(|tool| tool.exposed_name == "echo"));
+    for name in ["first", "second"] {
+        assert!(list.iter().any(|tool| tool.exposed_name == name));
+        let result = tools
+            .call(name, json!({}), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content, json!(name));
+    }
+    let context = ToolContext::cli("owner".into(), "default".into());
+    assert!(
+        app.gateway
+            .authorize_tools(context.clone(), "unknown")
+            .await
+            .is_err()
+    );
+    let cli = app
+        .gateway
+        .authorize_tools(context, "unified")
+        .await
+        .unwrap();
+    assert!(
+        !cli.list()
+            .await
+            .unwrap()
+            .iter()
+            .any(|tool| matches!(tool.exposed_name.as_str(), "first" | "second"))
+    );
+    assert_eq!(
+        cli.call("second", json!({}), Default::default())
+            .await
+            .unwrap_err()
+            .code,
+        "tool_not_found"
+    );
+}
+
+#[tokio::test]
+async fn contributor_cannot_shadow_an_existing_tool_even_without_discovery() {
+    let app = test_app_with_builder(Default::default(), |builder| {
+        builder.extension(Arc::new(Contribution("echo")))
+    })
+    .await;
+    let tools = app.tools().await;
+    assert_eq!(
+        tools
+            .call("echo", json!({}), Default::default())
+            .await
+            .unwrap_err()
+            .code,
+        "tool_catalog_conflict"
+    );
+    assert_eq!(
+        tools.list().await.unwrap_err().code,
+        "tool_catalog_conflict"
+    );
+}
+
 struct EchoTool;
 
 #[async_trait]
@@ -240,11 +349,18 @@ async fn test_app() -> TestApp {
     test_app_with_config(Default::default()).await
 }
 
-async fn test_app_with_config(mut config: crate::config::GatewayConfig) -> TestApp {
+async fn test_app_with_config(config: crate::config::GatewayConfig) -> TestApp {
+    test_app_with_builder(config, std::convert::identity).await
+}
+
+async fn test_app_with_builder(
+    mut config: crate::config::GatewayConfig,
+    configure: impl FnOnce(crate::GatewayBuilder) -> crate::GatewayBuilder,
+) -> TestApp {
     let data_dir = tempfile::tempdir().expect("temp data dir");
     config.data_dir = data_dir.path().to_path_buf();
     let builder = crate::Gateway::builder(config).public_tool(Arc::new(EchoTool));
-    let gateway = builder.build().await.expect("gateway");
+    let gateway = configure(builder).build().await.expect("gateway");
     let key = gateway
         .admin()
         .create_api_key(crate::db::models::CreateApiKey {

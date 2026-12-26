@@ -353,7 +353,7 @@ impl WorkerSlotState {
         WorkerRuntimeSnapshot {
             worker_id: self.worker_id.clone(),
             connection_state: self.connection_state,
-            connection_epoch: self.lease.0.as_ref().map(|r| r.connection_epoch),
+            connection_epoch: self.lease.epoch(),
             runtime_id: self.last_runtime_id.clone(),
             worker_software_version: self.worker_software_version.clone(),
             negotiated_protocol: self.negotiated_protocol.clone(),
@@ -431,6 +431,9 @@ impl Reservation {
 struct ConnectionLease(Option<Reservation>);
 
 impl ConnectionLease {
+    fn epoch(&self) -> Option<u64> {
+        self.0.as_ref().map(|r| r.connection_epoch)
+    }
     async fn try_release(mut self) -> anyhow::Result<()> {
         let Some(reservation) = &self.0 else {
             return Ok(());
@@ -516,10 +519,11 @@ struct OfflineCleanup {
 
 impl OfflineCleanup {
     async fn finish(self) {
+        let epoch = self.lease.epoch();
         self.lease.release().await;
         if let Err(error) = self
             .registry
-            .on_worker_disconnected(&self.worker_id, Some(&self.runtime_id))
+            .on_worker_disconnected(&self.worker_id, Some(&self.runtime_id), epoch)
             .await
         {
             tracing::warn!(worker_id = %self.worker_id, %error, "extension disconnect cleanup failed");
@@ -1614,6 +1618,7 @@ impl InMemoryWorkerConnectionRegistry {
             };
 
             let (admin_state, avail, drained, lease) = extracted;
+            let epoch = lease.epoch();
             lease.release().await;
             let had_tasks = !drained.tasks.is_empty();
             let err = TaskError::new(
@@ -1624,7 +1629,7 @@ impl InMemoryWorkerConnectionRegistry {
 
             let registry = seams.extension_registry.read().clone();
             if let Err(error) = registry
-                .on_worker_disconnected(&worker_id, Some(&runtime_id))
+                .on_worker_disconnected(&worker_id, Some(&runtime_id), epoch)
                 .await
             {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension grace expiry cleanup failed");
@@ -2081,6 +2086,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     "superseded by newer connection for same worker_id".to_owned(),
                 )));
             }
+            let old_epoch = old_lease.epoch();
             old_lease.release().await;
             let (stale_waiters_opt, missing_tasks) = stale_waiters;
             if let Some(stale) = stale_waiters_opt {
@@ -2102,7 +2108,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             let ext_registry = self.seams.extension_registry.read().clone();
             if let Some(prev_rt) = old_grace_runtime
                 && let Err(error) = ext_registry
-                    .on_worker_disconnected(&worker_id, Some(&prev_rt))
+                    .on_worker_disconnected(&worker_id, Some(&prev_rt), old_epoch)
                     .await
             {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed on runtime change");
@@ -3320,7 +3326,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         let stamp = |slot: &WorkerSlotState| {
             (
                 slot.active_conn.as_ref().map(|c| c.conn_id),
-                slot.lease.0.as_ref().map(|r| r.connection_epoch),
+                slot.lease.epoch(),
                 slot.entitlement_generation,
             )
         };
@@ -3508,11 +3514,12 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         );
         drained.fail_all(&err, &err);
 
+        let epoch = lease.epoch();
         let mut cleanup = lease.try_release().await;
         if runtime_id.is_some() {
             let registry = self.seams.extension_registry.read().clone();
             if let Err(error) = registry
-                .on_worker_disconnected(worker_id, runtime_id.as_ref())
+                .on_worker_disconnected(worker_id, runtime_id.as_ref(), epoch)
                 .await
             {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed");
@@ -3726,12 +3733,16 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             );
             item.drained.fail_all(&err, &err);
 
+            let epoch = item.lease.epoch();
             item.lease.release().await;
             if item.runtime_id.is_some() {
                 let registry = self.seams.extension_registry.read().clone();
-                let _ = registry
-                    .on_worker_disconnected(&item.worker_id, item.runtime_id.as_ref())
-                    .await;
+                // 关闭时没有请求接收错误，注册表已逐个记录失败。
+                drop(
+                    registry
+                        .on_worker_disconnected(&item.worker_id, item.runtime_id.as_ref(), epoch)
+                        .await,
+                );
             }
             self.emit_event(WorkerEvent::WorkerState {
                 worker_id: item.worker_id.clone(),

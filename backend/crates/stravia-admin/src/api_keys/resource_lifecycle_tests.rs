@@ -7,7 +7,7 @@ use stravia_core::config::{GatewayConfig, StorageBackendKind};
 use stravia_core::db::models::UpdateApiKey;
 use stravia_core::resource_lifecycle::ResourceLifecycleHook;
 use stravia_core::storage::DynStorage;
-use stravia_core::{Gateway, GatewayExtensionFactory, GatewayExtensions};
+use stravia_core::{Gateway, GatewayExtension, GatewayExtensions};
 use tokio::sync::{Notify, mpsc};
 
 struct Factory {
@@ -23,17 +23,20 @@ struct Observer {
     fail_history: Arc<AtomicBool>,
 }
 
-impl GatewayExtensionFactory for Factory {
-    fn build_extensions(&self, gateway: &Gateway) -> GatewayExtensions {
-        GatewayExtensions {
-            resource_lifecycle_hook: Some(Arc::new(Observer {
-                storage: Arc::clone(&gateway.storage),
-                events: self.events.clone(),
-                resume: Arc::clone(&self.resume),
-                fail_history: Arc::clone(&self.fail_history),
-            })),
-            ..Default::default()
-        }
+#[async_trait::async_trait]
+impl GatewayExtension for Factory {
+    async fn install(
+        &self,
+        gateway: &Gateway,
+        extensions: &mut GatewayExtensions,
+    ) -> anyhow::Result<()> {
+        extensions.resource_lifecycle_hooks.push(Arc::new(Observer {
+            storage: Arc::clone(&gateway.storage),
+            events: self.events.clone(),
+            resume: Arc::clone(&self.resume),
+            fail_history: Arc::clone(&self.fail_history),
+        }));
+        Ok(())
     }
 }
 
@@ -83,10 +86,7 @@ async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
             .start_with_extensions(Some(factory))
             .await?
     } else {
-        Gateway::builder(config)
-            .extension_factory(factory)
-            .build()
-            .await?
+        Gateway::builder(config).extension(factory).build().await?
     };
     let admin = gateway.admin();
     let key = admin

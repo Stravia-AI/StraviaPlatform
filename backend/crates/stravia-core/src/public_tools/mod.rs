@@ -592,6 +592,35 @@ pub trait ToolCatalogProvider: Send + Sync + 'static {
     ) -> Result<ToolOutput, ToolError>;
 }
 
+/// 向 `unified` 目录增量提供工具。作用域由主目录授权；名称须独占且不能覆盖内置工具。
+/// 发现和调用必须各自按当次主体、项目复验权限，调用还须在产生副作用前验证参数。
+#[async_trait]
+pub trait ToolCatalogContributor: Send + Sync + 'static {
+    /// 声明固定的工具名或命名空间，不随当前可见性变化。
+    fn owns(&self, name: &str) -> bool;
+
+    /// 与主目录一样，默认不对 CLI 开放。
+    fn exposes_cli_extension(&self, _name: &str) -> bool {
+        false
+    }
+
+    async fn list_visible_tools(
+        &self,
+        gateway: &crate::Gateway,
+        context: &ToolContext,
+    ) -> Result<Vec<ResolvedTool>, ToolError>;
+
+    async fn call_visible_tool(
+        &self,
+        gateway: &crate::Gateway,
+        name: &str,
+        arguments: Value,
+        context: &ToolContext,
+    ) -> Result<ToolOutput, ToolError>;
+}
+
+pub(crate) use catalog::ContributedCatalog;
+
 /// 社区版仅在统一作用域提供已注册工具。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinToolCatalogProvider;
@@ -705,7 +734,7 @@ impl AuthorizedTools {
             && self
                 .gateway
                 .tool_catalog_provider
-                .exposes_cli_extension(name)
+                .exposes_cli_extension(name, &self.scope)
     }
 
     /// 在同一作用域重新发现可见工具。解析失败时不交付不完整的参数约束。

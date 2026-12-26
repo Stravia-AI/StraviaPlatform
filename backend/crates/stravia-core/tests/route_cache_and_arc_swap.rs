@@ -227,13 +227,14 @@ async fn gateway_arc_swap_hooks_and_model_cache_reload_work_end_to_end() -> anyh
     gw.apply_custom_currency(None);
     assert!(gw.custom_currency_snapshot().is_none());
 
-    // 3. project_lifecycle_hook ArcSwap 替换不阻塞读
-    let hook_before = gw.project_lifecycle_hook();
-    let replacement: Arc<dyn stravia_core::project::ProjectLifecycleHook> =
-        Arc::new(stravia_core::project::NoopProjectLifecycleHook);
-    gw.set_project_lifecycle_hook(Arc::clone(&replacement));
-    assert!(Arc::ptr_eq(&gw.project_lifecycle_hook(), &replacement));
-    assert!(!Arc::ptr_eq(&hook_before, &replacement));
+    // 3. Worker 控制面共享的 ArcSwap 槽替换后，旧读者仍持有原快照。
+    let before = gw.worker_entitlement_provider();
+    let replacement: Arc<dyn stravia_worker::WorkerEntitlementProvider> =
+        Arc::new(stravia_worker::CeWorkerEntitlementProvider);
+    gw.worker_entitlement_provider
+        .store(Arc::new(Arc::clone(&replacement)));
+    assert!(Arc::ptr_eq(&gw.worker_entitlement_provider(), &replacement));
+    assert!(!Arc::ptr_eq(&before, &replacement));
 
     gw.shutdown().await;
     Ok(())

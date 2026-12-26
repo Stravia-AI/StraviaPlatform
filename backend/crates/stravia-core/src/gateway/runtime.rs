@@ -138,13 +138,15 @@ impl PreparedGateway {
         self.start_with_extensions(None).await
     }
 
-    /// 使用保留的配置与连接池启动 Gateway，并注入可选的宿主扩展工厂（如商业版扩展）。
+    /// 使用保留的配置与连接池启动 Gateway，并注入可选的宿主扩展。
     pub async fn start_with_extensions(
         self,
-        extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
+        extension: Option<Arc<dyn GatewayExtension>>,
     ) -> anyhow::Result<Gateway> {
-        self.start_configured(builder::ExtensionSetup::with_factory(extension_factory))
-            .await
+        self.start_configured(builder::ExtensionSetup::new(
+            extension.into_iter().collect(),
+        ))
+        .await
     }
 
     pub(super) async fn start_configured(
@@ -673,14 +675,11 @@ impl Gateway {
                 },
                 setup.control_config.take().unwrap_or_default(),
             ));
-        let worker_engine_upstream_source: Arc<
-            ArcSwap<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
-        > = Arc::new(ArcSwap::from_pointee(Arc::new(
-            stravia_worker::GitHubAudioCppSource::with_updater_base_url(
+        let worker_engine_upstream_source =
+            Arc::new(stravia_worker::GitHubAudioCppSource::with_updater_base_url(
                 http_client.clone(),
                 config.update_source_url.clone(),
-            ),
-        )));
+            ));
         let worker_download_scheduler = Arc::new(stravia_worker::WorkerDownloadScheduler::new(
             worker_storage,
             Arc::clone(&worker_connection_registry),
@@ -734,7 +733,7 @@ impl Gateway {
             media_understanding: Arc::new(tokio::sync::RwLock::new(None)),
             hook_runtime: HookRuntime::default(),
             public_tool_registry: PublicToolRegistry::default(),
-            tool_catalog_provider: Arc::new(crate::public_tools::BuiltinToolCatalogProvider),
+            tool_catalog_provider: Default::default(),
             history_markers,
             redaction,
             turn_chains,
@@ -743,7 +742,7 @@ impl Gateway {
             model_turn: model_turn::unreachable_executor(),
             web_access_run_snapshots: web_access::WebAccessRunSnapshotStore::default(),
             web_provider_registry: Arc::new(stravia_web_access::WebProviderRegistry::new()),
-            public_read_fetch_policy_hook: Arc::new(ArcSwapOption::empty()),
+            public_read_fetch_policy_hook: None,
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -758,24 +757,15 @@ impl Gateway {
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
             project_admission: Arc::new(admission::ProjectAdmission::new()),
             rpm_admission,
-            project_lifecycle_hook: Arc::new(ArcSwap::from_pointee(Arc::new(
-                crate::project::NoopProjectLifecycleHook,
-            ))),
-            resource_lifecycle_hook: Default::default(),
-            worker_delete_guard: Arc::new(ArcSwap::from_pointee(Arc::new(
-                stravia_worker::NoopWorkerDeleteGuard,
-            ))),
-            maintenance_sweep_hook: Arc::new(ArcSwap::from_pointee(Arc::new(
-                stravia_worker::NoopMaintenanceSweepHook,
-            ))),
+            project_lifecycle_hook: Arc::new(crate::project::NoopProjectLifecycleHook),
+            resource_lifecycle_hook: None,
+            worker_delete_guard: Arc::new(stravia_worker::NoopWorkerDeleteGuard),
+            maintenance_sweep_hook: Arc::new(stravia_worker::NoopMaintenanceSweepHook),
             worker_entitlement_provider,
             worker_admission_policy,
             worker_extension_registry,
             worker_engine_upstream_source,
             orphan_ephemeral_cleaner,
-            media_preprocessor_backend: Arc::new(ArcSwap::from_pointee(Arc::new(
-                stravia_media::NoopMediaPreprocessorBackend,
-            ))),
             sidecar_bootstrap,
             worker_auth,
             worker_connection_registry,
@@ -822,35 +812,37 @@ impl Gateway {
         if let Some(resolver) = ext.policy_resolver.take() {
             gw.policy_resolver = resolver;
         }
-        if let Some(provider) = ext.tool_catalog_provider.take() {
-            gw.tool_catalog_provider = provider;
+        if ext.tool_catalog_provider.is_some() || !ext.tool_catalog_contributors.is_empty() {
+            gw.tool_catalog_provider = Arc::new(crate::public_tools::ContributedCatalog::new(
+                ext.tool_catalog_provider,
+                ext.tool_catalog_contributors,
+            ));
         }
-        if let Some(hook) = ext.project_lifecycle_hook.take() {
-            gw.project_lifecycle_hook.store(Arc::new(hook));
+        if let Some(provider) = ext.window_policy_provider.take() {
+            gw.instance_window.install_policy_provider(provider)?;
         }
-        gw.resource_lifecycle_hook
-            .store(ext.resource_lifecycle_hook.take().map(Arc::new));
-        if let Some(guard) = ext.worker_delete_guard.take() {
-            gw.worker_delete_guard.store(Arc::new(guard));
+        if let Some(sink) = ext.attempt_usage_sink.take() {
+            gw.observation.install_attempt_usage_sink(sink)?;
         }
-        if let Some(hook) = ext.maintenance_sweep_hook.take() {
-            gw.maintenance_sweep_hook.store(Arc::new(hook));
+        gw.project_lifecycle_hook = Arc::new(extensions::Fanout(ext.project_lifecycle_hooks));
+        if !ext.resource_lifecycle_hooks.is_empty() {
+            gw.resource_lifecycle_hook =
+                Some(Arc::new(extensions::Fanout(ext.resource_lifecycle_hooks)));
         }
+        gw.worker_delete_guard = Arc::new(extensions::Fanout(ext.worker_delete_guards));
+        gw.maintenance_sweep_hook = Arc::new(extensions::Fanout(ext.maintenance_sweep_hooks));
         if let Some(provider) = ext.worker_entitlement_provider.take() {
             gw.worker_entitlement_provider.store(Arc::new(provider));
         }
         if let Some(policy) = ext.worker_admission_policy.take() {
             gw.worker_admission_policy.store(Arc::new(policy));
         }
-        if let Some(backend) = ext.media_preprocessor_backend.take() {
-            gw.media_preprocessor_backend.store(Arc::new(backend));
-        }
         if !ext.worker_extension_handlers.is_empty() {
             *gw.worker_extension_registry.write() =
                 stravia_worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
         }
         if let Some(source) = ext.worker_engine_upstream_source.take() {
-            gw.worker_engine_upstream_source.store(Arc::new(source));
+            gw.worker_engine_upstream_source = source;
         }
         if !ext.web_provider_factories.is_empty() {
             let mut registry = stravia_web_access::WebProviderRegistry::new();
@@ -859,9 +851,7 @@ impl Gateway {
             }
             gw.web_provider_registry = Arc::new(registry);
         }
-        if let Some(hook) = ext.public_read_fetch_policy_hook.take() {
-            gw.public_read_fetch_policy_hook.store(Some(Arc::new(hook)));
-        }
+        gw.public_read_fetch_policy_hook = ext.public_read_fetch_policy_hook;
         {
             let scheduler = Arc::clone(&gw.worker_download_scheduler);
             let cancel = gw.lifecycle.cancellation.clone();
@@ -1129,7 +1119,7 @@ impl Gateway {
             retention: self.retention.clone(),
             observation: self.observation.clone(),
             turn_chain: Arc::clone(&self.turn_chains),
-            resource_lifecycle_hook: Arc::clone(&self.resource_lifecycle_hook),
+            resource_lifecycle_hook: self.resource_lifecycle_hook.clone(),
             prompt_admissions: self.storage.prompt_admissions(),
             atomic_state: self.storage.vendor_plugins().clone(),
             history_markers: Arc::clone(&self.history_markers),

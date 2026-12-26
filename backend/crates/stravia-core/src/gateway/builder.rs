@@ -10,24 +10,64 @@ pub struct GatewayBuilder {
 
 #[derive(Default)]
 pub(super) struct ExtensionSetup {
-    pub factory: Option<Arc<dyn GatewayExtensionFactory>>,
+    pub installers: Vec<Arc<dyn GatewayExtension>>,
+    conflict: Option<SlotConflict>,
     pub control_config: Option<stravia_worker::WorkerControlPlaneConfig>,
     extensions: GatewayExtensions,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("duplicate gateway extension slot: {0}")]
+pub struct SlotConflict(pub &'static str);
+
+// Builder 直接注入与扩展安装共用冲突检查。链式 Builder 到 build 时再返回错误。
+macro_rules! register {
+    ($setup:expr, $slot:ident, $value:expr) => {
+        if $setup.extensions.$slot.replace($value).is_some() {
+            $setup
+                .conflict
+                .get_or_insert(SlotConflict(stringify!($slot)));
+        }
+    };
+}
+
 impl ExtensionSetup {
-    pub(super) fn with_factory(factory: Option<Arc<dyn GatewayExtensionFactory>>) -> Self {
+    pub(super) fn new(installers: Vec<Arc<dyn GatewayExtension>>) -> Self {
         Self {
-            factory,
+            installers,
             ..Default::default()
         }
     }
 
-    // 显式传入的单值项优先；列表保持 Builder 在前、工厂在后的注册顺序。
-    pub(super) async fn resolve(self, gateway: &Gateway) -> anyhow::Result<GatewayExtensions> {
-        let mut ext = self.extensions;
-        if let Some(factory) = self.factory {
-            let host = gateway.host_extensions(factory.as_ref()).await?;
+    pub(super) async fn resolve(mut self, gateway: &Gateway) -> anyhow::Result<GatewayExtensions> {
+        if let Some(error) = self.conflict {
+            return Err(error.into());
+        }
+        let background = gateway.background_clone();
+        for installer in self.installers {
+            let mut host = GatewayExtensions::default();
+            installer.install(&background, &mut host).await?;
+            macro_rules! merge_slots {
+                ($($slot:ident),*) => { $(
+                    if let Some(value) = host.$slot {
+                        register!(self, $slot, value);
+                    }
+                )* };
+            }
+            merge_slots!(
+                tool_catalog_provider,
+                policy_resolver,
+                window_policy_provider,
+                attempt_usage_sink,
+                worker_entitlement_provider,
+                worker_admission_policy,
+                worker_engine_upstream_source,
+                public_read_fetch_policy_hook
+            );
+            if let Some(error) = self.conflict {
+                return Err(error.into());
+            }
+            let ext = &mut self.extensions;
             ext.hooks.extend(host.hooks);
             ext.platform_tools.extend(host.platform_tools);
             ext.dynamic_tool_loaders.extend(host.dynamic_tool_loaders);
@@ -37,28 +77,17 @@ impl ExtensionSetup {
                 .extend(host.web_provider_factories);
             ext.worker_extension_handlers
                 .extend(host.worker_extension_handlers);
-            ext.resource_lifecycle_hook = host.resource_lifecycle_hook;
-            ext.public_read_fetch_policy_hook = ext
-                .public_read_fetch_policy_hook
-                .or(host.public_read_fetch_policy_hook);
-            ext.tool_catalog_provider = ext.tool_catalog_provider.or(host.tool_catalog_provider);
-            ext.policy_resolver = ext.policy_resolver.or(host.policy_resolver);
-            ext.project_lifecycle_hook = ext.project_lifecycle_hook.or(host.project_lifecycle_hook);
-            ext.worker_delete_guard = ext.worker_delete_guard.or(host.worker_delete_guard);
-            ext.maintenance_sweep_hook = ext.maintenance_sweep_hook.or(host.maintenance_sweep_hook);
-            ext.worker_entitlement_provider = ext
-                .worker_entitlement_provider
-                .or(host.worker_entitlement_provider);
-            ext.worker_admission_policy =
-                ext.worker_admission_policy.or(host.worker_admission_policy);
-            ext.worker_engine_upstream_source = ext
-                .worker_engine_upstream_source
-                .or(host.worker_engine_upstream_source);
-            ext.media_preprocessor_backend = ext
-                .media_preprocessor_backend
-                .or(host.media_preprocessor_backend);
+            ext.project_lifecycle_hooks
+                .extend(host.project_lifecycle_hooks);
+            ext.resource_lifecycle_hooks
+                .extend(host.resource_lifecycle_hooks);
+            ext.worker_delete_guards.extend(host.worker_delete_guards);
+            ext.maintenance_sweep_hooks
+                .extend(host.maintenance_sweep_hooks);
+            ext.tool_catalog_contributors
+                .extend(host.tool_catalog_contributors);
         }
-        Ok(ext)
+        Ok(self.extensions)
     }
 }
 
@@ -110,17 +139,28 @@ impl GatewayBuilder {
         self
     }
 
-    /// 替换默认目录的作用域授权、发现和调用策略，优先于宿主扩展工厂。
+    /// 替换默认目录的作用域授权、发现和调用策略。
     pub fn tool_catalog_provider(
         mut self,
         provider: Arc<dyn crate::public_tools::ToolCatalogProvider>,
     ) -> Self {
-        self.setup.extensions.tool_catalog_provider = Some(provider);
+        register!(self.setup, tool_catalog_provider, provider);
         self
     }
 
-    pub fn extension_factory(mut self, factory: Arc<dyn GatewayExtensionFactory>) -> Self {
-        self.setup.factory = Some(factory);
+    pub fn tool_catalog_contributor(
+        mut self,
+        contributor: Arc<dyn crate::public_tools::ToolCatalogContributor>,
+    ) -> Self {
+        self.setup
+            .extensions
+            .tool_catalog_contributors
+            .push(contributor);
+        self
+    }
+
+    pub fn extension(mut self, extension: Arc<dyn GatewayExtension>) -> Self {
+        self.setup.installers.push(extension);
         self
     }
 
@@ -146,14 +186,14 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn crate::web_access::PublicReadFetchPolicyHook>,
     ) -> Self {
-        self.setup.extensions.public_read_fetch_policy_hook = Some(hook);
+        register!(self.setup, public_read_fetch_policy_hook, hook);
         self
     }
 
     /// Install an external [`crate::policy::PolicyResolver`] enforced fail-closed
     /// across inference and platform capability gates.
     pub fn policy_resolver(mut self, resolver: Arc<dyn crate::policy::PolicyResolver>) -> Self {
-        self.setup.extensions.policy_resolver = Some(resolver);
+        register!(self.setup, policy_resolver, resolver);
         self
     }
 
@@ -161,7 +201,7 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn crate::project::ProjectLifecycleHook>,
     ) -> Self {
-        self.setup.extensions.project_lifecycle_hook = Some(hook);
+        self.setup.extensions.project_lifecycle_hooks.push(hook);
         self
     }
 
@@ -169,15 +209,15 @@ impl GatewayBuilder {
         mut self,
         guard: Arc<dyn stravia_worker::WorkerDeleteGuard>,
     ) -> Self {
-        self.setup.extensions.worker_delete_guard = Some(guard);
+        self.setup.extensions.worker_delete_guards.push(guard);
         self
     }
 
-    pub fn media_preprocessor_backend(
+    pub fn resource_lifecycle_hook(
         mut self,
-        backend: Arc<dyn stravia_media::MediaPreprocessorBackend>,
+        hook: Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>,
     ) -> Self {
-        self.setup.extensions.media_preprocessor_backend = Some(backend);
+        self.setup.extensions.resource_lifecycle_hooks.push(hook);
         self
     }
 
@@ -185,7 +225,7 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn stravia_worker::MaintenanceSweepHook>,
     ) -> Self {
-        self.setup.extensions.maintenance_sweep_hook = Some(hook);
+        self.setup.extensions.maintenance_sweep_hooks.push(hook);
         self
     }
 
@@ -193,7 +233,7 @@ impl GatewayBuilder {
         mut self,
         provider: Arc<dyn stravia_worker::WorkerEntitlementProvider>,
     ) -> Self {
-        self.setup.extensions.worker_entitlement_provider = Some(provider);
+        register!(self.setup, worker_entitlement_provider, provider);
         self
     }
 
@@ -201,7 +241,7 @@ impl GatewayBuilder {
         mut self,
         policy: Arc<dyn stravia_worker::WorkerAdmissionPolicy>,
     ) -> Self {
-        self.setup.extensions.worker_admission_policy = Some(policy);
+        register!(self.setup, worker_admission_policy, policy);
         self
     }
 
@@ -220,7 +260,7 @@ impl GatewayBuilder {
         mut self,
         source: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
     ) -> Self {
-        self.setup.extensions.worker_engine_upstream_source = Some(source);
+        register!(self.setup, worker_engine_upstream_source, source);
         self
     }
 
@@ -237,7 +277,7 @@ impl GatewayBuilder {
         self
     }
 
-    /// 复用准备好的存储，在后台任务启动前完成工厂准备和扩展安装。准备或安装失败时中止启动。
+    /// 复用准备好的存储，在后台任务启动前完成扩展安装。安装失败时中止启动。
     pub async fn build(self) -> anyhow::Result<Gateway> {
         let mut prepared = if let Some(storage) = self.storage {
             anyhow::ensure!(

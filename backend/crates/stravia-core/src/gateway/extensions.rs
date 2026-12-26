@@ -1,4 +1,93 @@
 use super::*;
+use crate::{project::ProjectLifecycleHook, resource_lifecycle::ResourceLifecycleHook};
+use stravia_runtime_contract::ResourceBlocker;
+use stravia_worker::{MaintenanceSweepHook, WorkerDeleteGuard};
+
+pub(super) struct Fanout<T: ?Sized>(pub(super) Vec<Arc<T>>);
+
+impl<T: ?Sized + Sync> Fanout<T> {
+    // 保持订阅顺序。逐项记录失败，全部执行后再把首个错误交还调用方；
+    // 删除预检不能把查询失败视为无阻塞，历史清理也需要向调用方报告部分失败。
+    async fn dispatch<'a, R>(
+        &'a self,
+        operation: &'static str,
+        call: impl Fn(&'a T) -> futures::future::BoxFuture<'a, anyhow::Result<R>>,
+    ) -> anyhow::Result<Vec<R>> {
+        let mut results = Vec::with_capacity(self.0.len());
+        let mut failure = None;
+        for (index, hook) in self.0.iter().enumerate() {
+            match call(hook).await {
+                Ok(value) => results.push(value),
+                Err(error) => {
+                    tracing::warn!(operation, index, %error, "gateway extension hook failed");
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        failure.map_or(Ok(results), Err)
+    }
+}
+
+#[async_trait::async_trait]
+impl ProjectLifecycleHook for Fanout<dyn ProjectLifecycleHook> {
+    async fn before_delete_project(&self, id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+        self.dispatch("before_delete_project", |hook| {
+            hook.before_delete_project(id)
+        })
+        .await
+        .map(|groups| groups.into_iter().flatten().collect())
+    }
+
+    async fn on_project_deleted(&self, id: &str) -> anyhow::Result<()> {
+        self.dispatch("on_project_deleted", |hook| hook.on_project_deleted(id))
+            .await
+            .map(drop)
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerDeleteGuard for Fanout<dyn WorkerDeleteGuard> {
+    async fn check_delete(&self, id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
+        self.dispatch("check_delete", |guard| guard.check_delete(id))
+            .await
+            .map(|groups| groups.into_iter().flatten().collect())
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceLifecycleHook for Fanout<dyn ResourceLifecycleHook> {
+    async fn key_disabled(&self, id: &str) -> anyhow::Result<()> {
+        self.dispatch("key_disabled", |hook| hook.key_disabled(id))
+            .await
+            .map(drop)
+    }
+    async fn key_deleted(&self, id: &str) -> anyhow::Result<()> {
+        self.dispatch("key_deleted", |hook| hook.key_deleted(id))
+            .await
+            .map(drop)
+    }
+    async fn history_released(&self) -> anyhow::Result<()> {
+        self.dispatch("history_released", |hook| hook.history_released())
+            .await
+            .map(drop)
+    }
+}
+
+#[async_trait::async_trait]
+impl MaintenanceSweepHook for Fanout<dyn MaintenanceSweepHook> {
+    async fn sweep_short_lived(&self, now: i64) -> anyhow::Result<()> {
+        self.dispatch("sweep_short_lived", |hook| hook.sweep_short_lived(now))
+            .await
+            .map(drop)
+    }
+    async fn sweep_retention(&self, now: i64, retention: Duration) -> anyhow::Result<()> {
+        self.dispatch("sweep_retention", |hook| {
+            hook.sweep_retention(now, retention)
+        })
+        .await
+        .map(drop)
+    }
+}
 
 #[cfg(test)]
 mod tests;

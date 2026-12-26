@@ -291,15 +291,17 @@ macro_rules! ledger {
 
 #[tokio::test]
 async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> anyhow::Result<()> {
-    use crate::{GatewayExtensionFactory, GatewayExtensions};
-    use std::sync::OnceLock;
+    use crate::{GatewayExtension, GatewayExtensions};
 
-    #[derive(Default)]
-    struct Factory(OnceLock<Arc<str>>, Option<usize>);
+    struct Extension(Option<usize>);
     #[async_trait::async_trait]
-    impl GatewayExtensionFactory for Factory {
-        async fn prepare_extensions(&self, gateway: &Gateway) -> anyhow::Result<()> {
-            if let Some(capacity) = self.1 {
+    impl GatewayExtension for Extension {
+        async fn install(
+            &self,
+            gateway: &Gateway,
+            extensions: &mut GatewayExtensions,
+        ) -> anyhow::Result<()> {
+            if let Some(capacity) = self.0 {
                 assert_eq!(
                     gateway
                         .worker_connection_registry
@@ -314,17 +316,9 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
                 .get(stravia_worker::INSTANCE_ID_KEY)
                 .await?;
             assert_eq!(id.as_deref(), Some(gateway.instance_id()));
-            self.0.set(gateway.instance_id.clone()).unwrap();
+            extensions.window_policy_provider =
+                Some(Arc::new(Provider(gateway.instance_id.clone())));
             Ok(())
-        }
-
-        fn build_extensions(&self, gateway: &Gateway) -> GatewayExtensions {
-            let id = self.0.get().expect("prepared before build");
-            assert_eq!(id.as_ref(), gateway.instance_id());
-            GatewayExtensions {
-                window_policy_provider: Some(Arc::new(Provider(id.clone()))),
-                ..Default::default()
-            }
         }
     }
 
@@ -375,20 +369,20 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
         ..Default::default()
     };
     for builder in [false, true] {
-        let factory = Arc::new(Factory(OnceLock::new(), builder.then_some(7)));
+        let extension = Arc::new(Extension(builder.then_some(7)));
         let mut gateway = if builder {
             Gateway::builder(config.clone())
                 .worker_control_plane_config(stravia_worker::WorkerControlPlaneConfig {
                     outbound_queue_capacity: 7,
                     ..Default::default()
                 })
-                .extension_factory(factory)
+                .extension(extension)
                 .build()
                 .await?
         } else {
             Gateway::prepare(config.clone())
                 .await?
-                .start_with_extensions(Some(factory))
+                .start_with_extensions(Some(extension))
                 .await?
         };
         gateway.set_instance_window_policy(|_, _| panic!("cannot fall back to router policy"));
