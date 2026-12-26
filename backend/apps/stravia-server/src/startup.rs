@@ -62,8 +62,11 @@ impl StartupHttpApp {
         let (shutdown, _) = watch::channel(false);
         let boot = config.admin_entry.protect(
             Router::new()
-                .route("/healthz", get(unavailable))
-                .route("/readyz", get(unavailable))
+                .route("/healthz", get(|boot| boot_probe(boot, StatusCode::OK)))
+                .route(
+                    "/readyz",
+                    get(|boot| boot_probe(boot, StatusCode::SERVICE_UNAVAILABLE)),
+                )
                 .fallback(boot_request)
                 .with_state(BootState {
                     snapshot: snapshot.clone(),
@@ -211,6 +214,29 @@ async fn dispatch(State(runtime): State<Arc<Runtime>>, request: Request) -> Resp
         .unwrap_or_else(|never| match never {})
 }
 
+async fn boot_probe(State(boot): State<BootState>, code: StatusCode) -> impl IntoResponse {
+    let snapshot = *boot.snapshot.borrow();
+    if snapshot.status == StartupStatus::Failed {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "status": "failed" })),
+        );
+    }
+    // 仅报告阶段码，不公开标签和错误。除连接与网关初始化外，现有进度均为迁移工作，
+    // 包括后续 SQLite 升级的 upgrade_* 阶段；启动页与 SSE 仍使用 Starting。
+    let phase = snapshot
+        .progress
+        .map_or("preparing", |progress| progress.phase);
+    let status = match phase {
+        "preparing" | "storage_connect" | "gateway_initialize" => "starting",
+        _ => "migrating",
+    };
+    (
+        code,
+        Json(serde_json::json!({ "status": status, "phase": phase })),
+    )
+}
+
 async fn unavailable(State(boot): State<BootState>) -> impl IntoResponse {
     let status = boot.snapshot.borrow().status;
     (
@@ -336,14 +362,36 @@ mod tests {
                 .await?;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
-        assert_eq!(
-            client.get(format!("{base}/readyz")).send().await?.status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(
-            client.get(format!("{base}/healthz")).send().await?.status(),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        for (progress, status) in [
+            (None, "starting"),
+            (Some("storage_connect"), "starting"),
+            (Some("migration_validate"), "migrating"),
+            (Some("upgrade_import"), "migrating"),
+        ] {
+            if let Some(phase) = progress {
+                startup.runtime.snapshot.send_replace(StartupSnapshot {
+                    status: StartupStatus::Starting,
+                    progress: Some(StartupProgress {
+                        phase,
+                        label: "internal progress details",
+                        completed: 0,
+                        total: None,
+                    }),
+                });
+            }
+            let phase = progress.unwrap_or("preparing");
+            for (path, code) in [
+                ("/healthz", StatusCode::OK),
+                ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let response = client.get(format!("{base}{path}")).send().await?;
+                assert_eq!(response.status(), code);
+                assert_eq!(
+                    response.json::<serde_json::Value>().await?,
+                    serde_json::json!({"status": status, "phase": phase})
+                );
+            }
+        }
         let mut events = client
             .get(format!("{base}/api/v1/startup/events"))
             .header("host", "allowed.test")
@@ -432,17 +480,24 @@ mod tests {
         let server = crate::start_http_server(("127.0.0.1", 0), startup.router()).await?;
         let base = format!("http://{}", server.local_addr());
         let events = reqwest::get(format!("{base}/api/v1/startup/events")).await?;
-        assert!(startup.prepare().await.is_err());
+        startup
+            .prepare()
+            .await
+            .err()
+            .context("invalid database accepted")?;
         let events = events.text().await?;
         assert!(events.contains("\"status\":\"failed\""));
         assert!(!events.contains("sensitive fixture"));
         assert!(!events.contains(&root.path().to_string_lossy().to_string()));
-        for path in [
-            "/api/v1/auth/state",
-            "/api/v1/setup/claim",
-            "/v1/responses",
-            "/readyz",
-        ] {
+        for path in ["/healthz", "/readyz"] {
+            let response = reqwest::get(format!("{base}{path}")).await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.json::<serde_json::Value>().await?,
+                serde_json::json!({"status": "failed"})
+            );
+        }
+        for path in ["/api/v1/auth/state", "/api/v1/setup/claim", "/v1/responses"] {
             assert_eq!(
                 reqwest::get(format!("{base}{path}")).await?.status(),
                 StatusCode::SERVICE_UNAVAILABLE

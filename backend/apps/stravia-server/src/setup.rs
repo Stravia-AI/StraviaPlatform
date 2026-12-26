@@ -18,7 +18,7 @@ use stravia_core::Gateway;
 use stravia_core::config::{
     GatewayCacheConfig, GatewayConfig, GatewayStorageConfig, SqlStorageConfig, StorageBackendKind,
 };
-use stravia_core::data_paths::DataPaths;
+use stravia_core::data_paths::{DataPaths, resolve_data_dir, sqlite_sidecar};
 use tokio::sync::{Mutex, RwLock};
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -193,6 +193,8 @@ pub async fn prepare_server_app(
                 shutdown: Arc::new(Mutex::new(Some(gateway))),
             });
         }
+    } else {
+        guard_first_setup(&startup.gateway.data_dir)?;
     }
 
     let setup_token = Uuid::new_v4().simple().to_string();
@@ -214,6 +216,53 @@ pub async fn prepare_server_app(
         setup_token: Some(setup_token),
         shutdown,
     })
+}
+
+#[derive(Debug)]
+struct MissingDatabaseConfig;
+
+impl std::fmt::Display for MissingDatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Existing local SQLite data detected but server.toml has no database configuration. \
+             Restore the original configuration or configure the external PostgreSQL 18 connection \
+             for your migrated data, then restart the server.",
+        )
+    }
+}
+
+impl std::error::Error for MissingDatabaseConfig {}
+
+// 即使迁移已完成，pg-state.json 也不能代替外部 PG 连接配置。不要打开旧库或回放日志。
+fn guard_first_setup(data_dir: &Path) -> anyhow::Result<()> {
+    fn present(path: &Path) -> anyhow::Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_symlink() => {
+                bail!(
+                    "cannot verify local SQLite data through symbolic link: {}",
+                    path.display()
+                )
+            }
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error)
+                .with_context(|| format!("inspect local SQLite data at {}", path.display())),
+        }
+    }
+
+    let root = resolve_data_dir(data_dir)?;
+    let paths = DataPaths::new(&root);
+    if !present(&paths.database_dir())? {
+        return Ok(());
+    }
+    let database = paths.database();
+    if present(&database)?
+        || present(&sqlite_sidecar(&database, "-wal"))?
+        || present(&sqlite_sidecar(&database, "-journal"))?
+    {
+        bail!(MissingDatabaseConfig);
+    }
+    Ok(())
 }
 
 /// Read the database configuration, returning `None` before a database is selected.
@@ -800,6 +849,68 @@ mod tests {
             serve_embedded_webui: false,
             extensions: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn empty_data_directory_allows_first_setup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = startup(directory.path());
+        std::fs::create_dir_all(&config.gateway.data_dir)?;
+        let prepared = prepare_server_app(config).await?;
+        claim(&prepared).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_database_config_preserves_existing_sqlite_files() -> anyhow::Result<()> {
+        for suffix in ["", "-wal", "-journal"] {
+            let directory = tempfile::tempdir()?;
+            let config = startup(directory.path());
+            let paths = DataPaths::new(&config.gateway.data_dir);
+            std::fs::create_dir_all(paths.database_dir())?;
+            let file = sqlite_sidecar(&paths.database(), suffix);
+            std::fs::write(&file, b"existing data")?;
+            for completed in [false, true] {
+                if completed {
+                    std::fs::write(
+                        config.gateway.data_dir.join("pg-state.json"),
+                        r#"{"migration_from_sqlite":{"status":"completed"}}"#,
+                    )?;
+                }
+                let error = prepare_server_app(config.clone())
+                    .await
+                    .err()
+                    .context("existing SQLite files must block first setup")?;
+                assert!(error.is::<MissingDatabaseConfig>());
+                let message = error.to_string();
+                assert!(message.contains("SQLite") && message.contains("PostgreSQL 18"));
+                assert_eq!(std::fs::read(&file)?, b"existing data");
+                assert!(!config.config_path.try_exists()?);
+            }
+            std::fs::write(&config.config_path, "")?;
+            let error = prepare_server_app(config)
+                .await
+                .err()
+                .context("empty configuration accepted")?;
+            assert!(error.is::<MissingDatabaseConfig>());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_sqlite_link_blocks_setup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = startup(directory.path());
+        let paths = DataPaths::new(&config.gateway.data_dir);
+        std::fs::create_dir_all(paths.database_dir())?;
+        std::os::unix::fs::symlink("missing", paths.database())?;
+        let error = prepare_server_app(config)
+            .await
+            .err()
+            .context("dangling link accepted")?;
+        assert!(error.to_string().contains("symbolic link"));
+        Ok(())
     }
 
     #[tokio::test]

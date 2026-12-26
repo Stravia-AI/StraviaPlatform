@@ -84,6 +84,7 @@ ENV HOME=/home/nonroot \
 USER nonroot:nonroot
 EXPOSE 23471
 
+# /healthz reports liveness (200 during migrations). Route traffic only once /readyz succeeds (503 during migrations).
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["sh", "-c", "curl --fail --silent --output /dev/null --max-time 2 \"http://127.0.0.1:${STRAVIA_PORT}/healthz\""]
 
