@@ -39,6 +39,10 @@ impl StorageBootstrap for Pg18DomainStore {
               AND to_regclass('uq_api_keys_token') IS NOT NULL
               AND to_regclass('admin_sessions') IS NOT NULL
               AND to_regclass('provider_oauth_credentials') IS NOT NULL
+              AND to_regclass('provider_allowance_latest') IS NOT NULL
+              AND to_regclass('provider_allowance_samples_v2') IS NOT NULL
+              AND to_regclass('provider_allowance_reset_requests') IS NOT NULL
+              AND to_regclass('provider_allowance_reset_baselines') IS NOT NULL
               AND to_regclass('spend_ledgers') IS NOT NULL
               AND to_regclass('settings') IS NOT NULL,
               NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean",
@@ -48,13 +52,8 @@ impl StorageBootstrap for Pg18DomainStore {
         .map_err(map_sqlx_error)?;
         status.writable = writable;
         if compatible {
-            status.schema_compatible = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM _stravia_migrations WHERE version=1 AND checksum=$1)",
-            )
-            .bind(stravia_db::ce_baseline_sha256())
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(map_sqlx_error)?;
+            status.schema_compatible =
+                stravia_db::baseline::check_ce_migrations_applied(&mut conn).await?;
         }
         Ok(status)
     }

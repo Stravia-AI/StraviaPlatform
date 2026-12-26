@@ -68,6 +68,22 @@ pub fn ce_baseline_sha256() -> String {
     sha256_hex(CE_BASELINE_V2_SQL)
 }
 
+/// 只读核对完整 CE 迁移账本。调用方先检查账本存在性，避免在空库上触发迁移。
+pub async fn check_ce_migrations_applied(conn: &mut PgConnection) -> Result<bool, DbError> {
+    static EXPECTED: std::sync::LazyLock<Vec<(i64, String)>> = std::sync::LazyLock::new(|| {
+        CE_MIGRATIONS
+            .iter()
+            .map(|m| (m.version, sha256_hex(m.sql)))
+            .collect()
+    });
+    let applied: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, checksum FROM _stravia_migrations ORDER BY version")
+            .fetch_all(conn)
+            .await
+            .map_err(map_sqlx_error)?;
+    Ok(applied == *EXPECTED)
+}
+
 /// 依次应用社区版基线及增量迁移，报告仍只描述基线。
 pub async fn apply_ce_baseline(pool: &DbPool) -> Result<BaselineApplyReport, DbError> {
     let checksum = ce_baseline_sha256();
@@ -298,6 +314,13 @@ pub(crate) fn validate_sql_identifier(kind: &str, ident: &str) -> Result<(), DbE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_ce_migrations_are_ordered() {
+        validate_migration_versions(CE_MIGRATIONS).expect("ordered CE migrations");
+        assert_eq!(CE_MIGRATIONS[0].version, 1);
+        assert_eq!(CE_MIGRATIONS[1].version, 2);
+    }
 
     #[test]
     fn baseline_sql_is_embedded_and_non_empty() {

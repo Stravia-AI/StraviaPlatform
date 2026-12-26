@@ -45,7 +45,7 @@ DECLARE
 BEGIN
     FOR i IN -1..2 LOOP
         month_start := date_trunc('month', now() AT TIME ZONE 'UTC') + make_interval(months => i);
-        EXECUTE format('CREATE TABLE %I PARTITION OF provider_allowance_samples_v2 FOR VALUES FROM (%L) TO (%L)',
+        EXECUTE format('CREATE TABLE IF NOT EXISTS %I PARTITION OF provider_allowance_samples_v2 FOR VALUES FROM (%L) TO (%L)',
             'provider_allowance_samples_v2_p' || to_char(month_start, 'YYYYMM'),
             month_start AT TIME ZONE 'UTC', (month_start + interval '1 month') AT TIME ZONE 'UTC');
     END LOOP;
@@ -53,7 +53,7 @@ END $$;
 
 CREATE TABLE provider_allowance_reset_requests (
     provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
-    request_id TEXT NOT NULL,
+    request_id TEXT NOT NULL CHECK (length(btrim(request_id)) > 0),
     status TEXT NOT NULL DEFAULT 'in_flight' CHECK (status IN ('in_flight', 'succeeded', 'failed')),
     result JSONB,
     started_at TIMESTAMPTZ NOT NULL DEFAULT now(),

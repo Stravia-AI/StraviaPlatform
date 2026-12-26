@@ -717,12 +717,14 @@ fn quote_pg_ctl_option_arg(path: &Path) -> String {
 
 fn compute_schema_hash(extra_sql: &[&str]) -> String {
     let mut hasher = Sha256::new();
+    hasher.update((CE_MIGRATIONS.len() as u64).to_be_bytes());
     for migration in CE_MIGRATIONS {
         hasher.update(migration.version.to_be_bytes());
+        hasher.update((migration.sql.len() as u64).to_be_bytes());
         hasher.update(migration.sql.as_bytes());
     }
     for sql in extra_sql {
-        hasher.update([0u8]);
+        hasher.update((sql.len() as u64).to_be_bytes());
         hasher.update(sql.as_bytes());
     }
     hex::encode(hasher.finalize())
@@ -785,6 +787,19 @@ mod tests {
         );
         assert!(with_database_name("sqlite://file.db", "stravia_iso_1234").is_err());
         assert!(with_database_name(sock_url, "bad;name").is_err());
+    }
+
+    #[test]
+    fn schema_hash_includes_migrations_and_extra_sql_boundaries() {
+        assert_ne!(compute_schema_hash(&[]), crate::ce_baseline_sha256());
+        assert_ne!(
+            compute_schema_hash(&["a", "b"]),
+            compute_schema_hash(&["a\0b"])
+        );
+        assert_ne!(
+            compute_schema_hash(&["ab", "c"]),
+            compute_schema_hash(&["a", "bc"])
+        );
     }
 
     #[test]

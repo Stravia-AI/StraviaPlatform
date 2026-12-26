@@ -79,9 +79,12 @@ impl Pg18DomainStore {
             .map_err(map_sqlx_error)
     }
 
-    /// 首次写入不带租约。刷新回写必须携带认领时返回的 owner 和截止时间；
-    /// 拒绝已过期、已被接管或比现有快照更旧的结果，成功时释放租约。
+    /// 手动写入不带租约，仅可覆盖无租约或租约已过期的行。后台刷新必须携带
+    /// 认领时返回的 owner 和截止时间，拒绝过期或已被接管的结果。成功后释放租约。
     pub async fn save_latest_allowance(&self, row: &Latest) -> Result<bool, DbError> {
+        if row.lease_owner.is_some() != row.lease_until.is_some() {
+            return Err(DbError::Other("invalid refresh lease".into()));
+        }
         let result = sqlx::query(
             "INSERT INTO provider_allowance_latest AS l
              (provider_id,account_identity,snapshot,sampled_at,next_refresh_at,backoff_until)
@@ -92,8 +95,10 @@ impl Pg18DomainStore {
                 snapshot=excluded.snapshot,sampled_at=excluded.sampled_at,
                 next_refresh_at=excluded.next_refresh_at,backoff_until=excluded.backoff_until,
                 lease_owner=NULL,lease_until=NULL
-             WHERE l.sampled_at<=excluded.sampled_at AND l.lease_owner IS NOT DISTINCT FROM $7
-               AND l.lease_until IS NOT DISTINCT FROM $8",
+             WHERE l.sampled_at<=excluded.sampled_at AND (
+                 ($7 IS NULL AND (l.lease_until IS NULL OR l.lease_until<=now()))
+                 OR (l.lease_owner=$7 AND l.lease_until=$8 AND l.lease_until>now())
+             )",
         )
         .bind(&row.provider_id)
         .bind(&row.account_identity)
@@ -226,6 +231,9 @@ impl Pg18DomainStore {
         provider: &str,
         request: &str,
     ) -> Result<ResetGrant, DbError> {
+        if request.trim().is_empty() {
+            return Err(DbError::Other("invalid reset request_id".into()));
+        }
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
         let inserted = sqlx::query(
             "INSERT INTO provider_allowance_reset_requests(provider_id,request_id) VALUES ($1,$2)

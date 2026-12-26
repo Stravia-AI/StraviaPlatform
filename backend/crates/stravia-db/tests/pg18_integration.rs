@@ -369,7 +369,7 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
     // 7. 验证 4 个 CeDomainViews 真实 SQL（含 CePromptAdmissionView 同事务 FOR KEY SHARE 锁）。
     verify_domain_views(&pool).await;
 
-    // 8. 验证 PartitionMaintainer：17 张表零 DEFAULT、预建新分区 + 统计目标补发 + DETACH CONCURRENTLY。
+    // 8. 验证 PartitionMaintainer：18 张表零 DEFAULT、预建新分区 + 统计目标补发 + DETACH CONCURRENTLY。
     verify_partition_maintainer(&pool).await;
 
     pool.close().await;
@@ -1102,7 +1102,7 @@ async fn verify_domain_views(pool: &DbPool) {
 async fn verify_partition_maintainer(pool: &DbPool) {
     let maintainer = PartitionMaintainer::new(pool.direct().clone());
 
-    // 8a. 验证全部 17 张社区版分区表均无 DEFAULT 分区且无残留 pending detach。
+    // 8a. 验证全部 18 张社区版分区表均无 DEFAULT 分区且无残留 pending detach。
     for daily in CE_DAILY_PARTITION_TABLES {
         assert!(
             !maintainer
