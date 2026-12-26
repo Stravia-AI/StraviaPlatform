@@ -51,7 +51,7 @@ export class HostApiError extends Error {
     if (state === 'none' || state === 'partial' || state === 'committed' || state === 'unknown')
       this.commitState = state
     if (typeof details.retryable === 'boolean') this.retryable = details.retryable
-    if (typeof details.retry_after === 'string') this.retryAfter = details.retry_after
+    this.retryAfter = nonBlank(details.retry_after)
     const ms = details.retry_after_ms
     if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) this.retryAfterMs = ms
     if (typeof details.field === 'string') this.field = details.field
@@ -71,25 +71,26 @@ export function normalizeApiError(payload: unknown, status = 0, retryAfter?: str
   const legacy = nonBlank(outer.error)
   const code = nonBlank(details.code) ?? legacy ?? 'request_failed'
   const message = nonBlank(details.message) ?? legacy ?? code
-  return new HostApiError(
-    status,
-    code,
-    message,
-    retryAfter === undefined ? details : { ...details, retry_after: retryAfter },
-  )
+  const header = nonBlank(retryAfter)
+  return new HostApiError(status, code, message, header ? { ...details, retry_after: header } : details)
+}
+
+function unsafePathname(pathname: string): boolean {
+  return /%2f/i.test(pathname) || /\/(?:\.|%2e){2}(?:\/|$)/i.test(pathname)
 }
 
 async function adminUrl(path: string): Promise<URL> {
-  // Reject parent segments even when a later segment would re-enter the API base.
-  const pathname = path.split('?', 1)[0]
-  const parent = /\/(?:\.|%2e){2}(?:\/|$)/i.test(pathname)
+  // URL parsing can strip controls and collapse parent segments before validation.
+  for (const char of path) {
+    const code = char.charCodeAt(0)
+    if (code < 32 || code === 127) throw new TypeError('Invalid admin API path')
+  }
   if (
     !path.startsWith('/') ||
     path.startsWith('//') ||
     path.includes('\\') ||
     path.includes('#') ||
-    parent ||
-    /%2f/i.test(pathname)
+    unsafePathname(path.split('?', 1)[0])
   ) {
     throw new TypeError('Invalid admin API path')
   }
@@ -98,7 +99,11 @@ async function adminUrl(path: string): Promise<URL> {
     ? new URL(root, globalThis.window?.location.origin ?? 'http://localhost')
     : new URL(root)
   const url = new URL(base.href + path)
-  if (url.origin !== base.origin || (url.pathname !== base.pathname && !url.pathname.startsWith(`${base.pathname}/`))) {
+  if (
+    unsafePathname(url.pathname) ||
+    url.origin !== base.origin ||
+    (url.pathname !== base.pathname && !url.pathname.startsWith(`${base.pathname}/`))
+  ) {
     throw new TypeError('Path outside admin API base')
   }
   return url

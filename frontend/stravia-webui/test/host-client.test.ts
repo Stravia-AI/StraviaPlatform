@@ -104,6 +104,21 @@ test('Retry-After stays raw and independent of explicit milliseconds', async () 
   expect(normalizeApiError({ error: { retry_after: '3' } }).retryAfter).toBe('3')
 })
 
+test('blank retry hints fall back to the body or stay absent', async () => {
+  respond(() => Response.json({ error: { retry_after: ' 7 ' } }, { status: 429, headers: { 'Retry-After': '  ' } }))
+  expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toMatchObject({ retryAfter: '7' })
+  expect(normalizeApiError({ retry_after: '  ' }).retryAfter).toBeUndefined()
+  expect(normalizeApiError({ retry_after: ' 3 ' }, 429, '  ').retryAfter).toBe('3')
+})
+
+test('plain text failures keep lowercase retry-after headers', async () => {
+  respond(() => new Response('Unavailable', { status: 503, headers: { 'retry-after': '9' } }))
+  expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toMatchObject({
+    code: 'request_failed',
+    retryAfter: '9',
+  })
+})
+
 test('API paths stay inside the admin base for requests and streams', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const location = { origin: 'https://example.org:8080' }
@@ -121,6 +136,13 @@ test('API paths stay inside the admin base for requests and streams', async () =
       '/%2e%2e/v1/ws',
       '/events%2fws',
       '/events%2Fws',
+      '/events%2\tfws',
+      '/%2e%2e%2\tfsecret',
+      '/events\r/ws',
+      '/events\n/ws',
+      '/events\x00/ws',
+      '/events\x1f/ws',
+      '/events\x7f/ws',
       '/\\..\\..\\secret',
       '/ws?a=1#frag',
     ]) {
@@ -131,6 +153,7 @@ test('API paths stay inside the admin base for requests and streams', async () =
     expect(await hostRequest({ method: 'GET', path: '/api/v1' })).toBeTrue()
     expect(await buildAdminWsUrl('/events/ws?topic=a%23b')).toBe('wss://example.org:8080/api/v1/events/ws?topic=a%23b')
     expect(await buildAdminWsUrl('/events/ws?topic=a%2Fb')).toBe('wss://example.org:8080/api/v1/events/ws?topic=a%2Fb')
+    expect(await hostRequest({ method: 'GET', path: '/items?q=%2e%2e%2f%09' })).toBeTrue()
     location.origin = 'http://localhost'
     expect(await buildAdminWsUrl('/')).toBe('ws://localhost/api/v1/')
     location.origin = 'ftp://example.org'

@@ -2,15 +2,15 @@ import { expect, mock, test } from 'bun:test'
 import type { HostLocale } from '#host/i18n'
 
 // Bun runs these adapters without the SvelteKit virtual modules or rune compiler.
-mock.module('$app/navigation', () => ({ beforeNavigate: mock(), goto: mock() }))
-mock.module('$app/paths', () => ({ resolve: mock() }))
+await mock.module('$app/navigation', () => ({ beforeNavigate: mock(), goto: mock() }))
+await mock.module('$app/paths', () => ({ resolve: mock() }))
 const localeState = {
   current: 'en-US' as HostLocale,
   set(locale: HostLocale) {
     this.current = locale
   },
 }
-mock.module('#lib/localization.svelte.js', () => ({ localeState }))
+await mock.module('#lib/localization.svelte.js', () => ({ localeState }))
 
 const { hostI18n } = await import('#host/i18n')
 const { DraftBaseline, resolveExtensionHref } = await import('#host/runtime')
