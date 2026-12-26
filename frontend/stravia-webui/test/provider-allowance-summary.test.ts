@@ -3,6 +3,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   effectiveAllowanceCondition,
   forecastBucket,
+  hasTimelineReset,
   nextRelevantResetAt,
   projectedRemainingPercent,
   remainingPercent,
@@ -37,7 +38,26 @@ describe('allowance forecast presentation', () => {
     expect(forecastBucket(item)).toBe('exhausted')
     const aux = { ...item, condition: undefined, forecast: { status: 'will_exhaust' as const } }
     expect(forecastBucket(aux)).toBe('unknown')
+    expect(forecastBucket({ ...aux, guarded: true })).toBe('exhausted')
     expect(forecastBucket({ ...aux, key: 'main', remaining: { value: -0.75, unit: 'credits' } })).toBe('exhausted')
+  })
+
+  test('a denied full session does not exhaust the longer weekly window', () => {
+    const short = allowance({ key: '5h', condition: 'exhausted', used_percent: 100, upstream_allowed: false })
+    const weekly = allowance({ condition: 'normal', used_percent: 30, forecast: { status: 'no_risk' } })
+    const summary = summarizeAllowance({ status: 'fresh', allowances: [short, weekly], models: [] })
+    expect(summary.windows.map((w) => w.risk)).toEqual([3, 0])
+    expect(usableRemainingPercent(weekly)).toBe(70)
+    expect(effectiveAllowanceCondition(weekly)).toBe('normal')
+    expect(forecastBucket(weekly)).toBe('no_risk')
+  })
+
+  test('blocked session resets require a known future parent reset no later than the session', () => {
+    const child = allowance({ key: '5h', blocked_by: 'weekly', reset_at: 300 })
+    for (const reset_at of [undefined, -100, 100, 200, 400]) {
+      expect(hasTimelineReset(child, [allowance({ reset_at })], 200)).toBe(false)
+    }
+    expect(hasTimelineReset(child, [allowance({ reset_at: 300 })], 200)).toBe(true)
   })
 
   test('a blocked 5h reading is not usable, normal or an additional alert', () => {

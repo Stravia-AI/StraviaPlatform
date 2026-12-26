@@ -149,7 +149,7 @@ const groups = $derived.by(() => {
                   <span
                     class={cn(
                       'ms-auto min-w-0 text-end text-base font-semibold text-foreground',
-                      special === 'disabled'
+                      special === 'disabled' || item.blocked_by
                         ? 'text-muted-foreground'
                         : risk === 3
                           ? 'text-destructive'

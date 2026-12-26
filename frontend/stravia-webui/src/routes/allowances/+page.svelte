@@ -52,6 +52,7 @@ import {
   allowanceSpecialState,
   effectiveAllowanceCondition,
   forecastBucket,
+  hasTimelineReset,
   nextRelevantResetAt,
   type AllowanceWindow,
   summarizeAllowance,
@@ -344,13 +345,8 @@ const lowestRemaining = $derived.by(() => {
 })
 const timeline = $derived.by(() =>
   visibleAllowances
-    .filter(
-      (item): item is VisibleAllowance & { allowance: Allowance & { reset_at: number } } =>
-        item.allowance.reset_at != null &&
-        (!item.allowance.blocked_by ||
-          item.allowance.reset_at >=
-            (item.snapshot.allowances.find((parent) => parent.key === item.allowance.blocked_by)?.reset_at ??
-              Infinity)),
+    .filter((item): item is VisibleAllowance & { allowance: Allowance & { reset_at: number } } =>
+      hasTimelineReset(item.allowance, item.snapshot.allowances, timelineNow),
     )
     .sort(
       (left, right) =>

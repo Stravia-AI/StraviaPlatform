@@ -3,7 +3,12 @@ import type { Allowance, AllowanceCondition, ProviderAllowanceSnapshot } from '#
 export type ForecastBucket = 'exhausted' | 'will_exhaust' | 'no_risk' | 'unknown'
 
 function auxiliaryZero(item: Allowance): boolean {
-  return item.key === 'credits_balance' && item.condition == null && (item.remaining?.value ?? Infinity) <= 0
+  return (
+    !item.guarded &&
+    item.key === 'credits_balance' &&
+    item.condition == null &&
+    (item.remaining?.value ?? Infinity) <= 0
+  )
 }
 
 export function effectiveAllowanceCondition(allowance: Allowance): AllowanceCondition | undefined {
@@ -85,6 +90,13 @@ function soonestResetAt(allowances: readonly Allowance[]): number | undefined {
     .map((allowance) => allowance.reset_at)
     .filter((value): value is number => value != null)
   return resets.length ? Math.min(...resets) : undefined
+}
+
+export function hasTimelineReset(item: Allowance, items: readonly Allowance[], now: number): boolean {
+  if (item.reset_at == null) return false
+  if (!item.blocked_by) return true
+  const parentResetAt = items.find((parent) => parent.key === item.blocked_by)?.reset_at
+  return parentResetAt != null && parentResetAt > now && item.reset_at >= parentResetAt
 }
 
 export function nextRelevantResetAt(allowances: readonly Allowance[]): number | undefined {
