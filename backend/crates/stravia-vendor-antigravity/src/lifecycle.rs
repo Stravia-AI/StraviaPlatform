@@ -202,6 +202,8 @@ struct State {
     current: Option<Generation>,
     pending_tools: Vec<PendingTool>,
     #[serde(default)]
+    transport_affinity: Option<String>,
+    #[serde(default)]
     rotated_admission_id: Option<String>,
     #[serde(default)]
     signed_turns: Vec<SignedTurnDigest>,
@@ -217,6 +219,7 @@ pub(crate) struct Input {
     provider_changed: Option<bool>,
     branched: bool,
     explicit_fork: bool,
+    transport_affinity: Option<String>,
     admission_id: Option<String>,
     history_has_prior_turns: bool,
     history_steps_hint: u64,
@@ -351,7 +354,15 @@ impl Input {
                 .get("model_turn_provider_changed")
                 .and_then(Value::as_bool),
             branched,
-            explicit_fork: meta.contains_key("forked_from_thread_transport_affinity"),
+            explicit_fork: meta
+                .get("forked_from_thread_transport_affinity")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty()),
+            transport_affinity: meta
+                .get("transport_affinity")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             admission_id,
             history_has_prior_turns,
             history_steps_hint,
@@ -390,6 +401,7 @@ impl State {
             used_non_gemini_model: false,
             current: None,
             pending_tools: Vec::new(),
+            transport_affinity: input.transport_affinity.clone(),
             rotated_admission_id: input.branched.then(|| input.admission_id.clone()).flatten(),
             signed_turns: Vec::new(),
         }
@@ -458,9 +470,14 @@ impl State {
                 .admission_id
                 .as_deref()
                 .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
-            if input.branched && !already_rotated && self.current.is_some() {
+            // 来源线程会随子线程持续传入；只有亲和切换的首轮才是 ACP fork。
+            let explicit_fork =
+                input.explicit_fork && self.transport_affinity != input.transport_affinity;
+            self.transport_affinity
+                .clone_from(&input.transport_affinity);
+            if (explicit_fork || input.branched) && !already_rotated && self.current.is_some() {
                 let (trajectory, cascade) = next_ids();
-                if input.explicit_fork {
+                if explicit_fork {
                     session_event = Some("event=upstream_session action=rotate reason=branched");
                     // Never substitute a client conversation ID for a missing legacy upstream ID.
                     self.fork = self.upstream_cascade_id.map(|source| Fork {
@@ -730,6 +747,7 @@ mod tests {
             provider_changed: None,
             branched: false,
             explicit_fork: false,
+            transport_affinity: Some("parent".into()),
             admission_id: None,
             history_has_prior_turns: false,
             history_steps_hint: 0,
@@ -1070,6 +1088,7 @@ mod tests {
         let mut b = input("b", "second");
         b.branched = true;
         b.explicit_fork = true;
+        b.transport_affinity = Some("child".into());
         b.admission_id = Some("old".into());
         let old = state.begin(&b).unwrap();
         assert!(old.fork.is_some() && old.last_execution_id.is_some());
@@ -1245,6 +1264,68 @@ mod tests {
         assert!(continuation.fork.is_none());
     }
 
+    fn child_turn(index: u64, branched: bool, source: Value) -> Input {
+        let provider: ProviderSnapshot = serde_json::from_value(serde_json::json!({
+            "provider_id":"antigravity", "channel":"oauth", "base_url":crate::BASE_URL,
+            "protocol":"google-gemini", "operation_metadata":{
+                "client_conversation_id":"cascade", "context_window_id":"window", "logical_turn_id":format!("logical-{index}"),
+                "model_turn_id":format!("turn-{index}"), "model_turn_index":index, "model_turn_mixed_providers":false,
+                "atomic_admission_id":format!("admission-{index}"), "atomic_lineage_branched":branched,
+                "transport_affinity":"child", "forked_from_thread_transport_affinity":source
+            }
+        })).unwrap();
+        Input::new(&provider, &AiRequest::new("model", vec![]), None, None).unwrap()
+    }
+
+    #[test]
+    fn first_fork_requires_a_nonempty_source() {
+        for source in [Value::Null, false.into(), "".into()] {
+            assert!(!child_turn(1, false, source).explicit_fork);
+        }
+    }
+
+    #[test]
+    fn first_fork_rotates_both_ids_without_prior_sibling() {
+        let a = input("a", "first");
+        let mut state = new_state(&a);
+        let first = state.begin(&a).unwrap();
+        done(&mut state, &a, &[]);
+        let child = state.begin(&child_turn(1, false, "parent".into())).unwrap();
+        assert_ne!(child.trajectory_id, first.trajectory_id);
+        assert_ne!(child.cascade_id, first.cascade_id);
+        assert_eq!(
+            child.fork.unwrap().fork_source_cascade_id.to_string(),
+            first.cascade_id
+        );
+    }
+
+    #[test]
+    fn sticky_fork_source_rewinds_only_child_trajectory() {
+        let a = input("a", "first");
+        let mut state = new_state(&a);
+        state.begin(&a).unwrap();
+        done(&mut state, &a, &[]);
+        let b = child_turn(1, true, "parent".into());
+        let child = state.begin(&b).unwrap();
+        assert!(child.fork.is_some());
+        let mut answer = response(&[]);
+        answer.push_reasoning("plan", Some("gemini-sig".into()));
+        state
+            .finish(&b.turn, &b.result_counts, Some(&answer))
+            .unwrap();
+        let mut state: State =
+            serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let edited = state.begin(&child_turn(2, true, "parent".into())).unwrap();
+        assert_ne!(edited.trajectory_id, child.trajectory_id);
+        assert_eq!(edited.cascade_id, child.cascade_id);
+        assert!(edited.fork.is_none());
+        assert_eq!(edited.last_execution_id.as_deref(), Some("logical-1"));
+        assert_eq!(
+            edited.signed_turns[0].signature_hash,
+            sha256_bytes(b"gemini-sig")
+        );
+    }
+
     #[test]
     fn checkpoint_fork_rotates_trajectory_and_cascade_once_and_inherits_counters() {
         let a = input("a", "first");
@@ -1261,6 +1342,7 @@ mod tests {
         // ACP session/fork 显式指定来源线程。
         let mut rewind = input("b", "second-alt");
         rewind.explicit_fork = true;
+        rewind.transport_affinity = Some("child".into());
         rewind.branched = true;
         rewind.admission_id = Some("adm-branch-1".into());
         let rotated_1 = uuid::Uuid::from_u128(0x1111_2222_3333_4444);
@@ -1299,6 +1381,9 @@ mod tests {
         let mut fallback = input("c", "second-alt");
         fallback.branched = true;
         fallback.explicit_fork = true;
+        fallback
+            .transport_affinity
+            .clone_from(&rewind.transport_affinity);
         fallback.admission_id = Some("adm-branch-1".into());
         let fallback_labels = state.begin_with_rotator(&fallback, &mut rotator).unwrap();
         assert_eq!(fallback_labels.cascade_id, branch_labels.cascade_id);

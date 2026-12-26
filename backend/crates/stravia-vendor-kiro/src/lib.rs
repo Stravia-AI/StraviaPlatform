@@ -136,16 +136,17 @@ fn scoped_uuid(provider: &ProviderSnapshot, field: &str) -> Result<Option<Uuid>,
 }
 
 // 显式 checkpoint fork 仅在来源与当前线程不同时按线程派生；普通传输池可复用。
+fn session_label<'a>(provider: &'a ProviderSnapshot, key: &str) -> Option<&'a str> {
+    provider
+        .operation_metadata
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 fn fork_session(provider: &ProviderSnapshot, root: Uuid) -> Option<Uuid> {
-    let label = |key: &str| {
-        provider
-            .operation_metadata
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
-    let source = label("forked_from_thread_transport_affinity")?;
-    let current = label("transport_affinity")?;
+    let source = session_label(provider, "forked_from_thread_transport_affinity")?;
+    let current = session_label(provider, "transport_affinity")?;
     (source != current).then(|| Uuid::new_v5(&root, current.as_bytes()))
 }
 
@@ -166,29 +167,45 @@ fn conversation_root(provider: &ProviderSnapshot) -> Result<Uuid, PluginError> {
         .unwrap_or_else(Uuid::new_v4))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 struct Branch {
     root: Uuid,
     conversation: Uuid,
+    #[serde(default)]
+    affinity: Option<String>,
+    #[serde(default)]
+    admission: Option<String>,
 }
 
 fn checkpoint_branch(
     provider: &ProviderSnapshot,
     root: Uuid,
     admission: &str,
-    inherited: Option<Branch>,
+    inherited: Option<&Branch>,
 ) -> Option<Branch> {
-    let conversation = if let Some(fork) = fork_session(provider, root) {
+    let inherited = inherited.filter(|branch| branch.root == root);
+    let affinity = session_label(provider, "transport_affinity");
+    let previous = inherited.and_then(|branch| branch.affinity.as_deref());
+    let conversation = if let Some(fork) = fork_session(provider, root)
+        && previous != affinity
+    {
         fork
     } else if provider.operation_metadata.get("atomic_lineage_branched") == Some(&Value::Bool(true))
+        && (previous.is_none() || previous == affinity)
+        && inherited.is_none_or(|branch| branch.admission.as_deref() != Some(admission))
     {
         // 同线程 rewind 以准入 ID 确定性派生，即使重试从旧 checkpoint 开始也得到同一分支。
         Uuid::new_v5(&root, format!("rewind:{admission}").as_bytes())
     } else {
         // 世代变化时 root 已轮换，不继承旧分支。
-        return inherited.filter(|branch| branch.root == root);
+        return inherited.cloned();
     };
-    Some(Branch { root, conversation })
+    Some(Branch {
+        root,
+        conversation,
+        affinity: affinity.map(str::to_owned),
+        admission: Some(admission.to_owned()),
+    })
 }
 
 fn conversation_branch(
@@ -211,7 +228,7 @@ fn conversation_branch(
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| plugin_error(ErrorKind::Trapped, "invalid Kiro branch state"))?;
-        let next = checkpoint_branch(provider, root, admission, inherited);
+        let next = checkpoint_branch(provider, root, admission, inherited.as_ref());
         if next != inherited {
             let payload = next
                 .as_ref()
@@ -309,6 +326,34 @@ mod trajectory_tests {
     }
 
     #[test]
+    fn sticky_fork_source_rotates_only_for_new_child_rewind() {
+        let provider = snapshot(BTreeMap::from([
+            ("transport_affinity".into(), "child".into()),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                "parent".into(),
+            ),
+            ("atomic_lineage_branched".into(), true.into()),
+        ]));
+        let root = Uuid::NAMESPACE_OID;
+        let legacy: Branch =
+            serde_json::from_value(serde_json::json!({"root": root, "conversation": Uuid::nil()}))
+                .unwrap();
+        let send = |id, branch| checkpoint_branch(&provider, root, id, Some(&branch)).unwrap();
+        let child = send("fork", legacy);
+        assert_eq!(child.conversation, Uuid::new_v5(&root, b"child"));
+        let retry = send("fork", child);
+        assert_eq!(retry.conversation, Uuid::new_v5(&root, b"child"));
+        let edit = send("edit", retry);
+        assert_eq!(edit.root, root);
+        assert_eq!(edit.conversation, Uuid::new_v5(&root, b"rewind:edit"));
+        assert_eq!(
+            send("edit", edit).conversation,
+            Uuid::new_v5(&root, b"rewind:edit")
+        );
+    }
+
+    #[test]
     fn rewind_rotates_once_and_continues_the_checkpoint_branch() {
         let mut provider = snapshot(BTreeMap::from([
             (
@@ -325,8 +370,13 @@ mod trajectory_tests {
             let admission = provider.operation_metadata["atomic_admission_id"]
                 .as_str()
                 .unwrap();
-            checkpoint = checkpoint_branch(provider, root, admission, checkpoint);
-            (root, checkpoint.map_or(root, |branch| branch.conversation))
+            checkpoint = checkpoint_branch(provider, root, admission, checkpoint.as_ref());
+            (
+                root,
+                checkpoint
+                    .as_ref()
+                    .map_or(root, |branch| branch.conversation),
+            )
         };
         let (root, branch) = send(&provider);
         assert_eq!(root.to_string(), "00000000-0000-7000-8000-000000000041");

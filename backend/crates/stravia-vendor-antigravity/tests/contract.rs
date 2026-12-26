@@ -744,7 +744,16 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
                           index: u64,
                           fork: bool| {
         let mut provider = provider.clone();
+        let child_thread = !Arc::ptr_eq(services, &parent);
         provider.operation_metadata = BTreeMap::from([
+            (
+                "transport_affinity".into(),
+                json!(if child_thread {
+                    "child-thread"
+                } else {
+                    "parent-thread"
+                }),
+            ),
             ("client_conversation_id".into(), json!("conversation")),
             ("context_window_id".into(), json!("window")),
             ("logical_turn_id".into(), json!(text)),
@@ -754,7 +763,7 @@ async fn acp_reasoning_fork_inherits_only_the_checkpoint_and_isolates_parent_and
             ("atomic_admission_id".into(), json!(text)),
             ("atomic_lineage_branched".into(), json!(fork)),
         ]);
-        if fork {
+        if child_thread {
             provider.operation_metadata.insert(
                 "forked_from_thread_transport_affinity".into(),
                 json!("parent-thread"),

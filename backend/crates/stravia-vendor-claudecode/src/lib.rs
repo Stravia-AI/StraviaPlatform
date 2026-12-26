@@ -804,11 +804,7 @@ fn apply_plan_resets(
     let rewind = metadata
         .get("atomic_lineage_branched")
         .and_then(Value::as_bool)
-        == Some(true)
-        && metadata
-            .get("forked_from_thread_transport_affinity")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty);
+        == Some(true);
     store.apply_admission(
         plan,
         metadata.get("atomic_admission_id").and_then(Value::as_str),
@@ -1228,6 +1224,15 @@ mod tests {
 
     #[test]
     fn rewind_creates_a_thread_once_and_keeps_checkpoint_diagnostics() {
+        check_rewind(false);
+    }
+
+    #[test]
+    fn sticky_fork_source_keeps_child_diagnostics_but_recreates_thread() {
+        check_rewind(true);
+    }
+
+    fn check_rewind(child: bool) {
         use serde_json::json;
         let mut provider = ProviderSnapshot {
             provider_id: VENDOR_ID.into(),
@@ -1264,7 +1269,18 @@ mod tests {
             {"role":"user","content":"first"}, {"role":"assistant","content":"one"},
             {"role":"user","content":"result"}
         ]});
+        if child {
+            provider.operation_metadata.extend([
+                (
+                    "forked_from_thread_transport_affinity".into(),
+                    "parent".into(),
+                ),
+                ("atomic_lineage_branched".into(), true.into()),
+                ("atomic_admission_id".into(), "fork".into()),
+            ]);
+        }
         let checkpoint = plan(&store, &provider, &body);
+        assert_eq!(checkpoint.mode, ThreadMode::Create);
         let answer = json!({"role":"assistant","content":"two"});
         store
             .commit(

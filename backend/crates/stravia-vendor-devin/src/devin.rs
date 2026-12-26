@@ -59,23 +59,33 @@ impl PrivateState {
         let epoch = common::trajectory_epoch(provider);
         let base = session_shape(Some(seed));
         let branched = meta.get("atomic_lineage_branched").and_then(Value::as_bool) == Some(true);
-        let fork = branched
-            && meta
-                .get("forked_from_thread_transport_affinity")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty());
-        let revert = admission_id(provider).filter(|_| branched && !fork);
+        let has_fork_source = meta
+            .get("forked_from_thread_transport_affinity")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty());
+        let admission = admission_id(provider);
+        let mut revert = None;
         if let Some(binding) = &mut self.binding
             && binding.epoch == epoch
-            && (fork || binding.base_trajectory == base.trajectory_id)
-            && (revert.is_none() || binding.rotated_admission_id.as_deref() == revert)
         {
-            binding.base_trajectory = base.trajectory_id;
-            return SessionShape {
-                trajectory_id: binding.trajectory_id.clone(),
-                cascade_id: binding.cascade_id.clone(),
-                step_index: 0,
-            };
+            let same_thread = binding.base_trajectory == base.trajectory_id;
+            let fork = has_fork_source && !same_thread;
+            let rewind =
+                branched && same_thread && binding.rotated_admission_id.as_deref() != admission;
+            if fork {
+                binding.base_trajectory = base.trajectory_id.clone();
+                binding.rotated_admission_id = admission.map(str::to_owned);
+            }
+            if fork || (same_thread && !rewind) {
+                return SessionShape {
+                    trajectory_id: binding.trajectory_id.clone(),
+                    cascade_id: binding.cascade_id.clone(),
+                    step_index: 0,
+                };
+            }
+            if rewind {
+                revert = admission;
+            }
         }
         let base_trajectory = base.trajectory_id.clone();
         let shape = match revert {
@@ -1134,12 +1144,13 @@ mod session_tests {
         turn: &str,
         branch: Option<&str>,
     ) -> (SessionShape, bool) {
+        let child = matches!(branch, Some("fork" | "first-fork"));
         let mut provider: ProviderSnapshot = serde_json::from_value(serde_json::json!({
             "provider_id":"devin", "channel":"devin", "base_url":"", "protocol":"devin",
-            "operation_metadata": {"transport_affinity": if branch == Some("fork") {"child"} else {"parent"},
-                "atomic_lineage_branched": branch.is_some(), "atomic_admission_id": admission, "model_turn_id": turn}
+            "operation_metadata": {"transport_affinity": if child {"child"} else {"parent"},
+                "atomic_lineage_branched": matches!(branch, Some("fork" | "revert")), "atomic_admission_id": admission, "model_turn_id": turn}
         })).unwrap();
-        if branch == Some("fork") {
+        if child {
             provider.operation_metadata.insert(
                 "forked_from_thread_transport_affinity".into(),
                 "parent".into(),
@@ -1191,6 +1202,32 @@ mod session_tests {
         assert_eq!(next.trajectory_id, new.trajectory_id);
         assert_eq!(wire_step(&next), Some(1));
         assert!(!assigned);
+    }
+
+    #[test]
+    fn first_fork_inherits_parent_even_without_prior_sibling() {
+        let cell = TestCell::new(0, None);
+        let (parent, _) = checkpoint_turn(&cell, "a", "one", None);
+        let (child, assigned) = checkpoint_turn(&cell, "b", "two", Some("first-fork"));
+        assert_eq!(child.trajectory_id, parent.trajectory_id);
+        assert_eq!(child.cascade_id, parent.cascade_id);
+        assert_eq!(wire_step(&child), Some(1));
+        assert!(!assigned);
+    }
+
+    #[test]
+    fn sticky_fork_source_does_not_prevent_child_rewind() {
+        let cell = TestCell::new(0, None);
+        checkpoint_turn(&cell, "a", "one", None);
+        let (child, _) = checkpoint_turn(&cell, "b", "two", Some("fork"));
+        let (retry, assigned) = checkpoint_turn(&cell, "b", "two", Some("fork"));
+        assert_eq!(retry.trajectory_id, child.trajectory_id);
+        assert!(!assigned);
+        let (edited, assigned) = checkpoint_turn(&cell, "c", "edit", Some("fork"));
+        assert_ne!(edited.trajectory_id, child.trajectory_id);
+        assert_ne!(edited.cascade_id, child.cascade_id);
+        assert_eq!(wire_step(&edited), None);
+        assert!(assigned);
     }
 
     #[test]
