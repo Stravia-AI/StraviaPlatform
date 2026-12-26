@@ -2,15 +2,13 @@ use anyhow::Context;
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
 use std::time::Duration;
-use stravia_core::{
-    storage::pg18::{
-        Pg18DomainStore,
-        artifact_derivatives::Derivative,
-        native_compactions::{ConfirmationClaim, NativeState, NewCompaction},
-        turn_nodes::{NewTurn, Prefix, Projection},
-    },
-    test_support::Pg18V2TestDb,
+use stravia_core::storage::pg18::{
+    Pg18DomainStore,
+    artifact_derivatives::Derivative,
+    native_compactions::{ConfirmationClaim, NativeState, NewCompaction},
+    turn_nodes::{NewTurn, Prefix, Projection},
 };
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_runtime_contract::principal::PrincipalScope;
 use tokio::sync::Barrier;
 
