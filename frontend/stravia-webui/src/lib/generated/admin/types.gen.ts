@@ -7,6 +7,7 @@ export type ClientOptions2 = {
 export type Action = 'read' | 'write' | 'delete' | 'manage_security';
 
 export type Allowance = {
+    blocked_by?: string;
     condition?: AllowanceCondition;
     forecast: ExhaustionForecast;
     guarded: boolean;
@@ -16,6 +17,7 @@ export type Allowance = {
     limit?: AllowanceAmount;
     remaining?: AllowanceAmount;
     reset_at?: number;
+    upstream_allowed?: boolean;
     used?: AllowanceAmount;
     used_percent?: number;
     window_seconds?: number;
