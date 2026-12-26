@@ -91,7 +91,11 @@ async function fetchStraviaCatalog(config, signal) {
     headers: { Authorization: `Bearer ${config.apiKey}` },
     redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
-  if (response.status !== 200) throw new Error(`Stravia model discovery failed (HTTP ${response.status})`);
+  if (response.status !== 200) {
+    const error = new Error(`Stravia model discovery failed (HTTP ${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
   let catalog;
   try {
     catalog = await response.json();

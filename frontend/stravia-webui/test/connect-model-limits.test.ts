@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 // These scripts ship concatenated. Supply only the catalog transport; no host SDK or network is needed.
 function adapter(script: string, entry: string, models: unknown[], globals: object = {}) {
-  const files = script === 'pi' ? ['omp-tools', 'catalog', script] : ['catalog', script]
+  const files = ['pi', 'omp'].includes(script) ? ['omp-tools', 'catalog', script] : ['catalog', script]
   const source = files
     .map((file) =>
       readFileSync(
@@ -19,12 +19,13 @@ function adapter(script: string, entry: string, models: unknown[], globals: obje
     .replace(/^export default /gm, 'const plugin = ')
     .replace(/^export /gm, '')
   return runInNewContext(`${module}\n;({ fetchStraviaCatalog, entry: ${entry} })`, {
-    ...globals,
+    AbortController,
     AbortSignal,
     fetch: (url: string) => {
       expect(url).toEndWith('/v1/models')
       return Promise.resolve(Response.json({ object: 'list', data: models }))
     },
+    ...globals,
   }) as {
     fetchStraviaCatalog(config: object): Promise<{ models: Record<string, unknown>[]; imageModels: object[] }>
     entry(model: object, options?: object): Record<string, unknown> | Promise<Record<string, unknown>>
@@ -163,6 +164,148 @@ test('pi registers and refreshes exact thinking levels with Responses wire value
     expect(plain).toHaveProperty('reasoning', false)
     expect(plain).not.toHaveProperty('thinkingLevelMap')
   }
+})
+
+test('omp reports failed startup discovery and fetches again after session_start', async () => {
+  let calls = 0
+  const api = adapter('omp', 'plugin', [], {
+    process: { env: {} },
+    homedir: () => '/',
+    resolve,
+    readConfigFile: () =>
+      JSON.stringify({ host: 'https://example.invalid', apiKey: 'fixture', webSearch: false, imageGeneration: false }),
+    URL,
+    fetch: () => (++calls === 1 ? new Response(null, { status: 503 }) : Response.json({ data: [chat(['high'])] })),
+  })
+  let discover!: () => Promise<object[]>
+  let start!: () => void
+  await api.entry({
+    registerProvider(_name: string, provider: { fetchDynamicModels: typeof discover }) {
+      discover = provider.fetchDynamicModels
+    },
+    on(name: string, handler: (event: object, ctx: object) => void) {
+      if (name === 'session_start') start = () => handler({}, { ui: { notify() {} } })
+    },
+  })
+  expect(await discover().catch((error: Error) => error.message)).toContain('HTTP 503')
+  start()
+  expect((await discover())[0]).toHaveProperty('id', 'chat')
+  expect(calls).toBe(2)
+})
+
+async function failedPi(fetch: (url: string, options: RequestInit) => Response) {
+  type Provider = { models: object[]; refreshModels(context?: { signal: AbortSignal }): Promise<object[]> }
+  const providers: Provider[] = []
+  const handlers = new Map<string, (event: object, ctx: object) => void>()
+  const timers = new Map<object, () => Promise<void>>()
+  const delays: number[] = []
+  const tools: string[] = []
+  const api = adapter('pi', 'plugin', [], {
+    process: { env: {} },
+    piHomedir: () => '/',
+    resolve,
+    readConfigFile: () =>
+      JSON.stringify({ host: 'https://example.invalid', apiKey: 'fixture', webSearch: true, imageGeneration: false }),
+    URL,
+    fetch,
+    setTimeout(run: () => Promise<void>, delay: number) {
+      const timer = { unref: () => delays.push(delay) }
+      timers.set(timer, run)
+      return timer
+    },
+    clearTimeout: (timer: object) => timers.delete(timer),
+  })
+  await api.entry({
+    registerTool: ({ name }: { name: string }) => tools.push(name),
+    registerProvider: (_name: string, provider: Provider) => providers.push(provider),
+    on: (name: string, handler: (event: object, ctx: object) => void) => handlers.set(name, handler),
+  })
+  expect(tools).toEqual(['web_search'])
+  expect(providers[0].models).toEqual([])
+  expect(timers.size).toBe(0)
+  const emit = (name: string) => handlers.get(name)?.({}, { ui: { notify() {} } })
+  emit('session_start')
+  function tick() {
+    expect(timers.size).toBe(1)
+    const [[timer, run]] = timers
+    timers.delete(timer)
+    return run()
+  }
+  return { providers, emit, tick, timers, delays }
+}
+
+test('pi recovers after connection refusal and startup 503 without a message or reload', async () => {
+  let calls = 0
+  const { providers, tick, timers, delays, emit } = await failedPi(() => {
+    if (++calls === 1) throw new TypeError('connection refused')
+    if (calls === 2) return Response.json({ status: 'starting' }, { status: 503 })
+    return Response.json({ data: [chat(['off', 'high'])] })
+  })
+  emit('session_start')
+  await tick()
+  await tick()
+  expect(delays).toEqual([1000, 2000])
+  expect(timers.size).toBe(0)
+  expect(providers).toHaveLength(2)
+  expect(providers[1].models[0]).toHaveProperty('thinkingLevelMap.off', 'none')
+  expect((await providers[1].refreshModels())[0]).toHaveProperty('id', 'chat')
+  expect(calls).toBe(4)
+})
+
+test('pi shares recovery with refreshModels and leaves publication to pi', async () => {
+  let calls = 0
+  const { providers, tick, timers } = await failedPi(() =>
+    ++calls === 1 ? new Response(null, { status: 502 }) : Response.json({ data: [chat(['high'])] }),
+  )
+  const retry = tick()
+  const models = await providers[0].refreshModels()
+  await retry
+  expect(models[0]).toHaveProperty('id', 'chat')
+  expect(providers).toHaveLength(1)
+  expect(calls).toBe(2)
+  expect(timers.size).toBe(0)
+})
+
+test('pi does not automatically retry denied access and honors refresh cancellation', async () => {
+  let calls = 0
+  let signal: AbortSignal | undefined
+  const { providers, timers } = await failedPi((_, options) => {
+    signal = options.signal!
+    return ++calls === 1 ? new Response(null, { status: 403 }) : Response.json({ data: [chat(['high'])] })
+  })
+  expect(timers.size).toBe(0)
+  const controller = new AbortController()
+  const refresh = providers[0].refreshModels({ signal: controller.signal })
+  controller.abort()
+  expect(await refresh.catch((error: Error) => error.name)).toBe('AbortError')
+  expect(signal?.aborted).toBe(true)
+  expect((await providers[0].refreshModels())[0]).toHaveProperty('id', 'chat')
+})
+
+test('pi bounds retries and cancels pending and in-flight discovery on shutdown', async () => {
+  const unavailable = () => new Response(null, { status: 503 })
+  const exhausted = await failedPi(unavailable)
+  for (let i = 0; i < 12 && exhausted.timers.size; i++) await exhausted.tick()
+  expect(exhausted.delays.reduce((sum, delay) => sum + delay, 0)).toBeGreaterThan(35000)
+  expect(exhausted.timers.size).toBe(0)
+  const pending = await failedPi(unavailable)
+  pending.emit('session_shutdown')
+  expect(pending.timers.size).toBe(0)
+  let signal: AbortSignal | undefined
+  const active = await failedPi((_, options) => {
+    if (!signal) {
+      signal = options.signal!
+      return unavailable()
+    }
+    signal = options.signal!
+    return Response.json({ data: [chat(['high'])] })
+  })
+  const retry = active.tick()
+  active.emit('session_shutdown')
+  await retry
+  expect(signal?.aborted).toBe(true)
+  expect(active.providers).toHaveLength(1)
+  expect(active.timers.size).toBe(0)
 })
 
 test('DeepSeek Harness forwards only positive integer caller limits', async () => {

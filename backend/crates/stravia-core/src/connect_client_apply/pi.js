@@ -88,24 +88,85 @@ function piStraviaStream(pi, baseUrl, search, image) {
   };
 }
 
-/** User extension for pi (@earendil-works/pi-coding-agent 1.10.0 / 1.11.0). Model selection and tool activation stay with pi. */
+// RPC set_model resolves against the live registry before any prompt hook runs.
+// Only a running session needs background work; --list-models must not wait for it.
+function recoverPiCatalog(pi, provider, failure) {
+  const refresh = provider.refreshModels;
+  let timer, flight;
+  let attempt = 0;
+  let stopped = false;
+
+  function stop() {
+    stopped = true;
+    clearTimeout(timer);
+    flight?.controller.abort();
+  }
+
+  function schedule(error) {
+    if (stopped || timer || attempt >= 10 || (error?.status && error.status < 500)) return;
+    const delay = Math.min(1000 * 2 ** attempt++, 8000);
+    timer = setTimeout(async () => {
+      timer = undefined;
+      try {
+        await discover(false);
+      } catch (error) {
+        schedule(error);
+      }
+    }, delay);
+    timer.unref?.();
+  }
+
+  // A concurrent host refresh owns publication. Re-registering in that case
+  // would invalidate Pi's generation check for the very same request.
+  async function discover(manual, signal) {
+    signal?.throwIfAborted();
+    if (!flight) {
+      const controller = new AbortController();
+      flight = { controller, promise: refresh({ signal: controller.signal }) };
+    }
+    const current = flight;
+    if (manual) current.manual = true;
+    const cancel = () => current.controller.abort(signal.reason);
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const models = await current.promise;
+      current.controller.signal.throwIfAborted();
+      if (!current.manual) pi.registerProvider('stravia', { ...provider, models, refreshModels: refresh });
+      stopped = true;
+      clearTimeout(timer);
+      return models;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      if (flight === current) flight = undefined;
+    }
+  }
+
+  provider.refreshModels = context => stopped ? refresh(context) : discover(true, context?.signal);
+  pi.on('session_start', (_event, ctx) => {
+    if (stopped || attempt) return;
+    schedule(failure);
+    ctx.ui.notify(`Stravia: ${failure.message}`, 'error');
+  });
+  pi.on('session_shutdown', stop);
+}
+
+/** User extension for pi (@earendil-works/pi-coding-agent 1.10.0–1.12.0). Model selection and tool activation stay with pi. */
 export default async function stravia(pi) {
   const config = await readStraviaConfig(piConfigPath());
   const search = registerStraviaWebSearch(pi, config);
   registerStraviaCompaction(pi, config);
-  let catalog;
+  let catalog, failure;
   try {
-    catalog = await fetchStraviaCatalog(config);
+    // Pi awaits the factory. Budget one short snapshot here, not the whole backoff.
+    catalog = await fetchStraviaCatalog(config, AbortSignal.timeout(3000));
   } catch (error) {
     // Keep independent web search available during a discovery outage.
     catalog = { models: [], imageModels: [] };
-    pi.on('session_start', (_event, ctx) => {
-      ctx.ui.notify(`Stravia: ${error.message}`, 'error');
-    });
+    failure = error;
   }
   const image = registerStraviaImageGeneration(pi, config, catalog.imageModels);
   const baseUrl = `${config.host}/v1`;
-  pi.registerProvider('stravia', {
+  const provider = {
     name: 'Stravia',
     api: 'openai-responses',
     baseUrl,
@@ -115,5 +176,7 @@ export default async function stravia(pi) {
     refreshModels: async context => (await fetchStraviaCatalog(config, context?.signal)).models.map(toPiModel),
     streamSimple: search || image ? piStraviaStream(pi, baseUrl, search, image) : undefined,
     models: catalog.models.map(toPiModel),
-  });
+  };
+  if (failure) recoverPiCatalog(pi, provider, failure);
+  pi.registerProvider('stravia', provider);
 }
