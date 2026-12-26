@@ -315,6 +315,8 @@ mod tests {
             remaining: None,
             limit: None,
             used_percent: Some(25.0),
+            blocked_by: None,
+            upstream_allowed: None,
             window_seconds: Some(86_400),
             reset_at: Some(86_400_000),
             condition: None,

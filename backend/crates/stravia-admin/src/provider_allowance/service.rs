@@ -1,3 +1,4 @@
+mod dominance;
 mod recovery;
 
 use crate::GatewayAdminExt;
@@ -2079,11 +2080,7 @@ fn map_allowance_response(
         }
         return Ok(snapshot);
     }
-    let allowances = response
-        .allowances
-        .into_iter()
-        .map(map_allowance)
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let allowances = dominance::map_group(response.allowances)?;
     let models = response
         .models
         .into_iter()
@@ -2095,11 +2092,7 @@ fn map_allowance_response(
             );
             Ok(ModelAllowance {
                 model: model_id.to_owned(),
-                allowances: model
-                    .allowances
-                    .into_iter()
-                    .map(map_allowance)
-                    .collect::<anyhow::Result<Vec<_>>>()?,
+                allowances: dominance::map_group(model.allowances)?,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -2268,6 +2261,8 @@ fn map_allowance(item: stravia_vendor_sdk::AllowanceItem) -> anyhow::Result<Allo
         remaining,
         limit,
         used_percent,
+        upstream_allowed: item.upstream_allowed,
+        blocked_by: None,
         window_seconds: item.window_seconds,
         // Keep placeholder dates out of both the UI and reset-window forecast filtering.
         reset_at: item
@@ -2435,7 +2430,9 @@ fn item_increased(
 
 // 插件的有效比例优先于不透明单位的剩余值，但不能覆盖明确的耗尽状态。
 fn item_available(item: &Allowance) -> bool {
-    item.condition != Some(AllowanceCondition::Exhausted)
+    item.blocked_by.is_none()
+        && item.upstream_allowed != Some(false)
+        && item.condition != Some(AllowanceCondition::Exhausted)
         && allowance_remaining_percent(item)
             .or_else(|| item.remaining.as_ref().map(|amount| amount.value))
             .is_some_and(|value| value.is_finite() && value > 0.0)
@@ -2507,6 +2504,18 @@ async fn apply_forecasts(
     now: i64,
 ) -> anyhow::Result<()> {
     for allowance in &mut snapshot.allowances {
+        if allowance.blocked_by.is_some()
+            || allowance.upstream_allowed == Some(false)
+            || allowance.condition == Some(AllowanceCondition::Exhausted)
+            || allowance_remaining_percent(allowance).is_some_and(|v| v <= 0.0)
+            || allowance
+                .remaining
+                .as_ref()
+                .is_some_and(|amount| amount.value <= 0.0 && amount.unit != "unknown")
+        {
+            allowance.forecast = ExhaustionForecast::default();
+            continue;
+        }
         let since = allowance
             .reset_at
             .zip(allowance.window_seconds)
@@ -2525,12 +2534,16 @@ async fn apply_forecasts(
                 since,
             )
             .await?;
-        allowance.forecast = forecast_allowance(allowance, &samples);
+        allowance.forecast = forecast_allowance(allowance, &samples, now);
     }
     Ok(())
 }
 
-fn forecast_allowance(allowance: &Allowance, samples: &[AllowanceSample]) -> ExhaustionForecast {
+fn forecast_allowance(
+    allowance: &Allowance,
+    samples: &[AllowanceSample],
+    now: i64,
+) -> ExhaustionForecast {
     if let Some(reset_at) = allowance.reset_at {
         let Some(window_seconds) = allowance.window_seconds else {
             return ExhaustionForecast::default();
@@ -2552,10 +2565,14 @@ fn forecast_allowance(allowance: &Allowance, samples: &[AllowanceSample]) -> Exh
         };
         let projected = line.value_at(reset_at);
         if line.slope < 0.0 && projected <= 0.0 {
+            let exhausts_at = line.zero_at().map(|value| value.round() as i64);
+            if !exhausts_at.is_some_and(|t| t > now && t <= reset_at) {
+                return ExhaustionForecast::default();
+            }
             return ExhaustionForecast {
                 status: ExhaustionForecastStatus::WillExhaust,
                 projected_remaining_percent: Some(0.0),
-                exhausts_at: line.zero_at().map(|value| value.round() as i64),
+                exhausts_at,
             };
         }
         return ExhaustionForecast {
@@ -2584,25 +2601,12 @@ fn forecast_allowance(allowance: &Allowance, samples: &[AllowanceSample]) -> Exh
     let Some(line) = LinearTrend::from_points(&points) else {
         return ExhaustionForecast::default();
     };
-    if current_amount.value.is_finite() && current_amount.value <= 0.0 {
-        return ExhaustionForecast {
-            status: ExhaustionForecastStatus::WillExhaust,
-            projected_remaining_percent: None,
-            exhausts_at: line
-                .zero_at()
-                .map(|value| value.round() as i64)
-                .or_else(|| {
-                    points
-                        .iter()
-                        .filter_map(|(sampled_at, remaining)| {
-                            (*remaining <= 0.0).then_some(*sampled_at)
-                        })
-                        .min()
-                }),
-        };
+    if current_amount.value <= 0.0 {
+        return ExhaustionForecast::default();
     }
-    if line.slope < 0.0
-        && let Some(exhausts_at) = line.zero_at().map(|value| value.round() as i64)
+    if let Some(exhausts_at) = line.zero_at().map(|value| value.round() as i64)
+        && now < exhausts_at
+        && exhausts_at <= now.saturating_add(7 * 86_400_000)
     {
         return ExhaustionForecast {
             status: ExhaustionForecastStatus::WillExhaust,
@@ -2641,6 +2645,12 @@ struct LinearTrend {
 
 impl LinearTrend {
     fn from_points(points: &[(i64, f64)]) -> Option<Self> {
+        // 样本按时间升序；最后一次充值或窗口滚动之前的斜率不再适用。
+        let start = points
+            .windows(2)
+            .rposition(|pair| pair[1].1 > pair[0].1)
+            .map_or(0, |i| i + 1);
+        let points = &points[start..];
         if points.len() < 2 {
             return None;
         }
@@ -3024,6 +3034,20 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn weekly_exhaustion_vetoes_short_window_recovery() {
+        let read = |used: &str, allowed: Option<bool>| {
+            let response = serde_json::from_value(serde_json::json!({"allowances":[
+                {"key":"5h","kind":"quota_window","label":"Session","used_percent":used,"upstream_allowed":allowed},
+                {"key":"weekly","kind":"quota_window","label":"Week","used_percent":"100","upstream_allowed":allowed}
+            ]})).unwrap();
+            map_allowance_response(&provider_with(None, None), None, response).unwrap()
+        };
+        let previous = read("99", None);
+        assert!(!allowance_increased(&previous, &read("0", None)));
+        assert!(allowance_increased(&previous, &read("0", Some(true))));
     }
 
     #[test]
@@ -3416,6 +3440,35 @@ mod tests {
             forecast.exhausts_at,
             Some(second_at + MIN_FORECAST_SPAN_MILLIS)
         );
+        let mut slow = samples.clone();
+        slow[0].remaining_value = Some(11.0);
+        assert_eq!(
+            forecast_allowance(&snapshot.allowances[0], &slow, second_at).status,
+            ExhaustionForecastStatus::NoRisk
+        );
+        assert_ne!(
+            forecast_allowance(
+                &snapshot.allowances[0],
+                &samples,
+                second_at + MIN_FORECAST_SPAN_MILLIS
+            )
+            .status,
+            ExhaustionForecastStatus::WillExhaust
+        );
+        for (offset, value) in [(1, -0.75), (2, 0.0), (3, 110.0)] {
+            snapshot.allowances[0].remaining.as_mut().unwrap().value = value;
+            store
+                .record_snapshot_at("identity", &snapshot, second_at + offset)
+                .await
+                .unwrap();
+            apply_forecasts(&mut snapshot, "identity", &store, second_at + offset)
+                .await
+                .unwrap();
+            assert_eq!(
+                snapshot.allowances[0].forecast,
+                ExhaustionForecast::default()
+            );
+        }
     }
 
     #[test]

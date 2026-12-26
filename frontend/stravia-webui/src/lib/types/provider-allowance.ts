@@ -47,6 +47,8 @@ export interface Allowance {
   limit?: AllowanceAmount
   used_percent?: number
   window_seconds?: number
+  upstream_allowed?: boolean
+  blocked_by?: string
   reset_at?: number
   condition?: AllowanceCondition
   forecast: { status: ExhaustionForecastStatus; projected_remaining_percent?: number; exhausts_at?: number }

@@ -206,6 +206,10 @@ pub struct Allowance {
     pub used_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_allowed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

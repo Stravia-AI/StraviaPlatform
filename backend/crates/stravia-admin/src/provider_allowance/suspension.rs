@@ -79,7 +79,11 @@ async fn submit_inner(
             None
         },
         triggered_keys: exhausted.iter().map(|item| item.key.clone()).collect(),
-        earliest_reset_at: exhausted.iter().filter_map(|item| item.reset_at).min(),
+        earliest_reset_at: exhausted
+            .iter()
+            .filter(|item| item.blocked_by.is_none())
+            .filter_map(|item| item.reset_at)
+            .min(),
         evidence_completed_at: completed_at,
     };
     let written = store

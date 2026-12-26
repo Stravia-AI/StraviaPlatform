@@ -1029,6 +1029,10 @@ pub struct Allowance {
     #[schema(nullable = false)]
     window_seconds: Option<u64>,
     #[schema(nullable = false)]
+    upstream_allowed: Option<bool>,
+    #[schema(nullable = false)]
+    blocked_by: Option<String>,
+    #[schema(nullable = false)]
     reset_at: Option<i64>,
     #[schema(nullable = false)]
     condition: Option<AllowanceCondition>,
