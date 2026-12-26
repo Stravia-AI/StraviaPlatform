@@ -2,6 +2,7 @@ mod auth;
 mod family;
 mod selector;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::devin_connect::request::{SessionShape, encode_prepared_request};
@@ -205,18 +206,29 @@ pub(crate) fn execute(
     }
 }
 
-fn session_seed(provider: &ProviderSnapshot) -> Option<&str> {
-    // 首代保留历史绑定；切回后由同一个原生映射同时轮换轨迹、步数和分配凭据。
-    if common::trajectory_epoch(provider) > 0
-        && let Some(seed) = common::execution_session_id(provider)
-    {
-        return Some(seed);
-    }
-    provider
+fn session_seed(provider: &ProviderSnapshot) -> Option<Cow<'_, str>> {
+    let affinity = provider
         .operation_metadata
         .get("transport_affinity")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| !value.is_empty());
+    let epoch = common::trajectory_epoch(provider);
+    if epoch == 0 {
+        return affinity.map(Cow::Borrowed);
+    }
+    // 同一执行世代内的检查点分叉也必须隔离步数和分配凭据。
+    match (common::execution_session_id(provider), affinity) {
+        (Some(seed), Some(key)) => Some(Cow::Owned(format!("{seed}\0{key}"))),
+        (Some(seed), None) => Some(Cow::Borrowed(seed)),
+        (None, Some(key))
+            if !provider
+                .operation_metadata
+                .contains_key("execution_session_id") =>
+        {
+            Some(Cow::Owned(format!("{key}:epoch:{epoch}")))
+        }
+        _ => None,
+    }
 }
 
 fn infer(
@@ -267,8 +279,8 @@ fn infer(
     let affinity = session_seed(&provider);
     // Random, request-local identities can never be resumed. Persisting their
     // counters or cascade assignments only consumes capacity for dead records.
-    let state = affinity.map(|_| read_state(host)).transpose()?;
-    let shape = session_shape(affinity);
+    let state = affinity.as_ref().map(|_| read_state(host)).transpose()?;
+    let shape = session_shape(affinity.as_deref());
 
     let router_known = table
         .as_ref()
@@ -1059,8 +1071,8 @@ mod session_tests {
                                        "execution_session_id":seed}
             }))
             .unwrap();
-            let first = state.advance_session(session_shape(session_seed(&provider)));
-            let next = state.advance_session(session_shape(session_seed(&provider)));
+            let first = state.advance_session(session_shape(session_seed(&provider).as_deref()));
+            let next = state.advance_session(session_shape(session_seed(&provider).as_deref()));
             assert_eq!(wire_step(&first), None);
             assert_eq!(wire_step(&next), Some(1));
             assert_eq!(first.trajectory_id, next.trajectory_id);
@@ -1069,11 +1081,31 @@ mod session_tests {
                 assert_eq!(first.trajectory_id, legacy.trajectory_id);
                 assert_eq!(first.cascade_id, legacy.cascade_id);
             } else {
-                assert_eq!(first.trajectory_id, session_shape(Some(seed)).trajectory_id);
-                assert_eq!(first.cascade_id, session_shape(Some(seed)).cascade_id);
+                let expected = session_shape(Some(&format!("{seed}\0{affinity}")));
+                assert_eq!(first.trajectory_id, expected.trajectory_id);
+                assert_eq!(first.cascade_id, expected.cascade_id);
+                provider
+                    .operation_metadata
+                    .insert("transport_affinity".into(), "fork".into());
+                let fork = state.advance_session(session_shape(session_seed(&provider).as_deref()));
+                assert_ne!(fork.trajectory_id, first.trajectory_id);
+                assert_ne!(fork.cascade_id, first.cascade_id);
+                assert_eq!(wire_step(&fork), None);
+                provider.operation_metadata.remove("transport_affinity");
+                assert_eq!(session_seed(&provider).as_deref(), Some(seed));
+                provider
+                    .operation_metadata
+                    .insert("transport_affinity".into(), affinity.into());
+                provider.operation_metadata.remove("execution_session_id");
+                let rotated = format!("{affinity}:epoch:{epoch}");
+                assert_eq!(session_seed(&provider).as_deref(), Some(rotated.as_str()));
+                for invalid in ["0195C8A0-0000-4000-8000-000000000022", "malformed"] {
+                    provider
+                        .operation_metadata
+                        .insert("execution_session_id".into(), invalid.into());
+                    assert!(session_seed(&provider).is_none());
+                }
             }
-            provider.operation_metadata.remove("execution_session_id");
-            assert_eq!(session_seed(&provider), Some(affinity));
             for id in [first.trajectory_id, first.cascade_id] {
                 assert_ne!(id, seed);
                 assert!(!previous.contains(&id));

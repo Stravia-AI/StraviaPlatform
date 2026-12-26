@@ -825,20 +825,28 @@ fn effective_fork_parent_scope(
 }
 
 fn fallback_session_id(provider: &ProviderSnapshot) -> String {
-    // 首代延续原有亲和键；后续世代优先使用宿主轮换的执行会话，不能裸发宿主 UUID。
+    // 首代延续原有亲和键；后续世代按执行会话和检查点分叉共同隔离线程。
     let transport = provider
         .operation_metadata
         .get("transport_affinity")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty());
     let execution = common::execution_session_id(provider);
-    let seed = if common::trajectory_epoch(provider) == 0 {
-        transport.or(execution)
-    } else {
-        execution.or(transport)
-    };
-    seed.map(native_session_id)
-        .unwrap_or_else(|| native_session_id(&uuid::Uuid::new_v4().to_string()))
+    let epoch = common::trajectory_epoch(provider);
+    match (epoch, execution, transport) {
+        (0, _, _) => transport.or(execution).map(native_session_id),
+        (_, Some(seed), Some(key)) => Some(native_session_id(&format!("{seed}\0{key}"))),
+        (_, Some(seed), None) => Some(native_session_id(seed)),
+        (_, None, Some(key))
+            if !provider
+                .operation_metadata
+                .contains_key("execution_session_id") =>
+        {
+            Some(native_session_id(&format!("{key}:epoch:{epoch}")))
+        }
+        _ => None,
+    }
+    .unwrap_or_else(|| native_session_id(&uuid::Uuid::new_v4().to_string()))
 }
 
 /// A host-scoped parent label is lineage only, not proof that a parent session
@@ -1276,7 +1284,10 @@ mod tests {
             .operation_metadata
             .insert("model_turn_provider_changed".into(), true.into());
         let return_session = fallback_session_id(&provider);
-        assert_eq!(return_session, native_session_id(epoch2_seed));
+        assert_eq!(
+            return_session,
+            native_session_id(&format!("{epoch2_seed}\0rotated-epoch-2-affinity"))
+        );
         assert_ne!(return_session, epoch2_seed);
         assert_ne!(return_session, first_session);
         let return_scope = diagnostics_scope(&provider, &return_session);
@@ -1337,6 +1348,58 @@ mod tests {
         assert_eq!(legacy_switch_plan.mode, session::ThreadMode::Create);
         assert!(legacy_switch_plan.context.previous_request_id.is_none());
         assert!(legacy_switch_plan.context.previous_message_id.is_none());
+
+        // 同一世代的检查点分叉不能续用原线程，即使执行种子未变。
+        let mut fork = provider.clone();
+        fork.operation_metadata
+            .remove("model_turn_provider_changed");
+        let source = fallback_session_id(&fork);
+        let source_plan = store
+            .plan(
+                &return_scope,
+                source.clone(),
+                None,
+                &turn1_body,
+                2_100,
+                true,
+            )
+            .unwrap();
+        store
+            .commit(
+                &source_plan,
+                &[serde_json::json!({"role":"assistant","content":"hi"})],
+                "msg_source",
+                Some("req_source"),
+                2_200,
+            )
+            .unwrap();
+        fork.operation_metadata
+            .insert("transport_affinity".into(), "fork".into());
+        let child = fallback_session_id(&fork);
+        assert_ne!(child, source);
+        let child_plan = store
+            .plan(
+                &diagnostics_scope(&fork, &child),
+                child,
+                None,
+                &turn2_body,
+                2_300,
+                true,
+            )
+            .unwrap();
+        assert_eq!(child_plan.mode, session::ThreadMode::Create);
+        fork.operation_metadata.remove("execution_session_id");
+        assert_eq!(
+            fallback_session_id(&fork),
+            native_session_id("fork:epoch:2")
+        );
+        for invalid in ["0195C8A0-0000-4000-8000-000000000022", "malformed"] {
+            fork.operation_metadata
+                .insert("execution_session_id".into(), invalid.into());
+            let fresh = fallback_session_id(&fork);
+            assert_ne!(fresh, native_session_id("fork"));
+            assert_ne!(fresh, fallback_session_id(&fork));
+        }
 
         // 兜底路径：transport_affinity 缺省时回退 execution_session_id，也必须经 native_session_id 映射，绝不直出裸 UUIDv4。
         provider.operation_metadata.remove("transport_affinity");

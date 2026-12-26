@@ -506,19 +506,20 @@ fn inference_session_id(provider: &ProviderSnapshot) -> Result<String, PluginErr
     {
         return Ok(native_session_id(seed));
     }
-    if let Some(scope) = common::session_affinity(provider) {
-        return Ok(native_session_id(scope));
-    }
+    let affinity = common::session_affinity(provider);
     let client_conv = provider
         .operation_metadata
         .get("client_conversation_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
     if epoch >= 1 {
-        if let Some(id) = client_conv {
+        if let Some(id) = affinity.or(client_conv) {
             return Ok(native_session_id(&format!("{id}:epoch:{epoch}")));
         }
-    } else if let Some(scope) = client_conv.or_else(|| common::execution_session_id(provider)) {
+    } else if let Some(scope) = affinity
+        .or(client_conv)
+        .or_else(|| common::execution_session_id(provider))
+    {
         return Ok(native_session_id(scope));
     }
     Err(error(
@@ -1051,6 +1052,21 @@ mod identity_tests {
             native_session_id(&long),
             native_session_id(&format!("{long}尾"))
         );
+    }
+
+    #[test]
+    fn session_affinity_rotates_without_valid_execution_seed() {
+        let mut snap = provider(Some("legacy-affinity"));
+        for epoch in [1, 2] {
+            snap.operation_metadata
+                .insert("trajectory_epoch".into(), json!(epoch));
+            snap.operation_metadata.remove("execution_session_id");
+            let expected = native_session_id(&format!("legacy-affinity:epoch:{epoch}"));
+            assert_eq!(inference_session_id(&snap).unwrap(), expected);
+            snap.operation_metadata
+                .insert("execution_session_id".into(), json!("malformed"));
+            assert_eq!(inference_session_id(&snap).unwrap(), expected);
+        }
     }
 
     #[test]
