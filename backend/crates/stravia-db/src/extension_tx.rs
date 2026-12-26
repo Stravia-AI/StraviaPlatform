@@ -208,7 +208,8 @@ pub fn map_sqlx_error(err: sqlx::Error) -> DbError {
                     constraint,
                     message,
                 },
-                Some("23503") => DbError::ForeignKeyViolation {
+                // PG 18 的 ON DELETE/UPDATE RESTRICT 以 23001 报告同一个外键约束。
+                Some("23503" | "23001") => DbError::ForeignKeyViolation {
                     constraint,
                     message,
                 },

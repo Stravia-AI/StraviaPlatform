@@ -1,5 +1,9 @@
 use anyhow::Context;
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use stravia_core::instance_window::{WindowError, store_pg18::Pg18Window};
 use stravia_core::{
     db::models::{CreateApiKey, UpdateApiKey, UpdateProject, UpsertOAuthCredential},
@@ -9,8 +13,284 @@ use stravia_core::{
     },
     test_support::Pg18V2TestDb,
 };
-use stravia_runtime_contract::domain_view::CeApiKeyView;
-use stravia_runtime_contract::usage::FreeWindowMode;
+use stravia_runtime_contract::{
+    db::{DbError, DbValue, ExtensionTx},
+    domain_view::{CeAdminAuthView, CeApiKeyView},
+    usage::{BeforeKeyDeletedHook, FreeWindowMode, HookError, WindowHookError, WindowPolicyHook},
+};
+
+#[derive(Default)]
+struct CleanupHook {
+    fail: AtomicBool,
+    calls: AtomicUsize,
+}
+#[async_trait::async_trait]
+impl BeforeKeyDeletedHook for CleanupHook {
+    async fn before_key_deleted(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        id: &str,
+    ) -> Result<(), HookError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let rows = tx
+            .execute(
+                "INSERT INTO test_gc SELECT key_id FROM test_sessions WHERE key_id=$1",
+                &[DbValue::text(id)],
+            )
+            .await?;
+        if rows != 1 {
+            return Err(HookError::Other("missing session before cascade".into()));
+        }
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(HookError::Unavailable("gc offline".into()));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn before_delete_is_atomic_with_ledger_and_foreign_keys() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[
+        "CREATE TABLE test_sessions(key_id text REFERENCES api_keys(id) ON DELETE CASCADE)",
+        "CREATE TABLE test_gc(key_id text PRIMARY KEY)",
+        "CREATE TABLE test_blocker(key_id text REFERENCES api_keys(id) ON DELETE RESTRICT)",
+    ])
+    .await?;
+    let pool = db.pool().primary();
+    let hook = Arc::new(CleanupHook::default());
+    let store = Pg18DomainStore::new(db.pool().clone()).with_before_key_deleted(hook.clone());
+    let keys = store.api_keys();
+    let key=keys.create(None,serde_json::from_value(json!({"name":"bound","spend_limit":"1","spend_reset_policy":{"type":"monthly","day":1,"time":"00:00","timezone":"UTC"}}))?).await?;
+    sqlx::query("INSERT INTO test_sessions VALUES ($1)")
+        .bind(&key.id)
+        .execute(pool)
+        .await?;
+    let state = || async {
+        sqlx::query_as::<_,(bool,bool,bool,bool)>("SELECT EXISTS(SELECT FROM api_keys WHERE id=$1),
+            EXISTS(SELECT FROM spend_ledgers WHERE owner_kind=1 AND owner_id=$1 AND reset_policy IS NOT NULL),
+            EXISTS(SELECT FROM test_sessions WHERE key_id=$1),EXISTS(SELECT FROM test_gc WHERE key_id=$1)")
+            .bind(&key.id).fetch_one(pool).await
+    };
+    hook.fail.store(true, Ordering::SeqCst);
+    let err = keys.delete(&key.id).await.unwrap_err();
+    assert!(
+        matches!(err.downcast_ref::<HookError>(),Some(HookError::Unavailable(reason)) if reason=="gc offline")
+    );
+    assert_eq!(state().await?, (true, true, true, false));
+    hook.fail.store(false, Ordering::SeqCst);
+    sqlx::query("INSERT INTO test_blocker VALUES ($1)")
+        .bind(&key.id)
+        .execute(pool)
+        .await?;
+    let err = keys.delete(&key.id).await.unwrap_err();
+    assert!(
+        matches!(err.downcast_ref::<DbError>(),Some(DbError::ForeignKeyViolation{constraint:Some(c),..}) if c=="test_blocker_key_id_fkey")
+    );
+    assert_eq!(state().await?, (true, true, true, false));
+    sqlx::query("DELETE FROM test_blocker WHERE key_id=$1")
+        .bind(&key.id)
+        .execute(pool)
+        .await?;
+    keys.delete(&key.id).await?;
+    keys.delete(&key.id).await?;
+    assert_eq!(state().await?, (false, false, false, true));
+    assert_eq!(hook.calls.load(Ordering::SeqCst), 3);
+    db.cleanup().await
+}
+
+struct Policy {
+    current: Result<FreeWindowMode, WindowHookError>,
+    pinned: Result<FreeWindowMode, WindowHookError>,
+}
+#[async_trait::async_trait]
+impl WindowPolicyHook for Policy {
+    async fn current_policy(&self, _: &str) -> Result<FreeWindowMode, WindowHookError> {
+        self.current.clone()
+    }
+    async fn pin_policy_tx(
+        &self,
+        tx: &mut dyn ExtensionTx,
+        instance: &str,
+    ) -> Result<FreeWindowMode, WindowHookError> {
+        if tx
+            .fetch_optional(
+                "SELECT instance_id FROM instance_window_state WHERE instance_id=$1",
+                &[DbValue::text(instance)],
+            )
+            .await?
+            .is_none()
+        {
+            return Err(WindowHookError::Unavailable("missing anchor".into()));
+        }
+        self.pinned.clone()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn window_rechecks_policy_and_advances_clock_once() -> anyhow::Result<()> {
+    // 仅测试库安装探针。同一事务第二次更新热行会违反主键。
+    let db=Pg18V2TestDb::open_from_env_or_local(&[
+        "CREATE TABLE test_updates(id bigint PRIMARY KEY)",
+        "CREATE FUNCTION count_updates() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO test_updates VALUES (txid_current()); RETURN NEW; END $$",
+        "CREATE TRIGGER watch_updates AFTER UPDATE ON instance_window_state FOR EACH ROW EXECUTE FUNCTION count_updates()",
+    ]).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    use FreeWindowMode::{CountOnly, Enforce};
+    let window = |mode, current, pinned| {
+        store
+            .instance_window("policy", mode)
+            .with_policy(Arc::new(Policy { current, pinned }))
+    };
+    let count = window(CountOnly, Ok(Enforce), Err(WindowHookError::Clock));
+    count.admit().await?;
+    assert_eq!(count.status().await?.limit, None);
+    let limited = window(Enforce, Ok(Enforce), Ok(Enforce));
+    assert_eq!(limited.status().await?.available, Some(9999));
+    sqlx::query("UPDATE instance_window_counts SET cumulative=10000 WHERE instance_id=$1")
+        .bind("policy")
+        .execute(db.pool().primary())
+        .await?;
+    let switched = window(Enforce, Ok(CountOnly), Ok(Enforce));
+    switched.check().await?;
+    assert!(matches!(
+        switched.admit().await,
+        Err(WindowError::Exhausted { .. })
+    ));
+    window(Enforce, Ok(Enforce), Ok(CountOnly)).admit().await?;
+    let broken = window(
+        Enforce,
+        Err(WindowHookError::Clock),
+        Err(WindowHookError::Unavailable("offline".into())),
+    );
+    assert_eq!(broken.check().await, Err(WindowError::Clock));
+    assert_eq!(broken.admit().await, Err(WindowError::Unavailable));
+    assert_eq!(limited.status().await?.total, 10001);
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn delete_sees_ledger_committed_during_parent_lock_wait() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let project = store
+        .projects()
+        .create(serde_json::from_value(json!({"name":"race"}))?)
+        .await?;
+    let key = store
+        .api_keys()
+        .create(
+            None,
+            CreateApiKey {
+                name: "race".into(),
+                project_id: Some(project.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    for (kind, id) in [(1_i16, key.id), (2, project.id)] {
+        // 模拟首次配置周期：父行已锁住，新账本尚未提交。
+        let mut writer = pool.begin().await?;
+        let lock = if kind == 1 {
+            "SELECT id FROM api_keys WHERE id=$1 FOR NO KEY UPDATE"
+        } else {
+            "SELECT id FROM projects WHERE id=$1 FOR NO KEY UPDATE"
+        };
+        sqlx::query(lock).bind(&id).fetch_one(&mut *writer).await?;
+        sqlx::query("INSERT INTO spend_ledgers(owner_kind,owner_id) VALUES ($1,$2)")
+            .bind(kind)
+            .bind(&id)
+            .execute(&mut *writer)
+            .await?;
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(5),async {
+                loop {
+                    let blocked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))").fetch_one(&mut *writer).await?;
+                    if blocked {return Ok::<_,sqlx::Error>(());}
+                    tokio::task::yield_now().await;
+                }
+            }).await??;
+            writer.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let delete = async {
+            if kind == 1 {
+                store.api_keys().delete(&id).await
+            } else {
+                store.projects().delete(&id).await
+            }
+        };
+        tokio::try_join!(release, delete)?;
+        let remaining: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM spend_ledgers WHERE owner_kind=$1 AND owner_id=$2)",
+        )
+        .bind(kind)
+        .bind(&id)
+        .fetch_one(pool)
+        .await?;
+        assert!(!remaining, "orphan ledger for owner kind {kind}");
+    }
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn oauth_normalizes_legacy_metadata_and_scopes() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    sqlx::query("INSERT INTO providers(id,name,protocol,base_url,api_key,auth_mode) VALUES ($1,$1,'test','https://example.invalid','','oauth')").bind("p").execute(db.pool().primary()).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let oauth = store.oauth_credentials();
+    assert!(oauth.list_for_providers(&[]).await?.is_empty());
+    for (meta, expected) in [
+        (Some("null"), json!({})),
+        (None, json!({})),
+        (Some(" "), json!({})),
+        (Some("{}"), json!({})),
+        (Some("[1]"), json!({"raw":[1]})),
+    ] {
+        let saved = oauth
+            .upsert(
+                "p",
+                UpsertOAuthCredential {
+                    meta: meta.map(str::to_owned),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved.meta)?,
+            expected
+        );
+        assert_eq!(saved.scopes, "[]");
+        let lease = oauth
+            .try_begin_refresh("p", saved.status_version)
+            .await?
+            .context("lease")?;
+        let updated = oauth
+            .complete_refresh(
+                "p",
+                lease.status_version,
+                UpsertOAuthCredential {
+                    meta: meta.map(str::to_owned),
+                    scopes: Some("read write".into()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated.meta)?,
+            expected
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&updated.scopes)?,
+            json!(["read", "write"])
+        );
+    }
+    db.cleanup().await
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires PG 18"]
@@ -135,7 +415,28 @@ async fn identity_revision_refresh_and_revocation() -> anyhow::Result<()> {
             .await?
             .is_none()
     );
+    let views = db.pool().pg_domain_views();
+    assert_eq!(
+        views
+            .verify_admin_session("one", 1_900_000_000_000)
+            .await?
+            .context("active")?
+            .credential_revision,
+        1
+    );
+    assert!(
+        views
+            .verify_admin_session("one", 2_000_000_000_000)
+            .await?
+            .is_none()
+    );
     admin.revoke_session("one").await?;
+    assert!(
+        views
+            .verify_admin_session("one", 1_900_000_000_000)
+            .await?
+            .is_none()
+    );
     assert!(
         admin
             .load_session_by_id("one")
@@ -151,6 +452,38 @@ async fn identity_revision_refresh_and_revocation() -> anyhow::Result<()> {
             .is_some()
     );
     assert!(!admin.update_username(1, "stale").await?);
+    let replacement = random();
+    let (created, recovered) = tokio::try_join!(
+        admin.create_session(NewAdminSession {
+            id: "two",
+            ..session(2)
+        }),
+        admin.recover_credentials_and_revoke_all("restored", &replacement)
+    )?;
+    assert!(recovered);
+    if created {
+        assert!(
+            admin
+                .load_session_by_id("two")
+                .await?
+                .context("racing session")?
+                .revoked
+        );
+    }
+    assert!(
+        views
+            .verify_admin_session("two", 1_900_000_000_000)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        admin
+            .load_identity()
+            .await?
+            .context("restored")?
+            .credential_revision,
+        3
+    );
     db.cleanup().await
 }
 
@@ -196,21 +529,73 @@ async fn project_key_scope_and_spend() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(p.name, "renamed");
+    sqlx::query("INSERT INTO projects(id,tenant_id,name) VALUES ($1,$2,$3)")
+        .bind("other")
+        .bind("other")
+        .bind("elsewhere")
+        .execute(db.pool().primary())
+        .await?;
     assert_eq!(projects.list().await?.len(), 2);
+    assert!(!projects.exists_by_name("elsewhere", None).await?);
+    assert!(!projects.exists_by_name("elsewhere", Some(&p.id)).await?);
     let input: CreateApiKey =
         serde_json::from_value(json!({"name":"Personal","project_id":p.id,"rpm_limit":17}))?;
     let key = keys.create(Some("user"), input.clone()).await?;
-    assert!(
-        keys.create(
+    let conflict = keys
+        .create(
             None,
             CreateApiKey {
                 name: " PERSONAL ".into(),
                 ..input
-            }
+            },
         )
         .await
-        .is_err()
+        .err()
+        .context("expected duplicate key name")?;
+    assert!(
+        matches!(conflict.downcast_ref::<DbError>(),Some(DbError::UniqueViolation{constraint:Some(c),..}) if c=="idx_api_keys_project_name_lower")
     );
+    assert!(keys.exists_by_name(&p.id, "personal", None).await?);
+    assert!(
+        !keys
+            .exists_by_name(&p.id, "personal", Some(&key.id))
+            .await?
+    );
+    assert!(keys.exists_by_key(&key.token, None).await?);
+    assert!(!keys.exists_by_key(&key.token, Some(&key.id)).await?);
+    assert_eq!(
+        keys.get(&key.id).await?.context("created key")?.project_id,
+        p.id
+    );
+    projects
+        .update_feature_overrides(&p.id, json!({"a":true}))
+        .await?;
+    assert_eq!(
+        access
+            .find_project_by_id(&p.id)
+            .await?
+            .context("project")?
+            .feature_overrides_json,
+        json!({"a":true})
+    );
+    sqlx::query("INSERT INTO models(id,model_id) VALUES ($1,$1)")
+        .bind("model")
+        .execute(db.pool().primary())
+        .await?;
+    projects
+        .update(
+            &p.id,
+            UpdateProject {
+                allow_all_models: Some(false),
+                model_ids: Some(vec!["model".into()]),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(access.project_model_ids(&p.id).await?, ["model"]);
+    assert_eq!(access.list_bound_model_ids(&key.id).await?, ["model"]);
+    assert!(access.model_access_allowed(&key.id, "model").await?);
+    assert!(!access.model_access_allowed(&key.id, "other").await?);
     assert_eq!(
         keys.query_keys(Some(&p.id), "person", Some(1), 0).await?.1,
         1
@@ -219,7 +604,26 @@ async fn project_key_scope_and_spend() -> anyhow::Result<()> {
         projects.get(&p.id).await?.context("project")?.api_key_count,
         1
     );
-    assert!(projects.delete(&p.id).await.is_err());
+    // PG 18 插入缺失父行报 23503，删除已引用父行的 RESTRICT 报 23001。
+    let missing = keys
+        .create(
+            None,
+            CreateApiKey {
+                name: "missing".into(),
+                project_id: Some("absent".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .context("expected missing project")?;
+    assert!(
+        matches!(missing.downcast_ref::<DbError>(),Some(DbError::ForeignKeyViolation{constraint:Some(c),..}) if c=="api_keys_project_id_fkey")
+    );
+    let blocked = projects.delete(&p.id).await.unwrap_err();
+    assert!(
+        matches!(blocked.downcast_ref::<DbError>(),Some(DbError::ForeignKeyViolation{constraint:Some(c),..}) if c=="api_keys_project_id_fkey")
+    );
     let found = access.find_api_key(&key.token).await?.context("key")?;
     let scope = views.get_api_key_scope(&key.id).await?.context("scope")?;
     assert_eq!(found.id, scope.key_id);
@@ -306,11 +710,14 @@ async fn oauth_binding_replaces_old_refresh_lease() -> anyhow::Result<()> {
     );
     let second = oauth.upsert("p", input()).await?;
     assert!(first.connection_id != second.connection_id);
-    assert!(
-        oauth
-            .complete_refresh("p", lease.status_version, input())
-            .await
-            .is_err()
+    let stale = oauth
+        .complete_refresh("p", lease.status_version, input())
+        .await
+        .err()
+        .context("expected stale lease")?;
+    assert_eq!(
+        stale.to_string(),
+        "credential refresh lease is no longer current"
     );
     assert_eq!(
         oauth
@@ -333,8 +740,68 @@ async fn oauth_binding_replaces_old_refresh_lease() -> anyhow::Result<()> {
         .await?;
     assert!(saved.connection_id == second.connection_id);
     assert_eq!(saved.status_version, 4);
+    let lease = oauth.try_begin_refresh("p", 4).await?.context("cancel")?;
+    assert!(oauth.cancel_refresh("p", lease.status_version).await?);
+    let lease = oauth.try_begin_refresh("p", 6).await?.context("failure")?;
+    assert!(
+        oauth
+            .fail_refresh("p", lease.status_version, "offline")
+            .await?
+    );
+    assert_eq!(oauth.get("p").await?.context("failed")?.status, "error");
+    oauth.try_begin_refresh("p", 8).await?.context("stale")?;
+    sqlx::query("UPDATE provider_oauth_credentials SET updated_at=now()-interval '2 hours' WHERE provider_id=$1").bind("p").execute(db.pool().primary()).await?;
+    assert_eq!(
+        oauth
+            .recover_stale_refreshing(std::time::Duration::from_secs(3600))
+            .await?,
+        1
+    );
+    assert_eq!(
+        oauth.get("p").await?.context("recovered")?.status,
+        "connected"
+    );
     oauth.delete("p").await?;
     assert!(oauth.get("p").await?.is_none());
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn rpm_conflicts_and_structured_constraint_errors() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let keys = store.api_keys();
+    keys.set_user_rpm_limit("u", Some(1), None).await?;
+    let (a, b) = tokio::join!(
+        keys.set_user_rpm_limit("u", Some(2), Some(1)),
+        keys.set_user_rpm_limit("u", Some(3), Some(1))
+    );
+    let (expected, err) = match (a, b) {
+        (Ok(()), Err(e)) => (2, e),
+        (Err(e), Ok(())) => (3, e),
+        _ => anyhow::bail!("expected one RPM winner"),
+    };
+    assert_eq!(err.to_string(), "RPM write conflict");
+    assert_eq!(keys.user_rpm_limit("u").await?, Some(expected));
+    let check = keys
+        .set_user_rpm_limit("bad", Some(0), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(check.downcast_ref::<DbError>(),Some(DbError::CheckViolation{constraint:Some(c),..}) if c=="user_rpm_limits_rpm_limit_check")
+    );
+    // 仅在隔离库收紧此列，验证 Store 对 23502 的结构化映射。
+    sqlx::query("ALTER TABLE user_rpm_limits ALTER COLUMN rpm_limit SET NOT NULL")
+        .execute(db.pool().primary())
+        .await?;
+    let null = keys
+        .set_user_rpm_limit("bad", None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(null.downcast_ref::<DbError>(),Some(DbError::NotNullViolation{column:Some(c),..}) if c=="rpm_limit")
+    );
     db.cleanup().await
 }
 
@@ -349,6 +816,12 @@ async fn settings_and_bootstrap() -> anyhow::Result<()> {
         assert!(status.can_connect && status.schema_compatible && status.writable);
     }
     let store = store.settings();
+    let (a, b) = tokio::try_join!(
+        store.get_or_insert("race", "a"),
+        store.get_or_insert("race", "b")
+    )?;
+    assert_eq!(a, b);
+    assert!(matches!(a.as_str(), "a" | "b"));
     assert_eq!(store.get("a").await?, None);
     assert_eq!(store.get_or_insert("a", "first").await?, "first");
     store.set("a", "second").await?;

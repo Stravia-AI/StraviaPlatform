@@ -85,15 +85,18 @@ impl Pg18Window {
     ) -> Result<Option<WindowStatus>, WindowError> {
         let mut ledger = Ledger::lock(&self.pool, &self.instance).await?;
         let policy = match &self.policy {
-            Some(hook) => hook
-                .pin_policy_tx(ledger.policy_tx(), &self.instance)
-                .await
-                .map_err(|error| match error {
-                    WindowHookError::Clock => WindowError::Clock,
-                    _ => WindowError::Unavailable,
-                })?,
-            None => FreeWindowMode::Enforce,
-        };
+            // 预检、快照与本机强制 CountOnly 不占用扩展事务锁。正式 Enforce
+            // 准入必须重新固定策略，不能沿用预检时可能已经过期的不限额权益。
+            Some(hook) if op == Operation::Admit && self.mode == FreeWindowMode::Enforce => {
+                hook.pin_policy_tx(ledger.policy_tx(), &self.instance).await
+            }
+            Some(hook) => hook.current_policy(&self.instance).await,
+            None => Ok(FreeWindowMode::Enforce),
+        }
+        .map_err(|error| match error {
+            WindowHookError::Clock => WindowError::Clock,
+            _ => WindowError::Unavailable,
+        })?;
         let (now, top, base) = ledger.snapshot(WINDOW_MS).await?;
         if now.abs_diff(self.utc_offset_ms + elapsed_ms()) > 60_000 {
             return Err(WindowError::Clock);

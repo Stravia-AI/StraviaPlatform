@@ -41,7 +41,7 @@ impl StorageBootstrap for Pg18DomainStore {
               AND to_regclass('provider_oauth_credentials') IS NOT NULL
               AND to_regclass('spend_ledgers') IS NOT NULL
               AND to_regclass('settings') IS NOT NULL,
-              NOT current_setting('transaction_read_only')::boolean",
+              NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean",
         )
         .fetch_one(&mut *conn)
         .await

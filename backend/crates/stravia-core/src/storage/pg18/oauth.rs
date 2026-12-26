@@ -1,6 +1,33 @@
 use super::*;
 use crate::db::models::{OAuthCredential, UpsertOAuthCredential};
+use serde_json::{Value, json};
 use std::time::Duration;
+
+// CredentialBundle.raw 缺省为 null。插件按 meta.raw 优先、否则 meta 本身读取。
+fn metadata(input: Option<&str>) -> anyhow::Result<String> {
+    let Some(raw) = input.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("{}".into());
+    };
+    let value = serde_json::from_str::<Value>(raw)
+        .map_err(|_| anyhow::anyhow!("invalid OAuth metadata"))?;
+    Ok(match value {
+        Value::Null => "{}".into(),
+        Value::Object(_) => raw.to_owned(),
+        other => json!({"raw":other}).to_string(),
+    })
+}
+
+fn scopes(input: Option<&str>) -> anyhow::Result<String> {
+    let raw = input.unwrap_or_default().trim();
+    let split = |s: &str| json!(s.split_whitespace().collect::<Vec<_>>()).to_string();
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Null) => Ok("[]".into()),
+        Ok(Value::Array(values)) if values.iter().all(Value::is_string) => Ok(raw.to_owned()),
+        Ok(Value::String(s)) => Ok(split(&s)),
+        Err(_) if !raw.starts_with(['[', '{', '"']) => Ok(split(raw)),
+        _ => anyhow::bail!("invalid OAuth scopes"),
+    }
+}
 
 pub(super) async fn write_oauth(
     connection: &mut Connection,
@@ -22,8 +49,8 @@ pub(super) async fn write_oauth(
             .bind(bindable_timestamptz(input.expires_at.as_deref()))
             .bind(&input.resource_url)
             .bind(&input.subject_id)
-            .bind(input.scopes.as_deref().unwrap_or("[]"))
-            .bind(input.meta.as_deref().unwrap_or("{}"))
+            .bind(scopes(input.scopes.as_deref())?)
+            .bind(metadata(input.meta.as_deref())?)
             .execute(&mut *connection)
             .await.map_err(map_sqlx_error)?;
     Ok(())
@@ -57,6 +84,9 @@ impl OAuthCredentialStore for Pg18DomainStore {
         &self,
         provider_ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, OAuthCredential>> {
+        if provider_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let rows = sqlx::query_as::<_,OAuthCredential>("SELECT provider_id, connection_id, driver_key, scheme, access_token, refresh_token, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, resource_url, subject_id, scopes::text AS scopes, meta::text AS meta, status, status_version, last_error, to_char(last_refresh_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_refresh_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM provider_oauth_credentials WHERE provider_id = ANY($1)").bind(provider_ids).fetch_all(self.pool.primary()).await.map_err(map_sqlx_error)?;
         Ok(rows
             .into_iter()
@@ -143,8 +173,8 @@ impl OAuthCredentialStore for Pg18DomainStore {
             .bind(bindable_timestamptz(input.expires_at.as_deref()))
             .bind(&input.resource_url)
             .bind(&input.subject_id)
-            .bind(input.scopes.as_deref().unwrap_or("[]"))
-            .bind(input.meta.as_deref().unwrap_or("{}"))
+            .bind(scopes(input.scopes.as_deref())?)
+            .bind(metadata(input.meta.as_deref())?)
             .bind(provider_id)
             .bind(expected_version)
             .execute(&mut *connection)

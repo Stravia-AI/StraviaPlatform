@@ -16,17 +16,26 @@ const KEY_WITH_SPEND: &str = "SELECT k.id, k.token, k.name, k.project_id, p.name
     FROM api_keys k JOIN projects p ON p.id = k.project_id
     LEFT JOIN spend_ledgers s ON s.owner_kind=1 AND s.owner_id = k.id
     WHERE ($1::text IS NULL OR k.project_id = $1) AND strpos(lower(k.name), lower($2)) > 0
-    AND ($5::text IS NULL OR k.id=$5) ORDER BY k.created_at DESC, k.id DESC LIMIT $3 OFFSET $4";
+    ORDER BY k.created_at DESC, k.id DESC LIMIT $3 OFFSET $4";
+
+const KEY_BY_ID: &str = r#"SELECT k.id, k.token, k.name, k.project_id, p.name AS project_name,
+    k.owner_user_id, k.rpm_limit, k.spend_limit_nanos, k.is_enabled, k.transparent_injection_enabled,
+    k.history_recall_enabled, to_char(k.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at,
+    to_char(k.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+    to_char(k.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    to_char(s.reset_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS reset_at,
+    s.reset_policy, floor(extract(epoch FROM s.next_reset_at))::bigint AS next_reset_at
+    FROM api_keys k JOIN projects p ON p.id = k.project_id
+    LEFT JOIN spend_ledgers s ON s.owner_kind=1 AND s.owner_id = k.id
+    WHERE k.id=$1"#;
 
 async fn read_key<'c>(
     executor: impl sqlx::Executor<'c, Database = Postgres>,
     id: &str,
 ) -> anyhow::Result<Option<ApiKeyWithBindings>> {
-    let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(KEY_WITH_SPEND)
-        .bind(None::<&str>)
-        .bind("")
-        .bind(1_i64)
-        .bind(0_i64)
+    let mut key = sqlx::query_as::<_, ApiKeyWithBindings>(KEY_BY_ID)
         .bind(id)
         .fetch_optional(executor)
         .await
@@ -74,7 +83,6 @@ impl ApiKeyStore for Pg18DomainStore {
             .bind(search)
             .bind(limit.map(i64::from))
             .bind(i64::from(offset))
-            .bind(None::<&str>)
             .fetch_all(self.pool.primary())
             .await
             .map_err(map_sqlx_error)?;
@@ -187,16 +195,7 @@ impl ApiKeyStore for Pg18DomainStore {
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        // v2 统一账本没有指向所有者的外键，显式延续 v1 的级联语义。
-        sqlx::query(
-            "WITH removed AS (DELETE FROM api_keys WHERE id = $1 RETURNING id)
-            DELETE FROM spend_ledgers USING removed WHERE owner_kind=1 AND owner_id=removed.id",
-        )
-        .bind(id)
-        .execute(self.pool.primary())
-        .await
-        .map_err(map_sqlx_error)?;
-        Ok(())
+        spends::delete_owner(self, Owner::Key, id).await
     }
 
     async fn exists_by_name(

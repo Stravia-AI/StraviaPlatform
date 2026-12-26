@@ -16,13 +16,23 @@ const PROJECT_WITH_SPEND: &str =
     to_char(s.reset_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS reset_at,
     s.reset_policy, floor(extract(epoch FROM s.next_reset_at))::bigint AS next_reset_at
     FROM projects p LEFT JOIN spend_ledgers s ON s.owner_kind=2 AND s.owner_id = p.id
-    WHERE ($1::text IS NULL OR p.id=$1) ORDER BY p.is_default DESC, p.created_at ASC, p.id ASC";
+    WHERE p.tenant_id='default' ORDER BY p.is_default DESC, p.created_at ASC, p.id ASC";
+
+const PROJECT_BY_ID: &str = r#"SELECT p.id, p.name, p.description, p.icon, p.is_default, p.is_enabled,
+    p.rpm_limit, p.spend_limit_nanos, p.allow_all_models, p.feature_overrides_json,
+    to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+    to_char(p.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
+    COALESCE(s.spent_custom_nanos, 0) AS spent_custom_nanos,
+    COALESCE(s.spent_usd_unconverted_nanos, 0) AS spent_usd_unconverted_nanos,
+    to_char(s.reset_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS reset_at,
+    s.reset_policy, floor(extract(epoch FROM s.next_reset_at))::bigint AS next_reset_at
+    FROM projects p LEFT JOIN spend_ledgers s ON s.owner_kind=2 AND s.owner_id = p.id
+    WHERE p.id=$1 AND p.tenant_id='default'"#;
 
 #[async_trait]
 impl ProjectStore for Pg18DomainStore {
     async fn list(&self) -> anyhow::Result<Vec<ProjectWithBindings>> {
         let rows = sqlx::query_as::<_, spend::ProjectRow>(PROJECT_WITH_SPEND)
-            .bind(None::<&str>)
             .fetch_all(self.pool.primary())
             .await
             .map_err(map_sqlx_error)?;
@@ -171,21 +181,13 @@ impl ProjectStore for Pg18DomainStore {
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        sqlx::query(
-            "WITH removed AS (DELETE FROM projects WHERE id = $1 RETURNING id)
-            DELETE FROM spend_ledgers USING removed WHERE owner_kind=2 AND owner_id=removed.id",
-        )
-        .bind(id)
-        .execute(self.pool.primary())
-        .await
-        .map_err(map_sqlx_error)?;
-        Ok(())
+        spends::delete_owner(self, Owner::Project, id).await
     }
 
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
         let row = if let Some(exclude_id) = exclude_id {
             sqlx::query_scalar::<_, String>(
-                "SELECT id FROM projects WHERE lower(trim(name)) = lower(trim($1)) AND id != $2 LIMIT 1",
+                "SELECT id FROM projects WHERE tenant_id='default' AND lower(trim(name)) = lower(trim($1)) AND id != $2 LIMIT 1",
             )
             .bind(name)
             .bind(exclude_id)
@@ -193,7 +195,7 @@ impl ProjectStore for Pg18DomainStore {
             .await.map_err(map_sqlx_error)?
         } else {
             sqlx::query_scalar::<_, String>(
-                "SELECT id FROM projects WHERE lower(trim(name)) = lower(trim($1)) LIMIT 1",
+                "SELECT id FROM projects WHERE tenant_id='default' AND lower(trim(name)) = lower(trim($1)) LIMIT 1",
             )
             .bind(name)
             .fetch_optional(self.pool.primary())
@@ -221,7 +223,7 @@ async fn read_project(
     connection: &mut Connection,
     id: &str,
 ) -> anyhow::Result<Option<ProjectWithBindings>> {
-    let row = sqlx::query_as::<_, spend::ProjectRow>(PROJECT_WITH_SPEND)
+    let row = sqlx::query_as::<_, spend::ProjectRow>(PROJECT_BY_ID)
         .bind(id)
         .fetch_optional(&mut *connection)
         .await

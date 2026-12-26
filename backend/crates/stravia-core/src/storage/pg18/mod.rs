@@ -7,7 +7,9 @@ use super::traits::{
 use anyhow::Context;
 use async_trait::async_trait;
 use sqlx::Postgres;
+use std::sync::Arc;
 use stravia_db::{DbPool, PgPoolConfig, map_sqlx_error};
+use stravia_runtime_contract::usage::BeforeKeyDeletedHook;
 
 mod admin_identity;
 mod api_keys;
@@ -24,18 +26,27 @@ type Connection = <Postgres as sqlx::Database>::Connection;
 #[derive(Clone)]
 pub struct Pg18DomainStore {
     pool: DbPool,
+    before_key_deleted: Option<Arc<dyn BeforeKeyDeletedHook>>,
 }
 
 impl Pg18DomainStore {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            before_key_deleted: None,
+        }
+    }
+    /// 在外键级联删除之前，同事务登记外部资源回收任务。
+    pub fn with_before_key_deleted(mut self, hook: Arc<dyn BeforeKeyDeletedHook>) -> Self {
+        self.before_key_deleted = Some(hook);
+        self
     }
     pub async fn connect(config: PgPoolConfig) -> anyhow::Result<Self> {
         Ok(Self::new(DbPool::connect(config).await?))
     }
     pub fn instance_window(
         &self,
-        instance: impl Into<std::sync::Arc<str>>,
+        instance: impl Into<Arc<str>>,
         mode: stravia_runtime_contract::usage::FreeWindowMode,
     ) -> crate::instance_window::store_pg18::Pg18Window {
         crate::instance_window::store_pg18::Pg18Window::new(self.pool.clone(), instance, mode)
