@@ -6,6 +6,8 @@
 
 ## 结论
 
+2026-12-26 [隔离复采](antigravity-oauth.md#2026-12-26agy-164-隔离验证)：agy 1.6.4 的合成 `gemini-3-flash-low` 仍按目录返回 LOW。另一个 `google-ai-ultra` 通道采用 [OpenCode 2.6.7 发布名单](antigravity-oauth.md#opencode-267google-ai-ultra)，新增首项 `gemini-helium`；该名单不参与个人 CLI 的家族合并或档位推断。
+
 Antigravity consumer CLI 从 `fetchAvailableModels` 获取账号模型目录，响应不仅包含 `models`，还包含 Agent 模型分组/排序、默认模型、用途清单与废弃模型重定向。官方 CLI 分别构造完整 ModelInfo 清单和面向 Agent 的选择配置，并有独立的模型名称/effort 解析。
 
 Stravia 实施前只读取 `models` 的一个子集，按 map key 保存上游模型 ID，不消费 `agentModelSorts`、`defaultAgentModelId` 或 `deprecatedModelIds`，也不把两条同名记录合并。第 8 节的实现已改为官方 Agent 引用筛选与家族档位合并。

@@ -3637,7 +3637,7 @@ async fn antigravity_google_ai_ultra_real_wasm_allowance_queries_per_user_quota(
             .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
             .unwrap()
             .1,
-        "opencode/2.6.4"
+        "opencode/2.6.7"
     );
 
     gateway.shutdown().await;

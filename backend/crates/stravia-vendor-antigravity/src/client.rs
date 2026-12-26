@@ -26,11 +26,11 @@ pub(crate) fn http_start(
     host.http_start(request, &options)
 }
 
-// agy 1.6.1 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
+// agy 1.6.4 的登录、models / usage 和 ACP 分别在不同初始化阶段建立客户端。
 macro_rules! cli_ua {
     ($suffix:literal) => {
         concat!(
-            "antigravity/cli/1.6.1 (aidev_client; os_type=linux; arch=amd64; cl=1048171266",
+            "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885",
             $suffix,
             ")"
         )

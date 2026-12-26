@@ -5744,6 +5744,10 @@ async fn acp_preserves_signed_turns_and_colliding_tools_without_writing_account_
             .unwrap();
         assert_eq!(decls.len(), 12);
         assert_eq!(decls[0]["name"], "read_file");
+        assert_eq!(
+            decls[1]["parameters"]["properties"]["NotificationTimeoutSeconds"]["type"],
+            "INTEGER"
+        );
         assert_eq!(decls[10]["name"], "mcp_client_read_file");
         assert_eq!(decls[11]["name"], "mcp_client__custom");
         assert_eq!(
@@ -6461,6 +6465,7 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
     assert_eq!(
         ids,
         vec![
+            "gemini-helium",
             "gemini-4-hydrogen",
             "gemini-4-neon",
             "gemini-4-carbon",

@@ -877,7 +877,7 @@ async fn google_ai_ultra_sync_enriches_modalities_efforts_limits_and_cost_from_g
         .await?;
 
     let summary = gateway.admin().sync_provider_models(&provider.id).await?;
-    assert_eq!(summary.added, 5);
+    assert_eq!(summary.added, 6);
 
     let neon = gateway
         .admin()

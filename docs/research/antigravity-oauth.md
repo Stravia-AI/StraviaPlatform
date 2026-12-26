@@ -1,6 +1,6 @@
 # Antigravity CLI OAuth 与模型协议调研
 
-从 2026-10-04 的初次调研到 2026-12-20 的 CLI 1.6.1 隔离验证，本文按操作和采样版本区分证据。
+从 2026-10-04 的初次调研到 2026-12-26 的 CLI 1.6.4 隔离验证，本文按操作和采样版本区分证据。当前样本见 [agy 1.6.4](#2026-12-26agy-164-隔离验证) 和 [OpenCode 2.6.7](#opencode-267google-ai-ultra)。
 
 [1.6.1 隔离验证](#2026-12-20agy-161-隔离验证) · [1.6.0 历史验证](#2026-12-18agy-160-隔离验证) · [OAuth 契约](#3-oauth-契约) · [项目、模型与额度](#4-项目模型与额度) · [模型映射](antigravity-model-mapping.md) · [网页搜索](antigravity-cli-web-search.md) · [条款与风险](#7-条款与运营风险)
 
@@ -214,6 +214,14 @@ CLI 1.3.2 历史记录中的 Gemini 3.8 Flash Medium/High 预算分别为 `4000`
 依据 [Protobuf field presence](https://protobuf.dev/programming-guides/field_presence/)，上述已存在消息中的隐式 presence 标量省略等于零；缺失整个消息并不等于存在且全零。插件因此仅在已见终态、`usageMetadata` 为对象且报告有效 prompt 与 output/total 计数时，将省略的 `cachedContentTokenCount` 归一化为零。终态前的部分 usage、缺失 usage、无效计数与显式缓存值保持原样。共享 Gemini codec 不采用该私有规则；`thoughtsTokenCount` 独立保留，累计输出包含思考一次，后续累计修订覆盖已有快照。
 
 ## 6. 本地及真实账号验证与限制
+
+### 2026-12-26：agy 1.6.4 隔离验证
+
+[正式版 1.6.4](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.4)（2026-12-24 04:25 UTC）与 [Linux amd64 更新清单](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json)一致。更新包通过清单 SHA-512 和 GitHub SHA-256 `67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0` 校验。运行版本 1.6.4，两次独立空 HOME、XDG、loopback 网络命名空间、进程临时 CA，账号、目录和 SSE 均为本地合成。下文旧版个人登录和推理链接指向本次复采；组织样本未更新。
+
+- [登录](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-oauth.json)仍以 `Go-http-client/1.1` 兑换和刷新。`loadCodeAssist`、`fetchAvailableModels` 和 [ACP 流式推理](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.json)的阶段 UA 更新为 1.6.4、`cl=1051926885`，头序未变。Go ALPN `http/1.1`，JA4 `t13d1312h1_f57a46bbacb6_3f0b252f59a9`，ClientHello 形态与 1.6.1 相同，revision 保持 3。合成 Flash Low 仍按目录映射至 LOW。纯文本模型的十个工具顺序未变，`run_command` 增加可选整数 `NotificationTimeoutSeconds`，同步说明与 ACP 静态提示中的并行操作指引。未重测媒体档、搜索、生图及真实配额。
+- [五次请求](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-inference.fork.json)：首轮思考与正文后，第二轮调用 `read_file`，下一次请求含工具结果和 `thoughtSignature`。父会话步号为 0、2、4；以首轮回复为边界执行 ACP `session/fork` 后，子会话替换 cascade、trajectory、sessionId，从步号 2 继续；切回父会话为 6。网关的 checkpoint 继承、换连接后重置和跨签发域签名过滤属于插件测试，不是这组同账号请求的结论。
+- [1.6.2](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.2)为远程会话增加 `/rewind`、`/undo` 和双 Esc，[1.6.3](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.3)增加 `/diff`。1.6.4 拒绝 `--remote-agent --print`；隔离终端访问 `/v1alpha/remote:listAvailableModels` 后未建立远程会话，不能用 ACP 分叉证明上述交互成功。
 
 ### 2026-12-20：agy 1.6.1 隔离验证
 
@@ -437,6 +445,12 @@ Codec 422 个单元测试、Core History Marker 22 个回归及真实 Wasm/loopb
 实际使用两次推理：Responses SSE 返回只读 `read_local_receipt` 工具调用，客户端回填新生成的合成 receipt 后，非流式请求原样回放完整交付历史，不提供 `previous_response_id`。两轮均 completed，最终回答逐字使用工具 receipt；第二轮严格关联第一轮 Generation 节点，普通 Observation 只有一次输入预览。捕获中仅有两次 upstream request，没有恢复重放。
 
 两次实际选择器均为既有 `gemini-3.8-flash-high`，内层均携带 `thinkingConfig: {"includeThoughts": true}`，没有重复强度字段。上游仍只返回真实受保护签名，没有可读 thought 文本；这不构成失败，也没有为取得正文而额外调用。两轮 prompt 合计 224、output 131、其中 reasoning 105；终态 usage 均省略缓存字段，按已核实的私有标量语义得到 cache read 0、净输入 224。临时实例与凭据文件已清理。
+
+### OpenCode 2.6.7：Google AI Ultra
+
+2026-12-26 复用[免费通道同批官方包](opencode-free-models.md)，独立两轮本地 TLS 采样。相较 2.6.4，[google-ai-plan.ts](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/plugin/provider/google-ai-plan.ts) 将 `gemini-helium` 加在 Hydrogen 前，作为首选；其余五项不变。Interactions 编解码源文件未变。[主请求](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-opencode-google-ai-ultra.json)仍为 `POST /v1beta/interactions:createPerUserQuota`，UA `opencode/2.6.7`，无 gzip 请求编码。Bun ALPN `http/1.1`，JA4 `t13d1713h1_5b57614c22b0_7f527383e249`，revision 保持 1。
+
+[多轮样本](../../backend/crates/stravia-vendor-antigravity/tests/fixtures/antigravity-opencode-google-ai-ultra.fork.json)来自内置只读工具，含 thought、两次并行函数调用及对应结果，分叉只换 `x-opencode-session-id`，项目与亲和性保持，切回恢复。旧版最小 MCP 样本另行保留。实际部署需重新导入 Wasm 并同步 Ultra 模型目录；不据合成结果判断真实权限。
 
 ### OpenCode 2.6.4：Google AI Ultra
 

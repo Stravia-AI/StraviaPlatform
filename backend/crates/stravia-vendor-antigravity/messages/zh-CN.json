@@ -17,7 +17,7 @@
   "acp_system_prompt_ack": "调用方系统提示词确认回复",
   "acp_system_prompt_ack_description": "将调用方系统提示词迁入对话开头后插入的极简英文助手确认回复（contents[1]）。留空将在保存时自动随机生成。",
   "opencode_system_prompt_prefix": "OpenCode 最小系统提示词与 MCP 工具对齐",
-  "opencode_system_prompt_prefix_description": "默认开启，按 OpenCode 2.6.4 标准对齐请求。开启后使用零内置工具的 OpenCode 最小系统提示词，将调用方系统提示词中性化并迁入对话开头，同时按 OpenCode MCP 规范（<server>_<tool>）命名调用方工具；关闭则按原样发送。",
+  "opencode_system_prompt_prefix_description": "默认开启，按 OpenCode 2.6.7 标准对齐请求。开启后使用零内置工具的 OpenCode 最小系统提示词，将调用方系统提示词中性化并迁入对话开头，同时按 OpenCode MCP 规范（<server>_<tool>）命名调用方工具；关闭则按原样发送。",
   "opencode_prompt_group": "OpenCode 系统提示词配置",
   "opencode_prompt_generator_label": "快速生成独一无二的配置",
   "opencode_prompt_generator_description": "使用已配置的平台任务模型生成独一无二的纯英文工作区目录、MCP 服务名、策略指示与确认回复；校验或生成失败时自动降级为本地随机模板。",

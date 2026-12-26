@@ -1,6 +1,6 @@
 //! Google Interactions API (`POST /v1beta/interactions:createPerUserQuota`)
-//! wire encoder, OpenCode 2.6.4 identity headers, SSE decoder, and error
-//! classifier aligned with OpenCode 2.6.4
+//! wire encoder, OpenCode 2.6.7 identity headers, SSE decoder, and error
+//! classifier aligned with OpenCode 2.6.7
 //! (`packages/ai/src/protocols/google-interactions.ts` + `google-ai-plan.ts`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,7 +83,7 @@ pub(crate) fn infer(
     decode_sse_stream(host, response, &model, tool_names.as_ref())
 }
 
-/// Exact HTTP/1.1 header order & casing captured from `opencode 2.6.4` (Bun BoringSSL):
+/// Exact HTTP/1.1 header order & casing captured from `opencode 2.6.7` (Bun BoringSSL):
 /// `Authorization`, `Content-Type`, `User-Agent`, `b3`, `traceparent`,
 /// `x-opencode-client`, `x-opencode-project`, `x-opencode-session`,
 /// `x-opencode-session-id`, `x-session-affinity`, `x-session-id`,
@@ -291,7 +291,7 @@ fn sha1_digest(message: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Exact OpenCode 2.6.4 wire body for `POST /v1beta/interactions:createPerUserQuota`.
+/// Exact OpenCode 2.6.7 wire body for `POST /v1beta/interactions:createPerUserQuota`.
 /// Field order matches `packages/ai/src/protocols/google-interactions.ts`:
 /// `model, input, stream, store, system_instruction, tools, generation_config`.
 #[derive(Debug, Serialize)]
@@ -2415,7 +2415,7 @@ mod tests {
         );
         assert_eq!(
             headers.get("User-Agent"),
-            Some(b"opencode/2.6.4".as_slice())
+            Some(b"opencode/2.6.7".as_slice())
         );
         assert_eq!(headers.get("x-opencode-client"), Some(b"cli".as_slice()));
         let session = std::str::from_utf8(headers.get("x-opencode-session").unwrap()).unwrap();
@@ -2663,6 +2663,14 @@ mod tests {
             .insert("execution_session_id".into(), json!(seed_epoch0));
         let epoch0 = derive_opencode_identity(&provider);
         assert_eq!(epoch0, legacy);
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(1));
+        let fork = derive_opencode_identity(&provider);
+        assert_ne!(fork.0, legacy.0);
+        assert_ne!(fork.1, legacy.1);
+        assert!(fork.0.starts_with("ses_"));
+        assert_eq!(fork, derive_opencode_identity(&provider));
 
         // A -> B -> A 切回（epoch == 2）：以 execution_session_id 喂回 encode_opencode_id / project_id_for_uuid。
         let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000072";
