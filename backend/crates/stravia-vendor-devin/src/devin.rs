@@ -44,11 +44,11 @@ impl PrivateState {
         self.assignments.insert(key.to_owned(), assignment.clone());
     }
 
-    /// First native step is absent; index 1 belongs to CLI title generation.
+    /// 首步省略 #15.2；下一次请求（包括工具回传）直接使用 1。
     fn advance_session(&mut self, mut shape: SessionShape) -> SessionShape {
         shape.step_index = match self.next_steps.get_mut(&shape.trajectory_id) {
             None => {
-                self.next_steps.insert(shape.trajectory_id.clone(), 2);
+                self.next_steps.insert(shape.trajectory_id.clone(), 1);
                 0
             }
             Some(next) => {
@@ -205,6 +205,20 @@ pub(crate) fn execute(
     }
 }
 
+fn session_seed(provider: &ProviderSnapshot) -> Option<&str> {
+    // 首代保留历史绑定；切回后由同一个原生映射同时轮换轨迹、步数和分配凭据。
+    if common::trajectory_epoch(provider) > 0
+        && let Some(seed) = common::execution_session_id(provider)
+    {
+        return Some(seed);
+    }
+    provider
+        .operation_metadata
+        .get("transport_affinity")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
 fn infer(
     host: &GuestHost,
     provider: ProviderSnapshot,
@@ -250,11 +264,7 @@ fn infer(
     normalize_tool_results(&mut request)?;
     request.stream.enabled = true;
 
-    let affinity = provider
-        .operation_metadata
-        .get("transport_affinity")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty());
+    let affinity = session_seed(&provider);
     // Random, request-local identities can never be resumed. Persisting their
     // counters or cascade assignments only consumes capacity for dead records.
     let state = affinity.map(|_| read_state(host)).transpose()?;
@@ -916,14 +926,46 @@ mod session_tests {
             state
                 .advance_session(session_shape(Some("other")))
                 .step_index,
-            2
+            1
         );
         assert_eq!(
             state
                 .advance_session(session_shape(Some("current")))
                 .step_index,
-            2
+            1
         );
+    }
+
+    #[test]
+    fn unary_headers_and_tool_steps_match_independent_captures() {
+        for sample in [
+            include_str!("../tests/fixtures/devin-rpc.json"),
+            include_str!("../tests/fixtures/devin-rpc.repeat.json"),
+        ] {
+            let sample: Value = serde_json::from_str(sample).unwrap();
+            for (operation, headers) in [
+                ("assign", connect_headers("placeholder", false, false)),
+                ("catalog", catalog_headers("placeholder")),
+            ] {
+                let expected = sample[operation]["headers"].as_array().unwrap();
+                // H2 伪头和最终 content-length 由宿主添加。
+                assert_eq!(expected.len(), headers.len() + 5);
+                for ((name, value), captured) in headers.iter().zip(&expected[4..]) {
+                    assert_eq!(name, captured["name"].as_str().unwrap());
+                    if name != "authorization" {
+                        assert_eq!(value, captured["value"].as_str().unwrap());
+                    }
+                }
+            }
+            let mut state = PrivateState::default();
+            let rounds = sample["tool_rounds"].as_array().unwrap();
+            assert_eq!(rounds.len(), 2);
+            assert_eq!(rounds[1]["tool_result_matches"], true);
+            for round in rounds {
+                let shape = state.advance_session(session_shape(Some("tool-round")));
+                assert_eq!(round["step_index"], shape.step_index);
+            }
+        }
     }
 
     #[test]
@@ -1002,6 +1044,45 @@ mod session_tests {
     }
 
     #[test]
+    fn execution_epochs_rotate_native_ids_and_reset_steps_on_a_b_a() {
+        let mut state = PrivateState::default();
+        let legacy = session_shape(Some("scoped-a"));
+        let mut previous = Vec::new();
+        for (epoch, affinity, seed) in [
+            (0, "scoped-a", "00000000-0000-4000-8000-000000000000"),
+            (1, "scoped-b", "00000000-0000-4000-8000-000000000001"),
+            (2, "scoped-a", "00000000-0000-4000-8000-000000000002"),
+        ] {
+            let mut provider: ProviderSnapshot = serde_json::from_value(serde_json::json!({
+                "provider_id":"devin", "channel":"devin", "base_url":"", "protocol":"devin",
+                "operation_metadata": {"transport_affinity":affinity, "trajectory_epoch":epoch,
+                                       "execution_session_id":seed}
+            }))
+            .unwrap();
+            let first = state.advance_session(session_shape(session_seed(&provider)));
+            let next = state.advance_session(session_shape(session_seed(&provider)));
+            assert_eq!(wire_step(&first), None);
+            assert_eq!(wire_step(&next), Some(1));
+            assert_eq!(first.trajectory_id, next.trajectory_id);
+            assert_eq!(first.cascade_id, next.cascade_id);
+            if epoch == 0 {
+                assert_eq!(first.trajectory_id, legacy.trajectory_id);
+                assert_eq!(first.cascade_id, legacy.cascade_id);
+            } else {
+                assert_eq!(first.trajectory_id, session_shape(Some(seed)).trajectory_id);
+                assert_eq!(first.cascade_id, session_shape(Some(seed)).cascade_id);
+            }
+            provider.operation_metadata.remove("execution_session_id");
+            assert_eq!(session_seed(&provider), Some(affinity));
+            for id in [first.trajectory_id, first.cascade_id] {
+                assert_ne!(id, seed);
+                assert!(!previous.contains(&id));
+                previous.push(id);
+            }
+        }
+    }
+
+    #[test]
     fn persisted_state_preserves_native_steps_across_restart_and_principal_boundaries() {
         let affinity = Some("principal-a/target-a/session");
         let mut state = PrivateState::default();
@@ -1012,14 +1093,14 @@ mod session_tests {
         let bytes = serde_json::to_vec(&state).unwrap();
         let mut restored: PrivateState = serde_json::from_slice(&bytes).unwrap();
         let second = restored.advance_session(session_shape(affinity));
-        assert_eq!(second.step_index, 2);
-        assert_eq!(wire_step(&second), Some(2));
+        assert_eq!(second.step_index, 1);
+        assert_eq!(wire_step(&second), Some(1));
         assert_eq!(second.cascade_id, first.cascade_id);
         let bytes = serde_json::to_vec(&restored).unwrap();
         let mut restored: PrivateState = serde_json::from_slice(&bytes).unwrap();
         let third = restored.advance_session(session_shape(affinity));
-        assert_eq!(third.step_index, 3);
-        assert_eq!(wire_step(&third), Some(3));
+        assert_eq!(third.step_index, 2);
+        assert_eq!(wire_step(&third), Some(2));
         assert_eq!(third.trajectory_id, first.trajectory_id);
         assert_eq!(
             restored
@@ -1065,20 +1146,20 @@ mod session_tests {
             );
         }
         let resumed = state.advance_session(session_shape(Some("scoped/0")));
-        assert_eq!(resumed.step_index, 2);
+        assert_eq!(resumed.step_index, 1);
         let fresh = state.advance_session(session_shape(Some("scoped/new")));
         assert_eq!(fresh.step_index, 0);
         assert_eq!(
             state
                 .advance_session(session_shape(Some("scoped/0")))
                 .step_index,
-            3
+            2
         );
         assert_eq!(
             state
                 .advance_session(session_shape(Some("scoped/new")))
                 .step_index,
-            2
+            1
         );
     }
 
@@ -1108,7 +1189,7 @@ mod session_tests {
         assert_eq!(restored.assignments[&first_key].model_uid, "active-model");
         let resumed = restored.advance_session(session_shape(Some("active-session")));
         assert_eq!(resumed.cascade_id, first.cascade_id);
-        assert_eq!(resumed.step_index, 2);
+        assert_eq!(resumed.step_index, 1);
     }
 
     #[test]

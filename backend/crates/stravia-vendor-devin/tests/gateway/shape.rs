@@ -397,7 +397,7 @@ async fn devin_real_wasm_inference_matches_interactive_tls_and_http() -> anyhow:
         .await?;
     let key = route_key(&gateway, &provider.id, ROUTER, "devin-wire").await?;
     // Push the serialized GetChatMessageRequest past the 8192-byte Connect gzip
-    // threshold to verify the exact interactive 3000.15.14 compressed envelope
+    // threshold to verify the exact interactive 3000.18.13 compressed envelope
     // and `connect-content-encoding: gzip` header order.
     let prompt = format!("reply wire accepted\n{}", "padding ".repeat(1100));
     let response = with_real_time_limit(
@@ -500,8 +500,7 @@ async fn devin_real_wasm_inference_matches_interactive_tls_and_http() -> anyhow:
     let fields = wire_fields(&decompressed)?;
     let metadata = wire_fields(field(&fields, 1)?)?;
     let expected: Value = serde_json::from_str(fixture)?;
-    // The transport fixture predates the current ClientMetadata version.
-    for number in [1, 4, 5, 12, 28] {
+    for number in [1, 2, 4, 5, 7, 12, 28] {
         assert_eq!(
             std::str::from_utf8(field(&metadata, number)?)?,
             expected["body_pattern"]["client_metadata"][format!("field_{number}")]
@@ -519,8 +518,8 @@ async fn devin_real_wasm_inference_matches_interactive_tls_and_http() -> anyhow:
     let assign_meta = wire_fields(field(&assigned, 1)?)?;
     assert_eq!(field(&assign_meta, 1)?, b"devin-cli");
     for number in [2, 7] {
-        assert_eq!(field(&assign_meta, number)?, b"3000.17.16");
-        assert_eq!(field(&metadata, number)?, b"3000.17.16");
+        assert_eq!(field(&assign_meta, number)?, b"3000.18.13");
+        assert_eq!(field(&metadata, number)?, field(&assign_meta, number)?);
     }
     assert_eq!(field(&assigned, 2)?, ROUTER.as_bytes());
     assert_eq!(field(&fields, 16)?, field(&assigned, 3)?);

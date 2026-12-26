@@ -1,0 +1,519 @@
+{
+  "client_version": "3000.18.13 (ff4183aacc5a)",
+  "scope": "Independent loopback runs: manual auth, interactive router, read tool and branch. ID groups are local to each run.",
+  "exchange": {
+    "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
+    "headers": [
+      {
+        "name": ":method",
+        "value": "POST"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":path",
+        "value": "/exa.seat_management_pb.SeatManagementService/ExchangeDevinCLIPKCECode"
+      },
+      {
+        "name": "content-type",
+        "value": "application/proto"
+      },
+      {
+        "name": "connect-protocol-version",
+        "value": "1"
+      },
+      {
+        "name": "accept",
+        "value": "*/*"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "top_level_field_numbers": [
+      1,
+      2
+    ],
+    "client_metadata": {}
+  },
+  "status": {
+    "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
+    "headers": [
+      {
+        "name": ":method",
+        "value": "POST"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":path",
+        "value": "/exa.seat_management_pb.SeatManagementService/GetUserStatus"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "content-type",
+        "value": "application/proto"
+      },
+      {
+        "name": "connect-protocol-version",
+        "value": "1"
+      },
+      {
+        "name": "accept",
+        "value": "*/*"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "top_level_field_numbers": [
+      1
+    ],
+    "client_metadata": {
+      "field_1": "chisel",
+      "field_2": "3000.18.13",
+      "field_4": "en",
+      "field_5": "linux",
+      "field_7": "3000.18.13",
+      "field_12": "chisel",
+      "field_31_hex_length": 376
+    }
+  },
+  "catalog": {
+    "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
+    "headers": [
+      {
+        "name": ":method",
+        "value": "POST"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":path",
+        "value": "/exa.api_server_pb.ApiServerService/GetCliModelConfigs"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "content-type",
+        "value": "application/proto"
+      },
+      {
+        "name": "connect-protocol-version",
+        "value": "1"
+      },
+      {
+        "name": "accept",
+        "value": "*/*"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "top_level_field_numbers": [
+      1
+    ],
+    "client_metadata": {
+      "field_1": "devin-cli",
+      "field_2": "3000.18.13",
+      "field_4": "en",
+      "field_5": "linux",
+      "field_7": "3000.18.13",
+      "field_12": "chisel",
+      "field_28": "chisel",
+      "field_30": [
+        3,
+        4,
+        6,
+        7,
+        8
+      ],
+      "field_31_hex_length": 376
+    }
+  },
+  "assign": {
+    "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
+    "headers": [
+      {
+        "name": ":method",
+        "value": "POST"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":path",
+        "value": "/exa.api_server_pb.ApiServerService/AssignModel"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "content-type",
+        "value": "application/proto"
+      },
+      {
+        "name": "connect-protocol-version",
+        "value": "1"
+      },
+      {
+        "name": "accept",
+        "value": "*/*"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "top_level_field_numbers": [
+      1,
+      2,
+      3
+    ],
+    "client_metadata": {
+      "field_1": "devin-cli",
+      "field_2": "3000.18.13",
+      "field_4": "en",
+      "field_5": "linux",
+      "field_7": "3000.18.13",
+      "field_12": "chisel",
+      "field_28": "chisel",
+      "field_31_hex_length": 376
+    }
+  },
+  "assign_followup": {
+    "ja4": "t13d1011h2_61a7ad8aa9b6_f9531d972513",
+    "headers": [
+      {
+        "name": ":method",
+        "value": "POST"
+      },
+      {
+        "name": ":scheme",
+        "value": "https"
+      },
+      {
+        "name": ":authority",
+        "value": "<redacted>"
+      },
+      {
+        "name": ":path",
+        "value": "/exa.api_server_pb.ApiServerService/AssignModel"
+      },
+      {
+        "name": "authorization",
+        "value": "<redacted>"
+      },
+      {
+        "name": "content-type",
+        "value": "application/proto"
+      },
+      {
+        "name": "connect-protocol-version",
+        "value": "1"
+      },
+      {
+        "name": "accept",
+        "value": "*/*"
+      },
+      {
+        "name": "accept-encoding",
+        "value": "gzip"
+      },
+      {
+        "name": "content-length",
+        "value": "<redacted>"
+      }
+    ],
+    "top_level_field_numbers": [
+      1,
+      2,
+      3,
+      5
+    ],
+    "client_metadata": {
+      "field_1": "devin-cli",
+      "field_2": "3000.18.13",
+      "field_4": "en",
+      "field_5": "linux",
+      "field_7": "3000.18.13",
+      "field_12": "chisel",
+      "field_28": "chisel",
+      "field_31_hex_length": 376
+    }
+  },
+  "assigned_chat_fields": [
+    1,
+    2,
+    3,
+    3,
+    3,
+    7,
+    8,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    10,
+    15,
+    16,
+    20,
+    21,
+    22,
+    26,
+    28
+  ],
+  "tool_rounds": [
+    {
+      "trajectory_group": 0,
+      "cascade_group": 1,
+      "step_index": 0,
+      "tool_result_matches": false,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ]
+    },
+    {
+      "trajectory_group": 0,
+      "cascade_group": 1,
+      "step_index": 1,
+      "tool_result_matches": true,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          6,
+          11,
+          22
+        ],
+        [
+          1,
+          2,
+          3,
+          7,
+          8
+        ]
+      ]
+    }
+  ],
+  "branch": {
+    "initial": {
+      "trajectory_group": 0,
+      "cascade_group": 1,
+      "step_index": 0,
+      "tool_result_matches": false,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ]
+    },
+    "fork_1": {
+      "trajectory_group": 0,
+      "cascade_group": 1,
+      "step_index": 1,
+      "tool_result_matches": false,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          22
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ]
+      ]
+    },
+    "revert_1": {
+      "trajectory_group": 2,
+      "cascade_group": 3,
+      "step_index": 0,
+      "tool_result_matches": false,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ],
+        [
+          1,
+          2,
+          3
+        ]
+      ]
+    },
+    "continue": {
+      "trajectory_group": 4,
+      "cascade_group": 5,
+      "step_index": 0,
+      "tool_result_matches": false,
+      "message_fields": [
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3
+        ],
+        [
+          1,
+          2,
+          3,
+          22
+        ],
+        [
+          1,
+          2,
+          3,
+          8
+        ]
+      ]
+    }
+  }
+}

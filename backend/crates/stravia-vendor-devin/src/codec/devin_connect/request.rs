@@ -95,12 +95,10 @@ use stravia_protocol_contract::protocol::ir::instructions::{
 /// Connect-RPC method path on the Devin api-server host.
 pub const GET_CHAT_MESSAGE_PATH: &str = "/exa.api_server_pb.ApiServerService/GetChatMessage";
 
-/// ClientMetadata identity differs by operation in the 3000.15.14 captures:
-/// GetChatMessage, GetCliModelConfigs, and AssignModel use `devin-cli` at #1,
-/// while GetUserStatus uses `chisel`; all use `chisel` at #12 and #28.
+/// 3000.18.13 的 chisel 状态查询省略 #28；交互式 devin-cli 请求保留它。
 const CLIENT_NAME: &str = "chisel";
 const INTERACTIVE_CLIENT_NAME: &str = "devin-cli";
-const CLIENT_VERSION: &str = "3000.17.16";
+const CLIENT_VERSION: &str = "3000.18.13";
 const CLIENT_LANGUAGE: &str = "en";
 
 /// ClientMetadata #5 platform identity.
@@ -145,7 +143,7 @@ const TOOLS_FALLBACK_SYSTEM: &str =
 /// Per-session wire shape for the current CLI protocol generation
 /// (3000.10.x captures): `#15.1` trajectory id and `#16` cascade id are
 /// stable per conversation, `#15.2` step_index increments once per
-/// GetChatMessage call (absent at 0; the CLI's title-gen call consumes 1).
+/// GetChatMessage call (absent at 0, including after a trajectory reset).
 /// Both ids derive from the scoped transport identity — AssignModel binds
 /// its jwt to the cascade id, so it must be computable before the chat
 /// request exists.
@@ -156,7 +154,7 @@ pub struct SessionShape {
     pub step_index: u64,
 }
 
-/// Only host-scoped Principal+Target transport affinity may reuse a session.
+/// Only a host-scoped transport affinity or execution seed may reuse a session.
 /// Raw request session/cache/correlation ids and prompt contents are not
 /// identities. Without scoped affinity each request receives fresh native ids.
 /// Persisted production state, not this pure identity function, owns steps.
@@ -255,7 +253,13 @@ pub(crate) fn encode_prepared_request(
     write_message_field(
         &mut out,
         1,
-        &client_metadata(session_token, false, platform, "devin-cli", fingerprint),
+        &client_metadata(
+            session_token,
+            false,
+            platform,
+            INTERACTIVE_CLIENT_NAME,
+            fingerprint,
+        ),
     );
     write_string_field(&mut out, 2, &system_prompt);
     for message in &chat_messages {
@@ -664,9 +668,7 @@ fn decode_model_cost(config: &[ProtoField<'_>]) -> Option<DevinModelCost> {
     (cost != DevinModelCost::default()).then_some(cost)
 }
 
-/// ClientMetadata field set: the 3000.15.14 interactive GetChatMessage,
-/// AssignModel, and GetUserStatus captures contain {1,2,3,4,5,7,12,28,31};
-/// GetCliModelConfigs adds #30 (`displays`). Other fields are omitted.
+/// GetCliModelConfigs adds #30 (`displays`) to interactive metadata.
 fn client_metadata(
     session_token: &str,
     displays: bool,
@@ -682,7 +684,9 @@ fn client_metadata(
     write_string_field(&mut out, 5, platform.as_wire());
     write_string_field(&mut out, 7, CLIENT_VERSION);
     write_string_field(&mut out, 12, CLIENT_NAME);
-    write_string_field(&mut out, 28, CLIENT_NAME);
+    if client_name == INTERACTIVE_CLIENT_NAME {
+        write_string_field(&mut out, 28, CLIENT_NAME);
+    }
     if displays {
         write_message_field(&mut out, 30, &[3, 4, 6, 7, 8]);
     }
@@ -2023,6 +2027,51 @@ mod tests {
             .filter(|field| field.number == 3)
             .map(|field| parse_fields(field.bytes).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn foreign_encrypted_reasoning_is_stripped_before_devin_tool_replay() {
+        let replay = ThinkingReplay {
+            signature: "foreign-signature".into(),
+            signature_type: "sealed".into(),
+            ..Default::default()
+        };
+        let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
+            .adapter(&stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+            .unwrap()
+            .decode_request(serde_json::json!({"model":"swe-2","input":[
+                {"role":"user","content":"Inspect the fixture."},
+                {"type":"reasoning","summary":[],"encrypted_content":replay.encode(),
+                 "content":[{"type":"reasoning_text","text":"Read it."}]},
+                {"type":"function_call","call_id":"call-a","name":"read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call-a","output":"fixture"}
+            ]}))
+            .unwrap();
+        // 签发域由宿主判定。对同一份历史分别走宿主的剥离与保留路径。
+        for same_issuer in [false, true] {
+            let mut outbound = request.clone();
+            stravia_protocol_codec::transform::prepare_thinking_replay_with_removals(
+                &mut outbound,
+                |_, _| same_issuer,
+                |_| {},
+            );
+            let fields = top_level(&outbound);
+            let assistant = sub_message(&fields, 3, 1);
+            assert!(
+                assistant
+                    .iter()
+                    .any(|f| f.number == 11 && f.bytes == b"Read it.")
+            );
+            for number in [12, 18] {
+                assert_eq!(assistant.iter().any(|f| f.number == number), same_issuer);
+            }
+            assert_eq!(sub_message(&assistant, 6, 0)[0].bytes, b"call-a");
+            assert!(
+                sub_message(&fields, 3, 2)
+                    .iter()
+                    .any(|f| f.number == 7 && f.bytes == b"call-a")
+            );
+        }
     }
 
     #[test]
@@ -3486,6 +3535,14 @@ mod tests {
                 .iter()
                 .any(|field| field.number == 1 && field.bytes == b"chisel")
         );
+        assert!(metadata_fields.iter().all(|field| field.number != 28));
+        for number in [2, 7] {
+            assert!(
+                metadata_fields
+                    .iter()
+                    .any(|field| field.number == number && field.bytes == b"3000.18.13")
+            );
+        }
         let platform = metadata_fields
             .into_iter()
             .find(|field| field.number == 5)
