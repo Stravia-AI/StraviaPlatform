@@ -705,6 +705,11 @@ fn tool_result_payload_kind_controls_chat_text_projection() {
                 {"type": "unknown", "raw": {"private": "discard"}}
             ]),
             Some(ToolResultContentKind::ContentBlocks),
+            Some(String::new()),
+        ),
+        (
+            serde_json::json!([{"type":"unknown","raw":{"private":"discard"}}]),
+            Some(ToolResultContentKind::ContentBlocks),
             None,
         ),
         (
@@ -757,11 +762,19 @@ fn tool_result_payload_kind_controls_chat_text_projection() {
             .iter()
             .filter(|message| message["role"] == "tool")
             .collect();
+        assert!(!body.to_string().contains("discard"));
         if let Some(expected) = expected {
+            if expected.is_empty() {
+                assert_eq!(
+                    body["messages"][2]["content"][0]["image_url"]["url"],
+                    "https://example.invalid/image"
+                );
+            }
             assert_eq!(results.len(), 1);
             assert_eq!(results[0]["tool_call_id"], "call_lookup");
             assert_eq!(results[0]["content"], expected);
         } else {
+            assert!(body["messages"].as_array().unwrap().is_empty());
             assert!(
                 results.is_empty(),
                 "unsupported tool results must not become JSON text"
@@ -997,21 +1010,18 @@ fn tool_result_uses_first_block_hint_and_keeps_result_order() {
                     },
                     ContentBlock::ToolResult {
                         tool_use_id: "second".into(),
-                        content: Value::String("ignored second block".into()),
+                        content: Value::String("prefix: ".into()),
                         content_kind: None,
                         is_error: None,
+                        cache_control: None,
+                    },
+                    ContentBlock::Text {
+                        text: Arc::clone(&shared),
                         cache_control: None,
                     },
                 ]),
                 tool_calls: None,
                 tool_call_id: None,
-                meta: None,
-            },
-            AiItem {
-                role: Role::Tool,
-                content: MessageContent::Text(Arc::clone(&shared)),
-                tool_calls: None,
-                tool_call_id: Some("second".into()),
                 meta: None,
             },
         ],
@@ -1027,7 +1037,7 @@ fn tool_result_uses_first_block_hint_and_keeps_result_order() {
     assert_eq!(results[0]["tool_call_id"], "first");
     assert_eq!(results[0]["content"], "first result");
     assert_eq!(results[1]["tool_call_id"], "second");
-    assert_eq!(results[1]["content"], shared.as_str());
+    assert_eq!(results[1]["content"], "prefix: first result");
     assert_eq!(shared.as_str(), "first result");
 }
 

@@ -308,7 +308,7 @@ fn protocol_error_with_retryable(
         "allowance_suspended" | "api_key_spend_limit_reached" | "user_spend_limit_reached"
     ) {
         "insufficient_quota"
-    } else if code == "unsupported_feature" {
+    } else if matches!(code, "unsupported_feature" | "input_modality_unsupported") {
         "invalid_request"
     } else {
         code
@@ -364,6 +364,7 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
             "sealed_agent_message_unsupported" => Some("sealed_agent_message_unsupported"),
             "invalid_request" => Some("invalid_request"),
             "invalid_skip_injection" => Some("invalid_skip_injection"),
+            "input_modality_unsupported" => Some("input_modality_unsupported"),
             "native_image_generation_unsupported" => Some("native_image_generation_unsupported"),
             "unsupported_feature" => Some("unsupported_feature"),
             "previous_response_not_found" => Some("previous_response_not_found"),

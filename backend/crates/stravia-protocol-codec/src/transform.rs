@@ -1235,6 +1235,11 @@ fn prune_item(
                         text: std::mem::take(data).into(), cache_control: None,
                     };
                 }
+                if !output && target == Protocol::OpenAICompatible
+                    && item.role == stravia_runtime_contract::protocol::ir::Role::Tool
+                {
+                    return tools_supported && crate::codec::openai::compatible::encoder::tool_block_supported(block);
+                }
                 let keep = !(target == Protocol::BedrockConverse
                     && item.role != stravia_runtime_contract::protocol::ir::Role::User
                     && matches!(block, ContentBlock::Document { .. } | ContentBlock::File { .. }))
@@ -1400,16 +1405,9 @@ fn item_block_representable(
         return true;
     }
     let keep = match block {
-        ContentBlock::ToolResult {
-            content,
-            content_kind,
-            ..
-        } if target == Protocol::OpenAICompatible => {
+        ContentBlock::ToolResult { .. } if target == Protocol::OpenAICompatible => {
             tools_supported
-                && crate::codec::openai::compatible::encoder::tool_result_content_is_supported(
-                    content,
-                    *content_kind,
-                )
+                && crate::codec::openai::compatible::encoder::tool_block_supported(block)
         }
         ContentBlock::ToolResult {
             content,

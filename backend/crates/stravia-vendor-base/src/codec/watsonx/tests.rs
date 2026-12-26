@@ -65,6 +65,37 @@ fn encodes_watsonx_model_id_and_uses_a_distinct_stream_route() {
 }
 
 #[test]
+fn watsonx_keeps_tool_text_and_following_image_separate() {
+    use stravia_protocol_contract::protocol::ir::{ContentBlock, MediaSource, ToolCall};
+    let url = "https://example.invalid/image";
+    let request = AiRequest::new(
+        "model",
+        vec![
+            AiItem::function_call(ToolCall::json("c", "read", "{}")),
+            AiItem {
+                role: Role::Tool,
+                tool_call_id: Some("c".into()),
+                content: MessageContent::Blocks(vec![ContentBlock::Image {
+                    source: MediaSource::Url(url.into()),
+                    detail: None,
+                    cache_control: None,
+                }]),
+                tool_calls: None,
+                meta: None,
+            },
+        ],
+    );
+    let (body, _) = WatsonxTextChatV1.encode_request(request).unwrap();
+    assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "c");
+    assert_eq!(
+        body["messages"][1],
+        serde_json::json!({"role":"tool","tool_call_id":"c","content":""})
+    );
+    assert_eq!(body["messages"][2]["role"], "user");
+    assert_eq!(body["messages"][2]["content"][0]["image_url"]["url"], url);
+}
+
+#[test]
 fn watsonx_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
     use stravia_protocol_contract::protocol::ir::{AiItemMetadata, ToolCall};
 

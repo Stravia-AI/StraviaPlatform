@@ -44,7 +44,7 @@ Core 装配宿主与管理接口；双方共享 canonical 类型，不通过 JSO
 3. 两条路径都不可用时，发送上游前返回能力或输入错误；一次 Run 选定路径后，失败不自动切换语义。
 
 bridge 移除发往 non-vision parent 的原始图片 bytes/URL，在原位置保留 `Image N: [stravia://artifacts/<id>]` 并注入由平台拥有的说明。
-`N` 按完整历史中的图像块位置编号；相同 Artifact 的不同出现位置仍各自编号。
+`N` 按完整历史中的图像块位置编号；相同 Artifact 的不同出现位置仍各自编号。工具结果中的图片与用户图片遵循相同的路由和编号规则，包括 `ToolResult` 的原生内容块数组；业务 JSON 数组不作为媒体解析。
 父模型用这些引用调用 StraviaRead。
 
 恢复媒体结果要求关联的 Assistant `StraviaRead` ToolCall 与成功 ToolResult 均可信且匹配；

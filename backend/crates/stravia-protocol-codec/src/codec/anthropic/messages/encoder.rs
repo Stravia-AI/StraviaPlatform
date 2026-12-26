@@ -1450,6 +1450,14 @@ fn anthropic_tool_result_content(content: Value, kind: Option<ToolResultContentK
                         )
                     )
                 })
+                .map(|mut part| {
+                    if let Some(cache) = part.get_mut("cache_control")
+                        && let Ok(cc) = serde_json::from_value::<CacheControl>(cache.clone())
+                    {
+                        *cache = encode_anthropic_cache_control(cc);
+                    }
+                    part
+                })
                 .collect(),
         )
     } else {

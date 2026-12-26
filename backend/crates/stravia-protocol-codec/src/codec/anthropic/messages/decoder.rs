@@ -637,7 +637,19 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
                 ..
             } => {
                 flush_user_blocks(&mut messages, std::mem::take(&mut user_blocks));
-                let content = content.unwrap_or_else(|| Value::String(String::new()));
+                let mut content = content.unwrap_or_else(|| Value::String(String::new()));
+                // 原生结果数组在媒体入库时按 ContentBlock 读取，嵌套断点也须使用 IR 格式。
+                if let Value::Array(parts) = &mut content {
+                    for part in parts {
+                        if matches!(part["type"].as_str(), Some("text" | "image"))
+                            && let Some(cache) =
+                                part.get_mut("cache_control").filter(|cc| !cc.is_null())
+                        {
+                            let wire = serde_json::from_value::<WireCacheControl>(cache.take())?;
+                            *cache = serde_json::to_value(map_cache_control(&wire))?;
+                        }
+                    }
+                }
                 let content_kind = if content.is_array() {
                     "content_blocks"
                 } else {

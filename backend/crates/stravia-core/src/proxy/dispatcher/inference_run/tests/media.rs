@@ -1065,6 +1065,160 @@ async fn mixed_media_route_prefers_eligible_native_then_bridges_after_output_dri
     assert_eq!(no_tools_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn tool_images_follow_native_rejection_and_bridge_routing() {
+    use serde_json::{Value, json};
+    let data_dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let key = gateway
+        .admin()
+        .create_api_key(crate::db::models::CreateApiKey {
+            name: "tool image caller".into(),
+            transparent_injection_enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (url, calls, requests) =
+        serve_openai_sequence_with_requests(vec![openai_response("ok"); 4]).await;
+    for (model, inputs) in [
+        ("native", json!(["text", "image"])),
+        ("parent", json!(["text"])),
+    ] {
+        let provider = create_test_provider_with_model(
+            &gateway,
+            model,
+            url.clone(),
+            model,
+            json!({
+                "id": model, "tool_call": true, "modalities":{"input":inputs,"output":["text"]}
+            }),
+        )
+        .await;
+        gateway
+            .admin()
+            .create_model(CreateRoute {
+                purpose: crate::db::models::RoutePurpose::Inference,
+                model_id: model.into(),
+                display_name: None,
+                balance: None,
+                targets: vec![CreateTarget {
+                    provider_id: provider.id,
+                    worker_id: None,
+                    worker_engine_id: None,
+                    model: model.into(),
+                    enabled: true,
+                    priority: None,
+                    first_token_timeout_ms: None,
+                    target_retry_budget: None,
+                    target_cooldown_ms: None,
+                    max_queue_wait_ms: None,
+                    config_mode: None,
+                    thinking_level_map: Vec::new(),
+                }],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .unwrap();
+    }
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let inline = format!("data:image/png;base64,{png}");
+    for (model, bridge) in [("native", false), ("parent", false), ("parent", true)] {
+        if bridge {
+            enable_media_reader(&gateway, url.clone()).await;
+        }
+        for (path, body) in [
+            (
+                "/v1/responses",
+                json!({"model":model,"input":[
+                    {"role":"user","content":"inspect"},
+                    {"type":"function_call","call_id":"call_image","name":"view_image","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_image","output":[{"type":"input_image","image_url":inline}]}
+                ]}),
+            ),
+            (
+                "/v1/messages",
+                json!({"model":model,"max_tokens":128,"messages":[
+                    {"role":"user","content":"inspect"},
+                    {"role":"assistant","content":[{"type":"tool_use","id":"call_image","name":"view_image","input":{}}]},
+                    {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_image","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":png}}]}]}
+                ]}),
+            ),
+        ] {
+            let request = Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+                .header("anthropic-version", "2023-06-01")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let before = calls.load(Ordering::SeqCst);
+            let response = crate::proxy::server::create_router(gateway.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            if model == "parent" && !bridge {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    error["error"]["code"], "input_modality_unsupported",
+                    "{path}"
+                );
+                if path == "/v1/responses" {
+                    assert_eq!(error["error"]["type"], "invalid_request");
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), before);
+                continue;
+            }
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{model} {path}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+            let upstream: Value = serde_json::from_str(
+                requests
+                    .lock()
+                    .last()
+                    .unwrap()
+                    .split_once("\r\n\r\n")
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            let messages = upstream["messages"].as_array().unwrap();
+            let i = messages
+                .iter()
+                .position(|m| m["role"] == "tool")
+                .expect("paired tool result");
+            assert_eq!(messages[i - 1]["tool_calls"][0]["id"], "call_image");
+            assert_eq!(messages[i]["tool_call_id"], "call_image");
+            if bridge {
+                assert!(
+                    messages[i]["content"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Image 1: [stravia://artifacts/")
+                );
+                assert!(!upstream.to_string().contains(png));
+                assert!(!upstream.to_string().contains("image_url"));
+            } else {
+                assert_eq!(messages[i]["content"], "");
+                assert_eq!(messages[i + 1]["role"], "user");
+                assert_eq!(messages[i + 1]["content"][0]["image_url"]["url"], inline);
+            }
+        }
+    }
+}
+
 fn attachment_request(model: &str, data: &str) -> AiRequest {
     AiRequest::new(
         model,

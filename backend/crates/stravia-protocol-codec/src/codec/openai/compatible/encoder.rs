@@ -1,11 +1,13 @@
 use anyhow::Result;
 use http::header::HeaderMap;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::ToolCall;
+use stravia_runtime_contract::protocol::ir::ToolResultContentKind;
 use stravia_runtime_contract::protocol::ir::request::AiItem;
 use stravia_runtime_contract::protocol::ir::request::ContentBlock;
 use stravia_runtime_contract::protocol::ir::request::MediaSource;
@@ -27,34 +29,37 @@ impl OpenAIEncoder {
         let mut messages: Vec<Value> = Vec::with_capacity(normalized_messages.len());
         let mut previous_group = None;
         let mut omitted_fields = Vec::new();
+        let mut tool_images = Vec::new();
         for mut item in normalized_messages {
+            if item.role != Role::Tool {
+                flush_tool_images(&mut messages, &mut tool_images);
+            }
             let group = item.meta.as_mut().and_then(|meta| {
                 meta.remove_extension(RESPONSE_HISTORY_GROUP_META)
                     .expect("response grouping is internal metadata")
             });
-            if let Some(mut message) = encode_message(item)? {
-                if group.is_some() {
-                    // Chat has no item-level phase; it remains on the source IR.
-                    message
-                        .as_object_mut()
-                        .expect("encoded message")
-                        .remove("phase");
-                }
-                let same_response_group = group.is_some() && group == previous_group;
-                if let Some(previous) = messages.last_mut()
-                    && previous.get("role").and_then(Value::as_str) == Some("assistant")
-                    && message.get("role").and_then(Value::as_str) == Some("assistant")
-                    && (same_response_group
-                        || (has_tool_calls(previous) && has_tool_calls(&message)))
-                {
-                    merge_response_assistant(previous, message, &mut omitted_fields);
-                } else {
-                    omitted_fields.clear();
-                    messages.push(message);
-                }
+            let mut message = encode_message(item, &mut tool_images);
+            if group.is_some() {
+                // Chat has no item-level phase; it remains on the source IR.
+                message
+                    .as_object_mut()
+                    .expect("encoded message")
+                    .remove("phase");
+            }
+            let same_response_group = group.is_some() && group == previous_group;
+            if let Some(previous) = messages.last_mut()
+                && previous.get("role").and_then(Value::as_str) == Some("assistant")
+                && message.get("role").and_then(Value::as_str) == Some("assistant")
+                && (same_response_group || (has_tool_calls(previous) && has_tool_calls(&message)))
+            {
+                merge_response_assistant(previous, message, &mut omitted_fields);
+            } else {
+                omitted_fields.clear();
+                messages.push(message);
             }
             previous_group = group;
         }
+        flush_tool_images(&mut messages, &mut tool_images);
 
         let mut body = object([
             ("model", Value::String(req.model)),
@@ -352,6 +357,7 @@ fn normalize_messages_for_openai(
     system: Option<String>,
     tools: Option<&[ToolSpec]>,
 ) -> Vec<AiItem> {
+    let messages = project_tool_results(messages);
     let supplied_tool_ids = collect_supplied_tool_ids(&messages);
     let preprocessed = remap_duplicate_tool_call_ids(messages, system, &supplied_tool_ids);
     let mut unavailable_tool_ids = collect_supplied_tool_ids(&preprocessed);
@@ -369,7 +375,11 @@ fn normalize_messages_for_openai(
         .map(|d| d.name.clone())
         .unwrap_or_else(|| "tool".to_string());
 
+    let mut batch_start = 0;
     for mut msg in preprocessed {
+        if msg.role != Role::Tool {
+            batch_start = out.len();
+        }
         if msg.role == Role::Assistant {
             promote_reasoning_meta(&mut msg);
             if let Some(tool_calls) = &mut msg.tool_calls {
@@ -396,12 +406,7 @@ fn normalize_messages_for_openai(
             continue;
         }
 
-        let hinted_id = tool_message_hint(&msg);
-        let mut resolved_id = msg
-            .tool_call_id
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| hinted_id.clone().filter(|v| !v.trim().is_empty()));
+        let mut resolved_id = msg.tool_call_id.take().filter(|v| !v.trim().is_empty());
 
         if let Some(id) = resolved_id.as_ref()
             && !consumed_tool_result_ids.contains(id)
@@ -428,17 +433,17 @@ fn normalize_messages_for_openai(
         // preceding message. Moving calls here serializes parallel batches and
         // can move their reasoning past an already-observed result.
         if !seen_tool_call_ids.contains(&final_id) {
-            out.push(AiItem {
-                role: Role::Assistant,
-                content: MessageContent::Text(String::new().into()),
-                tool_calls: Some(vec![ToolCall::json(
-                    final_id.clone(),
-                    fallback_tool_name.clone(),
-                    "{}",
-                )]),
-                tool_call_id: None,
-                meta: None,
-            });
+            // 缺少调用历史时也不能让补出的 assistant 打断同批结果。
+            let call = ToolCall::json(final_id.clone(), fallback_tool_name.clone(), "{}");
+            if let Some(previous) = out.get_mut(batch_start)
+                && previous.role == Role::Assistant
+                && let Some(calls) = previous.tool_calls.as_mut()
+            {
+                calls.push(call);
+            } else {
+                batch_start = out.len();
+                out.push(AiItem::function_call(call));
+            }
             seen_tool_call_ids.insert(final_id.clone());
         }
 
@@ -501,7 +506,11 @@ fn prune_orphan_assistant_tool_calls(mut messages: Vec<AiItem>) -> Vec<AiItem> {
                 msg.tool_calls = None;
                 // Remove a shell created by orphan cleanup, not an originally
                 // empty assistant message supplied by the caller.
-                if msg.meta.is_none()
+                if msg
+                    .meta
+                    .as_ref()
+                    .and_then(|meta| meta.object_extensions())
+                    .is_none_or(|fields| fields.keys().all(|key| key.starts_with("__")))
                     && matches!(&msg.content, MessageContent::Text(text) if text.is_empty())
                 {
                     return false;
@@ -691,19 +700,17 @@ fn promote_reasoning_meta(message: &mut AiItem) {
         .expect("reasoning content is not reserved");
 }
 
-fn tool_message_hint(msg: &AiItem) -> Option<stravia_runtime_contract::protocol::ir::ToolCallId> {
-    let MessageContent::Blocks(blocks) = &msg.content else {
-        return None;
-    };
-    for block in blocks {
-        if let ContentBlock::ToolResult { tool_use_id, .. } = block {
-            return (!tool_use_id.trim().is_empty()).then(|| tool_use_id.clone());
-        }
+// 图片只在目标 wire 上借用独立 user 消息，不合并真实用户输入或其缓存边界。
+fn flush_tool_images(messages: &mut Vec<Value>, images: &mut Vec<Value>) {
+    if !images.is_empty() {
+        messages.push(object([
+            ("role", "user".into()),
+            ("content", Value::Array(std::mem::take(images))),
+        ]));
     }
-    None
 }
 
-fn encode_message(msg: AiItem) -> Result<Option<Value>> {
+fn encode_message(msg: AiItem, tool_images: &mut Vec<Value>) -> Value {
     let role = match msg.role {
         Role::System => "system",
         Role::Developer => "developer",
@@ -716,22 +723,26 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
     let map = obj.as_object_mut().unwrap();
 
     if msg.role == Role::Tool {
-        let (tool_content, hinted_tool_call_id) = tool_message_payload(msg.content);
-        let Some(tool_content) = tool_content else {
-            return Ok(None);
+        let id = msg.tool_call_id.expect("normalized tool call id");
+        map.insert("tool_call_id".into(), Value::String(id.into_string()));
+        let text = match msg.content {
+            MessageContent::Text(text) => Arc::unwrap_or_clone(text),
+            MessageContent::Blocks(blocks) => {
+                let mut text = String::new();
+                for block in blocks {
+                    match block {
+                        ContentBlock::Text { text: part, .. } => text.push_str(&part),
+                        ContentBlock::Image { .. } => {
+                            tool_images.push(encode_content_block_for_openai(block))
+                        }
+                        _ => unreachable!("projected tool content"),
+                    }
+                }
+                text
+            }
         };
-        map.insert("content".into(), Value::String(tool_content));
-        let resolved_tool_call_id = msg
-            .tool_call_id
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| hinted_tool_call_id.filter(|v| !v.trim().is_empty()));
-        if let Some(tool_call_id) = resolved_tool_call_id {
-            map.insert(
-                "tool_call_id".into(),
-                Value::String(tool_call_id.into_string()),
-            );
-        }
-        return Ok(Some(obj));
+        map.insert("content".into(), Value::String(text));
+        return obj;
     }
 
     match msg.content {
@@ -853,7 +864,7 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
         map.insert("content".into(), Value::String(String::new()));
     }
 
-    Ok(Some(obj))
+    obj
 }
 
 fn encode_content_block_for_openai(b: ContentBlock) -> Value {
@@ -1005,91 +1016,107 @@ fn media_source_to_url(source: MediaSource) -> String {
     }
 }
 
-pub(crate) fn tool_result_content_is_supported(
-    content: &Value,
-    kind: Option<stravia_runtime_contract::protocol::ir::ToolResultContentKind>,
-) -> bool {
-    if content.is_string()
-        || kind
-            != Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks)
-    {
-        return true;
-    }
-    content.as_array().is_some_and(|blocks| {
-        blocks
-            .iter()
-            .any(|block| block["type"].as_str() == Some("text") && block["text"].is_string())
-    })
+fn tool_part_supported(block: &ContentBlock) -> bool {
+    matches!(
+        block,
+        ContentBlock::Text { .. }
+            | ContentBlock::Image {
+                source: MediaSource::Base64 { .. } | MediaSource::Url(_),
+                ..
+            }
+    )
 }
 
-fn tool_message_payload(
-    content: MessageContent,
-) -> (
-    Option<String>,
-    Option<stravia_runtime_contract::protocol::ir::ToolCallId>,
-) {
-    match content {
-        MessageContent::Text(t) => (Some(Arc::unwrap_or_clone(t)), None),
-        MessageContent::Blocks(blocks) => {
-            if !blocks
+pub(crate) fn tool_block_supported(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::ToolResult {
+            content,
+            content_kind,
+            ..
+        } => tool_result_parts(content, *content_kind).next().is_some(),
+        _ => tool_part_supported(block),
+    }
+}
+
+fn tool_result_parts(
+    content: &Value,
+    kind: Option<ToolResultContentKind>,
+) -> impl Iterator<Item = ContentBlock> + '_ {
+    let mut parts = &[][..];
+    let text = match content {
+        Value::String(s) => Some(s.clone()),
+        _ if kind == Some(ToolResultContentKind::ContentBlocks) => {
+            if let Some(array) = content.as_array() {
+                parts = array.as_slice();
+            }
+            None
+        }
+        Value::Null if kind.is_none() => Some(String::new()),
+        other => Some(other.to_string()),
+    };
+    text.into_iter()
+        .map(|text| ContentBlock::Text {
+            text: text.into(),
+            cache_control: None,
+        })
+        .chain(
+            parts
                 .iter()
-                .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                .filter_map(|part| ContentBlock::deserialize(part).ok())
+                .filter(tool_part_supported),
+        )
+}
+
+// 在分配和裁剪调用 ID 前完成投影。一个 IR 条目可携带多个结果，
+// 空投影不参与配对，纯图投影仍有一条必定编码的 tool 消息。
+fn project_tool_results(messages: Vec<AiItem>) -> Vec<AiItem> {
+    let mut out = Vec::with_capacity(messages.len());
+    for mut msg in messages {
+        if msg.role != Role::Tool || matches!(msg.content, MessageContent::Text(_)) {
+            out.push(msg);
+            continue;
+        }
+        let MessageContent::Blocks(blocks) = msg.content else {
+            unreachable!()
+        };
+        let mut id = msg.tool_call_id.take().filter(|id| !id.trim().is_empty());
+        let mut parts = Vec::new();
+        let mut seen_result = false;
+        for block in blocks {
+            if let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                content_kind,
+                ..
+            } = block
             {
-                let mut texts = blocks.into_iter().filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(Arc::unwrap_or_clone(text)),
-                    _ => None,
-                });
-                let mut text = texts.next();
-                for next in texts {
-                    text.as_mut().expect("first text exists").push_str(&next);
+                let hint = (!tool_use_id.trim().is_empty()).then_some(tool_use_id);
+                if seen_result && hint != id && !parts.is_empty() {
+                    out.push(AiItem {
+                        role: Role::Tool,
+                        content: MessageContent::Blocks(std::mem::take(&mut parts)),
+                        tool_call_id: id.take(),
+                        tool_calls: None,
+                        meta: None,
+                    });
                 }
-                return (text, None);
-            }
-            for block in blocks {
-                if let ContentBlock::ToolResult {
-                    tool_use_id,
-                    content,
-                    content_kind,
-                    ..
-                } = block
-                {
-                    let text = match content {
-                        Value::String(s) => Some(s),
-                        Value::Array(blocks)
-                            if content_kind
-                                == Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks) =>
-                        {
-                            let mut text: Option<String> = None;
-                            for block in blocks {
-                                if let Ok(ContentBlock::Text { text: next, .. }) =
-                                    serde_json::from_value::<ContentBlock>(block)
-                                {
-                                    let next = Arc::unwrap_or_clone(next);
-                                    if let Some(text) = &mut text {
-                                        text.push_str(&next);
-                                    } else {
-                                        text = Some(next);
-                                    }
-                                }
-                            }
-                            text
-                        }
-                        _ if content_kind
-                            == Some(stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks) => None,
-                        Value::Null if content_kind.is_none() => Some(String::new()),
-                        other => Some(other.to_string()),
-                    };
-                    let hinted_id = if tool_use_id.trim().is_empty() {
-                        None
-                    } else {
-                        Some(tool_use_id)
-                    };
-                    return (text, hinted_id);
+                // 同一条目中排在前面的结果可能已被剪除，不能把其外层 ID 赋给幸存块。
+                if seen_result || hint.is_some() {
+                    id = hint;
                 }
+                seen_result = true;
+                parts.extend(tool_result_parts(&content, content_kind));
+            } else if tool_part_supported(&block) {
+                parts.push(block);
             }
-            unreachable!("tool result existence checked above")
+        }
+        if !parts.is_empty() {
+            msg.tool_call_id = id;
+            msg.content = MessageContent::Blocks(parts);
+            out.push(msg);
         }
     }
+    out
 }
 
 #[cfg(test)]

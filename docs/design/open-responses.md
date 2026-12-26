@@ -147,6 +147,7 @@ WS 文本帧承载事件 JSON，不使用 SSE 的字段、分帧或 `[DONE]`。�
 | 条件 | 对客结果 |
 | --- | --- |
 | 非法 JSON、请求 schema 或语义 | `400 invalid_request` |
+| 输入包含图片，但没有可用的原生视觉或图片理解路径 | `400 input_modality_unsupported`（`error.type` 仍为 `invalid_request`） |
 | Bearer 缺失或无效 | 401 |
 | Origin 不在允许范围 | 403 或拒绝 WS upgrade |
 | 申请的父响应或 item 不可见 | `400 previous_response_not_found` / `item_reference_not_found` |
@@ -236,6 +237,8 @@ Anthropic 目标使用原生 `output_config.format` 表达可支持的 schema；
 Gemini 工具结果要求对象时，标量或数组业务值由 `{"result": …}` 承载；Anthropic 业务 JSON 可使用协议合法的文本载体，不猜测数组中的元素类型。
 
 媒体按合法原生载体逐项编码。支持的 PDF 或纯文本可使用文件或 inline data；标准 Messages 不制造音频 block。无法表达的附件不会被 stringify 后冒充等价输入，也不因此删除同消息的正文。
+
+`OpenAICompatible` 的 Chat Completions 出站将工具结果文本按块顺序拼成 `role: "tool"` 的字符串 `content`，纯图结果用空字符串保留 `tool_call_id`。同一批并行调用的结果必须连续；整批结束后，按结果和块的原顺序把图片编码为一条独立 `role: "user"` 消息中的 `image_url` 数组，不补写提示词，也不与后续用户输入合并。这只改变出站消息，不改写历史。图片仅支持 URL 和内联数据，不把供应商 `FileId` 当作 URL。结果若没有任何可表达的部分，则连同对应调用一起省略。
 
 Responses 用户消息及工具调用结果可包含 `input_audio`。每段录音二选一：`audio_url` 使用 Base64 Data URL（WAV、MP3、M4A、WebM 或 Ogg，不接受外部链接），或用 `file_id` 引用目标账户有权访问的文件。供应商文件 ID 不会自动上传或跨账户迁移。OpenAI 与 Codex 目标均需要选择支持音频的模型；Chat Completions 目标只能接收内联 WAV、MP3。
 
