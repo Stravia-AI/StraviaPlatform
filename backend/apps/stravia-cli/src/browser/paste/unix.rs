@@ -1,6 +1,8 @@
-use rustix::termios::{self, LocalModes, OptionalActions, SpecialCodeIndex, Termios};
+use rustix::termios::{
+    self, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios,
+};
 use std::{
-    io,
+    io::{self, Write},
     os::fd::{AsFd, OwnedFd},
 };
 use tokio::io::{Interest, unix::AsyncFd};
@@ -41,9 +43,22 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // 先在关闭回显的状态下清空输入缓冲（Linux 上 TCSAFLUSH 会先恢复 ECHO，
+        // 且只清行规程而不清 PTY flip buffer，可能把未提交的粘贴回显并遗留给 shell）。
+        if termios::tcflush(self.stdin.get_ref(), QueueSelector::IFlush).is_err() {
+            writeln!(
+                io::stderr(),
+                "warning: Cannot clear pending terminal input."
+            )
+            .ok();
+        }
         if termios::tcsetattr(self.stdin.get_ref(), OptionalActions::Flush, &self.original).is_err()
         {
-            eprintln!("warning: Cannot restore terminal settings. Run `stty sane`.");
+            writeln!(
+                io::stderr(),
+                "warning: Cannot restore terminal settings. Run `stty sane`."
+            )
+            .ok();
         }
     }
 }
