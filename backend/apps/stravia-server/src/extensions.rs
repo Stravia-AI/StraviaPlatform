@@ -153,12 +153,19 @@ impl MountedHttpRoutes {
 pub struct HttpAppExtensions {
     pub post_prepare_hook: Option<Arc<dyn PostPrepareHook>>,
     pub gateway_extensions: Vec<Arc<dyn GatewayExtension>>,
-    pub host_extension: Option<Arc<dyn ServerHostExtension>>,
+    host_extension: Option<Arc<dyn ServerHostExtension>>,
+    host_conflict: bool,
 }
 
 impl HttpAppExtensions {
+    /// 只允许注册一个 HTTP 宿主。不同于可累加的 [`Self::with_gateway_extensions`]，
+    /// 重复调用不会替换首个宿主；启动时在挂载前返回 `SlotConflict("host_extension")`。
     pub fn with_host_extension(mut self, host: Arc<dyn ServerHostExtension>) -> Self {
-        self.host_extension = Some(host);
+        if self.host_extension.is_some() {
+            self.host_conflict = true;
+        } else {
+            self.host_extension = Some(host);
+        }
         self
     }
 
@@ -179,6 +186,9 @@ impl HttpAppExtensions {
         &self,
         prepared: PreparedGateway,
     ) -> anyhow::Result<(Gateway, MountedHttpRoutes)> {
+        if self.host_conflict {
+            return Err(stravia_core::SlotConflict("host_extension").into());
+        }
         let mut extensions = self.gateway_extensions.clone();
         start_with_host(self.host_extension.clone(), |host| {
             extensions.extend(host);

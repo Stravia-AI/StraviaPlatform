@@ -872,6 +872,79 @@ mod tests {
         response_json(response).await
     }
 
+    struct FailingHost;
+
+    #[async_trait::async_trait]
+    impl crate::ServerHostExtension for FailingHost {
+        async fn mount_gateway(
+            &self,
+            _: &Gateway,
+            _: &mut stravia_core::GatewayExtensions,
+        ) -> anyhow::Result<crate::MountedHttpRoutes> {
+            anyhow::bail!("host mount failed")
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_registration_fails_before_mount() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = startup(dir.path());
+        let extensions = config
+            .extensions
+            .with_host_extension(Arc::new(FailingHost))
+            .with_host_extension(Arc::new(FailingHost));
+        let error = extensions
+            .start_gateway(Gateway::prepare(config.gateway).await?)
+            .await
+            .err()
+            .expect("duplicate host must prevent startup");
+        assert_eq!(
+            error.downcast::<stravia_core::SlotConflict>()?.0,
+            "host_extension"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn setup_stays_unavailable_after_mount_failure_or_host_conflict() -> anyhow::Result<()> {
+        for duplicate in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut config = startup(dir.path());
+            config.extensions = config.extensions.with_host_extension(Arc::new(FailingHost));
+            if duplicate {
+                config.extensions = config.extensions.with_host_extension(Arc::new(FailingHost));
+            }
+            let prepared = prepare_server_app(config).await?;
+            let session = claim(&prepared).await?;
+            let response = prepared
+                .app
+                .clone()
+                .oneshot(post(
+                    "/api/v1/setup/complete",
+                    completion(json!({ "backend": "sqlite" })),
+                    &session,
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response_json(response).await?["code"],
+                "gateway_unavailable"
+            );
+            let unavailable = state(&prepared.app, &session).await?;
+            assert_eq!(unavailable["mode"], "unavailable");
+            assert_eq!(unavailable["setup_authorized"], false);
+            let ready = prepared
+                .app
+                .clone()
+                .oneshot(Request::get("/readyz").body(Body::empty())?)
+                .await?;
+            assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response_json(ready).await?["status"], "unavailable");
+            prepared.shutdown().await;
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn host_routes_are_bound_to_each_start_and_slots_cannot_be_overwritten()
     -> anyhow::Result<()> {
@@ -899,13 +972,33 @@ mod tests {
             ) -> anyhow::Result<crate::MountedHttpRoutes> {
                 self.install(gateway, ext).await?;
                 let storage = Arc::downgrade(&gateway.storage);
-                let routes = Router::new().route("/host", axum::routing::get(move |axum::extract::State(gateway): axum::extract::State<Gateway>| async move {
-                    Json(storage.ptr_eq(&Arc::downgrade(&gateway.storage)))
-                }));
-                Ok(crate::MountedHttpRoutes::default().with_extra_public_routes(routes))
+                let routes = Router::new().route(
+                    "/host",
+                    get(move |State(gateway): State<Gateway>| async move {
+                        Json(storage.ptr_eq(&Arc::downgrade(&gateway.storage)))
+                    }),
+                );
+                let admin = Router::new().route("/host/admin", get(|| async { StatusCode::OK }));
+                Ok(crate::MountedHttpRoutes::default()
+                    .with_extra_public_routes(routes)
+                    .with_extra_admin_routes(admin))
             }
         }
         async fn assert_bound(app: Router) -> anyhow::Result<()> {
+            for (host, expected) in [
+                ("localhost", StatusCode::UNAUTHORIZED),
+                ("other.invalid", StatusCode::FORBIDDEN),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get("/api/v1/host/admin")
+                            .header(header::HOST, host)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), expected);
+            }
             let response = app
                 .oneshot(
                     Request::get("/api/v1/host")
@@ -919,6 +1012,7 @@ mod tests {
         }
         let dir = tempfile::tempdir()?;
         let mut config = startup(dir.path());
+        config.admin_entry = crate::AdminEntryPolicy::new(&["http://localhost".to_owned()], &[])?;
         config.extensions = config.extensions.with_host_extension(Arc::new(Host));
         let first = prepare_server_app(config.clone()).await?;
         let session = claim(&first).await?;

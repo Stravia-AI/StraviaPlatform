@@ -79,8 +79,8 @@ impl Approvals {
 }
 
 /// 安装 Desktop 的独立交接入口；不注册 Server 浏览器批准路由。
-pub(crate) fn install(
-    app: &AppHandle,
+pub(crate) fn install<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     gateway: &Gateway,
     admin: AdminAuth,
     mut extensions: MountedHttpRoutes,
@@ -99,7 +99,7 @@ pub(crate) fn install(
         authorizer.clone(),
     );
     let routes = Router::new()
-        .route("/cli/desktop/authorize", post(request_approval))
+        .route("/cli/desktop/authorize", post(request_approval::<R>))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(app.clone())
         .merge(desktop_cli_router(auth.clone()))
@@ -122,12 +122,12 @@ pub(crate) fn install(
 }
 
 // HTTP 断开或等待超时也要释放名额。过期页面不能批准后来的申请。
-struct Waiting<'a> {
-    app: &'a AppHandle,
+struct Waiting<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
     id: Uuid,
 }
 
-impl Drop for Waiting<'_> {
+impl<R: tauri::Runtime> Drop for Waiting<'_, R> {
     fn drop(&mut self) {
         let approvals = self.app.state::<Approvals>();
         let removed = approvals.inbox.lock().pending.take_if(|p| p.id == self.id);
@@ -154,8 +154,8 @@ fn expired() -> Response {
     (StatusCode::GONE, Json(json!({"error": "expired_token"}))).into_response()
 }
 
-async fn request_approval(
-    State(app): State<AppHandle>,
+async fn request_approval<R: tauri::Runtime>(
+    State(app): State<AppHandle<R>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(Login {

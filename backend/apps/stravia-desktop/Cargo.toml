@@ -89,6 +89,7 @@ time = { workspace = true, features = ["macros"] }
 [dev-dependencies]
 aws-lc-rs = { workspace = true }
 blake2 = "0.11"
+tauri = { workspace = true, features = ["test"] }
 tokio = { workspace = true, features = ["macros", "time"] }
 
 [lib]

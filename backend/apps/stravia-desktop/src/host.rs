@@ -358,12 +358,45 @@ mod tests {
         assert!(smoke.validate(context.config()).is_err());
     }
 
+    fn test_builder(dir: &Path) -> GatewayBuilder {
+        GatewayBuilder::new(stravia_core::config::GatewayConfig {
+            data_dir: dir.to_owned(),
+            catalog_background_refresh: false,
+            marketplace_background_refresh: false,
+            allowance_background_refresh: false,
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn default_hooks_start_without_host_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, routes) = build_gateway(&(), test_builder(dir.path())).await.unwrap();
+        assert!(routes.extra_public_routes.is_none());
+        assert!(routes.extra_admin_routes.is_none());
+        let auth = AdminAuth::new(gateway.storage.clone());
+        let router = stravia_server::build_http_app(gateway.clone(), http_config(routes, auth));
+        let server = stravia_server::start_http_server(("127.0.0.1", 0), router)
+            .await
+            .unwrap();
+        let health = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{}/healthz", server.local_addr()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+        server.shutdown().await.unwrap();
+        gateway.shutdown().await;
+    }
+
     #[tokio::test]
     async fn host_mount_follows_gateway_extensions_and_rejects_duplicate_slots() {
-        use axum::{Router, routing::get};
+        use axum::{Router, extract::State, routing::get};
         use stravia_core::{
-            GatewayExtension, GatewayExtensions, SlotConflict, config::GatewayConfig,
-            policy::AllowAllPolicyResolver,
+            GatewayExtension, GatewayExtensions, SlotConflict, policy::AllowAllPolicyResolver,
         };
 
         #[derive(Clone, Default)]
@@ -410,29 +443,21 @@ mod tests {
             ) -> anyhow::Result<MountedHttpRoutes> {
                 assert!(self.installed.load(std::sync::atomic::Ordering::SeqCst));
                 ext.policy_resolver = Some(Arc::new(AllowAllPolicyResolver));
+                let instance = get(|State(gateway): State<Gateway>| async move {
+                    gateway.instance_id().to_owned()
+                });
                 Ok(MountedHttpRoutes {
-                    extra_public_routes: Some(Router::new().route(
-                        "/host/public",
-                        get(|_: axum::extract::State<Gateway>| async { "ready" }),
-                    )),
-                    extra_admin_routes: Some(
-                        Router::new().route("/host/admin", get(|| async { "private" })),
+                    extra_public_routes: Some(
+                        Router::new().route("/host/public", instance.clone()),
                     ),
+                    extra_admin_routes: Some(Router::new().route("/host/admin", instance)),
                     ..Default::default()
                 })
             }
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let builder = || {
-            GatewayBuilder::new(GatewayConfig {
-                data_dir: dir.path().to_owned(),
-                catalog_background_refresh: false,
-                marketplace_background_refresh: false,
-                allowance_background_refresh: false,
-                ..Default::default()
-            })
-        };
+        let builder = || test_builder(dir.path());
         let error = build_gateway(
             &Hooks {
                 register_policy: true,
@@ -449,10 +474,12 @@ mod tests {
         );
         let (gateway, routes) = build_gateway(&Hooks::default(), builder()).await.unwrap();
         let auth = AdminAuth::new(gateway.storage.clone());
-        let session = crate::commands::NativeAdminSession::initialize(auth.clone())
-            .await
-            .unwrap();
-        let config = http_config(routes, auth);
+        auth.ensure_native_admin().await.unwrap();
+        let session = auth.login_native().await.unwrap();
+        let app = tauri::test::mock_app();
+        let routes =
+            crate::cli_approval::install(app.handle(), &gateway, auth.clone(), routes).unwrap();
+        let config = http_config(routes, auth.clone());
         let router = stravia_server::build_http_app(gateway.clone(), config);
         let server = stravia_server::start_http_server(("127.0.0.1", 0), router)
             .await
@@ -460,11 +487,29 @@ mod tests {
         let base = format!("http://{}/api/v1/host", server.local_addr());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let public = client.get(format!("{base}/public")).send().await.unwrap();
-        assert_eq!(public.text().await.unwrap(), "ready");
+        assert_eq!(public.status(), reqwest::StatusCode::OK);
+        assert_eq!(public.text().await.unwrap(), gateway.instance_id());
+        let cli = client
+            .get(format!(
+                "http://{}/api/v1/cli/desktop/authorize",
+                server.local_addr()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cli.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
         let protected = client.get(format!("{base}/admin")).send().await.unwrap();
         assert_eq!(protected.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let authorized = client
+            .get(format!("{base}/admin"))
+            .bearer_auth(&session.access_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authorized.status(), reqwest::StatusCode::OK);
+        assert_eq!(authorized.text().await.unwrap(), gateway.instance_id());
         server.shutdown().await.unwrap();
-        session.revoke().await.unwrap();
+        auth.logout(&session.session_id).await.unwrap();
         gateway.shutdown().await;
     }
 
