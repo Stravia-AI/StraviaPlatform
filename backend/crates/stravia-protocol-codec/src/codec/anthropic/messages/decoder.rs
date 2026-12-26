@@ -516,7 +516,8 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
                         ..
                     } => {
                         tc_id = Some(tool_use_id.clone());
-                        let content = content.unwrap_or(Value::Null);
+                        let mut content = content.unwrap_or(Value::Null);
+                        normalize_result_cache(&mut content)?;
                         let content_kind = if content.is_string() || content.is_array() {
                             stravia_runtime_contract::protocol::ir::ToolResultContentKind::ContentBlocks
                         } else {
@@ -638,18 +639,7 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
             } => {
                 flush_user_blocks(&mut messages, std::mem::take(&mut user_blocks));
                 let mut content = content.unwrap_or_else(|| Value::String(String::new()));
-                // 原生结果数组在媒体入库时按 ContentBlock 读取，嵌套断点也须使用 IR 格式。
-                if let Value::Array(parts) = &mut content {
-                    for part in parts {
-                        if matches!(part["type"].as_str(), Some("text" | "image"))
-                            && let Some(cache) =
-                                part.get_mut("cache_control").filter(|cc| !cc.is_null())
-                        {
-                            let wire = serde_json::from_value::<WireCacheControl>(cache.take())?;
-                            *cache = serde_json::to_value(map_cache_control(&wire))?;
-                        }
-                    }
-                }
+                normalize_result_cache(&mut content)?;
                 let content_kind = if content.is_array() {
                     "content_blocks"
                 } else {
@@ -874,6 +864,23 @@ fn decode_server_tool_block(block: AnthropicContentBlock) -> ContentBlock {
 }
 
 // ── Type-mapping helpers ──────────────────────────────────────────────────────
+
+// 原生工具结果在媒体入库时按 ContentBlock 读取，嵌套断点也须使用 IR 格式。
+fn normalize_result_cache(content: &mut Value) -> Result<()> {
+    if let Value::Array(parts) = content {
+        for part in parts {
+            if matches!(
+                part["type"].as_str(),
+                Some("text" | "image" | "document" | "search_result")
+            ) && let Some(cache) = part.get_mut("cache_control").filter(|cc| !cc.is_null())
+            {
+                let wire = serde_json::from_value::<WireCacheControl>(cache.take())?;
+                *cache = serde_json::to_value(map_cache_control(&wire))?;
+            }
+        }
+    }
+    Ok(())
+}
 
 fn map_cache_control(
     cc: &WireCacheControl,

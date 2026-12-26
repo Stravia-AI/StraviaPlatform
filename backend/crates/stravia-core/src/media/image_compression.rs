@@ -19,7 +19,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
 use stravia_media::{
     ImageNormalizeOptions, MediaDerivativeStore, ProfileDerivativeLookup,
     normalize_image_with_options_until,
@@ -115,7 +114,7 @@ fn collect_blocks(
                 content_kind: Some(ToolResultContentKind::ContentBlocks),
                 ..
             } => {
-                if let Ok(nested) = Vec::<ContentBlock>::deserialize(content) {
+                if let Ok(nested) = stravia_media::ingest::tool_blocks(content) {
                     collect_blocks(&nested, true, turn_index, slot_cursor, out);
                 }
             }

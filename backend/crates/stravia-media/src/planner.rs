@@ -6,9 +6,9 @@ use stravia_runtime_contract::Principal;
 use crate::host::MediaRoute as Route;
 use crate::types::MediaKind;
 use stravia_runtime_contract::hook::{
-    ActionBatch, ContextCompleteness, ContextSnapshot, EventKind, Hook, HookAction, HookDescriptor,
-    HookEvent, HookId, HookRejection, HookSession, ReadExposureScope, ReplaceContextSpan,
-    RequestPatch, ResponsePatch, SessionContext,
+    ActionBatch, ContextItem, EventKind, Hook, HookAction, HookDescriptor, HookEvent, HookId,
+    HookRejection, HookSession, ReadExposureScope, ReplaceContextSpan, RequestPatch, ResponsePatch,
+    SessionContext,
 };
 use stravia_runtime_contract::protocol::ir::request::{MediaRoutingMode, MediaRoutingPlan};
 
@@ -104,7 +104,11 @@ impl HookSession for MediaPlanningSession {
             return Ok(ActionBatch::default());
         }
         let request = current;
-        let has_images = super::contains_images(request);
+        let images = match super::ingest::BridgeLayout::capture(&request.items) {
+            Ok(images) => images,
+            Err(error) => return Ok(reject(400, &error.code, &error.message)),
+        };
+        let has_images = images.has_images();
         if !has_images && self.inherited_media_turns.is_empty() {
             return Ok(ActionBatch::default());
         }
@@ -201,7 +205,7 @@ impl HookSession for MediaPlanningSession {
         }
         // 已处理的 bridge 结果直接复用。只有路由改变、旧 native 图片必须转为
         // bridge 时，才显式重写历史；不能将这种适配伪装成新增输入。
-        let rewrites_history = super::ingest::contains_images_in(&request.items[..input_start]);
+        let rewrites_history = images.before(input_start);
         let rewrite_start = if rewrites_history { 0 } else { input_start };
         let mut pending = stravia_runtime_contract::protocol::ir::AiRequest::new(
             request.model.clone(),
@@ -249,10 +253,12 @@ impl HookSession for MediaPlanningSession {
         };
         let mut actions = Vec::new();
         if rewrites_history {
-            let replacement = ContextSnapshot::from_request(
-                &rewritten,
-                ContextCompleteness::from_request(&rewritten),
-            );
+            // 整窗替换必须使用新 ID；按原 AiItem 边界交付，不能将复合工具结果拆开。
+            let replacement = rewritten
+                .items
+                .into_iter()
+                .map(ContextItem::message)
+                .collect();
             actions.push(HookAction::PatchRequest(Box::new(
                 RequestPatch::ReplaceContextSpans(vec![ReplaceContextSpan {
                     start: context
@@ -267,14 +273,12 @@ impl HookSession for MediaPlanningSession {
                         .expect("image context is nonempty")
                         .id()
                         .clone(),
-                    replacement: replacement.items,
+                    replacement,
                 }]),
             )));
         } else {
             for (index, item) in rewritten.items.into_iter().enumerate() {
-                if super::ingest::contains_images_in(
-                    &request.items[input_start + index..input_start + index + 1],
-                ) {
+                if images.at(input_start + index) {
                     actions.push(HookAction::PatchRequest(Box::new(
                         RequestPatch::SpliceInput {
                             range: index..index + 1,

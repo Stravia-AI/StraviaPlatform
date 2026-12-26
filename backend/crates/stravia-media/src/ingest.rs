@@ -7,11 +7,12 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use bytes::Bytes;
 
-use serde::Deserialize;
+mod blocks;
+pub use blocks::{BridgeLayout, store_tool_blocks, tool_blocks};
 use stravia_runtime_contract::CancellationToken;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::agent::AgentTurnId;
-use stravia_runtime_contract::artifact::ArtifactId;
+use stravia_runtime_contract::artifact::{ArtifactId, ArtifactRef};
 use stravia_runtime_contract::protocol::ir::{
     AiRequest, ContentBlock, DocumentSource, MediaSource, MessageContent, ToolResultContentKind,
 };
@@ -123,50 +124,17 @@ impl MediaBridgeError {
 }
 
 pub fn contains_images(request: &AiRequest) -> bool {
-    contains_images_in(&request.items)
+    // 布尔门控不得把畸形图片视为无图。规划入口另行返回具体的解码错误。
+    BridgeLayout::capture(&request.items).map_or(true, |layout| layout.has_images())
 }
 
-pub(crate) fn contains_images_in(items: &[stravia_runtime_contract::protocol::ir::AiItem]) -> bool {
-    items.iter().any(|message| {
-        matches!(
-            &message.content,
-            MessageContent::Blocks(blocks)
-                if blocks.iter().any(block_contains_image)
-        )
-    })
-}
-
-fn block_contains_image(block: &ContentBlock) -> bool {
-    match block {
-        ContentBlock::Image { .. } => true,
-        ContentBlock::Document {
-            source: DocumentSource::Blocks { content },
-            ..
-        }
-        | ContentBlock::SearchResult { content, .. } => content.iter().any(block_contains_image),
-        ContentBlock::ToolResult {
-            content,
-            content_kind: Some(ToolResultContentKind::ContentBlocks),
-            ..
-        }
-        | ContentBlock::ServerToolResult {
-            content,
-            content_kind: Some(ToolResultContentKind::ContentBlocks),
-            ..
-        } => content.as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
-                ContentBlock::deserialize(part).is_ok_and(|block| block_contains_image(&block))
-            })
-        }),
-        _ => false,
-    }
-}
+type Snapshot<'a> = dyn Fn(MediaSource) -> futures::future::BoxFuture<'a, Result<ArtifactRef, MediaBridgeError>>
+    + Send
+    + Sync
+    + 'a;
 
 struct BridgeImages<'a> {
-    gateway: &'a crate::host::MediaRuntime,
-    principal: &'a Principal,
-    cancellation: &'a CancellationToken,
-    derivatives: &'a crate::MediaDerivativeStore,
+    snapshot: &'a Snapshot<'a>,
     source_ids: Vec<ArtifactId>,
     source_total: usize,
 }
@@ -193,16 +161,9 @@ impl BridgeImages<'_> {
                     content_kind: Some(ToolResultContentKind::ContentBlocks),
                     ..
                 } => {
-                    let invalid = |_| {
-                        MediaBridgeError::new(
-                            "media_decode_failed",
-                            "Invalid tool result content blocks",
-                        )
-                    };
-                    let mut nested =
-                        Vec::<ContentBlock>::deserialize(&*content).map_err(invalid)?;
+                    let mut nested = tool_blocks(content)?;
                     Box::pin(self.rewrite(&mut nested)).await?;
-                    *content = serde_json::to_value(nested).map_err(invalid)?;
+                    store_tool_blocks(content, nested)?;
                     continue;
                 }
                 _ => {}
@@ -222,37 +183,8 @@ impl BridgeImages<'_> {
                     "An Inference Run accepts at most eight bridge images",
                 ));
             }
-            let artifact = if let MediaSource::Url(reference) = source
-                && !reference.contains(['?', '#'])
-                && let Ok(id) = ArtifactId::from_reference(reference)
-            {
-                self.derivatives
-                    .inspect_artifact(self.principal, &id)
-                    .await
-                    .map_err(|_| {
-                        MediaBridgeError::new(
-                            "media_storage_failed",
-                            "Media Artifact is unavailable",
-                        )
-                    })?
-            } else {
-                let (mime_type, bytes) =
-                    ingest_source(self.gateway, source, self.cancellation).await?;
-                self.derivatives
-                    .create_source(
-                        self.principal,
-                        &mime_type,
-                        bytes,
-                        Duration::from_secs(60 * 60),
-                    )
-                    .await
-                    .map_err(|_| {
-                        MediaBridgeError::new(
-                            "media_storage_failed",
-                            "Media snapshot storage failed",
-                        )
-                    })?
-            };
+            let artifact =
+                (self.snapshot)(std::mem::replace(source, MediaSource::Url(String::new()))).await?;
             self.source_total = self
                 .source_total
                 .checked_add(usize::try_from(artifact.size).map_err(|_| source_aggregate_error())?)
@@ -260,7 +192,7 @@ impl BridgeImages<'_> {
             if self.source_total > MAX_TURN_SOURCE_BYTES {
                 return Err(source_aggregate_error());
             }
-            let marker = format!("Image {ordinal}: [{}]", artifact.reference());
+            let marker = blocks::marker(ordinal, artifact.id.as_str());
             *block = ContentBlock::Text {
                 text: std::sync::Arc::new(marker),
                 cache_control: cache_control.clone(),
@@ -269,6 +201,24 @@ impl BridgeImages<'_> {
         }
         Ok(())
     }
+}
+
+async fn snapshot_and_rewrite_with<'a>(
+    request: &AiRequest,
+    snapshot: &'a Snapshot<'a>,
+) -> Result<(AiRequest, Vec<ArtifactId>), MediaBridgeError> {
+    let mut rewritten = request.clone();
+    let mut images = BridgeImages {
+        snapshot,
+        source_ids: Vec::new(),
+        source_total: 0,
+    };
+    for message in &mut rewritten.items {
+        if let MessageContent::Blocks(blocks) = &mut message.content {
+            images.rewrite(blocks).await?;
+        }
+    }
+    Ok((rewritten, images.source_ids))
 }
 
 pub async fn snapshot_and_rewrite(
@@ -285,21 +235,36 @@ pub async fn snapshot_and_rewrite(
             "Media Understanding storage is unavailable",
         )
     })?;
-    let mut rewritten = request.clone();
-    let mut images = BridgeImages {
-        gateway,
-        principal,
-        cancellation,
-        derivatives,
-        source_ids: Vec::new(),
-        source_total: 0,
-    };
-    for message in &mut rewritten.items {
-        if let MessageContent::Blocks(blocks) = &mut message.content {
-            images.rewrite(blocks).await?;
-        }
-    }
-    let source_ids = images.source_ids;
+    let (mut rewritten, source_ids) = snapshot_and_rewrite_with(request, &|source| {
+        Box::pin(async move {
+            if let MediaSource::Url(reference) = &source
+                && !reference.contains(['?', '#'])
+                && let Ok(id) = ArtifactId::from_reference(reference)
+            {
+                derivatives
+                    .inspect_artifact(principal, &id)
+                    .await
+                    .map_err(|_| {
+                        MediaBridgeError::new(
+                            "media_storage_failed",
+                            "Media Artifact is unavailable",
+                        )
+                    })
+            } else {
+                let (mime_type, bytes) = ingest_source(gateway, &source, cancellation).await?;
+                derivatives
+                    .create_source(principal, &mime_type, bytes, Duration::from_secs(60 * 60))
+                    .await
+                    .map_err(|_| {
+                        MediaBridgeError::new(
+                            "media_storage_failed",
+                            "Media snapshot storage failed",
+                        )
+                    })
+            }
+        })
+    })
+    .await?;
     let service = gateway.host.service().await.ok_or_else(|| {
         MediaBridgeError::new(
             "media_understanding_unavailable",
@@ -567,6 +532,123 @@ mod tests {
             );
             assert_eq!(contains_images(&request), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_rewrite_keeps_nested_positions_extensions_and_breakpoints() {
+        use serde_json::json;
+        use stravia_runtime_contract::protocol::ir::{AiItem, CacheControl};
+        let image = |name: &str| ContentBlock::Image {
+            source: MediaSource::Url(name.to_owned()),
+            detail: None,
+            cache_control: Some(CacheControl::ephemeral_1h()),
+        };
+        let extension = json!({"type":"browser_state","page":3});
+        let result = |content| ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content,
+            content_kind: Some(ToolResultContentKind::ContentBlocks),
+            is_error: None,
+            cache_control: None,
+        };
+        let server = ContentBlock::ServerToolResult {
+            tool_use_id: "b".into(),
+            content_kind: Some(ToolResultContentKind::ContentBlocks),
+            server_type: None,
+            cache_control: None,
+            content: json!([{"text":"bedrock"},image("three"),{"type":"tool_reference","name":"ref"}]),
+        };
+        let mut item = AiItem::function_call_output("a", json!(""));
+        item.content = MessageContent::Blocks(vec![
+            result(json!("ok")),
+            result(json!([image("one"),extension,{"type":"text","text":"between"},image("two")])),
+            ContentBlock::Document {
+                source: DocumentSource::Blocks {
+                    content: vec![ContentBlock::SearchResult {
+                        title: "hit".into(),
+                        source: "src".into(),
+                        content: vec![server, image("four")],
+                        cache_control: None,
+                    }],
+                },
+                title: None,
+                context: None,
+                cache_control: None,
+            },
+        ]);
+        let request = AiRequest::new("model", vec![item]);
+        let layout = BridgeLayout::capture(&request.items).unwrap();
+        assert!(layout.before(1));
+        let (mut rewritten, ids) = snapshot_and_rewrite_with(&request, &|source| {
+            Box::pin(async move {
+                let MediaSource::Url(name) = source else {
+                    panic!()
+                };
+                Ok(ArtifactRef {
+                    id: ArtifactId::new(name),
+                    mime_type: "image/png".into(),
+                    size: 1,
+                })
+            })
+        })
+        .await
+        .unwrap();
+        let ids = ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["one", "two", "three", "four"]);
+        assert!(contains_images(&request));
+        assert!(!contains_images(&rewritten));
+        assert!(layout.matches(&rewritten.items, &ids));
+        assert!(!layout.matches(&rewritten.items, &ids[..3]));
+        let MessageContent::Blocks(blocks) = &mut rewritten.items[0].content else {
+            panic!()
+        };
+        let value = serde_json::to_value(&*blocks).unwrap();
+        assert_eq!(value[0]["content"], "ok");
+        assert_eq!(value[1]["content"][1], extension);
+        assert_eq!(value[1]["content"][2]["text"], "between");
+        assert_eq!(
+            value[1]["content"][3]["text"],
+            "Image 2: [stravia://artifacts/two]"
+        );
+        assert_eq!(
+            value[1]["content"][3]["cache_control"],
+            json!(CacheControl::ephemeral_1h())
+        );
+        let nested = &value[2]["source"]["content"][0]["content"][0]["content"];
+        assert_eq!(nested[0], json!({"text":"bedrock"}));
+        assert_eq!(nested[1]["text"], "Image 3: [stravia://artifacts/three]");
+        assert_eq!(nested[2], json!({"type":"tool_reference","name":"ref"}));
+        let ContentBlock::ToolResult { content, .. } = &mut blocks[1] else {
+            panic!()
+        };
+        content[0]["text"] = json!("incorrect");
+        assert!(!layout.matches(&rewritten.items, &ids));
+    }
+
+    #[tokio::test]
+    async fn malformed_nested_image_cannot_bypass_media_planning() {
+        use serde_json::json;
+        use stravia_runtime_contract::protocol::ir::AiItem;
+        let mut item = AiItem::function_call_output("a", json!(""));
+        item.content = MessageContent::Blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content: json!([{"type":"image","source":{"type":"file"}}]),
+            content_kind: Some(ToolResultContentKind::ContentBlocks),
+            is_error: None,
+            cache_control: None,
+        }]);
+        let request = AiRequest::new("model", vec![item]);
+        assert!(contains_images(&request));
+        assert!(BridgeLayout::capture(&request.items).is_err());
+        let error = snapshot_and_rewrite_with(&request, &|_| {
+            panic!("invalid image must not reach storage")
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, "media_decode_failed");
     }
 
     #[test]

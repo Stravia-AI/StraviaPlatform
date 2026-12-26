@@ -1085,7 +1085,9 @@ async fn tool_images_follow_native_rejection_and_bridge_routing() {
         .await
         .unwrap();
     let (url, calls, requests) =
-        serve_openai_sequence_with_requests(vec![openai_response("ok"); 4]).await;
+        serve_openai_sequence_with_requests(vec![openai_response("ok"); 6]).await;
+    let mut native_provider = None;
+    let mut previous = None;
     for (model, inputs) in [
         ("native", json!(["text", "image"])),
         ("parent", json!(["text"])),
@@ -1100,6 +1102,9 @@ async fn tool_images_follow_native_rejection_and_bridge_routing() {
             }),
         )
         .await;
+        if model == "native" {
+            native_provider = Some(provider.id.clone());
+        }
         gateway
             .admin()
             .create_model(CreateRoute {
@@ -1183,6 +1188,9 @@ async fn tool_images_follow_native_rejection_and_bridge_routing() {
                 "{model} {path}: {}",
                 String::from_utf8_lossy(&bytes)
             );
+            if model == "native" && path == "/v1/responses" {
+                previous = Some(serde_json::from_slice::<Value>(&bytes).unwrap()["id"].clone());
+            }
             assert_eq!(calls.load(Ordering::SeqCst), before + 1);
             let upstream: Value = serde_json::from_str(
                 requests
@@ -1217,6 +1225,95 @@ async fn tool_images_follow_native_rejection_and_bridge_routing() {
             }
         }
     }
+
+    let send = async |path: &str, body: Value| {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", key.token))
+            .header("anthropic-version", "2023-06-01")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = crate::proxy::server::create_router(gateway.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let upstream: Value = serde_json::from_str(
+            requests
+                .lock()
+                .last()
+                .unwrap()
+                .split_once("\r\n\r\n")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(!upstream.to_string().contains(png));
+        let messages = upstream["messages"].as_array().unwrap();
+        let tool = messages.iter().position(|m| m["role"] == "tool").unwrap();
+        assert_eq!(messages[tool]["tool_call_id"], "call_image");
+        let (first, second) = if path == "/v1/messages" {
+            (tool - 2, tool)
+        } else {
+            (tool, tool + 2)
+        };
+        assert!(
+            messages[first]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Image 1: [stravia://artifacts/")
+        );
+        assert!(
+            messages[second]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("Image 2: [stravia://artifacts/")
+        );
+    };
+    let image =
+        json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":png}});
+    send("/v1/messages",json!({"model":"parent","max_tokens":128,"messages":[
+        {"role":"user","content":[image]},
+        {"role":"assistant","content":[{"type":"tool_use","id":"call_image","name":"view_image","input":{}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_image","content":[image]}]}
+    ]})).await;
+
+    // 父轮原生交付，后继请求在同一条链上把历史工具图和新图一起切到 Bridge。
+    let provider = native_provider.unwrap();
+    let detail = gateway
+        .admin()
+        .get_provider_model(&provider, "native")
+        .await
+        .unwrap();
+    gateway
+        .admin()
+        .update_provider_model(
+            &provider,
+            "native",
+            crate::provider_models::UpdateProviderModel {
+                revision: detail.revision,
+                changes: std::collections::BTreeMap::from([(
+                    "modalities.input".to_owned(),
+                    json!(["text"]),
+                )]),
+            },
+        )
+        .await
+        .unwrap();
+    send(
+        "/v1/responses",
+        json!({"model":"native","previous_response_id":previous.unwrap(),"input":[
+            {"role":"user","content":[{"type":"input_image","image_url":inline}]}
+        ]}),
+    )
+    .await;
 }
 
 fn attachment_request(model: &str, data: &str) -> AiRequest {

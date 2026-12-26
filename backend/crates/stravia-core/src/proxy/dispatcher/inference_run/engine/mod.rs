@@ -267,6 +267,7 @@ pub(super) struct GenerationChainRun {
     principal: stravia_runtime_contract::Principal,
     write: Option<crate::generation_chain::GenerationChainWrite>,
     client_request: Arc<AiRequest>,
+    bridge_layout: stravia_media::ingest::BridgeLayout,
     previous_response_id: Option<String>,
     compaction_source_generation_id: Option<String>,
     vendor_publications: Vec<crate::plugin::VendorPublicationFence>,
@@ -313,73 +314,9 @@ fn stabilize_media_generation_chain(
     if plan.mode != MediaRoutingMode::Bridge {
         return true;
     }
-    // Hook Request operates on the ingress delta. Historical Generation Chain items
-    // are materialized only after hooks, so compare the corresponding client shape.
-    let client_delta = generation
-        .write
-        .as_ref()
-        .map_or(generation.client_request.as_ref(), |write| {
-            write.request_delta()
-        });
-    let image_count = client_delta
-        .items
-        .iter()
-        .filter_map(|message| match &message.content {
-            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) => Some(blocks),
-            _ => None,
-        })
-        .flatten()
-        .filter(|block| {
-            matches!(
-                block,
-                stravia_runtime_contract::protocol::ir::ContentBlock::Image { .. }
-            )
-        })
-        .count();
-    if image_count == 0 {
-        return true;
-    }
-    if image_count != plan.source_artifact_ids.len() {
-        return false;
-    }
-    // Hidden tool legs append Assistant/Tool items after the rewritten ingress
-    // delta. The original client items must remain an exact positional prefix.
-    if rewritten.items.len() < client_delta.items.len() {
-        return false;
-    }
-    let mut sources = plan.source_artifact_ids.iter().enumerate();
-    for (client_message, rewritten_message) in client_delta.items.iter().zip(&rewritten.items) {
-        let (
-            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(client_blocks),
-            stravia_runtime_contract::protocol::ir::MessageContent::Blocks(rewritten_blocks),
-        ) = (&client_message.content, &rewritten_message.content)
-        else {
-            continue;
-        };
-        if client_blocks.len() != rewritten_blocks.len() {
-            return false;
-        }
-        for (client_block, rewritten_block) in client_blocks.iter().zip(rewritten_blocks) {
-            if !matches!(
-                client_block,
-                stravia_runtime_contract::protocol::ir::ContentBlock::Image { .. }
-            ) {
-                continue;
-            }
-            let Some((index, source_id)) = sources.next() else {
-                return false;
-            };
-            let expected = format!("Image {}: [stravia://artifacts/{source_id}]", index + 1);
-            if !matches!(
-                rewritten_block,
-                stravia_runtime_contract::protocol::ir::ContentBlock::Text { text, .. }
-                    if text.as_str() == expected
-            ) {
-                return false;
-            }
-        }
-    }
-    sources.next().is_none()
+    generation
+        .bridge_layout
+        .matches(&rewritten.items, &plan.source_artifact_ids)
 }
 
 struct PreparedOrchestration {
@@ -1082,6 +1019,18 @@ fn prepare_orchestration<'a>(
                 attachment_ingest_error_response(error),
             ));
         }
+        // Hook 收到的是恢复历史及附件后的完整窗口，不能用客户端 delta 核验历史切桥。
+        let bridge_layout = match stravia_media::ingest::BridgeLayout::capture(&request.items) {
+            Ok(layout) => layout,
+            Err(error) => {
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "attachments",
+                    "attachment_ingest_failed",
+                    coded_error_response(StatusCode::BAD_REQUEST, &error.code, &error.message),
+                ));
+            }
+        };
         // 已满时不写提示、不执行 Hook。预检通过不保证后续取得名额。
         if !warmup && let Err(error) = gw.instance_window.check().await {
             return OrchestrationPreparation::Finished(reject_before_admission(
@@ -1291,6 +1240,7 @@ fn prepare_orchestration<'a>(
             principal: principal.clone(),
             write: generation_chain_write,
             client_request,
+            bridge_layout,
             previous_response_id: previous_response_id.clone(),
             compaction_source_generation_id,
             vendor_publications: Vec::new(),

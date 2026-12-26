@@ -1244,6 +1244,7 @@ mod tests {
         let generation = GenerationChainRun {
             principal,
             write: None,
+            bridge_layout: Default::default(),
             client_request: Arc::new(request),
             previous_response_id: None,
             compaction_source_generation_id: None,

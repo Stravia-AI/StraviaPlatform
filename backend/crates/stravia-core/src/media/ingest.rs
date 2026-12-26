@@ -1,10 +1,10 @@
 //! Structured attachment admission and per-attempt transfer representations.
 use base64::Engine;
 use bytes::Bytes;
-use serde::Deserialize;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
+use stravia_media::ingest::{store_tool_blocks, tool_blocks};
 use stravia_protocol_codec::attachment::{
     AttachmentDelivery, AttachmentKind, attachment_delivery, inline_media_type_supported,
     url_media_type_supported,
@@ -437,12 +437,12 @@ fn normalize_blocks<'a>(
                     content_kind: Some(ToolResultContentKind::ContentBlocks),
                     ..
                 } => {
-                    let mut nested = Vec::<ContentBlock>::deserialize(&*content)
-                        .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
+                    let mut nested =
+                        tool_blocks(content).map_err(|e| ArtifactError::Invalid(e.message))?;
                     normalize_blocks(gateway, principal, &mut nested, cancellation, retention)
                         .await?;
-                    *content = serde_json::to_value(nested)
-                        .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
+                    store_tool_blocks(content, nested)
+                        .map_err(|e| ArtifactError::Invalid(e.message))?;
                 }
                 _ => {}
             }
@@ -835,8 +835,8 @@ fn materialize_blocks<'a>(
                     content_kind: Some(ToolResultContentKind::ContentBlocks),
                     ..
                 } => {
-                    let mut nested = Vec::<ContentBlock>::deserialize(&*content)
-                        .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
+                    let mut nested =
+                        tool_blocks(content).map_err(|e| ArtifactError::Invalid(e.message))?;
                     materialize_blocks(
                         access,
                         &mut nested,
@@ -846,8 +846,8 @@ fn materialize_blocks<'a>(
                         image_slot_cursor,
                     )
                     .await?;
-                    *content = serde_json::to_value(nested)
-                        .map_err(|e| ArtifactError::Invalid(e.to_string()))?;
+                    store_tool_blocks(content, nested)
+                        .map_err(|e| ArtifactError::Invalid(e.message))?;
                 }
                 _ => {}
             }

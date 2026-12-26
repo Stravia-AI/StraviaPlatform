@@ -1227,6 +1227,7 @@ fn prune_item(
             if output || target != Protocol::AnthropicMessages {
                 flatten_document_blocks(blocks);
             }
+            let mut removed_outer_result = false;
             blocks.retain_mut(|block| {
                 if output && let ContentBlock::Document {
                     source: stravia_runtime_contract::protocol::ir::DocumentSource::PlainText { data }, ..
@@ -1238,7 +1239,10 @@ fn prune_item(
                 if !output && target == Protocol::OpenAICompatible
                     && item.role == stravia_runtime_contract::protocol::ir::Role::Tool
                 {
-                    return tools_supported && crate::codec::openai::compatible::encoder::tool_block_supported(block);
+                    let keep = tools_supported && crate::codec::openai::compatible::encoder::tool_block_supported(block);
+                    removed_outer_result |= !keep && matches!(block,
+                        ContentBlock::ToolResult { tool_use_id, .. } if item.tool_call_id.as_ref() == Some(tool_use_id));
+                    return keep;
                 }
                 let keep = !(target == Protocol::BedrockConverse
                     && item.role != stravia_runtime_contract::protocol::ir::Role::User
@@ -1254,6 +1258,14 @@ fn prune_item(
                 }
                 keep
             });
+            // 独立的裸块仍属于外层调用；仅剩包装结果时不能继承已被剪掉的 ID。
+            if removed_outer_result
+                && blocks
+                    .iter()
+                    .all(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            {
+                item.tool_call_id = None;
+            }
         }
     }
 }

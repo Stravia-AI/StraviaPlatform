@@ -110,6 +110,139 @@ fn chat_tool_images_survive_roundtrip() {
 }
 
 #[test]
+fn nested_cache_breakpoints_roundtrip_through_typed_blocks() {
+    let pair = ProtocolTransform::global()
+        .bind(ANTHROPIC_MESSAGES_2023_06_01, ANTHROPIC_MESSAGES_2023_06_01)
+        .unwrap();
+    let cache = json!({"type":"ephemeral","ttl":"1h"});
+    let parts = json!([
+        {"type":"text","text":"ok","cache_control":cache},
+        {"type":"image","source":{"type":"url","url":URL},"cache_control":cache},
+        {"type":"document","source":{"type":"blocks","content":[]},"cache_control":cache},
+        {"type":"search_result","source":"src","title":"hit","content":[],"cache_control":cache}
+    ]);
+    let request = pair
+        .decode_request(json!({"model":"model","max_tokens":100,"messages":[
+            {"role":"user","content":"inspect"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":parts}]}
+        ]}))
+        .unwrap();
+    assert!(
+        !request
+            .meta
+            .vendor
+            .ingress
+            .contains_key("__anthropic_raw_messages")
+    );
+    let MessageContent::Blocks(blocks) = &request.items.last().unwrap().content else {
+        panic!()
+    };
+    let ContentBlock::ToolResult { content, .. } = &blocks[0] else {
+        panic!()
+    };
+    let typed: Vec<ContentBlock> = serde_json::from_value(content.clone()).unwrap();
+    assert_eq!(typed.len(), 4);
+    let replay = pair.encode_request(request).unwrap().body;
+    assert_eq!(replay["messages"][2]["content"][0]["content"], parts);
+}
+
+#[test]
+fn parallel_anthropic_results_keep_surviving_calls_and_reasoning() {
+    let pair = ProtocolTransform::global()
+        .bind(
+            ANTHROPIC_MESSAGES_2023_06_01,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .unwrap();
+    let request=pair.decode_request(json!({"model":"model","max_tokens":100,"messages":[
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","content":[
+            {"type":"thinking","thinking":"plan","signature":"opaque"},
+            {"type":"text","text":"running"},
+            {"type":"tool_use","id":"a","name":"read","input":{}},
+            {"type":"tool_use","id":"b","name":"read","input":{}},
+            {"type":"tool_use","id":"c","name":"read","input":{}}
+        ]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"a","is_error":true,"content":[{"type":"image","source":{"type":"url","url":URL}}]},
+            {"type":"tool_result","tool_use_id":"b","content":[{"type":"image","source":{"type":"file_id","file_id":"file_image"}}]},
+            {"type":"tool_result","tool_use_id":"c","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}}]}
+        ]}
+    ]})).unwrap();
+    let body = pair.encode_request(request).unwrap().body;
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[1]["content"], "running");
+    assert_eq!(messages[1]["reasoning_content"], "plan");
+    assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 2);
+    for (i, id) in ["a", "c"].into_iter().enumerate() {
+        assert_eq!(messages[1]["tool_calls"][i]["id"], id);
+        assert_eq!(
+            messages[2 + i],
+            json!({"role":"tool","tool_call_id":id,"content":""})
+        );
+    }
+    assert_eq!(
+        messages[4],
+        json!({"role":"user","content":[{"type":"image_url","image_url":{"url":URL}},{"type":"image_url","image_url":{"url":INLINE}}]})
+    );
+}
+
+#[test]
+fn grouped_tool_results_never_reassign_another_calls_content() {
+    let pair = ProtocolTransform::global()
+        .bind(
+            ANTHROPIC_MESSAGES_2023_06_01,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        )
+        .unwrap();
+    let result = |id: &str, content: Value| ContentBlock::ToolResult {
+        tool_use_id: id.into(),
+        content,
+        content_kind: Some(ToolResultContentKind::ContentBlocks),
+        is_error: None,
+        cache_control: None,
+    };
+    let encode = |blocks| {
+        let mut item = AiItem::function_call_output("a", json!(""));
+        item.content = MessageContent::Blocks(blocks);
+        let request = AiRequest::new(
+            "model",
+            vec![
+                AiItem::function_call(ToolCall::json("b", "read", "{}")),
+                item,
+            ],
+        );
+        pair.encode_request(request).unwrap().body
+    };
+    let body = encode(vec![
+        result("a", json!([])),
+        result(
+            "",
+            json!([{"type":"image","source":{"type":"url","url":URL}}]),
+        ),
+    ]);
+    assert_eq!(body["messages"][0]["tool_calls"][0]["id"], "b");
+    assert_eq!(body["messages"][1]["tool_call_id"], "b");
+    let body = encode(vec![
+        ContentBlock::Text {
+            text: "prefix".to_owned().into(),
+            cache_control: None,
+        },
+        result("b", json!("second")),
+    ]);
+    assert_eq!(
+        body["messages"][1],
+        json!({"role":"tool","tool_call_id":"a","content":"prefix"})
+    );
+    assert_eq!(
+        body["messages"][2],
+        json!({"role":"tool","tool_call_id":"b","content":"second"})
+    );
+}
+
+#[test]
 fn anthropic_tool_images_obey_content_kind_and_call_boundaries() {
     let pair = ProtocolTransform::global()
         .bind(
@@ -150,16 +283,6 @@ fn anthropic_tool_images_obey_content_kind_and_call_boundaries() {
             {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"read","input":{}}]},
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":content,"cache_control":{"type":"ephemeral"}}]}
         ]})).unwrap();
-        if content == json!([image]) {
-            let native = ProtocolTransform::global()
-                .bind(ANTHROPIC_MESSAGES_2023_06_01, ANTHROPIC_MESSAGES_2023_06_01)
-                .unwrap();
-            let replay = native.encode_request(request.clone()).unwrap().body;
-            assert_eq!(
-                replay["messages"][2]["content"][0]["content"][0]["cache_control"],
-                json!({"type":"ephemeral"})
-            );
-        }
         let body = pair.encode_request(request).unwrap().body;
         let messages = body["messages"].as_array().unwrap();
         assert!(!body.to_string().contains("discard"));

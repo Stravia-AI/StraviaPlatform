@@ -1091,7 +1091,7 @@ fn project_tool_results(messages: Vec<AiItem>) -> Vec<AiItem> {
             } = block
             {
                 let hint = (!tool_use_id.trim().is_empty()).then_some(tool_use_id);
-                if seen_result && hint != id && !parts.is_empty() {
+                if !parts.is_empty() && hint != id && (seen_result || id.is_some()) {
                     out.push(AiItem {
                         role: Role::Tool,
                         content: MessageContent::Blocks(std::mem::take(&mut parts)),
