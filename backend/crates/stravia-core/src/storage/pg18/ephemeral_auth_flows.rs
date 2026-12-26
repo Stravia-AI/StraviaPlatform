@@ -126,13 +126,39 @@ impl Pg18DomainStore {
             return Err(FlowError::InvalidLifetime);
         }
         let key = digest(credential)?;
-        // 申请不是热路径。用可串行化事务保护容量谓词，冲突显式返回，不超发或驱逐批准中的申请。
+        // 仅重试数据库已中止的事务，重新读取容量和淘汰条件；提交结果未知时不得重放。
+        const MAX_RETRIES: u8 = 8;
+        let mut retries = 0;
+        loop {
+            let result = self
+                .try_start_auth_flow(kind, &key, code.as_deref(), &payload, ttl_seconds)
+                .await;
+            match result {
+                Err(FlowError::Database(DbError::SerializationConflict(_)))
+                    if retries < MAX_RETRIES =>
+                {
+                    retries += 1;
+                    tokio::task::yield_now().await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn try_start_auth_flow(
+        &self,
+        kind: FlowKind,
+        key: &str,
+        code: Option<&str>,
+        payload: &serde_json::Value,
+        ttl_seconds: i32,
+    ) -> Result<FlowStatus, FlowError> {
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        if let Some(code) = &code {
+        if let Some(code) = code {
             sqlx::query("UPDATE ephemeral_auth_flows SET state='expired',updated_at=clock_timestamp()
                 WHERE user_code=$1 AND flow_kind='cli_device_flow' AND state='pending' AND expires_at<=clock_timestamp()")
                 .bind(code).execute(&mut *tx).await.map_err(map_sqlx_error)?;

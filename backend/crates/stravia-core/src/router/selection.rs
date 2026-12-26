@@ -27,6 +27,7 @@ use crate::plugin::manager::VendorPlugins;
 use crate::rpm::runtime::WaitVersion;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
+use crate::storage::pg18::routing_availability::RoutingAvailabilityIndex;
 use stravia_worker::{
     WorkerEvent, WorkerModelRecord, WorkerModelSelectionPolicy, WorkerRuntimeConnectionState,
     WorkerRuntimeSnapshot, WorkerRuntimeView,
@@ -142,6 +143,7 @@ pub(crate) struct RouteSelector {
 
 #[derive(Default)]
 struct TargetEligibility {
+    pg18: Option<Arc<RoutingAvailabilityIndex>>,
     eligible: HashSet<String>,
     worker_targets: HashMap<String, WorkerTargetSchedulingState>,
     provider_model_aliases: HashMap<String, String>,
@@ -239,6 +241,7 @@ impl RouteSelector {
             eligible,
             worker_targets,
             provider_model_aliases,
+            pg18,
         } = self.modality_eligible_targets(route, false).await?;
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
@@ -280,7 +283,7 @@ impl RouteSelector {
             .as_ref()
             .map(|matched| matched.target_key.clone());
         let mut snapshot = self
-            .scheduling_snapshot(&route.targets, observer)
+            .scheduling_snapshot(&route.targets, observer, pg18)
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
@@ -336,7 +339,8 @@ impl RouteSelector {
         let vendor_by_provider = if rejected_vendors.is_empty() {
             std::collections::HashMap::new()
         } else {
-            self.provider_vendor_map(route).await?
+            self.provider_vendor_map(route, snapshot.pg18.as_deref())
+                .await?
         };
         if !rejected_vendors.is_empty() {
             policy.retain(|target| {
@@ -410,6 +414,7 @@ impl RouteSelector {
     async fn provider_vendor_map(
         &self,
         route: &RouteConfig,
+        pg18: Option<&RoutingAvailabilityIndex>,
     ) -> Result<std::collections::HashMap<String, Option<String>>, SelectionError> {
         let mut vendors = std::collections::HashMap::new();
         for target in route.targets.iter().filter(|target| target.enabled) {
@@ -418,6 +423,13 @@ impl RouteSelector {
             };
             let provider_id = provider_id.as_str();
             if vendors.contains_key(provider_id) {
+                continue;
+            }
+            if let Some(index) = pg18 {
+                vendors.insert(
+                    provider_id.to_owned(),
+                    super::vendor_rejection::normalize_vendor(index.vendor(provider_id)),
+                );
                 continue;
             }
             let vendor = self
@@ -447,8 +459,14 @@ impl RouteSelector {
             .candidates()
             .filter_map(|candidate| candidate.provider_id().map(|id| id.to_string()))
             .collect();
+        let pg18 = self.policy_state.availability_snapshot();
         for provider_id in provider_ids {
             if vendor_by_provider.contains_key(&provider_id) {
+                continue;
+            }
+            if let Some(index) = &pg18 {
+                let vendor = super::vendor_rejection::normalize_vendor(index.vendor(&provider_id));
+                vendor_by_provider.insert(provider_id, vendor);
                 continue;
             }
             let vendor = self
@@ -496,11 +514,12 @@ impl RouteSelector {
             eligible,
             worker_targets,
             provider_model_aliases,
+            pg18,
         } = self
             .modality_eligible_targets(route, requires_image)
             .await?;
         let mut snapshot = self
-            .scheduling_snapshot(&route.targets, observer)
+            .scheduling_snapshot(&route.targets, observer, pg18)
             .await
             .map_err(SelectionError::SchedulingEvidence)?;
         snapshot.worker_targets = worker_targets;
@@ -1019,7 +1038,11 @@ impl RouteSelector {
         requires_image: bool,
     ) -> Result<TargetEligibility, SelectionError> {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
-        let mut eligibility = TargetEligibility::default();
+        // 资格、价格、暂停窗口与失败归因共用同一版，不跨 await 持有 ArcSwap Guard。
+        let mut eligibility = TargetEligibility {
+            pg18: self.policy_state.availability_snapshot(),
+            ..Default::default()
+        };
         let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
         let space_id = if purpose.is_text_retrieval() {
             Some(
@@ -1051,12 +1074,20 @@ impl RouteSelector {
                     if purpose.is_text_retrieval() {
                         continue;
                     }
-                    let model = self
-                        .storage
-                        .provider_models()
-                        .find(provider_id.as_str(), model_id.as_str())
-                        .await
-                        .map_err(SelectionError::SchedulingEvidence)?;
+                    let loaded;
+                    let model = if let Some(index) = &eligibility.pg18 {
+                        index
+                            .model(provider_id.as_str(), model_id.as_str())
+                            .map(|m| &m.record)
+                    } else {
+                        loaded = self
+                            .storage
+                            .provider_models()
+                            .find(provider_id.as_str(), model_id.as_str())
+                            .await
+                            .map_err(SelectionError::SchedulingEvidence)?;
+                        loaded.as_ref()
+                    };
                     if let Some(model) = model.filter(|model| {
                         model.effective_available()
                             && model.metadata.supports_route_purpose(purpose)
@@ -1076,18 +1107,24 @@ impl RouteSelector {
                                         entry.into_mut()
                                     }
                                     std::collections::hash_map::Entry::Vacant(entry) => {
-                                        let provider = self
-                                            .storage
-                                            .providers()
-                                            .get(provider_id.as_str())
-                                            .await
-                                            .map_err(SelectionError::SchedulingEvidence)?;
-                                        entry.insert((
-                                            provider
-                                                .as_ref()
-                                                .is_none_or(|provider| provider.is_enabled),
-                                            provider.and_then(|p| p.vendor),
-                                        ))
+                                        let id = provider_id.as_str();
+                                        if let Some(index) = &eligibility.pg18 {
+                                            entry.insert((
+                                                index.at(id, None).is_some_and(|p| p.enabled),
+                                                index.vendor(id).map(str::to_owned),
+                                            ))
+                                        } else {
+                                            let provider =
+                                                self.storage
+                                                    .providers()
+                                                    .get(id)
+                                                    .await
+                                                    .map_err(SelectionError::SchedulingEvidence)?;
+                                            entry.insert((
+                                                provider.as_ref().is_none_or(|p| p.is_enabled),
+                                                provider.and_then(|p| p.vendor),
+                                            ))
+                                        }
                                     }
                                 };
                             if !*is_enabled {
@@ -1131,7 +1168,7 @@ impl RouteSelector {
                         if model.model_id != model_id.as_str() {
                             eligibility
                                 .provider_model_aliases
-                                .insert(key.clone(), model.model_id);
+                                .insert(key.clone(), model.model_id.clone());
                         }
                         eligibility.eligible.insert(key);
                     }
@@ -1339,26 +1376,30 @@ impl RouteSelector {
             };
             let provider_id = provider_id.as_str();
             let key = target_key(provider_id, model.as_str());
-            let is_paused = snapshot.allowance_suspended_providers.contains(provider_id)
+            let state = snapshot.provider_eligibility(provider_id);
+            let is_paused = state.suspended
                 || snapshot.model_allowance_suspended(
                     &key,
                     provider_id,
                     model.as_str(),
                     now_unix_ms,
                 );
-            let is_held = snapshot.account_held_providers.contains(provider_id);
-            let is_invalid = snapshot.credential_invalid_providers.contains(provider_id);
+            let is_held = state.account_held;
+            let is_invalid = state.credential_invalid;
             let is_cooling = self
                 .policy_state
                 .target_status(&key)
                 .cooldown_remaining_ms
                 .is_some();
-            let is_enabled = self
-                .storage
-                .providers()
-                .get(provider_id)
-                .await?
-                .is_some_and(|provider| provider.is_enabled);
+            let is_enabled = if snapshot.pg18.is_some() {
+                state.enabled
+            } else {
+                self.storage
+                    .providers()
+                    .get(provider_id)
+                    .await?
+                    .is_some_and(|provider| provider.is_enabled)
+            };
 
             let routing_hold = snapshot.model_routing_hold(&key, provider_id, model.as_str());
             any_routing_hold |= routing_hold;
@@ -1402,6 +1443,7 @@ impl RouteSelector {
         &self,
         targets: &[TargetConfig],
         observer: Option<&RunObserver>,
+        pg18: Option<Arc<RoutingAvailabilityIndex>>,
     ) -> anyhow::Result<RouteSchedulingSnapshot> {
         let usage = self.storage.usage_stats().route_scheduling_snapshot().await;
         if usage.stale
@@ -1411,29 +1453,26 @@ impl RouteSelector {
                 reason: "usage_stats_snapshot_stale".into(),
             });
         }
-        let providers = self.storage.providers();
-        let (
-            credential_invalid_providers,
-            allowance_suspended_providers,
-            account_held_providers,
-            model_allowance_suspensions,
-        ) = tokio::try_join!(
-            providers.credential_invalid_provider_ids(),
-            providers.allowance_suspended_provider_ids(),
-            providers.account_held_provider_ids(),
-            providers.model_allowance_suspensions(),
-        )?;
         let mut snapshot = RouteSchedulingSnapshot {
+            pg18,
             model_routing_holds: self.policy_state.model_routing_holds.load_full(),
             targets: usage.targets,
-            disabled_providers: HashSet::new(),
-            credential_invalid_providers,
-            allowance_suspended_providers,
-            account_held_providers,
-            model_allowance_suspensions,
-            worker_targets: HashMap::new(),
-            provider_model_aliases: HashMap::new(),
+            ..Default::default()
         };
+        if snapshot.pg18.is_none() {
+            let providers = self.storage.providers();
+            (
+                snapshot.credential_invalid_providers,
+                snapshot.allowance_suspended_providers,
+                snapshot.account_held_providers,
+                snapshot.model_allowance_suspensions,
+            ) = tokio::try_join!(
+                providers.credential_invalid_provider_ids(),
+                providers.allowance_suspended_provider_ids(),
+                providers.account_held_provider_ids(),
+                providers.model_allowance_suspensions(),
+            )?;
+        }
         let mut checked_providers = HashSet::new();
         for target in targets {
             let key = persisted_target_key(target);
@@ -1453,7 +1492,8 @@ impl RouteSelector {
             };
             let model = model.as_str();
             let provider_id = provider_id.as_str();
-            if target.enabled
+            if snapshot.pg18.is_none()
+                && target.enabled
                 && checked_providers.insert(provider_id)
                 && self
                     .storage
@@ -1464,7 +1504,14 @@ impl RouteSelector {
             {
                 snapshot.disabled_providers.insert(provider_id.to_owned());
             }
-            let pricing = match self.policy_state.pricing(provider_id, model).await {
+            let probe = if let Some(view) = &snapshot.pg18 {
+                PricingProbe::Hit(view.model(provider_id, model).map(|m| TargetPricing {
+                    cost: m.cost.clone(),
+                }))
+            } else {
+                self.policy_state.pricing(provider_id, model).await
+            };
+            let pricing = match probe {
                 PricingProbe::Hit(pricing) => pricing,
                 PricingProbe::Miss(generation) => {
                     let loaded = self
@@ -1818,6 +1865,7 @@ mod tests {
     /// Storage backed by `MemoryStorage` whose usage snapshot and provider-model
     /// lookup can be shaped per test.
     struct FixtureStorage {
+        deny_routing_reads: bool,
         delegate: MemoryStorage,
         usage: FixtureUsageStats,
         models: FixtureProviderModels,
@@ -1827,6 +1875,7 @@ mod tests {
         fn new() -> Self {
             let delegate = MemoryStorage::new(Vec::new(), Vec::new(), Vec::new());
             Self {
+                deny_routing_reads: false,
                 usage: FixtureUsageStats {
                     delegate: delegate.clone(),
                     snapshot: RouteSchedulingUsage::default(),
@@ -2123,6 +2172,7 @@ mod tests {
         }
 
         fn providers(&self) -> &dyn ProviderStore {
+            assert!(!self.deny_routing_reads, "unexpected Provider query");
             self.delegate.providers()
         }
 
@@ -2138,6 +2188,7 @@ mod tests {
             self.delegate.fingerprints()
         }
         fn provider_models(&self) -> &dyn ProviderModelStore {
+            assert!(!self.deny_routing_reads, "unexpected Provider Model query");
             &self.models
         }
 
@@ -2455,6 +2506,78 @@ mod tests {
         }
         .expect("select prompt-cache conversation");
         assert_eq!(next_provider(&mut policy).as_deref(), Some("primary"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PG 18"]
+    async fn pg18_selection_uses_projection_without_provider_queries() -> anyhow::Result<()> {
+        use crate::storage::pg18::{Pg18DomainStore, routing_availability::RoutingAvailability};
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = db.pool();
+        sqlx::query("INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('p','p','openai','https://example.invalid','')").execute(pool.primary()).await?;
+        sqlx::query(r#"INSERT INTO provider_models(provider_id,model_id,source_kind,presence,metadata_json) VALUES ('p','v/Model','manual','present','{"modalities":{"input":["text"],"output":["text"]},"cost":{"input":2}}')"#).execute(pool.primary()).await?;
+        let hub = Arc::new(pool.connect_notify_hub().await?);
+        let projection = Arc::new(RoutingAvailability::attach(pool.clone(), &hub).await?);
+        let mut storage = FixtureStorage::new();
+        storage.deny_routing_reads = true;
+        let fixture = fixture(Arc::new(storage), no_continuation());
+        fixture
+            .policy_state
+            .attach_pg18_availability(projection.clone())?;
+        let route = route(vec![target("p", 0)]);
+        let choose = || async {
+            fixture
+                .selector
+                .select_independent(
+                    &principal(),
+                    &route,
+                    0,
+                    false,
+                    None,
+                    &CooldownAttempts::default(),
+                )
+                .await
+        };
+        let store = Pg18DomainStore::new(pool.clone());
+        let snapshot = fixture
+            .selector
+            .scheduling_snapshot(&route.targets, None, Some(projection.snapshot()))
+            .await?;
+        assert_eq!(snapshot.targets[0].cost_input, Some(2.0));
+        assert_eq!(
+            next_provider(&mut choose().await.expect("available")).as_deref(),
+            Some("p")
+        );
+        let now = chrono::Utc::now();
+        store
+            .providers()
+            .record_model_allowance_suspension(
+                "p",
+                "v/Model",
+                now.timestamp_micros(),
+                now.timestamp_millis() + 60_000,
+            )
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            while !projection.snapshot().model_suspended("p", "v/Model") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(matches!(
+            choose().await,
+            Err(SelectionError::AllowanceSuspended)
+        ));
+        drop(fixture);
+        Arc::into_inner(projection)
+            .expect("projection released")
+            .shutdown()
+            .await?;
+        Arc::into_inner(hub)
+            .expect("listener released")
+            .shutdown()
+            .await;
+        Ok(())
     }
 
     #[tokio::test]
@@ -3181,7 +3304,7 @@ mod tests {
     ) -> Vec<(String, Option<f64>, Option<f64>)> {
         fixture
             .selector
-            .scheduling_snapshot(&route.targets, None)
+            .scheduling_snapshot(&route.targets, None, None)
             .await
             .expect("snapshot")
             .targets
@@ -3305,7 +3428,7 @@ mod tests {
 
         // The unknown model is probed once and cached as a negative entry.
         let snapshot = selector
-            .scheduling_snapshot(&route.targets, None)
+            .scheduling_snapshot(&route.targets, None, None)
             .await
             .expect("snapshot");
         assert_eq!(costs(snapshot), Some((None, None)));
@@ -3326,7 +3449,7 @@ mod tests {
             .await
             .expect("create manual model");
         let snapshot = selector
-            .scheduling_snapshot(&route.targets, None)
+            .scheduling_snapshot(&route.targets, None, None)
             .await
             .expect("snapshot after create");
         assert_eq!(costs(snapshot), Some((Some(1.5), Some(3.0))));
@@ -3358,7 +3481,7 @@ mod tests {
             .await
             .expect("update model");
         let snapshot = selector
-            .scheduling_snapshot(&route.targets, None)
+            .scheduling_snapshot(&route.targets, None, None)
             .await
             .expect("snapshot after update");
         assert_eq!(costs(snapshot), Some((Some(4.0), Some(8.0))));
@@ -3369,7 +3492,7 @@ mod tests {
             .await
             .expect("delete model");
         let snapshot = selector
-            .scheduling_snapshot(&route.targets, None)
+            .scheduling_snapshot(&route.targets, None, None)
             .await
             .expect("snapshot after delete");
         assert_eq!(costs(snapshot), Some((None, None)));

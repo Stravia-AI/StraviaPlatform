@@ -1108,6 +1108,7 @@ pub(super) async fn bump_config_epoch(tx: &mut Connection) -> anyhow::Result<()>
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+    super::routing_availability::publish_availability_changed(tx).await?;
     Ok(())
 }
 

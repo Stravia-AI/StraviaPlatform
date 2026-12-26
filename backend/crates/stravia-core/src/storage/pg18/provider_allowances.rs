@@ -85,6 +85,7 @@ impl Pg18DomainStore {
         if row.lease_owner.is_some() != row.lease_until.is_some() {
             return Err(DbError::Other("invalid refresh lease".into()));
         }
+        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
         let result = sqlx::query(
             "INSERT INTO provider_allowance_latest AS l
              (provider_id,account_identity,snapshot,sampled_at,next_refresh_at,backoff_until)
@@ -108,9 +109,13 @@ impl Pg18DomainStore {
         .bind(row.backoff_until)
         .bind(&row.lease_owner)
         .bind(row.lease_until)
-        .execute(self.pool.primary())
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        if result.rows_affected() == 1 {
+            super::routing_availability::publish_availability_changed(&mut tx).await?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result.rows_affected() == 1)
     }
 

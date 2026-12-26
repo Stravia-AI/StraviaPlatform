@@ -1,3 +1,4 @@
+use super::routing_availability::publish_availability_changed;
 use super::*;
 use crate::db::models::{
     AllowanceSuspensionState, CreateProviderRecord, Provider, ProviderAccountHoldState,
@@ -183,7 +184,7 @@ async fn clear_model_windows(
     model: Option<&str>,
     through: i64,
 ) -> anyhow::Result<bool> {
-    sqlx::query_scalar(
+    let resumed: bool = sqlx::query_scalar(
         "WITH removed AS (
         DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id IN (
             SELECT model_id FROM provider_allowance_suspensions
@@ -195,10 +196,13 @@ async fn clear_model_windows(
     .bind(id)
     .bind(model)
     .bind(micros(through)?)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await
-    .map_err(map_sqlx_error)
-    .map_err(Into::into)
+    .map_err(map_sqlx_error)?;
+    if resumed {
+        publish_availability_changed(conn).await?;
+    }
+    Ok(resumed)
 }
 
 #[async_trait]
@@ -235,6 +239,7 @@ impl ProviderStore for Pg18DomainStore {
             .await
             .map_err(map_sqlx_error)?
             .decode()?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(saved)
     }
@@ -326,6 +331,7 @@ impl ProviderStore for Pg18DomainStore {
             .await
             .map_err(map_sqlx_error)?
             .decode()?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(saved)
     }
@@ -350,6 +356,7 @@ impl ProviderStore for Pg18DomainStore {
             .await
             .map_err(map_sqlx_error)?
             .decode()?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit()
             .await
             .map_err(map_sqlx_error)
@@ -402,6 +409,7 @@ impl ProviderStore for Pg18DomainStore {
             .await
             .map_err(map_sqlx_error)?;
 
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -494,6 +502,7 @@ impl ProviderStore for Pg18DomainStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
+            publish_availability_changed(&mut tx).await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(updated.rows_affected() == 1)
@@ -561,6 +570,7 @@ impl ProviderStore for Pg18DomainStore {
            effective_range=CASE WHEN triggered_keys && $2 THEN effective_range END
            WHERE provider_id=$1 AND model_id IS NULL AND upper_inf(effective_range) AND NOT triggered_keys <@ $2")
            .bind(id).bind(&keys).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -609,6 +619,7 @@ impl ProviderStore for Pg18DomainStore {
         sqlx::query("INSERT INTO provider_allowance_suspensions(provider_id,suspended,suspended_at,triggered_keys,earliest_reset_at,evidence_at,effective_range)
         VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $2 THEN tstzrange(COALESCE($3,$6),NULL,'[)') END)")
         .bind(id).bind(state.suspended).bind(start).bind(&state.triggered_keys).bind(state.earliest_reset_at.map(millis).transpose()?).bind(evidence).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(true)
     }
@@ -701,6 +712,7 @@ impl ProviderStore for Pg18DomainStore {
         )
         .bind(provider_id).bind(model_id).bind(observed).bind(until)
         .execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -850,6 +862,9 @@ impl ProviderStore for Pg18DomainStore {
         .bind(micros(evidence.started_at_micros)?)
         .execute(&mut *tx)
         .await.map_err(map_sqlx_error)?;
+        if result.rows_affected() == 1 {
+            publish_availability_changed(&mut tx).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result.rows_affected() == 1)
     }
@@ -859,6 +874,7 @@ impl ProviderStore for Pg18DomainStore {
         id: &str,
         started_at_micros: i64,
     ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
         let now = Utc::now();
         let result = sqlx::query(
             "UPDATE provider_account_holds
@@ -871,9 +887,13 @@ impl ProviderStore for Pg18DomainStore {
         .bind(now)
         .bind(micros(started_at_micros)?)
         .bind(id)
-        .execute(self.pool.primary())
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        if result.rows_affected() == 1 {
+            publish_availability_changed(&mut tx).await?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result.rows_affected() == 1)
     }
 
@@ -923,6 +943,9 @@ impl ProviderStore for Pg18DomainStore {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        if was_held {
+            publish_availability_changed(&mut tx).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(was_held)
     }
@@ -1020,18 +1043,26 @@ impl ProviderStore for Pg18DomainStore {
         }
         let transition=sqlx::query_as::<_,(String,String,i64,i64)>("UPDATE providers SET credential_status='invalid',credential_invalid_at=COALESCE(credential_invalid_at,now()),revision=revision+1 WHERE id=$1 AND credential_status='ok' RETURNING OLD.credential_status,NEW.credential_status,OLD.revision,NEW.revision")
         .bind(id).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
+        if transition.is_some() {
+            publish_availability_changed(&mut tx).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(transition.is_some_and(|(old, new, revision, next)| old != new && next > revision))
     }
     async fn clear_credential_invalid(&self, id: &str) -> anyhow::Result<()> {
         // 仅在失效时落写：周期性的 OAuth 主动刷新不应空转 revision，
         // 否则会让在途请求锁定的凭据代际无故过期、丢弃真实 401 证据。
-        sqlx::query(
+        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+        let result = sqlx::query(
     "UPDATE providers SET credential_status = 'ok', credential_invalid_at = NULL, revision = revision + 1 WHERE id = $1 AND credential_status = 'invalid'",
             )
             .bind(id)
-            .execute(self.pool.primary())
+            .execute(&mut *tx)
             .await.map_err(map_sqlx_error)?;
+        if result.rows_affected() == 1 {
+            publish_availability_changed(&mut tx).await?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
 

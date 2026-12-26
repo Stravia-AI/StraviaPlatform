@@ -1,6 +1,7 @@
 //! 一个副本一个刷新任务。先订阅再读初始快照，重连和广播溢出都重新对账。
 use crate::provider_models::{
-    ModelIndex, NewProviderModelRecord, ProviderModelMetadata, SnapshotState,
+    ModelCost, ModelIndex, NewProviderModelRecord, ProviderModelMetadata, ProviderModelRecord,
+    SnapshotState,
 };
 use arc_swap::ArcSwap;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -40,9 +41,11 @@ pub async fn publish_availability_changed(
 
 // 同一语句保证 READ COMMITTED 下的事务精读也只观察一个版本。分别聚合以免模型与暂停窗口相乘。
 const PROJECTION:&str="WITH t AS (SELECT clock_timestamp() AS ts)
-    SELECT t.ts,p.id,p.is_enabled,p.credential_status='invalid' AS invalid,p.guarded_allowance_keys,
+    SELECT t.ts,p.id,p.vendor,p.is_enabled,p.credential_status='invalid' AS invalid,p.guarded_allowance_keys,
            coalesce(h.held,false) AS held,CASE WHEN h.held THEN h.reason END AS reason,l.backoff_until,
-           coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,source_kind,presence,selection_policy,lifecycle_status))
+           coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,source_kind,presence,selection_policy,lifecycle_status,
+                         jsonb_build_object('modalities',metadata_json->'modalities','cost',metadata_json->'cost',
+                                            'selector',metadata_json->'selector','capabilities',metadata_json->'capabilities')))
                      FROM provider_models WHERE provider_id=p.id),'[]') AS models,
            coalesce((SELECT jsonb_agg(jsonb_build_array(model_id,lower(effective_range),upper(effective_range),
                                                         triggered_keys,earliest_reset_at))
@@ -51,7 +54,14 @@ const PROJECTION:&str="WITH t AS (SELECT clock_timestamp() AS ts)
     FROM t CROSS JOIN providers p LEFT JOIN provider_account_holds h ON h.provider_id=p.id
     LEFT JOIN provider_allowance_latest l ON l.provider_id=p.id WHERE $1::text IS NULL OR p.id=$1";
 
-type ModelRow = (String, String, String, String, Option<String>);
+type ModelRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    ProviderModelMetadata,
+);
 type WindowRow = (
     Option<String>,
     DateTime<Utc>,
@@ -61,34 +71,48 @@ type WindowRow = (
 );
 struct Provider {
     state: ProviderAvailability,
-    models: ModelIndex,
+    vendor: Option<String>,
+    aliases: ModelIndex,
+    models: HashMap<String, RoutingModel>,
     windows: Vec<Suspension>,
     model_windows: HashMap<String, Vec<Suspension>>,
 }
 
+pub(crate) struct RoutingModel {
+    pub record: ProviderModelRecord,
+    pub cost: Option<Arc<ModelCost>>,
+}
+
 impl Provider {
+    fn model(&self, id: &str) -> Option<&RoutingModel> {
+        // 规范 ID 热路径只借用；非规范 ID 复用完整候选集的别名消歧规则。
+        self.models
+            .get(id)
+            .or_else(|| self.models.get(&self.aliases.find(id)?.model_id))
+    }
+
     fn decode(row: &DbRow) -> anyhow::Result<Self> {
         let mut records = Vec::new();
-        let models = Vec::<ModelRow>::deserialize(row.get_json("models")?)?;
-        for (model_id, source, presence, policy, status) in models {
-            // 仅供 ModelIndex 消歧及 effective_available 判定，不加载价格、凭据或完整元数据。
-            records.push(
-                NewProviderModelRecord {
-                    provider_id: row.get_str("id")?.into(),
-                    model_id,
-                    source_kind: source.parse()?,
-                    snapshot_state: SnapshotState::Unregistered,
-                    source_metadata: None,
-                    metadata_source_provider_id: None,
-                    presence: presence.parse()?,
-                    selection_policy: policy.parse()?,
-                    metadata: ProviderModelMetadata {
-                        status,
-                        ..Default::default()
-                    },
-                }
-                .into_record(String::new()),
-            );
+        let rows = Vec::<ModelRow>::deserialize(row.get_json("models")?)?;
+        let mut models = HashMap::with_capacity(rows.len());
+        for (model_id, source, presence, policy, status, mut metadata) in rows {
+            let mut record = NewProviderModelRecord {
+                provider_id: row.get_str("id")?.into(),
+                model_id,
+                source_kind: source.parse()?,
+                snapshot_state: SnapshotState::Unregistered,
+                source_metadata: None,
+                metadata_source_provider_id: None,
+                presence: presence.parse()?,
+                selection_policy: policy.parse()?,
+                metadata: ProviderModelMetadata::default(),
+            }
+            .into_record(String::new());
+            records.push(record.clone());
+            metadata.status = status;
+            let cost = metadata.cost.take().map(Arc::new);
+            record.metadata = metadata;
+            models.insert(record.model_id.clone(), RoutingModel { record, cost });
         }
         let mut windows = Vec::new();
         let mut model_windows = HashMap::<String, Vec<Suspension>>::new();
@@ -119,7 +143,9 @@ impl Provider {
             },
             windows,
             model_windows,
-            models: ModelIndex::new(records),
+            vendor: row.get_opt_str("vendor")?.map(str::to_owned),
+            aliases: ModelIndex::new(records),
+            models,
         })
     }
 }
@@ -128,6 +154,14 @@ pub struct RoutingAvailabilityIndex {
     providers: HashMap<String, Provider>,
     db_now: Option<DateTime<Utc>>,
     captured_at: Instant,
+}
+
+impl std::fmt::Debug for RoutingAvailabilityIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutingAvailabilityIndex")
+            .field("provider_count", &self.providers.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl RoutingAvailabilityIndex {
@@ -160,24 +194,46 @@ impl RoutingAvailabilityIndex {
         Ok(next)
     }
 
+    pub(crate) fn vendor(&self, provider: &str) -> Option<&str> {
+        self.providers.get(provider)?.vendor.as_deref()
+    }
+
+    pub(crate) fn model(&self, provider: &str, id: &str) -> Option<&RoutingModel> {
+        self.providers.get(provider)?.model(id)
+    }
+
+    pub(crate) fn model_suspended(&self, provider: &str, canonical: &str) -> bool {
+        self.providers
+            .get(provider)
+            .and_then(|p| p.model_windows.get(canonical))
+            .is_some_and(|windows| {
+                self.now()
+                    .is_some_and(|now| windows.iter().any(|w| w.contains(now)))
+            })
+    }
+
+    fn now(&self) -> Option<DateTime<Utc>> {
+        Some(self.db_now? + TimeDelta::from_std(self.captured_at.elapsed()).ok()?)
+    }
+
     /// 数据库时钟与单调经过时间共同决定区间边界，不使用副本墙钟。
     pub fn at(&self, provider_id: &str, model_id: Option<&str>) -> Option<ProviderAvailability> {
         let provider = self.providers.get(provider_id)?;
-        let now = self.db_now? + TimeDelta::from_std(self.captured_at.elapsed()).ok()?;
+        let now = self.now()?;
         let active =
             |windows: &[Suspension]| windows.iter().find(|window| window.contains(now)).cloned();
         let mut state = provider.state.clone();
         state.refresh_backoff_until = state.refresh_backoff_until.filter(|until| *until > now);
         state.suspension = active(&provider.windows);
         if let Some(id) = model_id {
-            let record = provider.models.find(id)?;
+            let record = &provider.model(id)?.record;
             state.model = Some(ModelAvailability {
                 enabled: record.effective_available(),
                 suspension: provider
                     .model_windows
                     .get(&record.model_id)
                     .and_then(|windows| active(windows)),
-                model_id: record.model_id,
+                model_id: record.model_id.clone(),
             });
         }
         Some(state)

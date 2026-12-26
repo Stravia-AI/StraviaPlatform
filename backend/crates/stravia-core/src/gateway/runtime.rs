@@ -30,25 +30,27 @@ async fn load_client_installation_id(
 
 const BACKGROUND_MARKETPLACE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
+fn external_cache_url(config: &GatewayConfig) -> Option<&str> {
+    config
+        .cache
+        .redis_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+}
+
 async fn open_runtime_cache(
     config: &GatewayConfig,
     storage_kind: RuntimeStorageKind,
 ) -> anyhow::Result<crate::runtime_cache::RuntimeCache> {
-    match storage_kind {
-        RuntimeStorageKind::Memory | RuntimeStorageKind::Sqlite => Ok(
-            crate::runtime_cache::RuntimeCache::tinyufo(config.cache.capacity_bytes),
-        ),
-        RuntimeStorageKind::Postgres => {
-            let url = config
-                .cache
-                .redis_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("PostgreSQL requires cache.redis_url"))?;
-            crate::runtime_cache::RuntimeCache::redis(url, config.cache.capacity_bytes).await
-        }
+    if storage_kind == RuntimeStorageKind::Postgres
+        && let Some(url) = external_cache_url(config)
+    {
+        return crate::runtime_cache::RuntimeCache::redis(url, config.cache.capacity_bytes).await;
     }
+    Ok(crate::runtime_cache::RuntimeCache::tinyufo(
+        config.cache.capacity_bytes,
+    ))
 }
 
 async fn open_storage_runtime(
@@ -167,6 +169,19 @@ impl PreparedGateway {
 }
 
 impl Gateway {
+    /// v2 宿主在接收请求前注入同库的路由投影，负责持有 Hub 并在停机时关闭订阅。
+    /// v1 的 PostgreSQL 版本号不能作为启用 v2 表结构的依据。
+    pub fn attach_pg18_availability(
+        &self,
+        projection: Arc<storage::pg18::routing_availability::RoutingAvailability>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.storage_kind == RuntimeStorageKind::Postgres,
+            "PG 18 projection requires PostgreSQL storage"
+        );
+        self.route_policy_state.attach_pg18_availability(projection)
+    }
+
     /// 检查配置所需的运行时缓存，不执行 SQL 迁移或启动后台任务。
     /// SQLite 使用进程内缓存；PostgreSQL 的 Redis 地址或连接无效时返回脱敏错误。
     pub async fn check_runtime_cache(config: &GatewayConfig) -> anyhow::Result<()> {
@@ -389,6 +404,9 @@ impl Gateway {
         );
         let instance_id =
             stravia_worker::load_instance_id(storage.settings(), &client_installation_id).await?;
+        // RuntimeConfig 还会缓存鉴权，不能跨副本复用它的单进程失效语义。
+        // PG 保留 ArcSwap RouteCache + epoch 对账，v2 由 attach_pg18_availability
+        // 额外挂接通知驱动的只读配置；v1 未挂接时保持权威读取。
         let storage = if storage_kind == RuntimeStorageKind::Postgres {
             storage
         } else {
@@ -397,6 +415,21 @@ impl Gateway {
         storage.vendor_plugins().attach_volatile_store(
             crate::plugin::volatile_state::VolatileStore::for_installation(&client_installation_id),
         );
+        // 多副本无外部缓存时，给已有 ArcSwap<RouteCache> 使用短周期对账；
+        // 保留显式禁用轮询的语义。先取代际再装载，避免吞掉启动期间的提交。
+        let local_pg_epoch = if storage_kind == RuntimeStorageKind::Postgres
+            && external_cache_url(&config).is_none()
+            && !config.config_poll_interval.is_zero()
+        {
+            Some(
+                storage
+                    .settings()
+                    .get(crate::storage::CONFIG_EPOCH_KEY)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let model_cache = Arc::new(ArcSwap::from_pointee(
             router::RouteCache::load(storage.routes()).await?,
         ));
@@ -973,12 +1006,17 @@ impl Gateway {
 
         if !gw.config.config_poll_interval.is_zero() {
             let gw_poll = gw.background_clone();
-            let poll_interval = gw.config.config_poll_interval;
+            let mut poll_interval = gw.config.config_poll_interval;
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
-                let initial_epoch = tokio::select! {
-                    _ = cancellation.cancelled() => return,
-                    result = gw_poll.storage.settings().get(crate::storage::CONFIG_EPOCH_KEY) => result,
+                let initial_epoch = if let Some(epoch) = local_pg_epoch {
+                    poll_interval = poll_interval.min(Duration::from_millis(200));
+                    Ok(epoch)
+                } else {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        result = gw_poll.storage.settings().get(crate::storage::CONFIG_EPOCH_KEY) => result,
+                    }
                 };
                 let mut known_epoch: i64 = initial_epoch
                     .ok()
@@ -1528,6 +1566,61 @@ fn to_sql_backend_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn postgres_external_cache_is_optional() -> anyhow::Result<()> {
+        let mut config = GatewayConfig::default();
+        config.storage.backend = StorageBackendKind::Postgres;
+        Gateway::check_runtime_cache(&config).await?;
+        config.cache.redis_url = Some("  ".into());
+        Gateway::check_runtime_cache(&config).await?;
+        config.cache.redis_url = Some("invalid-scheme://localhost".into());
+        Gateway::check_runtime_cache(&config)
+            .await
+            .expect_err("configured cache must be validated");
+        config.storage.backend = StorageBackendKind::Sqlite;
+        Gateway::check_runtime_cache(&config).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
+    async fn v1_postgres_gateway_starts_without_redis() -> anyhow::Result<()> {
+        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "gateway_no_redis",
+            4,
+        )
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let mut config = GatewayConfig {
+            data_dir: dir.path().to_path_buf(),
+            config_poll_interval: Duration::from_secs(3),
+            ..Default::default()
+        };
+        config.storage.backend = StorageBackendKind::Postgres;
+        config.storage.postgres.url = Some(isolated.isolated_url()?);
+        let result = async {
+            let gw = Gateway::new(config).await?;
+            let previous = gw.model_cache.load_full();
+            gw.storage
+                .settings()
+                .set(crate::storage::CONFIG_EPOCH_KEY, "100")
+                .await?;
+            let refreshed = tokio::time::timeout(Duration::from_millis(500), async {
+                while Arc::ptr_eq(&previous, &gw.model_cache.load_full()) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            gw.shutdown().await;
+            refreshed?;
+            Ok(())
+        }
+        .await;
+        isolated.close().await?;
+        result
+    }
 
     #[tokio::test]
     async fn builder_host_preflight_can_abort_before_core_migrations() -> anyhow::Result<()> {

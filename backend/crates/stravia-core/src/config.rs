@@ -65,7 +65,7 @@ impl Default for GatewayStorageConfig {
 pub struct GatewayCacheConfig {
     /// 全部可丢弃派生值共享的逻辑字节预算，不是进程 RSS 上限。
     pub capacity_bytes: usize,
-    /// PostgreSQL 必须配置 Redis；SQLite 不使用此连接。
+    /// PostgreSQL 可选外部 Valkey / Redis-compatible 缓存；未配置或使用 SQLite 时采用进程内缓存。
     pub redis_url: Option<String>,
 }
 

@@ -13,6 +13,7 @@ use crate::db::identity::{
 };
 use crate::db::models::{RoutePurpose, RouteSelectionStrategy, TargetConfig};
 use crate::runtime_cache::RuntimeCache;
+use crate::storage::pg18::routing_availability::{RoutingAvailability, RoutingAvailabilityIndex};
 use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest, CanonicalPrefixView};
 use stravia_worker_contract::{TaskError, TaskErrorCategory};
 
@@ -120,8 +121,17 @@ pub(crate) struct WorkerTargetSchedulingState {
     pub capacity_version: u64,
 }
 
+#[derive(Default)]
+pub(super) struct ProviderEligibility {
+    pub enabled: bool,
+    pub credential_invalid: bool,
+    pub account_held: bool,
+    pub suspended: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RouteSchedulingSnapshot {
+    pub(super) pg18: Option<Arc<RoutingAvailabilityIndex>>,
     pub(super) model_routing_holds: Arc<crate::gateway::ModelRoutingHolds>,
     pub(super) targets: Vec<TargetSchedulingSnapshot>,
     /// 已禁用的 Provider id 集合；与 `target.enabled` 同层在资格装配时排除，
@@ -139,6 +149,26 @@ pub struct RouteSchedulingSnapshot {
 }
 
 impl RouteSchedulingSnapshot {
+    pub(super) fn provider_eligibility(&self, id: &str) -> ProviderEligibility {
+        if let Some(index) = &self.pg18 {
+            // 投影完整，未命中代表已删除，不回源，也不为每个请求复制多组 ID。
+            return index
+                .at(id, None)
+                .map(|state| ProviderEligibility {
+                    enabled: state.enabled,
+                    credential_invalid: state.credential_invalid,
+                    account_held: state.account_held,
+                    suspended: state.suspension.is_some(),
+                })
+                .unwrap_or_default();
+        }
+        ProviderEligibility {
+            enabled: !self.disabled_providers.contains(id),
+            credential_invalid: self.credential_invalid_providers.contains(id),
+            account_held: self.account_held_providers.contains(id),
+            suspended: self.allowance_suspended_providers.contains(id),
+        }
+    }
     pub(super) fn model_routing_hold(&self, key: &str, provider: &str, model: &str) -> bool {
         !self.model_routing_holds.is_empty()
             && self.model_routing_holds.contains_key(&(
@@ -156,12 +186,17 @@ impl RouteSchedulingSnapshot {
         model_id: &str,
         now_unix_ms: i64,
     ) -> bool {
+        let canonical = self
+            .provider_model_aliases
+            .get(target_key)
+            .map_or(model_id, String::as_str);
+        if let Some(index) = &self.pg18 {
+            return index.model_suspended(provider_id, canonical);
+        }
         model_allowance_is_suspended(
             &self.model_allowance_suspensions,
             provider_id,
-            self.provider_model_aliases
-                .get(target_key)
-                .map_or(model_id, String::as_str),
+            canonical,
             now_unix_ms,
         )
     }
@@ -282,6 +317,7 @@ pub struct TargetRuntimeStatus {
 
 #[derive(Clone)]
 pub struct RoutePolicyState {
+    pg18: Arc<std::sync::OnceLock<Arc<RoutingAvailability>>>,
     pub(crate) model_routing_holds: Arc<arc_swap::ArcSwap<crate::gateway::ModelRoutingHolds>>,
     origin: Instant,
     inner: Arc<Mutex<RoutePolicyStateInner>>,
@@ -456,6 +492,7 @@ impl RoutePolicyState {
         let vendor_rejections =
             super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
+            pg18: Default::default(),
             model_routing_holds: Default::default(),
             origin: Instant::now(),
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
@@ -466,6 +503,19 @@ impl RoutePolicyState {
             affinity,
             vendor_rejections,
         }
+    }
+
+    pub(crate) fn attach_pg18_availability(
+        &self,
+        projection: Arc<RoutingAvailability>,
+    ) -> anyhow::Result<()> {
+        self.pg18
+            .set(projection)
+            .map_err(|_| anyhow::anyhow!("PG 18 availability already attached"))
+    }
+
+    pub(super) fn availability_snapshot(&self) -> Option<Arc<RoutingAvailabilityIndex>> {
+        self.pg18.get().map(|projection| projection.snapshot())
     }
 
     pub(crate) fn affinity(&self) -> &super::cache_affinity::RouteAffinityStore {
@@ -940,14 +990,12 @@ impl RouteAttemptPolicy {
                 } => {
                     // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
                     // 均为持久化资格状态，不进入瞬态冷却探活。
+                    let state = snapshot.provider_eligibility(provider_id.as_str());
                     if context.purpose.is_text_retrieval()
-                        || snapshot.disabled_providers.contains(provider_id.as_str())
-                        || snapshot
-                            .credential_invalid_providers
-                            .contains(provider_id.as_str())
-                        || snapshot
-                            .allowance_suspended_providers
-                            .contains(provider_id.as_str())
+                        || !state.enabled
+                        || state.credential_invalid
+                        || state.suspended
+                        || state.account_held
                         || snapshot.model_routing_hold(
                             &key,
                             provider_id.as_str(),
@@ -959,9 +1007,6 @@ impl RouteAttemptPolicy {
                             model_id.as_str(),
                             now_unix_ms,
                         )
-                        || snapshot
-                            .account_held_providers
-                            .contains(provider_id.as_str())
                     {
                         continue;
                     }
