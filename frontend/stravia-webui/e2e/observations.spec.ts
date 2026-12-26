@@ -3130,6 +3130,79 @@ test.describe('Interaction Observation canvas', () => {
     await expect(users.last()).toContainText('所有平台id 统一更换，包括 artifact id，所有 agent 可见id 以及外壳一起改')
   })
 
+  test('switches cache diagnostics and timeline together without losing the expanded run', async ({ page }) => {
+    await installObservationFixture(page, false, true, false, (detail) => {
+      const run = detail.runs[0]
+      run.usage = { ...run.usage, input_tokens: 20, cache_read_tokens: 80, cache_write_tokens: 10 }
+      run.prefix_diagnostics = [
+        {
+          checkpoint: 'prefix_diagnostics',
+          controls_hash_prefix: 'fedcba9876543210',
+          total_items: 28,
+          total_units: 40,
+          matched_prefix_units: null,
+          divergence_item_index: null,
+          affinity_source: 'continuation',
+          trajectory_epoch: 0,
+          provider_switched: false,
+          protected_reasoning_stripped_count: 0,
+          configuration_updates_removed_count: 0,
+          mid_conv_system_downgraded_count: null,
+          inline_boundary_preserved: false,
+          continuation_trimmed_items: 25,
+        },
+      ]
+      const rows: Array<[string, Record<string, unknown>]> = [
+        ['run_admitted', {}],
+        ['model_turn_started', {}],
+        [
+          'target_attempt_started',
+          { attempt_id: 'a', provider_name: 'Antigravity Antigravity OAuth', upstream_model: 'cinder-pro' },
+        ],
+        [
+          'target_attempt_finished',
+          {
+            attempt_id: 'a',
+            status: 'completed',
+            first_token_ms: 600,
+            duration_ms: 4210,
+            usage: { output_tokens: 86 },
+          },
+        ],
+        ['model_turn_finished', { status: 'completed' }],
+        ['run_state_changed', { status: 'waiting_client' }],
+      ]
+      run.events = rows.map(([kind, payload], index) => ({
+        ...run.events[0],
+        sequence: index + 1,
+        occurred_at: run.started_at + index * 1100,
+        kind,
+        payload,
+      }))
+    })
+    await page.goto('/logs?interaction=interaction-cinder')
+    const inspector = page.getByRole('complementary', { name: 'Observation details' })
+    await inspector.getByRole('tab', { name: 'Diagnostics', exact: true }).click()
+    await inspector.locator('button[data-run="run-interaction-cinder"]').click()
+    const panel = inspector.locator('[data-prefix-diagnostics]')
+    await expect(panel).toContainText('80%')
+    await expect(panel).toContainText('resumed')
+    await expect(panel).not.toContainText('No baseline')
+    await expect(inspector).not.toContainText('Antigravity Antigravity')
+    await expect(inspector).toContainText('Waiting for the next client request')
+    const transitions = inspector.locator('button[data-group="transition"]')
+    await expect(transitions).toHaveCount(2)
+    await transitions.first().click()
+    await expect(inspector.locator('.stream-row[data-sequence="1"]')).toBeVisible()
+    await inspector.getByRole('radio', { name: 'Professional' }).click()
+    await expect(panel).toContainText('fedcba9876543210')
+    await expect(panel).toContainText('Not measured')
+    await expect(transitions).toHaveCount(0)
+    await expect(inspector.locator('.stream-row[data-sequence]')).toHaveCount(6)
+    await inspector.locator('.stream-row[data-sequence="3"]').click()
+    await expect(inspector.locator('pre:visible')).toContainText('Antigravity Antigravity OAuth')
+  })
+
   test('opens readable conversation bubbles while retaining raw events in diagnostics', async ({ page }) => {
     await installObservationFixture(page, false, true)
     await page.goto('/logs')
@@ -3243,7 +3316,8 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow).toHaveAttribute('aria-expanded', 'true')
     await expect(diagnostics.getByText('run-interaction-cinder', { exact: true })).toBeVisible()
     await expect(diagnostics.getByText(routeIds.cinder, { exact: true })).toBeVisible()
-    // 两条 fixture 原始事件加 run_admitted 与未识别事件构成主干；两条关联诊断收进过程事件组。
+    // 展开内部过渡步骤后，所有原始事件仍可单独查看。
+    for (const group of await diagnostics.locator('button[data-group="transition"]').all()) await group.click()
     await expect(rows).toHaveCount(4)
     const processGroup = diagnostics.locator('button[data-group="process"]')
     await expect(processGroup).toHaveAccessibleName(/^2 process events/)
@@ -3441,6 +3515,7 @@ test.describe('Interaction Observation canvas', () => {
     const processGroup = diagnostics.locator('button[data-group="process"]')
     await expect(processGroup).toHaveAccessibleName(/^4 process events/)
     await processGroup.click()
+    for (const group of await diagnostics.locator('button[data-group="transition"]').all()) await group.click()
     const observed: Array<{ kind: string; payload: unknown }> = []
     for (const row of await diagnostics.locator('.stream-row[data-sequence]:visible').all()) {
       await row.click()

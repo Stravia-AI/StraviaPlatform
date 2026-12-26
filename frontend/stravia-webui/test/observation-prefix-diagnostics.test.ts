@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test'
 import contractFixture from './fixtures/prefix-diagnostics-contract.json'
 import { observationEventSummary } from '../src/lib/observation-event-summary'
 import {
+  diagnosticCacheRatio,
+  simplePrefixSummary,
   extractPrefixDiagnosticsList,
   extractRunPrefixDiagnostics,
   formatPrefixDiagnostics,
@@ -10,6 +12,55 @@ import {
 } from '../src/lib/observation-prefix-diagnostics'
 import { getLocale, overwriteGetLocale, setLocale } from '../src/lib/paraglide/runtime.js'
 import type { ObservationEvent, PrefixDiagnosticsCheckpoint } from '../src/lib/types/observation'
+
+test('cache share uses management input including cache writes, never raw provider counts', () => {
+  // Anthropic: 10 ordinary + 10 written + 80 read; OpenAI/Gemini: 100 total including 80 read.
+  for (const write of [10, 0, null]) {
+    expect(diagnosticCacheRatio({ input_tokens: 20, cache_read_tokens: 80, cache_write_tokens: write })).toBe(0.8)
+  }
+  const usage = { input_tokens: 0, cache_read_tokens: 100, cache_write_tokens: null }
+  expect(diagnosticCacheRatio(usage)).toBe(1)
+  expect(diagnosticCacheRatio({ ...usage, input_tokens: 10, cache_read_tokens: 0 })).toBe(0)
+  expect(diagnosticCacheRatio({ ...usage, cache_read_tokens: 0 })).toBeNull()
+  expect(diagnosticCacheRatio({ ...usage, cache_read_tokens: null })).toBeNull()
+  for (const input_tokens of [null, -1, Number.MAX_SAFE_INTEGER, Infinity])
+    expect(diagnosticCacheRatio({ ...usage, input_tokens })).toBeNull()
+  expect(
+    diagnosticCacheRatio({
+      ...usage,
+      coverage: {
+        attempt_count: 2,
+        missing_input_tokens: 1,
+        missing_cache_read_tokens: 0,
+        missing_cache_write_tokens: 0,
+        missing_output_tokens: 0,
+        missing_reasoning_tokens: 0,
+      },
+    }),
+  ).toBeNull()
+})
+
+test('continuation and cache evidence do not require a prefix baseline; unknown is not zero', () => {
+  const resumed = {
+    ...fullCheckpoint,
+    provider_switched: false,
+    matched_prefix_units: null,
+    divergence_item_index: null,
+    continuation_trimmed_items: 5,
+    mid_conv_system_downgraded_count: null,
+    protected_reasoning_stripped_count: 0,
+    configuration_updates_removed_count: 0,
+  }
+  expect(simplePrefixSummary(resumed).conclusion).toContain('resumed')
+  expect(simplePrefixSummary(resumed).changes).toEqual([])
+  expect(simplePrefixSummary({ ...resumed, continuation_trimmed_items: 0 }, 30).conclusion).toContain('cache')
+  expect(simplePrefixSummary(fullCheckpoint).changes.length).toBeGreaterThan(2)
+  expect(
+    formatPrefixDiagnostics({ ...resumed, mid_conv_system_downgraded_count: 0 }).layer2.find(
+      (x) => x.key === 'mid_conv_system_downgraded_count',
+    )?.value,
+  ).toBe('0')
+})
 
 function makeEvent(sequence: number, kind: string, payload: unknown): ObservationEvent {
   return {
@@ -169,7 +220,7 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
       const minParsed = parsePrefixDiagnostics(minimalCheckpoint)!
       const minEn = formatPrefixDiagnostics(minParsed)
       expect(minEn.affinitySourceLabel).toBeNull()
-      expect(minEn.layer1.find((item) => item.key === 'prefix_match')?.value).toBe('No baseline / 3')
+      expect(minEn.layer1.find((item) => item.key === 'prefix_match')?.value).toBe('Not compared · 3 units')
       expect(minEn.layer1.find((item) => item.key === 'divergence_item_index')?.value).toBe('—')
       expect(minEn.layer1.find((item) => item.key === 'affinity_source')?.value).toBe('—')
       expect(minEn.layer2.find((item) => item.key === 'mid_conv_system_downgraded_count')?.value).toBe('Not measured')
@@ -185,13 +236,15 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
       expect(prefixAffinitySourceLabel('conversation')).toBe('Conversation')
       expect(prefixAffinitySourceLabel('continuation')).toBe('Continuation')
       expect(prefixAffinitySourceLabel('last_selected')).toBe('Last selected')
+      expect(prefixAffinitySourceLabel('continuation', true)).toBe('Continued the previous request')
+      expect(prefixAffinitySourceLabel(null, true)).toBe('No reuse source recorded')
 
       await setLocale('zh-CN', { reload: false })
       const fullZh = formatPrefixDiagnostics(fullCheckpoint)
       expect(fullZh.affinitySourceLabel).toBe('前缀缓存')
       expect(fullZh.layer1.find((item) => item.key === 'divergence_item_index')?.value).toBe('第 3 项')
       const minZh = formatPrefixDiagnostics(minParsed)
-      expect(minZh.layer1.find((item) => item.key === 'prefix_match')?.value).toBe('无基线 / 3')
+      expect(minZh.layer1.find((item) => item.key === 'prefix_match')?.value).toBe('未比对 · 共 3 单元')
       expect(minZh.layer2.find((item) => item.key === 'mid_conv_system_downgraded_count')?.value).toBe('未统计')
     } finally {
       overwriteGetLocale(() => previousLocale)

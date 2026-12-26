@@ -318,6 +318,16 @@ test('interaction detail snapshot accepts backend-projected RunDetail.prefix_dia
 
   // 无 prefix_diagnostics（历史或无 trace）保持兼容。
   expect(observationData({ data: wrapDetail({}) }, 'interaction', 'int-1')).toBeDefined()
+  const unmeasured = {
+    ...contractFixture.minimal,
+    matched_prefix_units: null,
+    divergence_item_index: null,
+    affinity_source: null,
+    mid_conv_system_downgraded_count: null,
+  }
+  expect(
+    observationData({ data: wrapDetail({ prefix_diagnostics: [unmeasured] }) }, 'interaction', 'int-1'),
+  ).toBeDefined()
   // 真实后端序列化契约 fixture 必须通过 closed-schema 校验（详情与增量分页均通过）。
   expect(
     observationData(
