@@ -22,7 +22,6 @@ pub struct LocalArtifactStore {
     root: Arc<PathBuf>,
     upload_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     renewals: Arc<sqlite_batch::Groups<RetentionUpdate>>,
-    raw_location: Arc<std::sync::OnceLock<Option<(String, String)>>>,
     s3: Arc<arc_swap::ArcSwapOption<s3_client::S3Client>>,
     settings: Arc<arc_swap::ArcSwap<ArtifactSettings>>,
     lock_pool: Option<PgPool>,
@@ -124,7 +123,6 @@ impl LocalArtifactStore {
         Self {
             database: ArtifactDatabase::Sqlite(pool),
             lock_pool: None,
-            raw_location: Default::default(),
             s3: Default::default(),
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -141,7 +139,6 @@ impl LocalArtifactStore {
         Self {
             database: ArtifactDatabase::Postgres(pool),
             lock_pool: Some(lock_pool),
-            raw_location: Default::default(),
             s3: Default::default(),
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),

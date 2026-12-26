@@ -197,6 +197,21 @@ pub struct ArtifactS3Settings {
     pub credentials_expires_at: Option<i64>,
 }
 
+impl ArtifactS3Settings {
+    /// Path-style 请求将桶名直接作为单一路径段，禁止 URL 控制字符及点段。
+    pub fn validate_bucket(&self) -> Result<(), ArtifactError> {
+        if matches!(self.bucket.as_str(), "" | "." | "..")
+            || !self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+        {
+            return Err(ArtifactError::Invalid("invalid S3 bucket".into()));
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for ArtifactS3Settings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArtifactS3Settings")
@@ -262,16 +277,14 @@ impl ArtifactSettings {
             )?;
         }
         if let Some(s3) = &self.s3 {
+            if s3.endpoint.trim() != s3.endpoint {
+                return Err(ArtifactError::Invalid("invalid S3 endpoint".into()));
+            }
             base(&s3.endpoint)?;
-            if [
-                &s3.region,
-                &s3.bucket,
-                &s3.access_key_id,
-                &s3.secret_access_key,
-            ]
-            .iter()
-            .any(|value| value.trim().is_empty())
-                || s3.bucket.contains('/')
+            s3.validate_bucket()?;
+            if [&s3.region, &s3.access_key_id, &s3.secret_access_key]
+                .iter()
+                .any(|value| value.trim().is_empty())
             {
                 return Err(ArtifactError::Invalid(
                     "S3 region, bucket and credentials are required".into(),

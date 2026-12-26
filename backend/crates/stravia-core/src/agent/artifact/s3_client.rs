@@ -1,16 +1,31 @@
 use super::*;
 use object_store::{
-    ClientOptions,
+    ClientConfigKey, ClientOptions, RetryConfig,
     aws::{AmazonS3, AmazonS3Builder},
     client::{HttpClient, HttpConnector},
 };
 
 #[derive(Debug)]
-struct Direct(reqwest::Client);
+struct Direct {
+    http: reqwest::Client,
+    allow_http: bool,
+}
 
 impl HttpConnector for Direct {
-    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(self.0.clone()))
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        // 与单次传输共用直连池。不能因 SDK 选项变化降级为 HTTP 或改走代理。
+        if options.get_config_value(&ClientConfigKey::AllowHttp)
+            != Some(self.allow_http.to_string())
+            || options
+                .get_config_value(&ClientConfigKey::ProxyUrl)
+                .is_some()
+        {
+            return Err(object_store::Error::Generic {
+                store: "S3",
+                source: "inconsistent S3 transport policy".into(),
+            });
+        }
+        Ok(HttpClient::new(self.http.clone()))
     }
 }
 
@@ -22,16 +37,11 @@ pub(super) struct S3Client {
 
 impl S3Client {
     fn build(settings: &ArtifactS3Settings, key: [u8; 32]) -> Result<Self, ArtifactError> {
-        // bucket 作为单一路径段传给 SDK，不能被解释为 URL 控制字符。
-        if matches!(settings.bucket.as_str(), "." | "..")
-            || !settings
-                .bucket
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
-        {
-            return Err(ArtifactError::Invalid("invalid S3 bucket".into()));
-        }
+        settings.validate_bucket()?;
+        let endpoint = reqwest::Url::parse(&settings.endpoint).map_err(storage_error)?;
+        let allow_http = endpoint.scheme() == "http";
         let http = reqwest::Client::builder()
+            .https_only(!allow_http)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
@@ -44,15 +54,23 @@ impl S3Client {
             .build()
             .map_err(storage_error)?;
         let mut builder = AmazonS3Builder::new()
-            .with_endpoint(settings.endpoint.trim_end_matches('/'))
+            .with_endpoint(endpoint.as_str().trim_end_matches('/'))
             .with_region(&settings.region)
             .with_bucket_name(&settings.bucket)
             .with_access_key_id(&settings.access_key_id)
             .with_secret_access_key(&settings.secret_access_key)
             .with_virtual_hosted_style_request(false)
             .with_disable_bulk_delete(true)
-            .with_allow_http(settings.endpoint.starts_with("http://"))
-            .with_http_connector(Direct(http.clone()));
+            .with_retry(RetryConfig {
+                max_retries: 2,
+                retry_timeout: Duration::from_secs(20),
+                ..Default::default()
+            })
+            .with_allow_http(allow_http)
+            .with_http_connector(Direct {
+                http: http.clone(),
+                allow_http,
+            });
         if let Some(token) = &settings.session_token {
             builder = builder.with_token(token);
         }
