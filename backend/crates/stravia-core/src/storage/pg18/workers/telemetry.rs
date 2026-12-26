@@ -233,9 +233,14 @@ pub(super) async fn list_worker_telemetry_buckets(
     start_ms: i64,
     end_ms: i64,
 ) -> anyhow::Result<Vec<WorkerTelemetryBucketRecord>> {
-    if end_ms < start_ms {
+    if end_ms < start_ms
+        || end_ms < PG_MIN_MS
+        || start_ms > DateTime::<Utc>::MAX_UTC.timestamp_millis()
+    {
         return Ok(Vec::new());
     }
+    let start = utc(start_ms.max(PG_MIN_MS))?;
+    let end = upper_bound(end_ms);
     let mut tx = store.pool.primary().begin().await.map_err(map_sqlx_error)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -257,8 +262,8 @@ pub(super) async fn list_worker_telemetry_buckets(
              ORDER BY bucket_start ASC",
         )
         .bind(worker_id)
-        .bind(utc(start_ms)?)
-        .bind(utc(end_ms)?)
+        .bind(start)
+        .bind(end)
         .fetch_all(&mut *tx)
         .await.map_err(map_sqlx_error)?;
     let mut records: Vec<WorkerTelemetryBucketRecord> = rows
@@ -277,8 +282,8 @@ pub(super) async fn list_worker_telemetry_buckets(
                  ORDER BY bucket_start ASC, device_id ASC",
             )
             .bind(worker_id)
-            .bind(utc(start_ms)?)
-            .bind(utc(end_ms)?)
+            .bind(start)
+            .bind(end)
             .fetch_all(&mut *tx)
             .await.map_err(map_sqlx_error)?;
 
@@ -327,7 +332,7 @@ pub(super) async fn sweep_worker_telemetry_buckets(
              USING victims v \
              WHERE b.worker_id = v.worker_id AND b.bucket_start = v.bucket_start",
     )
-    .bind(utc(before_ms)?)
+    .bind(upper_bound(before_ms))
     .bind(limit_i64)
     .execute(&mut *tx)
     .await

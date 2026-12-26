@@ -49,14 +49,14 @@ pub(super) async fn create_download_job(
     anyhow::ensure!(worker_exists.is_some(), "worker not found: {worker_id}");
 
     let id = new_uuid_v7();
-    let row = sqlx::query_as::<_, DownloadJobRow>("INSERT INTO worker_model_download_jobs \
+    let row = sqlx::query_as::<_, DownloadJobRow>(concat!("INSERT INTO worker_model_download_jobs \
              (id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, \
               total_bytes, downloaded_bytes, selected_mirror, retry_count, error_code, \
               error_message, created_at, updated_at, finished_at) \
              VALUES ($1, $2, $3, $4, 'queued', 'preflight', $5, $6, 0, $7, 0, NULL, NULL, $8, $9, NULL) \
              ON CONFLICT (worker_id, engine_id, worker_model_id) \
              WHERE status IN ('queued', 'running', 'paused') DO NOTHING \
-             RETURNING *")
+             RETURNING ", download_job_columns!()))
         .bind(&id)
         .bind(&worker_id)
         .bind(&engine_id)
@@ -99,9 +99,11 @@ pub(super) async fn update_download_job_progress(
         .context("total_bytes overflow")?;
 
     let mut tx = store.pool.primary().begin().await.map_err(map_sqlx_error)?;
-    let Some(row) = sqlx::query_as::<_, DownloadJobRow>(
-        "SELECT * FROM worker_model_download_jobs WHERE id = $1 FOR UPDATE",
-    )
+    let Some(row) = sqlx::query_as::<_, DownloadJobRow>(concat!(
+        "SELECT ",
+        download_job_columns!(),
+        " FROM worker_model_download_jobs WHERE id = $1 FOR UPDATE"
+    ))
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await
@@ -114,10 +116,10 @@ pub(super) async fn update_download_job_progress(
     let next_total = total_bytes_patch.unwrap_or(current.total_bytes as i64);
     let next_mirror = mirror_patch.unwrap_or(current.selected_mirror);
 
-    let updated = sqlx::query_as::<_, DownloadJobRow>("UPDATE worker_model_download_jobs \
+    let updated = sqlx::query_as::<_, DownloadJobRow>(concat!("UPDATE worker_model_download_jobs \
              SET stage = $1, downloaded_bytes = $2, total_bytes = $3, selected_mirror = $4, updated_at = $5 \
              WHERE id = $6 \
-             RETURNING *")
+             RETURNING ", download_job_columns!()))
         .bind(next_stage.map(WorkerDownloadJobStage::as_str))
         .bind(downloaded_bytes)
         .bind(next_total)
@@ -167,9 +169,11 @@ pub(super) async fn transition_download_job(
         sqlx::query("SELECT id FROM workers WHERE id = (SELECT worker_id FROM worker_model_download_jobs WHERE id = $1) FOR NO KEY UPDATE")
                 .bind(job_id).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
     }
-    let Some(row) = sqlx::query_as::<_, DownloadJobRow>(
-        "SELECT * FROM worker_model_download_jobs WHERE id = $1 FOR UPDATE",
-    )
+    let Some(row) = sqlx::query_as::<_, DownloadJobRow>(concat!(
+        "SELECT ",
+        download_job_columns!(),
+        " FROM worker_model_download_jobs WHERE id = $1 FOR UPDATE"
+    ))
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await
@@ -217,14 +221,15 @@ pub(super) async fn transition_download_job(
         None
     };
 
-    let updated = sqlx::query_as::<_, DownloadJobRow>(
+    let updated = sqlx::query_as::<_, DownloadJobRow>(concat!(
         "UPDATE worker_model_download_jobs \
              SET status = $1, stage = $2, downloaded_bytes = $3, total_bytes = $4, \
                  selected_mirror = $5, retry_count = $6, error_code = $7, error_message = $8, \
                  finished_at = $9, updated_at = $10 \
              WHERE id = $11 \
-             RETURNING *",
-    )
+             RETURNING ",
+        download_job_columns!()
+    ))
     .bind(transition.next_status.as_str())
     .bind(next_stage.map(WorkerDownloadJobStage::as_str))
     .bind(next_downloaded)

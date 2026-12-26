@@ -141,6 +141,47 @@ pub(super) async fn consume_enrollment_token(
     }))
 }
 
+async fn read_verified_credential(
+    store: &Pg18DomainStore,
+    key_id: &str,
+    secret: &str,
+    now: i64,
+) -> anyhow::Result<Option<VerifiedWorkerCredential>> {
+    #[derive(sqlx::FromRow)]
+    struct VerificationRow {
+        #[sqlx(flatten)]
+        worker: WorkerRow,
+        #[sqlx(flatten)]
+        credential: WorkerCredentialRow,
+    }
+    // 单条 JOIN 使用同一 MVCC 快照，不与心跳或其他只读鉴权争用行锁。
+    let Some(row) = sqlx::query_as::<_, VerificationRow>(
+        "SELECT w.*, c.key_id, c.worker_id, c.secret_hash, c.status, c.expires_at, \
+                c.created_at AS credential_created_at, c.last_used_at \
+         FROM worker_credentials c JOIN workers w ON w.id = c.worker_id WHERE c.key_id = $1",
+    )
+    .bind(key_id)
+    .fetch_optional(store.pool.primary())
+    .await
+    .map_err(map_sqlx_error)?
+    else {
+        return Ok(None);
+    };
+    let cred = row.credential.try_into_record()?;
+    let valid_state = match cred.status {
+        WorkerCredentialStatus::Active => true,
+        WorkerCredentialStatus::Retiring => cred.expires_at.is_some_and(|exp| exp > now),
+        WorkerCredentialStatus::Revoked => false,
+    };
+    if !valid_state || !verify_secret_hash(secret, &cred.secret_hash) {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedWorkerCredential {
+        worker: row.worker.try_into_record()?,
+        credential: cred,
+    }))
+}
+
 pub(super) async fn verify_worker_credential(
     store: &Pg18DomainStore,
     raw_credential: &str,
@@ -150,48 +191,37 @@ pub(super) async fn verify_worker_credential(
     let Some((key_id, secret)) = parse_worker_credential(raw_credential) else {
         return Ok(None);
     };
-    let mut tx = store.pool.primary().begin().await.map_err(map_sqlx_error)?;
-    let Some(worker_row) = sqlx::query_as::<_, WorkerRow>(
-        "SELECT * FROM workers WHERE id=(SELECT worker_id FROM worker_credentials WHERE key_id=$1) FOR SHARE",
+    let Some(mut verified) = read_verified_credential(store, key_id, secret, now).await? else {
+        return Ok(None);
+    };
+    // 最近使用时间每秒至多刷新一次。快照内先过滤，写入时再检查并发刷新、吊销和轮换。
+    let cutoff = now.saturating_sub(1000);
+    if !touch_last_used
+        || verified
+            .credential
+            .last_used_at
+            .is_some_and(|last| last > cutoff)
+    {
+        return Ok(Some(verified));
+    }
+    let updated = sqlx::query_as::<_, WorkerCredentialRow>(
+        "UPDATE worker_credentials SET last_used_at = $1 \
+         WHERE key_id = $2 AND (last_used_at IS NULL OR last_used_at <= $3) \
+           AND (status = 'active' OR (status = 'retiring' AND expires_at > $1)) \
+         RETURNING key_id, worker_id, secret_hash, status, expires_at, created_at AS credential_created_at, last_used_at",
     )
+    .bind(utc(now)?)
     .bind(key_id)
-    .fetch_optional(&mut *tx)
-    .await.map_err(map_sqlx_error)? else {return Ok(None);};
-    let Some(cred_row) = sqlx::query_as::<_, WorkerCredentialRow>(
-        "SELECT key_id, worker_id, secret_hash, status, expires_at, created_at, last_used_at \
-             FROM worker_credentials \
-             WHERE key_id = $1 FOR UPDATE",
-    )
-    .bind(key_id)
-    .fetch_optional(&mut *tx)
+    .bind(upper_bound(cutoff))
+    .fetch_optional(store.pool.primary())
     .await
-    .map_err(map_sqlx_error)?
-    else {
-        return Ok(None);
+    .map_err(map_sqlx_error)?;
+    let Some(updated) = updated else {
+        // 区分其他请求已刷新与凭据已失效，不再尝试写入。
+        return read_verified_credential(store, key_id, secret, now).await;
     };
-    let mut cred = cred_row.try_into_record()?;
-    let valid_state = match cred.status {
-        WorkerCredentialStatus::Active => true,
-        WorkerCredentialStatus::Retiring => cred.expires_at.is_some_and(|exp| exp > now),
-        WorkerCredentialStatus::Revoked => false,
-    };
-    if !valid_state || !verify_secret_hash(secret, &cred.secret_hash) {
-        return Ok(None);
-    }
-    if touch_last_used {
-        sqlx::query("UPDATE worker_credentials SET last_used_at = $1 WHERE key_id = $2")
-            .bind(utc(now)?)
-            .bind(key_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-        cred.last_used_at = Some(now);
-    }
-    tx.commit().await.map_err(map_sqlx_error)?;
-    Ok(Some(VerifiedWorkerCredential {
-        worker: worker_row.try_into_record()?,
-        credential: cred,
-    }))
+    verified.credential = updated.try_into_record()?;
+    Ok(Some(verified))
 }
 
 pub(super) async fn rotate_worker_credential(
@@ -425,8 +455,8 @@ pub(super) async fn sweep_expired_transfer_grants(
              WHERE g.token_hash = v.token_hash \
              RETURNING g.source_kind, g.ephemeral_key",
     )
-    .bind(utc(now)?)
-    .bind(utc(inactive_cutoff_ms)?)
+    .bind(upper_bound(now))
+    .bind(upper_bound(inactive_cutoff_ms))
     .bind(limit_i64)
     .fetch_all(&mut *tx)
     .await

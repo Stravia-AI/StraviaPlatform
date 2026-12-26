@@ -12,6 +12,16 @@ use stravia_worker_contract::{
 
 use super::{Connection, Pg18DomainStore, map_sqlx_error};
 use chrono::{DateTime, Utc};
+use stravia_runtime_contract::db::DbError;
+
+// 仅读持久列，避免 PG 18 为下载记录求值虚拟列 progress_permille。
+macro_rules! download_job_columns {
+    () => {
+        "id, worker_id, engine_id, worker_model_id, status, stage, request_spec_json, \
+         total_bytes, downloaded_bytes, selected_mirror, retry_count, error_code, \
+         error_message, created_at, updated_at, finished_at"
+    };
+}
 mod credentials;
 mod downloads;
 mod telemetry;
@@ -45,8 +55,22 @@ use stravia_worker::{
     WorkerTransferGrantRecord, token_hash_for_raw,
 };
 
+// PostgreSQL 的时间下界为儒略日 0；上界则由范围较窄的 chrono 限制。
+const PG_MIN_MS: i64 = -2_440_588 * 86_400_000;
+
 fn utc(ms: i64) -> anyhow::Result<DateTime<Utc>> {
+    anyhow::ensure!(
+        ms >= PG_MIN_MS,
+        "worker timestamp before PostgreSQL epoch limit"
+    );
     DateTime::from_timestamp_millis(ms).context("worker timestamp outside UTC range")
+}
+
+// 仅用于查询和清理。低于最小值的上界绑定 NULL，比较不匹配任何行，
+// 不影响同一 WHERE 中其他 OR 分支。写入值仍须通过 utc 严格校验。
+fn upper_bound(ms: i64) -> Option<DateTime<Utc>> {
+    (ms >= PG_MIN_MS)
+        .then(|| DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
 
 #[derive(sqlx::FromRow)]
@@ -93,6 +117,7 @@ struct WorkerCredentialRow {
     secret_hash: String,
     status: String,
     expires_at: Option<DateTime<Utc>>,
+    #[sqlx(rename = "credential_created_at")]
     created_at: DateTime<Utc>,
     last_used_at: Option<DateTime<Utc>>,
 }
@@ -365,7 +390,7 @@ impl Pg18DomainStore {
         lock_worker(&mut tx, worker_id).await?;
         let route = sqlx::query_as("INSERT INTO worker_replica_routes(worker_id,replica_id,internal_addr,updated_at) \
             SELECT $1,replica_id,internal_addr,clock_timestamp() FROM replica_leases \
-            WHERE replica_id=$2 AND expires_at>clock_timestamp() AND internal_addr IS NOT NULL FOR SHARE \
+            WHERE replica_id=$2 AND expires_at>clock_timestamp() AND length(btrim(internal_addr)) > 0 FOR KEY SHARE \
             ON CONFLICT(worker_id) DO UPDATE SET replica_id=EXCLUDED.replica_id, \
             internal_addr=EXCLUDED.internal_addr,updated_at=EXCLUDED.updated_at RETURNING *")
             .bind(worker_id).bind(replica_id).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
@@ -573,19 +598,17 @@ impl WorkerStore for Pg18DomainStore {
         }
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
         // 反向切换也按同一顺序锁定；再锁凭据，与轮换的锁顺序一致。
-        sqlx::query("SELECT id FROM workers WHERE id IN ($1, $2) ORDER BY id FOR UPDATE")
+        sqlx::query("SELECT id FROM workers WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE")
             .bind(current_id)
             .bind(target_id)
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        let now = Utc::now();
         let credential = sqlx::query(
             "SELECT 1 FROM worker_credentials WHERE worker_id = $1 AND status = 'active' \
-             AND (expires_at IS NULL OR expires_at > $2) LIMIT 1 FOR UPDATE",
+             AND (expires_at IS NULL OR expires_at > clock_timestamp()) LIMIT 1 FOR UPDATE",
         )
         .bind(target_id)
-        .bind(now)
         .fetch_optional(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -593,11 +616,10 @@ impl WorkerStore for Pg18DomainStore {
             return Ok(None);
         }
         let Some(target) = sqlx::query_as::<_, WorkerRow>(
-            "UPDATE workers SET admin_state = 'active', updated_at = $1 \
-             WHERE id = $2 AND deployment_mode = 'remote' \
+            "UPDATE workers SET admin_state = 'active', updated_at = clock_timestamp() \
+             WHERE id = $1 AND deployment_mode = 'remote' \
              AND admin_state IN ('active', 'draining', 'disabled') RETURNING *",
         )
-        .bind(now)
         .bind(target_id)
         .fetch_optional(&mut *tx)
         .await
@@ -606,11 +628,10 @@ impl WorkerStore for Pg18DomainStore {
             return Ok(None);
         };
         let Some(current) = sqlx::query_as::<_, WorkerRow>(
-            "UPDATE workers SET admin_state = 'disabled', updated_at = $1 \
-             WHERE id = $2 AND deployment_mode = 'remote' \
+            "UPDATE workers SET admin_state = 'disabled', updated_at = clock_timestamp() \
+             WHERE id = $1 AND deployment_mode = 'remote' \
              AND admin_state IN ('active', 'draining') RETURNING *",
         )
-        .bind(now)
         .bind(current_id)
         .fetch_optional(&mut *tx)
         .await
@@ -664,12 +685,11 @@ impl WorkerStore for Pg18DomainStore {
         if let Some(cost_config_json) = input.cost_config_json {
             current.cost_config_json = cost_config_json;
         }
-        let now = Utc::now();
         let updated = sqlx::query_as::<_, WorkerRow>(
             "UPDATE workers \
              SET name = $1, notes = $2, tags = $3, admin_state = $4, node_policy = $5, \
-                 cost_config_json = $6, updated_at = $7 \
-             WHERE id = $8 \
+                 cost_config_json = $6, updated_at = clock_timestamp() \
+             WHERE id = $7 \
              RETURNING *",
         )
         .bind(&current.name)
@@ -678,7 +698,6 @@ impl WorkerStore for Pg18DomainStore {
         .bind(admin_state_as_str(current.admin_state))
         .bind(Json(&current.node_policy))
         .bind(current.cost_config_json.as_ref().map(Json))
-        .bind(now)
         .bind(worker_id)
         .fetch_one(&mut *tx)
         .await
@@ -699,12 +718,11 @@ impl WorkerStore for Pg18DomainStore {
         let updated = sqlx::query_as::<_, WorkerRow>(
             "UPDATE workers SET node_policy = jsonb_set(node_policy, '{extension_policies}', \
                 COALESCE(node_policy->'extension_policies', '{}'::jsonb) \
-                || jsonb_build_object($1::text, $2::jsonb)), updated_at = $3 \
-             WHERE id = $4 RETURNING *",
+                || jsonb_build_object($1::text, $2::jsonb)), updated_at = clock_timestamp() \
+             WHERE id = $3 RETURNING *",
         )
         .bind(namespace)
         .bind(Json(policy))
-        .bind(Utc::now())
         .bind(worker_id)
         .fetch_optional(&mut *tx)
         .await
@@ -722,19 +740,17 @@ impl WorkerStore for Pg18DomainStore {
         runtime_snapshot: Option<&RuntimeSnapshot>,
         last_seen_at: Option<i64>,
     ) -> anyhow::Result<bool> {
-        let now = Utc::now();
         let res = sqlx::query(
             "UPDATE workers \
              SET hardware_snapshot = COALESCE($1, hardware_snapshot), \
                  runtime_snapshot = COALESCE($2, runtime_snapshot), \
                  last_seen_at = COALESCE($3, last_seen_at), \
-                 updated_at = $4 \
-             WHERE id = $5",
+                 updated_at = clock_timestamp() \
+             WHERE id = $4",
         )
         .bind(hardware_snapshot.map(Json))
         .bind(runtime_snapshot.map(Json))
         .bind(last_seen_at.map(utc).transpose()?)
-        .bind(now)
         .bind(worker_id)
         .execute(self.pool.primary())
         .await
@@ -776,11 +792,28 @@ impl WorkerStore for Pg18DomainStore {
         if !blockers.is_empty() {
             return Err(ResourceInUseError::new("worker is still referenced", blockers).into());
         }
-        let deleted = sqlx::query("DELETE FROM workers WHERE id = $1")
+        let deleted = match sqlx::query("DELETE FROM workers WHERE id = $1")
             .bind(worker_id)
             .execute(&mut *tx)
             .await
-            .map_err(map_sqlx_error)?;
+            .map_err(map_sqlx_error)
+        {
+            Ok(result) => result,
+            Err(DbError::ForeignKeyViolation { message, .. }) => {
+                tx.rollback().await.map_err(map_sqlx_error)?;
+                let mut blockers = self.find_worker_delete_blockers(worker_id).await?;
+                if blockers.is_empty() {
+                    blockers.push(ResourceBlocker {
+                        kind: "route".into(),
+                        id: worker_id.into(),
+                        label: "worker_reference".into(),
+                        detail: Some(message),
+                    });
+                }
+                return Err(ResourceInUseError::new("worker is still referenced", blockers).into());
+            }
+            Err(err) => return Err(err.into()),
+        };
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(deleted.rows_affected() == 1)
     }
@@ -860,7 +893,7 @@ impl WorkerStore for Pg18DomainStore {
         worker_id: &str,
     ) -> anyhow::Result<Vec<WorkerCredentialRecord>> {
         let rows = sqlx::query_as::<_, WorkerCredentialRow>(
-            "SELECT key_id, worker_id, secret_hash, status, expires_at, created_at, last_used_at \
+            "SELECT key_id, worker_id, secret_hash, status, expires_at, created_at AS credential_created_at, last_used_at \
              FROM worker_credentials \
              WHERE worker_id = $1 \
              ORDER BY created_at DESC, key_id ASC",
@@ -1451,9 +1484,11 @@ impl WorkerStore for Pg18DomainStore {
         &self,
         job_id: &str,
     ) -> anyhow::Result<Option<WorkerModelDownloadJobRecord>> {
-        let row = sqlx::query_as::<_, DownloadJobRow>(
-            "SELECT * FROM worker_model_download_jobs WHERE id = $1",
-        )
+        let row = sqlx::query_as::<_, DownloadJobRow>(concat!(
+            "SELECT ",
+            download_job_columns!(),
+            " FROM worker_model_download_jobs WHERE id = $1"
+        ))
         .bind(job_id)
         .fetch_optional(self.pool.primary())
         .await
@@ -1466,7 +1501,7 @@ impl WorkerStore for Pg18DomainStore {
         worker_id: Option<&str>,
         statuses: Option<&[WorkerDownloadJobStatus]>,
     ) -> anyhow::Result<Vec<WorkerModelDownloadJobRecord>> {
-        let rows = sqlx::query_as::<_, DownloadJobRow>("SELECT * FROM worker_model_download_jobs WHERE ($1::text IS NULL OR worker_id=$1) AND ($2::text[] IS NULL OR status=ANY($2)) ORDER BY created_at,id")
+        let rows = sqlx::query_as::<_, DownloadJobRow>(concat!("SELECT ", download_job_columns!(), " FROM worker_model_download_jobs WHERE ($1::text IS NULL OR worker_id=$1) AND ($2::text[] IS NULL OR status=ANY($2)) ORDER BY created_at,id"))
             .bind(worker_id).bind(statuses.map(|states| states.iter().copied().map(WorkerDownloadJobStatus::as_str).collect::<Vec<_>>()))
             .fetch_all(self.pool.primary())
             .await.map_err(map_sqlx_error)?;
@@ -1517,8 +1552,8 @@ impl WorkerStore for Pg18DomainStore {
              USING victims v \
              WHERE t.token_hash = v.token_hash",
         )
-        .bind(utc(now)?)
-        .bind(utc(inactive_cutoff_ms)?)
+        .bind(upper_bound(now))
+        .bind(upper_bound(inactive_cutoff_ms))
         .bind(limit_i64)
         .execute(self.pool.primary())
         .await
@@ -1560,8 +1595,8 @@ impl WorkerStore for Pg18DomainStore {
              USING victims v \
              WHERE c.key_id = v.key_id",
         )
-        .bind(utc(now)?)
-        .bind(utc(revoked_cutoff_ms)?)
+        .bind(upper_bound(now))
+        .bind(upper_bound(revoked_cutoff_ms))
         .bind(limit_i64)
         .execute(self.pool.primary())
         .await
@@ -1592,7 +1627,7 @@ impl WorkerStore for Pg18DomainStore {
              USING victims v \
              WHERE j.id = v.id",
         )
-        .bind(utc(finished_before_ms)?)
+        .bind(upper_bound(finished_before_ms))
         .bind(limit_i64)
         .execute(self.pool.primary())
         .await
