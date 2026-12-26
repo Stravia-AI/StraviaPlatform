@@ -33,7 +33,13 @@ async fn submit_inner(
         .allowances
         .iter()
         .filter(|item| {
-            guards.contains(&item.key) && item.condition == Some(AllowanceCondition::Exhausted)
+            guards.contains(&item.key)
+                && (item.condition == Some(AllowanceCondition::Exhausted)
+                    || (item.key == "credits_balance"
+                        && item
+                            .remaining
+                            .as_ref()
+                            .is_some_and(|amount| amount.value <= 0.0)))
         })
         .collect::<Vec<_>>();
     let suspended = !exhausted.is_empty();

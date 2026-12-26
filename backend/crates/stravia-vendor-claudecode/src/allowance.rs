@@ -573,6 +573,7 @@ fn item(key: &str, label: &str, kind: &str) -> AllowanceItem {
         limit: None,
         used_percent: None,
         window_seconds: None,
+        upstream_allowed: None,
         resets_at_unix_ms: None,
         condition: None,
     }

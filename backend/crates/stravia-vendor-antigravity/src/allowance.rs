@@ -356,6 +356,7 @@ fn insert(items: &mut BTreeMap<String, Window>, bucket: &Value, group: Option<&s
             Some("weekly") => Some(7 * 24 * 60 * 60),
             _ => None,
         },
+        upstream_allowed: None,
         resets_at_unix_ms: reset,
         condition,
     };

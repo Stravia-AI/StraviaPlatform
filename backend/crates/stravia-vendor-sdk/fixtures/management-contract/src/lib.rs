@@ -488,6 +488,7 @@ fn allowance(
             }),
             used_percent: None,
             window_seconds: Some(3600),
+            upstream_allowed: None,
             resets_at_unix_ms: wire.resets_at,
             condition: None,
         });
@@ -509,6 +510,7 @@ fn allowance(
                 limit: None,
                 used_percent: None,
                 window_seconds: None,
+                upstream_allowed: None,
                 resets_at_unix_ms: None,
                 condition: None,
             }],

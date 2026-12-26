@@ -1223,6 +1223,8 @@ pub struct AllowanceItem {
     pub used_percent: Option<String>,
     pub window_seconds: Option<u64>,
     pub resets_at_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_allowed: Option<bool>,
     pub condition: Option<String>,
 }
 

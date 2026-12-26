@@ -125,6 +125,7 @@ pub(crate) fn build_allowance_response(
             limit: None,
             used_percent,
             window_seconds,
+            upstream_allowed: None,
             resets_at_unix_ms,
             condition: None,
         });
@@ -149,6 +150,7 @@ pub(crate) fn build_allowance_response(
             limit: Some(usd_amount_cents(limit_cents)),
             used_percent: Some(format_used_percent(pct)),
             window_seconds: None,
+            upstream_allowed: None,
             resets_at_unix_ms: billing_cycle_resets_at_ms,
             condition: None,
         });

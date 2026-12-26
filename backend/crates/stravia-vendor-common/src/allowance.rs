@@ -95,6 +95,7 @@ mod tests {
                 limit: amount(limit),
                 used_percent: used.map(str::to_owned),
                 window_seconds: None,
+                upstream_allowed: None,
                 resets_at_unix_ms: None,
                 condition: None,
             };

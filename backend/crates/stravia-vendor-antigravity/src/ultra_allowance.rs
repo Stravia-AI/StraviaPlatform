@@ -163,6 +163,7 @@ fn build_response(quota: &AccountQuota, account_label: Option<String>) -> Allowa
         limit: None,
         used_percent: Some(crate::allowance::decimal(used)),
         window_seconds: Some(MONTHLY_WINDOW_SECONDS),
+        upstream_allowed: None,
         resets_at_unix_ms: quota.reset_at_unix_ms,
         condition: Some(condition_for_remaining(quota.remaining_percentage).into()),
     };

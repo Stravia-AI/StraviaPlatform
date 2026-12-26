@@ -376,6 +376,12 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
             let key = window_key(seconds);
             let mut allowance = item(&key, window_label(&key), "quota_window");
             set_percent(&mut allowance, field_number(window, "used_percent"));
+            allowance.upstream_allowed =
+                if rate_limit.get("limit_reached").and_then(Value::as_bool) == Some(true) {
+                    Some(false)
+                } else {
+                    rate_limit.get("allowed").and_then(Value::as_bool)
+                };
             allowance.window_seconds = seconds;
             allowance.resets_at_unix_ms = field_timestamp(window, "reset_at");
             if allowance.used_percent.is_some()
@@ -396,6 +402,13 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
                 "credits_balance"
             };
             let mut allowance = item(key, window_label(key), "balance");
+            if !unlimited
+                && !allowances.is_empty()
+                && balance.is_some_and(|n| n <= 0.0)
+                && credits.get("has_credits").and_then(Value::as_bool) == Some(false)
+            {
+                allowance.condition = Some("unknown".into());
+            }
             allowance.remaining = balance.map(|value| amount(value, "credits", None));
             allowances.push(allowance);
         }
@@ -422,7 +435,9 @@ fn parse(body: &[u8]) -> Option<AllowanceResponse> {
         return None;
     }
     for allowance in &mut allowances {
-        allowance.condition = condition(allowance);
+        if allowance.condition.is_none() {
+            allowance.condition = condition(allowance);
+        }
     }
     let plan = plan_type(object);
     Some(AllowanceResponse {
@@ -500,6 +515,7 @@ fn item(key: impl Into<String>, label: impl Into<String>, kind: &str) -> Allowan
         limit: None,
         used_percent: None,
         window_seconds: None,
+        upstream_allowed: None,
         resets_at_unix_ms: None,
         condition: None,
     }
@@ -821,6 +837,18 @@ mod tests {
             assert_credits(allowance.remaining.as_ref().unwrap(), expected);
             assert_eq!(allowance.condition, None);
         }
+    }
+
+    #[test]
+    fn denied_windows_keep_auxiliary_zero_without_exhaustion() {
+        let response = parse(br#"{"rate_limit":{"allowed":true,"limit_reached":true,"primary_window":{"used_percent":5}},"credits":{"has_credits":false,"balance":0}}"#).unwrap();
+        let items = response.allowances;
+        assert_eq!(items[1].condition.as_deref(), Some("unknown"));
+        assert_credits(items[1].remaining.as_ref().unwrap(), "0");
+        assert_eq!(
+            serde_json::to_value(&items[0]).unwrap()["upstream_allowed"],
+            false
+        );
     }
 
     #[test]

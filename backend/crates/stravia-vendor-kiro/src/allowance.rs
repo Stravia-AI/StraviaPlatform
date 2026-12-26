@@ -287,6 +287,7 @@ fn push_item(
         limit: limit.map(amount),
         used_percent: None,
         window_seconds: None,
+        upstream_allowed: None,
         resets_at_unix_ms: reset.and_then(timestamp_millis),
         condition,
     });
