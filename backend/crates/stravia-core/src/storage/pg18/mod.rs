@@ -16,6 +16,7 @@ mod api_keys;
 mod bootstrap;
 mod oauth;
 mod projects;
+pub mod provider_allowances;
 mod provider_models;
 mod providers;
 mod routes;

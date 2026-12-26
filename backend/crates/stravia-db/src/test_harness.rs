@@ -2,7 +2,7 @@
 //!
 //! 分层模型（对齐规格书 §5.1）：
 //! - **Layer 1（[`TemplateDb`]）**：每个测试进程按 `schema_hash` 仅初始化 1 次模板库
-//!   （默认内置 `C.UTF-8` + `0001_baseline.sql` + 可选扩展 SQL），同进程内复用于所有用例；
+//!   （默认内置 `C.UTF-8` + 社区版迁移 + 可选扩展 SQL），同进程内复用于所有用例；
 //! - **Layer 2（[`IsolatedTestDb`]）**：通过 `CREATE DATABASE ... WITH TEMPLATE ... STRATEGY = FILE_COPY`
 //!   为需要真实并发、多连接、DDL、分区或 `LISTEN/NOTIFY` 的测试瞬时克隆隔离数据库，支持显式
 //!   [`IsolatedTestDb::cleanup`] 及 `Drop` 兜底异步回收；
@@ -29,7 +29,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock};
 use url::Url;
 use uuid::Uuid;
 
-use crate::baseline::{CE_BASELINE_V2_SQL, apply_ce_baseline, validate_sql_identifier};
+use crate::baseline::{CE_MIGRATIONS, apply_ce_baseline, validate_sql_identifier};
 use crate::config::{DbConnectProfile, PgPoolConfig, redact_url};
 use crate::extension_tx::{PgExtensionTx, map_sqlx_error};
 use crate::pool::DbPool;
@@ -129,7 +129,7 @@ impl fmt::Debug for TemplateDb {
 }
 
 impl TemplateDb {
-    /// 获取或创建与 `0001_baseline.sql` + `extra_sql` 匹配的进程级模板库。
+    /// 获取或创建与社区版迁移及 `extra_sql` 匹配的进程级模板库。
     ///
     /// 同一进程内相同 `(admin_url, schema_hash)` 只会创建并初始化 1 次模板库，后续调用直接复用；
     /// 模板名使用进程级随机 nonce（`stravia_tpl_<hash12>_<nonce8>`），彻底避免并行 CI 容器同 PID 碰撞。
@@ -717,7 +717,10 @@ fn quote_pg_ctl_option_arg(path: &Path) -> String {
 
 fn compute_schema_hash(extra_sql: &[&str]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(CE_BASELINE_V2_SQL.as_bytes());
+    for migration in CE_MIGRATIONS {
+        hasher.update(migration.version.to_be_bytes());
+        hasher.update(migration.sql.as_bytes());
+    }
     for sql in extra_sql {
         hasher.update([0u8]);
         hasher.update(sql.as_bytes());

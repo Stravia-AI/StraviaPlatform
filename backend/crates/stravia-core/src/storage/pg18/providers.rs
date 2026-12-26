@@ -509,6 +509,30 @@ impl ProviderStore for Pg18DomainStore {
                 .unwrap_or_default(),
         )
     }
+    async fn list_guarded_allowance_keys(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<String>>> {
+        if provider_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query_as::<_, (String, Vec<String>)>(
+            "SELECT id, guarded_allowance_keys FROM providers
+             WHERE id = ANY($1::text[]) AND cardinality(guarded_allowance_keys) > 0",
+        )
+        .bind(provider_ids)
+        .fetch_all(self.pool.primary())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, mut keys)| {
+                keys.sort_unstable();
+                keys.dedup();
+                (id, keys)
+            })
+            .collect())
+    }
     async fn replace_guarded_allowance_keys(
         &self,
         id: &str,

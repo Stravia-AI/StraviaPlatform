@@ -1,7 +1,7 @@
 //! PostgreSQL 18 声明式范围分区探测、滚动预建、GIN pending list 清理与无锁并发卸载维护器。
 //!
 //! 严格遵循 D3、§6.3 与 §6.7 工程要点：
-//! - 全部 17 张社区版分区表与 3 张专业版分区表严禁定义 `DEFAULT` 分区；
+//! - 全部 18 张社区版分区表与 3 张专业版分区表严禁定义 `DEFAULT` 分区；
 //! - `CREATE TABLE child PARTITION OF parent` 在 PG 18 中不会继承父表列级 `attstattarget`，
 //!   因此新建子分区后自动按 `PartitionSpec::skewed_columns` 补发 `SET STATISTICS 1000` 并 `ANALYZE`
 //!   （CE 表与 EE `ee_wallet_ledger` 等扩展表共用同一可扩展规格声明，不再硬编码）；
@@ -129,7 +129,7 @@ pub const CE_DAILY_DETACH_ORDER: &[&str] = &[
     "interaction_observations",
 ];
 
-/// 社区版 5 张按月分区表规格（含 `[RESERVED]` 统一操作记录 `audit_events` 与高倾斜列声明）。
+/// 社区版 6 张按月分区表规格（含 `[RESERVED]` 统一操作记录 `audit_events` 与高倾斜列声明）。
 pub const CE_MONTHLY_PARTITION_TABLES: &[PartitionSpec] = &[
     PartitionSpec::monthly(
         "billing_entries",
@@ -142,6 +142,14 @@ pub const CE_MONTHLY_PARTITION_TABLES: &[PartitionSpec] = &[
     .with_skewed_columns(BILLING_ENTRIES_SKEWED_COLS),
     PartitionSpec::monthly(
         "provider_allowance_samples",
+        "sampled_at",
+        PartitionTimeUnit::Timestamptz,
+        2,
+        Some(6),
+        "",
+    ),
+    PartitionSpec::monthly(
+        "provider_allowance_samples_v2",
         "sampled_at",
         PartitionTimeUnit::Timestamptz,
         2,
@@ -175,11 +183,12 @@ pub const CE_MONTHLY_PARTITION_TABLES: &[PartitionSpec] = &[
     .with_skewed_columns(AUDIT_EVENTS_SKEWED_COLS),
 ];
 
-/// 社区版 5 张按月分区表的逆向 FK 安全卸载顺序：
+/// 社区版 6 张按月分区表的逆向 FK 安全卸载顺序：
 /// `worker_telemetry_gpu_buckets` 存在复合外键指向 `worker_telemetry_buckets`，必须先于父表卸载。
 pub const CE_MONTHLY_DETACH_ORDER: &[&str] = &[
     "worker_telemetry_gpu_buckets",
     "worker_telemetry_buckets",
+    "provider_allowance_samples_v2",
     "provider_allowance_samples",
     "billing_entries",
     "audit_events",
@@ -198,7 +207,7 @@ pub struct GinPendingCleanupReport {
     pub total_pages_freed: u64,
 }
 
-/// 分区维护编排计划（默认涵盖全部 17 张社区版分区表，支持注入专业版扩展规格、卸载顺序与 `dry_run`）。
+/// 分区维护编排计划（默认涵盖全部 18 张社区版分区表，支持注入专业版扩展规格、卸载顺序与 `dry_run`）。
 #[derive(Debug, Clone)]
 pub struct PartitionMaintenancePlan {
     pub daily_specs: Vec<PartitionSpec>,
@@ -217,7 +226,7 @@ impl Default for PartitionMaintenancePlan {
 }
 
 impl PartitionMaintenancePlan {
-    /// 构造覆盖社区版全部 17 张分区表与 2 张复合 GIN 分区父表的默认维护计划。
+    /// 构造覆盖社区版全部 18 张分区表与 2 张复合 GIN 分区父表的默认维护计划。
     pub fn ce_default() -> Self {
         Self {
             daily_specs: CE_DAILY_PARTITION_SPECS.to_vec(),
@@ -1352,8 +1361,8 @@ mod tests {
         assert_eq!(CE_DAILY_PARTITION_TABLES.len(), 12);
         assert_eq!(CE_DAILY_PARTITION_SPECS.len(), 12);
         assert_eq!(CE_DAILY_DETACH_ORDER.len(), 12);
-        assert_eq!(CE_MONTHLY_PARTITION_TABLES.len(), 5);
-        assert_eq!(CE_MONTHLY_DETACH_ORDER.len(), 5);
+        assert_eq!(CE_MONTHLY_PARTITION_TABLES.len(), 6);
+        assert_eq!(CE_MONTHLY_DETACH_ORDER.len(), 6);
         assert_eq!(CE_GIN_PARTITION_TABLES.len(), 2);
 
         for (tbl, spec) in CE_DAILY_PARTITION_TABLES
@@ -1463,7 +1472,7 @@ mod tests {
             .with_dry_run(true);
 
         assert!(plan.dry_run);
-        assert_eq!(plan.monthly_specs.len(), 7);
+        assert_eq!(plan.monthly_specs.len(), 8);
         let contrib_idx = plan
             .monthly_detach_order
             .iter()

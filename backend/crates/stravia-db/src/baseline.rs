@@ -26,6 +26,21 @@ use crate::pool::DbPool;
 pub const CE_BASELINE_V2_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0001_baseline.sql");
 
+pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 1,
+        description: "0001_baseline",
+        sql: CE_BASELINE_V2_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 2,
+        description: "0002_allowance_v2",
+        sql: include_str!("../../../migrations/postgres-v2/0002_allowance_v2.sql"),
+        sha256: "",
+    },
+];
+
 /// 社区版迁移账本表名。
 pub const CE_MIGRATION_LEDGER_TABLE: &str = "_stravia_migrations";
 
@@ -53,25 +68,20 @@ pub fn ce_baseline_sha256() -> String {
     sha256_hex(CE_BASELINE_V2_SQL)
 }
 
-/// 幂等引导社区版 `0001_baseline.sql`（若已应用则核验 SHA-256 一致性）。
+/// 依次应用社区版基线及增量迁移，报告仍只描述基线。
 pub async fn apply_ce_baseline(pool: &DbPool) -> Result<BaselineApplyReport, DbError> {
     let checksum = ce_baseline_sha256();
     let applied = apply_migrations_under_lock(
         pool,
         CE_MIGRATION_LEDGER_TABLE,
         CE_MIGRATION_ADVISORY_LOCK_KEY,
-        &[SchemaMigration {
-            version: 1,
-            description: "0001_baseline",
-            sql: CE_BASELINE_V2_SQL,
-            sha256: "",
-        }],
+        CE_MIGRATIONS,
         Some(&checksum),
     )
     .await?;
 
     Ok(BaselineApplyReport {
-        applied_now: !applied.is_empty(),
+        applied_now: applied.contains(&1),
         version: 1,
         sha256: checksum,
     })
