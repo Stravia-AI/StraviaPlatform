@@ -16,8 +16,12 @@ mod api_keys;
 mod bootstrap;
 mod oauth;
 mod projects;
+mod provider_models;
+mod providers;
+mod routes;
 mod settings;
 mod spends;
+mod web_providers;
 pub(crate) mod window;
 
 // DbPool 持有原生连接，不经过 v1 的串行写池。
@@ -64,6 +68,18 @@ impl Pg18DomainStore {
         self
     }
     pub fn projects(&self) -> &dyn ProjectStore {
+        self
+    }
+    pub fn providers(&self) -> &dyn super::traits::ProviderStore {
+        self
+    }
+    pub fn provider_models(&self) -> &dyn super::traits::ProviderModelStore {
+        self
+    }
+    pub fn routes(&self) -> &dyn super::traits::RouteStore {
+        self
+    }
+    pub fn web_providers(&self) -> &dyn super::traits::WebProviderStore {
         self
     }
     pub fn oauth_credentials(&self) -> &dyn OAuthCredentialStore {
