@@ -1,0 +1,61 @@
+[
+  {
+    "turn": "root",
+    "conversation": "parent",
+    "prompt_cache_key": null,
+    "turn_agent_mode": "unspecified",
+    "history": [
+      "turn-root"
+    ]
+  },
+  {
+    "turn": "resume",
+    "conversation": "parent",
+    "prompt_cache_key": null,
+    "turn_agent_mode": "agent",
+    "history": [
+      "turn-root",
+      "answer-root",
+      "turn-resume"
+    ]
+  },
+  {
+    "turn": "fork",
+    "conversation": "child",
+    "prompt_cache_key": "parent",
+    "turn_agent_mode": "agent",
+    "history": [
+      "turn-root",
+      "answer-root",
+      "turn-resume",
+      "answer-resume",
+      "turn-fork"
+    ]
+  },
+  {
+    "turn": "return",
+    "conversation": "parent",
+    "prompt_cache_key": null,
+    "turn_agent_mode": "agent",
+    "history": [
+      "turn-root",
+      "answer-root",
+      "turn-resume",
+      "answer-resume",
+      "turn-return"
+    ]
+  },
+  {
+    "turn": "rewind",
+    "conversation": "parent",
+    "prompt_cache_key": null,
+    "turn_agent_mode": "agent",
+    "history": [
+      "turn-root",
+      "answer-root",
+      "turn-resume",
+      "answer-resume",
+      "turn-rewind"
+    ]
+  }
+]

@@ -2,9 +2,9 @@
   "name": "grok",
   "revision": 2,
   "source": {
-    "client": "Grok Build 2.0.9 unified interactive TUI",
+    "client": "Grok Build 2.0.25 unified interactive TUI",
     "runtime": "Node.js OpenSSL linux x86_64",
-    "captured": "2026-12-04",
+    "captured": "2026-12-26",
     "ja4": "t13d5212h2_b262b3658495_8e6e362c5eac"
   },
   "tls": {

@@ -2,6 +2,29 @@
 
 官方 unified CLI、早期 Grok Build 和第三方 CLIProxyAPI 使用不同的登录路径。以下先列官方客户端实测；[历史 OAuth 对照](#历史-oauth-对照)不代表现行[插件契约](../design/vendor-plugins.md#grok--xai-grok)。
 
+## unified 2.0.25：交互身份、工具回传与回退
+
+2026-12-26，[官方指针](https://x.ai/cli/unified/latest)与 [GCS 备用指针](https://storage.googleapis.com/grok-build-public-artifacts/cli/unified/latest)均返回 `2.0.25`。[Linux x86-64 包](https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64.zst)与指针的 `Last-Modified` 分别是 2026-12-18 17:39:46 和 17:40:53 UTC；[产品 changelog](https://x.ai/changelog/build) 返回 HTTP 403，日期按对象时间记录。`2.0.15`、`2.0.25` 解压后分别通过官方 SHA-256 校验（[新版校验文件](https://x.ai/cli/unified/agent-host-2.0.25-linux-x86_64.sha256)），新版自报 `grok 2.0.25 (d45bc0d81417, public 1.0.116) [unified]`。
+
+以下是实际 CLI 在仅启用 loopback 的网络命名空间里的请求。独立 HOME、XDG 目录、工作区和进程级临时 CA；登录、模型、推理与工具调用指令均由本地 TLS mock 响应。未访问真实账号、认证页或推理服务，不能据此判断在线可用性。
+
+### 启动、模型与单轮推理
+
+- `login --device-auth` 向 `/auth/poll` 发送请求，UA 为 `grok-shell/2.0.25 (linux; x86_64)`，收到模拟授权后显示 `Signed in`。交互 TUI 的 `AvailableModels` 在该 UA 前加 `grok-pager/2.0.25 `，发送 `x-cursor-host-app-name: grok-build-tui`、`x-cursor-client-version: cli-2026.08.11` 与 JSON `{"useModelParameters":true,"doNotUseMarkdown":true}`。`-p` 仍用 `grok-build-headless` 与无 pager 前缀的 UA。Shell 连接提供 `h2,http/1.1`，扩展顺序随连接变化；它不是下面的 agent-host shape。
+- 交互 TUI 的 [RunInference 样本](../../backend/crates/stravia-vendor-grok/tests/fixtures/grok-interactive.json)与[独立重复连接](../../backend/crates/stravia-vendor-grok/tests/fixtures/grok-interactive.repeat.json)均只提供 `h2`。与 `2.0.9` 比较，密码套件、扩展及顺序、组、密钥共享组、签名算法、版本与无 padding 特征相同。JA3 哈希 `d67b094811e5145139d7cea5f014309f`、JA4 `t13d5212h2_b262b3658495_8e6e362c5eac` 不变，`grok` 保持 revision 2。两次 SETTINGS 都为空；等待用户输入的样本在首个 HEADERS 前还有 PING。
+- H2 伪头依次为 `:method/:path/:authority/:scheme`。`user-agent: connect-es/1.6.1` 后依次为 `x-cursor-app-domain: agent`、`x-cursor-client-app: cli`、`x-cursor-client-arch: x64`；前两项在 `2.0.15` 的 `-p` 抓包也已出现。交互身份为 `grok-build-tui`、`2.0.25`，agent-host 客户端版本仍取运行时 UTC 日期。实抓为 `application/connect+proto` 双向流，五字节帧头，主请求的 RunRequest、InvokeModel、FinishRun 分别为未压缩、gzip、未压缩。mock 发送带 `prompt_model_metadata` 的 RunReady，再按 invocation ID 返回思考、文本与 InvocationEnd，CLI 显示对应答案。
+- 两版 `xai-grok-agent-host.cjs` 的 `RunInference*` / `Inference*` 描述符对比：`RunInferenceRunRequest` 增加 `31 side_call_purpose`，`RunInferencePromptModelMetadata` 增加 `64 is_direct_prose_and_delivery_guidance_capability`，`InferenceExtendedUsageInfo` 增加分析字段 8、9。既有字段号未迁移，不用分析字段替代计费用量。插件仍以 `BidiAppend` + `RunInferenceSSE` 承载推理，复用交互身份；这两个端点及其 seqno 0/1/2 是插件适配，不是这次 CLI 实抓的传输。
+
+### 并行与连续只读调用
+
+使用 `-p --no-memory --tools Read`，只放行 `Read`。同一用户请求内，mock 先在一次响应里给出两个不同 ID 的 `Read`，再给出第三个，目标均为临时工作区测试文件。CLI 真实读取三个文件，三次 `InvokeModel` 的 invocation ID 各异，最后一次请求包含全部三个对应的文件标记。按 [工具请求投影](../../backend/crates/stravia-vendor-grok/tests/fixtures/grok-tools.json)，消息字段 4 的调用和字段 `6 → 1` 的结果按 ID 对应，累计数量为 0、2、3；字段 7 的思考片段累计为 0、1、2。插件从本次请求已出现的调用补齐结果字段 `2 tool_name`，不跨请求缓存。这里的并行指同批发出，不证明文件读取在时间上重叠。
+
+### 续接、分叉、返回与回退
+
+[分支投影](../../backend/crates/stravia-vendor-grok/tests/fixtures/grok-branches.json)只保留 ID 的相等关系、模式和合成消息标记。先新建父会话，再依次 `--resume` 父、`--fork` 父、`--resume` 父，最后在父会话 TUI 用 `/rewind` 选中最近一问并确认，改写后发送。只有 fork 换了 `conversation_id` 且字段 `28 prompt_cache_key` 等于父 ID；返回父会话没有子分支消息。回退沿用父 ID，保留前两轮，撤回的第三轮问答未进入新请求。首轮 `turn_agent_mode` 为 `unspecified`，以后为 `agent`；后四次出现字段 `12 previous_request_id`。
+
+实抓主流没有单独的用户 ordinal 字段。按用户发问计，父会话从第 1、2 轮分出两个第 3 轮，回退重写第 3 轮；工具返回不增加用户轮次。宿主 ordinal、`trajectory_epoch` 与 `execution_session_id` 不属于 CLI 抓包。插件单测另行比较 epoch 0 与原派生的 RunRequest 字节；epoch ≥ 1 用宿主执行会话 ID 作为 UUIDv5 的输入，不裸发该 UUIDv4，屏蔽旧 `fork_source`，不把不存在的父会话写入字段 28。
+
 ## unified 2.0.15：本地登录与多轮分支
 
 **发行依据。** 2026-12-12 读取 [unified 最新指针](https://x.ai/cli/unified/latest) 为 `2.0.15`；指针更新时间为 2026-12-07 21:03:50 UTC，[Linux x86-64 包](https://x.ai/cli/unified/agent-host-2.0.15-linux-x86_64.zst) 的对象时间为当日 21:02:38 UTC。这里以对象时间标记发布日。解压产物与[官方 SHA-256](https://x.ai/cli/unified/agent-host-2.0.15-linux-x86_64.sha256) 一致，`--version` 输出 `grok 2.0.15 (f5c6f2a85b5a, public 1.0.106) [unified]`。

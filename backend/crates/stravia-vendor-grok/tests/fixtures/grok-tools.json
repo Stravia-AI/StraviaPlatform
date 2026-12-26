@@ -1,0 +1,31 @@
+[
+  {
+    "tool_calls": [],
+    "tool_results": [],
+    "thinking_parts": 0
+  },
+  {
+    "tool_calls": [
+      "call-1",
+      "call-2"
+    ],
+    "tool_results": [
+      "call-1",
+      "call-2"
+    ],
+    "thinking_parts": 1
+  },
+  {
+    "tool_calls": [
+      "call-1",
+      "call-2",
+      "call-3"
+    ],
+    "tool_results": [
+      "call-1",
+      "call-2",
+      "call-3"
+    ],
+    "thinking_parts": 2
+  }
+]
