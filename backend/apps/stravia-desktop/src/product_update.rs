@@ -14,7 +14,7 @@ use stravia_core::config::SystemProxySource;
 use stravia_core::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
 #[cfg(any(test, not(feature = "desktop-e2e")))]
 use stravia_core::storage::SettingsStore;
-#[cfg(not(feature = "desktop-e2e"))]
+#[cfg(any(test, not(feature = "desktop-e2e")))]
 use tauri::Manager;
 use tauri::{AppHandle, Emitter, State};
 #[cfg(not(feature = "desktop-e2e"))]
@@ -73,6 +73,12 @@ enum DownloadedUpdate {
     Verified { update: Box<Update>, bytes: Vec<u8> },
     #[cfg(any(test, feature = "desktop-e2e"))]
     TestBridge,
+}
+
+#[derive(Debug)]
+enum InstallFailure {
+    Failed(String),
+    RestartRequired(String),
 }
 
 #[derive(Default)]
@@ -172,6 +178,26 @@ impl DesktopUpdateState {
         inner.snapshot.phase = DesktopUpdatePhase::Installing;
         inner.snapshot.error = None;
         Ok(downloaded)
+    }
+
+    async fn report_failed_install(
+        &self,
+        downloaded: Option<DownloadedUpdate>,
+        failure: InstallFailure,
+        emit: impl FnOnce(&DesktopUpdateSnapshot),
+    ) -> String {
+        let message = match failure {
+            InstallFailure::Failed(message) => message,
+            InstallFailure::RestartRequired(message) => {
+                // 保持 Installing 且不交还安装包，直到 Tauri 退出；禁止再次发起安装。
+                return format!("{message}. Desktop is restarting to recover.");
+            }
+        };
+        let snapshot = self
+            .restore_failed_install(downloaded, message.clone())
+            .await;
+        emit(&snapshot);
+        message
     }
 
     async fn restore_failed_install(
@@ -429,39 +455,66 @@ async fn download_verified_update(
     Ok((update, bytes, downloaded_bytes, atomic_optional(&total)))
 }
 
-#[cfg(all(windows, not(feature = "desktop-e2e")))]
+#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
 enum SidecarPause {
+    #[cfg(all(windows, not(feature = "desktop-e2e")))]
     WorkerOnly(crate::worker_sidecar::supervisor::UpdatePause),
     WithPostgres(crate::pg_sidecar::PgUpdatePause),
 }
 
-#[cfg(all(windows, not(feature = "desktop-e2e")))]
+#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
 impl SidecarPause {
-    async fn finish(self, result: Result<(), String>) -> Result<(), String> {
+    async fn finish(self, result: Result<(), String>) -> Result<(), InstallFailure> {
         let Err(install) = result else {
             match self {
+                #[cfg(all(windows, not(feature = "desktop-e2e")))]
                 Self::WorkerOnly(worker) => worker.commit(),
                 Self::WithPostgres(guard) => guard.commit(),
             }
             return Ok(());
         };
         let rollback = match self {
-            Self::WorkerOnly(worker) => worker.rollback().await,
-            Self::WithPostgres(guard) => guard.rollback().await.map(|_| ()),
+            #[cfg(all(windows, not(feature = "desktop-e2e")))]
+            Self::WorkerOnly(worker) => worker.rollback().await.map(|()| false),
+            Self::WithPostgres(guard) => guard
+                .rollback()
+                .await
+                .map(|outcome| outcome.restart_required()),
         };
         match rollback {
-            Ok(()) => Err(install),
-            Err(error) => Err(format!(
+            Ok(true) => Err(InstallFailure::RestartRequired(install)),
+            Ok(false) => Err(InstallFailure::Failed(install)),
+            Err(error) => Err(InstallFailure::Failed(format!(
                 "{install}; sidecar recovery failed: {error:#}. Restart Desktop."
-            )),
+            ))),
         }
     }
+}
+
+#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
+async fn drain_for_update<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    gateway: &Gateway,
+    shutdown_http: impl Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    // 授权长轮询不监听 Gateway 取消令牌，必须先结束审批再等待 HTTP 排空。
+    if let Some(approvals) = app.try_state::<crate::cli_approval::Approvals>() {
+        approvals.shutdown();
+    }
+    shutdown_http.await?;
+    app.state::<crate::commands::NativeAdminSession>()
+        .revoke()
+        .await
+        .map_err(|_| anyhow::anyhow!("cannot revoke desktop administrator session"))?;
+    gateway.shutdown().await;
+    Ok(())
 }
 
 #[cfg(all(windows, not(feature = "desktop-e2e")))]
 async fn pause_sidecar_for_update(
     app: &AppHandle,
     gateway: &Gateway,
+    drained: &mut bool,
 ) -> Result<SidecarPause, String> {
     let pg = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>();
     let worker = app
@@ -475,21 +528,19 @@ async fn pause_sidecar_for_update(
     // Windows 每次启动 PG 都轮换凭据，旧 Gateway 必须在 PG 停机前排空。
     // 重启事件沿用 lib.rs 的退出清理，释放实例锁后由新进程重建完整运行时。
     let drain = async {
-        let runtime = app.state::<Arc<crate::DesktopGatewayRuntime>>();
-        runtime.request_shutdown();
-        gateway.request_shutdown();
-        runtime.shutdown().await?;
-        app.state::<crate::commands::NativeAdminSession>()
-            .revoke()
-            .await
-            .map_err(|_| anyhow::anyhow!("cannot revoke desktop administrator session"))?;
-        gateway.shutdown().await;
-        Ok(())
+        *drained = true;
+        drain_for_update(app, gateway, async {
+            let runtime = app.state::<Arc<crate::DesktopGatewayRuntime>>();
+            runtime.request_shutdown();
+            gateway.request_shutdown();
+            runtime.shutdown().await
+        })
+        .await
     };
     let restart_app = app.clone();
     pg.pause_with_worker(
         Some(Box::new(worker)),
-        drain,
+        Some(Box::pin(drain)),
         Some(Box::new(move || restart_app.request_restart())),
     )
     .await
@@ -510,12 +561,16 @@ pub async fn install_product_update(
         .await
         .map_err(|error| error.to_string())?;
     let downloaded = state.begin_install(status.channel).await?;
+    #[cfg(all(windows, not(feature = "desktop-e2e")))]
+    let mut drained = false;
+    #[cfg(not(all(windows, not(feature = "desktop-e2e"))))]
+    let drained = false;
     let (downloaded, result) = match downloaded {
         #[cfg(not(feature = "desktop-e2e"))]
         DownloadedUpdate::Verified { update, bytes } => {
             let install_update = (*update).clone();
             #[cfg(windows)]
-            let pause = pause_sidecar_for_update(&app, &gateway).await;
+            let pause = pause_sidecar_for_update(&app, &gateway, &mut drained).await;
             #[cfg(not(windows))]
             let pause = Ok::<(), String>(());
             match tokio::task::spawn_blocking(move || {
@@ -533,29 +588,39 @@ pub async fn install_product_update(
             {
                 Ok((bytes, outcome)) => {
                     let result = match outcome {
-                        Err(error) => Err(error),
+                        Err(error) => Err(InstallFailure::Failed(error)),
                         #[cfg(windows)]
                         Ok((guard, result)) => guard.finish(result).await,
                         #[cfg(not(windows))]
-                        Ok(((), result)) => result,
+                        Ok(((), result)) => result.map_err(InstallFailure::Failed),
                     };
                     (Some(DownloadedUpdate::Verified { update, bytes }), result)
                 }
                 Err(error) => (
                     None,
-                    Err(format!("Desktop update install task failed: {error}")),
+                    Err(InstallFailure::Failed(format!(
+                        "Desktop update install task failed: {error}"
+                    ))),
                 ),
             }
         }
         #[cfg(any(test, feature = "desktop-e2e"))]
-        DownloadedUpdate::TestBridge => (Some(DownloadedUpdate::TestBridge), Ok::<(), String>(())),
+        DownloadedUpdate::TestBridge => (
+            Some(DownloadedUpdate::TestBridge),
+            Ok::<(), InstallFailure>(()),
+        ),
     };
-    if let Err(message) = result {
-        let snapshot = state
-            .restore_failed_install(downloaded, message.clone())
-            .await;
-        emit_update_state(&app, &snapshot);
-        return Err(message);
+    if let Err(failure) = result {
+        // 暂停期错误或安装线程 panic 不经过 finish，守卫仍会在排空后请求重启。
+        let failure = match failure {
+            InstallFailure::Failed(message) if drained => InstallFailure::RestartRequired(message),
+            other => other,
+        };
+        return Err(state
+            .report_failed_install(downloaded, failure, |snapshot| {
+                emit_update_state(&app, snapshot)
+            })
+            .await);
     }
 
     #[cfg(feature = "desktop-e2e")]
@@ -835,6 +900,112 @@ mod tests {
         assert!(interrupted.snapshot().previous_failure);
         interrupted.mark_clean_shutdown();
         assert!(!launch().snapshot().previous_failure);
+    }
+
+    #[tokio::test]
+    async fn update_drain_releases_pending_cli_approval_before_waiting_for_http()
+    -> anyhow::Result<()> {
+        use futures::{StreamExt, stream::FuturesUnordered};
+        use stravia_admin::identity::AdminAuth;
+        let dir = tempfile::tempdir()?;
+        let builder = stravia_core::GatewayBuilder::new(stravia_core::config::GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            catalog_background_refresh: false,
+            marketplace_background_refresh: false,
+            allowance_background_refresh: false,
+            ..Default::default()
+        });
+        let (gateway, routes) = crate::host::build_gateway(&(), builder).await?;
+        let app = tauri::test::mock_app();
+        let auth = AdminAuth::new(gateway.storage.clone());
+        assert!(app.manage(crate::commands::NativeAdminSession::initialize(auth.clone()).await?));
+        let routes = crate::cli_approval::install(app.handle(), &gateway, auth.clone(), routes)?;
+        let router =
+            stravia_server::build_http_app(gateway.clone(), crate::host::http_config(routes, auth));
+        let server = stravia_server::start_http_server(("127.0.0.1", 0), router).await?;
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let url = format!(
+            "http://{}/api/v1/cli/desktop/authorize",
+            server.local_addr()
+        );
+        // 两个并发申请中一个返回冲突，证明另一个已经占用审批名额，不依赖 sleep。
+        let mut requests = FuturesUnordered::new();
+        for _ in 0..2 {
+            requests.push(client.post(&url).json(&serde_json::json!({
+                "client_id": "stravia-cli", "response_type": "code",
+                "redirect_uri": "http://127.0.0.1:12345/callback",
+                "code_challenge_method": "S256", "code_challenge": "A".repeat(43), "state": "test"
+            })).send());
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(
+                requests
+                    .next()
+                    .await
+                    .expect("conflicting request")?
+                    .status(),
+                reqwest::StatusCode::CONFLICT
+            );
+            drain_for_update(app.handle(), &gateway, async {
+                gateway.request_shutdown();
+                server.shutdown().await
+            })
+            .await?;
+            assert_eq!(
+                requests.next().await.expect("pending request")?.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+    async fn restart_after_cancel_never_restores_or_emits_downloaded() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").expect("PG bin");
+        let pg = Arc::new(crate::pg_sidecar::PgSidecarSupervisor::new(
+            temp.path(),
+            bin,
+        ));
+        pg.start().await?;
+        let state = DesktopUpdateState::default();
+        state
+            .complete_download("1.2.0", 42, Some(42), DownloadedUpdate::TestBridge)
+            .await;
+        let taken = state
+            .begin_install(UpdateChannel::Release)
+            .await
+            .expect("download ready");
+        let (restart, restarted) = tokio::sync::oneshot::channel();
+        let pause = pg
+            .pause_with_worker(
+                None,
+                Some(Box::pin(async { Ok(()) })),
+                Some(Box::new(move || restart.send(()).expect("restart receipt"))),
+            )
+            .await?;
+        let failure = SidecarPause::WithPostgres(pause)
+            .finish(Err("cancelled".into()))
+            .await
+            .expect_err("cancelled install");
+        assert!(matches!(failure, InstallFailure::RestartRequired(_)));
+        restarted.await?;
+        let message = state
+            .report_failed_install(Some(taken), failure, |_| {
+                panic!("must not emit retry state")
+            })
+            .await;
+        assert!(message.contains("restarting"));
+        assert_eq!(state.snapshot().await.phase, DesktopUpdatePhase::Installing);
+        assert!(state.inner.lock().await.downloaded.is_none());
+        assert!(
+            matches!(state.begin_install(UpdateChannel::Release).await, Err(e) if e.contains("ready to install"))
+        );
+        Ok(())
     }
 
     #[tokio::test]

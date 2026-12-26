@@ -133,6 +133,15 @@ impl PgSidecarSupervisor {
         let layout = Layout::prepare(&self.root)?;
         let mut state = layout.load(version)?;
         let config = Config::new(&layout.run)?;
+        // 代次与本次配置生成的临时口令绑定；换端口重试或重复读取指纹不生成新代次。
+        #[cfg(windows)]
+        let credential_generation = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static GENERATION: AtomicU64 = AtomicU64::new(1);
+            GENERATION.fetch_add(1, Ordering::Relaxed)
+        };
+        #[cfg(unix)]
+        let credential_generation = 0;
         let data = &layout.data;
         if !data.join("PG_VERSION").try_exists()? {
             ensure!(
@@ -192,8 +201,10 @@ impl PgSidecarSupervisor {
             // 直至配置落盘才释放端口。仅对已退出且 stderr 确认的绑定冲突换端口。
             #[cfg(windows)]
             drop(config.reserve_loopback(data)?);
-            let fingerprint =
-                super::update_guard::PgEndpointFingerprint::capture(&config.endpoint)?;
+            let fingerprint = super::update_guard::PgEndpointFingerprint::capture(
+                &config.endpoint,
+                credential_generation,
+            )?;
             let mut process = Postmaster::spawn(cmd).await?;
             match process.ready(data, &config.endpoint).await {
                 Ok(None) => {

@@ -11,7 +11,10 @@ pub(super) struct PgEndpointFingerprint {
 }
 
 impl PgEndpointFingerprint {
-    pub(super) fn capture(endpoint: &super::PgEndpoint) -> Result<Self> {
+    pub(super) fn capture(
+        endpoint: &super::PgEndpoint,
+        credential_generation: u64,
+    ) -> Result<Self> {
         let url = url::Url::parse(endpoint.expose_dsn())?;
         #[cfg(unix)]
         let host = url
@@ -25,15 +28,6 @@ impl PgEndpointFingerprint {
             .host_str()
             .context("missing PostgreSQL loopback host")?
             .to_owned();
-        #[cfg(windows)]
-        let credential_generation = {
-            // 每次 launch 都重新设置 SCRAM 口令；即使系统复用端口也不能复用旧池。
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static GENERATION: AtomicU64 = AtomicU64::new(1);
-            GENERATION.fetch_add(1, Ordering::Relaxed)
-        };
-        #[cfg(unix)]
-        let credential_generation = 0;
         Ok(Self {
             host,
             port: url.port().context("missing PostgreSQL port")?,
@@ -46,6 +40,12 @@ impl PgEndpointFingerprint {
 pub enum UpdateRollbackOutcome {
     ResumedInPlace,
     RestartRequired,
+}
+
+impl UpdateRollbackOutcome {
+    pub fn restart_required(&self) -> bool {
+        *self == Self::RestartRequired
+    }
 }
 
 type Restart = Box<dyn FnOnce() + Send>;
@@ -73,6 +73,7 @@ struct Recovery {
     slot: OwnedMutexGuard<Option<Running>>,
     worker: Option<Box<dyn PausedWorker>>,
     previous: Option<PgEndpointFingerprint>,
+    drained: bool,
     restart: Option<Restart>,
 }
 
@@ -96,23 +97,37 @@ impl Recovery {
     }
 
     async fn resume(mut self) -> Result<UpdateRollbackOutcome> {
+        if self.drained {
+            // 排空一旦开始，HTTP、会话和 Gateway 就不能原地恢复。排空失败或被取消时
+            // PG 可能还在运行；即使停机失败也必须交给新进程恢复，绝不再次 launch。
+            let stop = match self.slot.take() {
+                Some(pg) => self.supervisor.shutdown_running(pg).await.map(|_| ()),
+                None => Ok(()),
+            };
+            let outcome = self.request_restart();
+            stop.context("cannot stop PostgreSQL after interrupted Desktop drain")?;
+            return Ok(outcome);
+        }
         if let Some(previous) = self.previous.take() {
             let pg = self
                 .supervisor
                 .launch()
                 .await
                 .context("cannot restore PostgreSQL after update")?;
-            // 单独管理 PG 时没有绑定旧端点的运行时，调用方可直接获取新端点。
-            if pg.fingerprint != previous && (self.worker.is_some() || self.restart.is_some()) {
+            if pg.fingerprint != previous {
                 tracing::warn!(
                     endpoint_rotated = true,
                     "PostgreSQL endpoint changed during rollback; restarting Desktop"
                 );
-                self.supervisor
-                    .shutdown_running(pg)
-                    .await
-                    .context("cannot stop rotated PostgreSQL after update")?;
-                return Ok(self.request_restart());
+                // 单独管理 PG 时没有绑定旧端点的运行时，调用方可直接获取新端点。
+                if self.worker.is_none() && self.restart.is_none() {
+                    *self.slot = Some(pg);
+                    return Ok(UpdateRollbackOutcome::RestartRequired);
+                }
+                let stop = self.supervisor.shutdown_running(pg).await;
+                let outcome = self.request_restart();
+                stop.context("cannot stop rotated PostgreSQL after update")?;
+                return Ok(outcome);
             }
             *self.slot = Some(pg);
         }
@@ -132,13 +147,13 @@ pub struct PgUpdatePause {
 
 impl PgSidecarSupervisor {
     pub async fn pause_for_update(self: &Arc<Self>) -> Result<PgUpdatePause> {
-        self.pause_with_worker(None, async { Ok(()) }, None).await
+        self.pause_with_worker(None, None, None).await
     }
 
     pub(crate) async fn pause_with_worker(
         self: &Arc<Self>,
         worker: Option<Box<dyn PausedWorker>>,
-        drain: impl Future<Output = Result<()>> + Send,
+        drain: Option<futures::future::BoxFuture<'_, Result<()>>>,
         restart: Option<Restart>,
     ) -> Result<PgUpdatePause> {
         let runtime = Handle::try_current()?;
@@ -147,33 +162,39 @@ impl PgSidecarSupervisor {
             .clone()
             .try_lock_owned()
             .context("PostgreSQL lifecycle operation in progress")?;
-        let mut recovery = Recovery {
-            supervisor: self.clone(),
-            slot,
-            worker,
-            previous: None,
-            restart,
-        };
-        if recovery.slot.is_some()
-            && let Err(error) = drain.await
-        {
-            recovery.request_restart();
-            return Err(error.context("cannot drain Desktop before update"));
-        }
-        if let Some(pg) = recovery.slot.take() {
-            recovery.previous = Some(pg.fingerprint.clone());
-            if let Err(stop) = self.shutdown_running(pg).await {
-                // 未完成停机时不返回已武装守卫，先同步完成恢复或报告双重失败。
-                recovery.resume().await.with_context(|| {
-                    format!("PostgreSQL pause failed ({stop}); rollback failed")
-                })?;
-                return Err(stop);
-            }
-        }
-        Ok(PgUpdatePause {
+        // 在第一次不可逆操作前武装守卫；取消 drain 或停机 future 也走同一个回滚入口。
+        let drained = slot.is_some() && drain.is_some();
+        let mut guard = PgUpdatePause {
             runtime,
-            recovery: Some(recovery),
-        })
+            recovery: Some(Recovery {
+                supervisor: self.clone(),
+                slot,
+                worker,
+                previous: None,
+                drained,
+                restart,
+            }),
+        };
+        let pause: Result<()> = async {
+            if drained && let Some(drain) = drain {
+                drain.await.context("cannot drain Desktop before update")?;
+            }
+            let recovery = guard.recovery.as_mut().context("missing update recovery")?;
+            if let Some(pg) = recovery.slot.take() {
+                recovery.previous = Some(pg.fingerprint.clone());
+                self.shutdown_running(pg).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = pause {
+            guard
+                .rollback()
+                .await
+                .with_context(|| format!("PostgreSQL pause failed ({error:#}); rollback failed"))?;
+            return Err(error);
+        }
+        Ok(guard)
     }
 }
 
@@ -227,7 +248,7 @@ mod tests {
         let pause = supervisor
             .pause_with_worker(
                 Some(Box::new(Worker(tx))),
-                async { Ok(()) },
+                None,
                 Some(Box::new(|| panic!("unexpected restart"))),
             )
             .await?;
@@ -283,7 +304,7 @@ mod tests {
                     bin,
                     ack,
                 })),
-                async { Ok(()) },
+                None,
                 Some(Box::new(|| panic!("unexpected restart"))),
             )
             .await?;
@@ -314,10 +335,7 @@ mod tests {
             let mut pause = pg
                 .pause_with_worker(
                     Some(Box::new(Worker(tx))),
-                    async {
-                        assert!(socket.exists(), "HTTP drains before PG stops");
-                        Ok(())
-                    },
+                    None,
                     Some(Box::new(move || {
                         calls.fetch_add(1, Ordering::SeqCst);
                     })),
@@ -353,6 +371,132 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+    async fn drained_host_restarts_without_relaunching_postgres() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").expect("PG bin");
+        let pg = Arc::new(PgSidecarSupervisor::new(temp.path(), bin));
+        pg.start().await?;
+        let (tx, rx) = oneshot::channel();
+        let (restart, restarted) = oneshot::channel();
+        let pause = pg
+            .pause_with_worker(
+                Some(Box::new(Worker(tx))),
+                Some(Box::pin(async { Ok(()) })),
+                Some(Box::new(move || restart.send(()).expect("restart receipt"))),
+            )
+            .await?;
+        let state = temp.path().join("pg-state.json");
+        let stopped = std::fs::read(&state)?;
+        assert_eq!(
+            pause.rollback().await?,
+            UpdateRollbackOutcome::RestartRequired
+        );
+        restarted.await?;
+        assert!(!rx.await?);
+        assert_eq!(std::fs::read(state)?, stopped);
+        assert!(pg.try_socket_or_dsn().is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+    async fn interrupted_host_drain_restarts_once_after_releasing_both_sidecars() -> Result<()> {
+        use std::time::Duration;
+        let temp = tempfile::tempdir()?;
+        let bin =
+            std::path::PathBuf::from(std::env::var_os("STRAVIA_TEST_PG_BIN").expect("PG bin"));
+        let pg = Arc::new(PgSidecarSupervisor::new(temp.path(), &bin));
+        let socket = temp.path().join("pg-run/.s.PGSQL.5432");
+        for case in ["error", "cancel", "drop", "stop_failure"] {
+            pg.start().await?;
+            let (tx, mut rx) = oneshot::channel();
+            let (restart, restarted) = oneshot::channel();
+            let supervisor = pg.clone();
+            let drain = async {
+                assert!(socket.exists(), "HTTP drains before PG stops");
+                match case {
+                    "error" => anyhow::bail!("drain interrupted"),
+                    "cancel" => std::future::pending().await,
+                    "stop_failure" => {
+                        let output = tokio::process::Command::new(bin.join("pg_ctl"))
+                            .arg("-D")
+                            .arg(temp.path().join("pg-data/18"))
+                            .args(["stop", "-m", "fast", "-w"])
+                            .output()
+                            .await?;
+                        anyhow::ensure!(output.status.success(), "test pg_ctl failed");
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            };
+            let mut pause = Box::pin(pg.pause_with_worker(
+                Some(Box::new(Worker(tx))),
+                Some(Box::pin(drain)),
+                Some(Box::new(move || {
+                    assert!(!rx.try_recv().expect("worker committed before restart"));
+                    assert!(
+                        supervisor
+                            .running
+                            .try_lock()
+                            .expect("lock released")
+                            .is_none()
+                    );
+                    restart.send(()).expect("exactly one restart");
+                })),
+            ));
+            match case {
+                "cancel" => {
+                    assert!(futures::poll!(&mut pause).is_pending());
+                    drop(pause);
+                }
+                "drop" => drop(pause.await?),
+                "error" => assert!(
+                    matches!(pause.await, Err(e) if format!("{e:#}").contains("drain interrupted"))
+                ),
+                _ => assert!(
+                    matches!(pause.await, Err(e) if e.to_string().contains("already exited"))
+                ),
+            }
+            tokio::time::timeout(Duration::from_secs(20), restarted).await??;
+            assert!(!socket.exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drained_rollback_never_attempts_to_launch_missing_binaries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pg = Arc::new(PgSidecarSupervisor::new(temp.path(), temp.path()));
+        let (tx, rx) = oneshot::channel();
+        let (restart, restarted) = oneshot::channel();
+        let mut pause = pg
+            .pause_with_worker(
+                Some(Box::new(Worker(tx))),
+                None,
+                Some(Box::new(move || restart.send(()).expect("restart receipt"))),
+            )
+            .await?;
+        let recovery = pause.recovery.as_mut().expect("armed");
+        recovery.drained = true;
+        recovery.previous = Some(PgEndpointFingerprint {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            credential_generation: 1,
+        });
+        assert_eq!(
+            pause.rollback().await?,
+            UpdateRollbackOutcome::RestartRequired
+        );
+        restarted.await?;
+        assert!(!rx.await?);
+        Ok(())
+    }
+
     #[test]
     fn fingerprint_debug_contains_no_dsn_or_credential() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -361,7 +505,15 @@ mod tests {
         let mut config = config;
         #[cfg(windows)]
         let _listener = config.reserve_loopback(temp.path())?;
-        let fingerprint = PgEndpointFingerprint::capture(&config.endpoint)?;
+        let fingerprint = PgEndpointFingerprint::capture(&config.endpoint, 1)?;
+        assert_eq!(
+            fingerprint,
+            PgEndpointFingerprint::capture(&config.endpoint, 1)?
+        );
+        assert_ne!(
+            fingerprint,
+            PgEndpointFingerprint::capture(&config.endpoint, 2)?
+        );
         let debug = format!("{fingerprint:?}");
         assert!(!debug.contains("postgres://"));
         assert!(!debug.contains("password"));
@@ -378,7 +530,7 @@ mod tests {
         let mut pause = pg
             .pause_with_worker(
                 Some(Box::new(Worker(tx))),
-                async { Ok(()) },
+                None,
                 Some(Box::new(|| panic!("unexpected restart"))),
             )
             .await?;
