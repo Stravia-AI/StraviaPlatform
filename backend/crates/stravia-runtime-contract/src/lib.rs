@@ -15,6 +15,7 @@ mod identity;
 pub mod model_turn;
 pub mod principal;
 pub mod protocol;
+pub mod provider_availability;
 pub mod redaction;
 pub mod replica_lease;
 pub mod resource_blocker;

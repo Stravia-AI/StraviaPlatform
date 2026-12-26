@@ -1,5 +1,4 @@
 //! PG 18 v2 的独立领域入口，不接管 v1 的 `Storage` 或迁移路径。
-//! CLI StepUp / DeviceFlow 的 `ephemeral_auth_flows` 留给 PR-3.2。
 use super::traits::{
     AdminIdentityStore, ApiKeyStore, AuthAccessStore, OAuthCredentialStore, ProjectStore,
     SettingsStore, StorageBackend, StorageBootstrap, StorageHealth,
@@ -16,6 +15,7 @@ mod api_keys;
 pub mod artifact_derivatives;
 mod bootstrap;
 pub mod domain3_gc;
+pub mod ephemeral_auth_flows;
 pub mod native_compactions;
 mod oauth;
 mod projects;
@@ -23,6 +23,8 @@ pub mod provider_allowances;
 mod provider_models;
 mod providers;
 mod routes;
+pub mod routing_availability;
+pub mod rpm_window_counters;
 mod settings;
 mod spends;
 pub mod turn_nodes;
