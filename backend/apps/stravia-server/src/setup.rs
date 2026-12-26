@@ -1178,13 +1178,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn postgres_without_redis_rejects_preflight_and_keeps_setup_reusable()
-    -> anyhow::Result<()> {
+    async fn postgres_without_redis_reaches_database_preflight() -> anyhow::Result<()> {
+        check_postgres_preflight("[cache]\ncapacity_mb = 9\n", "database_unavailable").await
+    }
+
+    #[tokio::test]
+    async fn postgres_with_invalid_redis_rejects_preflight() -> anyhow::Result<()> {
+        check_postgres_preflight(
+            "[cache]\ncapacity_mb = 9\nredis_url = 'invalid-scheme://localhost'\n",
+            "cache_unavailable",
+        )
+        .await
+    }
+
+    async fn check_postgres_preflight(cache_only: &str, expected: &str) -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let startup = startup(directory.path());
         let config_path = startup.config_path.clone();
         let data_dir = startup.gateway.data_dir.clone();
-        let cache_only = "[cache]\ncapacity_mb = 9\n";
         std::fs::write(&config_path, cache_only)?;
         let prepared = prepare_server_app(startup).await?;
         let session = claim(&prepared).await?;
@@ -1211,7 +1222,7 @@ mod tests {
             assert!(!response.headers().contains_key(header::SET_COOKIE));
             assert_eq!(
                 response_json(response).await?,
-                json!({ "error": "cache_unavailable", "code": "cache_unavailable" })
+                json!({ "error": expected, "code": expected })
             );
             assert_eq!(std::fs::read_to_string(&config_path)?, cache_only);
             assert!(

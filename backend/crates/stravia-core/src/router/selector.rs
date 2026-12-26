@@ -153,12 +153,12 @@ impl RouteSchedulingSnapshot {
         if let Some(index) = &self.pg18 {
             // 投影完整，未命中代表已删除，不回源，也不为每个请求复制多组 ID。
             return index
-                .at(id, None)
-                .map(|state| ProviderEligibility {
+                .eligibility(id)
+                .map(|(state, suspended)| ProviderEligibility {
                     enabled: state.enabled,
                     credential_invalid: state.credential_invalid,
                     account_held: state.account_held,
-                    suspended: state.suspension.is_some(),
+                    suspended,
                 })
                 .unwrap_or_default();
         }

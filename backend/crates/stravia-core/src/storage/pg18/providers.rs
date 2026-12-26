@@ -617,7 +617,7 @@ impl ProviderStore for Pg18DomainStore {
             None
         };
         sqlx::query("INSERT INTO provider_allowance_suspensions(provider_id,suspended,suspended_at,triggered_keys,earliest_reset_at,evidence_at,effective_range)
-        VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $2 THEN tstzrange(COALESCE($3,$6),NULL,'[)') END)")
+        VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $2 THEN tstzrange(LEAST(COALESCE($3,$6),clock_timestamp()),NULL,'[)') END)")
         .bind(id).bind(state.suspended).bind(start).bind(&state.triggered_keys).bind(state.earliest_reset_at.map(millis).transpose()?).bind(evidence).execute(&mut *tx).await.map_err(map_sqlx_error)?;
         publish_availability_changed(&mut tx).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
@@ -708,7 +708,7 @@ impl ProviderStore for Pg18DomainStore {
                  SELECT greatest($3,max(evidence_at)) AS evidence, greatest($4,max(until_at)) AS deadline FROM previous
              )
              INSERT INTO provider_allowance_suspensions(provider_id,model_id,evidence_at,until_at,effective_range)
-             SELECT $1,$2,evidence,deadline,tstzrange(least(evidence,deadline-interval '1 microsecond'),deadline,'[)') FROM merged",
+             SELECT $1,$2,evidence,deadline,tstzrange(least(evidence,clock_timestamp(),deadline-interval '1 microsecond'),deadline,'[)') FROM merged",
         )
         .bind(provider_id).bind(model_id).bind(observed).bind(until)
         .execute(&mut *tx).await.map_err(map_sqlx_error)?;

@@ -1078,7 +1078,8 @@ impl RouteSelector {
                     let model = if let Some(index) = &eligibility.pg18 {
                         index
                             .model(provider_id.as_str(), model_id.as_str())
-                            .map(|m| &m.record)
+                            .filter(|m| m.enabled)
+                            .map(|m| (m.model_id.as_str(), &m.metadata))
                     } else {
                         loaded = self
                             .storage
@@ -1086,19 +1087,17 @@ impl RouteSelector {
                             .find(provider_id.as_str(), model_id.as_str())
                             .await
                             .map_err(SelectionError::SchedulingEvidence)?;
-                        loaded.as_ref()
+                        loaded
+                            .as_ref()
+                            .filter(|m| m.effective_available())
+                            .map(|m| (m.model_id.as_str(), &m.metadata))
                     };
-                    if let Some(model) = model.filter(|model| {
-                        model.effective_available()
-                            && model.metadata.supports_route_purpose(purpose)
+                    if let Some((canonical, metadata)) = model.filter(|(_, metadata)| {
+                        metadata.supports_route_purpose(purpose)
                             && (!requires_image
-                                || model
-                                    .metadata
-                                    .modalities
-                                    .as_ref()
-                                    .is_some_and(|modalities| {
-                                        stravia_media::platform::supports_image(&modalities.input)
-                                    }))
+                                || metadata.modalities.as_ref().is_some_and(|modalities| {
+                                    stravia_media::platform::supports_image(&modalities.input)
+                                }))
                     }) {
                         if let Some(requirements) = &self.image_requirements {
                             let (is_enabled, vendor) =
@@ -1110,7 +1109,7 @@ impl RouteSelector {
                                         let id = provider_id.as_str();
                                         if let Some(index) = &eligibility.pg18 {
                                             entry.insert((
-                                                index.at(id, None).is_some_and(|p| p.enabled),
+                                                index.enabled(id),
                                                 index.vendor(id).map(str::to_owned),
                                             ))
                                         } else {
@@ -1150,8 +1149,7 @@ impl RouteSelector {
                                 any_transparent_supported = true;
                             }
                             if requirements.reference_count > 0 {
-                                let selector = model
-                                    .metadata
+                                let selector = metadata
                                     .extensions
                                     .get("selector")
                                     .and_then(serde_json::Value::as_str);
@@ -1165,10 +1163,10 @@ impl RouteSelector {
                                 }
                             }
                         }
-                        if model.model_id != model_id.as_str() {
+                        if canonical != model_id.as_str() {
                             eligibility
                                 .provider_model_aliases
-                                .insert(key.clone(), model.model_id.clone());
+                                .insert(key.clone(), canonical.to_owned());
                         }
                         eligibility.eligible.insert(key);
                     }
@@ -2548,7 +2546,11 @@ mod tests {
             next_provider(&mut choose().await.expect("available")).as_deref(),
             Some("p")
         );
-        let now = chrono::Utc::now();
+        // 模拟发出暂停证据的副本壁钟快于 DB；不能等到应用时间才开始排除。
+        let now: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT clock_timestamp() + interval '5 seconds'")
+                .fetch_one(pool.primary())
+                .await?;
         store
             .providers()
             .record_model_allowance_suspension(
@@ -2568,11 +2570,9 @@ mod tests {
             choose().await,
             Err(SelectionError::AllowanceSuspended)
         ));
+        projection.shutdown().await?;
+        projection.shutdown().await?;
         drop(fixture);
-        Arc::into_inner(projection)
-            .expect("projection released")
-            .shutdown()
-            .await?;
         Arc::into_inner(hub)
             .expect("listener released")
             .shutdown()

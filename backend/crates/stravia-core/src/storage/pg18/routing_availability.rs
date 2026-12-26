@@ -1,16 +1,11 @@
 //! 一个副本一个刷新任务。先订阅再读初始快照，重连和广播溢出都重新对账。
 use crate::provider_models::{
-    ModelCost, ModelIndex, NewProviderModelRecord, ProviderModelMetadata, ProviderModelRecord,
-    SnapshotState,
+    ModelCost, ModelIndex, NewProviderModelRecord, ProviderModelMetadata, SnapshotState,
 };
 use arc_swap::ArcSwap;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use stravia_db::{DbPool, ListenStatus, PgNotifyHub, PgNotifySignal, map_sqlx_error};
 use stravia_runtime_contract::{
     db::{DbError, DbRow, DbValue, ExtensionTx},
@@ -60,7 +55,7 @@ type ModelRow = (
     String,
     String,
     Option<String>,
-    ProviderModelMetadata,
+    serde_json::Value,
 );
 type WindowRow = (
     Option<String>,
@@ -79,7 +74,9 @@ struct Provider {
 }
 
 pub(crate) struct RoutingModel {
-    pub record: ProviderModelRecord,
+    pub model_id: String,
+    pub enabled: bool,
+    pub metadata: ProviderModelMetadata,
     pub cost: Option<Arc<ModelCost>>,
 }
 
@@ -95,8 +92,9 @@ impl Provider {
         let mut records = Vec::new();
         let rows = Vec::<ModelRow>::deserialize(row.get_json("models")?)?;
         let mut models = HashMap::with_capacity(rows.len());
-        for (model_id, source, presence, policy, status, mut metadata) in rows {
-            let mut record = NewProviderModelRecord {
+        for (model_id, source, presence, policy, status, raw) in rows {
+            // 全量 ID 参与消歧，即便元数据损坏，也不能把原本歧义的短名解析到其他模型。
+            let record = NewProviderModelRecord {
                 provider_id: row.get_str("id")?.into(),
                 model_id,
                 source_kind: source.parse()?,
@@ -105,14 +103,29 @@ impl Provider {
                 metadata_source_provider_id: None,
                 presence: presence.parse()?,
                 selection_policy: policy.parse()?,
-                metadata: ProviderModelMetadata::default(),
+                metadata: ProviderModelMetadata {
+                    status,
+                    ..Default::default()
+                },
             }
             .into_record(String::new());
-            records.push(record.clone());
-            metadata.status = status;
+            let enabled = record.effective_available();
+            let model_id = record.model_id.clone();
+            records.push(record);
+            let Ok(mut metadata) = serde_json::from_value::<ProviderModelMetadata>(raw) else {
+                tracing::warn!(provider_id = row.get_str("id")?, %model_id, "skipping malformed routing metadata");
+                continue;
+            };
             let cost = metadata.cost.take().map(Arc::new);
-            record.metadata = metadata;
-            models.insert(record.model_id.clone(), RoutingModel { record, cost });
+            models.insert(
+                model_id.clone(),
+                RoutingModel {
+                    model_id,
+                    enabled,
+                    metadata,
+                    cost,
+                },
+            );
         }
         let mut windows = Vec::new();
         let mut model_windows = HashMap::<String, Vec<Suspension>>::new();
@@ -194,6 +207,19 @@ impl RoutingAvailabilityIndex {
         Ok(next)
     }
 
+    pub(crate) fn enabled(&self, id: &str) -> bool {
+        self.providers.get(id).is_some_and(|p| p.state.enabled)
+    }
+
+    pub(crate) fn eligibility(&self, id: &str) -> Option<(&ProviderAvailability, bool)> {
+        let provider = self.providers.get(id)?;
+        let now = self.now()?;
+        Some((
+            &provider.state,
+            provider.windows.iter().any(|w| w.contains(now)),
+        ))
+    }
+
     pub(crate) fn vendor(&self, provider: &str) -> Option<&str> {
         self.providers.get(provider)?.vendor.as_deref()
     }
@@ -226,9 +252,9 @@ impl RoutingAvailabilityIndex {
         state.refresh_backoff_until = state.refresh_backoff_until.filter(|until| *until > now);
         state.suspension = active(&provider.windows);
         if let Some(id) = model_id {
-            let record = &provider.model(id)?.record;
+            let record = provider.model(id)?;
             state.model = Some(ModelAvailability {
-                enabled: record.effective_available(),
+                enabled: record.enabled,
                 suspension: provider
                     .model_windows
                     .get(&record.model_id)
@@ -242,9 +268,8 @@ impl RoutingAvailabilityIndex {
 
 pub struct RoutingAvailability {
     index: Arc<ArcSwap<RoutingAvailabilityIndex>>,
-    task: JoinHandle<()>,
+    task: tokio::sync::Mutex<Option<JoinHandle<Result<(), DbError>>>>,
     stop: CancellationToken,
-    hub: Weak<PgNotifyHub>,
 }
 
 impl RoutingAvailability {
@@ -276,7 +301,11 @@ impl RoutingAvailability {
                     () = cancelled.cancelled() => break,
                     () = tokio::time::sleep_until(deadline) => {
                         pending = false;
-                        let interval = match RoutingAvailabilityIndex::reload(&pool).await {
+                        let result = tokio::select! {
+                            () = cancelled.cancelled() => break,
+                            result = RoutingAvailabilityIndex::reload(&pool) => result,
+                        };
+                        let interval = match result {
                             Ok(next) => {
                                 destination.store(Arc::new(next));
                                 if healthy { RECONCILE } else { DEGRADED }
@@ -305,12 +334,19 @@ impl RoutingAvailability {
                     }
                 }
             }
+            // 退订由刷新任务独占，Drop 和优雅停机共用同一出口。
+            if let Some(hub) = listener.upgrade()
+                && let Err(error) = hub.unlisten(AVAILABILITY_CHANNEL).await
+            {
+                tracing::warn!(%error, "availability subscription cleanup failed");
+                return Err(error);
+            }
+            Ok(())
         });
         Ok(Self {
             index,
-            task,
+            task: tokio::sync::Mutex::new(Some(task)),
             stop,
-            hub: Arc::downgrade(hub),
         })
     }
 
@@ -319,20 +355,30 @@ impl RoutingAvailability {
         self.index.load_full()
     }
 
-    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+    pub(crate) fn stop_on_drop(&self) -> tokio_util::sync::DropGuard {
+        self.stop.clone().drop_guard()
+    }
+
+    pub async fn shutdown(&self) -> anyhow::Result<()> {
         self.stop.cancel();
-        let joined = (&mut self.task).await;
-        if let Some(hub) = self.hub.upgrade() {
-            hub.unlisten(AVAILABILITY_CHANNEL).await?;
+        self.wait_stopped().await
+    }
+
+    pub(crate) async fn wait_stopped(&self) -> anyhow::Result<()> {
+        let mut task = self.task.lock().await;
+        if let Some(handle) = task.as_mut() {
+            // 保留句柄至 await 完成；调用方中途取消仍能再次等待。
+            let joined = handle.await;
+            *task = None;
+            joined??;
         }
-        joined?;
         Ok(())
     }
 }
 
 impl Drop for RoutingAvailability {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop.cancel();
     }
 }
 

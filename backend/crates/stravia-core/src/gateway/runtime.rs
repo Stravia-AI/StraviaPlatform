@@ -169,7 +169,7 @@ impl PreparedGateway {
 }
 
 impl Gateway {
-    /// v2 宿主在接收请求前注入同库的路由投影，负责持有 Hub 并在停机时关闭订阅。
+    /// v2 宿主在接收请求前注入同库的路由投影并持有 Hub；Gateway 负责停机退订。
     /// v1 的 PostgreSQL 版本号不能作为启用 v2 表结构的依据。
     pub fn attach_pg18_availability(
         &self,
@@ -179,14 +179,31 @@ impl Gateway {
             self.storage_kind == RuntimeStorageKind::Postgres,
             "PG 18 projection requires PostgreSQL storage"
         );
-        self.route_policy_state.attach_pg18_availability(projection)
+        let cancellation = self.shutdown_token();
+        anyhow::ensure!(!cancellation.is_cancelled(), "Gateway is shutting down");
+        self.route_policy_state
+            .attach_pg18_availability(projection.clone())?;
+        // 最后一个 Gateway 被丢弃时生命周期会 abort 任务，守卫须在首次 poll 前就已存在。
+        let guard = projection.stop_on_drop();
+        self.lifecycle.spawn(async move {
+            let _guard = guard;
+            cancellation.cancelled().await;
+            if let Err(error) = projection.shutdown().await {
+                tracing::warn!(%error, "routing availability shutdown failed");
+            }
+        });
+        Ok(())
     }
 
     /// 检查配置所需的运行时缓存，不执行 SQL 迁移或启动后台任务。
-    /// SQLite 使用进程内缓存；PostgreSQL 的 Redis 地址或连接无效时返回脱敏错误。
+    /// SQLite 和未指定外部缓存的 PostgreSQL 使用进程内缓存；指定的 Valkey / Redis-compatible
+    /// 地址或连接无效时返回脱敏错误，不静默降级。
     pub async fn check_runtime_cache(config: &GatewayConfig) -> anyhow::Result<()> {
         if config.storage.backend == StorageBackendKind::Postgres {
-            open_runtime_cache(config, RuntimeStorageKind::Postgres).await?;
+            open_runtime_cache(config, RuntimeStorageKind::Postgres)
+                .await?
+                .shutdown()
+                .await;
         }
         Ok(())
     }
@@ -907,8 +924,12 @@ impl Gateway {
                 scheduler.run_event_loop(cancel).await;
             });
         }
+        // 内置工具和搜索服务会把 Gateway 克隆存回共享状态。装配时只让它们
+        // 捕获非 owner，避免最后一个宿主 Drop 后仍有内部 owner 阻止生命周期取消。
+        // 保留原 owner 到装配成功，以便出错或中途取消时仍能清理已启动的任务。
+        let mut internal = gw.background_clone();
         configure_gateway_extensions(
-            &mut gw,
+            &mut internal,
             ext.hooks,
             ext.platform_tools,
             ext.dynamic_tool_loaders,
@@ -916,6 +937,8 @@ impl Gateway {
             ext.agent_definitions,
         )
         .await?;
+        gw = internal.clone_with_owner(true);
+        drop(internal);
         // 两类周期任务共用起点，避免各自首次轮询的延迟改变错峰相位。
         let maintenance_started_at = tokio::time::Instant::now();
         gw.start_provider_model_sync(maintenance_started_at).await?;
@@ -1620,6 +1643,58 @@ mod tests {
         .await;
         isolated.close().await?;
         result
+    }
+
+    #[tokio::test]
+    #[ignore = "requires PG 18 and isolated STRAVIA_TEST_POSTGRES_URL"]
+    async fn gateway_stops_projection_on_shutdown_and_last_owner_drop() -> anyhow::Result<()> {
+        use storage::pg18::routing_availability::{AVAILABILITY_CHANNEL, RoutingAvailability};
+        use stravia_db::{PgNotifyHub, PgNotifySignal};
+        // Gateway 仍用 v1 存储，另用 v2 夹具验证挂接边界，不在 v1 上建任何 v2 表。
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = db.pool();
+        let hub = Arc::new(pool.connect_notify_hub().await?);
+        hub.listen("shutdown_barrier").await?;
+        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+            &url,
+            "gateway_projection",
+            4,
+        )
+        .await?;
+        for graceful in [true, false] {
+            let directory = tempfile::tempdir()?;
+            let mut config = GatewayConfig {
+                data_dir: directory.path().to_owned(),
+                ..Default::default()
+            };
+            config.storage.backend = StorageBackendKind::Postgres;
+            config.storage.postgres.url = Some(isolated.isolated_url()?);
+            let gw = Gateway::new(config).await?;
+            let projection = Arc::new(RoutingAvailability::attach(pool.clone(), &hub).await?);
+            gw.attach_pg18_availability(projection.clone())?;
+            let policy = gw.route_policy_state.clone();
+            if graceful {
+                gw.shutdown().await;
+            } else {
+                drop(gw);
+            }
+            tokio::time::timeout(Duration::from_secs(2), projection.wait_stopped()).await??;
+            projection.shutdown().await?;
+            let mut events = hub.subscribe();
+            PgNotifyHub::notify(pool.primary(), AVAILABILITY_CHANNEL, "unexpected").await?;
+            PgNotifyHub::notify(pool.primary(), "shutdown_barrier", "done").await?;
+            assert!(
+                matches!(tokio::time::timeout(Duration::from_secs(2), events.recv()).await??,
+                PgNotifySignal::Message(event) if event.channel == "shutdown_barrier")
+            );
+            drop(policy);
+        }
+        Arc::into_inner(hub)
+            .context("listener released")?
+            .shutdown()
+            .await;
+        isolated.close().await
     }
 
     #[tokio::test]

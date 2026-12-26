@@ -134,13 +134,19 @@ impl Pg18DomainStore {
                 .try_start_auth_flow(kind, &key, code.as_deref(), &payload, ttl_seconds)
                 .await;
             match result {
-                Err(FlowError::Database(DbError::SerializationConflict(_)))
-                    if retries < MAX_RETRIES =>
+                Ok(status) => return status.ok_or(FlowError::Capacity),
+                // 公共映射会把 40P01 死锁合并到 SerializationConflict，必须先检查原始 SQLSTATE。
+                Err(error)
+                    if retries < MAX_RETRIES
+                        && error.as_database_error().and_then(|e| e.code()).as_deref()
+                            == Some("40001") =>
                 {
+                    let cap_ms = 2_u64 << retries.min(4);
                     retries += 1;
-                    tokio::task::yield_now().await;
+                    let delay = std::time::Duration::from_millis(rand::random_range(1..=cap_ms));
+                    tokio::time::sleep(delay).await;
                 }
-                other => return other,
+                Err(error) => return Err(map_sqlx_error(error).into()),
             }
         }
     }
@@ -152,35 +158,34 @@ impl Pg18DomainStore {
         code: Option<&str>,
         payload: &serde_json::Value,
         ttl_seconds: i32,
-    ) -> Result<FlowStatus, FlowError> {
-        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+    ) -> Result<Option<FlowStatus>, sqlx::Error> {
+        let mut tx = self.pool.primary().begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
+            .await?;
         if let Some(code) = code {
             sqlx::query("UPDATE ephemeral_auth_flows SET state='expired',updated_at=clock_timestamp()
                 WHERE user_code=$1 AND flow_kind='cli_device_flow' AND state='pending' AND expires_at<=clock_timestamp()")
-                .bind(code).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+                .bind(code).execute(&mut *tx).await?;
         }
         let (total, user_active): (i64,i64) = sqlx::query_as(
             "SELECT count(*),count(*) FILTER (WHERE state IN ('pending','approved') AND payload_json->>'user_id'=$2)
              FROM ephemeral_auth_flows WHERE flow_kind=$1 AND expires_at>clock_timestamp()
                AND (flow_kind='cli_step_up' OR state<>'consumed')",
-        ).bind(kind.name()).bind(payload["user_id"].as_str()).fetch_one(&mut *tx).await.map_err(map_sqlx_error)?;
+        ).bind(kind.name()).bind(payload["user_id"].as_str()).fetch_one(&mut *tx).await?;
         if user_active >= 8 {
-            return Err(FlowError::Capacity);
+            return Ok(None);
         }
         if total >= 1024 {
             if kind == FlowKind::Device {
-                return Err(FlowError::Capacity);
+                return Ok(None);
             }
             let removed = sqlx::query("DELETE FROM ephemeral_auth_flows WHERE id=(SELECT id FROM ephemeral_auth_flows
                 WHERE flow_kind='cli_step_up' AND state IN ('denied','consumed') AND expires_at>clock_timestamp()
                 ORDER BY updated_at,id LIMIT 1)")
-                .execute(&mut *tx).await.map_err(map_sqlx_error)?;
+                .execute(&mut *tx).await?;
             if removed.rows_affected() == 0 {
-                return Err(FlowError::Capacity);
+                return Ok(None);
             }
         }
         let status = sqlx::query_as("WITH t AS (SELECT clock_timestamp() AS ts)
@@ -188,9 +193,9 @@ impl Pg18DomainStore {
             SELECT $1,$2,$3,'pending',$4,ts+make_interval(secs=>$5::int),ts,ts FROM t
             RETURNING id,state,expires_at")
             .bind(kind.name()).bind(key).bind(code).bind(payload).bind(ttl_seconds)
-            .fetch_one(&mut *tx).await.map_err(map_sqlx_error)?;
-        tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(status)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Some(status))
     }
 
     pub async fn auth_flow_status(
