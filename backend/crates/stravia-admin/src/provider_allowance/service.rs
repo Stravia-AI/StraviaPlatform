@@ -699,45 +699,81 @@ impl AdminService {
     pub async fn list_provider_allowance_targets(
         &self,
     ) -> anyhow::Result<Vec<ProviderAllowanceTarget>> {
+        Ok(self
+            .allowance_listing()
+            .await?
+            .into_iter()
+            .map(|row| row.target)
+            .collect())
+    }
+
+    async fn allowance_listing(&self) -> anyhow::Result<Vec<AllowanceListing>> {
         let providers = eligible_allowance_providers(self).await?;
+        let ids = providers.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let oauth_ids = providers
+            .iter()
+            .filter(|p| p.auth_mode.trim() == "oauth")
+            .map(|p| p.id.clone())
+            .collect::<Vec<_>>();
+        let store = self.gw.storage.providers();
+        let credentials = self
+            .gw
+            .storage
+            .oauth_credentials()
+            .list_for_providers(&oauth_ids)
+            .await?;
+        let guards = store.list_guarded_allowance_keys(&ids).await?;
+        let mut suspensions = self.list_provider_allowance_suspensions(&ids).await?;
+        let mut holds = self.list_provider_account_holds(&ids).await?;
+        let state = self.provider_allowance_state();
         let mut targets = Vec::with_capacity(providers.len());
         for provider in providers {
-            let Some(provider) = self.gw.storage.providers().get(&provider.id).await? else {
-                continue;
-            };
-            if !eligible_allowance_provider(self, &provider) {
-                continue;
-            }
-            let identity = provider_identity(self, &provider).await?;
-            if provider.credential_invalid() {
-                let snapshot = invalid_credential_snapshot(self, &provider, &identity).await;
-                targets.push(allowance_target(self, &provider, Some(snapshot), false).await?);
-                continue;
-            }
-            let state = &self.provider_allowance_state();
-            let previous = state.cached(&identity).await;
-            let mut snapshot = previous.as_ref().map(|entry| entry.snapshot.clone());
-            if let Some(snapshot) = snapshot.as_mut() {
-                super::suspension::decorate(self, snapshot).await?;
-            }
-            if !provider.is_enabled {
-                targets.push(allowance_target(self, &provider, snapshot, false).await?);
-                continue;
-            }
+            let identity = provider_identity_with_oauth(
+                provider_configuration_digest(self, &provider)?,
+                credentials.get(&provider.id),
+            );
+            let suspension = suspensions.remove(&provider.id);
+            let account_hold = holds.remove(&provider.id);
             let inflight_key = format!("{}:{identity}", provider.id);
-            let pending = state
-                .inner
-                .inflight
-                .lock()
-                .await
-                .contains_key(&inflight_key);
+            let pending = !provider.credential_invalid()
+                && state
+                    .inner
+                    .inflight
+                    .lock()
+                    .await
+                    .contains_key(&inflight_key);
+            let cached = state.cached(&identity).await;
+            let recently_sampled = cached
+                .as_ref()
+                .is_some_and(|entry| state.is_recently_sampled(entry));
+            let mut snapshot = if provider.credential_invalid() {
+                Some(cache_invalid_snapshot(self, &provider, &identity).await)
+            } else {
+                cached.map(|entry| entry.snapshot.clone())
+            };
             if snapshot.is_none()
                 && !pending
-                && let Some(hold) = self.get_provider_account_hold(&provider.id).await?
+                && let Some(hold) = account_hold.as_ref()
             {
-                snapshot = Some(account_held_snapshot(self, &provider, &identity, hold).await);
+                snapshot = Some(held_snapshot(&provider, None, hold));
             }
-            targets.push(allowance_target(self, &provider, snapshot, pending).await?);
+            if let Some(snapshot) = snapshot.as_mut() {
+                super::suspension::apply_guards(
+                    snapshot,
+                    guards
+                        .get(&provider.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                );
+                snapshot.suspension = suspension.clone();
+                snapshot.account_hold = account_hold.clone();
+            }
+            let target = make_target(&provider, snapshot, pending, suspension, account_hold);
+            targets.push(AllowanceListing {
+                provider,
+                target,
+                recently_sampled,
+            });
         }
         Ok(targets)
     }
@@ -982,7 +1018,23 @@ async fn allowance_target(
         .get_provider_allowance_suspension(&provider.id)
         .await?;
     let account_hold = admin.get_provider_account_hold(&provider.id).await?;
-    Ok(ProviderAllowanceTarget {
+    Ok(make_target(
+        provider,
+        snapshot,
+        refreshing,
+        suspension,
+        account_hold,
+    ))
+}
+
+fn make_target(
+    provider: &Provider,
+    snapshot: Option<ProviderAllowanceSnapshot>,
+    refreshing: bool,
+    suspension: Option<stravia_core::db::models::AllowanceSuspension>,
+    account_hold: Option<stravia_core::db::models::ProviderAccountHold>,
+) -> ProviderAllowanceTarget {
+    ProviderAllowanceTarget {
         guard_supported: true,
         suspension,
         account_hold,
@@ -992,16 +1044,27 @@ async fn allowance_target(
         channel: provider.channel.clone().unwrap_or_else(|| "default".into()),
         snapshot,
         refreshing,
-    })
+    }
+}
+
+struct AllowanceListing {
+    provider: Provider,
+    target: ProviderAllowanceTarget,
+    recently_sampled: bool,
 }
 
 async fn list_provider_allowances(
     admin: &AdminService,
 ) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
-    let providers = eligible_allowance_providers(admin).await?;
-    let mut results = stream::iter(providers.into_iter().map(|provider| {
+    let rows = admin.allowance_listing().await?;
+    let mut results = stream::iter(rows.into_iter().map(|row| {
         let admin = admin.clone();
         async move {
+            let AllowanceListing{provider,target,recently_sampled} = row;
+            // 已有可复用快照时不再逐项查询；实际联网前仍须重新验证连接与健康状态。
+            if provider.credential_invalid() || (recently_sampled && !target.refreshing && target.account_hold.is_none()) {
+                return target.snapshot;
+            }
             match fetch_provider_allowance(&admin, &provider.id, AllowanceFetchPurpose::Sample)
                 .await
             {
@@ -1723,14 +1786,14 @@ fn spawn_registered_allowance_fetch(admin: &AdminService, provider_id: &str, fet
     });
 }
 
-async fn invalid_credential_snapshot(
+async fn cache_invalid_snapshot(
     admin: &AdminService,
     provider: &Provider,
     identity: &str,
 ) -> ProviderAllowanceSnapshot {
     let state = &admin.provider_allowance_state();
     let previous = state.cached(identity).await;
-    let mut snapshot = stale_or_error_snapshot(
+    let snapshot = stale_or_error_snapshot(
         provider,
         previous.as_ref().map(|entry| &entry.snapshot),
         ProviderAllowanceError {
@@ -1741,7 +1804,15 @@ async fn invalid_credential_snapshot(
             verification: None,
         },
     );
-    snapshot = state.cache_snapshot(identity, snapshot).await;
+    state.cache_snapshot(identity, snapshot).await
+}
+
+async fn invalid_credential_snapshot(
+    admin: &AdminService,
+    provider: &Provider,
+    identity: &str,
+) -> ProviderAllowanceSnapshot {
+    let mut snapshot = cache_invalid_snapshot(admin, provider, identity).await;
     if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
         tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance suspension decoration failed");
     }
@@ -1800,21 +1871,31 @@ async fn account_held_snapshot(
 ) -> ProviderAllowanceSnapshot {
     let state = &admin.provider_allowance_state();
     let previous = state.cached(identity).await;
+    let mut snapshot = held_snapshot(
+        provider,
+        previous.as_ref().map(|entry| &entry.snapshot),
+        &hold,
+    );
+    if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
+        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance hold decoration failed");
+    }
+    snapshot
+}
+
+fn held_snapshot(
+    provider: &Provider,
+    previous: Option<&ProviderAllowanceSnapshot>,
+    hold: &stravia_core::db::models::ProviderAccountHold,
+) -> ProviderAllowanceSnapshot {
     let signal = stravia_vendor_sdk::AccountHoldSignal::with_urls(
         hold.reason,
         hold.action_url.clone(),
         hold.learn_more_url.clone(),
     );
-    let mut snapshot = stale_or_error_snapshot(
-        provider,
-        previous.as_ref().map(|entry| &entry.snapshot),
-        account_hold_allowance_error(&signal),
-    );
+    let mut snapshot =
+        stale_or_error_snapshot(provider, previous, account_hold_allowance_error(&signal));
     if snapshot.account_label.is_none() {
         snapshot.account_label = hold.account_label.clone();
-    }
-    if let Err(error) = super::suspension::decorate(admin, &mut snapshot).await {
-        tracing::warn!(provider_id = %provider.id, error = ?error, "provider allowance hold decoration failed");
     }
     snapshot
 }

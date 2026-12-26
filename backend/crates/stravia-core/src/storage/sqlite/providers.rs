@@ -431,6 +431,19 @@ impl ProviderStore for SqliteProviderStore {
         Ok(sqlx::query_scalar("SELECT allowance_key FROM provider_allowance_guards WHERE provider_id = ? ORDER BY allowance_key").bind(id).fetch_all(&self.pool).await?)
     }
 
+    async fn list_guarded_allowance_keys(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        let rows: Vec<(String,String)> = sqlx::query_as("SELECT provider_id, allowance_key FROM provider_allowance_guards WHERE provider_id IN (SELECT value FROM json_each(?)) ORDER BY provider_id, allowance_key")
+            .bind(serde_json::to_string(provider_ids)?).fetch_all(&self.pool).await?;
+        let mut grouped = std::collections::HashMap::new();
+        for (id, key) in rows {
+            grouped.entry(id).or_insert_with(Vec::new).push(key);
+        }
+        Ok(grouped)
+    }
+
     async fn replace_guarded_allowance_keys(
         &self,
         id: &str,

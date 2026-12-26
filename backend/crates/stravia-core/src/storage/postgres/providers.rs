@@ -451,6 +451,19 @@ impl ProviderStore for PostgresProviderStore {
         Ok(sqlx::query_scalar("SELECT allowance_key FROM provider_allowance_guards WHERE provider_id = $1 ORDER BY allowance_key").bind(id).fetch_all(&self.pool).await?)
     }
 
+    async fn list_guarded_allowance_keys(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, Vec<String>>> {
+        let rows: Vec<(String,String)> = sqlx::query_as("SELECT provider_id, allowance_key FROM provider_allowance_guards WHERE provider_id = ANY($1) ORDER BY provider_id, allowance_key")
+            .bind(provider_ids).fetch_all(&self.pool).await?;
+        let mut grouped = std::collections::HashMap::new();
+        for (id, key) in rows {
+            grouped.entry(id).or_insert_with(Vec::new).push(key);
+        }
+        Ok(grouped)
+    }
+
     async fn replace_guarded_allowance_keys(
         &self,
         id: &str,

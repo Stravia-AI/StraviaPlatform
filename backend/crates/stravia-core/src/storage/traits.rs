@@ -122,6 +122,19 @@ pub trait ProviderStore: Send + Sync {
     /// 调度快照装配用：返回凭据失效的 Provider id 集合。
     async fn credential_invalid_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
     async fn guarded_allowance_keys(&self, id: &str) -> anyhow::Result<Vec<String>>;
+    async fn list_guarded_allowance_keys(
+        &self,
+        provider_ids: &[String],
+    ) -> anyhow::Result<HashMap<String, Vec<String>>> {
+        let mut result = HashMap::new();
+        for id in provider_ids {
+            let keys = self.guarded_allowance_keys(id).await?;
+            if !keys.is_empty() {
+                result.insert(id.clone(), keys);
+            }
+        }
+        Ok(result)
+    }
     async fn replace_guarded_allowance_keys(&self, id: &str, keys: &[String])
     -> anyhow::Result<()>;
     async fn write_allowance_suspension(
@@ -668,6 +681,11 @@ pub(crate) async fn verify_allowance_storage_contract(
         .replace_guarded_allowance_keys(id, &duplicate_keys)
         .await?;
     assert_eq!(store.guarded_allowance_keys(id).await?, keys);
+    let grouped = store
+        .list_guarded_allowance_keys(&[id.to_owned(), "missing".into()])
+        .await?;
+    assert_eq!(grouped.len(), 1);
+    assert_eq!(grouped[id], keys);
     let mut state = AllowanceSuspensionState {
         suspended: true,
         suspended_at: Some("2026-10-02T00:00:00Z".into()),

@@ -125,6 +125,19 @@ pub(super) async fn decorate(
 ) -> anyhow::Result<()> {
     let store = admin.gw.storage.providers();
     let guards = store.guarded_allowance_keys(&snapshot.provider_id).await?;
+    apply_guards(snapshot, &guards);
+    snapshot.suspension = store
+        .allowance_suspension(&snapshot.provider_id)
+        .await?
+        .and_then(|state| state.suspension());
+    snapshot.account_hold = store
+        .account_hold(&snapshot.provider_id)
+        .await?
+        .and_then(|state| state.hold());
+    Ok(())
+}
+
+pub(super) fn apply_guards(snapshot: &mut ProviderAllowanceSnapshot, guards: &[String]) {
     snapshot.missing_guarded_keys = if snapshot.status == ProviderAllowanceStatus::Error {
         Vec::new()
     } else {
@@ -142,13 +155,4 @@ pub(super) async fn decorate(
             item.guarded = false;
         }
     }
-    snapshot.suspension = store
-        .allowance_suspension(&snapshot.provider_id)
-        .await?
-        .and_then(|state| state.suspension());
-    snapshot.account_hold = store
-        .account_hold(&snapshot.provider_id)
-        .await?
-        .and_then(|state| state.hold());
-    Ok(())
 }
