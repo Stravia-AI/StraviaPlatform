@@ -13,7 +13,10 @@ use stravia_runtime_contract::usage::BeforeKeyDeletedHook;
 
 mod admin_identity;
 mod api_keys;
+pub mod artifact_derivatives;
 mod bootstrap;
+pub mod domain3_gc;
+pub mod native_compactions;
 mod oauth;
 mod projects;
 pub mod provider_allowances;
@@ -22,6 +25,7 @@ mod providers;
 mod routes;
 mod settings;
 mod spends;
+pub mod turn_nodes;
 mod web_providers;
 pub(crate) mod window;
 mod workers;
