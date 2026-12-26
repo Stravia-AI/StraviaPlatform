@@ -26,6 +26,7 @@ pub(crate) mod host_services;
 #[cfg(not(test))]
 mod host_services;
 mod prepare;
+mod probe_retry;
 mod secrets;
 mod snapshot;
 mod state;
@@ -41,6 +42,7 @@ pub use dispatch::is_credential_rejection;
 #[cfg(test)]
 pub(crate) use host_services::released_compat_services;
 use host_services::{ScopedHostServices, StateScope};
+pub use probe_retry::ProbeRetry;
 use secrets::register_provider_state_secrets;
 #[cfg(test)]
 use {
@@ -273,7 +275,7 @@ type OperationMetadataObserver = Arc<std::sync::Mutex<Option<BTreeMap<String, Va
 /// 仅在插件原样透传本次只读检查的宿主传输失败时附加，不依赖错误文案分类。
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct TransientProbeFailure(pub String);
+struct TransientProbeFailure(String);
 
 pub struct VendorCallContext {
     pub(crate) model_turn_registration: Option<Arc<ModelTurnRegistration>>,

@@ -862,7 +862,11 @@ impl RouteModule<'_> {
             .sync_state(provider_id)
             .await?;
         let (sources, _publication_guard) = self
-            .discover_provider_model_sources(provider, operation_sink)
+            .discover_provider_model_sources(
+                provider,
+                summary.source == ModelChangeSource::AutomaticSync,
+                operation_sink,
+            )
             .await?;
         anyhow::ensure!(
             !sources.is_empty(),
@@ -1192,14 +1196,19 @@ impl RouteModule<'_> {
     async fn discover_provider_model_sources(
         &self,
         provider: &Provider,
+        allow_retry: bool,
         operation_sink: Option<std::sync::Arc<dyn stravia_core::flight_recorder::OperationSink>>,
     ) -> anyhow::Result<(
         BTreeMap<String, DiscoveredModelSource>,
         tokio::sync::OwnedRwLockReadGuard<()>,
     )> {
-        let discovered =
-            super::model_discovery::discover_provider_models(self.gw, &provider.id, operation_sink)
-                .await?;
+        let discovered = super::model_discovery::discover_provider_models(
+            self.gw,
+            &provider.id,
+            allow_retry,
+            operation_sink,
+        )
+        .await?;
         // Hold the vendor publication fence until the single Provider Model
         // reconciliation has committed.
         let publication_guard = discovered.write_fence().await?;

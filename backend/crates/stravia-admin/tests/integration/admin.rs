@@ -1791,6 +1791,16 @@ async fn inventory_runtime_fixture() -> anyhow::Result<(
     Ok((data_dir, gw, provider.id, received, upstream))
 }
 
+// 先到达批次起点，让调度器注册逐项抖动，再跨过最长 750ms 抖动。
+async fn advance_inventory_batch(until_tick: Duration) {
+    // Tokio 的 timer wheel 向上取整至毫秒，暂停时钟到达精确秒边界仍可能未唤醒。
+    tokio::time::advance(until_tick + Duration::from_millis(1)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_millis(999)).await;
+}
+
 async fn answer_inventory(socket: &mut tokio::net::TcpStream, model: &str) -> anyhow::Result<()> {
     let body = serde_json::json!({"data":[{"id":model}]}).to_string();
     socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
@@ -1828,9 +1838,7 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
         }
     });
     let (data_dir, gw, id, mut requests, upstream) = inventory_runtime_fixture().await?;
-    // 时钟暂停后显式驱动 Tokio 首个毫秒 timer tick，避免守卫阻止
-    // 启动时立即到期的 interval 被 timer wheel 唤醒。
-    tokio::time::advance(Duration::from_millis(1)).await;
+    advance_inventory_batch(Duration::from_secs(15)).await;
     let mut startup = requests
         .recv()
         .await
@@ -1865,7 +1873,7 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
         "manual join must not send another Discover"
     );
 
-    tokio::time::advance(Duration::from_secs(3599)).await;
+    tokio::time::advance(Duration::from_secs(3598)).await;
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
@@ -1873,7 +1881,7 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
         requests.try_recv().is_err(),
         "no discovery before the one-hour boundary"
     );
-    tokio::time::advance(Duration::from_secs(1)).await;
+    advance_inventory_batch(Duration::from_secs(1)).await;
     let mut hourly = requests
         .recv()
         .await
@@ -1891,7 +1899,7 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
             },
         )
         .await?;
-    tokio::time::advance(Duration::from_secs(3600)).await;
+    advance_inventory_batch(Duration::from_secs(3599)).await;
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
@@ -1942,7 +1950,7 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
             },
         )
         .await?;
-    tokio::time::advance(Duration::from_secs(3600)).await;
+    advance_inventory_batch(Duration::from_secs(3599)).await;
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
@@ -1968,8 +1976,40 @@ async fn inventory_runtime_startup_hourly_boundary_and_manual_join() -> anyhow::
 }
 
 #[tokio::test]
+async fn inventory_runtime_manual_disconnect_fails_without_backoff() -> anyhow::Result<()> {
+    let (_dir, gw, id, mut requests, upstream) = inventory_runtime_fixture().await?;
+    tokio::time::pause();
+    let admin = gw.admin();
+    let mut sync = tokio::spawn(async move { admin.sync_provider_models(&id).await });
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut sent = false;
+    loop {
+        anyhow::ensure!(
+            std::time::Instant::now() < until,
+            "manual discovery waited for a retry timer"
+        );
+        tokio::select! {
+            result = &mut sync => { assert!(sent && result?.is_err()); break; }
+            request = requests.recv() => {
+                assert!(!sent, "manual discovery retried");
+                sent = true;
+                drop(request.expect("manual discovery"));
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+    }
+    tokio::time::resume();
+    gw.shutdown().await;
+    upstream.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn inventory_runtime_shutdown_closes_discovery_network() -> anyhow::Result<()> {
     let (data_dir, gw, id, mut requests, upstream) = inventory_runtime_fixture().await?;
+    tokio::time::pause();
+    advance_inventory_batch(Duration::from_secs(15)).await;
+    tokio::time::resume();
     let mut pending = requests
         .recv()
         .await
@@ -1996,6 +2036,9 @@ async fn inventory_runtime_stale_edit_preserves_manual_specification() -> anyhow
         ModelChangeOutcome, ModelChangeQuery, ProviderModelSyncFailure,
     };
     let (data_dir, gw, id, mut requests, upstream) = inventory_runtime_fixture().await?;
+    tokio::time::pause();
+    advance_inventory_batch(Duration::from_secs(15)).await;
+    tokio::time::resume();
     let mut startup = requests.recv().await.expect("startup discovery");
     answer_inventory(&mut startup, "runtime-edited").await?;
     confirmed_inventory_check(&gw, &id).await?;

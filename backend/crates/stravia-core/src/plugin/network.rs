@@ -1014,6 +1014,12 @@ impl VendorNetwork {
         Ok(response)
     }
 
+    fn set_probe_failure(&self, message: Option<&str>) {
+        if let Some(failure) = &self.transient_probe_failure {
+            *failure.lock() = message.map(str::to_owned);
+        }
+    }
+
     fn transport_failure(&self, error: transport::TransportError) -> HostFailure {
         use transport::TransportError::*;
         let stage = match &error {
@@ -1042,9 +1048,7 @@ impl VendorNetwork {
             });
         }
         let message = format!("upstream transport failed: {message}");
-        if transient && let Some(failure) = &self.transient_probe_failure {
-            *failure.lock() = Some(message.clone());
-        }
+        self.set_probe_failure(transient.then_some(&message));
         HostFailure::upstream(Some(AiErrorKind::ServiceUnavailable), None, None, message)
     }
 
@@ -1054,6 +1058,7 @@ impl VendorNetwork {
         options: net::Options,
         route: NetworkRoute,
     ) -> Result<UpstreamResponse, HostFailure> {
+        self.set_probe_failure(None);
         let HttpSendPlan {
             mut method,
             mut url,
@@ -1104,6 +1109,7 @@ impl VendorNetwork {
                 target: "stravia::perf", "upstream.http.response_headers.wait"
             ))
             .await?;
+            self.set_probe_failure(None);
             #[cfg(test)]
             if let Some(capture) = self.transport.diagnostic_capture() {
                 capture.observe_head(response.head.status, &response.head.fields);

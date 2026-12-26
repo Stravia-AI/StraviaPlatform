@@ -63,6 +63,7 @@ impl DiscoveredModels {
 pub(super) async fn discover_provider_models(
     gw: &Gateway,
     provider_id: &str,
+    allow_retry: bool,
     operation_sink: Option<std::sync::Arc<dyn stravia_core::flight_recorder::OperationSink>>,
 ) -> Result<DiscoveredModels, RouteModelDiscoveryError> {
     let cancellation = gw.lifecycle.cancellation.clone();
@@ -108,19 +109,17 @@ pub(super) async fn discover_provider_models(
     let mut seen_cursors = HashSet::new();
     let mut cursor = None;
 
-    let mut retry = crate::provider_probe::ProbeRetry::default();
+    let mut retry = stravia_core::plugin::execution::ProbeRetry::new(allow_retry);
     for _ in 0..MAX_DISCOVERY_PAGES {
-        let context = make_context();
-        let execution = retry
-            .run(&context, || {
-                gw.execute_prepared_vendor(
-                    prepared.clone(),
-                    VendorRequest::Discover(stravia_vendor_sdk::DiscoverRequest {
-                        cursor: cursor.clone(),
-                    }),
-                    &context,
-                )
-            })
+        let execution = gw
+            .execute_prepared_vendor_with_retry(
+                prepared.clone(),
+                VendorRequest::Discover(stravia_vendor_sdk::DiscoverRequest {
+                    cursor: cursor.clone(),
+                }),
+                &make_context(),
+                &mut retry,
+            )
             .await
             .map_err(|error| RouteModelDiscoveryError::setup(provider_id, error))?;
         if execution.oauth_connection_id.as_deref() != prepared.oauth_connection_id() {

@@ -76,6 +76,98 @@ fn direct_route() -> Route {
     }
 }
 
+async fn h2_headers(socket: &mut TcpStream, expected: u32) {
+    if expected == 1 {
+        let mut preface = [0; 24];
+        socket.read_exact(&mut preface).await.unwrap();
+        socket
+            .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+    }
+    loop {
+        let (kind, _, stream, _) = super::observer_tests::read_frame(socket).await;
+        if kind == 1 {
+            assert_eq!(stream, expected);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_h2_goaway_and_refused_stream_replay_get_but_not_post() {
+    // 首个请求成功复用后，在流 3 返回 GOAWAY(last=1) 或 RST_STREAM(REFUSED_STREAM)。
+    const OK: &[u8] = &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89]; // HEADERS END_STREAM :status 204
+    const GOAWAY: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    const REFUSED: &[u8] = &[0, 0, 4, 3, 0, 0, 0, 0, 3, 0, 0, 0, 7];
+    timeout(Duration::from_secs(5), async {
+        for failure in [GOAWAY, REFUSED] {
+            for method in ["GET", "POST"] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let uri = format!("http://{}/reuse", listener.local_addr().unwrap());
+                let transport = VendorTransport::new();
+                let mut route = direct_route();
+                route.version = HttpVersionPref::Http2;
+                let send = |method: &str| {
+                    transport.send(
+                        RequestPlan {
+                            method: method.into(),
+                            uri: uri.clone(),
+                            fields: vec![],
+                            body: Bytes::new(),
+                            observer: None,
+                        },
+                        route.clone(),
+                    )
+                };
+                let client = async {
+                    let mut response = send("GET").await.unwrap();
+                    assert_eq!(response.head.status, 204);
+                    assert!(response.body.next_chunk().await.unwrap().is_none());
+                    send(method).await
+                };
+                let server = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    h2_headers(&mut socket, 1).await;
+                    socket.write_all(OK).await.unwrap();
+                    h2_headers(&mut socket, 3).await;
+                    socket.write_all(failure).await.unwrap();
+                    let (mut fresh, _) = listener.accept().await.unwrap();
+                    assert_eq!(method, "GET", "POST replayed");
+                    h2_headers(&mut fresh, 1).await;
+                    fresh.write_all(OK).await.unwrap();
+                };
+                tokio::pin!(client);
+                let result =
+                    tokio::select! { result = &mut client => result, () = server => client.await };
+                if method == "GET" {
+                    assert_eq!(result.unwrap().head.status, 204);
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(super::TransportError::Disconnected(_))
+                    ));
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn timed_out_io_is_not_a_replayable_disconnect() {
+    let error = super::test_support::send_error(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "socket timed out",
+    ))
+    .await;
+    assert!(matches!(
+        super::TransportError::from(error),
+        super::TransportError::Timeout(_)
+    ));
+}
+
 #[tokio::test]
 async fn stale_idle_connection_replays_only_safe_methods() {
     timeout(Duration::from_secs(5), async {

@@ -219,15 +219,9 @@ async fn restart_with_read(
         }
         Ok::<_, anyhow::Error>(gateway)
     });
-    for _ in 0..2 {
-        let request =
-            tokio::time::timeout(std::time::Duration::from_secs(10), upstream.next()).await?;
-        match request.operation() {
-            "model_discovery" => request.reply(UpstreamReply::models()),
-            "allowance" => request.reply(allowance(remaining, None)),
-            operation => panic!("unexpected startup operation: {operation}"),
-        }
-    }
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), upstream.next()).await?;
+    assert_eq!(request.operation(), "allowance");
+    request.reply(allowance(remaining, None));
     let gateway = startup.await??;
     let snapshot = gateway.admin().get_provider_allowance(id).await?.unwrap();
     assert_eq!(

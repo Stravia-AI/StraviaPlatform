@@ -581,6 +581,9 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
 -> anyhow::Result<()> {
     use stravia_core::flight_recorder::RingTracingLayer;
     use tracing_subscriber::layer::SubscriberExt;
+    // 并行测试可能在无订阅器的线程上首次触发同一 vendor 日志点。保留空分发器，
+    // 让 tracing 按所有存活分发器计算兴趣，避免单分发器快路径缓存其他线程的 Never。
+    let _unobserved = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _subscriber = tracing::subscriber::set_default(
         tracing_subscriber::registry().with(RingTracingLayer::filtered()),
     );
@@ -595,7 +598,7 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
         let mut model_calls = 0;
         let mut pending_sample = None;
         // 保持监听至 shutdown，避免已关闭的观察通道让关停断言失效。
-        for _ in 0..10 {
+        for _ in 0..12 {
             let (mut socket, _) = listener.accept().await?;
             let request = read_http_request(&mut socket).await?;
             if request.path != "/oauth/exchange" {
@@ -639,7 +642,17 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                     response.status = "502 Bad Gateway";
                     response
                 }
-                "/models" if model_calls == 2 => continue,
+                "/oauth/refresh" => LocalResponse::json(json!({
+                    "access_token": rand::random::<u64>().to_string(),
+                    "refresh_token": rand::random::<u64>().to_string(),
+                    "expires_at_unix_ms": 4_102_444_800_000_i64
+                })),
+                "/models" if model_calls == 2 => {
+                    let mut response = LocalResponse::json(json!({}));
+                    response.status = "401 Unauthorized";
+                    response
+                }
+                "/models" if model_calls == 3 => continue,
                 "/models" => LocalResponse::json(json!({
                     "models": [{"id": "scheduled-model", "display_name": "Scheduled Model", "family": "management", "selector": "management-selector"}],
                     "next_cursor": null
@@ -862,10 +875,21 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
             tokio::time::advance(Duration::from_secs(25 * 60 + 15)).await;
             settle().await;
             tokio::time::advance(Duration::from_secs(1)).await;
-            assert_eq!(next_request(&mut requests).await?.path, "/models");
+            // 首次 401 后只刷新一次；刷新后的首个请求断连，重试必须继续使用新凭据。
+            let expired = next_request(&mut requests).await?;
+            assert_eq!(expired.path, "/models");
+            assert_eq!(next_request(&mut requests).await?.path, "/oauth/refresh");
+            let refreshed = next_request(&mut requests).await?;
+            assert_eq!(refreshed.path, "/models");
+            assert!(expired.headers["authorization"] != refreshed.headers["authorization"]);
             settle().await;
             tokio::time::advance(Duration::from_secs(6)).await;
-            assert_eq!(next_request(&mut requests).await?.path, "/models");
+            let replay = next_request(&mut requests).await?;
+            assert_eq!(replay.path, "/models");
+            assert!(
+                replay.headers["authorization"] == refreshed.headers["authorization"],
+                "probe reused pre-refresh credentials"
+            );
             with_real_time_limit(async {
                 loop {
                     let inventory = gateway.admin().list_provider_models(&provider.id).await?;

@@ -363,8 +363,12 @@ async fn devin_slow_model_discovery_publishes_the_confirmed_inventory() -> anyho
     gateway
         .start_provider_model_sync(tokio::time::Instant::now())
         .await?;
-    // Wake the initial interval tick without letting the clock run during TLS I/O.
-    tokio::time::advance(Duration::from_millis(1)).await;
+    // 先唤醒首批，再跨过逐项延迟；TLS 往返仍留在暂停的时钟内。
+    tokio::time::advance(Duration::from_secs(15) + Duration::from_millis(1)).await;
+    for _ in 0..32 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
     let request = with_real_time_limit(server.requests.recv())
         .await?
         .expect("Devin discovery request");

@@ -1485,12 +1485,9 @@ async fn register_allowance_fetch(
                                 if links_only {
                                     // Skip automatic hold/credential writes on guest errors too.
                                     admin.gw.execute_prepared_vendor_once(prepared, request, &context).await
-                                } else if purpose == AllowanceFetchPurpose::Sample {
-                                    crate::provider_probe::ProbeRetry::default().run(&context, || {
-                                        admin.gw.execute_prepared_vendor(prepared.clone(), request.clone(), &context)
-                                    }).await
                                 } else {
-                                    admin.gw.execute_prepared_vendor(prepared, request, &context).await
+                                    let mut retry = stravia_core::plugin::execution::ProbeRetry::new(purpose == AllowanceFetchPurpose::Sample);
+                                    admin.gw.execute_prepared_vendor_with_retry(prepared, request, &context, &mut retry).await
                                 }
                             }.instrument(span).await
                         }

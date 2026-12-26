@@ -108,7 +108,7 @@ async fn http1_observer_matches_wire_before_response_io_error() {
     .expect("HTTP/1 observer capture timed out");
 }
 
-async fn read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+pub(super) async fn read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
     let mut header = [0; 9];
     stream.read_exact(&mut header).await.unwrap();
     let len =

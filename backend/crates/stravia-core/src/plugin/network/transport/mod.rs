@@ -23,7 +23,7 @@ mod proxy_tls_tests;
 #[cfg(test)]
 mod reuse_tests;
 #[cfg(test)]
-mod test_support;
+pub(super) mod test_support;
 #[cfg(test)]
 mod upgrade_tests;
 #[cfg(test)]
@@ -109,6 +109,37 @@ pub(crate) enum TransportError {
     Timeout(String),
     #[error("transport cancelled")]
     Cancelled,
+}
+
+impl From<rama_http_core::Error> for TransportError {
+    fn from(error: rama_http_core::Error) -> Self {
+        // Rama 可能在发送前再包一层取消错误；分类和诊断都要保留底层原因。
+        let message = super::transport_cause(&error);
+        let mut disconnected =
+            error.is_closed() || error.is_incomplete_message() || error.is_shutdown();
+        if error.is_timeout() {
+            return Self::Timeout(message);
+        }
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                if io.kind() == std::io::ErrorKind::TimedOut {
+                    return Self::Timeout(message);
+                }
+                disconnected = true;
+            }
+            if let Some(h2) = cause.downcast_ref::<rama_http_core::h2::Error>() {
+                disconnected = h2.is_go_away()
+                    || h2.reason() == Some(rama_http_core::h2::Reason::REFUSED_STREAM);
+            }
+            source = cause.source();
+        }
+        if disconnected {
+            Self::Disconnected(message)
+        } else {
+            Self::Protocol(message)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -558,19 +589,11 @@ impl VendorTransport {
                 Ok(response) => return Ok(response),
                 Err(error) => {
                     connection.discard();
-                    if error.is_timeout() {
-                        return Err(TransportError::Timeout(error.to_string()));
-                    }
-                    let disconnected = error.is_closed()
-                        || error.is_incomplete_message()
-                        || error.is_shutdown()
-                        || std::error::Error::source(&error)
-                            .is_some_and(|source| source.is::<std::io::Error>());
-                    if !disconnected {
-                        return Err(TransportError::Protocol(error.to_string()));
-                    }
-                    let Some(replay) = replay else {
-                        return Err(TransportError::Disconnected(error.to_string()));
+                    let error = TransportError::from(error);
+                    let Some(replay) =
+                        replay.filter(|_| matches!(error, TransportError::Disconnected(_)))
+                    else {
+                        return Err(error);
                     };
                     plan = replay;
                     fresh = true;

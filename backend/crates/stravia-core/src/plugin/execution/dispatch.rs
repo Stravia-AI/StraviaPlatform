@@ -34,7 +34,7 @@ use super::snapshot::{
     selected_channel,
 };
 use super::{
-    ModelTurnRegistration, PreparedVendorExecution, VendorCallContext, VendorExecution,
+    ModelTurnRegistration, PreparedVendorExecution, ProbeRetry, VendorCallContext, VendorExecution,
     VendorFailureCredentialVersion, VendorRequest, VendorSessionScope,
 };
 
@@ -44,6 +44,23 @@ impl Gateway {
         prepared: PreparedVendorExecution,
         request: VendorRequest,
         context: &VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        self.execute_prepared_vendor_with_retry(
+            prepared,
+            request,
+            context,
+            &mut ProbeRetry::default(),
+        )
+        .await
+    }
+
+    /// 后台只读检查可显式提供一次瞬断预算。退避只包围单次发送，不重走 OAuth 恢复。
+    pub async fn execute_prepared_vendor_with_retry(
+        &self,
+        prepared: PreparedVendorExecution,
+        request: VendorRequest,
+        context: &VendorCallContext,
+        retry: &mut ProbeRetry,
     ) -> anyhow::Result<VendorExecution> {
         if matches!(&request, VendorRequest::Allowance(input) if input.reset.is_some()) {
             return self
@@ -62,8 +79,10 @@ impl Gateway {
                 .await;
         }
 
-        let error = match self
-            .execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+        let error = match retry
+            .run(context, || {
+                self.execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+            })
             .await
         {
             Ok(execution) => return Ok(execution),
@@ -122,8 +141,10 @@ impl Gateway {
             )
             .await?;
         let mut version = refreshed.credential_version();
-        let result = self
-            .execute_prepared_vendor_once(refreshed.clone(), request, context)
+        let result = retry
+            .run(context, || {
+                self.execute_prepared_vendor_once(refreshed.clone(), request.clone(), context)
+            })
             .await;
         if let Err(error) = &result {
             if let Some(signal) = error
