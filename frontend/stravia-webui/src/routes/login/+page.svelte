@@ -59,7 +59,7 @@ async function submit(): Promise<void> {
 }
 </script>
 
-<svelte:head><title>{m.login_sign_stravia()} · Stravia</title></svelte:head>
+<svelte:head><title>{m.login_sign_stravia()}</title></svelte:head>
 
 <RoutePage variant="standalone">
   <div class="flex w-full max-w-md flex-col gap-6">

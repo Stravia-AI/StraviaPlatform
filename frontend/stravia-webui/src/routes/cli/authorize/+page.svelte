@@ -246,7 +246,7 @@ function switchToDeviceFlow(): void {
 </script>
 
 <svelte:head>
-  <title>{approval !== null ? m.cli_step_title() : m.cli_authorize_title()} · Stravia</title>
+  <title>{approval !== null ? `${m.cli_step_title()} · Stravia` : m.cli_authorize_title()}</title>
   <meta name="referrer" content="no-referrer" />
 </svelte:head>
 

@@ -182,12 +182,14 @@ test.describe('Setup', () => {
     })
 
     await page.goto('/setup')
+    await expect(page).toHaveTitle('Set up Stravia Server')
     await page.locator('#setup-token').fill('one-time-token')
     let navigations = 0
     page.on('framenavigated', (frame) => {
       if (frame === page.mainFrame()) navigations += 1
     })
     await chooseLanguage(page, '简体中文')
+    await expect(page).toHaveTitle('设置 Stravia Server')
     await expect(page.getByRole('heading', { level: 1, name: '设置 Stravia Server' })).toBeVisible()
     await expect(page.locator('#setup-token')).toHaveValue('one-time-token')
     expect(navigations).toBe(0)

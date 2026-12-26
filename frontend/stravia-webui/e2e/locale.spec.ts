@@ -73,6 +73,14 @@ test('saved language takes precedence over the client locale', async ({ page }) 
   await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-locale'))).toBe('en-US')
 })
 
+test('CLI authorization titles include the brand once for both request types', async ({ page }) => {
+  await prepareLocalePage(page, ['en-US'])
+  await page.goto('/cli/authorize?device')
+  await expect(page).toHaveTitle('Authorize Stravia CLI (experimental)')
+  await page.goto('/cli/authorize?approval=example')
+  await expect(page).toHaveTitle('Review a CLI request · Stravia')
+})
+
 test('Login switches language without navigation or losing form state', async ({ page }) => {
   await prepareLocalePage(page, ['en-US'])
   await page.route('**/api/v1/auth/state', async (route) => {
@@ -82,6 +90,7 @@ test('Login switches language without navigation or losing form state', async ({
     await route.fulfill({ status: 401, json: { error: 'unauthorized' } })
   })
   await page.goto('/login')
+  await expect(page).toHaveTitle('Sign in to Stravia')
   await page.getByLabel('Username').fill('draft-admin')
   await page.getByLabel('Password', { exact: true }).fill('draft-password')
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
@@ -94,6 +103,7 @@ test('Login switches language without navigation or losing form state', async ({
   await page.getByRole('combobox', { name: 'Language', exact: true }).click()
   await page.getByRole('option', { name: '简体中文' }).click()
 
+  await expect(page).toHaveTitle('登录 Stravia')
   await expect(page.getByRole('heading', { name: '登录 Stravia' })).toBeVisible()
   await expect(page.getByText('用户名或密码错误。', { exact: true })).toBeVisible()
   await expect(page.locator('[aria-label="语言"]')).toBeVisible()
