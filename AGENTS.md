@@ -106,6 +106,11 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 - 测试保护可观察行为、边界、不变量、状态转换、优先级或真实错误，不绑定源码文本或实现细节；确定、隔离，E2E 不调用生产服务。
 - 验证实际改动的产品面：服务端→HTTP 行为，WebUI→浏览器行为，Tauri→实际桌面应用。编译通过不能证明行为正确。
 
+## 验证（低输出）
+
+- 迭代：`cargo check -q -p <crate> --message-format=short`；单测：`cargo test -q -p <crate> --lib --message-format=short -- <filter> --exact -q`（IO/DB 用 `cargo nextest run -p <crate> --lib <filter> --status-level fail --final-status-level fail`）。
+- 失败缺上下文时去掉 `--message-format=short` 复跑；收口前再按 `Taskfile.yml` / CI 跑受影响门禁。
+
 ## 数据库变更
 
 修改 `backend/crates/stravia-core/migrations/sqlite/` 或 `migrations/postgres/` 中的 SQLx 迁移文件即触发，每次新增或修改 migration 都必须：

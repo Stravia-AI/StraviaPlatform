@@ -238,6 +238,8 @@ in
       PGDATA = "${config.devenv.state}/postgres";
       PGHOST = "${config.devenv.runtime}/postgres";
       PGPORT = "5432";
+      RUST_BACKTRACE = "short";
+      CARGO_TERM_PROGRESS_WHEN = "never";
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" =
         "${nativeStdenv.cc}/bin/clang";
     } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
