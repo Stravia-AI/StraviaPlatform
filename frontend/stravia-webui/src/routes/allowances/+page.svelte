@@ -93,6 +93,7 @@ interface VisibleProvider extends ProviderAllowanceReadEntry {
 interface VisibleAllowance {
   snapshot: ProviderAllowanceSnapshot
   allowance: Allowance
+  model?: string
 }
 
 type AllowanceValueMode = 'remaining' | 'used'
@@ -185,9 +186,13 @@ function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | Allow
   let allowances = entry.snapshot?.allowances ?? []
   if (condition !== 'all' && entry.snapshot) {
     // 条件筛选只比较账户窗口；模型不参与账户汇总、守护或重置定位。
-    allowances = allowances.filter(
-      (item) => !allowanceSpecialState(item) && effectiveAllowanceCondition(item) === condition,
+    const blocked = allowances.some(
+      (item) => !allowanceSpecialState(item) && effectiveAllowanceCondition(item) === 'exhausted',
     )
+    allowances =
+      condition === 'normal' && blocked
+        ? []
+        : allowances.filter((item) => !allowanceSpecialState(item) && effectiveAllowanceCondition(item) === condition)
     summary = summarizeAllowance({
       ...entry.snapshot,
       status: summary.state === 'stale' ? 'stale' : entry.snapshot.status,
@@ -201,7 +206,7 @@ function visibleEntry({ entry, summary }: AllowanceRow, condition: 'all' | Allow
   if (nextReset != null && nextReset <= timelineNow) {
     nextReset = undefined
     for (const { item } of summary.windows) {
-      if (item.reset_at == null || allowanceSpecialState(item)) continue
+      if (item.reset_at == null || item.blocked_by || allowanceSpecialState(item)) continue
       if (item.reset_at <= timelineNow) {
         if (lastReset == null || item.reset_at > lastReset) lastReset = item.reset_at
       } else if (nextReset == null || item.reset_at < nextReset) nextReset = item.reset_at
@@ -341,7 +346,11 @@ const timeline = $derived.by(() =>
   visibleAllowances
     .filter(
       (item): item is VisibleAllowance & { allowance: Allowance & { reset_at: number } } =>
-        item.allowance.reset_at != null,
+        item.allowance.reset_at != null &&
+        (!item.allowance.blocked_by ||
+          item.allowance.reset_at >=
+            (item.snapshot.allowances.find((parent) => parent.key === item.allowance.blocked_by)?.reset_at ??
+              Infinity)),
     )
     .sort(
       (left, right) =>
@@ -377,9 +386,14 @@ const emptyWindows = $derived.by(() =>
     ),
 )
 const forecastSummary = $derived.by(() => {
-  const counts = summarizeForecast(timeline.map(({ allowance }) => allowance))
-  const exhaustedItems = timeline.filter(({ allowance }) => forecastBucket(allowance) === 'exhausted')
-  const willExhaustItems = timeline.filter(({ allowance }) => forecastBucket(allowance) === 'will_exhaust')
+  const readings = visibleProviders.flatMap(({ summary, snapshot }) =>
+    !snapshot || readState.loadError || !['alert', 'normal', 'unknown'].includes(summary.state)
+      ? []
+      : summary.windows.map(({ item, model }) => ({ snapshot, allowance: item, model })),
+  )
+  const counts = summarizeForecast(readings.map(({ allowance }) => allowance))
+  const exhaustedItems = readings.filter(({ allowance }) => forecastBucket(allowance) === 'exhausted')
+  const willExhaustItems = readings.filter(({ allowance }) => forecastBucket(allowance) === 'will_exhaust')
   return { ...counts, exhaustedItems, willExhaustItems }
 })
 const latestFetchedAt = $derived.by(() => {
@@ -487,7 +501,7 @@ function conditionLabel(condition: AllowanceCondition | undefined): string {
 
 function forecastItemCopy(item: VisibleAllowance): string {
   const provider = item.snapshot.provider_name
-  const label = allowanceLabel(item.allowance)
+  const label = item.model ? `${item.model} · ${allowanceLabel(item.allowance)}` : allowanceLabel(item.allowance)
   if (forecastBucket(item.allowance) === 'exhausted') {
     return item.allowance.forecast.exhausts_at == null
       ? m.allowances_forecast_exhausted_item({ provider, item: label })
@@ -547,7 +561,9 @@ function openAllowance(providerId: string): void {
   {@const readingValue = allowanceReading(item, valueMode, localeState.current)}
   {@const id = model ? undefined : windowIds.get(item)}
   {@const alert = historical ? undefined : allowanceWindowAlert(window)}
-  {@const percent = historical ? undefined : readingValue.percent}
+  {@const parent =
+    item.blocked_by && provider.summary.windows.find((w) => w.model === model && w.item.key === item.blocked_by)?.item}
+  {@const percent = historical ? undefined : item.blocked_by ? 0 : readingValue.percent}
   {@const stacked = percent != null && !allowancePeriod(item)}
   <li
     {id}
@@ -572,7 +588,11 @@ function openAllowance(providerId: string): void {
       <span
         class={cn(
           'font-technical inline-flex min-w-0 items-center justify-end gap-1 text-end font-semibold tabular-nums wrap-anywhere',
-          historical ? 'text-muted-foreground' : alert?.tone === 'error' ? 'text-destructive' : alert && 'text-warning',
+          historical || item.blocked_by
+            ? 'text-muted-foreground'
+            : alert?.tone === 'error'
+              ? 'text-destructive'
+              : alert && 'text-warning',
         )}>
         {#if !model && provider.snapshot?.guard_supported && item.guarded}
           <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
@@ -581,7 +601,9 @@ function openAllowance(providerId: string): void {
         <span class="min-w-0 text-balance">{readingValue.value}</span>
       </span>
     </div>
-    {#if alert}
+    {#if parent}
+      <p class="text-xs text-muted-foreground">{m.allowances_blocked_by({ window: allowanceLabel(parent) })}</p>
+    {:else if alert}
       <div class="flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
         <StatusIndicator compact {...alert} />
         {#if item.reset_at != null}
@@ -1254,10 +1276,10 @@ function openAllowance(providerId: string): void {
               {#if forecastSummary.exhaustedItems.length > 0 || forecastSummary.willExhaustItems.length > 0}
                 {#if willExhaustOpen}
                   <ul class="mt-2 grid gap-1 text-sm" data-testid="allowance-forecast-items">
-                    {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (windowIds.get(item.allowance))}
+                    {#each [...forecastSummary.exhaustedItems, ...forecastSummary.willExhaustItems] as item (item.allowance)}
                       <li>
                         {forecastItemCopy(item)}
-                        {#if forecastBucket(item.allowance) === 'exhausted'}
+                        {#if forecastBucket(item.allowance) === 'exhausted' && item.allowance.reset_at != null}
                           · <AllowanceReset at={item.allowance.reset_at} />
                         {/if}
                       </li>

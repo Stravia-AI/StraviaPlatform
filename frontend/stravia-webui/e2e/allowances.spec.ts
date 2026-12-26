@@ -40,8 +40,7 @@ const freshSnapshot = {
       label: 'Credit balance',
       kind: 'balance',
       remaining: { value: 0, unit: 'currency', currency: 'USD' },
-      condition: 'exhausted',
-      forecast: { status: 'unknown' },
+      forecast: { status: 'will_exhaust' },
     },
     {
       key: 'credits_balance_cny',
@@ -945,12 +944,12 @@ test('renders the cards, shared summary, timeline, forecast, model details, and 
   await expect(forecastPanel.getByTestId('allowance-forecast-exhausted')).toHaveAttribute('aria-label', 'Exhausted 1')
   await expect(forecastPanel.getByTestId('allowance-forecast-will-exhaust')).toHaveAttribute(
     'aria-label',
-    'Will exhaust 0',
+    'Will exhaust 1',
   )
   await expect(forecastPanel.getByTestId('allowance-forecast-no-risk')).toHaveAttribute('aria-label', 'No risk 1')
-  await forecastPanel.getByRole('button', { name: 'Exception details (1)' }).click()
+  await forecastPanel.getByRole('button', { name: 'Exception details (2)' }).click()
   await expect(forecastPanel).toContainText('exhausted at')
-  await expect(forecastPanel).not.toContainText('may exhaust')
+  await expect(forecastPanel).toContainText('gpt-5.3-codex-spark · Weekly may exhaust')
 
   await timelineToggle.click()
   await expect(forecastPanel).toHaveCount(0)
@@ -1578,7 +1577,7 @@ test('keeps allowance details visible when refresh replaces provider snapshots',
   await expect(details.getByText('Weekly window', { exact: true })).toBeVisible()
 })
 
-test('does not treat an exhausted allowance without a reset date as exhausted', async ({ page }) => {
+test('ignores an auxiliary zero balance even with a stale forecast', async ({ page }) => {
   await mockAllowances(page, [freshSnapshot])
   await page.goto('/admin/allowances')
 
@@ -1597,6 +1596,33 @@ test('does not treat an exhausted allowance without a reset date as exhausted', 
 
   await selectFilter(page, 'All allowance states', 'Exhausted')
   await expect(page.getByText('No allowances match these filters.')).toBeVisible()
+})
+
+test('a weekly block prevents a normal card and hides the ineffective session reset', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-09-02T12:00:00Z'))
+  await mockAllowances(page, [
+    {
+      ...freshSnapshot,
+      models: [],
+      allowances: [
+        { ...freshSnapshot.allowances[0], condition: 'exhausted', used_percent: 100 },
+        {
+          ...freshSnapshot.allowances[0],
+          key: '5h',
+          label: 'Session',
+          blocked_by: 'weekly',
+          reset_at: Date.parse('2026-09-02T15:00:00Z'),
+        },
+        freshSnapshot.allowances[1],
+      ],
+    },
+  ])
+  await page.goto('/admin/allowances')
+  const card = page.getByTestId('allowance-provider-provider-alpha')
+  await expect(card).toContainText('Blocked by exhausted Weekly window')
+  await expect(card).toContainText('Alerts: 1')
+  await selectFilter(page, 'All allowance states', 'Normal')
+  await expect(card).toHaveCount(0)
 })
 
 test('search and all filters drive the same visible collection', async ({ page }) => {

@@ -24,7 +24,7 @@ function allowance(overrides: Partial<Allowance>): Allowance {
 }
 
 describe('allowance forecast presentation', () => {
-  test('does not treat an exhausted balance without a reset as exhausted', () => {
+  test('keeps explicit exhaustion without a reset and ignores auxiliary zero forecasts', () => {
     const item = allowance({
       key: 'credits_balance',
       kind: 'balance',
@@ -33,8 +33,28 @@ describe('allowance forecast presentation', () => {
       forecast: { status: 'unknown' },
     })
 
-    expect(effectiveAllowanceCondition(item)).toBeUndefined()
-    expect(forecastBucket(item)).toBe('unknown')
+    expect(effectiveAllowanceCondition(item)).toBe('exhausted')
+    expect(forecastBucket(item)).toBe('exhausted')
+    const aux = { ...item, condition: undefined, forecast: { status: 'will_exhaust' as const } }
+    expect(forecastBucket(aux)).toBe('unknown')
+    expect(forecastBucket({ ...aux, key: 'main', remaining: { value: -0.75, unit: 'credits' } })).toBe('exhausted')
+  })
+
+  test('a blocked 5h reading is not usable, normal or an additional alert', () => {
+    const weekly = allowance({ condition: 'exhausted', reset_at: 500 })
+    const short = allowance({
+      key: '5h',
+      condition: 'normal',
+      blocked_by: 'weekly',
+      reset_at: 100,
+      used_percent: 5,
+      forecast: { status: 'will_exhaust' },
+    })
+    const summary = summarizeAllowance({ status: 'fresh', allowances: [short, weekly], models: [] })
+    expect(summary.earliestReset).toBe(500)
+    expect(summary.windows.map((w) => w.risk)).toEqual([3, 0])
+    expect(effectiveAllowanceCondition(short)).toBeUndefined()
+    expect(usableRemainingPercent(short)).toBeUndefined()
   })
 
   test('classifies an empty window as exhausted even if the forecast still says it will exhaust', () => {

@@ -2,13 +2,22 @@ import type { Allowance, AllowanceCondition, ProviderAllowanceSnapshot } from '#
 
 export type ForecastBucket = 'exhausted' | 'will_exhaust' | 'no_risk' | 'unknown'
 
-export function effectiveAllowanceCondition(
-  allowance: Pick<Allowance, 'condition' | 'reset_at'>,
-): AllowanceCondition | undefined {
-  return allowance.condition === 'exhausted' && allowance.reset_at == null ? undefined : allowance.condition
+function auxiliaryZero(item: Allowance): boolean {
+  return item.key === 'credits_balance' && item.condition == null && (item.remaining?.value ?? Infinity) <= 0
 }
 
-export function forecastBucket(allowance: Pick<Allowance, 'condition' | 'reset_at' | 'forecast'>): ForecastBucket {
+export function effectiveAllowanceCondition(allowance: Allowance): AllowanceCondition | undefined {
+  if (allowance.blocked_by || auxiliaryZero(allowance)) return undefined
+  if (
+    allowance.upstream_allowed === false ||
+    (allowance.kind === 'balance' && (allowance.remaining?.value ?? Infinity) <= 0)
+  )
+    return 'exhausted'
+  return allowance.condition
+}
+
+export function forecastBucket(allowance: Allowance): ForecastBucket {
+  if (allowance.blocked_by || auxiliaryZero(allowance) || allowanceSpecialState(allowance)) return 'unknown'
   if (effectiveAllowanceCondition(allowance) === 'exhausted') return 'exhausted'
   switch (allowance.forecast.status) {
     case 'will_exhaust':
@@ -45,12 +54,12 @@ export function remainingPercent(
 }
 
 export function usableRemainingPercent(allowance: Allowance): number | undefined {
-  if (effectiveAllowanceCondition(allowance) === 'exhausted') return undefined
+  if (allowance.blocked_by || effectiveAllowanceCondition(allowance) === 'exhausted') return undefined
   return remainingPercent(allowance)
 }
 
 export function projectedRemainingPercent(allowance: Allowance): number | undefined {
-  if (forecastBucket(allowance) === 'exhausted') return undefined
+  if (allowance.blocked_by || forecastBucket(allowance) === 'exhausted') return undefined
   const value = allowance.forecast.projected_remaining_percent
   return value != null && Number.isFinite(value) ? value : undefined
 }
@@ -71,7 +80,10 @@ export function exhaustedAllowances(allowances: readonly Allowance[]): Allowance
 }
 
 function soonestResetAt(allowances: readonly Allowance[]): number | undefined {
-  const resets = allowances.map((allowance) => allowance.reset_at).filter((value): value is number => value != null)
+  const resets = allowances
+    .filter((item) => !item.blocked_by)
+    .map((allowance) => allowance.reset_at)
+    .filter((value): value is number => value != null)
   return resets.length ? Math.min(...resets) : undefined
 }
 
@@ -96,6 +108,7 @@ export function summarizeForecast(allowances: readonly Allowance[]): {
   let unknown = 0
   const projected: number[] = []
   for (const allowance of allowances) {
+    if (allowance.blocked_by || auxiliaryZero(allowance) || allowanceSpecialState(allowance)) continue
     switch (forecastBucket(allowance)) {
       case 'exhausted':
         exhausted += 1
@@ -174,10 +187,10 @@ export function summarizeAllowance(
   let allNormal = true
   for (const { item } of windows) {
     const special = allowanceSpecialState(item)
-    if (special === 'disabled') continue
+    if (special === 'disabled' || item.blocked_by || auxiliaryZero(item)) continue
     available = true
     if (special === 'unlimited') continue
-    if (item.condition !== 'normal') allNormal = false
+    if (effectiveAllowanceCondition(item) !== 'normal') allNormal = false
     if (item.reset_at != null && (earliestReset == null || item.reset_at < earliestReset)) earliestReset = item.reset_at
   }
   return { windows, state: windows[0]?.risk ? 'alert' : available && allNormal ? 'normal' : 'unknown', earliestReset }

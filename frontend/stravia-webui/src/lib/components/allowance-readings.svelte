@@ -118,6 +118,8 @@ const groups = $derived.by(() => {
           class="flex min-w-0 flex-col divide-y divide-border/70 rounded-xl border bg-card/60 px-3 wrap-anywhere tabular-nums @lg:px-4">
           {#each readings as window (window.item)}
             {@const { item, model, risk } = window}
+            {@const parent =
+              item.blocked_by && summary.windows.find((w) => w.model === model && w.item.key === item.blocked_by)?.item}
             {@const kind = allowanceDisplayKind(item)}
             {@const special = allowanceSpecialState(item)}
             {@const { percent, value } = allowanceReading(item, 'remaining', locale)}
@@ -167,7 +169,7 @@ const groups = $derived.by(() => {
                 </div>
                 {#if percent != null}
                   <Progress
-                    value={Math.min(percent, 100)}
+                    value={item.blocked_by ? 0 : Math.min(percent, 100)}
                     aria-label={label + ' ' + m.allowances_remaining()}
                     class={cn(
                       'h-1.5 bg-input/60',
@@ -199,7 +201,11 @@ const groups = $derived.by(() => {
                         {m.allowances_projected({ value: formatAllowancePercent(projected, locale) })}
                       </span>{/if}
                   {/if}
-                  {#if item.reset_at != null}
+                  {#if parent}
+                    <span class="text-muted-foreground">
+                      {m.allowances_blocked_by({ window: allowanceLabel(parent) })}
+                    </span>
+                  {:else if item.reset_at != null}
                     <AllowanceReset at={item.reset_at} />
                   {/if}
                   {#if !model && guard}
