@@ -213,12 +213,50 @@ mod tests {
         assert!(!plugin.to_string().contains("PLACEHOLDER"));
     }
     #[test]
+    fn public_terms_reject_opaque_continuations() {
+        for text in [
+            "Bearer token header: PLACEHOLDER_OPAQUE_SECRET_99887766",
+            "Bearer auth header PLACEHOLDER_OPAQUE_SECRET_99887766",
+            "Bearer token mysecrettokenval",
+            "Bearer auth mysecretpassword",
+            "Bearer token header. PLACEHOLDER_123",
+            "Bearer token header. See https://docs.example.test/#usage PLACEHOLDER_123",
+            "Key: use this <OPAQUE_SECRET>",
+            "Key: use this longopaqueplaceholder",
+            "Key: use this. See https://docs.example.test/#usage?code=PLACEHOLDER",
+            "Auth: use basic settings value=placeholder",
+        ] {
+            let mut data = serde_json::json!(text);
+            scrub_public(&mut data);
+            assert_eq!(data, "[redacted]", "{text}");
+        }
+    }
+
+    #[test]
+    fn anchors_only_allowed_in_public_absolute_links() {
+        for text in [
+            "(//evil.test/http://x#my-secret)",
+            "ftp://host/https://x#my-secret",
+            "nothttps://x#secret",
+            "https://docs.example.test/#",
+        ] {
+            assert!(credential_text::sensitive(text));
+            assert!(credential_text::public_text(text));
+        }
+        let mut object = serde_json::json!({"https://host.test/cb#my-secret-passphrase":"ok"});
+        scrub_public(&mut object);
+        assert_eq!(object, "[redacted]");
+    }
+
+    #[test]
     fn public_text_distinguishes_auth_terms_and_document_anchors() {
         for text in [
             "Bearer Search",
             "Fix Bearer auth header",
             "Support Bearer token forwarding",
             "Discuss Bearer authentication",
+            "Discuss Bearer authentication.",
+            "Discuss Bearer authentication,",
             "Key: transcribe verbatim",
             "Auth: use basic settings",
             "See https://docs.example.test/glossary#audio",

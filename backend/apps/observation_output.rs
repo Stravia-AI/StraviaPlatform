@@ -210,10 +210,16 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
         }
         if allow_masked_placeholder
             && ch == '<'
+            && !in_word
+            && word.is_none()
             && let Some(after) = after_recorder(&text[i..])
+            && (after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with(['.', ',', '"', '\'', ')', ']', '}']))
         {
             checked_until = text.len() - after.len();
-            word = None;
+            prefix = false;
+            in_word = false;
             continue;
         }
         if text[i..].starts_with("/observations/debug-bundles/") {
@@ -432,6 +438,31 @@ mod tests {
             "ticket expired",
         ] {
             assert!(!sensitive_value(text));
+        }
+    }
+
+    #[test]
+    fn recorder_boundary_does_not_hide_relative_urls() {
+        for tail in [
+            "?sig=PLACEHOLDER_SIG",
+            "?code=PLACEHOLDER_CODE",
+            "#PLACEHOLDER_SECRET",
+        ] {
+            let text = format!("a<REDACTED:x:len=1:fp=00000000>//host.test/path{tail}");
+            assert!(sensitive_value(&text));
+            let mut value = serde_json::json!(text);
+            scrub(&mut value);
+            assert_eq!(value, "[redacted]");
+        }
+    }
+
+    #[test]
+    fn natural_token_suffixes_are_not_credentials() {
+        for text in ["notoken fallback", "subtoken count", "multitoken prompt"] {
+            assert!(!sensitive_value(text), "{text}");
+            let mut value = serde_json::json!(text);
+            super::super::web_output::scrub_public(&mut value);
+            assert_eq!(value, text);
         }
     }
 

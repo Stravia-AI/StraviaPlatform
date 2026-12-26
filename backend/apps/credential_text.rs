@@ -199,7 +199,7 @@ pub(super) fn compound_label(label: &str) -> bool {
     secret_name(label)
         && (label.contains(['-', '_', '.'])
             || lower.ends_with("key")
-            || (lower != "token" && lower.ends_with("token")))
+            || (lower != "token" && lower.ends_with("token") && assignment_key(label)))
 }
 
 // 不递归解析不可信重定向。只允许一层 URL 解码后的简单标量，混合分隔符、嵌套链接和二次编码全部拒绝。
@@ -291,6 +291,19 @@ pub(super) fn public_text(text: &str) -> bool {
     sensitive_inner(text, true)
 }
 
+// 仅允许独立的文档引用句跟在术语说明之后。完整链接仍由下方 URL 检查处理。
+fn description(text: &str) -> &str {
+    if let Some((sentence, link)) = text.split_once(". See https://")
+        && link.contains('#')
+        && link
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'.' | b'/' | b'-' | b'#'))
+    {
+        return sentence;
+    }
+    text
+}
+
 fn bearer_term(text: &str) -> bool {
     // 只识别明确的术语搭配，不按长度豁免任意短令牌。
     let Some(rest) = text
@@ -299,17 +312,32 @@ fn bearer_term(text: &str) -> bool {
     else {
         return false;
     };
-    let mut words = rest.split_ascii_whitespace();
-    let Some(term) = words.next() else {
-        return false;
-    };
-    // 协议说明通常是认证术语加普通名词；拒绝符号、数字、长串和孤立未知词。
-    match term {
-        "Search" | "authentication" => words.next().is_none(),
-        "auth" | "token" => words.next().is_some_and(|noun| {
-            let word = noun.trim_end_matches(['.', ',', ':']);
-            (3..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
-        }),
+    let mut words = description(rest).split_ascii_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("Search" | "authentication" | "authentication." | "authentication,"), None, None) => {
+            true
+        }
+        (Some("auth" | "token"), Some(noun), None) => matches!(
+            noun.trim_end_matches(['.', ',', ';', ')']),
+            "header"
+                | "headers"
+                | "forwarding"
+                | "flow"
+                | "refresh"
+                | "handling"
+                | "support"
+                | "guide"
+                | "setup"
+                | "scheme"
+                | "mode"
+                | "format"
+                | "policy"
+                | "rotation"
+                | "exchange"
+                | "validation"
+                | "error"
+                | "failure"
+        ),
         _ => false,
     }
 }
@@ -320,12 +348,11 @@ fn prose_label(key: &str, suffix: &str) -> bool {
     {
         return false;
     }
-    let mut words = suffix[2..].split_ascii_whitespace();
-    (0..2).all(|_| {
-        words.next().is_some_and(|word| {
+    let mut words = description(&suffix[2..]).split_ascii_whitespace();
+    words.clone().nth(1).is_some()
+        && words.all(|word| {
             (2..=14).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
         })
-    })
 }
 
 fn sensitive_inner(text: &str, public: bool) -> bool {
@@ -366,12 +393,18 @@ fn sensitive_inner(text: &str, public: bool) -> bool {
             return true;
         }
         part.split_once('#').is_some_and(|(path, fragment)| {
-            if let Some((_, rest)) = path.split_once("://")
-                && (path.contains("https://") || path.contains("http://"))
+            if public
+                && let Some((before, rest)) = path.split_once("://")
+                && !before.contains(['/', '\\', ':'])
+                && matches!(
+                    before.trim_start_matches(['(', '[', '<', '"', '\'']),
+                    "http" | "https"
+                )
             {
                 // 公共文档短锚点；不豁免赋值、协议相对链接或不透明长片段。
                 let anchor = fragment.trim_end_matches([')', ']', '.']);
                 return relative_url(rest)
+                    || anchor.is_empty()
                     || anchor.len() > 20
                     || !anchor.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
             }
