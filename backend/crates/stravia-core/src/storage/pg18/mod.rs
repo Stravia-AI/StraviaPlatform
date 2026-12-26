@@ -18,7 +18,9 @@ pub mod domain3_gc;
 pub mod ephemeral_auth_flows;
 pub mod native_compactions;
 mod oauth;
+pub mod plugins;
 mod projects;
+mod prompt_admissions;
 pub mod provider_allowances;
 mod provider_models;
 mod providers;
@@ -95,6 +97,9 @@ impl Pg18DomainStore {
         self
     }
     pub fn auth_access(&self) -> &dyn AuthAccessStore {
+        self
+    }
+    pub fn prompt_admissions(&self) -> &dyn super::traits::PromptAdmissionStore {
         self
     }
     pub fn projects(&self) -> &dyn ProjectStore {

@@ -1,0 +1,285 @@
+use super::*;
+use crate::storage::PromptAdmission;
+
+#[derive(Clone, Copy)]
+pub struct Lease<'a> {
+    pub principal: &'a str,
+    pub admission: &'a str,
+    pub id: &'a str,
+}
+impl Lease<'_> {
+    pub(super) async fn lock(&self, conn: &mut Connection) -> Result<()> {
+        required(&[self.principal, self.admission, self.id])?;
+        let epoch: i64 =
+            sqlx::query_scalar("SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *conn)
+                .await?;
+        sqlx::query(
+            "SELECT FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 AND \
+             history_epoch=$3 FOR UPDATE",
+        )
+        .bind(self.principal)
+        .bind(self.admission)
+        .bind(epoch)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(PluginError::Stale)?;
+        let live: Option<bool> = sqlx::query_scalar(
+            "WITH held AS MATERIALIZED (SELECT expires_at FROM vendor_atomic_leases WHERE \
+             principal=$1 AND admission_id=$2 AND lease_id=$3 FOR NO KEY UPDATE) SELECT \
+             expires_at>clock_timestamp() FROM held",
+        )
+        .bind(self.principal)
+        .bind(self.admission)
+        .bind(self.id)
+        .fetch_optional(conn)
+        .await?;
+        if live != Some(true) {
+            return Err(PluginError::Stale);
+        }
+        Ok(())
+    }
+}
+impl Pg18DomainStore {
+    /// 首次准入才消耗父分支计数；复制、租约和 prompt 在同一事务内可见。
+    pub async fn admit_plugin(
+        &self,
+        a: &PromptAdmission,
+        epoch: i64,
+        parent: Option<&str>,
+        lease: &str,
+        limit: u32,
+    ) -> anyhow::Result<bool> {
+        required(&[lease])?;
+        if let Some(id) = parent {
+            required(&[id])?;
+        }
+        if !a.atomic_lineage_created || !(1..=1024).contains(&limit) {
+            return Err(PluginError::Invalid.into());
+        }
+        let mut tx = self.pool.primary().begin().await?;
+        let inserted = super::super::prompt_admissions::publish(&mut tx, a, epoch, true).await?;
+        let scope = Lease {
+            principal: &a.principal,
+            admission: &a.id,
+            id: lease,
+        };
+        if inserted {
+            sqlx::query(
+                "INSERT INTO \
+                 vendor_atomic_lineages(principal,admission_id,created_at,history_epoch) \
+                 VALUES($1,$2,clock_timestamp(),$3)",
+            )
+            .bind(&a.principal)
+            .bind(&a.id)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(PluginError::from)?;
+            if let Some(checkpoint) = parent {
+                sqlx::query(
+                    "WITH fork AS (UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 \
+                     WHERE principal=$1 AND checkpoint_id=$2 RETURNING \
+                     boundary_head,model_turn_cursor,fork_count)
+                    UPDATE vendor_atomic_lineages g SET \
+                     boundary_head=f.boundary_head,model_turn_cursor=f.model_turn_cursor,\
+                     branched=f.fork_count>1 FROM fork f WHERE principal=$1 AND admission_id=$3 \
+                     RETURNING g.admission_id",
+                )
+                .bind(&a.principal)
+                .bind(checkpoint)
+                .bind(&a.id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(PluginError::Stale)?;
+                sqlx::query(
+                    "INSERT INTO \
+                     vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,\
+                     revision,payload,journal_head) SELECT \
+                     vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head \
+                     FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2 \
+                     ORDER BY provider_id,vendor_id,cell_key",
+                )
+                .bind(&a.principal)
+                .bind(checkpoint)
+                .bind(&a.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        } else {
+            sqlx::query(
+                "SELECT FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 AND \
+                 history_epoch=$3 FOR UPDATE",
+            )
+            .bind(&a.principal)
+            .bind(&a.id)
+            .bind(epoch)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(PluginError::Stale)?;
+            if sqlx::query(
+                "SELECT FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
+                 lease_id=$3",
+            )
+            .bind(&a.principal)
+            .bind(&a.id)
+            .bind(lease)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some()
+            {
+                scope.lock(&mut tx).await?;
+                tx.commit().await?;
+                return Ok(false);
+            }
+        }
+        // 租约标识即使重用，也不能继承上个持有者尚未被 GC 清理的 pin。
+        sqlx::query(
+            "DELETE FROM vendor_atomic_journal_pins WHERE principal=$1 AND admission_id=$2 AND \
+             lease_id=$3",
+        )
+        .bind(&a.principal)
+        .bind(&a.id)
+        .bind(lease)
+        .execute(&mut *tx)
+        .await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
+             expires_at>clock_timestamp()",
+        )
+        .bind(&a.principal)
+        .bind(&a.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if active >= i64::from(limit) {
+            return Err(PluginError::Limit.into());
+        }
+        sqlx::query(
+            "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at) \
+             VALUES($1,$2,$3,clock_timestamp()+interval '120 seconds')",
+        )
+        .bind(&a.principal)
+        .bind(&a.id)
+        .bind(lease)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(inserted)
+    }
+    pub async fn renew_plugin_lease(&self, l: Lease<'_>, ms: i64) -> Result<()> {
+        let mut tx = self.pool.primary().begin().await?;
+        l.lock(&mut tx).await?;
+        sqlx::query(
+            "UPDATE vendor_atomic_leases SET expires_at=clock_timestamp()+$4::bigint*interval '1 \
+             millisecond' WHERE principal=$1 AND admission_id=$2 AND lease_id=$3",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(l.id)
+        .bind(ttl(ms)?)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn release_plugin_lease(&self, l: Lease<'_>) -> Result<()> {
+        let mut tx = self.pool.primary().begin().await?;
+        l.lock(&mut tx).await?;
+        sqlx::query(
+            "DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
+             lease_id=$3",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(l.id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn abandon_plugin_fork(&self, l: Lease<'_>, parent: &str) -> Result<()> {
+        required(&[parent])?;
+        let mut tx = self.pool.primary().begin().await?;
+        l.lock(&mut tx).await?;
+        sqlx::query(
+            "DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
+             lease_id=$3 AND NOT EXISTS(SELECT FROM vendor_atomic_checkpoints WHERE principal=$1 \
+             AND admission_id=$2) RETURNING lease_id",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(l.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(PluginError::Stale)?;
+        sqlx::query(
+            "UPDATE vendor_atomic_checkpoints SET fork_count=fork_count-1 WHERE principal=$1 AND \
+             checkpoint_id=$2 AND fork_count>0 RETURNING fork_count",
+        )
+        .bind(l.principal)
+        .bind(parent)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(PluginError::Stale)?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn cas_model_turn(
+        &self,
+        l: Lease<'_>,
+        expected: Option<&str>,
+        next: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.primary().begin().await?;
+        l.lock(&mut tx).await?;
+        if next.trim().is_empty() {
+            return Err(PluginError::Invalid);
+        }
+        sqlx::query(
+            "UPDATE vendor_atomic_lineages SET model_turn_cursor=$4 WHERE principal=$1 AND \
+             admission_id=$2 AND model_turn_cursor IS NOT DISTINCT FROM $3 RETURNING admission_id",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(expected)
+        .bind(next)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(PluginError::Stale)?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn checkpoint_plugin(&self, l: Lease<'_>, checkpoint: &str) -> Result<()> {
+        required(&[checkpoint])?;
+        let mut tx = self.pool.primary().begin().await?;
+        l.lock(&mut tx).await?;
+        sqlx::query(
+            "INSERT INTO \
+             vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at,\
+             boundary_head,model_turn_cursor) SELECT \
+             principal,$3,admission_id,$4,clock_timestamp(),boundary_head,model_turn_cursor FROM \
+             vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(checkpoint)
+        .bind(l.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO \
+             vendor_atomic_checkpoint_cells(principal,checkpoint_id,vendor_id,provider_id,\
+             cell_key,revision,payload,journal_head) SELECT \
+             principal,$3,vendor_id,provider_id,cell_key,revision,payload,journal_head FROM \
+             vendor_atomic_cells WHERE principal=$1 AND admission_id=$2 ORDER BY \
+             provider_id,vendor_id,cell_key",
+        )
+        .bind(l.principal)
+        .bind(l.admission)
+        .bind(checkpoint)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
