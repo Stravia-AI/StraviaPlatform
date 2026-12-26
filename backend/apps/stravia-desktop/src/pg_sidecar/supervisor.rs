@@ -1,7 +1,9 @@
 use super::{
     config::{Config, PgEndpoint},
+    process::{self, Diagnostic, Postmaster},
     state::{Layout, State, atomic_write},
 };
+#[cfg(windows)]
 use crate::worker_sidecar::process_tree::ManagedProcessTree;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
@@ -25,8 +27,15 @@ pub struct PgSidecarSupervisor {
     pub(super) running: Arc<Mutex<Option<Running>>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    Clean,
+    Immediate,
+    AlreadyStopped,
+}
+
 pub(super) struct Running {
-    tree: ManagedProcessTree,
+    process: Postmaster,
     layout: Layout,
     state: State,
     endpoint: PgEndpoint,
@@ -41,7 +50,8 @@ impl PgSidecarSupervisor {
         }
     }
 
-    pub async fn socket_or_dsn(&self) -> Option<PgEndpoint> {
+    /// 非阻塞快照。未运行或生命周期变更（暂停、启动、恢复、关机）期间返回 None。
+    pub fn try_socket_or_dsn(&self) -> Option<PgEndpoint> {
         self.running
             .try_lock()
             .ok()?
@@ -50,16 +60,19 @@ impl PgSidecarSupervisor {
     }
 
     fn command(&self, name: &str) -> Command {
-        let mut cmd = Command::new(
+        Self::configure(Command::new(
             self.bin
                 .join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
-        );
+        ))
+    }
+
+    fn configure(mut cmd: Command) -> Command {
         cmd.kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("PG") {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("PG") {
                 cmd.env_remove(key);
             }
         }
@@ -100,10 +113,10 @@ impl PgSidecarSupervisor {
             // SIGCHLD 可能尚未被 Tokio 分发；一次 Pending 不能证明数据库仍然在线。
             let status = tokio::select! {
                 biased;
-                status = pg.tree.wait() => status?,
+                status = pg.process.tree.wait() => status?,
                 ready = pg.endpoint.probe() => {
                     if ready { return Ok(()); }
-                    timeout(Duration::from_secs(1), pg.tree.wait()).await
+                    timeout(Duration::from_secs(1), pg.process.tree.wait()).await
                         .context("running PostgreSQL failed readiness query")??
                 }
             };
@@ -117,15 +130,19 @@ impl PgSidecarSupervisor {
     pub(super) async fn launch(&self) -> Result<Running> {
         let version = self.binary_version().await?;
         let layout = Layout::prepare(&self.root)?;
-        let state = layout.load(version)?;
+        let mut state = layout.load(version)?;
         let config = Config::new(&layout.run)?;
         let data = &layout.data;
-        self.clear_residual(data).await?;
         if !data.join("PG_VERSION").try_exists()? {
             ensure!(
-                state.last_pid == 0 && fs::read_dir(data)?.next().is_none(),
+                state.last_pid == 0
+                    && (!data.try_exists()? || fs::read_dir(data)?.next().is_none()),
                 "missing or incomplete PostgreSQL cluster"
             );
+            if data.try_exists()? {
+                fs::remove_dir(data)?;
+            }
+            let staging = layout.staging()?;
             let mut init = self.command("initdb");
             init.args([
                 "--encoding=UTF8",
@@ -133,17 +150,22 @@ impl PgSidecarSupervisor {
                 "--builtin-locale=C.UTF-8",
                 "-D",
             ])
-            .arg(data);
+            .arg(staging.path());
             #[cfg(unix)]
             init.args(["--auth-local=peer", "--auth-host=reject"]);
             #[cfg(windows)]
             init.args(["--username=postgres", "--auth=reject"]);
-            ensure!(init.status().await?.success(), "PostgreSQL initdb failed");
+            ensure!(
+                process::status(&mut init, "initdb").await?.success(),
+                "PostgreSQL initdb failed"
+            );
+            layout.publish(staging)?;
         }
         ensure!(
             fs::read_to_string(data.join("PG_VERSION"))?.trim() == "18",
             "expected PostgreSQL 18 cluster"
         );
+        self.clear_residual(data).await?;
         atomic_write(&data.join("postgresql.conf"), config.base.as_bytes())?;
         atomic_write(&data.join("postgresql.auto.conf"), config.tuning.as_bytes())?;
         #[cfg(unix)]
@@ -157,18 +179,45 @@ impl PgSidecarSupervisor {
             self.rotate_password(data, config.endpoint.password()?)
                 .await?;
         }
-        let tree = ManagedProcessTree::spawn(self.command("postgres").arg("-D").arg(data))?;
-        let mut pg = Running {
-            tree,
-            layout,
-            state,
-            endpoint: config.endpoint,
-        };
-        if let Err(error) = pg.ready().await {
-            pg.tree.force_kill_tree().await?;
-            return Err(error);
+        #[cfg(windows)]
+        let mut config = config;
+        let attempts = if cfg!(windows) { 3 } else { 1 };
+        for attempt in 1..=attempts {
+            #[cfg(target_os = "macos")]
+            let mut cmd = Self::configure(process::watched_command(&self.bin.join("postgres")));
+            #[cfg(not(target_os = "macos"))]
+            let mut cmd = self.command("postgres");
+            cmd.arg("-D").arg(data);
+            // 直至配置落盘才释放端口。仅对已退出且 stderr 确认的绑定冲突换端口。
+            #[cfg(windows)]
+            drop(config.reserve_loopback(data)?);
+            let mut process = Postmaster::spawn(cmd).await?;
+            match process.ready(data, &config.endpoint).await {
+                Ok(None) => {
+                    let pid = postmaster_pid(data)?;
+                    ensure!(
+                        process.tree.id() == Some(pid),
+                        "unexpected PostgreSQL child PID"
+                    );
+                    layout.started(&mut state, pid)?;
+                    return Ok(Running {
+                        process,
+                        layout,
+                        state,
+                        endpoint: config.endpoint,
+                    });
+                }
+                Ok(Some(Diagnostic::PortConflict)) if attempt < attempts => {
+                    tracing::warn!(attempt, "PostgreSQL loopback port in use")
+                }
+                Ok(Some(reason)) => bail!("PostgreSQL exited during startup: {reason:?}"),
+                Err(error) => {
+                    process.tree.force_kill_tree().await?;
+                    return Err(error);
+                }
+            }
         }
-        Ok(pg)
+        bail!("PostgreSQL port allocation exhausted")
     }
 
     #[cfg(windows)]
@@ -183,13 +232,19 @@ impl PgSidecarSupervisor {
             "postgres",
         ]);
         let mut tree = ManagedProcessTree::spawn(&mut cmd)?;
-        tree.write_stdin_line(&format!("ALTER ROLE postgres PASSWORD '{password}';"))
-            .await?;
-        tree.close_stdin();
-        ensure!(
-            tree.wait().await?.success(),
-            "PostgreSQL credential rotation failed"
-        );
+        let rotation = async {
+            tree.write_stdin_line(&format!("ALTER ROLE postgres PASSWORD '{password}';"))
+                .await?;
+            tree.close_stdin();
+            tree.wait().await
+        };
+        match timeout(Duration::from_secs(10), rotation).await {
+            Ok(status) => ensure!(status?.success(), "PostgreSQL credential rotation failed"),
+            Err(_) => {
+                tree.force_kill_tree().await?;
+                bail!("PostgreSQL credential rotation timed out");
+            }
+        }
         Ok(())
     }
 
@@ -197,13 +252,11 @@ impl PgSidecarSupervisor {
         if !data.join("postmaster.pid").try_exists()? {
             return Ok(());
         }
-        let status = self
-            .command("pg_ctl")
-            .arg("status")
-            .arg("-D")
-            .arg(data)
-            .status()
-            .await?;
+        let status = process::status(
+            self.command("pg_ctl").arg("status").arg("-D").arg(data),
+            "pg_ctl status",
+        )
+        .await?;
         // 不手删锁文件；由 PostgreSQL 自己复核 PID、共享内存和 socket 锁并执行 WAL 恢复。
         if status.code() == Some(3) {
             return Ok(());
@@ -211,32 +264,8 @@ impl PgSidecarSupervisor {
         ensure!(status.success(), "cannot determine PostgreSQL status");
         let pid = postmaster_pid(data)?;
         // pg_ctl status 仅证明 PID 存活，不能单独证明其身份。
-        #[cfg(target_os = "linux")]
-        {
-            let proc = PathBuf::from(format!("/proc/{pid}"));
-            ensure!(
-                fs::read_link(proc.join("exe"))? == self.bin.join("postgres").canonicalize()?
-                    && fs::read_link(proc.join("cwd"))? == data.canonicalize()?,
-                "refusing to stop unrelated process"
-            );
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let out = Command::new("/bin/ps")
-                .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-                .output()
-                .await?;
-            ensure!(
-                out.status.success()
-                    && std::str::from_utf8(&out.stdout)?.trim()
-                        == format!(
-                            "{} -D {}",
-                            self.bin.join("postgres").display(),
-                            data.display()
-                        ),
-                "refusing to stop unrelated process"
-            );
-        }
+        #[cfg(unix)]
+        super::identity::verify(pid, &self.bin, data)?;
         #[cfg(windows)]
         {
             // Job Object 随宿主退出关闭。若 PID 仍活跃，拒绝向不属于本 Job 的进程发信号。
@@ -257,27 +286,29 @@ impl PgSidecarSupervisor {
             postmaster_pid(data)? == pid,
             "PostgreSQL PID changed; refusing to signal"
         );
-        let status = self
-            .command("pg_ctl")
-            .arg("stop")
-            .arg("-D")
-            .arg(data)
-            .args(["-m", mode, "-t", "8"])
-            .status()
-            .await?;
+        let status = process::status(
+            self.command("pg_ctl")
+                .arg("stop")
+                .arg("-D")
+                .arg(data)
+                .args(["-m", mode, "-t", "8"]),
+            "pg_ctl stop",
+        )
+        .await?;
         Ok(status.success())
     }
 
-    pub async fn shutdown(&self) -> Result<()> {
+    pub async fn shutdown(&self) -> Result<ShutdownOutcome> {
         let mut slot = self.running.lock().await;
-        if let Some(pg) = slot.take() {
-            self.shutdown_running(pg).await?;
+        match slot.take() {
+            Some(pg) => self.shutdown_running(pg).await,
+            None => Ok(ShutdownOutcome::AlreadyStopped),
         }
-        Ok(())
     }
 
-    pub(super) async fn shutdown_running(&self, mut pg: Running) -> Result<()> {
-        if let Some(status) = pg.tree.wait().now_or_never() {
+    pub(super) async fn shutdown_running(&self, mut pg: Running) -> Result<ShutdownOutcome> {
+        let tree = &mut pg.process.tree;
+        if let Some(status) = tree.wait().now_or_never() {
             bail!("PostgreSQL already exited: {}", status?);
         }
         for mode in ["fast", "immediate"] {
@@ -288,15 +319,18 @@ impl PgSidecarSupervisor {
                 Ok(Err(error)) => tracing::warn!(mode,%error,"cannot run pg_ctl stop"),
                 Err(_) => tracing::warn!(mode, "pg_ctl timed out"),
             }
-            if let Ok(status) = timeout(Duration::from_secs(1), pg.tree.wait()).await {
-                ensure!(
-                    status?.success() && mode == "fast",
-                    "PostgreSQL did not shut down cleanly"
-                );
-                return pg.layout.stopped(&mut pg.state);
+            if let Ok(status) = timeout(Duration::from_secs(1), tree.wait()).await {
+                let exit = status?;
+                if mode == "immediate" {
+                    tracing::warn!(%exit,"PostgreSQL stopped immediately; WAL recovery required");
+                    return Ok(ShutdownOutcome::Immediate);
+                }
+                ensure!(exit.success(), "PostgreSQL did not shut down cleanly");
+                pg.layout.stopped(&mut pg.state)?;
+                return Ok(ShutdownOutcome::Clean);
             }
         }
-        pg.tree.force_kill_tree().await?;
+        tree.force_kill_tree().await?;
         bail!("PostgreSQL required forced termination")
     }
 }
@@ -335,19 +369,35 @@ impl PgEndpoint {
     }
 }
 
-impl Running {
-    async fn ready(&mut self) -> Result<()> {
+impl Postmaster {
+    async fn ready(&mut self, data: &Path, endpoint: &PgEndpoint) -> Result<Option<Diagnostic>> {
+        let child = self.tree.id().context("missing PostgreSQL PID")?;
         let probe = async {
-            while !self.endpoint.probe().await {
+            loop {
+                // 不向抢占端口的本地服务发送认证信息；等待本次子进程明确完成监听。
+                if fs::read_to_string(data.join("postmaster.pid")).is_ok_and(|text| {
+                    text.lines().next().and_then(|pid| pid.parse::<u32>().ok()) == Some(child)
+                        && text
+                            .lines()
+                            .nth(7)
+                            .is_some_and(|state| state.trim() == "ready")
+                }) && endpoint.probe().await
+                {
+                    break;
+                }
                 sleep(Duration::from_millis(50)).await;
             }
         };
         tokio::select! {
             biased;
-            status=self.tree.wait()=>bail!("PostgreSQL exited during startup: {}",status?),
+            status=self.tree.wait()=>{
+                let exit=status?;
+                let reason=self.exit_reason().await?;
+                tracing::warn!(%exit,?reason,"PostgreSQL startup failed");
+                return Ok(Some(reason));
+            },
             result=timeout(Duration::from_secs(15),probe)=>result.context("PostgreSQL readiness query timed out")?,
         }
-        let pid = postmaster_pid(&self.layout.data)?;
-        self.layout.started(&mut self.state, pid)
+        Ok(None)
     }
 }

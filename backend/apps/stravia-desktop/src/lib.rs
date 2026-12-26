@@ -461,9 +461,9 @@ pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupCo
         gateway.shutdown().await;
     }
     if let Some(pg) = app.try_state::<Arc<pg_sidecar::PgSidecarSupervisor>>()
-        && let Err(error) = pg.shutdown().await
+        && let outcome @ (Err(_) | Ok(pg_sidecar::ShutdownOutcome::Immediate)) = pg.shutdown().await
     {
-        tracing::warn!(%error, "desktop PostgreSQL did not stop cleanly");
+        tracing::warn!(?outcome, "desktop PostgreSQL did not stop cleanly");
         startup.diagnostics().record(
             "WARN",
             "postgres",

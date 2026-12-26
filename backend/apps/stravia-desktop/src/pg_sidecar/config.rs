@@ -45,6 +45,35 @@ pub(super) struct Config {
     pub tuning: String,
 }
 
+#[cfg(unix)]
+fn effective_user() -> Result<String> {
+    use anyhow::Context;
+    let mut user = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut entry = std::ptr::null_mut();
+    let mut buffer = vec![0u8; 65536];
+    // 与 initdb 默认超级用户及内核 peer 身份保持一致，不信任 USER / PGUSER。
+    let result = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            user.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut entry,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::from_raw_os_error(result).into());
+    }
+    let record = unsafe { entry.as_ref() }.context("missing PostgreSQL peer account")?;
+    ensure!(
+        !record.pw_name.is_null(),
+        "missing PostgreSQL peer username"
+    );
+    Ok(unsafe { std::ffi::CStr::from_ptr(record.pw_name) }
+        .to_str()?
+        .to_owned())
+}
+
 impl Config {
     #[cfg(unix)]
     pub fn new(run: &Path) -> Result<Self> {
@@ -58,7 +87,10 @@ impl Config {
             return Err(SocketPathTooLong { bytes, limit }.into());
         }
         ensure!(!path.contains(['\n', '\r']), "invalid socket directory");
-        let mut url = Url::parse("postgres://localhost:5432/postgres?sslmode=disable")?;
+        // 显式空密码覆盖 SQLx 继承的 PGPASSWORD 并阻止其读取 PGPASSFILE，UDS 仅做 peer 认证。
+        let mut url = Url::parse("postgres://localhost:5432/postgres?sslmode=disable&password=")?;
+        url.set_username(&effective_user()?)
+            .map_err(|()| anyhow::anyhow!("invalid PostgreSQL peer account"))?;
         url.query_pairs_mut().append_pair("host", path);
         // GUC 列表先双引号包裹单个目录，再按配置文件字符串转义。
         let dir = path
@@ -76,37 +108,34 @@ impl Config {
 
     #[cfg(windows)]
     pub fn new(_run: &Path) -> Result<Self> {
-        use windows_sys::Win32::Security::Cryptography::{
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-        };
-        let mut password = [0u8; 32];
-        ensure!(
-            unsafe {
-                BCryptGenRandom(
-                    std::ptr::null_mut(),
-                    password.as_mut_ptr(),
-                    password.len() as u32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                )
-            } == 0,
-            "Windows random source unavailable"
-        );
-        let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?
-            .local_addr()?
-            .port();
-        ensure!(port >= 1024, "expected an ephemeral PostgreSQL port");
-        let mut url = Url::parse(&format!(
-            "postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable&hostaddr=127.0.0.1"
-        ))?;
-        url.set_password(Some(&hex::encode(password)))
+        use stravia_worker::crypto::{generate_transfer_token, sha256_hex};
+        // 复用直接依赖的 32 字节系统随机源，独立生成并摘要为 SQL 安全的十六进制口令。
+        let password = sha256_hex(generate_transfer_token().as_bytes());
+        let mut url = Url::parse(
+            "postgres://postgres@127.0.0.1/postgres?sslmode=disable&hostaddr=127.0.0.1",
+        )?;
+        url.set_password(Some(&password))
             .map_err(|()| anyhow::anyhow!("invalid PostgreSQL endpoint"))?;
         Ok(Self {
             endpoint: PgEndpoint(url),
-            base: format!(
-                "listen_addresses = '127.0.0.1'\nport = {port}\npassword_encryption = 'scram-sha-256'\n"
-            ),
+            base: "listen_addresses = '127.0.0.1'\npassword_encryption = 'scram-sha-256'\n".into(),
             tuning: tuning(memory_bytes()),
         })
+    }
+    #[cfg(windows)]
+    pub fn reserve_loopback(&mut self, data: &Path) -> Result<std::net::TcpListener> {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+        ensure!(port >= 1024, "expected an ephemeral PostgreSQL port");
+        self.endpoint
+            .0
+            .set_port(Some(port))
+            .map_err(|()| anyhow::anyhow!("invalid PostgreSQL port"))?;
+        super::state::atomic_write(
+            &data.join("postgresql.conf"),
+            format!("{}port = {port}\n", self.base).as_bytes(),
+        )?;
+        Ok(listener)
     }
 }
 

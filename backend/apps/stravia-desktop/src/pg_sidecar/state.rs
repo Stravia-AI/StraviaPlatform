@@ -59,7 +59,7 @@ impl Layout {
         let root = std::path::absolute(root)?;
         let run = root.join("pg-run");
         let data = root.join(RELATIVE_DATA);
-        for dir in [&run, &root.join("pg-data"), &data] {
+        for dir in [&run, &root.join("pg-data")] {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -81,13 +81,50 @@ impl Layout {
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
             }
         }
-        let lock = OpenOptions::new()
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let lock_path = run.join("supervisor.lock");
+        ensure!(
+            metadata(&lock_path)?.is_none_or(|meta| meta.is_file()),
+            "invalid PostgreSQL lock file"
+        );
+        let lock = options
             .create(true)
             .truncate(false)
             .write(true)
-            .open(run.join("supervisor.lock"))?;
+            .open(lock_path)?;
         lock.try_lock()
             .context("PostgreSQL sidecar already supervised")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        if let Some(meta) = metadata(&data)? {
+            ensure!(meta.is_dir(), "invalid sidecar directory");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        // 仅清理持锁后可确认属于初始化流程的未发布目录，不删除 18 或跟随软链。
+        for entry in fs::read_dir(root.join("pg-data"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(INIT_PREFIX))
+                    .is_some_and(|suffix| Uuid::try_parse(suffix).is_ok())
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
         Ok(Self {
             data,
             run,
@@ -97,8 +134,18 @@ impl Layout {
     }
 
     pub fn load(&self, version: String) -> Result<State> {
-        let mut state = match fs::read(&self.state) {
-            Ok(bytes) => serde_json::from_slice::<State>(&bytes)?,
+        ensure!(
+            metadata(&self.state)?.is_none_or(|meta| meta.is_file()),
+            "invalid PostgreSQL state file"
+        );
+        let mut input = OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            input.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut state = match input.read(true).open(&self.state) {
+            Ok(file) => serde_json::from_reader::<_, State>(io::BufReader::new(file))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State {
                 schema_version: 1,
                 active_major: 18,
@@ -145,6 +192,60 @@ impl Layout {
     }
 }
 
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+const INIT_PREFIX: &str = ".18.init.";
+
+impl Layout {
+    pub fn staging(&self) -> Result<tempfile::TempDir> {
+        let name = format!("{INIT_PREFIX}{}", Uuid::new_v4());
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        Ok(builder
+            .prefix(&name)
+            .rand_bytes(0)
+            .tempdir_in(self.data.parent().context("missing pg-data")?)?)
+    }
+
+    pub fn publish(&self, staging: tempfile::TempDir) -> Result<()> {
+        ensure!(
+            fs::read_to_string(staging.path().join("PG_VERSION"))?.trim() == "18"
+                && staging.path().join("global/pg_control").is_file(),
+            "incomplete PostgreSQL initialization"
+        );
+        // initdb 默认同步文件和子目录；再同步目录本身及原子发布后的父目录。
+        #[cfg(unix)]
+        File::open(staging.path())?.sync_all()?;
+        fs::rename(staging.path(), &self.data)?;
+        drop(staging.keep());
+        #[cfg(unix)]
+        File::open(self.data.parent().context("missing pg-data")?)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_rename_removes_temporary_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let target = dir.path().join("occupied");
+    fs::create_dir(&target)?;
+    let error = atomic_write(&target, b"state").expect_err("rename over directory");
+    assert!(error.downcast_ref::<io::Error>().is_some());
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
 pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing sidecar directory")?;
     let tmp = parent.join(format!(".tmp.{}", Uuid::new_v4()));
@@ -155,10 +256,18 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.create_new(true).write(true).open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, path)?;
+    let result = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            tracing::warn!(%cleanup, "could not remove temporary PostgreSQL file");
+        }
+        return Err(error.into());
+    }
     #[cfg(unix)]
     File::open(parent)?.sync_all()?;
     Ok(())

@@ -431,23 +431,65 @@ async fn download_verified_update(
 
 #[cfg(all(windows, not(feature = "desktop-e2e")))]
 enum SidecarPause {
-    WorkerOnly {
-        _worker: crate::worker_sidecar::supervisor::UpdatePause,
-    },
-    WithPostgres(crate::pg_sidecar::PgUpdatePause<crate::worker_sidecar::supervisor::UpdatePause>),
+    WorkerOnly(crate::worker_sidecar::supervisor::UpdatePause),
+    WithPostgres(crate::pg_sidecar::PgUpdatePause),
 }
 
 #[cfg(all(windows, not(feature = "desktop-e2e")))]
-async fn pause_sidecar_for_update(app: &AppHandle) -> Result<SidecarPause, String> {
+impl SidecarPause {
+    async fn finish(self, result: Result<(), String>) -> Result<(), String> {
+        let Err(install) = result else {
+            match self {
+                Self::WorkerOnly(worker) => worker.commit(),
+                Self::WithPostgres(guard) => guard.commit(),
+            }
+            return Ok(());
+        };
+        let rollback = match self {
+            Self::WorkerOnly(worker) => worker.rollback().await,
+            Self::WithPostgres(guard) => guard.rollback().await,
+        };
+        match rollback {
+            Ok(()) => Err(install),
+            Err(error) => Err(format!(
+                "{install}; sidecar recovery failed: {error:#}. Restart Desktop."
+            )),
+        }
+    }
+}
+
+#[cfg(all(windows, not(feature = "desktop-e2e")))]
+async fn pause_sidecar_for_update(
+    app: &AppHandle,
+    gateway: &Gateway,
+) -> Result<SidecarPause, String> {
+    let pg = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>();
+    // PR-4.2 切流门禁（ADR-0123）：届时必须在 Worker 与 PG 之间排空 HTTP/Gateway，
+    // 失败时以新端点和口令重建 Gateway 后再恢复 Worker。当前不允许带旧连接池原地更新。
+    if pg.is_some()
+        && !matches!(
+            gateway
+                .storage()
+                .bootstrap()
+                .health()
+                .await
+                .map(|health| health.backend),
+            Ok(stravia_core::storage::traits::StorageBackend::Sqlite)
+        )
+    {
+        return Err(
+            "Close Desktop and run the installer to update this database-backed instance.".into(),
+        );
+    }
     let worker = app
         .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
         .pause_for_update()
         .await
         .map_err(|error| error.to_string())?;
-    let Some(pg) = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>() else {
-        return Ok(SidecarPause::WorkerOnly { _worker: worker });
+    let Some(pg) = pg else {
+        return Ok(SidecarPause::WorkerOnly(worker));
     };
-    pg.pause_with_worker(worker)
+    pg.pause_with_worker(Some(Box::new(worker)))
         .await
         .map(SidecarPause::WithPostgres)
         .map_err(|error| error.to_string())
@@ -471,29 +513,32 @@ pub async fn install_product_update(
         DownloadedUpdate::Verified { update, bytes } => {
             let install_update = (*update).clone();
             #[cfg(windows)]
-            let pause = pause_sidecar_for_update(&app).await;
+            let pause = pause_sidecar_for_update(&app, &gateway).await;
+            #[cfg(not(windows))]
+            let pause = Ok::<(), String>(());
             match tokio::task::spawn_blocking(move || {
-                // 安装器启动失败时恢复监督器，不能在 UAC 确认前永久关闭它。
-                #[cfg(windows)]
-                let pause = match pause {
-                    Ok(guard) => guard,
-                    Err(error) => return (bytes, Err(error)),
-                };
-                let result = install_update
-                    .restart_after_install(true)
-                    .install(&bytes)
-                    .map_err(|error| error.to_string());
-                #[cfg(windows)]
-                if result.is_ok()
-                    && let SidecarPause::WithPostgres(guard) = pause
-                {
-                    guard.commit();
-                }
+                // 安装期间即使命令被取消，守卫也要留在安装线程直到安装器返回。
+                let result = pause.map(|guard| {
+                    let result = install_update
+                        .restart_after_install(true)
+                        .install(&bytes)
+                        .map_err(|error| error.to_string());
+                    (guard, result)
+                });
                 (bytes, result)
             })
             .await
             {
-                Ok((bytes, result)) => (Some(DownloadedUpdate::Verified { update, bytes }), result),
+                Ok((bytes, outcome)) => {
+                    let result = match outcome {
+                        Err(error) => Err(error),
+                        #[cfg(windows)]
+                        Ok((guard, result)) => guard.finish(result).await,
+                        #[cfg(not(windows))]
+                        Ok(((), result)) => result,
+                    };
+                    (Some(DownloadedUpdate::Verified { update, bytes }), result)
+                }
                 Err(error) => (
                     None,
                     Err(format!("Desktop update install task failed: {error}")),

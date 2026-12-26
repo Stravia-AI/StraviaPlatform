@@ -8,7 +8,7 @@ use std::{
     process::Command,
     sync::Arc,
 };
-use stravia_desktop_lib::pg_sidecar::{PgSidecarSupervisor, SocketPathTooLong};
+use stravia_desktop_lib::pg_sidecar::{PgSidecarSupervisor, ShutdownOutcome, SocketPathTooLong};
 
 fn bin() -> PathBuf {
     std::env::var_os("STRAVIA_TEST_PG_BIN")
@@ -18,6 +18,10 @@ fn bin() -> PathBuf {
 
 fn query(root: &Path, sql: &str) -> Result<String> {
     let output = Command::new(bin().join("psql"))
+        .env_remove("PGUSER")
+        .env_remove("PGHOSTADDR")
+        .env_remove("PGPASSWORD")
+        .env_remove("PGPASSFILE")
         .args(["-XAtw", "-h"])
         .arg(root.join("pg-run"))
         .args(["-p", "5432", "-d", "postgres", "-c", sql])
@@ -80,14 +84,14 @@ async fn cold_start_and_fast_shutdown() -> Result<()> {
     assert!(meta["migration_from_sqlite"].is_null());
     let pid = meta["last_pid"].as_i64().expect("pid") as i32;
     assert!(pid > 1);
-    let endpoint = pg.socket_or_dsn().await.expect("running");
+    let endpoint = pg.try_socket_or_dsn().expect("running");
     assert_eq!(format!("{endpoint:?}"), "PgEndpoint([redacted])");
-    pg.shutdown().await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert!(!root.join("pg-run/.s.PGSQL.5432").exists());
     let stopped = state(&root)?;
     assert!(stopped["last_clean_shutdown_at"].is_string());
-    pg.shutdown().await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::AlreadyStopped);
     assert_eq!(state(&root)?, stopped);
     Ok(())
 }
@@ -181,10 +185,12 @@ async fn update_rollback_restarts_but_commit_keeps_postgres_stopped() -> Result<
     let socket = root.join("pg-run/.s.PGSQL.5432");
     let pause = pg.pause_for_update().await?;
     assert!(!socket.exists());
-    assert!(pg.socket_or_dsn().await.is_none());
-    drop(pause);
+    assert!(pg.try_socket_or_dsn().is_none());
+    pause.rollback().await?;
+    assert_eq!(query(root, "SELECT 1")?, "1");
+    drop(pg.pause_for_update().await?);
     tokio::time::timeout(Duration::from_secs(20), async {
-        while pg.socket_or_dsn().await.is_none() {
+        while pg.try_socket_or_dsn().is_none() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -192,7 +198,203 @@ async fn update_rollback_restarts_but_commit_keeps_postgres_stopped() -> Result<
     assert_eq!(query(root, "SELECT 1")?, "1");
     pg.pause_for_update().await?.commit();
     assert!(!socket.exists());
-    assert!(pg.socket_or_dsn().await.is_none());
+    assert!(pg.try_socket_or_dsn().is_none());
+    pg.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn special_characters_are_one_socket_directory_and_lock_excludes_second_supervisor()
+-> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("本地 数据'\\\",+#");
+    let pg = PgSidecarSupervisor::new(&root, bin());
+    pg.start().await?;
+    // libpq -h 把逗号当作多主机分隔符；以产品使用的 SQLx DSN 做独立探活。
+    let endpoint = pg.try_socket_or_dsn().expect("ready");
+    let adapter = stravia_core::storage::postgres::PostgresAdapter::connect(
+        stravia_core::storage::sql::config::SqlBackendConfig::with_url(endpoint.expose_dsn()),
+    )
+    .await?;
+    adapter.ping().await?;
+    adapter.pool().close().await;
+    assert!(root.join("pg-run/.s.PGSQL.5432").exists());
+    for path in ["pg-run/supervisor.lock", "pg-state.json"] {
+        assert_eq!(
+            fs::metadata(root.join(path))?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let second = PgSidecarSupervisor::new(&root, bin());
+    let error = second.start().await.expect_err("exclusive lock");
+    assert!(error.to_string().contains("already supervised"));
+    pg.shutdown().await?;
+    second.start().await?;
+    second.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn refuses_symlinks_in_layout_and_state() -> Result<()> {
+    for path in [
+        "pg-run",
+        "pg-data",
+        "pg-data/18",
+        "pg-state.json",
+        "pg-run/supervisor.lock",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root");
+        let target = temp.path().join("external");
+        let link = root.join(path);
+        fs::create_dir_all(link.parent().expect("parent"))?;
+        fs::create_dir(&target)?;
+        std::os::unix::fs::symlink(&target, &link)?;
+        let error = PgSidecarSupervisor::new(&root, bin())
+            .start()
+            .await
+            .expect_err("symlink");
+        assert!(error.to_string().contains("invalid"), "{path}: {error}");
+        assert_eq!(fs::read_dir(target)?.count(), 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn socket_path_includes_filename_and_terminator() -> Result<()> {
+    let limit = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let temp = tempfile::tempdir_in("/tmp")?;
+    for length in [limit - 1, limit] {
+        let overhead = temp.path().join("x/pg-run/.s.PGSQL.5432").as_os_str().len() - 1;
+        let root = temp.path().join("s".repeat(length - overhead));
+        let pg = PgSidecarSupervisor::new(&root, bin());
+        if length == limit {
+            let err = pg.start().await.expect_err("no space for NUL");
+            let detail = err
+                .downcast_ref::<SocketPathTooLong>()
+                .expect("typed error");
+            assert_eq!((detail.bytes, detail.limit), (limit, limit));
+        } else {
+            pg.start().await?;
+            assert_eq!(query(&root, "SELECT 1")?, "1");
+            pg.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn immediate_shutdown_releases_handles_without_marking_clean() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let tools = temp.path().join("bin");
+    fs::create_dir(&tools)?;
+    // 转发给原绝对路径；initdb 通过 argv[0] 定位同安装树的 share/postgresql。
+    for name in ["initdb", "postgres", "pg_ctl"] {
+        let tool = tools.join(name);
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+if [ "$1" = stop ] && [ "$5" = fast ]; then exit 1; fi
+exec "$STRAVIA_TEST_PG_BIN/${0##*/}" "$@"
+"#,
+        )?;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    }
+    let root = temp.path().join("cluster");
+    let pg = Arc::new(PgSidecarSupervisor::new(&root, tools));
+    pg.start().await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Immediate);
+    assert!(state(&root)?["last_clean_shutdown_at"].is_null());
+    pg.start().await?;
+    pg.pause_for_update().await?.commit();
+    assert!(state(&root)?["last_clean_shutdown_at"].is_null());
+    assert!(!root.join("pg-run/.s.PGSQL.5432").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn failed_init_never_publishes_partial_cluster() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("root");
+    let tools = temp.path().join("bin");
+    fs::create_dir(&tools)?;
+    for name in ["postgres", "pg_ctl", "real-initdb"] {
+        symlink(
+            bin().join(name.trim_start_matches("real-")),
+            tools.join(name),
+        )?;
+    }
+    let fake = tools.join("initdb");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$1" = --version ]; then exec "${0%/*}/real-initdb" --version; fi
+[ "$4" = -D ] || exit 2
+printf '18\n' > "$5/PG_VERSION"
+exit 1
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let err = PgSidecarSupervisor::new(&root, tools)
+        .start()
+        .await
+        .expect_err("injected initdb failure");
+    assert!(err.to_string().contains("initdb failed"), "{err}");
+    assert_eq!(fs::read_dir(root.join("pg-data"))?.count(), 0);
+    let pg = PgSidecarSupervisor::new(&root, bin());
+    pg.start().await?;
+    pg.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn interrupted_init_is_cleaned_before_first_publish() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let partial = root.join(format!("pg-data/.18.init.{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(partial.join("base"))?;
+    fs::write(partial.join("PG_VERSION"), "18\n")?;
+    fs::write(partial.join("postgresql.conf"), "")?;
+    let pg = PgSidecarSupervisor::new(root, bin());
+    pg.start().await?;
+    pg.shutdown().await?;
+    assert!(!partial.exists());
+    assert!(root.join("pg-data/18/global/pg_control").is_file());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn host_pg_environment_cannot_override_peer_identity() -> Result<()> {
+    if std::env::var_os("STRAVIA_PG_ENV_CHILD").is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "host_pg_environment_cannot_override_peer_identity",
+            ])
+            .env("STRAVIA_PG_ENV_CHILD", "1")
+            .env("PGUSER", "other_sidecar_user")
+            .env("PGDATABASE", "other_sidecar_database")
+            .env("PGHOST", "/nonexistent")
+            .env("PGPORT", "1")
+            .env("PGPASSFILE", "/nonexistent")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let pg = PgSidecarSupervisor::new(temp.path(), bin());
+    pg.start().await?;
+    pg.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(5), pg.start()).await??;
     pg.shutdown().await?;
     Ok(())
 }

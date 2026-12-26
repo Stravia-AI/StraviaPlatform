@@ -177,6 +177,14 @@ impl ManagedProcessTree {
         stdin.flush().await
     }
 
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub(crate) fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
     pub(crate) fn close_stdin(&mut self) {
         let _ = self.stdin.take();
     }
