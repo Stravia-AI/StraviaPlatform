@@ -710,6 +710,7 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
                 },
                 &entry.args,
                 leaf,
+                std::io::stdout(),
             )
             .await;
     }

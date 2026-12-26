@@ -189,14 +189,7 @@ pub(super) fn failure(e: anyhow::Error) -> axum::response::Response {
 }
 fn safe_url(value: &mut Value) {
     if let Value::String(text) = value {
-        // 保留无路径的原始地址；URL 序列化自动补的 / 不是用户输入。
-        let bare_origin = text
-            .split_once("://")
-            .is_some_and(|(_, rest)| !rest.contains('/'));
         web_output::project_url(text);
-        if bare_origin && text.ends_with('/') {
-            text.pop();
-        }
     }
 }
 async fn snapshot(gw: &Gateway, key: &str) -> anyhow::Result<SettingSnapshot> {
@@ -209,7 +202,7 @@ async fn snapshot(gw: &Gateway, key: &str) -> anyhow::Result<SettingSnapshot> {
                 serde_json::from_str(raw.as_deref().unwrap_or_default())?;
             let mut proxies = vec![];
             for entry in config.proxies {
-                let original = url::Url::parse(&entry.url)?;
+                let original = url::Url::parse(entry.url.trim())?;
                 let has_credentials =
                     !original.username().is_empty() || original.password().is_some();
                 let url = web_output::public_url(&entry.url)

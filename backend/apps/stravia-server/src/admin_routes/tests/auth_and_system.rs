@@ -714,6 +714,46 @@ async fn performance_export_requires_admin_and_clears_session_after_debug_is_dis
 }
 
 #[tokio::test]
+async fn update_http_projects_cached_urls_and_preserves_markdown() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gateway = memory_gateway(dir.path()).await?;
+    let app = create_unprotected_router(gateway.clone());
+    // 无候选时 notes 返回空列表，不依赖更新源或调试构建中禁用的公网检查。
+    let notes = app
+        .clone()
+        .oneshot(Request::get("/api/v1/updates/notes").body(Body::empty())?)
+        .await?;
+    assert_eq!(notes.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(notes.into_body(), usize::MAX).await?)?;
+    assert_eq!(body["data"]["entries"], serde_json::json!([]));
+    let markdown = "Support Bearer token forwarding. See https://docs.example.test/guide#usage";
+    let state = serde_json::json!({"available_update":{
+        "version":"999.0.0", "published_at":"2025-01-01T00:00:00Z", "notes":markdown,
+        "release_url":"https://test:placeholder@updates.example.test//release?sig=placeholder#private", "manifest_url":"", "download_available":false,"download_error":"placeholder"
+    }});
+    gateway
+        .storage
+        .settings()
+        .set("product_update_state", &state.to_string())
+        .await?;
+    let response = app
+        .oneshot(Request::get("/api/v1/updates").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+    let offer = &body["data"]["available_update"];
+    assert_eq!(
+        offer["release_url"],
+        "https://updates.example.test//release"
+    );
+    assert_eq!(offer["download_error"], "Download unavailable.");
+    assert_eq!(offer["notes"], markdown);
+    Ok(())
+}
+
+#[tokio::test]
 async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow::Result<()> {
     let data_dir = tempfile::tempdir()?;
     let gateway = memory_gateway(data_dir.path()).await?;

@@ -251,7 +251,7 @@ async fn audio_prompt_survives_save_reload_and_resubmit() -> anyhow::Result<()> 
         })
         .await?,
     );
-    let prompt = "Use basic punctuation, retain key details and ignore error chimes. See https://docs.example.test/terms";
+    let prompt = "Key: transcribe verbatim and preserve technical details. See https://docs.example.test/terms#audio";
     let mut draft = serde_json::json!({"enabled":false,"default_prompt":prompt});
     for language in ["en", "zh"] {
         let read = app
@@ -296,9 +296,12 @@ async fn public_proxy_can_round_trip_with_credentials() -> anyhow::Result<()> {
     );
     let mut revision = 0;
     // Core 禁止代理路径；双斜杠仅在公开 URL 投影边界测试。
-    let public = "http://127.0.0.1:8888/";
+    let public = "http://sk-test-proxy1.internal:8888/";
     for (url, keep) in [
-        ("http://test:placeholder@127.0.0.1:8888", false),
+        (
+            "http://test:placeholder@sk-test-proxy1.internal:8888",
+            false,
+        ),
         (public, true),
     ] {
         let body = serde_json::json!({"revision":revision,"setting":{"key":"outbound_proxy","value":{"proxies":[{"id":"p1","name":"Edge","url":url,"keep_credentials":keep}]}}});

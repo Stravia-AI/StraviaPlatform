@@ -147,7 +147,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
                 if v.is_null() {
                     continue;
                 }
-                match key.as_str() {
+                match key.to_ascii_lowercase().as_str() {
                     "source_id" | "vendor_id" if v.is_string() => {
                         if !v.as_str().is_some_and(valid_id) {
                             *v = Value::String("[redacted]".into());
@@ -160,20 +160,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
                             .unwrap_or("install_failed");
                         *v = serde_json::json!({"code":code,"message":"Plugin operation failed."});
                     }
-                    "error" | "authorization" | "password" | "api_key" | "token"
-                    | "access_token" | "refresh_token" | "secret" | "credential"
-                    | "credentials" => *v = Value::String("[redacted]".into()),
-                    _ if credential_text::secret_name(key)
-                        || matches!(
-                            key.as_str(),
-                            "key"
-                                | "headers"
-                                | "callback_url"
-                                | "authorization_code"
-                                | "vendor_options"
-                                | "proxy_url"
-                        ) =>
-                    {
+                    _ if credential_text::protected_field(key) => {
                         *v = Value::String("[redacted]".into())
                     }
                     _ => scrub(v, redact_url),

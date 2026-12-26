@@ -160,14 +160,80 @@ pub(super) fn secret_name(name: &str) -> bool {
     .any(|suffix| reversed.clone().take(suffix.len()).eq(suffix.bytes().rev()))
 }
 
-// 对不透明的签名、片段和无名查询保守处理；命名参数先按 URL 规则解码。
-pub(super) fn sensitive_query(query: &str) -> bool {
-    query.contains('#')
+/// 非词边界后的协议相对链接；组合标记只能延续已有的词。只扫描一次，避免对密集的 // 反复搜索后缀。
+pub(super) fn relative_url(segment: &str) -> bool {
+    let mut previous_word = false;
+    for (i, ch) in segment.char_indices() {
+        if !previous_word && ch == '/' && segment[i + 1..].starts_with('/') {
+            return segment[i + 2..].contains(['?', '@', ':', '.', '#']);
+        }
+        // U+0345 同时也是 Alphabetic，必须先判断延续标记。
+        if !ch.is_ascii() && ch.escape_debug().next() == Some('\\') {
+            previous_word &= ch.is_alphabetic()
+                || matches!(ch,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}');
+        } else {
+            previous_word = ch.is_alphanumeric();
+        }
+    }
+    false
+}
+
+pub(super) fn protected_field(name: &str) -> bool {
+    secret_name(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "key"
+                | "headers"
+                | "callback_url"
+                | "authorization_code"
+                | "vendor_options"
+                | "proxy_url"
+                | "error"
+                | "error_message"
+                | "details"
+        )
+}
+
+pub(super) fn compound_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    secret_name(label)
+        && (label.contains(['-', '_', '.'])
+            || lower.ends_with("key")
+            || (lower != "token" && lower.ends_with("token")))
+}
+
+// 不递归解析不可信重定向。只允许一层 URL 解码后的简单标量，混合分隔符、嵌套链接和二次编码全部拒绝。
+pub(super) fn sensitive_query(query: &str, masked: Option<fn(&str) -> bool>) -> bool {
+    fn scalar(s: &str, limit: usize) -> bool {
+        !s.is_empty()
+            && s.len() <= limit
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    }
+    query.is_empty()
+        || query.contains([';', '?', '#', '\\'])
         || url::form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
-            value.is_empty()
-                || secret_name(&key)
+            if !scalar(&key, 48) || contains_credential(&key) {
+                return true;
+            }
+            let name = key.to_ascii_lowercase().replace('-', "_");
+            if matches!(
+                name.as_str(),
+                "code"
+                    | "code_verifier"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "client_secret"
+            ) && masked.is_some_and(|valid| valid(&value))
+            {
+                return false;
+            }
+            !scalar(&value, if masked.is_some() { 20 } else { 48 })
+                || contains_credential(&value)
+                || secret_name(&name)
                 || matches!(
-                    key.to_ascii_lowercase().as_str(),
+                    name.as_str(),
                     "key"
                         | "sig"
                         | "auth"
@@ -178,8 +244,12 @@ pub(super) fn sensitive_query(query: &str) -> bool {
                         | "pwd"
                         | "pass"
                         | "sas"
+                        | "sid"
+                        | "session_id"
+                        | "auth_code"
+                        | "oauth_code"
+                        | "hmac"
                 )
-                || contains_credential(&value)
         })
 }
 
@@ -213,17 +283,72 @@ fn assignment_key(key: &str) -> bool {
 
 /// 自由文本保留链接、邮箱和普通术语，只检查凭据格式、赋值和链接中的敏感部分。
 pub(super) fn sensitive(text: &str) -> bool {
-    if contains_credential(text) {
+    sensitive_inner(text, false)
+}
+
+/// 仅用于公开展示文字。对象键、预览、外部诊断仍使用严格判定。
+pub(super) fn public_text(text: &str) -> bool {
+    sensitive_inner(text, true)
+}
+
+fn bearer_term(text: &str) -> bool {
+    // 只识别明确的术语搭配，不按长度豁免任意短令牌。
+    let Some(rest) = text
+        .get(6..)
+        .filter(|_| text.as_bytes()[..6].eq_ignore_ascii_case(b"bearer"))
+    else {
+        return false;
+    };
+    let mut words = rest.split_ascii_whitespace();
+    let Some(term) = words.next() else {
+        return false;
+    };
+    // 协议说明通常是认证术语加普通名词；拒绝符号、数字、长串和孤立未知词。
+    match term {
+        "Search" | "authentication" => words.next().is_none(),
+        "auth" | "token" => words.next().is_some_and(|noun| {
+            let word = noun.trim_end_matches(['.', ',', ':']);
+            (3..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+        }),
+        _ => false,
+    }
+}
+
+fn prose_label(key: &str, suffix: &str) -> bool {
+    if !(key.eq_ignore_ascii_case("key") || key.eq_ignore_ascii_case("auth"))
+        || !suffix.starts_with(": ")
+    {
+        return false;
+    }
+    let mut words = suffix[2..].split_ascii_whitespace();
+    (0..2).all(|_| {
+        words.next().is_some_and(|word| {
+            (2..=14).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+        })
+    })
+}
+
+fn sensitive_inner(text: &str, public: bool) -> bool {
+    if super::worker_redaction::contains_hf_token(text)
+        || text.char_indices().any(|(i, _)| {
+            credential_at(text.as_bytes(), i, true) && !(public && bearer_term(&text[i..]))
+        })
+    {
         return true;
     }
     for (i, _) in text.match_indices([':', '=']) {
-        let prefix =
-            text[..i].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'));
+        let prefix = text[..i]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
         let key = prefix
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.'))
             .next()
             .unwrap_or_default();
-        if assignment_key(key) {
+        if assignment_key(key)
+            && !(public
+                && text[..i].ends_with(key)
+                && prefix.len() == key.len()
+                && prose_label(key, &text[i..]))
+        {
             return true;
         }
     }
@@ -236,16 +361,24 @@ pub(super) fn sensitive(text: &str) -> bool {
         }
         if let Some((path, query)) = part.split_once('?')
             && (path.contains(['/', '\\']) || query.contains('='))
-            && sensitive_query(query)
+            && sensitive_query(query, None)
         {
             return true;
         }
         part.split_once('#').is_some_and(|(path, fragment)| {
-            (path.contains(":/")
+            if let Some((_, rest)) = path.split_once("://")
+                && (path.contains("https://") || path.contains("http://"))
+            {
+                // 公共文档短锚点；不豁免赋值、协议相对链接或不透明长片段。
+                let anchor = fragment.trim_end_matches([')', ']', '.']);
+                return relative_url(rest)
+                    || anchor.len() > 20
+                    || !anchor.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+            }
+            path.contains(":/")
                 || path.contains(":\\")
-                || path.starts_with("//")
-                || fragment.contains('='))
-                && sensitive_query(fragment)
+                || relative_url(part)
+                || fragment.contains('=')
         })
     })
 }

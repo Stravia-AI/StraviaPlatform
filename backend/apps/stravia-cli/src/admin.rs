@@ -335,6 +335,7 @@ impl Operation {
         ctx: Context<'_>,
         args: &[Parameter],
         matches: &ArgMatches,
+        mut stdout: impl Write,
     ) -> Result<()> {
         let dry = matches.get_flag("dry-run");
         let yes = matches.get_flag("yes");
@@ -947,7 +948,7 @@ impl Operation {
             return print_json(&output);
         }
         writeln!(
-            io::stdout(),
+            stdout,
             "Instance: {}\nScope: {}\n{:#}",
             ctx.credentials.instance.escape_debug(),
             scope.escape_debug(),
@@ -1633,11 +1634,11 @@ fn system_receipt(
                 }
             }
             Value::Array(items) => items.iter_mut().for_each(project),
+            Value::String(_) => web_output::scrub_public(value),
             _ => {}
         }
     }
     project(&mut data);
-    web_output::scrub_public(&mut data);
     if let Some(key) = setting_key {
         data["setting"]["key"] = key;
     }
@@ -1727,24 +1728,7 @@ fn redact_worker_data(data: &mut Value) {
                 *text = "[redacted]".into();
             }
         },
-        |key| {
-            sensitive_key(key)
-                || credential_text::secret_name(key)
-                || matches!(
-                    key,
-                    "key"
-                        | "headers"
-                        | "adapter_credentials"
-                        | "callback_url"
-                        | "authorization_code"
-                        | "vendor_options"
-                        | "proxy_url"
-                )
-                || key.to_ascii_lowercase().ends_with("api_key")
-                || key.ends_with("_token")
-                || key == "error_message"
-                || key == "details"
-        },
+        |key| sensitive_key(key) || credential_text::protected_field(key),
     );
 }
 
@@ -1754,6 +1738,7 @@ fn redact_metadata(data: &mut Value, scrub: fn(&mut String), secret: fn(&str) ->
             .iter_mut()
             .for_each(|v| redact_metadata(v, scrub, secret)),
         Value::Object(fields) => {
+            fields.retain(|key, _| !credential_text::sensitive(key));
             for (key, value) in fields {
                 if value.is_null() {
                     continue;
@@ -3149,6 +3134,103 @@ fn redact_fields(value: &mut Value, worker: bool, preview: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn operation_projects_each_domain_once_and_checks_field_names() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let instance = format!("http://{}", listener.local_addr().unwrap());
+        // Api::new 安装进程级 TLS provider，编码约定与真实回环请求共用一个客户端。
+        let api = Api::new(&instance).unwrap();
+        assert_target_includes_encoded_model_query(&api);
+        let credentials = Credentials {
+            instance,
+            access_token: "placeholder".into(),
+            refresh_token: String::new(),
+            device_id: String::new(),
+        };
+        let router = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            use axum::response::IntoResponse;
+            let mut data = json!({
+                "name":"Basic Models", "Headers":{"X-Custom":"PLACEHOLDER"},
+                "Authorization_Code":"PLACEHOLDER", "Callback_Url":"PLACEHOLDER",
+                "Vendor_Options":"PLACEHOLDER", "Proxy_Url":"PLACEHOLDER", "KEY":"PLACEHOLDER",
+                "Details":"PLACEHOLDER", "Error_Message":"PLACEHOLDER",
+                "hf_mirrors":["https://mirror.example.test"]
+            });
+            if uri.path() == "/api/v1/platform-llm" {
+                data["revision"] = json!(1);
+                data["status"] = json!("unset");
+                data["route_id"] = Value::Null;
+                data["route"] = Value::Null;
+                data["eligible_routes"] = json!([]);
+            } else {
+                data["sk-test-PLACEHOLDER123"] = json!(true);
+                data["secret=PLACEHOLDER"] = json!(true);
+            }
+            if uri.path() == "/api/v1/workers/events" {
+                return (
+                    [("content-type", "text/event-stream")],
+                    format!("event: component_job\ndata: {data}\n\n"),
+                )
+                    .into_response();
+            }
+            axum::Json(json!({"data":data})).into_response()
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for route in [
+            "vendor-plugins",
+            "web-providers",
+            "platform-llm",
+            "workers/events",
+        ] {
+            let op = Operation {
+                method: Method::GET,
+                route: route.into(),
+                observation: false,
+                diagnostic: false,
+                system: false,
+                scope: Scope::Global,
+                guard: Guard::Direct,
+                secret: false,
+                write: false,
+            };
+            let args = if route == "workers/events" {
+                vec!["test", "--wait"]
+            } else {
+                vec!["test"]
+            };
+            let matches = op.decorate(Command::new("test")).get_matches_from(args);
+            let mut out = Vec::new();
+            op.execute(
+                Context {
+                    api: &api,
+                    credentials: &credentials,
+                    project: None,
+                    json: false,
+                    global: false,
+                    read_only: true,
+                },
+                &[],
+                &matches,
+                &mut out,
+            )
+            .await
+            .unwrap();
+            let output = String::from_utf8(out).unwrap();
+            assert!(output.contains("Basic Models"), "{route}");
+            assert!(!output.contains("PLACEHOLDER"), "{route}");
+            assert!(
+                output.contains(if route == "web-providers" {
+                    "//[redacted]"
+                } else {
+                    "https://mirror.example.test"
+                }),
+                "{route}"
+            );
+        }
+        server.abort();
+    }
     #[test]
     fn public_cli_worker_list_preserves_nested_metadata() {
         let mut value = json!([{"nested":{"credentials":[{"key_id":"id","secret":"fixture"}],"hf_mirrors":["https://mirror.example.test", "https://mirror.example.test?token=fixture"]}}]);
@@ -3217,6 +3299,19 @@ mod tests {
             None,
         )
         .unwrap();
+        for origin in [
+            "https://app.example.test",
+            "http://sk-test-proxy1.internal:8080/",
+        ] {
+            let receipt = system_receipt(
+                json!({"data":{"source":"system","detected_url":origin}}),
+                false,
+                "settings/outbound-proxy/system",
+                None,
+            )
+            .unwrap();
+            assert_eq!(receipt["detected_url"], origin);
+        }
         assert_eq!(data["detected_url"], public);
         let data = system_receipt(json!({"data":{"revision":1,"current_version":"1","channel":"release","check_status":"available","last_success_at":null,"last_failure":null,"skipped":false,"download_supported":false,"available_update":{"version":"2","release_url":url,"manifest_url":url,"notes":notes,"download_error":"Download unavailable."}}}),false,"updates",None).unwrap();
         let offer = &data["available_update"];
@@ -4480,9 +4575,7 @@ data: {"code":"artifact_corrupt","message":"private"}
         }
     }
 
-    #[test]
-    fn target_includes_encoded_model_query() {
-        let api = Api::new("http://localhost").unwrap();
+    fn assert_target_includes_encoded_model_query(api: &Api) {
         let (request, url) = api
             .admin_request(
                 Method::GET,

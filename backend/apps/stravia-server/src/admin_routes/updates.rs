@@ -151,18 +151,7 @@ async fn get_update_notes(
         .get_update_release_notes(query.version.as_deref())
         .await
     {
-        Ok(notes) => {
-            let mut data = json!(notes);
-            if let Some(entries) = data["entries"].as_array_mut() {
-                for entry in entries {
-                    if let Some(serde_json::Value::String(url)) = entry.get_mut("release_url") {
-                        web_output::project_url(url);
-                    }
-                }
-            }
-            web_output::scrub_public(&mut data);
-            Json(json!({"data":data})).into_response()
-        }
+        Ok(notes) => notes_response(notes),
         Err(error) => {
             let status = match error.code {
                 "UPDATE_VERSION_INVALID" => StatusCode::BAD_REQUEST,
@@ -182,6 +171,36 @@ async fn get_update_notes(
                 .into_response()
         }
     }
+}
+
+fn notes_response(
+    mut notes: stravia_admin::updates::UpdateReleaseNotes,
+) -> axum::response::Response {
+    for entry in &mut notes.entries {
+        web_output::project_url(&mut entry.release_url);
+    }
+    media_response(notes)
+}
+
+#[tokio::test]
+async fn cached_notes_preserve_localized_text_but_hide_signed_links() {
+    let markdown = "Support Bearer token forwarding. See https://docs.example.test/guide#usage";
+    let notes = serde_json::from_value(json!({
+        "current_version":"1.0.0", "target_version":"2.0.0", "channel":"release",
+        "entries":[{"tag_name":"v2.0.0", "version":"2.0.0", "prerelease":false,
+            "published_at":"2025-01-01T00:00:00Z", "format":"markdown", "default_locale":"en",
+            "release_url":"https://updates.example.test/v2?sig=placeholder",
+            "locales":{"en":markdown,"zh-CN":"https://example.test/?next=%3Fcode%3Dplaceholder"}}]
+    }))
+    .unwrap();
+    let bytes = axum::body::to_bytes(notes_response(notes).into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let entry = &result["data"]["entries"][0];
+    assert_eq!(entry["release_url"], "https://updates.example.test/v2");
+    assert_eq!(entry["locales"]["en"], markdown);
+    assert_eq!(entry["locales"]["zh-CN"], "[redacted]");
 }
 
 #[derive(Deserialize, ToSchema)]

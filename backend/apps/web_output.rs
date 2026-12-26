@@ -9,27 +9,8 @@ fn valid_scheme(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-// 首个独立 // 之后的整段包含所有后续候选，标点和路径中的 // 都不是终点。
-fn relative_url(segment: &str) -> bool {
-    let mut previous_word = false;
-    for (i, ch) in segment.char_indices() {
-        if !previous_word && ch == '/' && segment[i + 1..].starts_with('/') {
-            return segment[i + 2..].contains(['?', '@', ':', '.', '#']);
-        }
-        // escape_debug 单字符会转义 Grapheme_Extend；U+0345 同时也是 Alphabetic，
-        // 必须先判断延续标记，不能让孤立标记充当基字符。
-        if !ch.is_ascii() && ch.escape_debug().next() == Some('\\') {
-            previous_word &= ch.is_alphabetic()
-                || matches!(ch,'\u{0300}'..='\u{036f}'|'\u{1ab0}'..='\u{1aff}'|'\u{1dc0}'..='\u{1dff}'|'\u{20d0}'..='\u{20ff}'|'\u{fe20}'..='\u{fe2f}');
-        } else {
-            previous_word = ch.is_alphanumeric();
-        }
-    }
-    false
-}
-
 fn inline_url(raw: &str) -> bool {
-    raw.split_whitespace().any(relative_url)
+    raw.split_whitespace().any(credential_text::relative_url)
         || raw.match_indices(':').any(|(i, _)| {
             raw[i + 1..].starts_with(['/', '\\'])
                 && valid_scheme(
@@ -67,6 +48,7 @@ pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
 
 /// 仅用于单个公开地址，不把说明文本的内联链接边界套到 URL 路径上。
 pub(super) fn public_url(raw: &str) -> Option<url::Url> {
+    let raw = raw.trim();
     let mut url = url::Url::parse(raw).ok()?;
     if !url.has_host() || raw.contains(char::is_whitespace) {
         return None;
@@ -75,12 +57,23 @@ pub(super) fn public_url(raw: &str) -> Option<url::Url> {
     let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
-    (!credential_text::contains_credential(url.as_str())).then_some(url)
+    (!credential_text::contains_credential(url.path())).then_some(url)
 }
 
 pub(super) fn project_url(text: &mut String) {
     if !text.is_empty() {
+        // 裸 origin 不补斜杠，显式路径（包括根路径）原样保留。
+        let bare = text.trim().split_once("://").is_some_and(|(_, rest)| {
+            !rest
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .contains('/')
+        });
         *text = public_url(text).map_or_else(|| "[redacted]".into(), Into::into);
+        if bare && text.ends_with('/') {
+            text.pop();
+        }
     }
 }
 
@@ -91,7 +84,7 @@ pub(super) fn sensitive_key(key: &str) -> bool {
         .rev()
         .filter(u8::is_ascii_alphanumeric)
         .map(|b| b.to_ascii_lowercase());
-    credential_text::secret_name(key)
+    credential_text::protected_field(key)
         || [
             "key",
             "headers",
@@ -109,20 +102,14 @@ pub(super) fn sensitive_key(key: &str) -> bool {
 
 // 非标识符字段和数组元素均可能是带说明的认证信息。
 fn contains_credentials(raw: &str) -> bool {
-    if credential_text::sensitive(raw) {
+    if credential_text::public_text(raw) {
         return true;
     }
     // 保留明确复合凭据标签的空格形式，不再匹配普通 key、error、basic 等单词。
     let mut words = raw.split_whitespace().peekable();
     while let Some(word) = words.next() {
         let label = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if words.peek().is_some()
-            && !label.eq_ignore_ascii_case("token")
-            && credential_text::secret_name(label)
-            && (label.contains(['-', '_', '.'])
-                || label.to_ascii_lowercase().ends_with("key")
-                || label.eq_ignore_ascii_case("accessToken"))
-        {
+        if words.peek().is_some() && credential_text::compound_label(label) {
             return true;
         }
     }
@@ -143,17 +130,7 @@ pub(super) fn scrub_public(value: &mut Value) {
                 {
                     continue;
                 }
-                if !child.is_null()
-                    && (credential_text::secret_name(name)
-                        || matches!(
-                            name.as_str(),
-                            "key"
-                                | "headers"
-                                | "adapter_credentials"
-                                | "callback_url"
-                                | "authorization_code"
-                        ))
-                {
+                if !child.is_null() && credential_text::protected_field(name) {
                     *child = Value::String("[redacted]".into());
                 } else {
                     scrub_public(child);
@@ -161,14 +138,7 @@ pub(super) fn scrub_public(value: &mut Value) {
             }
         }
         Value::Array(items) => items.iter_mut().for_each(scrub_public),
-        Value::String(text)
-            if contains_credentials(text)
-                || text
-                    .split_whitespace()
-                    .any(|part| part.contains('#') && relative_url(part)) =>
-        {
-            *text = "[redacted]".into()
-        }
+        Value::String(text) if contains_credentials(text) => *text = "[redacted]".into(),
         _ => {}
     }
 }
@@ -193,7 +163,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
             }
             if sensitive_key(key)
                 || key.contains(['?', '#', '@'])
-                || credential_text::contains_credential(key)
+                || credential_text::sensitive(key)
             {
                 return false;
             }
@@ -208,6 +178,88 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wrapped_fragments_and_escaped_json_are_sensitive_even_as_keys() {
+        for input in [
+            "see (//host.test/path#PLACEHOLDER)",
+            "[doc](//host.test/path#PLACEHOLDER)",
+            "\"//host.test/path#PLACEHOLDER\"",
+            "\u{345}//host.test/path#PLACEHOLDER",
+            r#"body={\"api_key\": \"PLACEHOLDER\"}"#,
+            r#"body={\"secret\": \"PLACEHOLDER\"}"#,
+        ] {
+            assert!(credential_text::sensitive(input), "{input}");
+            let mut data = serde_json::json!({(input): "ok"});
+            scrub_public(&mut data);
+            assert!(!data.to_string().contains("PLACEHOLDER"));
+        }
+        for input in ["org//model#v1", "cafe\u{301}//model#v1", "组织//model#v1"] {
+            assert!(!credential_text::sensitive(input));
+        }
+    }
+    #[test]
+    fn domain_fields_are_case_insensitive_and_keys_checked() {
+        let raw = serde_json::json!({"Headers":{"X-Custom":"PLACEHOLDER"},"KEY":"PLACEHOLDER","Authorization_Code":"PLACEHOLDER","Callback_Url":"PLACEHOLDER","Vendor_Options":"PLACEHOLDER","Proxy_Url":"PLACEHOLDER","Error":"PLACEHOLDER","Error_Message":"PLACEHOLDER","Details":"PLACEHOLDER"});
+        let mut media = raw.clone();
+        scrub_public(&mut media);
+        assert!(!media.to_string().contains("PLACEHOLDER"));
+        let mut web = raw.clone();
+        web["secret=PLACEHOLDER"] = Value::Null;
+        web["Authorization: PLACEHOLDER"] = Value::Null;
+        scrub(&mut web, str::to_owned);
+        assert!(!web.to_string().contains("PLACEHOLDER"));
+        let mut plugin = raw;
+        super::super::plugin_output::scrub(&mut plugin, str::to_owned);
+        assert!(!plugin.to_string().contains("PLACEHOLDER"));
+    }
+    #[test]
+    fn public_text_distinguishes_auth_terms_and_document_anchors() {
+        for text in [
+            "Bearer Search",
+            "Fix Bearer auth header",
+            "Support Bearer token forwarding",
+            "Discuss Bearer authentication",
+            "Key: transcribe verbatim",
+            "Auth: use basic settings",
+            "See https://docs.example.test/glossary#audio",
+            "https://github.com/org/repo/pull/123#discussion",
+        ] {
+            let mut data = serde_json::json!({"default_prompt":text});
+            scrub_public(&mut data);
+            assert_eq!(data["default_prompt"], text);
+        }
+        for text in [
+            "Bearer tok_placeholder",
+            "Bearer eyJplaceholder",
+            "Bearer abcdefghijklmnopqrstuvwxyz0123456",
+            "Bearer short",
+            "Authorization: Bearer Search",
+            "key=placeholder",
+            "api_key: placeholder",
+            "Auth: tok_placeholder",
+            "https://docs.test/#token=placeholder",
+            "https://docs.test/#0123Abcd456789abcdefghij",
+            "https://user:placeholder@docs.test/#audio",
+        ] {
+            let mut data = serde_json::json!(text);
+            scrub_public(&mut data);
+            assert_eq!(data, "[redacted]", "{text}");
+        }
+    }
+    #[test]
+    fn public_url_projection_accepts_proxy_hostnames_and_normalizes_origins() {
+        let url = public_url("  http://sk-test-proxy1.internal:8080  ").unwrap();
+        assert_eq!(url.as_str(), "http://sk-test-proxy1.internal:8080/");
+        for (raw, safe) in [
+            ("https://app.example.test", "https://app.example.test"),
+            ("https://app.example.test/", "https://app.example.test/"),
+            ("https://app.example.test/sk-test-placeholder", "[redacted]"),
+        ] {
+            let mut text = raw.to_owned();
+            project_url(&mut text);
+            assert_eq!(text, safe);
+        }
+    }
     #[test]
     fn public_url_projection_is_idempotent_even_with_double_slashes() {
         let mut url =
@@ -391,7 +443,7 @@ mod tests {
             data["models"],
             serde_json::json!(["org/search#v1", "org/search#v2"])
         );
-        assert_eq!(data["display_name"], "[redacted]");
+        assert_eq!(data["display_name"], "Bearer Search");
         assert_eq!(data["name"], "Bearer");
         assert_eq!(data["endpoint"], "https://host.test/");
         assert_eq!(data["url"], "https://host.test/path");

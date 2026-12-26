@@ -1,14 +1,8 @@
 use super::*;
 
-#[tokio::test]
-async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
-    stravia_core::test_support::enable_shared_test_cache();
-    let data_dir = tempfile::tempdir()?;
-    let gateway = Gateway::new(GatewayConfig {
-        data_dir: data_dir.path().to_path_buf(),
-        ..Default::default()
-    })
-    .await?;
+async fn add_test_inference_route(
+    gateway: &Gateway,
+) -> anyhow::Result<stravia_core::db::models::RouteConfig> {
     let provider = gateway
         .admin()
         .create_provider(CreateProvider {
@@ -65,7 +59,82 @@ async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
             default_thinking_level: None,
             billing: None,
         })
+        .await
+}
+
+#[tokio::test]
+async fn platform_generation_http_preserves_public_prompts_and_titles() -> anyhow::Result<()> {
+    use stravia_core::{
+        model_turn::InMemoryModelTurnExecutor, platform_llm::UpdatePlatformLlmConfig,
+    };
+    use stravia_runtime_contract::protocol::ir::AiResponse;
+    let dir = tempfile::tempdir()?;
+    let mut gateway = memory_gateway(dir.path()).await?;
+    stravia_core::plugin::test_support::install_distributed_vendor(&gateway, "antigravity").await?;
+    let route = add_test_inference_route(&gateway).await?;
+    gateway
+        .admin()
+        .update_platform_llm_config(UpdatePlatformLlmConfig {
+            route_id: Some(route.id.into()),
+        })
         .await?;
+    // 首个响应是标题；两个生成分组各两次无效输出，强制走真实插件本地回退。
+    let title = "Fix Bearer token forwarding";
+    gateway.model_turn = Arc::new(InMemoryModelTurnExecutor::scripted(
+        [title, "{}", "{}", "{}", "{}"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let mut result = AiResponse::new(format!("response-{i}"), "statused-model");
+                result.push_output_text(text);
+                result
+            }),
+    ));
+    let app = create_unprotected_router(gateway);
+    let post = |path: &str, body: serde_json::Value| {
+        let req = Request::post(format!("/api/v1/platform-llm/{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["data"].take()
+        }
+    };
+    let result = post(
+        "conversation-title",
+        serde_json::json!({"api_key_id":"test-id","user_message":"Explain token forwarding"}),
+    )
+    .await;
+    assert_eq!(result["title"], title);
+    for (group, key, marker) in [
+        ("acp_prompt", "acp_append_prompt", "file://"),
+        ("opencode_prompt", "opencode_append_prompt", "<env>"),
+    ] {
+        let result = post(
+            "provider-config-group",
+            serde_json::json!({"vendor_id":"antigravity","group_id":group}),
+        )
+        .await;
+        assert_eq!(result["fallback_applied"], true);
+        assert!(result["values"][key].as_str().unwrap().contains(marker));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_target_statuses_stay_behind_admin_auth() -> anyhow::Result<()> {
+    stravia_core::test_support::enable_shared_test_cache();
+    let data_dir = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await?;
+    add_test_inference_route(&gateway).await?;
     let auth = AdminAuth::new(gateway.storage.clone());
     auth.ensure_native_admin().await?;
     let app = desktop_admin_router(gateway, auth.clone());

@@ -126,6 +126,21 @@ fn recorder_placeholder(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
+// 候选只扫描到第一个尖括号，密集或截断的前缀也保持线性。
+fn after_recorder(text: &str) -> Option<&str> {
+    let tail = text.strip_prefix("<REDACTED:")?;
+    let end = tail.find(['<', '>'])? + "<REDACTED:".len() + 1;
+    recorder_placeholder(&text[..end]).then_some(&text[end..])
+}
+
+fn status_suffix(text: &str) -> bool {
+    let Some(status) = text.strip_prefix(" failed with ") else {
+        return false;
+    };
+    let status = status.strip_prefix("status ").unwrap_or(status);
+    status.len() == 3 && status.bytes().all(|b| b.is_ascii_digit())
+}
+
 // 仅放行完整的确定性指纹或严格有界的 `***`。
 // 永不豁免 `[redacted]`、多值头续接（如 `Cookie: ***; sid=...`）、换行/Unicode 空白或裸尾随 token。
 fn strict_masked_value(
@@ -137,10 +152,14 @@ fn strict_masked_value(
     valid_json: &mut Option<bool>,
 ) -> bool {
     let rest = after_sep.trim_start_matches([' ', '\t']);
-    if recorder_placeholder(rest.trim_end_matches([' ', '\t'])) {
-        return true;
+    if let Some(after) = after_recorder(rest) {
+        let suffix = after.trim_end_matches([' ', '\t']);
+        return suffix.is_empty() || suffix == "." || status_suffix(suffix);
     }
-    if let Some(after_quote) = rest.strip_prefix("\"***\"") {
+    if let Some(after_quote) = rest
+        .strip_prefix("\"***\"")
+        .or_else(|| after_recorder(rest.strip_prefix('"')?)?.strip_prefix('"'))
+    {
         let trimmed = after_quote.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() {
             return true;
@@ -183,15 +202,19 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
     let mut prefix = false;
     let mut in_word = false;
     let mut valid_json: Option<bool> = None;
-    // 指纹只允许出现在末尾。预先确定唯一候选，避免每遇到 `<` 就重扫整个后缀。
-    let fingerprint = allow_masked_placeholder
-        .then(|| text.rfind("<REDACTED:"))
-        .flatten()
-        .filter(|&start| recorder_placeholder(text[start..].trim_end_matches([' ', '\t'])));
+    // 已完整校验的查询及占位符不能将 kind 再解释成赋值；仍须检查后续正文。
+    let mut checked_until = 0;
     for (i, ch) in text.char_indices() {
-        if Some(i) == fingerprint {
-            // 已校验到文本末尾；kind 本身可能是 access_token，不能再次作为赋值解析。
-            return false;
+        if i < checked_until {
+            continue;
+        }
+        if allow_masked_placeholder
+            && ch == '<'
+            && let Some(after) = after_recorder(&text[i..])
+        {
+            checked_until = text.len() - after.len();
+            word = None;
+            continue;
         }
         if text[i..].starts_with("/observations/debug-bundles/") {
             return true;
@@ -203,8 +226,10 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
             word.get_or_insert(i);
         } else if let Some(start) = word.take() {
             let name = &text[start..i];
-            if (matches!(ch, ':' | '=' | '"' | '\'') || ch.is_whitespace()) && secret_key(name) {
-                let rest = text[i..].trim_start_matches(['"', '\'']).trim_start();
+            if (matches!(ch, ':' | '=' | '"' | '\'' | '\\') || ch.is_whitespace())
+                && (secret_key(name) || credential_text::compound_label(name))
+            {
+                let rest = text[i..].trim_start_matches(['"', '\'', '\\']).trim_start();
                 if let Some((sep, after_sep)) = rest
                     .strip_prefix(':')
                     .map(|after| (':', after))
@@ -227,6 +252,7 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
                     && !(allow_masked_placeholder
                         && strict_masked_value(text, start, ch, None, rest, &mut valid_json))
                     && (name.contains(['.', '-', '_'])
+                        || credential_text::compound_label(name)
                         || (!allow_masked_placeholder
                             && (name.eq_ignore_ascii_case("authorization")
                                 || name.eq_ignore_ascii_case("ticket")
@@ -253,14 +279,17 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
         {
             url = true;
         } else if url && matches!(ch, '@' | '?' | '#') {
+            let query = tail[1..]
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
             if ch != '?'
                 || !allow_masked_placeholder
-                || credential_text::sensitive_query(
-                    tail[1..].split_whitespace().next().unwrap_or_default(),
-                )
+                || credential_text::sensitive_query(query, Some(recorder_placeholder))
             {
                 return true;
             }
+            checked_until = i + 1 + query.len();
             url = false;
         }
         match ch {
@@ -309,6 +338,126 @@ pub(super) fn scrub(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_queries_and_ambiguous_separators_never_reach_output() {
+        let urls = [
+            "next=https%3A%2F%2Fuser%3Aplaceholder%40app.test%2Fpath",
+            "next=https%3A%2F%2Fapp.test%2Fcb%3Fcode%3Dplaceholder",
+            "next=%252F%252Ftest%253Aplaceholder%2540app.test",
+            "next=%23placeholder",
+            "next=secret%3Dplaceholder",
+            "v=1;X-Amz-Signature=placeholder",
+            "v=1;sig=placeholder",
+            "v=1&amp;sig=placeholder",
+            "page=2?code=placeholder",
+            r"page=2\u0026code=placeholder",
+        ];
+        let check = |query: &str| {
+            let text = format!("GET https://auth.example.test/login?{query}");
+            assert!(credential_text::sensitive(&text), "{query}");
+            assert!(sensitive_value(&text), "{query}");
+            let mut value = serde_json::json!({"default_prompt":text});
+            super::super::web_output::scrub_public(&mut value);
+            assert_eq!(value["default_prompt"], "[redacted]");
+        };
+        for query in urls {
+            check(query);
+        }
+        for key in [
+            "code",
+            "code_verifier",
+            "session",
+            "pwd",
+            "pass",
+            "sas",
+            "jwt",
+            "sid",
+            "session_id",
+            "auth_code",
+            "oauth_code",
+            "hmac",
+            "sig",
+            "X-Amz-Signature",
+            "client_secret",
+        ] {
+            for sep in ["&", "&amp;", ";"] {
+                check(&format!("page=2{sep}{key}=placeholder"));
+            }
+            check(&format!(
+                "next=https%3A%2F%2Fapp.test%2Fcb%3F{key}%3Dplaceholder"
+            ));
+        }
+        for opaque in [
+            "a:b",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a@b",
+            "a=b",
+            "a;b",
+            "非标量",
+            "abc0123456789aBcDeFgHiJkLmNopQrStUvXyZ123",
+        ] {
+            assert!(sensitive_value(&format!(
+                "https://example.test/?page={opaque}"
+            )));
+        }
+        assert!(!sensitive_value(
+            "GET https://example.test/?page=2&limit=20&lang=en failed"
+        ));
+    }
+
+    #[test]
+    fn diagnostic_labels_reject_compound_credentials_in_values() {
+        for label in [
+            "apiKey",
+            "secretKey",
+            "privateKey",
+            "accessKey",
+            "authKey",
+            "sessionKey",
+            "signingKey",
+            "accessToken",
+            "refreshToken",
+        ] {
+            assert!(
+                sensitive_value(&format!("{label} PLACEHOLDER_SECRET")),
+                "{label}"
+            );
+        }
+        for text in [
+            "hotkey disabled",
+            "Invalid API key provided",
+            "Authorization failed with status 403",
+            "ticket expired",
+        ] {
+            assert!(!sensitive_value(text));
+        }
+    }
+
+    #[test]
+    fn bounded_recorder_placeholders_survive_in_diagnostics() {
+        for text in [
+            "Authorization: <REDACTED:authorization:len=32:fp=12ab34cd> failed with 401",
+            r#"{"access_token":"<REDACTED:access_token:len=32:fp=12ab34cd>","error":"invalid_grant"}"#,
+            "https://oauth.example.test/token?code=<REDACTED:code:len=32:fp=12ab34cd>",
+            "https://oauth.example.test/token?code=%3CREDACTED%3Acode%3Alen%3D32%3Afp%3D12ab34cd%3E&page=2",
+            "https://oauth.example.test/token?access_token=<REDACTED:access_token:len=32:fp=12ab34cd>&lang=en",
+        ] {
+            assert!(!sensitive_value(text), "{text}");
+        }
+        for text in [
+            "Authorization: <REDACTED:authorization:len=32:fp=12ab34cd> failed with 401 sk-test-placeholder",
+            "Authorization: <REDACTED:authorization:len=32:fp=12ab34cd> placeholder",
+            r#"{"access_token":"<REDACTED:access_token:len=32:fp=12ab34cd>tail"}"#,
+            r#"{"access_token":"<REDACTED:access_token:len=32:fp=12ab34cd>","password":"placeholder"}"#,
+            "https://oauth.example.test/token?code=<REDACTED:code:len=32:fp=12ab34cd>tail",
+            "https://oauth.example.test/token?code=%3CREDACTED%3Acode%3Alen%3D32%3Afp%3D12ab34cd%3E&sid=placeholder",
+        ] {
+            assert!(sensitive_value(text), "{text}");
+        }
+    }
+
     #[test]
     fn public_diagnostic_text_and_bounded_fingerprints() {
         for message in [
