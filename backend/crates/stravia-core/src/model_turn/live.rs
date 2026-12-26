@@ -169,6 +169,8 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                     |failure| ModelTurnError::new("atomic_state_unavailable", failure.to_string()),
                 )
         };
+        // 外层 select 可在 attempt 尚未返回时取消它，此时没有 AttemptFailure 可供分类。
+        let mut active_upstream = None;
         let result = if input.cancellation.is_cancelled() {
             Err(interruption(&input.deadline))
         } else if input.deadline.is_exceeded() {
@@ -219,6 +221,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                         sealed_lineage,
                         model_turn_id.clone(),
                         routing_estimate,
+                        &mut active_upstream,
                     )
                     .await?;
                     turn.output = self.gateway.redaction.restore_stream(turn.output, mappings, trace.clone(), observer.as_ref());
@@ -289,6 +292,9 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
                 } => result,
             }
         };
+        if let Some(lease) = &lease_failure {
+            settle_turn_fork(lease, result.is_ok(), active_upstream.as_deref()).await;
+        }
         if let Err(error) = &result {
             terminal
                 .as_mut()
@@ -711,6 +717,7 @@ fn execute_inner(
     lineage: crate::generation_chain::SealedTurnLineage,
     model_turn_id: String,
     routing_estimate: u64,
+    active_upstream: &mut Option<Arc<AtomicU8>>,
 ) -> impl Future<Output = Result<ModelTurn, ModelTurnError>> + Send {
     // 在构造边界装箱，避免把准备、重试和派发状态逐层嵌入外层 select 的栈帧。
     Box::pin(async move {
@@ -884,6 +891,7 @@ fn execute_inner(
                         // after Vendor transport has started. Local preparation
                         // and user cancellation do not consume the failure budget.
                         let upstream_state = prepared.upstream_state.clone();
+                        *active_upstream = Some(upstream_state.clone());
                         let deadline_guard = AttemptDeadlineGuard::armed(
                             &attempts,
                             &target,
@@ -961,6 +969,12 @@ fn execute_inner(
                     }
                     Err(failure) => Err(failure),
                 };
+                if let Some(state) = active_upstream.take()
+                    && let Some(lease) = lineage.atomic_lease()
+                    && !matches!(&result, Err(failure) if is_clean_pre_output_failure(failure, &state))
+                {
+                    lease.mark_fork_tainted();
+                }
                 if input.cancellation.is_cancelled() {
                     return Err(interruption_error(&input.deadline));
                 }
@@ -1211,6 +1225,33 @@ const UPSTREAM_FAILURE_MASK: u8 =
 /// 上游请求是否真的发出过，避免把本地准备超时计成上游错误。
 pub(super) fn upstream_request_started(state: &AtomicU8) -> bool {
     state.load(Ordering::Acquire) & UPSTREAM_STARTED == UPSTREAM_STARTED
+}
+
+fn is_clean_pre_output_failure(failure: &AttemptFailure, upstream_state: &AtomicU8) -> bool {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    !upstream_request_started(upstream_state)
+        || (upstream_state.load(Ordering::Acquire) & UPSTREAM_FINISHED == UPSTREAM_FINISHED
+            && matches!(
+                failure.error.upstream_status,
+                Some(400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 | 502 | 503 | 529)
+            )
+            && !matches!(
+                failure.error.upstream_error_kind,
+                Some(AiErrorKind::Timeout | AiErrorKind::UnexpectedEof)
+            )
+            && failure.transport_failure.is_none())
+}
+
+async fn settle_turn_fork(
+    lease: &crate::plugin::atomic_lease::AtomicLeaseGuard,
+    accepted: bool,
+    interrupted: Option<&AtomicU8>,
+) {
+    if accepted || interrupted.is_some_and(upstream_request_started) {
+        lease.mark_fork_tainted();
+    } else if !lease.is_fork_tainted() {
+        lease.release_uncommitted_fork().await;
+    }
 }
 
 struct UpstreamLocalWork<'a> {

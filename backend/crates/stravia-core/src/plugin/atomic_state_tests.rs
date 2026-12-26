@@ -1936,6 +1936,36 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
     store
         .checkpoint_atomic_state("cursor-test", &admission, "cursor-checkpoint", &lease)
         .await?;
+    // 未提交的失败只归还自己占用的分支，保留可重新打开的 lineage。
+    let fork = |id| store.fork_atomic_state("cursor-test", id, Some("cursor-checkpoint"), id);
+    let release = |id| store.release_uncommitted_fork("cursor-test", id, "cursor-checkpoint", id);
+    let branched = async |id: &str| -> anyhow::Result<bool> {
+        let context = AtomicConversationContext {
+            principal: "cursor-test".into(),
+            admission_id: id.into(),
+            atomic_lease_id: id.into(),
+        };
+        Ok(store
+            .register_model_turn(&context, id, &provider_a, None)
+            .await?
+            .lineage_branched)
+    };
+    fork("failed").await?;
+    assert!(release("failed").await?);
+    assert!(!release("failed").await?);
+    store
+        .acquire_atomic_state_lease("cursor-test", "failed", "reopened")
+        .await?;
+    let (left, right) = tokio::join!(fork("left"), fork("right"));
+    left?;
+    right?;
+    assert_ne!(branched("left").await?, branched("right").await?);
+    assert!(release("left").await?);
+    assert!(!release("left").await?);
+    fork("third").await?;
+    assert!(branched("third").await?);
+    assert!(release("third").await?);
+    assert!(release("right").await?);
     let next = store
         .register_model_turn(&context, "turn-2", &provider_a, None)
         .await?;
@@ -1971,6 +2001,14 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             advanced.lineage_branched
         ),
         (1, true, false)
+    );
+    store
+        .checkpoint_atomic_state("cursor-test", &branch, "child-checkpoint", &branch_lease)
+        .await?;
+    assert!(
+        !store
+            .release_uncommitted_fork("cursor-test", &branch, "cursor-checkpoint", &branch_lease)
+            .await?
     );
     // Second fork from the same checkpoint must mark the new lineage as branched = true
     // across Memory, mirrored SQLite, SQLite, and PostgreSQL.

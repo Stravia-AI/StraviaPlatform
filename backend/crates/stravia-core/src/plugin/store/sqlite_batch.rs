@@ -282,6 +282,7 @@ mod tests {
             parent_checkpoint: parent.map(str::to_owned),
             lease: "lease".into(),
             expected_epoch,
+            forked_parent: false,
         }
     }
 
@@ -327,7 +328,9 @@ mod tests {
         );
         released?;
         assert!(bad.is_err());
-        assert_eq!(first?.0.id, "first");
+        let first = first?;
+        assert_eq!(first.0.id, "first");
+        assert!(first.2);
         assert_eq!(last?.0.id, "last");
         assert!(conflict.is_err());
         // checkpoint 已不存在与其他冲突分开报告，调用方才能只对前者换父节点重来。
@@ -359,6 +362,20 @@ mod tests {
         .fetch_all(&pool)
         .await?;
         assert_eq!(leases, ["first", "last"]);
+        let store = crate::plugin::store::PluginStore::sqlite(pool.clone());
+        assert!(
+            store
+                .release_uncommitted_fork("alice", "first", "parent", &first.1)
+                .await?
+        );
+        store
+            .acquire_atomic_state_lease("alice", "first", "reopened")
+            .await?;
+        let retained: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM prompt_admissions WHERE id='first'")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(retained, 1);
         Ok(())
     }
 

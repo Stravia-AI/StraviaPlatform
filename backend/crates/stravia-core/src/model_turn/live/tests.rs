@@ -13,6 +13,70 @@ use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest};
 use stravia_runtime_contract::thinking_provenance::{ThinkingProvenance, ThinkingSource};
 
 #[test]
+fn clean_pre_output_failure_requires_a_definitive_rejection_after_send() {
+    use super::{AttemptFailure, is_clean_pre_output_failure};
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    let started = AtomicU8::new(UPSTREAM_STARTED);
+    let finished = AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED);
+    let cancelled = AttemptFailure::terminal("cancelled", "cancelled");
+    assert!(is_clean_pre_output_failure(
+        &cancelled,
+        &AtomicU8::new(UPSTREAM_NOT_STARTED)
+    ));
+    assert!(!is_clean_pre_output_failure(&cancelled, &started));
+    for status in [400, 401, 402, 403, 404, 413, 422, 429, 502, 503, 529] {
+        let failure =
+            AttemptFailure::terminal("upstream_error", "rejected").with_status(Some(status));
+        assert!(is_clean_pre_output_failure(&failure, &finished));
+        assert!(!is_clean_pre_output_failure(&failure, &started));
+    }
+    for status in [408, 500, 504, 524] {
+        let failure =
+            AttemptFailure::terminal("upstream_error", "uncertain").with_status(Some(status));
+        assert!(!is_clean_pre_output_failure(&failure, &finished));
+    }
+    for kind in [AiErrorKind::Timeout, AiErrorKind::UnexpectedEof] {
+        let failure =
+            AttemptFailure::upstream(kind, Some(503), "upstream_error", "uncertain", None)
+                .with_status(Some(503));
+        assert!(!is_clean_pre_output_failure(&failure, &finished));
+    }
+}
+
+#[tokio::test]
+async fn successful_leg_prevents_later_503_from_releasing_the_shared_fork() -> anyhow::Result<()> {
+    use crate::plugin::atomic_lease::AtomicLeaseGuard;
+    use crate::storage::{MemoryStorage, Storage};
+    let storage = MemoryStorage::new(vec![], vec![], vec![]);
+    let store = storage.vendor_plugins();
+    let epoch = store.history_epoch().await?;
+    let root =
+        AtomicLeaseGuard::fork_at_epoch(store.clone(), "owner".into(), "root", None, epoch).await?;
+    root.checkpoint("parent").await?;
+    let leg = AtomicLeaseGuard::fork_at_epoch(
+        store.clone(),
+        "owner".into(),
+        "child",
+        Some("parent"),
+        epoch,
+    )
+    .await?;
+    super::settle_turn_fork(&leg, true, None).await;
+    let failure =
+        super::AttemptFailure::terminal("upstream_error", "rejected").with_status(Some(503));
+    assert!(super::is_clean_pre_output_failure(
+        &failure,
+        &AtomicU8::new(UPSTREAM_STARTED | UPSTREAM_FINISHED)
+    ));
+    super::settle_turn_fork(&leg.clone(), false, None).await;
+    assert!(leg.is_fork_tainted());
+    store
+        .renew_atomic_state_lease("owner", "child", leg.lease_id())
+        .await?;
+    Ok(())
+}
+
+#[test]
 fn generation_session_affinity_isolates_principal_target_and_root() {
     let owner = stravia_runtime_contract::Principal::new("owner");
     let other = stravia_runtime_contract::Principal::new("other");

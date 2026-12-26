@@ -5,6 +5,7 @@
 //! storage. Dropping the last clone stops renewal and lets the lease expire.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -91,6 +92,9 @@ struct AtomicLeaseInner {
     principal: String,
     admission: String,
     lease_id: String,
+    parent_checkpoint: Option<String>,
+    fork_tainted: AtomicBool,
+    fork_released: AtomicBool,
     failure: Arc<Mutex<Option<AtomicLeaseFailure>>>,
     pending_model_turns: Mutex<Vec<PendingModelTurn>>,
     cancellation: CancellationToken,
@@ -124,7 +128,7 @@ impl AtomicLeaseGuard {
     ) -> Result<Self, PluginStorageError> {
         let lease_id = GenerationChainId::new().into_string();
         let admission = admission_id.into();
-        store
+        let forked_parent = store
             .fork_atomic_state_at_epoch(
                 &principal,
                 &admission,
@@ -133,7 +137,15 @@ impl AtomicLeaseGuard {
                 epoch,
             )
             .await?;
-        Ok(Self::start(store, principal, admission, lease_id))
+        Ok(Self::from_established(
+            store,
+            principal,
+            admission,
+            lease_id,
+            parent_checkpoint_id
+                .filter(|_| forked_parent)
+                .map(str::to_owned),
+        ))
     }
 
     /// Reopen a lineage only while the captured history epoch remains current.
@@ -148,7 +160,9 @@ impl AtomicLeaseGuard {
         store
             .acquire_atomic_state_lease_at_epoch(&principal, &admission, &lease_id, epoch)
             .await?;
-        Ok(Self::start(store, principal, admission, lease_id))
+        Ok(Self::from_established(
+            store, principal, admission, lease_id, None,
+        ))
     }
 
     /// Wrap an atomic lease whose lineage and lease row were already committed
@@ -156,13 +170,10 @@ impl AtomicLeaseGuard {
     pub(crate) fn from_established(
         store: PluginStore,
         principal: String,
-        admission_id: impl Into<String>,
-        lease_id: impl Into<String>,
+        admission: String,
+        lease_id: String,
+        parent_checkpoint: Option<String>,
     ) -> Self {
-        Self::start(store, principal, admission_id.into(), lease_id.into())
-    }
-
-    fn start(store: PluginStore, principal: String, admission: String, lease_id: String) -> Self {
         let failure = Arc::new(Mutex::new(None));
         let cancellation = CancellationToken::new();
         let heartbeat_store = store.clone();
@@ -193,6 +204,9 @@ impl AtomicLeaseGuard {
                 principal,
                 admission,
                 lease_id,
+                parent_checkpoint,
+                fork_tainted: AtomicBool::new(false),
+                fork_released: AtomicBool::new(false),
                 failure,
                 pending_model_turns: Mutex::new(Vec::new()),
                 cancellation,
@@ -299,9 +313,37 @@ impl AtomicLeaseGuard {
         self.failure().is_some()
     }
 
+    /// 所有共享此租约的 Model Turn 都必须保留已使用或结果不确定的分支。
+    pub(crate) fn mark_fork_tainted(&self) {
+        self.inner.fork_tainted.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_fork_tainted(&self) -> bool {
+        self.inner.fork_tainted.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn release_uncommitted_fork(&self) {
+        let inner = &self.inner;
+        let Some(parent) = &inner.parent_checkpoint else {
+            return;
+        };
+        if self.is_fork_tainted() || inner.fork_released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        inner.heartbeat.abort();
+        if let Err(error) = inner
+            .store
+            .release_uncommitted_fork(&inner.principal, &inner.admission, parent, &inner.lease_id)
+            .await
+        {
+            tracing::warn!(%error, "failed to release uncommitted atomic fork");
+        }
+    }
+
     /// The backend checks the durable lease in the same transaction as the
     /// snapshot, even if the last heartbeat succeeded locally.
     pub(crate) async fn checkpoint(&self, checkpoint_id: &str) -> Result<(), PluginStorageError> {
+        self.mark_fork_tainted();
         self.flush_pending_model_turns().await?;
         if let Some(failure) = self.failure() {
             return Err(failure.into());

@@ -29,6 +29,9 @@ async fn serve_script(State(upstream): State<Upstream>, request: AxumRequest) ->
         .lock()
         .pop_front()
         .expect("upstream script exhausted: unexpected extra request");
+    if stream && body["stall"] == true {
+        return std::future::pending().await;
+    }
     if stream && status == 200 {
         let mut start = body.clone();
         start["content"] = json!([]);
@@ -52,8 +55,15 @@ async fn serve_script(State(upstream): State<Upstream>, request: AxumRequest) ->
             }
             events.push(json!({"type":"content_block_stop","index":index}));
         }
-        events.push(json!({"type":"message_delta","delta":{"stop_reason":body["stop_reason"],"stop_sequence":null},"usage":{"output_tokens":5}}));
-        events.push(json!({"type":"message_stop"}));
+        if body["truncate"] == true {
+            // 上游在首个内容块后以流内错误中断，不发送正常终止事件。
+            events.push(
+                json!({"type":"error","error":{"type":"api_error","message":"stream interrupted"}}),
+            );
+        } else {
+            events.push(json!({"type":"message_delta","delta":{"stop_reason":body["stop_reason"],"stop_sequence":null},"usage":{"output_tokens":5}}));
+            events.push(json!({"type":"message_stop"}));
+        }
         let sse = events
             .into_iter()
             .map(|event| {
@@ -121,6 +131,13 @@ impl Harness {
     async fn start_with_hook(
         hook: Option<Arc<dyn stravia_runtime_contract::hook::Hook>>,
     ) -> anyhow::Result<Self> {
+        Self::configured(hook, None).await
+    }
+
+    async fn configured(
+        hook: Option<Arc<dyn stravia_runtime_contract::hook::Hook>>,
+        first_token_timeout_ms: Option<i64>,
+    ) -> anyhow::Result<Self> {
         let directory = tempfile::tempdir()?;
         sqlite_fixture::seed_database(directory.path()).await?;
         let config = GatewayConfig {
@@ -145,7 +162,7 @@ impl Harness {
         });
 
         let provider = Self::connect(&gateway, base_url, "Claude replay fixture").await?;
-        let token = Self::create_route(&gateway, &provider).await?;
+        let token = Self::create_route(&gateway, &provider, first_token_timeout_ms).await?;
         Ok(Self {
             gateway,
             upstream,
@@ -227,6 +244,7 @@ impl Harness {
     async fn create_route(
         gateway: &Gateway,
         provider: &stravia_core::db::models::Provider,
+        first_token_timeout_ms: Option<i64>,
     ) -> anyhow::Result<String> {
         Self::register_model(gateway, provider).await?;
         let route = gateway
@@ -243,7 +261,7 @@ impl Harness {
                     worker_engine_id: None,
                     model: MODEL.into(),
                     priority: Some(0),
-                    first_token_timeout_ms: None,
+                    first_token_timeout_ms,
                     target_retry_budget: Some(0),
                     target_cooldown_ms: Some(COOLDOWN_MS),
                     max_queue_wait_ms: None,
@@ -264,16 +282,28 @@ impl Harness {
 
     /// 同一会话的第 `turn` 轮：历史由客户端完整重放，线程续接由插件决定。
     async fn turn(&self, turn: usize) -> (StatusCode, Value) {
+        self.messages(Self::history(turn)).await
+    }
+
+    fn history(turn: usize) -> Vec<Value> {
         let mut messages = vec![json!({"role": "user", "content": "Remember the marker."})];
         for index in 1..=turn {
             messages
                 .push(json!({"role": "assistant", "content": [{"type": "text", "text": "READY"}]}));
             messages.push(json!({"role": "user", "content": format!("Continue {index}.")}));
         }
-        self.messages(messages).await
+        messages
     }
 
     async fn messages(&self, messages: Vec<Value>) -> (StatusCode, Value) {
+        self.send(messages, false).await
+    }
+
+    async fn send(&self, messages: Vec<Value>, stream: bool) -> (StatusCode, Value) {
+        let mut payload = json!({"model": ROUTE, "max_tokens": 256, "messages": messages});
+        if stream {
+            payload["stream"] = json!(true);
+        }
         let response = create_router(self.gateway.clone())
             .oneshot(
                 Request::post("/v1/messages")
@@ -282,10 +312,7 @@ impl Harness {
                     .header("x-api-key", &self.token)
                     .header("anthropic-version", "2023-06-01")
                     .header("x-session-id", "claude-replay-session")
-                    .body(Body::from(
-                        json!({"model": ROUTE, "max_tokens": 256, "messages": messages})
-                            .to_string(),
-                    ))
+                    .body(Body::from(payload.to_string()))
                     .expect("proxy request"),
             )
             .await
@@ -302,6 +329,16 @@ impl Harness {
     /// 持久化的 Target attempt 终态，按开始顺序：`(status, error_code)`。
     async fn attempts(&self) -> anyhow::Result<Vec<(String, Option<String>)>> {
         attempt_statuses(&self.gateway).await
+    }
+
+    async fn wait_for_probe(&self) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.target_state().await? != "half_open" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
     }
 
     async fn target_state(&self) -> anyhow::Result<String> {
@@ -528,6 +565,87 @@ async fn error_after_replay_is_an_observed_failure() -> anyhow::Result<()> {
 }
 
 /// 半开探测在单个 attempt 中续接线程，成功后 Target 回到 Available。
+#[tokio::test]
+async fn two_rejected_continuations_leave_the_third_on_the_original_thread() -> anyhow::Result<()> {
+    let harness = Harness::start().await?;
+    harness.script([
+        message("msg_1"),
+        error(503, None),
+        error(503, None),
+        message("msg_2"),
+    ]);
+    assert_eq!(harness.turn(0).await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert!(!harness.turn(1).await.0.is_success());
+        harness.wait_for_probe().await?;
+    }
+    assert_eq!(harness.turn(1).await.0, StatusCode::OK);
+    let sent = harness.upstream.bodies.lock();
+    assert_eq!(sent.len(), 4);
+    for request in &sent[1..] {
+        assert_eq!(request["thread"]["type"], "continue");
+        assert_eq!(request["thread"]["previous_message_id"], "msg_1");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_turn_forces_create_on_both_half_open_rewinds() -> anyhow::Result<()> {
+    let harness = Harness::start().await?;
+    harness.script([
+        message("msg_1"),
+        message("msg_2"),
+        error(503, None),
+        error(503, None),
+        message("msg_alt"),
+    ]);
+    assert_eq!(harness.turn(0).await.0, StatusCode::OK);
+    assert_eq!(harness.turn(1).await.0, StatusCode::OK);
+    assert!(!harness.turn(2).await.0.is_success());
+    harness.wait_for_probe().await?;
+    let mut rewind = Harness::history(1);
+    rewind[2]["content"] = json!("Try another answer.");
+    assert!(!harness.messages(rewind.clone()).await.0.is_success());
+    harness.wait_for_probe().await?;
+    assert_eq!(harness.messages(rewind).await.0, StatusCode::OK);
+    let sent = harness.upstream.bodies.lock();
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[1]["thread"]["type"], "continue");
+    assert_eq!(sent[3]["thread"]["type"], "create");
+    assert_eq!(sent[4]["thread"]["type"], "create");
+    Ok(())
+}
+
+#[tokio::test]
+async fn sent_timeout_or_truncated_stream_forces_create_on_retry() -> anyhow::Result<()> {
+    for fault in ["stall", "truncate"] {
+        let harness = Harness::configured(None, Some(3000)).await?;
+        let mut broken = message("msg_broken");
+        broken.1[fault] = json!(true);
+        harness.script([message("msg_1"), broken, message("msg_retry")]);
+        assert_eq!(harness.turn(0).await.0, StatusCode::OK);
+        let (status, body) = harness.send(Harness::history(1), true).await;
+        if fault == "stall" {
+            assert!(!status.is_success(), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body["unparsed"].as_str().unwrap().contains("event: error"),
+                "{body}"
+            );
+        }
+        if harness.target_state().await? != "available" {
+            harness.wait_for_probe().await?;
+        }
+        assert_eq!(harness.turn(1).await.0, StatusCode::OK);
+        let sent = harness.upstream.bodies.lock();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1]["thread"]["type"], "continue");
+        assert_eq!(sent[2]["thread"]["type"], "create", "{fault}");
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn half_open_probe_sends_one_continuation_attempt() -> anyhow::Result<()> {
     let harness = Harness::start().await?;

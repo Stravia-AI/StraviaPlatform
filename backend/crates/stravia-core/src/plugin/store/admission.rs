@@ -6,6 +6,7 @@ pub(super) struct Admission {
     pub(super) parent_checkpoint: Option<String>,
     pub(super) lease: String,
     pub(super) expected_epoch: i64,
+    pub(super) forked_parent: bool,
 }
 
 // 两库共享检查点继承、分支计数和租约写入规则；锁定与 epoch 检查由调用方完成。
@@ -72,13 +73,15 @@ macro_rules! fork_and_insert {
         if inserted != 1 {
             return Err(PluginStorageError::StaleOperation.into());
         }
-        $insert_fn(tx, &$job.prompt, current_epoch, false).await
+        $insert_fn(tx, &$job.prompt, current_epoch, false).await?;
+        $job.forked_parent = $lineage_epoch.is_none() && $job.parent_checkpoint.is_some();
+        Ok(())
     }};
 }
 
 impl Admission {
     pub(super) async fn write_postgres(
-        &self,
+        &mut self,
         conn: &mut sqlx::PgConnection<'_>,
     ) -> anyhow::Result<()> {
         sqlx::query("SELECT pg_advisory_xact_lock_shared(7342179085017261)")
@@ -113,7 +116,7 @@ impl Admission {
 }
 
 impl Job for Admission {
-    type Receipt = (PromptAdmission, String);
+    type Receipt = (PromptAdmission, String, bool);
     type Error = anyhow::Error;
 
     async fn write_sqlite(
@@ -142,7 +145,7 @@ impl Job for Admission {
     }
 
     fn receipt(self) -> Self::Receipt {
-        (self.prompt, self.lease)
+        (self.prompt, self.lease, self.forked_parent)
     }
 
     fn storage(error: impl std::error::Error + Send + Sync + 'static) -> Self::Error {

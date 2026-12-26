@@ -832,9 +832,9 @@ impl GenerationChainWrite {
             if state.is_sql_backed() {
                 let lease_id =
                     stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
-                let (committed, lease_id) = state
+                let (committed, lease_id, forked_parent) = state
                     .fork_atomic_state_and_insert_prompt_admission(
-                        parent_checkpoint,
+                        parent_checkpoint.clone(),
                         lease_id,
                         history_epoch,
                         admission,
@@ -847,6 +847,7 @@ impl GenerationChainWrite {
                     principal.clone(),
                     admission_id.clone(),
                     lease_id.clone(),
+                    parent_checkpoint.filter(|_| forked_parent),
                 );
                 let context = crate::plugin::execution::AtomicConversationContext {
                     principal,
@@ -864,7 +865,10 @@ impl GenerationChainWrite {
                 )
                 .await?;
                 drop(parent_guard);
-                store.insert_at_epoch(&admission, history_epoch).await?;
+                if let Err(error) = store.insert_at_epoch(&admission, history_epoch).await {
+                    guard.release_uncommitted_fork().await;
+                    return Err(error);
+                }
                 let context = crate::plugin::execution::AtomicConversationContext {
                     principal,
                     admission_id,

@@ -556,6 +556,9 @@ impl GenerationChainWrite {
                 }
                 _ => None,
             };
+        if let Some(guard) = &self.atomic_guard {
+            guard.mark_fork_tainted();
+        }
         let result = self
             .chain
             .store

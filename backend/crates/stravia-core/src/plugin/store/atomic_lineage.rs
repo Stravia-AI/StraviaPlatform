@@ -471,6 +471,7 @@ impl PluginStore {
     ) -> Result<(), PluginStorageError> {
         self.fork_atomic_state_inner(principal, admission, parent_checkpoint, lease, None)
             .await
+            .map(|_| ())
     }
 
     /// SQL-only: fork the prompt's lineage, establish its lease and insert the prompt
@@ -482,8 +483,9 @@ impl PluginStore {
         lease: String,
         expected_epoch: i64,
         prompt: crate::storage::PromptAdmission,
-    ) -> anyhow::Result<(crate::storage::PromptAdmission, String)> {
-        let job = admission::Admission {
+    ) -> anyhow::Result<(crate::storage::PromptAdmission, String, bool)> {
+        let mut job = admission::Admission {
+            forked_parent: false,
             prompt,
             parent_checkpoint,
             lease,
@@ -496,7 +498,7 @@ impl PluginStore {
                 let mut tx = pool.begin_write().await?;
                 job.write_postgres(&mut tx).await?;
                 tx.commit().await?;
-                Ok((job.prompt, job.lease))
+                Ok((job.prompt, job.lease, job.forked_parent))
             }
         }
     }
@@ -508,7 +510,7 @@ impl PluginStore {
         parent_checkpoint: Option<&str>,
         lease: &str,
         epoch: i64,
-    ) -> Result<(), PluginStorageError> {
+    ) -> Result<bool, PluginStorageError> {
         self.fork_atomic_state_inner(principal, admission, parent_checkpoint, lease, Some(epoch))
             .await
     }
@@ -520,7 +522,7 @@ impl PluginStore {
         parent_checkpoint: Option<&str>,
         lease: &str,
         expected_epoch: Option<i64>,
-    ) -> Result<(), PluginStorageError> {
+    ) -> Result<bool, PluginStorageError> {
         macro_rules! fork {
             ($pool:expr, $lock:literal, $pg:expr) => {{
                 let mut tx = $pool.begin_write().await.map_err(storage_error)?;
@@ -554,7 +556,7 @@ impl PluginStore {
                     .bind(principal).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis() + 120_000).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
                 if inserted != 1 { return Err(PluginStorageError::StaleOperation); }
                 tx.commit().await.map_err(storage_error)?;
-                Ok(())
+                Ok(exists.is_none() && parent_checkpoint.is_some())
             }};
         }
         match &self.backend {
@@ -681,7 +683,7 @@ impl PluginStore {
                     }
                     return Err(error);
                 }
-                Ok(())
+                Ok(incremented_parent.is_some())
             }
             PluginStoreBackend::Sqlite(pool) => fork!(
                 pool,
@@ -693,6 +695,79 @@ impl PluginStore {
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
                 true
             ),
+        }
+    }
+
+    /// 仅创建该分支的原始租约可归还计数。失败前缀恢复仍需 lineage 和 prompt。
+    pub(crate) async fn release_uncommitted_fork(
+        &self,
+        principal: &str,
+        admission: &str,
+        parent_checkpoint: &str,
+        lease: &str,
+    ) -> Result<bool, PluginStorageError> {
+        macro_rules! release {
+            ($pool:expr, $pg:expr) => {{
+                let mut tx = $pool.begin_write().await.map_err(storage_error)?;
+                if $pg {
+                    sqlx::query("SELECT pg_advisory_xact_lock_shared(7342179085017261)")
+                        .execute(&mut *tx).await.map_err(storage_error)?;
+                    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))")
+                        .bind(principal).bind(admission).execute(&mut *tx).await.map_err(storage_error)?;
+                    // 等待正在写入的 checkpoint 提交，再用新语句快照检查。
+                    sqlx::query("SELECT lease_id FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 ORDER BY lease_id FOR UPDATE")
+                        .bind(principal).bind(admission).execute(&mut *tx).await.map_err(storage_error)?;
+                }
+                let deleted = sqlx::query("DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND NOT EXISTS (SELECT 1 FROM vendor_atomic_checkpoints WHERE principal=$1 AND admission_id=$2)")
+                    .bind(principal).bind(admission).bind(lease).execute(&mut *tx).await.map_err(storage_error)?;
+                if deleted.rows_affected() != 1 { return Ok(false); }
+                let decrement = if $pg {
+                    "UPDATE vendor_atomic_checkpoints SET fork_count=GREATEST(fork_count-1,0) WHERE principal=$1 AND checkpoint_id=$2"
+                } else {
+                    "UPDATE vendor_atomic_checkpoints SET fork_count=MAX(fork_count-1,0) WHERE principal=$1 AND checkpoint_id=$2"
+                };
+                if sqlx::query(decrement).bind(principal).bind(parent_checkpoint).execute(&mut *tx).await.map_err(storage_error)?.rows_affected() != 1 {
+                    return Ok(false);
+                }
+                tx.commit().await.map_err(storage_error)?;
+                Ok::<_, PluginStorageError>(true)
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Sqlite(pool) => release!(pool, false),
+            PluginStoreBackend::Postgres(pool) => release!(pool, true),
+            PluginStoreBackend::Memory(store) => {
+                let mut data = store.data.write().await;
+                let key = (principal.to_owned(), admission.to_owned(), lease.to_owned());
+                if !data.atomic_leases.contains_key(&key)
+                    || data
+                        .atomic_checkpoints
+                        .iter()
+                        .any(|((owner, _), checkpoint)| {
+                            owner == principal && checkpoint.admission_id == admission
+                        })
+                {
+                    return Ok(false);
+                }
+                let Some(parent) = data
+                    .atomic_checkpoints
+                    .get_mut(&(principal.to_owned(), parent_checkpoint.to_owned()))
+                else {
+                    return Ok(false);
+                };
+                // 持有内存写锁，镜像提交后才发布；镜像失败无需撤销内存修改。
+                let pool = store
+                    .history_pool
+                    .read()
+                    .expect("history pool lock poisoned")
+                    .clone();
+                if let Some(pool) = pool {
+                    release!(pool, false)?;
+                }
+                parent.fork_count = (parent.fork_count - 1).max(0);
+                data.atomic_leases.remove(&key);
+                Ok(true)
+            }
         }
     }
 
