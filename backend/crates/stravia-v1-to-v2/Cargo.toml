@@ -1,0 +1,28 @@
+[package]
+name = "stravia-v1-to-v2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono = { workspace = true, features = ["clock", "serde"] }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+stravia-core.workspace = true
+stravia-db.workspace = true
+sysinfo = { workspace = true, features = ["disk"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "rt"] }
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+stravia-db = { workspace = true, features = ["test-harness"] }

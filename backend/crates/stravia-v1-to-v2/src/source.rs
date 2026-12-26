@@ -1,6 +1,18 @@
 //! 两种 v1 源共用隔离的 PG 临时表。传输只使用 text/null（bytea 用 hex），
 //! 包括 NUMERIC 和 nanos，避免 JSON 数值/浮点中转。只在目标连接执行转换。
-use super::{Args, Pg, exec};
+use super::{MigrationError, MigrationSource, Pg, Progress, exec};
+use serde_json::json;
+pub const V1_LAST: i64 = 112;
+pub fn sqlite_baseline() -> sqlx::migrate::Migrator {
+    let migrations = sqlx::migrate!("../stravia-core/migrations/sqlite");
+    sqlx::migrate::Migrator::with_migrations(
+        migrations
+            .iter()
+            .filter(|m| m.version <= V1_LAST)
+            .cloned()
+            .collect(),
+    )
+}
 use anyhow::{Context, Result, bail, ensure};
 use sqlx::{AssertSqlSafe as Safe, PgConnection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::collections::BTreeMap;
@@ -44,87 +56,82 @@ const DIRTY: &str = "WITH checks AS (
  count(*) FILTER(WHERE bad_audio) AS audio_duration_ms, count(*) FILTER(WHERE bad_identity) AS backend_identity_contract
  FROM checks WHERE bad_kind OR bad_image OR bad_input OR bad_audio OR bad_identity";
 impl Source {
-    pub async fn open(args: &Args) -> Result<Self> {
-        let (mut src, migrations, history) = if let Some(url) = &args.source_pg_url {
-            let mut db = PgConnection::connect(url)
-                .await
-                .map_err(|_| anyhow::anyhow!("Cannot connect to source PostgreSQL"))?;
-            sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+    pub async fn open(source: MigrationSource<'_>) -> Result<Self> {
+        let (mut src, migrations, history) = match source {
+            MigrationSource::Postgres(url) => {
+                let mut db = PgConnection::connect(url)
+                    .await
+                    .map_err(|_| MigrationError::database("Cannot connect to source PostgreSQL"))?;
+                sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
                 SET LOCAL search_path=public;
                 SET LOCAL timezone='UTC'; SET LOCAL DateStyle='ISO, YMD'; SET LOCAL bytea_output='hex'")
                 .execute(&mut db).await?;
-            ensure!(
-                !sqlx::query_scalar::<_, bool>(
-                    "SELECT to_regclass('public._stravia_ee_migrations') IS NOT NULL"
+                ensure!(
+                    !sqlx::query_scalar::<_, bool>(
+                        "SELECT to_regclass('public._stravia_ee_migrations') IS NOT NULL"
+                    )
+                    .fetch_one(&mut db)
+                    .await?,
+                    "EE source requires the EE migration tool"
+                );
+                let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
+                    "SELECT version,success,checksum FROM public._sqlx_migrations ORDER BY version",
                 )
-                .fetch_one(&mut db)
-                .await?,
-                "EE source requires the EE migration tool"
-            );
-            let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
-                "SELECT version,success,checksum FROM public._sqlx_migrations ORDER BY version",
-            )
-            .fetch_all(&mut db)
-            .await
-            .context(UPGRADE)?;
-            (
-                Self::Pg(db),
-                sqlx::migrate!("../stravia-core/migrations/postgres"),
-                rows,
-            )
-        } else {
-            let path = args
-                .source_sqlite
-                .as_ref()
-                .context("Missing SQLite source")?;
-            // immutable 不会回放 WAL 或热日志。只允许已停写并完成 checkpoint 的快照。
-            let path = path.canonicalize().context("Cannot locate SQLite source")?;
-            for suffix in ["-wal", "-journal"] {
-                let mut sidecar = path.as_os_str().to_owned();
-                sidecar.push(suffix);
-                match std::fs::metadata(sidecar) {
-                    Ok(meta) => ensure!(
-                        meta.is_file() && meta.len() == 0,
-                        "Nonempty SQLite {suffix}: stop writers, recover with the v1 binary and run PRAGMA wal_checkpoint(TRUNCATE) before retrying"
-                    ),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).context("Cannot inspect SQLite journal"),
-                }
-            }
-            let mut db = SqliteConnection::connect_with(
-                &SqliteConnectOptions::new()
-                    .filename(path)
-                    .read_only(true)
-                    .immutable(true),
-            )
-            .await
-            .context("Cannot open read-only SQLite source")?;
-            sqlx::query("BEGIN").execute(&mut db).await?;
-            ensure!(
-                !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_stravia_ee_migrations')"
-                )
-                .fetch_one(&mut db)
-                .await?,
-                "EE source requires the EE migration tool"
-            );
-            stravia_core::migrations::check_sqlite_source_history(&mut db)
+                .fetch_all(&mut db)
                 .await
                 .context(UPGRADE)?;
-            let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
-                "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version",
-            )
-            .fetch_all(&mut db)
-            .await
-            .context(UPGRADE)?;
-            (
-                Self::Sqlite(db),
-                sqlx::migrate!("../stravia-core/migrations/sqlite"),
-                rows,
-            )
+                (
+                    Self::Pg(db),
+                    sqlx::migrate!("../stravia-core/migrations/postgres"),
+                    rows,
+                )
+            }
+            MigrationSource::Sqlite(path) => {
+                // immutable 不会回放 WAL 或热日志。只允许已停写并完成 checkpoint 的快照。
+                let path = path.canonicalize().context("Cannot locate SQLite source")?;
+                for suffix in ["-wal", "-journal"] {
+                    let mut sidecar = path.as_os_str().to_owned();
+                    sidecar.push(suffix);
+                    match std::fs::metadata(sidecar) {
+                        Ok(meta) => ensure!(
+                            meta.is_file() && meta.len() == 0,
+                            "Nonempty SQLite {suffix}: stop writers, recover with the v1 binary and run PRAGMA wal_checkpoint(TRUNCATE) before retrying"
+                        ),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).context("Cannot inspect SQLite journal"),
+                    }
+                }
+                let mut db = SqliteConnection::connect_with(
+                    &SqliteConnectOptions::new()
+                        .filename(path)
+                        .read_only(true)
+                        .immutable(true),
+                )
+                .await
+                .context("Cannot open read-only SQLite source")?;
+                sqlx::query("BEGIN").execute(&mut db).await?;
+                ensure!(
+                    !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_stravia_ee_migrations')"
+                    )
+                    .fetch_one(&mut db)
+                    .await?,
+                    "EE source requires the EE migration tool"
+                );
+                stravia_core::migrations::check_sqlite_source_history(&mut db)
+                    .await
+                    .context(UPGRADE)?;
+                let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
+                    "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version",
+                )
+                .fetch_all(&mut db)
+                .await
+                .context(UPGRADE)?;
+                (Self::Sqlite(db), sqlite_baseline(), rows)
+            }
         };
         ensure!(
-            history.len() == migrations.iter().count()
+            history.len() == migrations.iter().filter(|m| m.version <= V1_LAST).count()
                 && history
                     .iter()
                     .zip(migrations.iter())
@@ -139,7 +146,14 @@ impl Source {
             Self::Sqlite(db) => sqlx::query_as(DIRTY).fetch_one(db).await?,
         };
         if dirty.invalid_rows > 0 {
-            bail!(dirty);
+            let mut error = MigrationError::dirty(dirty.to_string(), "target_attempt_observations");
+            if let MigrationError::DirtyData { report, .. } = &mut error {
+                report
+                    .details
+                    .insert("invalid_rows".into(), json!(dirty.invalid_rows));
+                report.details.insert("violations".into(), json!(dirty));
+            }
+            bail!(error);
         }
         // 相同起点按 id 可确定先后，但 v2 WITHOUT OVERLAPS 不允许把较早的计划写为空区间。
         ensure!(
@@ -149,7 +163,10 @@ impl Source {
             )
             .await?
                 == 0,
-            "provider_cost_plans: duplicate effective_from for one provider would create an empty v2 time range"
+            MigrationError::dirty(
+                "provider_cost_plans: duplicate effective_from for one provider would create an empty v2 time range".into(),
+                "provider_cost_plans"
+            )
         );
         Ok(src)
     }
@@ -178,7 +195,13 @@ impl Source {
         }
         Ok(cols)
     }
-    pub async fn stage(&mut self, target: &mut Pg, table: &str) -> Result<Vec<String>> {
+    pub async fn stage(
+        &mut self,
+        target: &mut Pg,
+        table: &str,
+        progress: &mut Progress<'_>,
+    ) -> Result<Vec<String>> {
+        progress.check()?;
         let mut cols = self.columns(table).await?;
         let mut expr = cols
             .iter()
@@ -239,6 +262,7 @@ impl Source {
                 rows.push(row);
             }
             if !rows.is_empty() && (done || rows.len() == 512) {
+                progress.check()?;
                 sqlx::query(Safe(insert.clone()))
                     .bind(&rows)
                     .execute(&mut *target)

@@ -7933,6 +7933,7 @@ dependencies = [
  "stravia-db",
  "stravia-runtime-contract",
  "stravia-sql",
+ "stravia-v1-to-v2",
  "stravia-vendor-runtime",
  "stravia-workspace-hack",
  "tempfile",
@@ -8174,6 +8175,26 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "stravia-v1-to-v2"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "stravia-core",
+ "stravia-db",
+ "stravia-sql",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
