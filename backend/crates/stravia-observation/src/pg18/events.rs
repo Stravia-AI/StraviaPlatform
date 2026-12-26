@@ -1,6 +1,6 @@
 use super::observations::{ObservationTx, Rejection, Run};
 use crate::storage_codec;
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 
 type Time = DateTime<Utc>;
@@ -9,7 +9,9 @@ pub enum Source<'a> {
     Rejection(&'a Rejection),
 }
 
-/// 明文只经过一次 storage_codec；已压缩/加密的二进制直接交给 EXTERNAL BYTEA。
+const PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
+
+/// 明文只编码一次；已编码输入必须是可完整解码的 storage_codec 单帧。
 pub enum Payload<'a> {
     Plain(&'a [u8]),
     Encoded(&'a [u8]),
@@ -17,8 +19,23 @@ pub enum Payload<'a> {
 impl Payload<'_> {
     fn bytes(self) -> Result<Vec<u8>> {
         match self {
-            Self::Plain(b) => storage_codec::encode(b.into()),
-            Self::Encoded(b) => Ok(b.to_vec()),
+            Self::Plain(b) => {
+                ensure!(b.len() <= PAYLOAD_LIMIT, "event payload too large");
+                storage_codec::encode(b.into())
+            }
+            Self::Encoded(b) => {
+                ensure!(
+                    b.len() <= PAYLOAD_LIMIT + storage_codec::TRAILER_BYTES,
+                    "event payload too large"
+                );
+                let trailer = &b[b.len().saturating_sub(storage_codec::TRAILER_BYTES)..];
+                ensure!(
+                    storage_codec::decoded_size_hint(trailer)? <= PAYLOAD_LIMIT,
+                    "event payload too large"
+                );
+                storage_codec::decode(b)?;
+                Ok(b.to_vec())
+            }
         }
     }
 }
@@ -88,6 +105,12 @@ impl ObservationTx {
         if let Some(id) = rejection {
             sqlx::query("UPDATE rejected_request_observations SET last_event_sequence=greatest(last_event_sequence,$3) WHERE partition_day=$1 AND id=$2")
                 .bind(day).bind(id).bind(sequence).execute(&mut *self.0).await?;
+        } else if let (Some(run), Some(interaction)) = (run, interaction) {
+            // 与 finish 保持相同锁序，崩溃前最后一次已提交事件也能推进水位。
+            sqlx::query("UPDATE inference_run_observations SET last_active_at=greatest(last_active_at,$4),last_event_sequence=greatest(last_event_sequence,$3) WHERE partition_day=$1 AND id=$2")
+                .bind(day).bind(run).bind(sequence).bind(event.occurred_at).execute(&mut *self.0).await?;
+            sqlx::query("UPDATE interaction_observations SET last_active_at=greatest(last_active_at,$4),last_event_sequence=greatest(last_event_sequence,$3) WHERE partition_day=$1 AND id=$2")
+                .bind(day).bind(interaction).bind(sequence).bind(event.occurred_at).execute(&mut *self.0).await?;
         }
         Ok(sequence)
     }
@@ -138,17 +161,24 @@ impl ObservationTx {
     }
 
     pub async fn index_segment(&mut self, run: &Run, sequence: i64, s: Segment<'_>) -> Result<()> {
+        // 限制单段分词输入，避免构造向量本身越限；合并前 strip 既去词位又解 TOAST，
+        // 按未压缩向量大小预检，不能用磁盘压缩大小估计 PG 的 1 MiB 硬限。
+        let text = &s.text[..s.text.floor_char_boundary(64 * 1024)];
         sqlx::query("WITH segment AS (
             INSERT INTO history_search_segments (partition_day,interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)
             SELECT e.partition_day,e.interaction_id,i.principal,i.root_id,e.sequence,$4,$5,e.occurred_at,$6,$7,to_tsvector('simple',$8)
             FROM observation_events e JOIN interaction_observations i ON (i.partition_day,i.id)=(e.partition_day,e.interaction_id)
             WHERE e.partition_day=$1 AND e.run_id=$2 AND e.sequence=$3 RETURNING *)
-            INSERT INTO history_search_interactions AS h (partition_day,interaction_id,principal,root_id,occurred_at,last_event_sequence,segment_count,merged_tokens)
-            SELECT partition_day,interaction_id,principal,root_id,occurred_at,event_sequence,1,tokens FROM segment
-            ON CONFLICT (partition_day,interaction_id) DO UPDATE SET merged_tokens=h.merged_tokens || excluded.merged_tokens,
+            INSERT INTO history_search_interactions AS h (partition_day,interaction_id,principal,root_id,occurred_at,last_event_sequence,segment_count,merged_tokens,last_commit_xid,truncated)
+            SELECT partition_day,interaction_id,principal,root_id,occurred_at,event_sequence,1,strip(tokens),pg_current_xact_id(),$9 FROM segment
+            ON CONFLICT (partition_day,interaction_id) DO UPDATE SET
+            (merged_tokens,truncated)=(SELECT CASE WHEN over_limit THEN h.merged_tokens ELSE h.merged_tokens || excluded.merged_tokens END,
+                over_limit OR excluded.truncated FROM (SELECT h.truncated OR
+                    pg_column_size(strip(h.merged_tokens))+pg_column_size(excluded.merged_tokens)>=1048576 AS over_limit) budget),
+            last_commit_xid=greatest(h.last_commit_xid,excluded.last_commit_xid),
             occurred_at=greatest(h.occurred_at,excluded.occurred_at),last_event_sequence=greatest(h.last_event_sequence,excluded.last_event_sequence),
             segment_count=h.segment_count+1 RETURNING interaction_id")
-            .bind(run.interaction.day).bind(&run.id).bind(sequence).bind(s.ordinal).bind(s.weight).bind(s.byte_start).bind(s.byte_end).bind(s.text).fetch_one(&mut *self.0).await?;
+            .bind(run.interaction.day).bind(&run.id).bind(sequence).bind(s.ordinal).bind(s.weight).bind(s.byte_start).bind(s.byte_end).bind(text).bind(text.len()!=s.text.len()).fetch_one(&mut *self.0).await?;
         Ok(())
     }
 }

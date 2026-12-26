@@ -182,10 +182,10 @@ impl ObservationTx {
         sqlx::query("UPDATE model_turn_observations SET status=$4,finished_at=$5,last_event_sequence=greatest(last_event_sequence,$6)
             WHERE partition_day=$1 AND id=$2 AND run_id=$3 RETURNING id")
             .bind(run.interaction.day).bind(turn).bind(&run.id).bind(status).bind(at).bind(sequence).fetch_one(&mut *self.0).await?;
-        sqlx::query("UPDATE inference_run_observations SET status=$3,finished_at=$4,last_active_at=$4,last_event_sequence=greatest(last_event_sequence,$5)
+        sqlx::query("UPDATE inference_run_observations SET status=$3,finished_at=$4,last_active_at=greatest(last_active_at,$4),last_event_sequence=greatest(last_event_sequence,$5)
             WHERE partition_day=$1 AND id=$2 RETURNING id")
             .bind(run.interaction.day).bind(&run.id).bind(status).bind(at).bind(sequence).fetch_one(&mut *self.0).await?;
-        sqlx::query("UPDATE interaction_observations SET status=$3,last_active_at=$4,last_event_sequence=greatest(last_event_sequence,$5)
+        sqlx::query("UPDATE interaction_observations SET status=$3,last_active_at=greatest(last_active_at,$4),last_event_sequence=greatest(last_event_sequence,$5)
             WHERE partition_day=$1 AND id=$2 RETURNING id")
             .bind(run.interaction.day).bind(&run.interaction.id).bind(status).bind(at).bind(sequence).fetch_one(&mut *self.0).await?;
         Ok(())

@@ -9,17 +9,17 @@ const CLAIM:&str="SELECT id FROM stats_rollup_outbox WHERE source_kind=3
     AND NOT (payload ? '_dead') AND coalesce((payload->>'_retry_at')::timestamptz,'-infinity')<=now()
     ORDER BY id LIMIT 256 FOR UPDATE SKIP LOCKED";
 
-// 每个结算事实分别贡献一次 API Key（无 Key 时项目或后端）用量和一次上游模型用量。
-// owner 参与桶键，避免同一 Key 变更归属后把旧账转给新操作员。两个目标都按主键排序加锁。
+// attempt 只贡献上游请求，逻辑请求由 run/turn 计数。与历史桶使用相同的裸 ID 和空串哨兵。
+// 两类桶都按主键排序加锁；只有个人 Key 边际桶记录不可换绑的归属快照。
 const FOLD:&str="WITH claimed AS (
     DELETE FROM stats_rollup_outbox WHERE id=ANY($1) RETURNING bucket_start,payload
 ), facts AS MATERIALIZED (
     SELECT bucket_start,b.*,coalesce(provider_id,worker_id) AS backend_id,
-        CASE WHEN api_key_id IS NOT NULL THEN 'api_key' WHEN project_id IS NOT NULL THEN 'project' ELSE backend_kind END AS scope,
-        coalesce(api_key_id,project_id,provider_id,worker_id) AS entity
+        CASE WHEN input_tokens IS NOT NULL AND cache_read_tokens IS NOT NULL
+            THEN greatest(input_tokens-cache_read_tokens,0) END AS net_input
     FROM claimed CROSS JOIN LATERAL jsonb_to_record(payload) b(
         charged_at timestamptz,api_key_id text,project_id text,owner_user_id text,backend_kind text,
-        provider_id text,worker_id text,upstream_model text,input_tokens bigint,output_tokens bigint,
+        provider_id text,worker_id text,route_id text,upstream_model text,input_tokens bigint,output_tokens bigint,
         cache_read_tokens bigint,cache_write_tokens bigint,cost_basis text,cost_custom_nanos bigint,cost_usd_nanos bigint,
         billing_state text,billing_custom_nanos bigint,billing_usd_unconverted_nanos bigint)
 ), usage AS (
@@ -27,14 +27,20 @@ const FOLD:&str="WITH claimed AS (
         upstream_request_count,input_tokens_sum,input_tokens_known,output_tokens_sum,output_tokens_known,
         cache_read_tokens_sum,cache_read_tokens_known,cache_write_tokens_sum,cache_write_tokens_known,last_used_at,
         cost_custom_nanos,cost_usd_unconverted_nanos,cost_known_count,cost_unknown_count,
+        payg_cost_custom_nanos,payg_cost_usd_unconverted_nanos,payg_cost_known_count,payg_cost_unknown_count,
         billing_custom_nanos,billing_usd_unconverted_nanos,billing_charged_count,billing_unknown_count)
-    SELECT scope,jsonb_build_array(entity,owner_user_id)::text,bucket_start,entity,owner_user_id,entity,
-        count(*),coalesce(sum(input_tokens),0),count(input_tokens),coalesce(sum(output_tokens),0),count(output_tokens),
+    SELECT scope,entity,bucket_start,nullif(entity,''),max(owner_user_id) FILTER (WHERE scope='api_key'),entity,
+        count(*) FILTER (WHERE scope<>'model'),coalesce(sum(net_input),0),count(net_input),coalesce(sum(output_tokens),0),count(output_tokens),
         coalesce(sum(cache_read_tokens),0),count(cache_read_tokens),coalesce(sum(cache_write_tokens),0),count(cache_write_tokens),max(charged_at),
         coalesce(sum(cost_custom_nanos),0),coalesce(sum(cost_usd_nanos) FILTER (WHERE cost_custom_nanos IS NULL),0),
         count(cost_usd_nanos),count(*) FILTER (WHERE cost_basis IS NOT NULL AND cost_usd_nanos IS NULL),
-        sum(billing_custom_nanos),sum(billing_usd_unconverted_nanos),count(*) FILTER (WHERE billing_state='charged'),count(*) FILTER (WHERE billing_state='unknown')
-    FROM facts GROUP BY scope,entity,owner_user_id,bucket_start ORDER BY 1,2,3
+        coalesce(sum(cost_custom_nanos) FILTER (WHERE cost_basis='usage'),0),
+        coalesce(sum(cost_usd_nanos) FILTER (WHERE cost_basis='usage' AND cost_custom_nanos IS NULL),0),
+        count(cost_usd_nanos) FILTER (WHERE cost_basis='usage'),count(*) FILTER (WHERE cost_basis='usage' AND cost_usd_nanos IS NULL),
+        coalesce(sum(billing_custom_nanos),0),coalesce(sum(billing_usd_unconverted_nanos),0),count(*) FILTER (WHERE billing_state='charged'),count(*) FILTER (WHERE billing_state='unknown')
+    FROM facts CROSS JOIN LATERAL (VALUES ('global',''),('model',route_id),('api_key',api_key_id),
+        ('project',project_id),('project_api_key:'||project_id,api_key_id),(backend_kind,backend_id)) d(scope,entity)
+    WHERE scope IS NOT NULL AND entity IS NOT NULL GROUP BY scope,entity,bucket_start ORDER BY 1,2,3
     ON CONFLICT (scope,identity,bucket_start) DO UPDATE SET
         upstream_request_count=u.upstream_request_count+excluded.upstream_request_count,
         input_tokens_sum=u.input_tokens_sum+excluded.input_tokens_sum,input_tokens_known=u.input_tokens_known+excluded.input_tokens_known,
@@ -44,6 +50,11 @@ const FOLD:&str="WITH claimed AS (
         last_used_at=greatest(u.last_used_at,excluded.last_used_at),cost_custom_nanos=u.cost_custom_nanos+excluded.cost_custom_nanos,
         cost_usd_unconverted_nanos=u.cost_usd_unconverted_nanos+excluded.cost_usd_unconverted_nanos,
         cost_known_count=u.cost_known_count+excluded.cost_known_count,cost_unknown_count=u.cost_unknown_count+excluded.cost_unknown_count,
+        owner_user_id=coalesce(u.owner_user_id,excluded.owner_user_id),
+        payg_cost_custom_nanos=u.payg_cost_custom_nanos+excluded.payg_cost_custom_nanos,
+        payg_cost_usd_unconverted_nanos=u.payg_cost_usd_unconverted_nanos+excluded.payg_cost_usd_unconverted_nanos,
+        payg_cost_known_count=u.payg_cost_known_count+excluded.payg_cost_known_count,
+        payg_cost_unknown_count=u.payg_cost_unknown_count+excluded.payg_cost_unknown_count,
         billing_custom_nanos=u.billing_custom_nanos+excluded.billing_custom_nanos,
         billing_usd_unconverted_nanos=u.billing_usd_unconverted_nanos+excluded.billing_usd_unconverted_nanos,
         billing_charged_count=u.billing_charged_count+excluded.billing_charged_count,billing_unknown_count=u.billing_unknown_count+excluded.billing_unknown_count
@@ -51,10 +62,13 @@ const FOLD:&str="WITH claimed AS (
 INSERT INTO model_rollups_15m AS m (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key,label,request_count,
     input_tokens_sum,input_tokens_known,output_tokens_sum,output_tokens_known,
     cache_read_tokens_sum,cache_read_tokens_known,cache_write_tokens_sum,cache_write_tokens_known)
-SELECT scope,entity,'upstream',bucket_start,backend_id,upstream_model,upstream_model,count(*),
-    coalesce(sum(input_tokens),0),count(input_tokens),coalesce(sum(output_tokens),0),count(output_tokens),
+SELECT scope,entity,kind,bucket_start,backend,model,model,
+    count(*) FILTER (WHERE kind='upstream' OR scope IN ('provider','worker')),
+    coalesce(sum(net_input),0),count(net_input),coalesce(sum(output_tokens),0),count(output_tokens),
     coalesce(sum(cache_read_tokens),0),count(cache_read_tokens),coalesce(sum(cache_write_tokens),0),count(cache_write_tokens)
-FROM facts GROUP BY scope,entity,bucket_start,backend_id,upstream_model ORDER BY 1,2,3,4,5,6
+FROM facts CROSS JOIN LATERAL (VALUES (backend_kind,backend_id),('api_key',api_key_id),('project',project_id)) d(scope,entity)
+CROSS JOIN LATERAL (VALUES ('upstream',backend_id,upstream_model),('route','',route_id)) m(kind,backend,model)
+WHERE entity IS NOT NULL GROUP BY scope,entity,kind,bucket_start,backend,model ORDER BY 1,2,3,4,5,6
 ON CONFLICT (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key) DO UPDATE SET
     request_count=m.request_count+excluded.request_count,
     input_tokens_sum=m.input_tokens_sum+excluded.input_tokens_sum,input_tokens_known=m.input_tokens_known+excluded.input_tokens_known,

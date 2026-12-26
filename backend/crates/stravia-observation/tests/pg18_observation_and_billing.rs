@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::try_join_all;
 use std::{num::NonZeroU32, time::Duration};
+use stravia_db::LeaderRunOutcome;
 use stravia_db::{
     CE_DAILY_DETACH_ORDER, DbPool,
     test_harness::{LocalPg18Cluster, TemplateDb},
@@ -17,6 +18,9 @@ use stravia_observation::{
         rollup_worker::StatsRollupWorker,
     },
     storage_codec,
+};
+use stravia_runtime_contract::replica_lease::{
+    ReplicaLease, ReplicaLeaseRegistration, ReplicaRole,
 };
 use tokio::time::timeout;
 
@@ -52,7 +56,6 @@ async fn pg18_observation_and_billing() -> Result<()> {
             .await?,
         "Asia/Shanghai"
     );
-    single.close().await;
     // 已过期的清零计划在同一次扣费中滚动；过期前金额不能带到新周期。
     sqlx::query(r#"INSERT INTO spend_ledgers (owner_kind,owner_id,spent_custom_nanos,next_reset_at,reset_policy)
         VALUES (3,'operator',100,now()-interval '40 days','{"type":"monthly","day":1,"time":"00:00","timezone":"UTC"}')"#)
@@ -67,8 +70,30 @@ async fn pg18_observation_and_billing() -> Result<()> {
     );
     batches(pool, now).await?;
     rollups(pool, now).await?;
-    let report =
-        retention::maintain(pool, now + TimeDelta::days(1), NonZeroU32::new(1).unwrap()).await?;
+    billing_edges(&single, pool, midnight).await?;
+    single.close().await;
+    let leader = pool.replica_lease(ReplicaLeaseRegistration::new("a", ReplicaRole::Gateway));
+    let follower = pool.replica_lease(ReplicaLeaseRegistration::new("b", ReplicaRole::Gateway));
+    leader.acquire().await?;
+    follower.acquire().await?;
+    let days = NonZeroU32::new(1).unwrap();
+    let today = now + TimeDelta::days(1);
+    assert_eq!(
+        retention::maintain(pool, &follower, today, days).await?,
+        LeaderRunOutcome::SkippedNotLeader {
+            leader_id: Some("a".into())
+        }
+    );
+    let LeaderRunOutcome::Executed(report) =
+        retention::maintain(pool, &leader, today, days).await?
+    else {
+        anyhow::bail!("maintenance leader skipped")
+    };
+    for day in [today, today + TimeDelta::days(1)] {
+        for table in CE_DAILY_DETACH_ORDER {
+            assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_inherits WHERE inhparent=to_regclass($1) AND inhrelid=to_regclass($2))").bind(table).bind(format!("{table}_p{}",day.format("%Y%m%d"))).fetch_one(pool.primary()).await?);
+        }
+    }
     let suffix = (midnight - TimeDelta::days(1)).format("%Y%m%d");
     let expected: Vec<_> = CE_DAILY_DETACH_ORDER
         .iter()
@@ -87,7 +112,7 @@ async fn pg18_observation_and_billing() -> Result<()> {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM billing_entries")
             .fetch_one(pool.primary())
             .await?,
-        323
+        324 + 9
     );
     db.cleanup().await?;
     Ok(())
@@ -127,6 +152,34 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
     )
     .await?;
     let raw = vec![42; 32768];
+    let encoded = storage_codec::encode(raw.as_slice().into())?;
+    let oversized = vec![0; 8 * 1024 * 1024 + 15];
+    let compressed = storage_codec::encode(oversized.as_slice().into())?;
+    let mut damaged = encoded.clone();
+    damaged[0] ^= 1;
+    let corrupt = storage_codec::decode(&damaged).unwrap_err().to_string();
+    for (payload, reason) in [
+        (Payload::Encoded(b"encoded"), "truncated storage payload"),
+        (Payload::Encoded(&damaged), corrupt.as_str()),
+        (Payload::Plain(&oversized), "event payload too large"),
+        (Payload::Encoded(&compressed), "event payload too large"),
+        (Payload::Encoded(&oversized), "event payload too large"),
+    ] {
+        let err = tx
+            .append(
+                Source::Run(&run),
+                Event {
+                    occurred_at: end,
+                    kind: "event",
+                    attrs: Some(payload),
+                    item: None,
+                    contents: &[],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), reason);
+    }
     let sequence = tx
         .append(
             Source::Run(&run),
@@ -139,7 +192,7 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
                     complete: true,
                     turn: Some("t"),
                     attempt: Some("a"),
-                    envelope: Some(Payload::Encoded(b"encoded")),
+                    envelope: Some(Payload::Encoded(&encoded)),
                 }),
                 contents: &[Content {
                     id: content,
@@ -195,7 +248,7 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
         },
     )
     .await?;
-    tx.finish(&run, "t", "completed", end, sequence).await?;
+    tx.finish(&run, "t", "completed", midnight, 0).await?;
     tx.commit().await?;
     let key = Interaction::load(pool, start.date_naive(), "i").await?;
     assert_eq!(key.partition_day(), start.date_naive());
@@ -205,7 +258,46 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
         .bind(key.partition_day()).bind(sequence).fetch_one(pool.primary()).await?;
     assert_eq!(at, end);
     assert_eq!(storage_codec::decode(&attrs)?.as_ref(), raw);
-    assert_eq!(envelope, b"encoded");
+    assert_eq!(storage_codec::decode(&envelope)?.as_ref(), raw);
+    assert_eq!(CE_DAILY_DETACH_ORDER.len(), 12);
+    for table in CE_DAILY_DETACH_ORDER {
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*) FROM {table} WHERE partition_day=$1"
+        )))
+        .bind(key.partition_day())
+        .fetch_one(pool.primary())
+        .await?;
+        assert_eq!(
+            count,
+            match *table {
+                "observation_events" | "observation_ephemeral_refs" => 2,
+                _ => 1,
+            },
+            "{table}"
+        );
+    }
+    let watermarks:(i64,i64,DateTime<Utc>,bool)=sqlx::query_as("SELECT i.last_event_sequence,r.last_event_sequence,r.last_active_at,h.last_commit_xid=e.commit_xid AND h.last_commit_xid < pg_snapshot_xmin(pg_current_snapshot()) FROM interaction_observations i CROSS JOIN inference_run_observations r CROSS JOIN history_search_interactions h CROSS JOIN observation_events e WHERE e.sequence=$1").bind(sequence).fetch_one(pool.primary()).await?;
+    assert_eq!(watermarks, (sequence, sequence, end, true));
+    let mut tx = ObservationTx::begin(pool).await?;
+    for ordinal in 1..=16 {
+        let text = (0..6000)
+            .map(|n| format!("w{ordinal:02}{n:05} "))
+            .collect::<String>();
+        tx.index_segment(
+            &run,
+            sequence,
+            Segment {
+                ordinal,
+                weight: 1,
+                byte_start: 0,
+                byte_end: text.len() as i64,
+                text: &text,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    assert!(sqlx::query_scalar::<_,bool>("SELECT truncated AND segment_count=17 AND last_commit_xid > (SELECT commit_xid FROM observation_events WHERE sequence=$1) AND merged_tokens @@ plainto_tsquery('simple','abc') FROM history_search_interactions").bind(sequence).fetch_one(pool.primary()).await?);
     Ok(run)
 }
 
@@ -225,7 +317,7 @@ fn usage(now: DateTime<Utc>, id: usize) -> AttemptUsage {
         upstream_model: "model".into(),
         input_tokens: Some(3),
         output_tokens: Some(5),
-        cache_read_tokens: None,
+        cache_read_tokens: Some(0),
         cache_write_tokens: Some(0),
         amounts: AttemptAmounts {
             cost_basis: CostBasis::Usage,
@@ -247,13 +339,9 @@ async fn concurrent_writes(pool: &DbPool, run: &Run, now: DateTime<Utc>) -> Resu
     assert_eq!(totals, (1, 1, 3, 7));
     let mut invalid = usage(now, 999);
     invalid.owner_user_id = Some("".into());
-    let err = settle(pool, &[invalid])
-        .await
-        .unwrap_err()
-        .downcast::<sqlx::Error>()?;
     assert_eq!(
-        err.as_database_error().unwrap().code().as_deref(),
-        Some("23514")
+        settle(pool, &[invalid]).await.unwrap_err().to_string(),
+        "invalid settlement identifier"
     );
     let events = try_join_all((0..64).map(|_| async move {
         let mut tx = ObservationTx::begin(pool).await?;
@@ -317,8 +405,146 @@ async fn batches(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
         .unwrap();
     assert!(before.elapsed() >= Duration::from_millis(100));
     let last = b.enqueue(usage(now, 322)).await?;
-    assert_eq!(b.shutdown().await?, 258);
+    let stats = b.shutdown().await?;
+    assert_eq!((stats.inserted, stats.failed), (258, 0));
     last.await?.unwrap();
+    Ok(())
+}
+
+async fn billing_edges(single: &DbPool, pool: &DbPool, midnight: DateTime<Utc>) -> Result<()> {
+    let bucket = midnight + TimeDelta::hours(2);
+    let at = bucket + TimeDelta::minutes(14);
+    let make = |i| {
+        let mut u = usage(at, i);
+        u.backend = billing::Backend::Worker {
+            worker_id: "worker".into(),
+        };
+        u.api_key_id = Some("personal".into());
+        u.project_id = Some("org".into());
+        u.owner_user_id = Some("other".into());
+        u.route_id = "other-route".into();
+        u.cache_read_tokens = Some(2);
+        u.amounts.cost = Some(Amount {
+            usd_nanos: 4,
+            custom_nanos: Some(11),
+        });
+        u
+    };
+    let mut invalid = make(400);
+    invalid.amounts.billing = None;
+    invalid.run_id = " ".into();
+    assert_eq!(
+        settle(single, &[invalid]).await.unwrap_err().to_string(),
+        "invalid settlement identifier"
+    );
+    for (usd_nanos, custom_nanos) in [(-1, Some(0)), (0, Some(-1))] {
+        let mut invalid = make(400);
+        invalid.amounts.cost = Some(Amount {
+            usd_nanos,
+            custom_nanos,
+        });
+        assert_eq!(
+            settle(single, &[invalid]).await.unwrap_err().to_string(),
+            "negative cost"
+        );
+    }
+    sqlx::query(r#"INSERT INTO spend_ledgers(owner_kind,owner_id,spent_custom_nanos,next_reset_at,reset_policy) VALUES
+        (1,'personal',100,now()-interval '40 days',NULL),(2,'org',100,now()-interval '40 days','{"type":"monthly","day":1,"time":"00:00","timezone":"Asia/Shanghai"}')"#).execute(single.primary()).await?;
+    let mut overflow = make(400);
+    overflow.amounts.billing = Some(BillingOutcome::Charged(Amount {
+        usd_nanos: 1,
+        custom_nanos: Some(i64::MAX),
+    }));
+    assert_eq!(
+        settle(single, &[overflow, make(401)])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "custom charge overflow"
+    );
+    let mut usd = make(400);
+    let amount = Amount {
+        usd_nanos: 5,
+        custom_nanos: None,
+    };
+    usd.amounts.cost = Some(amount);
+    usd.amounts.billing = Some(BillingOutcome::Charged(amount));
+    let mut subscription = make(401);
+    subscription.amounts.cost_basis = CostBasis::Subscription;
+    subscription.amounts.billing = Some(BillingOutcome::Unknown);
+    let mut untracked = make(402);
+    untracked.amounts.cost_basis = CostBasis::Untracked;
+    untracked.amounts.billing = None;
+    let mut unknown = make(403);
+    unknown.amounts.cost = None;
+    assert_eq!(
+        settle(
+            single,
+            &[
+                usd.clone(),
+                usd,
+                subscription,
+                untracked,
+                unknown,
+                make(404)
+            ]
+        )
+        .await?,
+        5
+    );
+    let worker = StatsRollupWorker::new(single.clone());
+    assert_eq!(worker.fold_once().await?, 5);
+    sqlx::query("ALTER TABLE billing_entries ADD CONSTRAINT poison CHECK(attempt_id <> 'a406')")
+        .execute(single.primary())
+        .await?;
+    let b = AttemptUsageBatcher::start(single.clone());
+    let mut invalid = make(406);
+    invalid.amounts.billing = Some(BillingOutcome::Unknown);
+    invalid.api_key_id = Some(" ".into());
+    assert_eq!(
+        b.enqueue(invalid).await.unwrap_err().to_string(),
+        "invalid settlement identifier"
+    );
+    let good = b.enqueue(make(405)).await?;
+    let bad = b.enqueue(make(406)).await?;
+    let other = b.enqueue(make(407)).await?;
+    good.await?.unwrap();
+    let err = bad.await?.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<sqlx::Error>()
+            .unwrap()
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("23514")
+    );
+    other.await?.unwrap();
+    sqlx::query("ALTER TABLE billing_entries DROP CONSTRAINT poison")
+        .execute(single.primary())
+        .await?;
+    b.enqueue(make(406)).await?.await?.unwrap();
+    let stats = b.shutdown().await?;
+    assert_eq!((stats.inserted, stats.failed), (3, 1));
+    let left = [make(407), make(408)];
+    let right = [make(408), make(407)];
+    let (x, y) = tokio::try_join!(settle(pool, &left), settle(pool, &right))?;
+    assert_eq!(x + y, 1);
+    assert_eq!(worker.fold_once().await?, 4);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW TIME ZONE")
+            .fetch_one(single.primary())
+            .await?,
+        "Asia/Shanghai"
+    );
+    let spend:Vec<(i64,i64,bool)>=sqlx::query_as("SELECT spent_custom_nanos,spent_usd_unconverted_nanos,next_reset_at>now() FROM spend_ledgers WHERE owner_id IN ('personal','org') ORDER BY owner_kind").fetch_all(single.primary()).await?;
+    assert_eq!(spend, [(142, 5, false), (42, 5, true)]);
+    let rows:Vec<(String,String,bool)>=sqlx::query_as("SELECT scope,identity,owner_user_id IS NOT DISTINCT FROM 'other' FROM usage_rollups_15m WHERE bucket_start=$1 AND (scope,identity) IN (('api_key','personal'),('model','other-route'),('worker','worker'),('project','org'),('project_api_key:org','personal')) AND payg_cost_custom_nanos=55 AND payg_cost_usd_unconverted_nanos=5 AND payg_cost_known_count=6 AND payg_cost_unknown_count=1 AND cost_custom_nanos=66 AND cost_known_count=7 AND cost_unknown_count=1 AND billing_custom_nanos=42 AND billing_usd_unconverted_nanos=5 AND billing_charged_count=7 AND billing_unknown_count=1 AND total_tokens=54").bind(bucket).fetch_all(single.primary()).await?;
+    assert_eq!(rows.len(), 5);
+    for (scope, _, owned) in rows {
+        assert_eq!(owned, scope == "api_key");
+    }
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM model_rollups_15m WHERE bucket_start=$1 AND (filter_scope,filter_id) IN (('worker','worker'),('project','org'),('api_key','personal')) AND (model_kind,provider_id,model_key) IN (('upstream','worker','model'),('route','','other-route')) AND request_count=CASE WHEN model_kind='route' AND filter_scope<>'worker' THEN 0 ELSE 9 END AND input_tokens_sum=9 AND output_tokens_sum=45").bind(bucket).fetch_one(single.primary()).await?,6);
     Ok(())
 }
 
@@ -347,13 +573,22 @@ async fn rollups(pool: &DbPool, now: DateTime<Utc>) -> Result<()> {
             .await?;
     assert_eq!(charged, expected);
     let bucket = DateTime::from_timestamp_secs(now.timestamp().div_euclid(900) * 900).unwrap();
-    let usage:(i64,i64,i64)=sqlx::query_as("SELECT sum(billing_custom_nanos)::bigint,sum(upstream_request_count)::bigint,sum(total_tokens)::bigint FROM usage_rollups_15m WHERE bucket_start=$1 AND owner_user_id='operator'").bind(bucket).fetch_one(pool.primary()).await?;
-    assert_eq!(usage, (expected, 323, 323 * 8));
+    let totals:(i64,i64,i64)=sqlx::query_as("SELECT sum(billing_custom_nanos)::bigint,sum(upstream_request_count)::bigint,sum(total_tokens)::bigint FROM usage_rollups_15m WHERE bucket_start=$1 AND owner_user_id='operator'").bind(bucket).fetch_one(pool.primary()).await?;
+    assert_eq!(totals, (expected, 323, 323 * 8));
+    for (scope, identity) in [("global", ""), ("provider", "provider")] {
+        let marginal:(i64,i64,i64,i64,bool)=sqlx::query_as("SELECT billing_custom_nanos,upstream_request_count,total_tokens,payg_cost_unknown_count,owner_user_id IS NULL FROM usage_rollups_15m WHERE scope=$1 AND identity=$2 AND bucket_start=$3").bind(scope).bind(identity).bind(bucket).fetch_one(pool.primary()).await?;
+        assert_eq!(marginal, (expected, 323, 323 * 8, 323, true));
+    }
     // DDL 中模型表只有请求数与 token，不把金额伪装成 token。
-    let model:(i64,i64)=sqlx::query_as("SELECT sum(request_count)::bigint,sum(input_tokens_sum+output_tokens_sum)::bigint FROM model_rollups_15m WHERE bucket_start=$1").bind(bucket).fetch_one(pool.primary()).await?;
-    assert_eq!(model, (usage.1, usage.2));
+    let model:(i64,i64)=sqlx::query_as("SELECT sum(request_count)::bigint,sum(input_tokens_sum+output_tokens_sum)::bigint FROM model_rollups_15m WHERE bucket_start=$1 AND filter_scope IN ('provider','worker') AND model_kind='upstream'").bind(bucket).fetch_one(pool.primary()).await?;
+    assert_eq!(model, (totals.1, totals.2));
     sqlx::query("INSERT INTO stats_rollup_outbox (source_kind,source_id,bucket_start,payload) VALUES(3,'bad',now(),'{\"input_tokens\":\"bad\"}')").execute(pool.primary()).await?;
-    assert_eq!(a.fold_once().await?, 1);
+    assert_eq!(settle(pool, &[usage(now, 323)]).await?, 1);
+    let (shutdown, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(async move { b.run(rx).await });
+    shutdown.send(true)?;
+    timeout(Duration::from_secs(5), worker).await???;
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT upstream_request_count FROM usage_rollups_15m WHERE scope='global' AND identity='' ").fetch_one(pool.primary()).await?,324);
     assert_eq!(a.fold_once().await?, 0);
     let code: String = sqlx::query_scalar(
         "SELECT payload->>'_sqlstate' FROM stats_rollup_outbox WHERE source_id='bad'",

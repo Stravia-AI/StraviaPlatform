@@ -32,6 +32,7 @@ pub struct AttemptUsage {
     pub backend: Backend,
     pub route_id: String,
     pub upstream_model: String,
+    /// 含缓存读取的总输入。推理汇总仅在两项均已知时统计净输入，无缓存传 Some(0)。
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
@@ -52,9 +53,38 @@ impl AttemptUsage {
             None => ("unbilled", 0, 0),
         }
     }
-    fn payload(&self) -> Result<Json<serde_json::Value>> {
-        let (state, custom, usd) = self.charge();
-        ensure!(custom >= 0 && usd >= 0, "negative charge");
+    pub(super) fn validate(&self) -> Result<()> {
+        let backend = match &self.backend {
+            Backend::Provider { provider_id } => provider_id,
+            Backend::Worker { worker_id } => worker_id,
+        };
+        for id in [
+            Some(&self.attempt_id),
+            Some(&self.interaction_id),
+            Some(&self.run_id),
+            Some(backend),
+            Some(&self.route_id),
+            Some(&self.upstream_model),
+            self.api_key_id.as_ref(),
+            self.project_id.as_ref(),
+            self.owner_user_id.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(
+                !id.trim().is_empty() && !id.contains('\0'),
+                "invalid settlement identifier"
+            );
+        }
+        let valid = |a: &Amount| a.usd_nanos >= 0 && a.custom_nanos.is_none_or(|n| n >= 0);
+        ensure!(
+            self.amounts.cost.as_ref().is_none_or(valid),
+            "negative cost"
+        );
+        if let Some(BillingOutcome::Charged(a)) = &self.amounts.billing {
+            ensure!(valid(a), "negative charge");
+        }
         ensure!(
             [
                 self.input_tokens,
@@ -67,6 +97,11 @@ impl AttemptUsage {
             .all(|n| n >= 0),
             "negative token count"
         );
+        Ok(())
+    }
+    fn payload(&self) -> Result<Json<serde_json::Value>> {
+        self.validate()?;
+        let (state, custom, usd) = self.charge();
         let basis = self.amounts.cost_basis.attempt_basis();
         let cost = basis.and(self.amounts.cost);
         let mut p = serde_json::to_value(self)?;
@@ -98,6 +133,14 @@ const ENQUEUE: &str = "WITH batch AS MATERIALIZED (
         p - ARRAY['interaction_id','run_id','attempt_id'] FROM batch JOIN inserted USING(charged_at,attempt_id)
 ) SELECT n FROM batch JOIN inserted USING(charged_at,attempt_id)";
 
+fn ordinal(n: i64, len: usize) -> Result<usize> {
+    usize::try_from(n)
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .filter(|&i| i < len)
+        .context("invalid settlement ordinality")
+}
+
 pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
     if entries.is_empty() {
         return Ok(0);
@@ -116,7 +159,7 @@ pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
         .await?;
     let mut deltas = BTreeMap::new();
     for &index in &accepted {
-        let entry = &entries[index as usize - 1];
+        let entry = &entries[ordinal(index, entries.len())?];
         let (state, custom, usd) = entry.charge();
         if state != "charged" {
             continue;
@@ -163,23 +206,33 @@ async fn credit(
         if let Some(due) = row.try_get::<Option<DateTime<Utc>>, _>("next_reset_at")?
             && due <= now
         {
-            let Json(policy): Json<SpendResetPolicy> = row.try_get("reset_policy")?;
+            let Some(Json(policy)) =
+                row.try_get::<Option<Json<SpendResetPolicy>>, _>("reset_policy")?
+            else {
+                tracing::warn!("due spend ledger has no reset policy; preserving balance");
+                continue;
+            };
             let (reset, deadline) = policy.rollover(due.timestamp(), now.timestamp())?;
-            let index = row.try_get::<i64, _>("n")? as usize - 1;
+            let index = ordinal(row.try_get("n")?, ids.len())?;
             resets[index] = Some(reset.parse()?);
             next[index] =
                 Some(DateTime::from_timestamp_secs(deadline).context("invalid reset deadline")?);
         }
     }
-    let changes=sqlx::query("MERGE INTO spend_ledgers s USING
+    let changes:Vec<bool>=sqlx::query_scalar("MERGE INTO spend_ledgers s USING
         unnest($1::smallint[],$2::text[],$3::bigint[],$4::bigint[],$5::timestamptz[],$6::timestamptz[]) d(kind,id,custom,usd,reset,deadline)
         ON s.owner_kind=d.kind AND s.owner_id=d.id
         WHEN MATCHED THEN UPDATE SET
         spent_custom_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_custom_nanos ELSE 0 END)+d.custom,
         spent_usd_unconverted_nanos=(CASE WHEN d.reset IS NULL THEN s.spent_usd_unconverted_nanos ELSE 0 END)+d.usd,
         reset_at=coalesce(d.reset,s.reset_at),next_reset_at=coalesce(d.deadline,s.next_reset_at),updated_at=now()
-        RETURNING merge_action(), OLD.*, NEW.*")
+        RETURNING merge_action()='UPDATE' AND (OLD.owner_kind,OLD.owner_id)=(NEW.owner_kind,NEW.owner_id)
+          AND NEW.spent_custom_nanos-d.custom=CASE WHEN d.reset IS NULL THEN OLD.spent_custom_nanos ELSE 0 END
+          AND NEW.spent_usd_unconverted_nanos-d.usd=CASE WHEN d.reset IS NULL THEN OLD.spent_usd_unconverted_nanos ELSE 0 END")
         .bind(&kinds).bind(&ids).bind(custom).bind(usd).bind(resets).bind(next).fetch_all(&mut **tx).await?;
-    ensure!(changes.len() == ids.len(), "incomplete spend merge");
+    ensure!(
+        changes.len() == ids.len() && changes.iter().all(|&valid| valid),
+        "incomplete spend merge"
+    );
     Ok(())
 }
