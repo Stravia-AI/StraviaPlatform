@@ -8,8 +8,8 @@ import UsageCount from './usage-count.svelte'
 let { usage }: { usage: ConfirmedUsage } = $props()
 const ratio = $derived(diagnosticCacheRatio(usage))
 const counts = $derived([
-  [m.observation_usage_cache_read(), usage.cache_read_tokens],
-  [m.observation_usage_cache_write(), usage.cache_write_tokens],
+  [m.observation_diag_read(), usage.cache_read_tokens],
+  [m.observation_diag_write(), usage.cache_write_tokens],
 ] as const)
 </script>
 

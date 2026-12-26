@@ -169,7 +169,7 @@ async function showRunInDiagnostics(runId: string) {
 </script>
 
 {#snippet eventRow(event: TimelineEvent)}
-  {@const summary = observationEventSummary(event, mode)}
+  {@const summary = observationEventSummary(event, mode, event.run_id ? timeline.metrics.get(event.run_id) : undefined)}
   <!-- 原始详情展示存储的事件：合并事件拆出的尝试行与轮次行都指向同一条存储记录。 -->
   {@const stored = event.stored ?? event}
   {@const toolDiagnostics =
@@ -184,7 +184,7 @@ async function showRunInDiagnostics(runId: string) {
         data-attempt-of={event.attempt ? event.sequence : undefined}>
         <span class="stream-text" title={summary.facts.map((fact) => `${fact.label} ${fact.value}`).join(' · ')}>
           <strong>{summary.title}</strong>
-          {#each summary.facts as fact (fact.label)}
+          {#each summary.facts.filter((fact) => mode !== 'professional' || fact.count == null) as fact (fact.label)}
             <span class="fact">
               <span class={fact.hideLabel ? 'sr-only' : 'fact-label'}>{fact.label} </span><span
                 class="fact-value"
@@ -209,6 +209,14 @@ async function showRunInDiagnostics(runId: string) {
             {#if open}
               <div class="row-detail">
                 <dl class="detail-grid">
+                  {#if mode === 'professional'}
+                    {#each summary.facts.filter((fact) => fact.count != null) as fact (fact.label)}
+                      <div>
+                        <dt>{fact.label}</dt>
+                        <dd class="font-technical">{formatExactCount(fact.count)}</dd>
+                      </div>
+                    {/each}
+                  {/if}
                   <div>
                     <dt>{m.observation_event_type()}</dt>
                     <dd class="event-kind"><code>{stored.kind}</code></dd>
@@ -296,14 +304,21 @@ async function showRunInDiagnostics(runId: string) {
   {@const parentShown = parentIndex !== null && parentIndex > timeline.orderedRuns.length - timeline.visibleRuns.length}
   {@const metrics = timeline.metrics.get(run.id)}
   {@const runPrefixDiagnostics = extractRunPrefixDiagnostics(run)}
+  {@const disclosure = rowDisclosure('run', run.id)}
+  {@const single = timeline.orderedRuns.length === 1}
+  {@const model = run.model_display_name?.trim() || run.route_id}
+  {@const headlineTarget =
+    single && metrics?.upstream.length === 1 && !metrics.upstream[0].isWorker ? metrics.upstream[0] : null}
+  {@const otherTargets = headlineTarget ? [] : (metrics?.upstream ?? [])}
+  {@const showCache = !disclosure.open || !runPrefixDiagnostics.length}
   {@const usage = [
     [m.observation_usage_input(), separateInputTokens(run.usage.input_tokens, run.usage.cache_write_tokens)],
     [m.observation_usage_output(), run.usage.output_tokens],
-    [m.observation_usage_cache_read(), run.usage.cache_read_tokens],
-    [m.observation_usage_cache_write(), run.usage.cache_write_tokens],
+    [m.observation_usage_cache_read(), showCache ? run.usage.cache_read_tokens : null],
+    [m.observation_usage_cache_write(), showCache ? run.usage.cache_write_tokens : null],
   ] as const}
   <div class="stream-run" id="obs-run-{run.id}" data-flash={flashRun === run.id || null}>
-    <Collapsible.Root {...rowDisclosure('run', run.id)}>
+    <Collapsible.Root {...disclosure}>
       <div class="run-band">
         <Collapsible.Trigger
           class="stream-row run-head"
@@ -313,7 +328,15 @@ async function showRunInDiagnostics(runId: string) {
             <span class="run-title">
               <span class="stream-text">
                 <span class="run-idx font-technical">R{ordinal}</span>
-                <strong class="font-structural">{run.model_display_name?.trim() || run.route_id}</strong>
+                {#if !single || model !== title}<strong class="font-structural">{model}</strong>{/if}
+                {#if headlineTarget}
+                  <span class="truncate" title={headlineTarget.model}>
+                    {#if headlineTarget.model !== title}<strong>{headlineTarget.model}</strong>{/if}
+                    {#if headlineTarget.provider}<span class="run-metric-label">
+                        {headlineTarget.model !== title ? ' · ' : ''}{headlineTarget.provider}
+                      </span>{/if}
+                  </span>
+                {/if}
                 <!-- 标题行不放标签：状态由主干圆点形状与颜色表达，文字只留给读屏；中断与记录不完整在事件流和告警中呈现。 -->
                 <span class="sr-only">{diagnosticStatusLabel(run.status, mode)}</span>
               </span>
@@ -322,41 +345,39 @@ async function showRunInDiagnostics(runId: string) {
               </time>
               <ChevronRightIcon size={14} class="stream-chev" aria-hidden="true" />
             </span>
-            <!-- 首行回答「谁在服务、多快」，次行回答「用了多少」；未报告的值显示中性破折号。 -->
             <span class="run-metrics">
-              <span class="run-metric-line">
-                {#each metrics?.upstream ?? [] as target (`${target.model}\u0000${target.provider ?? ''}`)}
-                  <span class="run-metric">
-                    <span class="run-metric-value">{target.model}</span>
-                    {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
-                    {#if target.isWorker}
-                      <Badge variant="secondary" size="xs">
-                        {m.observation_backend_worker_badge()}
-                      </Badge>
-                    {/if}
-                  </span>
-                {/each}
-                {@render runMetric(m.logs_duration_short(), formatLatency(metrics?.durationMs))}
-                {@render runMetric(m.logs_first_token_short(), formatLatency(metrics?.firstTokenMs))}
-                <!-- 单位 tok/s 已说明含义，省去标签让首行在窄检查器中少换行。 -->
-                <span class="run-metric" title={m.logs_token_speed()}>
-                  <span class="run-metric-value">{formatTps(metrics?.tps)}</span>
+              {#each otherTargets as target (`${target.model}\u0000${target.provider ?? ''}`)}
+                <span class="run-metric">
+                  <span class="run-metric-value">{target.model}</span>
+                  {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
+                  {#if target.isWorker}
+                    <Badge variant="secondary" size="xs">
+                      {m.observation_backend_worker_badge()}
+                    </Badge>
+                  {/if}
                 </span>
-              </span>
-              <span class="run-metric-line">
-                {#each usage as [label, value] (label)}
-                  {@render tokenMetric(label, value)}
-                {/each}
-                {#if (run.usage.image_count ?? 0) > 0}
-                  {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
-                {/if}
-                {#if (run.usage.input_characters ?? 0) > 0}
-                  {@render runMetric(m.stats_input_characters(), formatCharCount(run.usage.input_characters))}
-                {/if}
-                {#if (run.usage.audio_duration_ms ?? 0) > 0}
-                  {@render runMetric(m.stats_audio_duration(), formatAudioDuration(run.usage.audio_duration_ms))}
-                {/if}
-              </span>
+              {/each}
+              {#if metrics?.durationMs != null}{@render runMetric(
+                  m.logs_duration_short(),
+                  formatLatency(metrics.durationMs),
+                )}{/if}
+              {#if metrics?.firstTokenMs != null}{@render runMetric(
+                  m.logs_first_token_short(),
+                  formatLatency(metrics.firstTokenMs),
+                )}{/if}
+              {#if metrics?.tps != null}{@render runMetric(m.logs_token_speed(), formatTps(metrics.tps))}{/if}
+              {#each usage as [label, value] (label)}
+                {#if value != null}{@render tokenMetric(label, value)}{/if}
+              {/each}
+              {#if (run.usage.image_count ?? 0) > 0}
+                {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
+              {/if}
+              {#if (run.usage.input_characters ?? 0) > 0}
+                {@render runMetric(m.stats_input_characters(), formatCharCount(run.usage.input_characters))}
+              {/if}
+              {#if (run.usage.audio_duration_ms ?? 0) > 0}
+                {@render runMetric(m.stats_audio_duration(), formatAudioDuration(run.usage.audio_duration_ms))}
+              {/if}
             </span>
           </span>
         </Collapsible.Trigger>
@@ -389,18 +410,22 @@ async function showRunInDiagnostics(runId: string) {
           <div {...props}>
             {#if open}
               <dl class="row-detail detail-grid run-info">
-                <div class="identifier">
-                  <dt>{m.observation_run_id()}</dt>
-                  <dd><TechnicalValue value={run.id} copyable /></dd>
-                </div>
-                <div class="identifier">
-                  <dt>{m.observation_route()}</dt>
-                  <dd><TechnicalValue value={run.route_id} copyable /></dd>
-                </div>
-                <div>
-                  <dt>{m.failed_request_time()}</dt>
-                  <dd>{formatLogTime(run.started_at)}</dd>
-                </div>
+                {#if mode === 'professional'}
+                  <div class="identifier">
+                    <dt>{m.observation_run_id()}</dt>
+                    <dd><TechnicalValue value={run.id} copyable class="block" /></dd>
+                  </div>
+                  <div class="identifier">
+                    <dt>{m.observation_route()}</dt>
+                    <dd><TechnicalValue value={run.route_id} copyable class="block" /></dd>
+                  </div>
+                  {#if !single && formatLogTime(run.started_at) !== formatLogTime(interaction?.interaction.started_at)}
+                    <div>
+                      <dt>{m.failed_request_time()}</dt>
+                      <dd>{formatLogTime(run.started_at)}</dd>
+                    </div>
+                  {/if}
+                {/if}
                 <div>
                   <dt>{m.observation_protocol()}</dt>
                   <dd class="font-technical">{run.ingress_protocol}</dd>
@@ -409,10 +434,10 @@ async function showRunInDiagnostics(runId: string) {
                   <dt>{m.observation_delivery()}</dt>
                   <dd>{run.client_output_committed ? m.observation_committed() : m.observation_not_committed()}</dd>
                 </div>
-                {#if run.parent_run_id}
+                {#if mode === 'professional' && run.parent_run_id}
                   <div class="identifier">
                     <dt>{m.observation_parent_run()}</dt>
-                    <dd><TechnicalValue value={run.parent_run_id} copyable /></dd>
+                    <dd><TechnicalValue value={run.parent_run_id} copyable class="block" /></dd>
                   </div>
                 {/if}
                 {#if run.linked_ops?.length}
@@ -480,12 +505,10 @@ async function showRunInDiagnostics(runId: string) {
   </span>
 {/snippet}
 
-{#snippet tokenMetric(label: string, value: number | null)}
-  <span class="run-metric" title={value == null ? m.observation_usage_unknown() : undefined}>
+{#snippet tokenMetric(label: string, value: number)}
+  <span class="run-metric">
     <span class="run-metric-label">{label}</span>
-    <span
-      class="run-metric-value"
-      title={value == null ? undefined : m.usage_exact_value({ value: formatExactCount(value) })}>
+    <span class="run-metric-value" title={m.usage_exact_value({ value: formatExactCount(value) })}>
       {formatCompactCount(value)}
     </span>
   </span>
@@ -798,10 +821,12 @@ async function showRunInDiagnostics(runId: string) {
                 {diagnosticStatusLabel(interactionDisplayStatus(interaction.interaction), mode)}
               </dd>
             </div>
-            <div>
-              <dt class="text-xs text-muted-foreground">{m.observation_started()}</dt>
-              <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.started_at)}</dd>
-            </div>
+            {#if mode === 'professional'}
+              <div>
+                <dt class="text-xs text-muted-foreground">{m.observation_started()}</dt>
+                <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.started_at)}</dd>
+              </div>
+            {/if}
             <div>
               <dt class="text-xs text-muted-foreground">{m.observation_last_activity()}</dt>
               <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.last_active_at)}</dd>
@@ -812,7 +837,7 @@ async function showRunInDiagnostics(runId: string) {
             </div>
             <div>
               <dt class="text-xs text-muted-foreground">{m.observation_interaction_id()}</dt>
-              <dd><TechnicalValue value={interaction.interaction.id} copyable /></dd>
+              <dd><TechnicalValue value={interaction.interaction.id} copyable class="block" /></dd>
             </div>
           </dl>
           {#key interaction.interaction.id}
@@ -849,8 +874,8 @@ async function showRunInDiagnostics(runId: string) {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  margin: 0.25rem 0.5rem 0.75rem;
-  padding-block: 0.75rem;
+  margin: 0.25rem 0.5rem 0.5rem;
+  padding-block: 0.5rem;
   border-block: 1px solid var(--border);
 }
 .prefix-diag-run-cache {
@@ -894,7 +919,7 @@ async function showRunInDiagnostics(runId: string) {
   flex: none;
 }
 .diagnostic-overview > div:last-child {
-  flex: 1 1 14rem;
+  flex: 1 1 11rem;
 }
 :global(.diagnostic-log) {
   padding-inline: 1rem;
@@ -1102,7 +1127,7 @@ button.run-parent:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Run 摘要：标题行与两行小字指标；时间与展开箭头只跟随标题行。 */
+/* Run 摘要：时间与展开箭头只跟随标题行。 */
 .run-summary {
   display: flex;
   min-width: 0;
@@ -1119,14 +1144,9 @@ button.run-parent:focus-visible {
 }
 .run-metrics {
   display: flex;
-  flex-direction: column;
   padding-block-end: 0.1rem;
-  gap: 0.375rem;
   font-size: 0.72rem;
   line-height: 1.5;
-}
-.run-metric-line {
-  display: flex;
   min-width: 0;
   flex-wrap: wrap;
   gap: 0.375rem 0.9rem;

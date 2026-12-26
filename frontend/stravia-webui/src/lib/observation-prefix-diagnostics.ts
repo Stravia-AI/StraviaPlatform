@@ -22,7 +22,7 @@ export function diagnosticCacheRatio(
   return total > 0 && Number.isSafeInteger(total) ? read / total : null
 }
 
-export function simplePrefixSummary(diag: PrefixDiagnosticsCheckpoint, read?: number | null) {
+export function simplePrefixSummary(diag: PrefixDiagnosticsCheckpoint) {
   const changes: string[] = []
   if (diag.provider_switched) changes.push(m.observation_diag_switched())
   if (diag.divergence_item_index != null)
@@ -30,15 +30,20 @@ export function simplePrefixSummary(diag: PrefixDiagnosticsCheckpoint, read?: nu
   for (const item of formatPrefixDiagnostics(diag).layer2) {
     if (item.warning && item.key.endsWith('_count')) changes.push(`${item.label} ${item.value}`)
   }
-  const conclusion =
-    diag.continuation_trimmed_items > 0
-      ? m.observation_diag_resume()
-      : read == null
-        ? m.observation_diag_unknown()
-        : read > 0
-          ? m.observation_diag_hit()
-          : m.observation_diag_miss()
-  return { conclusion, changes }
+  const total = formatExactCount(diag.total_items)
+  const trimmed = diag.continuation_trimmed_items
+  const context = [
+    trimmed > 0 || diag.affinity_source === 'continuation' ? m.observation_diag_resume_channel() : null,
+    diag.affinity_source && diag.affinity_source !== 'continuation'
+      ? prefixAffinitySourceLabel(diag.affinity_source, true)
+      : null,
+    trimmed > 0
+      ? m.observation_diag_items({ total, trimmed: formatExactCount(trimmed) })
+      : m.observation_diag_total({ total }),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return { context, changes }
 }
 
 export interface PrefixDiagnosticsMetricItem {

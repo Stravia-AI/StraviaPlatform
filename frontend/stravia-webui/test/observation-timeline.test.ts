@@ -491,11 +491,28 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'fallback-model', provider: 'Fallback' }],
       durationMs: 5000,
       firstTokenMs: 1000,
       tps: 21,
     })
+  })
+
+  test('only a single successful attempt can omit facts already visible in the run', () => {
+    const start = started(1, 'a', 'model', 'Service')
+    const end = finished(2, 'a', 'completed', { first_token_ms: 600, duration_ms: 1000, usage: { output_tokens: 20 } })
+    const metrics = runMetrics(run('r1', 0, [start, end], { delivery_completed_at: 1000 }))
+    expect(observationEventSummary(start, 'simple', metrics).facts).toEqual([])
+    expect(observationEventSummary(end, 'simple', metrics).facts.map((f) => f.value)).toEqual(['Completed'])
+    expect(observationEventSummary(start, 'professional', metrics).facts.map((f) => f.value)).toContain('Service')
+    expect(observationEventSummary(end, 'professional', metrics).facts.map((f) => f.value)).not.toContain('600 ms')
+    const retry = runMetrics(run('r1', 0, [started(0, 'other', 'other'), start, end]))
+    expect(observationEventSummary(start, 'simple', retry).facts.map((f) => f.value)).toContain('Service')
+    expect(observationEventSummary(end, 'simple', retry).facts.map((f) => f.value)).toContain('600 ms')
+    expect(
+      observationEventSummary(finished(3, 'b', 'failed', {}), 'professional').facts.map((f) => f.value),
+    ).not.toContain('—')
   })
 
   test('an attempt still in progress replaces the failed one before it', () => {
@@ -512,6 +529,7 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'retry-model', provider: 'Service' }],
       durationMs: null,
       firstTokenMs: null,
@@ -542,6 +560,7 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'shared-model', provider: 'Service' }],
       durationMs: 9000,
       firstTokenMs: 1000,
@@ -551,6 +570,7 @@ describe('run metrics', () => {
 
   test('a run without attempts reports nothing instead of zeros', () => {
     expect(runMetrics(run('r1', 0, [event(1, 'run_admitted', { inferred_retry: false })]))).toEqual({
+      singleAttemptId: null,
       upstream: [],
       durationMs: null,
       firstTokenMs: null,

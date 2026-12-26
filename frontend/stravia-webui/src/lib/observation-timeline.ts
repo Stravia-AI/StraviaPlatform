@@ -174,6 +174,8 @@ export interface RunUpstream {
 }
 
 export interface RunMetrics {
+  /** 仅完整、成功且无重试的单次尝试可沿用 Run 摘要。 */
+  singleAttemptId: string | null
   upstream: RunUpstream[]
   durationMs: number | null
   firstTokenMs: number | null
@@ -190,7 +192,9 @@ export function runMetrics(run: RunDetail): RunMetrics {
   const started = new Map<string, RunUpstream>()
   const finished = new Map<string, Record<string, unknown>>()
   let lastStarted: string | null = null
+  let attemptRows = 0
   for (const event of expandAttemptRows(run.events)) {
+    if (event.kind === 'target_attempt_started' || event.kind === 'target_attempt_finished') attemptRows++
     const payload = payloadRecord(event.payload)
     const id = payloadString(payload.attempt_id)
     if (!id) continue
@@ -234,6 +238,15 @@ export function runMetrics(run: RunDetail): RunMetrics {
       : (run.delivery_completed_at ?? (run.status !== 'completed' ? run.finished_at : null))
   const durationMs = endAt == null ? null : endAt - run.started_at
   return {
+    singleAttemptId:
+      attemptRows === 2 &&
+      lastStarted &&
+      completed[0] === lastStarted &&
+      started.has(lastStarted) &&
+      (run.usage.coverage?.attempt_count ?? 1) === 1 &&
+      run.trace?.status !== 'partial'
+        ? lastStarted
+        : null,
     upstream: [...upstream.values()],
     durationMs,
     firstTokenMs,

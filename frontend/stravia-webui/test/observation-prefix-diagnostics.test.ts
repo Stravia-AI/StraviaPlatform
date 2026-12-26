@@ -51,9 +51,14 @@ test('continuation and cache evidence do not require a prefix baseline; unknown 
     protected_reasoning_stripped_count: 0,
     configuration_updates_removed_count: 0,
   }
-  expect(simplePrefixSummary(resumed).conclusion).toContain('resumed')
+  expect(simplePrefixSummary(resumed).context).toBe('Resumed · Prefix cache · 8 items (5 not resent)')
+  expect(simplePrefixSummary({ ...resumed, affinity_source: 'continuation' }).context).toBe(
+    'Resumed · 8 items (5 not resent)',
+  )
+  expect(simplePrefixSummary({ ...resumed, affinity_source: null, continuation_trimmed_items: 0 }).context).toBe(
+    '8 items',
+  )
   expect(simplePrefixSummary(resumed).changes).toEqual([])
-  expect(simplePrefixSummary({ ...resumed, continuation_trimmed_items: 0 }, 30).conclusion).toContain('cache')
   expect(simplePrefixSummary(fullCheckpoint).changes.length).toBeGreaterThan(2)
   expect(
     formatPrefixDiagnostics({ ...resumed, mid_conv_system_downgraded_count: 0 }).layer2.find(
@@ -236,7 +241,7 @@ describe('formatPrefixDiagnostics & i18n (en-US / zh-CN)', () => {
       expect(prefixAffinitySourceLabel('conversation')).toBe('Conversation')
       expect(prefixAffinitySourceLabel('continuation')).toBe('Continuation')
       expect(prefixAffinitySourceLabel('last_selected')).toBe('Last selected')
-      expect(prefixAffinitySourceLabel('continuation', true)).toBe('Continued the previous request')
+      expect(prefixAffinitySourceLabel('continuation', true)).toBe('Resumed')
       expect(prefixAffinitySourceLabel(null, true)).toBe('No reuse source recorded')
 
       await setLocale('zh-CN', { reload: false })
