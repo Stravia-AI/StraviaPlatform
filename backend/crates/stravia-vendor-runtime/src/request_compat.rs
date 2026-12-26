@@ -205,6 +205,45 @@ pub fn encode_request_payload(request: &AiRequest, target_protocol: &str) -> Can
     encode_payload(&RequestView { request, family })
 }
 
+/// 选择协议和执行共用同一份通道声明。旧 guest 不能反序列化新增的 enum variant。
+pub fn project_guest_request<'a>(
+    descriptor: &stravia_vendor_sdk::VendorDescriptor,
+    provider: &ProviderSnapshot,
+    request: &'a AiRequest,
+) -> Result<std::borrow::Cow<'a, AiRequest>, PluginError> {
+    if request.has_sealed_agent_message() {
+        return Err(PluginError {
+            kind: stravia_vendor_sdk::ErrorKind::Invalid,
+            message: "sealed_agent_message_unsupported".into(),
+            upstream_status: None,
+        });
+    }
+    let mut projected = std::borrow::Cow::Borrowed(request);
+    if request
+        .items
+        .iter()
+        .any(|item| item.agent_message_ref().is_some())
+        && !descriptor
+            .provider(&provider.provider_id)
+            .and_then(|profile| {
+                profile
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == provider.channel)
+            })
+            .is_some_and(|channel| channel.supports_native_agent_message)
+    {
+        for item in &mut projected.to_mut().items {
+            item.project_agent_message().map_err(|code| PluginError {
+                kind: stravia_vendor_sdk::ErrorKind::Invalid,
+                message: code.into(),
+                upstream_status: None,
+            })?;
+        }
+    }
+    Ok(projected)
+}
+
 /// Host-side encoding of the pure `select-protocol` arguments with format-1 compatibility aliases.
 pub fn encode_protocol_selection(
     provider: &ProviderSnapshot,

@@ -693,6 +693,19 @@ fn prepare_orchestration<'a>(
         crate::rpm::current_root_request().bind_key_project(key_id, &project_id);
         ingress_observer.set_authenticated_source(key_id, &api_key_name);
         ingress_observer.set_authenticated_project(&project_id, &project_name);
+        if request.has_sealed_agent_message() {
+            const CODE: &str = "sealed_agent_message_unsupported";
+            return OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(ingress_observer),
+                "protocol",
+                CODE,
+                coded_error_response(
+                    StatusCode::BAD_REQUEST,
+                    CODE,
+                    "This request contains a sealed sub-agent message bound to its original upstream. Tool argument encryption is disabled and the gateway cannot decrypt or replay this message. Start a new conversation to continue.",
+                ),
+            ));
+        }
         let execution_policy = match gw
             .policy_resolver
             .resolve(&crate::policy::PolicyRequestContext::inference(

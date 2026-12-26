@@ -269,6 +269,10 @@ impl PrivateAdapter for BedrockConverseV1 {
             fit_budget_within_auto_limit, resolve_anthropic_effort, static_budget_for_effort,
         };
 
+        for item in &mut request.items {
+            item.project_agent_message().map_err(anyhow::Error::msg)?;
+            item.join_custom_tool_text();
+        }
         request.normalize_parameters();
         let claude = request.model.contains("anthropic.claude");
         let (is_off, explicit_effort, requested_thinking) =
@@ -1560,6 +1564,7 @@ fn content_block_name(block: &ContentBlock) -> &'static str {
         ContentBlock::Reasoning { .. } => "reasoning",
         ContentBlock::Compaction { .. } => "compaction",
         ContentBlock::CompactionTrigger {} => "compaction_trigger",
+        ContentBlock::AgentMessage(_) => "agent_message",
         ContentBlock::ConfigurationUpdate(_) => "configuration_update",
         ContentBlock::RedactedThinking { .. } => "redacted_thinking",
         ContentBlock::ToolUse { .. } => "tool_use",

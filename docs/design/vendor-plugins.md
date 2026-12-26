@@ -51,6 +51,8 @@
 
 ### 能力与模型发现
 
+通道通过 `supports_native_agent_message` 声明能接收结构化子代理历史。缺省为 `false`，宿主在协议选择与执行前将明文项投影为用户消息，旧组件无需识别新增的 IR 变体。Codex 官方通道开启，SIWC 关闭；Base OpenAI 通道只在官方 Responses 目标保留原生项。该声明不允许回放密文。
+
 推理出口通过描述符的 `forwards_responses_image_generation` 声明标准 Responses 编码事实：`true` 表示对所有合格推理模型保留原生生图工具和选择，`false` 表示明确过滤，缺省表示无法判定。实际协议仍由本次 Target 选择；独立 `MediaImage` 操作和图片输入都不是原生工具透传证明。仅当所有出口（含 WebSocket 回退）行为一致时才声明。
 
 同一连接可声明普通推理、完整搜索、媒体生成及独立的额度读取，也可仅有其中一项。按实际 Profile、channel 和 Provider Model 校验，不能从同包其他 Profile 推定。

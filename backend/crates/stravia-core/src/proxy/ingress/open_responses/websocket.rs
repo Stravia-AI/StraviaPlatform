@@ -335,14 +335,18 @@ async fn serve(
                         .extensions
                         .insert(connection_observation.clone());
                     let ingress = websocket_ingress(&gateway, pending_handshake.take());
+                    let parsed = serde_json::from_str::<Value>(&text);
                     ingress.record_debug(|| {
                         ws_wire(
                             "client_to_platform",
                             "text",
-                            crate::interaction_observation::WirePayload::Bytes(text.clone().into()),
+                            super::responses::observed_input(
+                                parsed.as_ref().unwrap_or(&Value::Null),
+                                text.clone().into(),
+                            ),
                         )
                     });
-                    let Ok(mut event) = serde_json::from_str::<Value>(&text) else {
+                    let Ok(mut event) = parsed else {
                         if send_error(
                             &outgoing,
                             400,

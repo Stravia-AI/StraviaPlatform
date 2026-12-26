@@ -414,9 +414,74 @@ pub struct ProtocolNativeItemMeta {
     pub fields: Map<String, Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessagePart {
+    Text(String),
+    EncryptedContent(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMessageBlock {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    pub content: Vec<AgentMessagePart>,
+}
+
+impl AgentMessageBlock {
+    pub fn is_sealed(&self) -> bool {
+        self.content
+            .iter()
+            .any(|part| matches!(part, AgentMessagePart::EncryptedContent(_)))
+    }
+
+    fn user_text(&self) -> Option<String> {
+        if self.is_sealed() {
+            return None;
+        }
+        let mut text = String::new();
+        let has_header = match self.content.first() {
+            Some(AgentMessagePart::Text(first)) => {
+                let first = first.trim_start();
+                first.starts_with("[agent_message ")
+                    || first.starts_with("<agent_message")
+                    || first
+                        .lines()
+                        .take_while(|line| !line.starts_with("Payload:"))
+                        .any(|line| {
+                            ["From:", "To:", "Sender:", "Recipient:"]
+                                .iter()
+                                .any(|tag| line.starts_with(tag))
+                        })
+            }
+            _ => false,
+        };
+        let from = self.author.as_deref().unwrap_or_default().trim();
+        let to = self.recipient.as_deref().unwrap_or_default().trim();
+        if !has_header && (!from.is_empty() || !to.is_empty()) {
+            text = format!(
+                "[agent_message from={} to={}]\n",
+                from.replace(char::is_control, " "),
+                to.replace(char::is_control, " ")
+            );
+        }
+        for part in &self.content {
+            if let AgentMessagePart::Text(value) = part {
+                text.push_str(value);
+            }
+        }
+        Some(text)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
+    AgentMessage(Box<AgentMessageBlock>),
     // ── Text ─────────────────────────────────────────────────────────────────
     Text {
         text: Arc<String>,
@@ -1394,6 +1459,46 @@ impl AiItemStatus {
 }
 
 impl AiItem {
+    pub fn agent_message_ref(&self) -> Option<&AgentMessageBlock> {
+        match &self.content {
+            MessageContent::Blocks(blocks) => match blocks.as_slice() {
+                [ContentBlock::AgentMessage(message)] => Some(message),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// 仅在不支持原生历史项的出站边界调用，不能把密文投影为空消息。
+    pub fn project_agent_message(&mut self) -> Result<(), &'static str> {
+        if let Some(message) = self.agent_message_ref() {
+            let text = message
+                .user_text()
+                .ok_or("sealed_agent_message_unsupported")?;
+            self.role = Role::User;
+            self.content = MessageContent::Text(text.into());
+            self.meta = None;
+        }
+        Ok(())
+    }
+
+    pub fn join_custom_tool_text(&mut self) {
+        if self.is_custom_tool_output()
+            && let MessageContent::Blocks(blocks) = &self.content
+            && blocks.len() > 1
+            && blocks
+                .iter()
+                .all(|b| matches!(b, ContentBlock::Text { .. }))
+        {
+            let mut joined = String::new();
+            for block in blocks {
+                if let ContentBlock::Text { text, .. } = block {
+                    joined.push_str(text);
+                }
+            }
+            self.content = MessageContent::Text(joined.into());
+        }
+    }
     pub fn is_compaction(&self) -> bool {
         matches!(&self.content, MessageContent::Blocks(blocks)
             if matches!(blocks.as_slice(), [ContentBlock::Compaction { .. }]))
@@ -2594,6 +2699,9 @@ impl From<AiRequestWire> for AiRequest {
 }
 
 impl AiRequest {
+    pub fn has_sealed_agent_message(&self) -> bool {
+        self.items.iter().any(|item| matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::AgentMessage(message) if message.is_sealed()))))
+    }
     /// Convenience constructor with minimal required fields.
     pub fn new(model: impl Into<String>, items: Vec<AiItem>) -> Self {
         Self {

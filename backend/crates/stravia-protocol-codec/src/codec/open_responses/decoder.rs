@@ -634,6 +634,7 @@ pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
     // graph metadata duplicates media outside the content externalization path.
     if !item.is_compaction()
         && !item.is_compaction_trigger()
+        && item.agent_message_ref().is_none()
         && !item.is_configuration_update()
         && item.unknown_ref().is_none()
     {
@@ -710,6 +711,62 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
         .ok_or_else(|| anyhow::anyhow!("input item must be an object"))?;
 
     match item_type {
+        "agent_message" => {
+            use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart};
+            let field = |key: &str| -> Result<Option<String>> {
+                match item.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(value)) => Ok(Some(value.clone())),
+                    _ => anyhow::bail!("agent_message {key} must be a string or null"),
+                }
+            };
+            let parts = item["content"]
+                .as_array()
+                .filter(|parts| !parts.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("agent_message requires a non-empty content array")
+                })?;
+            let mut content = Vec::with_capacity(parts.len());
+            for part in parts {
+                content.push(match part.get("type").and_then(Value::as_str) {
+                    Some("input_text") => AgentMessagePart::Text(
+                        part["text"]
+                            .as_str()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("agent_message input_text requires text")
+                            })?
+                            .to_owned(),
+                    ),
+                    Some("encrypted_content") => AgentMessagePart::EncryptedContent(
+                        part["encrypted_content"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "agent_message requires non-empty encrypted_content"
+                                )
+                            })?
+                            .to_owned(),
+                    ),
+                    _ => anyhow::bail!("unsupported agent_message content part"),
+                });
+            }
+            let message = AgentMessageBlock {
+                id: field("id")?,
+                author: field("author")?,
+                recipient: field("recipient")?,
+                content,
+            };
+            Ok(Some(AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    message,
+                ))]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }))
+        }
         "compaction" | "compaction_trigger" => {
             let block = if item_type == "compaction" {
                 let encrypted_content = item
@@ -808,6 +865,25 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
                 .ok_or_else(|| anyhow::anyhow!("{item_type} missing 'output'"))?;
             let content = match output {
                 Value::String(text) => MessageContent::Text(text.clone().into()),
+                Value::Array(parts)
+                    if is_custom
+                        && parts.len() > 1
+                        && parts.iter().all(|part| part["type"] == "input_text") =>
+                {
+                    let blocks = parts
+                        .iter()
+                        .map(|part| {
+                            let text = part["text"].as_str().ok_or_else(|| {
+                                anyhow::anyhow!("custom_tool_call_output input_text requires text")
+                            })?;
+                            Ok(ContentBlock::Text {
+                                text: text.to_owned().into(),
+                                cache_control: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    MessageContent::Blocks(blocks)
+                }
                 Value::Array(_) => decode_message_content(Role::Tool, Cow::Borrowed(output), true)?
                     .ok_or_else(|| anyhow::anyhow!("{item_type} content array is empty"))?,
                 _ => anyhow::bail!("{item_type} 'output' must be a string or array"),

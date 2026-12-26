@@ -16,6 +16,31 @@ use stravia_protocol_codec::transform::ProtocolTransform;
 use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
 use stravia_runtime_contract::protocol::ir::RawEnvelope;
 
+/// 只决定原始 Wire 能否进入诊断队列。是否允许回放由解码后的 IR 统一裁决。
+pub(super) fn observed_input(
+    body: &Value,
+    raw: bytes::Bytes,
+) -> crate::interaction_observation::WirePayload {
+    if body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item["type"] == "agent_message"
+                    && item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| part["type"] == "encrypted_content")
+                        })
+            })
+        })
+    {
+        return serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"sealed_agent_message_unsupported"}).into();
+    }
+    crate::interaction_observation::WirePayload::Bytes(raw)
+}
+
 pub async fn handler(
     State(gw): State<Gateway>,
     mut ctx: axum::extract::Extension<RequestContext>,
@@ -48,6 +73,23 @@ pub async fn handler(
         "/v1/responses",
         OPEN_RESPONSES_2026_04_24,
     );
+    if let Some(raw) = ctx
+        .extensions
+        .take::<crate::proxy::server::ResponsesCapture>()
+    {
+        observer.record_debug(|| crate::interaction_observation::RunEvent::Wire {
+            direction: "client_to_platform".into(),
+            transport: "http".into(),
+            protocol: OPEN_RESPONSES_2026_04_24.to_string(),
+            message_type: "body_chunk".into(),
+            model_turn_id: None,
+            attempt_id: None,
+            status_code: None,
+            url: None,
+            headers: crate::flight_recorder::WireHeaders::Empty,
+            payload: observed_input(&body, raw.0),
+        });
+    }
     observation::record_unknown_fields(&mut observer, OPEN_RESPONSES_2026_04_24, &body);
     if !has_unambiguous_bearer(&headers) {
         return observation::reject(
@@ -320,6 +362,7 @@ pub(super) async fn normalize_error_response(response: Response) -> Response {
             "allowance_suspended" => Some("allowance_suspended"),
             "api_key_spend_limit_reached" => Some("api_key_spend_limit_reached"),
             "user_spend_limit_reached" => Some("user_spend_limit_reached"),
+            "sealed_agent_message_unsupported" => Some("sealed_agent_message_unsupported"),
             "invalid_request" => Some("invalid_request"),
             "invalid_skip_injection" => Some("invalid_skip_injection"),
             "native_image_generation_unsupported" => Some("native_image_generation_unsupported"),
@@ -405,6 +448,22 @@ fn decode_error_response(error: &impl std::fmt::Display) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_message_trace_omits_sealed_input_only() {
+        let raw = bytes::Bytes::from_static(b"synthetic-opaque-part");
+        let body = serde_json::json!({"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"synthetic-opaque-part"}]}]});
+        let crate::interaction_observation::WirePayload::Json(observed) =
+            observed_input(&body, raw.clone())
+        else {
+            panic!("sealed input bytes must not enter the trace")
+        };
+        assert_eq!(observed["reason"], "sealed_agent_message_unsupported");
+        assert!(!observed.to_string().contains("synthetic-opaque-part"));
+        assert!(
+            matches!(observed_input(&serde_json::json!({"input":"gAAAAABsynthetic"}), raw.clone()), crate::interaction_observation::WirePayload::Bytes(bytes) if bytes == raw)
+        );
+    }
 
     #[test]
     fn decode_error_response_redacts_echoed_credentials_in_failure_diagnostic() {

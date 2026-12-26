@@ -36,6 +36,145 @@ use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 
 #[test]
+fn agent_message_history_projection_and_sealed_boundary() {
+    let source = OPEN_RESPONSES_2026_04_24;
+    let native = ProtocolTransform::global().bind(source, source).unwrap();
+    for (text, expected) in [
+        ("hello", "[agent_message from=a to=b]\nhello"),
+        (
+            "From: a\nTo: b\nPayload: hello",
+            "From: a\nTo: b\nPayload: hello",
+        ),
+    ] {
+        let item = json!({"type":"agent_message","id":"amsg_fixture","author":"a","recipient":"b","content":[{"type":"input_text","text":text}]});
+        let request = native
+            .decode_request(json!({"model":"m","input":[item]}))
+            .unwrap();
+        assert_eq!(
+            native.encode_request(request.clone()).unwrap().body["input"][0],
+            item
+        );
+        let mut projected = request.clone();
+        projected.items[0].project_agent_message().unwrap();
+        let fallback = native.encode_request(projected).unwrap().body;
+        assert_eq!(
+            fallback["input"][0],
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":expected}]})
+        );
+        for target in [
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            ANTHROPIC_MESSAGES_2023_06_01,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        ] {
+            let body = ProtocolTransform::global()
+                .bind(source, target)
+                .unwrap()
+                .encode_request(request.clone())
+                .unwrap()
+                .body;
+            assert!(!body.to_string().contains("amsg_fixture"));
+            let user = body.get("messages").unwrap_or(&body["contents"])[0].clone();
+            assert_eq!(user["role"], "user");
+            assert!(
+                user.to_string().contains(&json!(expected).to_string()),
+                "{body}"
+            );
+        }
+    }
+    let part = json!({"type":"encrypted_content","encrypted_content":"opaque"});
+    let sealed = native
+        .decode_request(json!({"model":"m","input":[{"type":"agent_message","content":[part]}]}))
+        .unwrap();
+    assert!(sealed.has_sealed_agent_message());
+    assert!(native.encode_request(sealed).is_err());
+    assert!(
+        native
+            .decode_request(
+                json!({"model":"m","input":[{"type":"message","role":"user","content":[part]}]})
+            )
+            .is_err()
+    );
+    let ordinary = native
+        .decode_request(json!({"model":"m","input":"gAAAAABsynthetic"}))
+        .unwrap();
+    assert!(!ordinary.has_sealed_agent_message());
+}
+
+#[test]
+fn agent_message_response_and_sse_roundtrip() {
+    let source = OPEN_RESPONSES_2026_04_24;
+    let native = ProtocolTransform::global().bind(source, source).unwrap();
+    let item = json!({"type":"agent_message","id":"amsg_fixture","author":"a","recipient":"b","content":[{"type":"input_text","text":"hello"}]});
+    let window =
+        crate::codec::open_responses::parser::decode_compaction_window(std::slice::from_ref(&item))
+            .unwrap();
+    assert_eq!(
+        window[0].agent_message_ref().unwrap().author.as_deref(),
+        Some("a")
+    );
+    let response = dated_response("resp_1", "completed", json!([item]), Value::Null);
+    let parsed = native.decode_response(response.clone()).unwrap();
+    assert_eq!(
+        native.encode_response(&parsed).unwrap()["output"],
+        json!([item])
+    );
+    let (mut decoder, mut encoder) = native.stream().unwrap().into_parts();
+    let mut frames = Vec::new();
+    for (index, mut event) in [
+        json!({"type":"response.created","response":dated_response("resp_1", "in_progress", json!([]), Value::Null)}),
+        json!({"type":"response.output_item.added","output_index":0,"item":item}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":response}),
+    ].into_iter().enumerate() {
+        event["sequence_number"] = index.into();
+        let wire = format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap());
+        let deltas = decoder.decode_chunk(wire.as_bytes()).unwrap();
+        frames.extend(encoder.encode_deltas(&deltas).unwrap());
+    }
+    frames.extend(encoder.finish().unwrap());
+    let frames: Vec<Value> = frames
+        .iter()
+        .filter_map(|frame| serde_json::from_str(&frame.data).ok())
+        .collect();
+    for kind in ["response.output_item.added", "response.output_item.done"] {
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["type"] == kind && frame["item"] == item)
+                .count(),
+            1,
+            "{frames:?}"
+        );
+    }
+    assert_eq!(frames.last().unwrap()["response"]["output"], json!([item]));
+}
+
+#[test]
+fn custom_tool_output_preserves_segments_until_non_native_encoding() {
+    let source = OPEN_RESPONSES_2026_04_24;
+    let native = ProtocolTransform::global().bind(source, source).unwrap();
+    let output = json!([{"type":"input_text","text":"abc"},{"type":"input_text","text":"def"}]);
+    let request = native.decode_request(json!({"model":"m","input":[{"type":"custom_tool_call","call_id":"call_1","name":"test","input":"text"},{"type":"custom_tool_call_output","call_id":"call_1","output":output}]})).unwrap();
+    assert_eq!(
+        native.encode_request(request.clone()).unwrap().body["input"][1]["output"],
+        output
+    );
+    for target in [
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        ANTHROPIC_MESSAGES_2023_06_01,
+        GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    ] {
+        let body = ProtocolTransform::global()
+            .bind(source, target)
+            .unwrap()
+            .encode_request(request.clone())
+            .unwrap()
+            .body;
+        assert!(body.to_string().contains("abcdef"), "{body}");
+    }
+}
+
+#[test]
 fn gemini_inline_instructions_stay_in_contents_after_empty_user_is_pruned() {
     use crate::codec::google::gemini::decoder::GoogleDecoder;
 

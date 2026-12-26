@@ -737,6 +737,7 @@ fn channel(
         consumes_catalog_models: false,
         capabilities,
         client_header_names: BTreeSet::new(),
+        supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     }
 }

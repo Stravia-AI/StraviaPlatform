@@ -57,6 +57,7 @@ fn openai_descriptor() -> ProviderDescriptor {
             consumes_catalog_models: false,
             capabilities: capabilities.clone(),
             client_header_names: BTreeSet::new(),
+            supports_native_agent_message: true,
             model_capabilities: BTreeSet::new(),
         }],
         capabilities,
@@ -234,6 +235,13 @@ fn infer(
     let websocket_url = websocket
         .then(|| responses_websocket_url(&provider))
         .transpose()?;
+    if protocol != OPEN_RESPONSES_2026_04_24
+        || !native_agent_origin(&provider, websocket_url.as_deref())
+    {
+        for item in &mut request.items {
+            item.project_agent_message().map_err(unsupported)?;
+        }
+    }
     let encoded = crate::parameters::encode_for_transport(
         &provider,
         &protocol.to_string(),
@@ -617,6 +625,14 @@ pub(super) fn configured_websocket_url(provider: &ProviderSnapshot) -> Option<&s
         .filter(|value| value.starts_with("ws://") || value.starts_with("wss://"))
 }
 
+fn native_agent_origin(provider: &ProviderSnapshot, websocket_url: Option<&str>) -> bool {
+    official_openai_origin(&provider.base_url)
+        && websocket_url.is_none_or(|url| {
+            url.strip_prefix("wss://")
+                .is_some_and(|rest| official_openai_origin(&format!("https://{rest}")))
+        })
+}
+
 fn official_openai_origin(base_url: &str) -> bool {
     url::Url::parse(base_url).is_ok_and(|url| {
         url.scheme() == "https"
@@ -791,6 +807,22 @@ mod tests {
             select_protocol(Operation::Infer, "other", &provider, &request).unwrap(),
             provider.protocol
         );
+    }
+
+    #[test]
+    fn agent_message_requires_an_official_http_and_websocket_origin() {
+        let mut provider = provider("openai-responses");
+        assert!(native_agent_origin(&provider, None));
+        assert!(native_agent_origin(
+            &provider,
+            Some("wss://api.openai.com/v1/responses")
+        ));
+        assert!(!native_agent_origin(
+            &provider,
+            Some("wss://example.invalid/v1/responses")
+        ));
+        provider.base_url = "https://example.invalid/v1".into();
+        assert!(!native_agent_origin(&provider, None));
     }
 
     #[test]

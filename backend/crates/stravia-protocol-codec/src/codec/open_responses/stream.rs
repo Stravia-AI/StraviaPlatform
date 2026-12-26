@@ -2363,11 +2363,16 @@ impl ResponsesStreamFormatter {
                         self.completed_item_fields
                             .insert(target_output_index, fields.clone());
                     }
-                    if let Some(native) = native_compaction_item(item).or_else(|| {
-                        item.configuration_update_ref().map(|update| {
-                            super::encoder::encode_configuration_update_item(item, update)
+                    if let Some(native) = item
+                        .agent_message_ref()
+                        .map(super::encoder::encode_agent_message)
+                        .or_else(|| native_compaction_item(item))
+                        .or_else(|| {
+                            item.configuration_update_ref().map(|update| {
+                                super::encoder::encode_configuration_update_item(item, update)
+                            })
                         })
-                    }) {
+                    {
                         self.finish_unindexed_message(&mut events);
                         self.ensure_started(&mut events);
                         self.seal_reasoning_item(&mut events);

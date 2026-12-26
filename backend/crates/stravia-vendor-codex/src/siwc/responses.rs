@@ -121,6 +121,14 @@ fn project(body: &mut Value) -> Result<(), PluginError> {
     }
     Ok(())
 }
+fn project_history(request: &mut AiRequest) -> Result<(), PluginError> {
+    for item in &mut request.items {
+        item.project_agent_message().map_err(unsupported)?;
+        item.join_custom_tool_text();
+    }
+    Ok(())
+}
+
 pub(super) fn infer(
     host: &GuestHost,
     p: &ProviderSnapshot,
@@ -146,6 +154,7 @@ pub(super) fn infer(
             "Server conversations and native compaction are unavailable",
         ));
     }
+    project_history(&mut request)?;
     normalize_request(required_model(p)?, &mut request);
     let protocol = OPEN_RESPONSES_2026_04_24.to_string();
     let mut body = stravia_vendor_sdk::codec::encode_request(&protocol, &request)
@@ -281,6 +290,30 @@ fn classify(value: &Value, status: Option<u16>, headers: Option<&Fields>) -> Opt
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn agent_message_and_segmented_custom_output_fit_siwc_history() {
+        use stravia_protocol_codec::codec::open_responses::{
+            decoder::ResponsesDecoder, encoder::ResponsesEncoder,
+        };
+        assert!(!crate::siwc::channel().supports_native_agent_message);
+        assert!(crate::descriptor().providers[0].channels[0].supports_native_agent_message);
+        let request = ResponsesDecoder.decode_request(json!({"model":"test","input":[
+            {"type":"agent_message","id":"amsg_test","author":"a","recipient":"b","content":[{"type":"input_text","text":"hello"}]},
+            {"type":"custom_tool_call","call_id":"call_1","name":"test","input":"text"},
+            {"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_text","text":"abc"},{"type":"input_text","text":"def"}]}
+        ]})).unwrap();
+        let payload = stravia_vendor_runtime::encode_request_payload(&request, "open-responses");
+        let mut guest: AiRequest = serde_json::from_slice(&payload.body).unwrap();
+        project_history(&mut guest).unwrap();
+        let (mut body, _) = ResponsesEncoder.encode_request(guest).unwrap();
+        project(&mut body).unwrap();
+        assert_eq!(
+            body["input"][0],
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"[agent_message from=a to=b]\nhello"}]})
+        );
+        assert_eq!(body["input"][2]["output"], "abcdef");
+    }
+
     #[test]
     fn outbound_namespace_matches_history_and_uses_plain_parameters() {
         use stravia_protocol_codec::codec::open_responses::{

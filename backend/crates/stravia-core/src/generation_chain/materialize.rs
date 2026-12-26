@@ -1250,6 +1250,22 @@ fn block_retained_bytes(block: &ContentBlock) -> usize {
             bytes.saturating_add(encrypted_content.len())
         }
         ContentBlock::CompactionTrigger {} => bytes,
+        ContentBlock::AgentMessage(message) => {
+            use stravia_runtime_contract::protocol::ir::AgentMessagePart;
+            let total = [&message.id, &message.author, &message.recipient]
+                .into_iter()
+                .flatten()
+                .fold(
+                    bytes.saturating_add(size_of_val(message.as_ref())),
+                    |sum, field| sum.saturating_add(field.capacity()),
+                );
+            message.content.iter().fold(total, |sum, part| {
+                let (AgentMessagePart::Text(value) | AgentMessagePart::EncryptedContent(value)) =
+                    part;
+                sum.saturating_add(size_of_val(part))
+                    .saturating_add(value.capacity())
+            })
+        }
         ContentBlock::ConfigurationUpdate(update) => {
             let mut total = bytes;
             if let Some(format) = &update.response_format

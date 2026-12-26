@@ -591,8 +591,10 @@ impl VendorRuntime {
             return Ok(protocol);
         }
 
+        let projected = crate::project_guest_request(plugin.descriptor(), provider, request)
+            .map_err(|_| RuntimeError::InvalidOutput)?;
         let (sdk_provider, sdk_request) =
-            crate::request_compat::encode_protocol_selection(provider, request)
+            crate::request_compat::encode_protocol_selection(provider, &projected)
                 .map_err(|_| RuntimeError::InvalidOutput)?;
         let wit_operation = convert_operation(operation.into());
         let wit_provider = convert_provider(sdk_provider);
@@ -2422,6 +2424,7 @@ mod profile_admission_tests {
                 consumes_catalog_models: false,
                 capabilities: capabilities.clone(),
                 client_header_names: BTreeSet::new(),
+                supports_native_agent_message: false,
                 model_capabilities: BTreeSet::new(),
             }],
             capabilities,
@@ -2471,6 +2474,46 @@ mod profile_admission_tests {
             client_headers: Vec::new(),
             operation_metadata: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn agent_message_projection_defaults_to_user_for_old_guest() {
+        use stravia_protocol_contract::protocol::ir::{
+            AgentMessageBlock, AgentMessagePart, AiItem, ContentBlock, MessageContent, Role,
+        };
+        let mut descriptor: VendorDescriptor =
+            serde_json::from_value(serde_json::to_value(descriptor()).unwrap()).unwrap();
+        let provider = snapshot("alpha");
+        let message = AgentMessageBlock {
+            id: Some("amsg_test".into()),
+            author: Some("a".into()),
+            recipient: Some("b".into()),
+            content: vec![AgentMessagePart::Text("hello".into())],
+        };
+        let request = AiRequest::new(
+            "model",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    message,
+                ))]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        let fallback = crate::project_guest_request(&descriptor, &provider, &request).unwrap();
+        assert_eq!(
+            fallback.items[0].content.to_text(),
+            "[agent_message from=a to=b]\nhello"
+        );
+        assert!(fallback.items[0].agent_message_ref().is_none());
+        descriptor.providers[0].channels[0].supports_native_agent_message = true;
+        let native = crate::project_guest_request(&descriptor, &provider, &request).unwrap();
+        assert_eq!(
+            native.items[0].agent_message_ref().unwrap().id.as_deref(),
+            Some("amsg_test")
+        );
     }
 
     #[test]

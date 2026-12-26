@@ -1006,6 +1006,9 @@ fn history_content_block_value(block: &ContentBlock) -> serde_json::Value {
             "type": "compaction", "encrypted_content": encrypted_content,
         }),
         ContentBlock::CompactionTrigger {} => serde_json::json!({"type": "compaction_trigger"}),
+        ContentBlock::AgentMessage(_) => {
+            serde_json::to_value(block).expect("agent message contains only strings")
+        }
         ContentBlock::ConfigurationUpdate(update) => {
             let mut obj = serde_json::Map::new();
             obj.insert("type".into(), "configuration_update".into());
@@ -1196,6 +1199,42 @@ mod tests {
         AiItem, AiItemAudience, AiItemProvenance, AiItemStatus, ContentBlock, MessageContent, Role,
         ToolCall,
     };
+
+    #[test]
+    fn agent_message_prefix_binds_route_and_part_kind() {
+        use crate::protocol::ir::{AgentMessageBlock, AgentMessagePart};
+        let item = |recipient: &str, part| AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                AgentMessageBlock {
+                    id: Some("amsg_case".into()),
+                    author: Some("a".into()),
+                    recipient: Some(recipient.into()),
+                    content: vec![part],
+                },
+            ))]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        let plain = item("b", AgentMessagePart::Text("sample".into()));
+        let restored: AiItem =
+            serde_json::from_value(serde_json::to_value(&plain).unwrap()).unwrap();
+        assert_borrowed_history_matches_owned(std::slice::from_ref(&plain));
+        let digest = history_context_hash(&[plain]);
+        assert_eq!(digest, history_context_hash(&[restored]));
+        assert_ne!(
+            digest,
+            history_context_hash(&[item("c", AgentMessagePart::Text("sample".into()))])
+        );
+        assert_ne!(
+            digest,
+            history_context_hash(&[item(
+                "b",
+                AgentMessagePart::EncryptedContent("sample".into())
+            )])
+        );
+    }
 
     #[test]
     fn legacy_activation_hint_is_not_an_independent_request_control() {

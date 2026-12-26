@@ -23,6 +23,10 @@ impl ResponsesResponseFormatter {
                 .as_deref()
                 .unwrap_or(std::slice::from_ref(original))
             {
+                if let Some(message) = item.agent_message_ref() {
+                    output.push(super::encoder::encode_agent_message(message));
+                    continue;
+                }
                 if let Some(native) = native_compaction_item(item) {
                     output.push(native);
                     continue;

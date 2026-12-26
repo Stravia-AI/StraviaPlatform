@@ -528,6 +528,7 @@ impl NamespaceToolProjection {
                 }
             }
             if !native_custom_tool && item.is_custom_tool_output() {
+                item.join_custom_tool_text();
                 item.set_custom_tool_output(false);
             }
         }

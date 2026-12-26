@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn agent_message_is_a_user_turn_for_bedrock() {
+    use stravia_protocol_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart};
+    let message = AgentMessageBlock {
+        id: Some("amsg_test".into()),
+        author: Some("a".into()),
+        recipient: Some("b".into()),
+        content: vec![AgentMessagePart::Text("hello".into())],
+    };
+    let request = AiRequest::new(
+        "model",
+        vec![AiItem {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(message))]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+    let (wire, _) = BedrockConverseV1.encode_request(request).unwrap();
+    assert_eq!(
+        wire["messages"][0],
+        serde_json::json!({"role":"user","content":[{"text":"[agent_message from=a to=b]\nhello"}]})
+    );
+}
+
 fn inline_request(name: &str) -> AiRequest {
     let fixtures: Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -64,6 +64,7 @@ pub(super) fn descriptor() -> VendorDescriptor {
         consumes_catalog_models: false,
         capabilities: capabilities.clone(),
         client_header_names: BTreeSet::new(),
+        supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     };
     let field = |key: &str, label, description, max_length| ConfigField {

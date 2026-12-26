@@ -286,6 +286,9 @@ pub struct ChannelDescriptor {
     /// remain forbidden even when declared. An omitted set grants no access.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub client_header_names: BTreeSet<String>,
+    /// Channel accepts structured agent messages and handles target-specific projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_native_agent_message: bool,
     /// Positive model capability defaults, supplemented by discovered model
     /// metadata. Explicit negative canonical model facts still take precedence.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -787,6 +790,7 @@ mod tests {
                 consumes_catalog_models: false,
                 capabilities: capabilities.clone(),
                 client_header_names: BTreeSet::new(),
+                supports_native_agent_message: false,
                 model_capabilities: BTreeSet::new(),
             }],
             capabilities,

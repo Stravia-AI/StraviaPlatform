@@ -34,6 +34,11 @@ impl ResponsesEncoder {
 
         for mut item in std::mem::take(&mut req.items) {
             observe_gap(input.len());
+            if let Some(message) = item.agent_message_ref() {
+                anyhow::ensure!(!message.is_sealed(), "sealed_agent_message_unsupported");
+                input.push(encode_agent_message(message));
+                continue;
+            }
             if let Some(native) = take_native_compaction_item(&mut item) {
                 input.push(native);
                 continue;
@@ -633,6 +638,33 @@ fn validate_target_thinking_control(req: &AiRequest) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn encode_agent_message(
+    message: &stravia_runtime_contract::protocol::ir::AgentMessageBlock,
+) -> Value {
+    use stravia_runtime_contract::protocol::ir::AgentMessagePart;
+    let content: Vec<_> = message
+        .content
+        .iter()
+        .map(|part| match part {
+            AgentMessagePart::Text(text) => serde_json::json!({"type":"input_text", "text":text}),
+            AgentMessagePart::EncryptedContent(value) => {
+                serde_json::json!({"type":"encrypted_content", "encrypted_content":value})
+            }
+        })
+        .collect();
+    let mut item = serde_json::json!({"type":"agent_message", "content":content});
+    for (key, value) in [
+        ("id", &message.id),
+        ("author", &message.author),
+        ("recipient", &message.recipient),
+    ] {
+        if let Some(value) = value {
+            item[key] = Value::String(value.clone());
+        }
+    }
+    item
 }
 
 pub(super) fn encode_configuration_update_item(

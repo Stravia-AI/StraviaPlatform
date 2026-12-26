@@ -562,7 +562,8 @@ impl ResponsesResponseParser {
                             AiItem::function_call(ToolCall::plain_text(call_id, name, input));
                         items.push(with_wire_metadata(canonical, item));
                     }
-                    "compaction"
+                    "agent_message"
+                    | "compaction"
                     | "compaction_trigger"
                     | "configuration_update"
                     | "function_call_output"
@@ -1324,6 +1325,7 @@ impl ResponsesStreamParser {
                         | "custom_tool_call"
                         | "custom_tool_call_output"
                         | "reasoning"
+                        | "agent_message"
                         | "compaction"
                         | "compaction_trigger"
                         | "configuration_update"
@@ -1340,7 +1342,10 @@ impl ResponsesStreamParser {
                     .or_else(|| {
                         matches!(
                             item_type,
-                            "compaction" | "compaction_trigger" | "configuration_update"
+                            "agent_message"
+                                | "compaction"
+                                | "compaction_trigger"
+                                | "configuration_update"
                         )
                         .then_some("")
                     })
@@ -1395,7 +1400,8 @@ impl ResponsesStreamParser {
                         anyhow::anyhow!("completed output item has no canonical representation")
                     })?;
                     self.append_missing_completed_semantics(index, &canonical, deltas)?;
-                    if canonical.is_compaction()
+                    if canonical.agent_message_ref().is_some()
+                        || canonical.is_compaction()
                         || canonical.is_compaction_trigger()
                         || canonical.is_configuration_update()
                     {
@@ -1498,7 +1504,12 @@ impl ResponsesStreamParser {
                 for (index, wire) in output.iter().enumerate() {
                     if matches!(
                         wire.get("type").and_then(Value::as_str),
-                        Some("compaction" | "compaction_trigger" | "configuration_update")
+                        Some(
+                            "agent_message"
+                                | "compaction"
+                                | "compaction_trigger"
+                                | "configuration_update"
+                        )
                     ) && !self.completed_native_items.contains_key(&index)
                     {
                         let mut item = super::decoder::decode_input_item(wire)?

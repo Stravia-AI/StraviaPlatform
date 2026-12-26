@@ -217,6 +217,14 @@ OpenAI direct 与 Codex OAuth 的生成可走 Vendor 上游 Responses WebSocket�
 - 普通客户端工具参数由客户端解析，未修改的原始字符串不因格式欠缺而被修复。凭据保护和目标实际对象要求仍独立生效；平台工具在实际执行边界解析参数。
 - 不支持的 `truncation` 或约束不会被改写成提示词、伪造状态或自动裁剪历史。非法源输入、schema 错误、安全／凭据失败、真实协议违例和传输错误仍走错误路径。
 
+### 子代理历史与自定义工具结果
+
+`agent_message` 的明文 `input_text` 分段在原生通道保留 `id`、`author` 和 `recipient`。其他通道收到用户消息，不继承原生 ID；首段没有路由头且已提供发送方或接收方时，正文前加一行 `[agent_message from=… to=…]`。
+
+含结构化 `encrypted_content` 分段的子代理消息绑定原上游。网关无法解密回放，在路由前返回 HTTP 400 `sealed_agent_message_unsupported`，请新建会话继续。普通消息不接受该分段；普通文本和工具参数不按密文前缀判断。
+
+`custom_tool_call_output.output` 中的多段 `input_text` 在 Responses 保留为数组，SIWC 与其他协议按原顺序直接拼接，不插入分隔符。
+
 ### 工具、媒体与输出控制
 
 Gemini 目标以 `responseJsonSchema` 表达输出 schema，以 `parametersJsonSchema` 表达工具参数；保留目标可表达的本地 `$defs` 与 `$ref`，不内联递归引用或访问外部 schema URI。

@@ -810,6 +810,7 @@ async fn exchange(
 }
 
 struct Harness {
+    provider_address: std::net::SocketAddr,
     gateway: Gateway,
     address: std::net::SocketAddr,
     token: String,
@@ -905,6 +906,7 @@ impl Harness {
         let router = super::create_router(gateway.clone());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         Self {
+            provider_address,
             gateway,
             address,
             token: key.token,
@@ -924,6 +926,139 @@ impl Harness {
         }
         self.gateway.observation.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn sealed_agent_message_rejected_before_routing() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream_calls = calls.clone();
+    let harness = Harness::start_with_gateway(
+        "open-responses",
+        Router::new().fallback(post(move || {
+            upstream_calls.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::BAD_GATEWAY }
+        })),
+        gateway,
+        directory,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let part = json!({"type":"encrypted_content","encrypted_content":"synthetic-opaque-part"});
+    let sealed = json!({"type":"agent_message","id":"amsg_fixture","author":"a","recipient":"b","content":[{"type":"input_text","text":"Payload:"}, part]});
+    let code = "sealed_agent_message_unsupported";
+    // 只建立隔离的 Target，不注入真实凭据，也不允许向回环以外地址请求。
+    let routes = harness.gateway.storage.routes().list().await.unwrap();
+    let target = crate::db::models::CreateTarget::from_target_config(
+        &routes
+            .iter()
+            .find(|route| route.model_id == "cross")
+            .unwrap()
+            .targets[0],
+    );
+    let mut cases = vec![
+        ("cross", sealed.clone(), code),
+        ("nonexistent-route", sealed.clone(), code),
+    ];
+    for (model, vendor, channel, protocol) in [
+        ("codex", "openai-codex", "codex", "open-responses"),
+        ("siwc", "openai-codex", "siwc", "open-responses"),
+        ("anthropic", "custom", "default", "anthropic-messages"),
+        ("gemini", "custom", "default", "google-gemini"),
+        ("bedrock", "amazon-bedrock", "default", "bedrock-converse"),
+    ] {
+        let provider = harness
+            .gateway
+            .storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: model.into(),
+                vendor: Some(vendor.into()),
+                channel: Some(channel.into()),
+                protocol: protocol.into(),
+                base_url: format!("http://{}/v1", harness.provider_address),
+                preset_key: None,
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: if vendor == "openai-codex" {
+                    "oauth"
+                } else {
+                    "apikey"
+                }
+                .into(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .unwrap();
+        let admin = harness.gateway.admin();
+        admin.create_manual_provider_model(&provider.id,&target.model,CreateManualProviderModel {
+            metadata: json!({"capabilities":["infer"],"modalities":{"input":["text"],"output":["text"]}}), template_id:None,
+        }).await.unwrap();
+        admin
+            .create_model(CreateRoute {
+                purpose: crate::db::models::RoutePurpose::Inference,
+                model_id: model.into(),
+                display_name: None,
+                balance: None,
+                targets: vec![crate::db::models::CreateTarget {
+                    provider_id: provider.id,
+                    config_mode: None,
+                    ..target.clone()
+                }],
+                billing: None,
+                default_thinking_level: None,
+            })
+            .await
+            .unwrap();
+        cases.push((model, sealed.clone(), code));
+    }
+    let sealed_count = cases.len() as i64;
+    cases.push((
+        "cross",
+        json!({"type":"message","role":"user","content":[part]}),
+        "invalid_request",
+    ));
+    for (model, item, expected) in cases {
+        let response = client
+            .post(harness.url("/v1/responses"))
+            .bearer_auth(&harness.token)
+            .json(&json!({"model":model,"input":[item]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], expected, "{body}");
+        assert!(!body.to_string().contains("synthetic-opaque-part"));
+    }
+    harness.gateway.observation.flush().await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM rejected_request_observations WHERE code=? AND stage='protocol' AND status_code=400")
+        .bind(code).fetch_one(harness.gateway.sqlite_pool().unwrap()).await.unwrap();
+    assert_eq!(count, sealed_count);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        harness
+            .gateway
+            .instance_window_status()
+            .await
+            .unwrap()
+            .total,
+        0
+    );
+    harness.finish().await;
 }
 
 #[tokio::test]

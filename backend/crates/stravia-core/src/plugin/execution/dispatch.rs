@@ -672,6 +672,18 @@ impl Gateway {
         }
         // Share canonical snapshots through the final host encoding, then
         // release this call's Arc before guest execution waits on transport.
+        let mut request = request;
+        if let VendorRequest::Infer(snapshot) | VendorRequest::Compact(snapshot) = &mut request
+            && let std::borrow::Cow::Owned(projected) =
+                stravia_vendor_runtime::project_guest_request(
+                    plugin.component.descriptor(),
+                    &provider,
+                    snapshot,
+                )
+                .map_err(|_| RuntimeError::InvalidOutput)?
+        {
+            *snapshot = Arc::new(projected);
+        }
         let (sdk_operation, sdk_input) = request
             .encode_for_host(provider)
             .map_err(|_| RuntimeError::InvalidOutput)?;

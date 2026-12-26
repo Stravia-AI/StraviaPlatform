@@ -152,15 +152,22 @@ async fn observe_inference_ingress(
         });
         if let Some(capture) = observer.capture() {
             let body = std::mem::replace(request.body_mut(), Body::empty());
-            *request.body_mut() =
-                Body::from_stream(CapturedBodyStream::new(body, capture, protocol.to_string()));
+            let mut stream = CapturedBodyStream::new(body, capture, protocol.to_string());
+            if protocol == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24 {
+                // 不能在解析前逐块落盘：密封项可能横跨任意 HTTP 分片。
+                stream.deferred = Some((context.extensions.clone(), bytes::BytesMut::new()));
+            }
+            *request.body_mut() = Body::from_stream(stream);
         }
         context.extensions.insert(observer);
     }
     next.run(request).await
 }
 
+pub(super) struct ResponsesCapture(pub bytes::Bytes);
+
 struct CapturedBodyStream {
+    deferred: Option<(super::context::ContextBag, bytes::BytesMut)>,
     inner: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, axum::Error>> + Send>>,
     capture: IngressCapture,
     protocol: String,
@@ -175,6 +182,7 @@ impl CapturedBodyStream {
             inner: Box::pin(body.into_data_stream()),
             capture,
             protocol,
+            deferred: None,
             captured_bytes: 0,
             overflowed: false,
             finalized: false,
@@ -191,18 +199,22 @@ impl CapturedBodyStream {
         let captured_len = captured.len();
         if !captured.is_empty() {
             self.captured_bytes += captured_len;
-            self.capture.record(RunEvent::Wire {
-                direction: "client_to_platform".into(),
-                transport: "http".into(),
-                protocol: self.protocol.clone(),
-                message_type: "body_chunk".into(),
-                model_turn_id: None,
-                attempt_id: None,
-                status_code: None,
-                url: None,
-                headers: crate::flight_recorder::WireHeaders::Empty,
-                payload: crate::interaction_observation::WirePayload::Bytes(captured),
-            });
+            if let Some((_, buffer)) = &mut self.deferred {
+                buffer.extend_from_slice(&captured);
+            } else {
+                self.capture.record(RunEvent::Wire {
+                    direction: "client_to_platform".into(),
+                    transport: "http".into(),
+                    protocol: self.protocol.clone(),
+                    message_type: "body_chunk".into(),
+                    model_turn_id: None,
+                    attempt_id: None,
+                    status_code: None,
+                    url: None,
+                    headers: crate::flight_recorder::WireHeaders::Empty,
+                    payload: crate::interaction_observation::WirePayload::Bytes(captured),
+                });
+            }
         }
         if captured_len != chunk.len() {
             self.overflowed = true;
@@ -211,6 +223,9 @@ impl CapturedBodyStream {
     }
 
     fn finish_complete(&mut self) {
+        if let Some((extensions, buffer)) = self.deferred.take() {
+            extensions.insert(ResponsesCapture(buffer.freeze()));
+        }
         self.finalized = true;
     }
 

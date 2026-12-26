@@ -1162,6 +1162,11 @@ pub(super) fn wire_text(value: & $($qualifier)* Value, location: Origin<'_>, vis
 pub(super) fn blocks(blocks: & $($qualifier)* [ContentBlock], reject_ambiguous: bool, location: Origin<'_>, visit: &mut Visitor<'_>) -> Result<(), RedactionError> {
     for block in blocks {
         match block {
+            ContentBlock::AgentMessage(message) => for part in message.content.$iter() {
+                if let stravia_runtime_contract::protocol::ir::AgentMessagePart::Text(text) = part {
+                    apply(text, None, location, visit)?;
+                }
+            },
             ContentBlock::Text { text, .. } => $shared_text(text, None, location, visit)?,
             ContentBlock::Thinking { thinking, .. } => apply(thinking, None, location, visit)?,
             ContentBlock::Reasoning { summary, content, .. } => for text in summary.$iter().chain(content) { apply(text, None, location, visit)?; },
@@ -2395,6 +2400,45 @@ mod tests {
             malformed,
             "restored secret must be re-escaped as JSON string content"
         );
+    }
+
+    #[test]
+    fn agent_message_only_protects_plain_text() {
+        use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart, Role};
+        let mapping = mapping_of("synthetic-sensitive-value", 'a');
+        let message = AgentMessageBlock {
+            id: None,
+            author: Some(mapping.secret.clone()),
+            recipient: Some(mapping.secret.clone()),
+            content: vec![
+                AgentMessagePart::Text(mapping.secret.clone()),
+                AgentMessagePart::EncryptedContent(mapping.secret.clone()),
+            ],
+        };
+        let mut request = AiRequest::new(
+            "model",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    message.clone(),
+                ))]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        );
+        assert_eq!(
+            request_texts(&request, true)
+                .unwrap()
+                .iter()
+                .filter(|s| s.contains(&mapping.secret))
+                .count(),
+            1
+        );
+        redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
+        let mut expected = message;
+        expected.content[0] = AgentMessagePart::Text(mapping.reference.clone());
+        assert_eq!(request.items[0].agent_message_ref(), Some(&expected));
     }
 
     #[test]

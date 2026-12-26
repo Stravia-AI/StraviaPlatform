@@ -348,6 +348,9 @@ impl ProtocolPair {
     /// Avoids cloning large multi-turn requests and building throwaway wire JSON
     /// during protocol selection.
     pub fn can_encode_request(self, canonical: &AiRequest) -> bool {
+        if canonical.has_sealed_agent_message() {
+            return false;
+        }
         if self.egress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
             && ProtocolRegistry::global().adapter(&self.egress).is_some()
             && (canonical.parameters.continuation.is_some()
@@ -893,6 +896,13 @@ fn prepare_request_before_pruning(
     endpoint: ProtocolEndpoint,
     request: &mut AiRequest,
 ) -> Result<(), TransformError> {
+    if request.has_sealed_agent_message() {
+        return Err(TransformError::Wire {
+            endpoint,
+            direction: TransformDirection::ClientRequest.as_str(),
+            source: anyhow::anyhow!("sealed_agent_message_unsupported"),
+        });
+    }
     if endpoint.protocol == Protocol::AnthropicMessages
         && (request.parameters.compaction.is_some() || request.items.iter().any(has_compaction))
     {
@@ -1180,7 +1190,15 @@ fn prune_item(
 ) {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
     {
-        if (target == Protocol::AnthropicMessages && has_compaction(item))
+        if target != Protocol::OpenResponses {
+            // 非校验型裁剪不能把密文变成可发送的空消息；留给编码边界拒绝。
+            if item.project_agent_message().is_err() {
+                return;
+            }
+            item.join_custom_tool_text();
+        }
+        if item.agent_message_ref().is_some()
+            || (target == Protocol::AnthropicMessages && has_compaction(item))
             || target == Protocol::OpenResponses
                 && (item.is_compaction()
                     || item.is_compaction_trigger()
@@ -1467,7 +1485,8 @@ fn item_needs_pruning(
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::MessageContent;
     let passthrough = target == Protocol::OpenResponses
-        && (item.is_compaction()
+        && (item.agent_message_ref().is_some()
+            || item.is_compaction()
             || item.is_compaction_trigger()
             || item.is_configuration_update()
             || item.unknown_ref().is_some()
@@ -1648,7 +1667,11 @@ fn request_block_representable(
 fn open_responses_output_item_representable(
     item: &stravia_runtime_contract::protocol::ir::AiItem,
 ) -> bool {
-    if item.is_compaction() || item.is_compaction_trigger() || item.is_configuration_update() {
+    if item.agent_message_ref().is_some()
+        || item.is_compaction()
+        || item.is_compaction_trigger()
+        || item.is_configuration_update()
+    {
         return true;
     }
     if let Some(raw) = item.unknown_ref() {
