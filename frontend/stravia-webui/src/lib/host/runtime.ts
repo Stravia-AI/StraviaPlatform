@@ -2,7 +2,7 @@ import { queryOptions } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { adminPath } from '#lib/admin-workspace.js'
 
-export { DraftGuard } from '#lib/draft-guard.svelte.js'
+export { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 export { formatBytes, formatLogTime } from '#lib/format.js'
 export { copyText } from '#lib/clipboard.js'
 export { cn } from '#lib/utils.js'

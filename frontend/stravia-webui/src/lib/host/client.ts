@@ -34,6 +34,7 @@ export class HostApiError extends Error {
   readonly params?: Record<string, unknown>
   readonly commitState?: 'none' | 'partial' | 'committed' | 'unknown'
   readonly retryable?: boolean
+  readonly retryAfter?: string
   readonly retryAfterMs?: number
   readonly field?: string
   readonly blockers: ResourceBlocker[]
@@ -50,8 +51,9 @@ export class HostApiError extends Error {
     if (state === 'none' || state === 'partial' || state === 'committed' || state === 'unknown')
       this.commitState = state
     if (typeof details.retryable === 'boolean') this.retryable = details.retryable
-    const retryAfter = details.retry_after_ms
-    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0) this.retryAfterMs = retryAfter
+    if (typeof details.retry_after === 'string') this.retryAfter = details.retry_after
+    const ms = details.retry_after_ms
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) this.retryAfterMs = ms
     if (typeof details.field === 'string') this.field = details.field
     if (record(details.params)) this.params = details.params
     this.blockers = parseResourceBlockers({ blockers: details.blockers ?? this.params?.blockers })
@@ -62,20 +64,33 @@ function nonBlank(value: unknown): string | undefined {
   return typeof value === 'string' ? value.trim() || undefined : undefined
 }
 
-export function normalizeApiError(payload: unknown, status = 0): HostApiError {
+export function normalizeApiError(payload: unknown, status = 0, retryAfter?: string): HostApiError {
   if (payload instanceof HostApiError) return payload
   const outer = record(payload) ? payload : {}
   const details = record(outer.error) ? { ...outer, ...outer.error } : outer
   const legacy = nonBlank(outer.error)
   const code = nonBlank(details.code) ?? legacy ?? 'request_failed'
   const message = nonBlank(details.message) ?? legacy ?? code
-  return new HostApiError(status, code, message, details)
+  return new HostApiError(
+    status,
+    code,
+    message,
+    retryAfter === undefined ? details : { ...details, retry_after: retryAfter },
+  )
 }
 
 async function adminUrl(path: string): Promise<URL> {
   // Reject parent segments even when a later segment would re-enter the API base.
-  const parent = /\/(?:\.|%2e){2}(?:\/|$)/i.test(path.split('?', 1)[0])
-  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\') || path.includes('#') || parent) {
+  const pathname = path.split('?', 1)[0]
+  const parent = /\/(?:\.|%2e){2}(?:\/|$)/i.test(pathname)
+  if (
+    !path.startsWith('/') ||
+    path.startsWith('//') ||
+    path.includes('\\') ||
+    path.includes('#') ||
+    parent ||
+    /%2f/i.test(pathname)
+  ) {
     throw new TypeError('Invalid admin API path')
   }
   const root = await apiBase()
@@ -131,12 +146,14 @@ export async function hostRequest<T>(options: HostRequestOptions): Promise<T | H
     )
     const response = await Promise.race([request, cancelled])
     const text = await Promise.race([response.text(), cancelled])
+    const retryAfter = response.headers.get('Retry-After') ?? undefined
     let payload: unknown
     if (text) {
       try {
         payload = JSON.parse(text)
       } catch {
-        if (response.ok) throw new HostApiError(response.status, 'invalid_json', 'Invalid API response')
+        if (response.ok)
+          throw new HostApiError(response.status, 'invalid_json', 'Invalid API response', { retry_after: retryAfter })
       }
     }
     if (
@@ -144,7 +161,7 @@ export async function hostRequest<T>(options: HostRequestOptions): Promise<T | H
       (record(payload) &&
         (record(payload.error) || nonBlank(payload.error) || ('data' in payload && payload.error != null)))
     ) {
-      throw normalizeApiError(payload, response.status)
+      throw normalizeApiError(payload, response.status, retryAfter)
     }
     const data = (record(payload) && 'data' in payload ? payload.data : payload) as T
     return options.rawEnvelope ? { status: response.status, headers: response.headers, data } : data

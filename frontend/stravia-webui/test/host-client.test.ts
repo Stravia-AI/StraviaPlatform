@@ -89,6 +89,21 @@ async function failure(request: Promise<unknown>): Promise<unknown> {
   )
 }
 
+test('Retry-After stays raw and independent of explicit milliseconds', async () => {
+  const date = 'Wed, 21 Oct 2015 07:28:00 GMT'
+  respond(() => Response.json({ error: { retry_after_ms: 0 } }, { status: 429, headers: { 'Retry-After': date } }))
+  expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toMatchObject({
+    retryAfter: date,
+    retryAfterMs: 0,
+  })
+  respond(() => new Response(null, { status: 503, headers: { 'Retry-After': '5' } }))
+  const error = await failure(hostRequest({ method: 'GET', path: '/items' }))
+  expect(error).toMatchObject({ retryAfter: '5' })
+  if (!(error instanceof HostApiError)) throw error
+  expect(error.retryAfterMs).toBeUndefined()
+  expect(normalizeApiError({ error: { retry_after: '3' } }).retryAfter).toBe('3')
+})
+
 test('API paths stay inside the admin base for requests and streams', async () => {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const location = { origin: 'https://example.org:8080' }
@@ -104,6 +119,8 @@ test('API paths stay inside the admin base for requests and streams', async () =
       '//example.org/ws',
       '/../../v1/ws',
       '/%2e%2e/v1/ws',
+      '/events%2fws',
+      '/events%2Fws',
       '/\\..\\..\\secret',
       '/ws?a=1#frag',
     ]) {
@@ -113,6 +130,7 @@ test('API paths stay inside the admin base for requests and streams', async () =
     expect(calls).toBe(0)
     expect(await hostRequest({ method: 'GET', path: '/api/v1' })).toBeTrue()
     expect(await buildAdminWsUrl('/events/ws?topic=a%23b')).toBe('wss://example.org:8080/api/v1/events/ws?topic=a%23b')
+    expect(await buildAdminWsUrl('/events/ws?topic=a%2Fb')).toBe('wss://example.org:8080/api/v1/events/ws?topic=a%2Fb')
     location.origin = 'http://localhost'
     expect(await buildAdminWsUrl('/')).toBe('ws://localhost/api/v1/')
     location.origin = 'ftp://example.org'
