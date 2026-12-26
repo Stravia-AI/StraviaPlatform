@@ -371,7 +371,9 @@ async fn retention_and_failed_clear(
         Some(67)
     );
     db.remove_fault("stats_usage_checkpoints").await?;
-    assert_eq!(observation.purge_clear_rows().await?, vec!["protected"]);
+    let (removed, counts) = observation.purge_clear_rows().await?;
+    assert_eq!(removed, vec!["protected"]);
+    assert_eq!(counts.deleted_interactions, 1);
     assert_eq!(db.scalar(MODEL_OUTPUT).await?, before_clear);
     assert_eq!(
         db.scalar("SELECT COUNT(*) FROM interaction_observations WHERE id='long'")

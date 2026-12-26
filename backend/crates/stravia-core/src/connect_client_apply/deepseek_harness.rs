@@ -67,6 +67,9 @@ fn static_provider(input: &ConnectClientApplyInput) -> JsonValue {
                     json!(input_modalities(model, input.transparent_image_input_enabled)),
                 ),
             ]);
+            if let Some(output) = model.effective_max_output_tokens() {
+                value.insert("maxTokens".into(), json!(output));
+            }
             insert_optional_context(&mut value, model, "contextWindow");
             if let Some(efforts) = deepseek_harness_reasoning_efforts(model) {
                 value.insert("reasoningEfforts".to_owned(), JsonValue::Object(efforts));
@@ -380,6 +383,15 @@ mod tests {
         ConnectClientId, ConnectClientModel, plan_connect_client_apply,
         preview_connect_client_apply,
     };
+
+    #[test]
+    fn static_output_is_only_set_for_known_limits() {
+        let mut input = standard_input(ConnectClientId::DeepseekHarness);
+        input.models[0].max_output_tokens = Some(96_000);
+        let config = super::static_provider(&input);
+        assert_eq!(config["models"][0]["maxTokens"], 96_000);
+        assert!(config["models"][1].get("maxTokens").is_none());
+    }
 
     #[test]
     fn deepseek_harness_writes_cordis_patch_responses_api_and_reasoning_efforts() {

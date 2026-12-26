@@ -87,11 +87,10 @@ let workloadTouchPointer = false
 
 const historyQuery = createQuery(() => ({
   queryKey: ['worker-telemetry-history', worker.id, selectedWindow] as const,
-  queryFn: () => admin.workers.telemetryHistory(worker.id, selectedWindow),
+  queryFn: ({ signal }) => admin.workers.telemetryHistory(worker.id, selectedWindow, signal),
   enabled: Boolean(worker.id),
   refetchInterval: 60_000,
 }))
-
 const history = $derived(historyQuery.data)
 const gpuDevices = $derived(resolveTelemetryGpuDevices(history, worker))
 const isMultiGpu = $derived(gpuDevices.length > 1)

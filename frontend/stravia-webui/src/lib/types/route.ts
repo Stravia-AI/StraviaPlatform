@@ -23,6 +23,7 @@ export interface Route {
   default_thinking_level?: ThinkingLevel | null
   supported_thinking_levels: ThinkingLevel[]
   context_window?: number | null
+  max_output_tokens?: number | null
   supports_image_input?: boolean
   supports_remote_compaction: boolean
   targets: Target[]
@@ -38,6 +39,7 @@ export type ProjectModel = Pick<
   | 'default_thinking_level'
   | 'supported_thinking_levels'
   | 'context_window'
+  | 'max_output_tokens'
   | 'supports_image_input'
   | 'supports_remote_compaction'
 > & {
@@ -53,6 +55,8 @@ export const routePurposes = [
   'web_search',
   'audio_speech',
   'audio_transcription',
+  'embedding',
+  'rerank',
 ] as const
 export type RoutePurpose = (typeof routePurposes)[number]
 
@@ -104,6 +108,8 @@ export interface ThinkingLevelMapping {
 }
 
 export interface CreateRoute {
+  is_enabled?: boolean
+  snapshots?: { provider_id: string; model: string }[]
   model_id: string
   purpose: RoutePurpose
   display_name?: string | null
@@ -144,6 +150,7 @@ export type UnbindRouteInput =
   | { backend_kind: 'worker'; route_id: string; worker_id: string; engine_id: string; model: string }
 
 export interface UpdateRoute {
+  snapshots?: { provider_id: string; model: string }[]
   model_id?: string
   purpose?: RoutePurpose
   display_name?: string | null

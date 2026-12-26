@@ -30,6 +30,7 @@ use precommit::PrecommitBuffer;
 pub(super) struct OutputLifecycle<'a> {
     gateway: &'a Gateway,
     principal: &'a stravia_runtime_contract::Principal,
+    canonical_prefix: &'a stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     parent_cancellation: &'a stravia_runtime_contract::CancellationToken,
     operation_cancellation: &'a stravia_runtime_contract::CancellationToken,
     deadline: &'a Deadline,
@@ -49,6 +50,7 @@ impl<'a> OutputLifecycle<'a> {
     pub(super) fn new(
         gateway: &'a Gateway,
         principal: &'a stravia_runtime_contract::Principal,
+        canonical_prefix: &'a stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
         parent_cancellation: &'a stravia_runtime_contract::CancellationToken,
         operation_cancellation: &'a stravia_runtime_contract::CancellationToken,
         deadline: &'a Deadline,
@@ -61,6 +63,7 @@ impl<'a> OutputLifecycle<'a> {
         Self {
             gateway,
             principal,
+            canonical_prefix,
             parent_cancellation,
             operation_cancellation,
             deadline,
@@ -283,6 +286,28 @@ impl Operation<'_, '_> {
         context.atomic_state = prepared.atomic_conversation.clone();
         context.websocket_affinity = prepared.websocket_affinity.clone();
         context.response_continuation_available = prepared.response_continuation_available.clone();
+        if prepared
+            .observer
+            .as_ref()
+            .is_some_and(crate::interaction_observation::RunObserver::has_flight_recorder)
+        {
+            let continuation_replayed = prepared
+                .metadata
+                .get("continuation_replay")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let continuation_fallback = crate::plugin::execution::ContinuationFallbackPolicy::new(
+                prepared.compact,
+                continuation_replayed,
+                prepared.continuation_fallback.is_some(),
+            );
+            context.prefix_diagnostics = Some(build_prefix_diagnostics_seed(
+                self.lifecycle.canonical_prefix,
+                policy,
+                &prepared.preparation_metrics,
+                continuation_fallback,
+            ));
+        }
 
         let kind = if prepared.compact {
             stravia_vendor_sdk::Operation::Compact
@@ -367,13 +392,22 @@ impl Operation<'_, '_> {
         .map_err(|error| {
             AttemptFailure::terminal("attachment_delivery_failed", error.to_string())
         })?;
-        self.namespace_restorer = if prepared.route.egress.is_some_and(|egress| {
+        let native_custom_tool = execution_handle
+            .pinned_component()
+            .descriptor()
+            .native_custom_tool;
+        let needs_namespace_projection = prepared.route.egress.is_none_or(|egress| {
             egress.protocol != stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
-        }) && stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::needs_flattening(
-            &request,
-        ) {
-            match stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::flatten_request(
+        });
+        self.namespace_restorer = if needs_namespace_projection
+            && stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::needs_flattening_for(
+                &request,
+                native_custom_tool,
+            )
+        {
+            match stravia_protocol_codec::codec::namespace_tools::NamespaceToolProjection::flatten_request_for(
                 Arc::make_mut(&mut request),
+                native_custom_tool,
             ) {
                 Ok(Some(projection)) => Some(projection.into_stream_restorer()),
                 Ok(None) => None,
@@ -804,4 +838,47 @@ async fn send_vendor_terminal_error(
     }));
     drop(guard);
     Ok(())
+}
+
+fn sat_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn controls_hash_prefix_hex(hash: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(16);
+    for byte in &hash[..8] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub(super) fn build_prefix_diagnostics_seed(
+    canonical_prefix: &stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
+    policy: &AttemptRoutePolicy,
+    metrics: &crate::model_turn::preparer::PreparationMetrics,
+    continuation_fallback: crate::plugin::execution::ContinuationFallbackPolicy,
+) -> crate::plugin::execution::PrefixDiagnosticsSeed {
+    let controls_hash = canonical_prefix.controls_hash();
+    let (matched_prefix_units, divergence_item_index) = match policy.cache_affinity_match.as_ref() {
+        Some(matched) => (
+            Some(sat_u32(matched.matched_prefix_units)),
+            matched.divergence_item_index.map(sat_u32),
+        ),
+        None => (None, None),
+    };
+    crate::plugin::execution::PrefixDiagnosticsSeed {
+        controls_hash_prefix: controls_hash_prefix_hex(&controls_hash),
+        total_items: sat_u32(canonical_prefix.item_count()),
+        matched_prefix_units,
+        total_units: sat_u32(canonical_prefix.total_units()),
+        divergence_item_index,
+        affinity_source: policy.prefix_affinity_source.map(str::to_owned),
+        protected_reasoning_stripped_count: sat_u32(metrics.thinking_blocks_stripped),
+        configuration_updates_removed_count: sat_u32(metrics.config_updates_removed),
+        inline_boundary_preserved: metrics.inline_boundary_preserved,
+        continuation_trimmed_items: sat_u32(metrics.continuation_trimmed_items),
+        continuation_fallback,
+    }
 }

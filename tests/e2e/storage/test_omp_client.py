@@ -345,7 +345,7 @@ def _principal(env, name, *routes, token=None, transparent=False):
 
 
 def _scope(env, key, *routes):
-    admin(env, "PUT", f"projects/{key['project_id']}", {"allow_all_models": False, "model_ids": routes})
+    admin(env, "PATCH", f"projects/{key['project_id']}", {"allow_all_models": False, "model_ids": routes})
 
 
 def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway, stravia_binary, storage_runtime, tmp_path):
@@ -488,10 +488,15 @@ def configure_tools(gateway, upstream):
     admin(gateway, "PUT", "web-search/config", {
         "revision": 0, "enabled": True, "backend": {"kind": "external", "route_id": "lookup"}, "updated_at": "",
     })
-    admin(gateway, "PUT", "media-generation/config", {
-        "image": {"enabled": True}, "speech": {"enabled": False},
-    })
+    _set_image_generation(gateway, True)
     return routes
+
+
+def _set_image_generation(gateway, enabled):
+    current = admin(gateway, "GET", "media-generation/config")
+    admin(gateway, "PUT", "media-generation/config", {
+        "revision": current["revision"], "image": {"enabled": enabled}, "speech": current["config"]["speech"],
+    })
 
 
 def _wire_turns(env, route):

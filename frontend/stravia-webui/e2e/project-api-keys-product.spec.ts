@@ -1,4 +1,4 @@
-import { test as base, expect } from '@playwright/test'
+import { test as base, expect, type APIRequestContext, type BrowserContext } from '@playwright/test'
 import { createServer } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
@@ -94,6 +94,103 @@ const test = base.extend<{ instance: Instance }>({
   },
 })
 
+async function issueCli(context: BrowserContext, request: APIRequestContext, origin: string) {
+  const redirect_uri = 'http://127.0.0.1:8001/callback'
+  const code_verifier = randomBytes(32).toString('base64url')
+  const decision = await context.request.post(`${origin}/api/v1/cli/authorize`, {
+    headers: { 'x-stravia-csrf': '1', origin },
+    data: {
+      client_id: 'stravia-cli',
+      response_type: 'code',
+      redirect_uri,
+      state: 'cli-device',
+      code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
+      code_challenge_method: 'S256',
+      approved: true,
+      project_id: 'default',
+    },
+  })
+  expect(decision.status()).toBe(200)
+  const code = new URL((await decision.json()).redirect_uri).searchParams.get('code')!
+  const issued = await request.post(`${origin}/api/v1/cli/token`, {
+    form: { client_id: 'stravia-cli', grant_type: 'authorization_code', redirect_uri, code_verifier, code },
+  })
+  expect(issued.status()).toBe(200)
+  return (await issued.json()) as { access_token: string; refresh_token: string; device_id: string }
+}
+
+test('CLI step-up requires an independent decision for each reveal', async ({
+  page,
+  context,
+  request,
+  instance: { origin, api },
+}) => {
+  const key = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Approval test', project_id: 'default' })
+  const grant = await issueCli(context, request, origin)
+  const headers = { authorization: `Bearer ${grant.access_token}` }
+  const root = `${origin}/api/v1/cli/v2/approvals`
+  await page.setViewportSize({ width: 360, height: 720 })
+  for (const approved of [false, true]) {
+    const response = await request.post(root, {
+      headers,
+      data: { operation_id: 'api_key_reveal', target_key: key.id, project_id: 'default' },
+    })
+    expect(response.status()).toBe(200)
+    const { id, credential, verification_uri } = await response.json()
+    const data = { approved: true }
+    expect(
+      (await request.post(`${root}/${id}`, { headers: { ...headers, origin, 'x-stravia-csrf': '1' }, data })).status(),
+    ).toBe(401)
+    for (const invalid of [{ origin }, { origin: 'https://invalid.example', 'x-stravia-csrf': '1' }]) {
+      expect((await context.request.post(`${root}/${id}`, { headers: invalid, data })).status()).toBe(403)
+    }
+    await page.goto(origin + verification_uri)
+    await expect(page.getByText('Reveal API key', { exact: true })).toBeVisible()
+    await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+    await expect(page.getByText('Project: default · No request body')).toBeVisible()
+    expect((await page.locator('body').innerText()).includes(key.key)).toBe(false)
+    const decide = page.getByRole('button', { name: approved ? 'Approve once' : 'Deny', exact: true })
+    await context.clearCookies({ name: 'stravia_access' })
+    await decide.click()
+    await expect(page.getByText(/Your session was restored/)).toBeVisible()
+    expect((await (await request.get(`${root}/${id}/status`, { headers })).json()).status).toBe('pending')
+    await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+    await decide.click()
+    await expect(page.getByText(approved ? /Approved for one use/ : /Request denied/)).toBeVisible()
+    const reveal = () =>
+      request.post(`${origin}/api/v1/api-keys/${key.id}/reveal?project_id=default`, {
+        headers: { ...headers, 'x-stravia-approval': credential },
+      })
+    const result = await reveal()
+    expect(result.status()).toBe(approved ? 200 : 403)
+    if (approved) expect((await result.json()).data.key === key.key).toBe(true)
+    expect((await reveal()).status()).toBe(403)
+  }
+})
+
+test('CLI step-up keeps the approval link when sign-in is required', async ({
+  page,
+  context,
+  request,
+  instance: { origin, api },
+}) => {
+  const key = await api<ApiKey>('/api-keys', 'POST', { name: 'Sign-in test', project_id: 'default' })
+  const grant = await issueCli(context, request, origin)
+  const headers = { authorization: `Bearer ${grant.access_token}` }
+  const root = `${origin}/api/v1/cli/v2/approvals`
+  const response = await request.post(root, { headers, data: { operation_id: 'api_key_reveal', target_key: key.id } })
+  expect(response.status()).toBe(200)
+  const { id, verification_uri } = await response.json()
+  await page.goto(origin + verification_uri)
+  await expect(page.getByText(key.id, { exact: true })).toBeVisible()
+  await context.clearCookies({ name: /^stravia_(access|refresh)$/ })
+  await page.getByRole('button', { name: 'Approve once', exact: true }).click()
+  await page.getByRole('button', { name: 'Sign in to continue' }).click()
+  await expect(page.locator('#admin-username')).toBeVisible()
+  expect(new URL(page.url()).searchParams.get('cli')).toBe(`?approval=${id}`)
+  expect((await (await request.get(`${root}/${id}/status`, { headers })).json()).status).toBe('pending')
+})
+
 for (const [locale, method] of [
   ['en-US', 'browser'],
   ['zh-CN', 'device'],
@@ -122,32 +219,8 @@ for (const locale of ['en-US', 'zh-CN']) {
     instance: { origin },
     request,
   }) => {
-    const issue = async () => {
-      const redirect_uri = 'http://127.0.0.1:8001/callback'
-      const code_verifier = randomBytes(32).toString('base64url')
-      const decision = await context.request.post(`${origin}/api/v1/cli/authorize`, {
-        headers: { 'x-stravia-csrf': '1', origin },
-        data: {
-          client_id: 'stravia-cli',
-          response_type: 'code',
-          redirect_uri,
-          state: 'cli-device',
-          code_challenge: createHash('sha256').update(code_verifier).digest('base64url'),
-          code_challenge_method: 'S256',
-          approved: true,
-          project_id: 'default',
-        },
-      })
-      expect(decision.status()).toBe(200)
-      const code = new URL((await decision.json()).redirect_uri).searchParams.get('code')!
-      const issued = await request.post(`${origin}/api/v1/cli/token`, {
-        form: { client_id: 'stravia-cli', grant_type: 'authorization_code', redirect_uri, code_verifier, code },
-      })
-      expect(issued.status()).toBe(200)
-      return (await issued.json()) as { access_token: string; refresh_token: string; device_id: string }
-    }
-    const first = await issue()
-    const second = await issue()
+    const first = await issueCli(context, request, origin)
+    const second = await issueCli(context, request, origin)
     const english = locale === 'en-US'
     await page.setViewportSize({ width: 320, height: 640 })
     await page.goto(`${origin}/account`)
@@ -342,8 +415,8 @@ test('Connect downloads the selected client extension and a private configuratio
     model_id: 'chat',
     metadata: { name: 'Chat', modalities: { input: ['text'], output: ['text'] } },
   })
-  await api('/models/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
-  const key = await api<ApiKey>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
+  await api('/models/actions/bind', 'POST', { backend_kind: 'provider', provider_id: service.id, model: 'chat' })
+  const key = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Local client', project_id: 'default' })
   await page.goto(origin + '/projects/default/connect')
   for (const [label, path] of [
     ['Pi', '~/.pi/agent/'],
@@ -409,8 +482,10 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   const save = editor.getByRole('button', { name: 'Save API Key' })
   await save.click()
   await editor.getByRole('button', { name: 'Done' }).click()
-  expect(await api('/api-keys?project_id=default')).toEqual([])
-  const [created]: ApiKey[] = await api('/api-keys?project_id=' + team.id)
+  expect(await api('/api-keys?project_id=default')).toEqual({ items: [], total: 0 })
+  const {
+    items: [created],
+  }: { items: ApiKey[] } = await api('/api-keys?project_id=' + team.id)
   expect(created).toMatchObject({
     name: 'Shared client',
     project_id: team.id,
@@ -556,12 +631,16 @@ test('global key moves preserve historical requests and spend and change admissi
     await recall.click()
     await save.click()
     await editor.getByRole('button', { name: 'Done' }).click()
-    const [created]: ApiKey[] = await api('/api-keys?project_id=' + source.id)
+    const {
+      items: [created],
+    }: { items: ApiKey[] } = await api('/api-keys?project_id=' + source.id)
     const keyIn = (id: string) => api('/api-keys/' + created.id + '?project_id=' + id)
     const ask = async (model: string) =>
       (
         await context.request.post(origin + '/v1/chat/completions', {
-          headers: { Authorization: 'Bearer ' + created.key },
+          headers: {
+            Authorization: 'Bearer ' + (await api<{ key: string }>('/api-keys/' + created.id + '/reveal', 'POST')).key,
+          },
           data: { model, messages: [{ role: 'user', content: model }] },
         })
       ).status()
@@ -603,7 +682,7 @@ test('global key moves preserve historical requests and spend and change admissi
       })
       expect(Number(retained.spend_limit)).toBe(10)
       expect(Number(retained.spend?.spent)).toBe(0.25)
-      expect(await api(path + '/effective-config')).toMatchObject({
+      expect(await api(path + '/capabilities')).toMatchObject({
         web_search: { mode: 'override', effective: { enabled: false } },
       })
       expect(await keyIn(source.id)).toMatchObject({ id: created.id, history_recall_enabled: true })
@@ -640,7 +719,7 @@ test('global key moves preserve historical requests and spend and change admissi
     await page.getByRole('button', { name: 'Moved', exact: true }).click()
     await expect(owner).toHaveText('Destination')
     await expect(recall).not.toBeChecked()
-    expect(await api('/api-keys?project_id=' + source.id)).toEqual([])
+    expect(await api('/api-keys?project_id=' + source.id)).toEqual({ items: [], total: 0 })
     expect(await keyIn(target.id)).toMatchObject({ history_recall_enabled: false, name: 'Moved' })
     expect(await ask('before-move')).toBe(403)
     expect(await ask('after-move')).toBe(200)
@@ -658,15 +737,15 @@ test('user spend is shared across projects but not with a shared key', async ({
   instance: { origin, api },
 }) => {
   await withBilledProjects(api, async (source, target) => {
-    const ask = async (key: ApiKey, model: string) =>
+    const ask = async (key: ApiKey & { key: string }, model: string) =>
       (
         await context.request.post(origin + '/v1/chat/completions', {
           headers: { Authorization: 'Bearer ' + key.key },
           data: { model, messages: [{ role: 'user', content: model }] },
         })
       ).status()
-    const first = await api<ApiKey>('/api-keys', 'POST', { name: 'First', project_id: source.id })
-    const second = await api<ApiKey>('/api-keys', 'POST', { name: 'Second', project_id: target.id })
+    const first = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'First', project_id: source.id })
+    const second = await api<ApiKey & { key: string }>('/api-keys', 'POST', { name: 'Second', project_id: target.id })
     const spend = async (project: Project) => Number((await api<Project>('/projects/' + project.id)).spend?.spent)
     expect(await ask(first, 'before-move')).toBe(200)
     expect(await ask(second, 'after-move')).toBe(200)
@@ -684,7 +763,11 @@ test('user spend is shared across projects but not with a shared key', async ({
     })
     expect(limit).toMatchObject({ spend: { spent: '0.75' }, spend_available: '0' })
     expect(await ask(second, 'after-move')).toBe(429)
-    const shared = await api<ApiKey>('/api-keys', 'POST', { name: 'Pool', ownership: 'shared', project_id: target.id })
+    const shared = await api<ApiKey & { key: string }>('/api-keys', 'POST', {
+      name: 'Pool',
+      ownership: 'shared',
+      project_id: target.id,
+    })
     expect(await ask(shared, 'after-move')).toBe(200)
     await expect.poll(() => spend(target)).toBe(1)
     await page.goto(origin + '/admin/stats')

@@ -1579,7 +1579,7 @@ async fn compressed_content_length_is_checked_against_wire_body() {
         br#"{"messages":[{"role":"user","content":"synthetic payload"}],"stream":true}"#.to_vec();
     let mut options = http1();
     options.request_encoding(Coding::Gzip).unwrap();
-    let encoded = http::encode(body.clone(), &options).await.unwrap();
+    let encoded = http::encode(body.clone().into(), &options).await.unwrap();
     assert_ne!(encoded.len(), body.len());
 
     let mut malformed = Fields::new();
@@ -2784,4 +2784,582 @@ async fn http_start_and_websocket_expand_deferred_inline_media_body_only() {
         panic!("expected echoed text frame");
     };
     assert_eq!(ack_text, format!("ack:{{\"img\":\"{expected_b64}\"}}"));
+}
+
+#[tokio::test]
+async fn compressed_http_request_records_uncompressed_json_for_dedup_and_oauth_redaction() {
+    use async_compression::tokio::write::{GzipDecoder, ZstdDecoder};
+    use tokio::io::AsyncWriteExt as _;
+
+    // 1. 验证 RunObserver 链路下 gzip / zstd 压缩请求：
+    //    - 上游收到合法压缩线字节与匹配的 Content-Encoding / Content-Length；
+    //    - FlightRecorder 收到压缩前明文 JSON（payload_encoding = "json"），
+    //      且滚动存储可正常触发 $stravia_content_ref 去重并无损导出。
+    let repeated_prompt = "synthetic-prefix-block-".repeat(400);
+    let payload_json = serde_json::json!({
+        "model": "synthetic-model",
+        "messages": [
+            {"role": "system", "content": repeated_prompt},
+            {"role": "user", "content": "hello"}
+        ]
+    });
+    let payload_bytes = serde_json::to_vec(&payload_json).unwrap();
+
+    for (coding, encoding_name) in [(Coding::Gzip, "gzip"), (Coding::Zstd, "zstd")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = capture_request(&mut socket).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            req
+        });
+
+        let directory = tempfile::tempdir().unwrap();
+        let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
+        let observation = crate::interaction_observation::InteractionObservation::new(
+            Some(pool),
+            None,
+            directory.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            true,
+            crate::generation_chain::test_chain().await,
+        )
+        .await;
+        let observer = observation
+            .observe_ingress(crate::interaction_observation::IngressStart {
+                id: format!("compressed-ingress-{encoding_name}"),
+                method: "POST".into(),
+                path: "/v1/responses".into(),
+                protocol: "responses".into(),
+            })
+            .admit(
+                crate::interaction_observation::RunStart {
+                    id: format!("compressed-run-{encoding_name}"),
+                    principal: "synthetic-owner".into(),
+                    api_key_id: None,
+                    api_key_name: None,
+                    route_id: "synthetic-route".into(),
+                    model_display_name: None,
+                    ingress_protocol: "responses".into(),
+                },
+                crate::interaction_observation::AdmissionFacts {
+                    client_request: stravia_runtime_contract::protocol::ir::AiRequest::new(
+                        "synthetic-model",
+                        vec![stravia_runtime_contract::protocol::ir::AiItem {
+                            role: stravia_runtime_contract::protocol::ir::Role::System,
+                            content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                                Arc::new(repeated_prompt.clone()),
+                            ),
+                            tool_calls: None,
+                            tool_call_id: None,
+                            meta: None,
+                        }],
+                    )
+                    .into(),
+                    has_new_user: true,
+                    has_matching_pending_tool_result: false,
+                    generation_root_id: None,
+                    generation_parent_id: None,
+                },
+            );
+        let net =
+            network(&url, Arc::new(VendorWebSocketPool::default())).with_observer(Some(observer));
+        let mut options = http1();
+        options.request_encoding(coding).unwrap();
+        let mut headers = Fields::new();
+        headers.append("Content-Type", b"application/json".to_vec());
+        headers.append("Content-Encoding", encoding_name.as_bytes().to_vec());
+        headers.slot("Content-Length");
+        let response = net
+            .http_start(
+                Request::new("POST", &url)
+                    .fields(headers)
+                    .body(payload_bytes.clone()),
+                options,
+            )
+            .unwrap();
+        assert_eq!(response.status().await.unwrap(), 200);
+
+        let (head, wire_body) = server.await.unwrap();
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("content-encoding: {encoding_name}")),
+            "wire headers must keep Content-Encoding: {encoding_name}"
+        );
+        assert!(
+            head.to_ascii_lowercase()
+                .contains(&format!("content-length: {}", wire_body.len())),
+            "Content-Length must equal compressed wire byte length"
+        );
+        assert_ne!(wire_body.as_slice(), payload_bytes.as_slice());
+
+        // 解压线上字节必须精确还原原始 JSON。
+        let decompressed = match coding {
+            Coding::Gzip => {
+                let mut decoder = GzipDecoder::new(Vec::new());
+                decoder.write_all(&wire_body).await.unwrap();
+                decoder.shutdown().await.unwrap();
+                decoder.into_inner()
+            }
+            Coding::Zstd => {
+                let mut decoder = ZstdDecoder::new(Vec::new());
+                decoder.write_all(&wire_body).await.unwrap();
+                decoder.shutdown().await.unwrap();
+                decoder.into_inner()
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(decompressed, payload_bytes);
+
+        observation.flush().await.unwrap();
+        let records = captured_records(&observation).await;
+        let req_record = records
+            .iter()
+            .find(|r| r["direction"] == "upstream_request" && r["message_type"] == "request")
+            .expect("recorded upstream_request");
+        assert_eq!(req_record["payload_encoding"], "json");
+        let recorded_payload: serde_json::Value = serde_json::from_str(
+            req_record["payload"]
+                .as_str()
+                .expect("recorded json payload text"),
+        )
+        .expect("recorded payload must be valid uncompressed JSON");
+        assert_eq!(recorded_payload, payload_json);
+        let recorded_headers = req_record["headers"].as_object().expect("headers object");
+        assert!(recorded_headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-encoding") && value.as_str() == Some(encoding_name)
+        }));
+
+        // 验证落盘 FlightRecorder 存储确实触发了压缩/去重，且远小于原始长提示 JSON。
+        fn dir_file_bytes(root: &std::path::Path) -> u64 {
+            let mut total = 0u64;
+            let Ok(entries) = std::fs::read_dir(root) else {
+                return 0;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    total += dir_file_bytes(&path);
+                } else if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            }
+            total
+        }
+        let disk_bytes = dir_file_bytes(&directory.path().join("observation-debug"));
+        assert!(
+            disk_bytes > 0 && disk_bytes < (payload_bytes.len() as u64) / 2,
+            "uncompressed JSON request should deduplicate repeated prompt in FlightRecorder ({encoding_name}: disk={disk_bytes}, raw={})",
+            payload_bytes.len()
+        );
+        observation.shutdown().await;
+    }
+
+    // 2. 验证 OAuthAuth 脱敏模式下 gzip 请求仍执行字段级脱敏，不泄露明文或压缩态令牌。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/oauth/token", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let req = capture_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        req
+    });
+    let oauth_body = serde_json::to_vec(&serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": "synthetic-refresh-secret-value",
+        "client_secret": "synthetic-client-secret-value"
+    }))
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let recorder =
+        crate::flight_recorder::FlightRecorderEngine::new(directory.path().to_path_buf(), 7)
+            .unwrap();
+    let op = crate::flight_recorder::PlatformOpHandle::start(
+        recorder.clone(),
+        "oauth_refresh",
+        Some("synthetic-provider".into()),
+        None,
+        7,
+    );
+    let net = network(&url, Arc::new(VendorWebSocketPool::default()))
+        .with_operation_sink(Some(Arc::new(op.clone())));
+    let mut options = http1();
+    options.request_encoding(Coding::Gzip).unwrap();
+    let mut headers = Fields::new();
+    headers.append("Content-Type", b"application/json".to_vec());
+    headers.append("Content-Encoding", b"gzip".to_vec());
+    headers.slot("Content-Length");
+    let response = net
+        .http_start(
+            Request::new("POST", &url)
+                .fields(headers)
+                .body(oauth_body.clone()),
+            options,
+        )
+        .unwrap();
+    assert_eq!(response.status().await.unwrap(), 500);
+    let _ = server.await.unwrap();
+    op.finish_error("failed", "oauth token error", Some(500), false)
+        .await;
+
+    let detail = recorder
+        .get_platform_error(op.op_id())
+        .expect("platform error detail");
+    let snap = recorder
+        .snapshot(&detail.summary.trace_id, i64::MAX)
+        .await
+        .expect("oauth trace snapshot");
+    let mut exported = Vec::new();
+    crate::flight_recorder::materialize_snapshot_records(
+        &snap,
+        |_, _| Ok(None),
+        |value| {
+            exported.push(value);
+            Ok(())
+        },
+    )
+    .unwrap();
+    let req_record = exported
+        .iter()
+        .find(|r| r["direction"] == "upstream_request" && r["message_type"] == "request")
+        .expect("recorded oauth upstream_request");
+    assert_eq!(req_record["payload_encoding"], "json");
+    let serialized = serde_json::to_string(req_record).unwrap();
+    assert!(
+        !serialized.contains("synthetic-refresh-secret-value"),
+        "compressed OAuth request refresh_token must be redacted in FlightRecorder"
+    );
+    assert!(
+        !serialized.contains("synthetic-client-secret-value"),
+        "compressed OAuth request client_secret must be redacted in FlightRecorder"
+    );
+    assert!(
+        req_record["redactions"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("oauth_body"))),
+        "compressed OAuth request should trigger oauth_body redaction kind: {req_record}"
+    );
+    recorder.shutdown().await;
+}
+
+#[tokio::test]
+async fn compressed_http_request_with_inline_media_records_compact_placeholder_and_sends_expanded_compressed_wire()
+ {
+    use async_compression::tokio::write::GzipDecoder;
+    use async_trait::async_trait;
+    use base64::Engine as _;
+    use bytes::Bytes;
+    use std::collections::HashMap;
+    use stravia_runtime_contract::Principal;
+    use stravia_runtime_contract::artifact::{
+        ArtifactByteStream, ArtifactDownload, ArtifactError, ArtifactId, ArtifactReader,
+        ArtifactRef, ArtifactSettings, ArtifactStore,
+    };
+    use tokio::io::AsyncWriteExt as _;
+
+    struct CompactStubStore {
+        blobs: HashMap<ArtifactId, (String, Bytes)>,
+    }
+
+    #[async_trait]
+    impl ArtifactStore for CompactStubStore {
+        async fn configure(&self, _settings: &ArtifactSettings) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+        async fn ingest(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            _mime_type: &str,
+            _declared_size: Option<u64>,
+            _stream: ArtifactByteStream,
+            _retention: Duration,
+        ) -> Result<ArtifactRef, ArtifactError> {
+            unreachable!()
+        }
+        async fn download(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            _id: &ArtifactId,
+            _retention: Duration,
+            _settings: &ArtifactSettings,
+        ) -> Result<ArtifactDownload, ArtifactError> {
+            unreachable!()
+        }
+        async fn download_relay(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            _id: &ArtifactId,
+            _retention: Duration,
+            _settings: &ArtifactSettings,
+        ) -> Result<ArtifactDownload, ArtifactError> {
+            unreachable!()
+        }
+        async fn read_download(&self, _token: &str) -> Result<ArtifactReader, ArtifactError> {
+            unreachable!()
+        }
+        async fn read_bytes(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            id: &ArtifactId,
+            _retention: Duration,
+        ) -> Result<(ArtifactRef, Bytes), ArtifactError> {
+            let (mime, bytes) = self.blobs.get(id).ok_or(ArtifactError::NotFound)?;
+            Ok((
+                ArtifactRef {
+                    id: id.clone(),
+                    mime_type: mime.clone(),
+                    size: bytes.len() as u64,
+                },
+                bytes.clone(),
+            ))
+        }
+        async fn open(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            _id: &ArtifactId,
+        ) -> Result<ArtifactReader, ArtifactError> {
+            unreachable!()
+        }
+        async fn extend_retention(
+            &self,
+            _principal: &stravia_runtime_contract::DataPrincipal,
+            _id: &ArtifactId,
+            _retention: Duration,
+        ) -> Result<(), ArtifactError> {
+            Ok(())
+        }
+        async fn sweep_expired(&self) -> Result<u64, ArtifactError> {
+            Ok(0)
+        }
+    }
+
+    let id = ArtifactId::new("e".repeat(64));
+    let raw_blob = Bytes::from(vec![0x5Au8; 64 * 1024]);
+    let expected_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_blob);
+    let store = Arc::new(CompactStubStore {
+        blobs: HashMap::from([(id.clone(), ("image/png".into(), raw_blob.clone()))]),
+    });
+    let mut registry = crate::media::inline_registry::InlineMediaRegistry::new();
+    let token = registry.register(
+        id,
+        raw_blob.len() as u64,
+        store,
+        Principal::new("key-inline-gzip"),
+        Duration::from_secs(60),
+    );
+    let registry = Arc::new(registry);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/upload", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let req = capture_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await
+            .unwrap();
+        req
+    });
+
+    let directory = tempfile::tempdir().unwrap();
+    let (observation, observer) = capture_observer(directory.path(), true).await;
+    let net = network(&url, Arc::new(VendorWebSocketPool::default()))
+        .with_observer(Some(observer))
+        .with_inline_media(Some(registry));
+    let mut options = http1();
+    options.request_encoding(Coding::Gzip).unwrap();
+    let mut headers = Fields::new();
+    headers.append("Content-Type", b"application/json".to_vec());
+    headers.append("Content-Encoding", b"gzip".to_vec());
+    headers.slot("Content-Length");
+    let template_json = serde_json::json!({ "data": token });
+    let response = net
+        .http_start(
+            Request::new("POST", &url)
+                .fields(headers)
+                .body(serde_json::to_vec(&template_json).unwrap()),
+            options,
+        )
+        .unwrap();
+    assert_eq!(response.status().await.unwrap(), 200);
+
+    // 上游必须收到展开后完整 base64 的合法 gzip 压缩正文。
+    let (_head, wire_body) = server.await.unwrap();
+    let mut decoder = GzipDecoder::new(Vec::new());
+    decoder.write_all(&wire_body).await.unwrap();
+    decoder.shutdown().await.unwrap();
+    let wire_json: serde_json::Value = serde_json::from_slice(&decoder.into_inner()).unwrap();
+    assert_eq!(wire_json["data"], expected_b64);
+
+    // FlightRecorder 必须记录紧凑占位符 JSON（不克隆展开后的大 base64 缓冲区）。
+    observation.flush().await.unwrap();
+    let records = captured_records(&observation).await;
+    let req_record = records
+        .iter()
+        .find(|r| r["direction"] == "upstream_request" && r["message_type"] == "request")
+        .expect("recorded upstream_request");
+    assert_eq!(req_record["payload_encoding"], "json");
+    let recorded_payload: serde_json::Value = serde_json::from_str(
+        req_record["payload"]
+            .as_str()
+            .expect("recorded json payload text"),
+    )
+    .expect("recorded payload must be valid uncompressed JSON");
+    assert_eq!(recorded_payload, template_json);
+    observation.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_pool_isolates_idle_connection_after_a_to_b_to_a_trajectory_switch() {
+    use crate::plugin::store::{EffectiveProvider, ModelTurnCursor};
+    use crate::plugin::trajectory::{ExecutionTrajectory, TrajectoryInputs};
+
+    let server = test_server().await;
+    let pool = Arc::new(VendorWebSocketPool::default());
+    let conv = "0195c8a0-2222-7000-8000-000000000001";
+    let base_ws_a = "base-ws-affinity-a";
+
+    let mut effective_provider: Option<EffectiveProvider> = None;
+    let mut persisted_epoch = 0u64;
+
+    // 1. 首次 A (epoch 0)：建立连接并归还到空闲池。
+    let a_first = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    let net_a_first = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_first.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_first, &server.url, "resp-a-1").await;
+    assert_eq!(server.connections.load(Ordering::SeqCst), 1);
+
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-a".into(),
+            provider_id: "provider-a".into(),
+            oauth_connection_id: None,
+        },
+    );
+
+    // 2. 连续 A (epoch 0)：应直接复用第一次 A 留下的空闲 WebSocket 连接。
+    let a_same = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(a_same.websocket_affinity, a_first.websocket_affinity);
+    let net_a_same = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_same.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_same, &server.url, "resp-a-2").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "continuous turns on A should reuse pooled websocket"
+    );
+
+    // 3. 切换至 B 并发布终态 -> persisted_epoch = 1。
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-b".into(),
+            provider_id: "provider-b".into(),
+            oauth_connection_id: None,
+        },
+    );
+    assert_eq!(persisted_epoch, 1);
+
+    // 4. 切回 A (epoch 2)：websocket_affinity 混入新世代，不得复用第一次 A 的空闲连接。
+    let a_return = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(a_return.trajectory_epoch, 2);
+    assert_ne!(a_return.websocket_affinity, a_first.websocket_affinity);
+    let net_a_return = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_return.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_return, &server.url, "resp-a-return-1").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        2,
+        "A -> B -> A return must not reuse pre-switch idle websocket"
+    );
+
+    // 5. 切回后的连续 A 轮次 (epoch 2) 应复用新建立的 WebSocket 连接。
+    ModelTurnCursor::advance_effective_provider(
+        &mut effective_provider,
+        &mut persisted_epoch,
+        &EffectiveProvider {
+            vendor_id: "vendor-a".into(),
+            provider_id: "provider-a".into(),
+            oauth_connection_id: None,
+        },
+    );
+    let a_return_next = ExecutionTrajectory::derive(TrajectoryInputs {
+        principal: Some("ws-principal"),
+        vendor_id: "vendor-a",
+        provider_id: "provider-a",
+        oauth_connection_id: None,
+        conversation_id: Some(conv),
+        base_session_affinity: Some("sess-a"),
+        base_transport_affinity: Some(base_ws_a),
+        base_websocket_affinity: Some(base_ws_a),
+        previous_effective_provider: effective_provider.as_ref(),
+        persisted_epoch,
+    });
+    assert_eq!(
+        a_return_next.websocket_affinity,
+        a_return.websocket_affinity
+    );
+    let net_a_return_next = network(&server.url, Arc::clone(&pool)).with_websocket_pool(
+        Arc::clone(&pool),
+        "provider-a-scope".into(),
+        a_return_next.websocket_affinity.clone(),
+    );
+    round_trip_and_park(&net_a_return_next, &server.url, "resp-a-return-2").await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        2,
+        "subsequent turns in epoch 2 should reuse epoch-2 pooled websocket"
+    );
 }

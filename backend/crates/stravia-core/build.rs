@@ -26,22 +26,26 @@ fn main() -> anyhow::Result<()> {
     };
 
     pack_migrations(
-        &manifest_dir.join("migrations/sqlite"),
+        &manifest_dir,
+        "migrations/sqlite",
         &output.join("sqlite_migrations.zst"),
         zstd_level,
     )?;
     pack_migrations(
-        &manifest_dir.join("migrations/postgres"),
+        &manifest_dir,
+        "migrations/postgres",
         &output.join("postgres_migrations.zst"),
         zstd_level,
     )?;
     compress_asset(
-        &manifest_dir.join("assets/providers.stravia.json"),
+        &manifest_dir,
+        "assets/providers.stravia.json",
         &output.join("providers.stravia.json.zst"),
         zstd_level,
     )?;
     compress_asset(
-        &manifest_dir.join("assets/canonical-models.stravia.json"),
+        &manifest_dir,
+        "assets/canonical-models.stravia.json",
         &output.join("canonical-models.stravia.json.zst"),
         zstd_level,
     )?;
@@ -66,13 +70,17 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let bundle_all = cfg!(feature = "bundled-vendors");
-    let directory = root.join(if bundle_all {
-        "target/vendor-plugins-all"
+    let (target_subdir, rel_dir) = if bundle_all {
+        (
+            "target/vendor-plugins-all",
+            "../../../target/vendor-plugins-all",
+        )
     } else {
-        "target/vendor-plugins"
-    });
+        ("target/vendor-plugins", "../../../target/vendor-plugins")
+    };
+    let directory = root.join(target_subdir);
     let manifest = directory.join("manifest.json");
-    println!("cargo:rerun-if-changed={}", manifest.display());
+    println!("cargo:rerun-if-changed={rel_dir}/manifest.json");
     let records: Vec<ComponentRecord> =
         serde_json::from_slice(&fs::read(&manifest).with_context(|| {
             let task = if bundle_all {
@@ -109,10 +117,10 @@ fn main() -> anyhow::Result<()> {
             "builtin component filename must not contain a directory"
         );
         let path = directory.join(&record.file);
-        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rerun-if-changed={rel_dir}/{}", record.file);
         let precompressed_path = directory.join(format!("{}.zst", record.file));
         if precompressed_path.is_file() {
-            println!("cargo:rerun-if-changed={}", precompressed_path.display());
+            println!("cargo:rerun-if-changed={rel_dir}/{}.zst", record.file);
         }
         selected.push((record, path, precompressed_path));
     }
@@ -120,12 +128,12 @@ fn main() -> anyhow::Result<()> {
     // 按原始声明顺序并行校验与压缩，保留确定性的生成代码顺序；
     // 若存在由上游预生成的同摘要 .wasm.zst（如 Nix 独立 vendorPlugins 层），
     // 解压校验字节完全一致后直接复用，避免重复执行高压缩级 zstd。
-    let prepared: Vec<(String, String, usize, PathBuf)> = std::thread::scope(|scope| {
+    let prepared: Vec<(String, String, usize, String)> = std::thread::scope(|scope| {
         let handles: Vec<_> = selected
             .into_iter()
             .map(|(record, path, precompressed_path)| {
                 let output = &output;
-                scope.spawn(move || -> anyhow::Result<(String, String, usize, PathBuf)> {
+                scope.spawn(move || -> anyhow::Result<(String, String, usize, String)> {
                     let component = fs::read(&path).with_context(|| {
                         format!("missing builtin component for {}", record.vendor_id)
                     })?;
@@ -161,13 +169,14 @@ fn main() -> anyhow::Result<()> {
                             format!("compress builtin component for {}", record.vendor_id)
                         })?
                     };
-                    let compressed_path = output.join(format!("{}.wasm.zst", record.vendor_id));
+                    let compressed_name = format!("{}.wasm.zst", record.vendor_id);
+                    let compressed_path = output.join(&compressed_name);
                     fs::write(&compressed_path, &compressed)?;
                     Ok((
                         record.vendor_id,
                         record.sha256,
                         component.len(),
-                        compressed_path,
+                        compressed_name,
                     ))
                 })
             })
@@ -192,18 +201,16 @@ fn main() -> anyhow::Result<()> {
          }\n\n\
          pub(crate) static COMPONENTS: &[BundledComponent] = &[\n",
     );
-    for (vendor_id, sha256, uncompressed_len, compressed_path) in prepared {
+    for (vendor_id, sha256, uncompressed_len, compressed_name) in prepared {
+        let include_rel = format!("/{compressed_name}");
         source.push_str(&format!(
             "    BundledComponent {{\n\
              \x20       vendor_id: {:?},\n\
              \x20       sha256: {:?},\n\
              \x20       uncompressed_len: {},\n\
-             \x20       zstd_bytes: include_bytes!({:?}),\n\
+             \x20       zstd_bytes: include_bytes!(concat!(env!(\"OUT_DIR\"), {:?})),\n\
              \x20   }},\n",
-            vendor_id,
-            sha256,
-            uncompressed_len,
-            compressed_path.to_string_lossy()
+            vendor_id, sha256, uncompressed_len, include_rel
         ));
     }
     source.push_str("];\n");
@@ -212,17 +219,23 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// 将指定目录下的 SQLx 迁移脚本按与 `sqlx::migrate!` 一致的规则解析并经 zstd 打包。
-fn pack_migrations(dir: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Result<()> {
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let mut entries: Vec<(i64, String, String, bool)> = Vec::new();
-    for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+fn pack_migrations(
+    manifest_dir: &Path,
+    rel_dir: &str,
+    out_path: &Path,
+    zstd_level: i32,
+) -> anyhow::Result<()> {
+    let dir = manifest_dir.join(rel_dir);
+    println!("cargo:rerun-if-changed={rel_dir}");
+    let mut entries: Vec<(i64, String, String, String, bool)> = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
         let file_name = entry.file_name();
-        let file_name = file_name.to_string_lossy();
+        let file_name = file_name.to_string_lossy().into_owned();
         let Some((ver_str, rest)) = file_name.split_once('_') else {
             ensure!(
                 !file_name.ends_with(".sql"),
@@ -239,7 +252,6 @@ fn pack_migrations(dir: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Resu
             "reversible migrations are not supported by packed migrator: {}",
             path.display()
         );
-        println!("cargo:rerun-if-changed={}", path.display());
         let version: i64 = ver_str
             .parse()
             .with_context(|| format!("parse migration version in {}", path.display()))?;
@@ -247,13 +259,14 @@ fn pack_migrations(dir: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Resu
         let sql = fs::read_to_string(&path)
             .with_context(|| format!("read migration {}", path.display()))?;
         let no_tx = sql.starts_with("-- no-transaction");
-        entries.push((version, description, sql, no_tx));
+        entries.push((version, file_name, description, sql, no_tx));
     }
-    entries.sort_by_key(|(version, _, _, _)| *version);
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
     let mut raw = Vec::new();
     raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (version, description, sql, no_tx) in &entries {
+    for (version, file_name, description, sql, no_tx) in &entries {
+        println!("cargo:rerun-if-changed={rel_dir}/{file_name}");
         raw.extend_from_slice(&version.to_le_bytes());
         raw.push(u8::from(*no_tx));
         raw.extend_from_slice(&(description.len() as u32).to_le_bytes());
@@ -267,9 +280,15 @@ fn pack_migrations(dir: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Resu
     Ok(())
 }
 
-fn compress_asset(src: &Path, out_path: &Path, zstd_level: i32) -> anyhow::Result<()> {
-    println!("cargo:rerun-if-changed={}", src.display());
-    let raw = fs::read(src).with_context(|| format!("read asset {}", src.display()))?;
+fn compress_asset(
+    manifest_dir: &Path,
+    rel_src: &str,
+    out_path: &Path,
+    zstd_level: i32,
+) -> anyhow::Result<()> {
+    let src = manifest_dir.join(rel_src);
+    println!("cargo:rerun-if-changed={rel_src}");
+    let raw = fs::read(&src).with_context(|| format!("read asset {}", src.display()))?;
     let compressed = zstd::bulk::compress(&raw, zstd_level)
         .with_context(|| format!("compress asset {}", src.display()))?;
     fs::write(out_path, compressed)?;

@@ -1,6 +1,7 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const thinkingLevels = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
 
@@ -62,12 +63,12 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     }
     let attempts = 0
     let body: Record<string, unknown> | undefined
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [service] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([service]) } }))
     await page.route('**/api/v1/providers/purpose-provider/models', (route) =>
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'dual',
                 name: 'Dual purpose',
@@ -76,12 +77,14 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 specification: {},
               },
               { id: 'text-only', name: 'Text only', available: true, route_purposes: ['inference'], specification: {} },
-            ],
+            ]),
           },
         },
       }),
     )
-    await page.route('**/api/v1/models/legacy/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/legacy/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.route('**/api/v1/models/legacy', async (route) => {
       if (route.request().method() === 'GET') {
         await route.fulfill({ json: { data: saved } })
@@ -120,7 +123,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await timezone.fill('Invalid/Timezone')
     await multiplier.fill('0')
     await page.getByRole('button', { name: zh ? '保存模型' : 'Save model', exact: true }).click()
-    await expect(page.getByRole('alert')).toContainText('Configuration changed')
+    await expect(page.getByRole('alert')).toContainText(zh ? '请求失败' : 'Request failed')
     await expect(purposeSelect).toHaveText(zh ? '图片生成' : 'Image Generation')
     await expect(page.locator('#route-display-name')).toHaveValue('Retained failure draft')
     await expect(page.locator('[data-slot="target-card"]')).toHaveCount(1)
@@ -187,12 +190,12 @@ test('historical model alias can repair its purpose without replacing its destin
   }
   let body: Record<string, unknown> | undefined
   let inventoryLoaded = false
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [service] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([service]) } }))
   await page.route('**/api/v1/providers/alias-provider/models', async (route) => {
     await route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'zhipuai/glm-4.6',
               name: 'GLM-4.6',
@@ -200,14 +203,14 @@ test('historical model alias can repair its purpose without replacing its destin
               route_purposes: ['inference'],
               specification: { modalities: { input: ['text'], output: ['text'] } },
             },
-          ],
+          ]),
         },
       },
     })
     inventoryLoaded = true
   })
   await page.route('**/api/v1/models/historical-alias/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
   await page.route('**/api/v1/models/historical-alias', async (route) => {
     if (route.request().method() === 'GET') await route.fulfill({ json: { data: saved } })
@@ -249,7 +252,7 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       targets: [],
     }
     await page.route('**/api/v1/models/bound-route', async (route) => {
-      if (route.request().method() === 'PUT') {
+      if (route.request().method() === 'PATCH') {
         await route.fulfill({
           status: 409,
           json: {
@@ -262,7 +265,9 @@ for (const [purpose, next, settings, linkLabel, blockerKind] of [
       }
       await route.fulfill({ json: { data: saved } })
     })
-    await page.route('**/api/v1/models/bound-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/bound-route/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.goto('/models/bound-route')
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
     await selector.click()
@@ -298,17 +303,20 @@ for (const purpose of ['image_generation', 'audio_speech'] as const) {
     }
     let submitted: Record<string, unknown> | undefined
     await page.route('**/api/v1/models/media-route', (route) => {
-      if (route.request().method() === 'PUT') submitted = route.request().postDataJSON()
+      if (route.request().method() === 'PATCH') submitted = route.request().postDataJSON()
       return route.fulfill({ json: { data: { ...saved, ...submitted } } })
     })
-    await page.route('**/api/v1/models/media-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models/media-route/target-statuses', (route) =>
+      route.fulfill({ json: { data: routePage([]) } }),
+    )
     await page.goto('/models/media-route')
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
     await selector.click()
     await page.getByRole('option', { name: 'Inference', exact: true }).click()
+    await expect(selector).toHaveText('Inference')
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
     await expect.poll(() => submitted?.purpose).toBe('inference')
-    await expect(selector).toHaveText('Inference')
+    await expect(page).toHaveURL(/\/models$/)
     await expect(page.locator('[data-slot="resource-conflict-dialog"]')).toHaveCount(0)
   })
 }
@@ -341,7 +349,9 @@ async function holdRouteResponse(page: Page, url: string) {
 function raceInventory(...ids: string[]) {
   return {
     data: {
-      models: ids.map((id) => ({ id, name: id, available: true, route_purposes: ['inference'], specification: {} })),
+      ...routePage(
+        ids.map((id) => ({ id, name: id, available: true, route_purposes: ['inference'], specification: {} })),
+      ),
     },
   }
 }
@@ -350,15 +360,17 @@ async function prepareDestinationRace(page: Page) {
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: ['A', 'B'].map((id) => ({
-          id,
-          name: `Provider ${id}`,
-          vendor: 'openai-compatible',
-          protocol: 'openai-compatible',
-          channel: 'default',
-          is_enabled: true,
-          model_inventory: { total: 2, available: 2, route_purposes: ['inference'] },
-        })),
+        data: routePage(
+          ['A', 'B'].map((id) => ({
+            id,
+            name: `Provider ${id}`,
+            vendor: 'openai-compatible',
+            protocol: 'openai-compatible',
+            channel: 'default',
+            is_enabled: true,
+            model_inventory: { total: 2, available: 2, route_purposes: ['inference'] },
+          })),
+        ),
       },
     }),
   )
@@ -369,7 +381,7 @@ async function prepareDestinationRace(page: Page) {
     route.fulfill({
       json: {
         data: {
-          id: new URL(route.request().url()).searchParams.get('model'),
+          id: new URL(route.request().url()).searchParams.get('model_id'),
           thinking_level_map: thinkingMap(new Set(['high'])),
         },
       },
@@ -384,7 +396,9 @@ test('destination inventories ignore late successes and failures across provider
   await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: ['edge', 'local'].map((id) => ({ id, name: id, connection_state: 'online', tags: [] })) },
+      json: {
+        data: routePage(['edge', 'local'].map((id) => ({ id, name: id, connection_state: 'online', tags: [] }))),
+      },
     }),
   )
   await page.goto('/models/new')
@@ -458,7 +472,7 @@ test('destination inventories ignore late successes and failures across provider
 test('reopened destination keeps manual mapping while obsolete model details finish', async ({ page }) => {
   await prepareDestinationRace(page)
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: route.request().method() === 'POST' ? { model_id: 'race' } : [] } }),
+    route.fulfill({ json: { data: route.request().method() === 'POST' ? { model_id: 'race' } : routePage([]) } }),
   )
   await page.goto('/models/new?provider=A&model=fresh-one')
   await page.getByRole('combobox', { name: 'Model ID', exact: true }).fill('race')
@@ -558,7 +572,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'prefill-provider',
             name: 'Prefill service',
@@ -578,7 +592,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     }),
   )
@@ -586,7 +600,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'prefill-model',
               name: 'Prefill model',
@@ -598,7 +612,7 @@ test('prefilled model metadata stays clean without erasing a user draft', async 
               specification: { limit: null, modalities: null },
               revision: 1,
             },
-          ],
+          ]),
         },
       },
     }),
@@ -688,7 +702,7 @@ test('Kiro Builder ID destination validates Sonnet 5.5 efforts against its own m
       },
     ],
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   const summary = {
     id: modelId,
     name: 'Claude Sonnet 5.5',
@@ -697,7 +711,7 @@ test('Kiro Builder ID destination validates Sonnet 5.5 efforts against its own m
     specification: { reasoning_efforts: efforts },
   }
   await page.route('**/api/v1/providers/kiro-builder/models', (route) =>
-    route.fulfill({ json: { data: { models: [summary] } } }),
+    route.fulfill({ json: { data: { ...routePage([summary]) } } }),
   )
   let update: Record<string, unknown> | undefined
   await page.route('**/api/v1/models/sonnet-route', (route) => {
@@ -783,12 +797,12 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       supported_thinking_levels: [],
       targets: [target],
     }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route('**/api/v1/providers/thinking-provider/models', (route) =>
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: modelId,
                 name: 'Binary model',
@@ -796,13 +810,13 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 route_purposes: ['inference'],
                 specification: { reasoning_efforts: ['none', 'high'] },
               },
-            ],
+            ]),
           },
         },
       }),
     )
     await page.route('**/api/v1/models/migrated-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
     await page.route('**/api/v1/models/migrated-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/migrated-target/thinking-map/reset', (route) => {
@@ -882,7 +896,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
   // Unlisted provider inventories are empty lists, not the generic API array used by prepareApp.
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
 })
 
 test('Models table fits the desktop content width without horizontal scrolling', async ({ page }) => {
@@ -890,7 +904,7 @@ test('Models table fits the desktop content width without horizontal scrolling',
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'codex',
             name: 'Codex',
@@ -903,46 +917,48 @@ test('Models table fits the desktop content width without horizontal scrolling',
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({
       json: {
-        data: ['grok-4.6', 'gpt-5.6-sol', 'gpt-5.6-luna'].map((modelId) => ({
-          id: modelId,
-          model_id: modelId,
-          display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
-          balance: 'weighted',
-          purpose: 'inference',
-          web_search_bound: false,
-          is_enabled: modelId !== 'gpt-5.6-luna',
-          targets: [
-            {
-              id: `${modelId}-target`,
-              model_id: modelId,
-              provider_id: 'codex',
-              model: modelId,
-              route_purposes: ['inference'],
-              enabled: true,
-              priority: 1,
-            },
-            ...(modelId === 'gpt-5.6-sol'
-              ? [
-                  {
-                    id: `${modelId}-disabled-target`,
-                    model_id: modelId,
-                    provider_id: 'codex',
-                    model: 'disabled-shadow-model',
-                    route_purposes: ['inference'],
-                    enabled: false,
-                    priority: 0,
-                  },
-                ]
-              : []),
-          ],
-        })),
+        data: routePage(
+          ['grok-4.6', 'gpt-5.6-sol', 'gpt-5.6-luna'].map((modelId) => ({
+            id: modelId,
+            model_id: modelId,
+            display_name: modelId === 'gpt-5.6-sol' ? 'GPT 5.6 Sol' : null,
+            balance: 'weighted',
+            purpose: 'inference',
+            web_search_bound: false,
+            is_enabled: modelId !== 'gpt-5.6-luna',
+            targets: [
+              {
+                id: `${modelId}-target`,
+                model_id: modelId,
+                provider_id: 'codex',
+                model: modelId,
+                route_purposes: ['inference'],
+                enabled: true,
+                priority: 1,
+              },
+              ...(modelId === 'gpt-5.6-sol'
+                ? [
+                    {
+                      id: `${modelId}-disabled-target`,
+                      model_id: modelId,
+                      provider_id: 'codex',
+                      model: 'disabled-shadow-model',
+                      route_purposes: ['inference'],
+                      enabled: false,
+                      priority: 0,
+                    },
+                  ]
+                : []),
+            ],
+          })),
+        ),
       },
     })
   })
@@ -1000,10 +1016,10 @@ for (const { width, locale } of [
     await page.route('**/api/v1/providers', (request) =>
       request.fulfill({
         json: {
-          data: [
+          data: routePage([
             { id: 'primary-service', name: 'Primary service', is_enabled: true },
             { id: 'reserve-provider-id', name: 'Reserve service', is_enabled: true },
-          ],
+          ]),
         },
       }),
     )
@@ -1021,7 +1037,7 @@ for (const { width, locale } of [
     await page.route('**/api/v1/models', (request) =>
       request.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'internal-writing-route',
               model_id: 'writing-client',
@@ -1045,7 +1061,7 @@ for (const { width, locale } of [
               is_enabled: false,
               targets: [],
             },
-          ],
+          ]),
         },
       }),
     )
@@ -1135,18 +1151,18 @@ test('Model destinations summarize the preferred layer across any number of laye
   await page.route('**/api/v1/providers', (request) =>
     request.fulfill({
       json: {
-        data: [
+        data: routePage([
           provider('codex', 'OpenAI Codex'),
           provider('zhipu', 'Zhipu'),
           provider('claude', 'Claude', { credential_status: 'invalid' }),
-        ],
+        ]),
       },
     }),
   )
   await page.route('**/api/v1/models', (request) =>
     request.fulfill({
       json: {
-        data: [
+        data: routePage([
           route('a-layered', [
             target('codex', 'gpt-6-luna', 10, 'GPT-6-Luna'),
             target('zhipu', 'glm-5.3', 0),
@@ -1160,7 +1176,7 @@ test('Model destinations summarize the preferred layer across any number of laye
           ]),
           route('c-balanced', [target('codex', 'gpt-6-luna', 0), target('zhipu', 'glm-5.3', 0)]),
           route('d-dead', [target('claude', 'claude-x', 0)]),
-        ],
+        ]),
       },
     }),
   )
@@ -1181,7 +1197,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'mobile-provider',
             name: 'Mobile provider',
@@ -1194,14 +1210,14 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     }),
   )
   await page.route('**/api/v1/models', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'mobile-route',
             model_id: 'mobile-model',
@@ -1212,7 +1228,7 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
             is_enabled: true,
             targets: [],
           },
-        ],
+        ]),
       },
     }),
   )
@@ -1242,6 +1258,151 @@ test('Mobile model links preserve new-tab navigation and keep row actions indepe
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(/\/models\/mobile-model$/)
 })
+
+for (const result of ['unchanged', 'failed'] as const) {
+  test(`Model editor settles when providers finish last and detail is ${result}`, async ({ page }) => {
+    const model = {
+      id: 'record',
+      model_id: 'cached',
+      display_name: 'Cached model',
+      purpose: 'inference',
+      balance: 'traffic_equalization',
+      is_enabled: false,
+      targets: [],
+    }
+    const providers = { data: routePage([geometryProvider('geo', 'Geo')]) }
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: providers }))
+    const pending = await holdRouteResponse(page, '**/api/v1/providers')
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
+    const url = '**/api/v1/models/cached'
+    await page.route(url, (route) => route.fulfill({ json: { data: model } }))
+    await page.goto('/models')
+    await pending.requested
+    const link = page.getByRole('link', { name: /^Cached model/ })
+    const enabled = page.getByRole('switch', { name: 'Enabled', exact: true })
+    // 首次读取填充详情缓存，但不放行供应商；再次进入仍须等待本次读取。
+    const first = await holdRouteResponse(page, url)
+    await link.click()
+    await first.requested
+    await first.send({ data: model })
+    await page.goBack()
+    const second = await holdRouteResponse(page, url)
+    await link.click()
+    await second.requested
+    if (result === 'failed') {
+      const retry = await holdRouteResponse(page, url)
+      const failure = { message: 'Route unavailable' }
+      await second.send(failure, 503)
+      await retry.requested
+      await retry.send(failure, 503)
+    } else {
+      await second.send({ data: model })
+    }
+    await expect(enabled).toHaveCount(0)
+    await pending.send(providers)
+    if (result === 'failed') {
+      await expect(page.getByRole('heading', { name: 'Models could not be loaded.' })).toBeVisible()
+      await page.getByRole('button', { name: 'Retry', exact: true }).click()
+    }
+    await expect(enabled).toBeVisible()
+    await expect(enabled).not.toBeChecked()
+  })
+}
+
+for (const order of ['cached', 'late GET', 'pending PATCH'] as const) {
+  test(`Model editor waits for the disabled snapshot (${order})`, async ({ page }) => {
+    const model = {
+      id: 'record',
+      model_id: 'cached',
+      display_name: 'Cached model',
+      purpose: 'inference',
+      balance: 'traffic_equalization',
+      is_enabled: true,
+      targets: [],
+    }
+    await page.route('**/api/v1/providers', (route) =>
+      route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo')]) } }),
+    )
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model]) } }))
+    const url = '**/api/v1/models/cached'
+    const updates: unknown[] = []
+    const releasePatch = Promise.withResolvers<void>()
+    const releaseOldRead = Promise.withResolvers<void>()
+    const oldRead = Promise.withResolvers<void>()
+    const oldSent = Promise.withResolvers<void>()
+    let holdFirstRead = order === 'late GET'
+    const reads: boolean[] = []
+    await page.route(url, async (route) => {
+      if (route.request().method() === 'PATCH') {
+        const patch = route.request().postDataJSON()
+        updates.push(patch)
+        if (order === 'pending PATCH' && updates.length === 1) await releasePatch.promise
+        Object.assign(model, patch)
+      } else {
+        reads.push(model.is_enabled)
+        if (holdFirstRead) {
+          holdFirstRead = false
+          const snapshot = { ...model }
+          oldRead.resolve()
+          await releaseOldRead.promise
+          await route.fulfill({ json: { data: snapshot } })
+          oldSent.resolve()
+          return
+        }
+      }
+      return route.fulfill({ json: { data: model } })
+    })
+    await page.goto('/models')
+    const link = page.getByRole('link', { name: /^Cached model/ })
+    const aborted =
+      order === 'late GET'
+        ? page.waitForEvent('requestfailed', (request) => request.url().endsWith('/api/v1/models/cached'))
+        : undefined
+    await link.click()
+    const enabled = page.getByRole('switch', { name: 'Enabled', exact: true })
+    if (order === 'late GET') {
+      await oldRead.promise
+      await page.goBack()
+      await aborted
+    } else {
+      await expect(enabled).toBeChecked()
+      await page.getByRole('link', { name: 'Cancel', exact: true }).click()
+    }
+    await page.getByRole('button', { name: 'More actions for Cached model' }).click()
+    await page.getByRole('menuitem', { name: 'Disable model', exact: true }).click()
+    await expect.poll(() => updates).toEqual([{ is_enabled: false }])
+    if (order !== 'pending PATCH') {
+      await page.getByRole('button', { name: 'More actions for Cached model' }).click()
+      await expect(page.getByRole('menuitem', { name: 'Enable model', exact: true })).toBeEnabled()
+      await page.keyboard.press('Escape')
+    }
+    const pending = await holdRouteResponse(page, url)
+    let requestedBeforeCommit = false
+    void pending.requested.then(() => {
+      requestedBeforeCommit = model.is_enabled
+    })
+    await link.click()
+    await expect(page).toHaveURL(/\/models\/cached$/)
+    if (order === 'late GET') {
+      releaseOldRead.resolve()
+      await oldSent.promise
+    }
+    if (order === 'pending PATCH') {
+      await expect(enabled).toHaveCount(0)
+      releasePatch.resolve()
+    }
+    await pending.requested
+    await expect(enabled).toHaveCount(0)
+    expect(requestedBeforeCommit).toBe(false)
+    expect(reads).toEqual([true])
+    await pending.send({ data: model })
+    await expect(enabled).toBeVisible()
+    await expect(enabled).not.toBeChecked()
+    await page.getByLabel('Display name', { exact: true }).fill('Renamed')
+    await page.getByRole('button', { name: 'Save model', exact: true }).click()
+    await expect.poll(() => updates[1]).toMatchObject({ display_name: 'Renamed', is_enabled: false })
+  })
+}
 
 test('Model Route curl always includes the selected API Key', async ({ page }) => {
   await page.route('**/api/v1/projects/project-gpt/models', async (route) => {
@@ -1275,20 +1436,27 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
   await page.route('**/api/v1/api-keys?project_id=project-gpt', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-gpt',
-            key: 'sk-test-secret',
-            name: 'GPT key',
-            is_enabled: true,
-            project_id: 'project-gpt',
-            transparent_injection_enabled: false,
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-gpt',
+              key: 'sk-test-secret',
+              name: 'GPT key',
+              is_enabled: true,
+              project_id: 'project-gpt',
+              transparent_injection_enabled: false,
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })
 
+  const revealed = `fixture-${crypto.randomUUID()}`
+  await page.route('**/api/v1/api-keys/key-gpt/reveal?project_id=project-gpt', (route) =>
+    route.fulfill({ json: { data: { key: revealed } } }),
+  )
   await page.goto('/projects/project-gpt/connect')
   await page.getByRole('tab', { name: 'Code' }).click()
   await page.getByRole('combobox', { name: 'Model' }).click()
@@ -1297,7 +1465,7 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
 
   const generatedRequest = page.locator('pre.route-code-plane')
   await expect(generatedRequest).toContainText('Authorization')
-  await expect(generatedRequest).toContainText('sk-test-secret')
+  await expect(generatedRequest).toContainText(revealed)
   await expect(generatedRequest).toContainText('gpt-5.4')
   await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
 })
@@ -1331,7 +1499,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -1351,12 +1519,12 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [model] } })
+    await route.fulfill({ json: { data: routePage([model]) } })
   })
   await page.route('**/api/v1/models/gpt-5.4', async (route) => {
     await route.fulfill({ json: { data: model } })
@@ -1367,6 +1535,7 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
       json: {
         data: [
           {
+            ...emptyStats.model,
             model_id: model.id,
             deleted: false,
             model: model.model_id,
@@ -1527,7 +1696,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -1547,12 +1716,12 @@ test('Model Route editor derives thinking levels and identifies blocking destina
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [model] } })
+    await route.fulfill({ json: { data: routePage([model]) } })
   })
   await page.route('**/api/v1/models/thinking-route', async (route) => {
     if (route.request().method() === 'GET') {
@@ -1779,25 +1948,24 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
   const searchModel = { ...available, id: 'search-model', name: 'Search only', route_purposes: ['web_search'] }
   let createAttempts = 0
   let createBody: Record<string, unknown> | undefined
-  let disableBody: Record<string, unknown> | undefined
 
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers') {
-      await route.fulfill({ json: { data: providers } })
+      await route.fulfill({ json: { data: routePage(providers) } })
       return
     }
     if (path === '/providers/provider-image/models') {
-      await route.fulfill({ json: { data: { models: [imageModel] } } })
+      await route.fulfill({ json: { data: { ...routePage([imageModel]) } } })
       return
     }
     if (path.endsWith('/models')) {
-      await route.fulfill({ json: { data: { models: [available, unavailable, imageModel, searchModel] } } })
+      await route.fulfill({ json: { data: { ...routePage([available, unavailable, imageModel, searchModel]) } } })
       return
     }
     if (path === '/providers/provider-a/model' && request.method() === 'GET') {
-      const selected = new URL(request.url()).searchParams.get('model') === searchModel.id ? searchModel : available
+      const selected = new URL(request.url()).searchParams.get('model_id') === searchModel.id ? searchModel : available
       await route.fulfill({
         json: {
           data: {
@@ -1834,10 +2002,6 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
     }
     await route.fallback()
   })
-  await page.route('**/api/v1/models/route-created', async (route) => {
-    disableBody = route.request().postDataJSON()
-    await route.fulfill({ json: { data: { id: 'route-created' } } })
-  })
   await page.route('**/api/v1/models', async (route) => {
     if (route.request().method() === 'POST') {
       createAttempts += 1
@@ -1849,7 +2013,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
       }
       return
     }
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
 
   await page.goto('/models/new')
@@ -2020,7 +2184,7 @@ test('Route Builder loads Provider Models and edits priority-lane destinations i
     expect.objectContaining({ provider_id: 'provider-b', model: 'gpt-available' }),
     expect.objectContaining({ provider_id: 'provider-a', model: 'gpt-available' }),
   ])
-  await expect.poll(() => disableBody?.is_enabled).toBe(false)
+  expect(createBody?.is_enabled).toBe(false)
   await expect(page).toHaveURL(/\/models$/)
   await expect(page.getByRole('alertdialog', { name: 'Discard unsaved changes?' })).toHaveCount(0)
 
@@ -2061,11 +2225,11 @@ test('Model ID remains editable while the Canonical Model catalog fails to load'
     await route.fulfill({ status: 503, json: { error: 'Catalog unavailable' } })
   })
   await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
   await page.route('**/api/v1/models', async (route) => {
     if (route.request().method() === 'POST') createAttempts += 1
-    await route.fulfill({ json: { data: [] } })
+    await route.fulfill({ json: { data: routePage([]) } })
   })
 
   await page.goto('/models/new')
@@ -2119,7 +2283,7 @@ test('Destination status reflects runtime state without overwriting the editor d
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider',
             name: 'Provider',
@@ -2139,7 +2303,7 @@ test('Destination status reflects runtime state without overwriting the editor d
             created_at: '2026-08-17T00:00:00Z',
             updated_at: '2026-08-17T00:00:00Z',
           },
-        ],
+        ]),
       },
     })
   })
@@ -2154,7 +2318,7 @@ test('Destination status reflects runtime state without overwriting the editor d
     }
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             target_id: 'target-one',
             backend_kind: 'provider',
@@ -2165,7 +2329,7 @@ test('Destination status reflects runtime state without overwriting the editor d
             credential_invalid: statusMode === 'invalid',
             cooldown_remaining_ms: statusMode === 'cooling' ? 42_000 : null,
           },
-        ],
+        ]),
       },
     })
   })
@@ -2210,7 +2374,7 @@ test('Destination status reflects runtime state without overwriting the editor d
   statusMode = 'error'
   await expect(mark).toHaveCount(0)
   const failure = page.getByRole('status').filter({ hasText: 'Destination status unavailable' })
-  await expect(failure).toContainText('Status store unavailable')
+  await expect(failure).toContainText('Request failed')
   const retryButton = page.getByRole('button', { name: 'Retry' })
   await expect(retryButton).toBeEnabled()
 
@@ -2249,8 +2413,8 @@ const geometryProvider = (
 
 test('Destination provider dropdown is not clipped by the dialog edge or a short viewport', async ({ page }) => {
   const providers = Array.from({ length: 14 }, (_, index) => geometryProvider(`provider-${index}`, `Provider ${index}`))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
 
   // 712：候选列表比矮对话框更高，会越过对话框下缘；420：视口比列表高度上限更矮。
   for (const height of [712, 420]) {
@@ -2277,9 +2441,9 @@ test('Models empty state is global, never names an arbitrary provider, and point
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   let providerList = [geometryProvider('alpha', 'Alpha service'), geometryProvider('beta', 'Beta service')]
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providerList } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providerList) } }))
   const main = page.getByRole('main')
 
   await page.goto('/models')
@@ -2315,9 +2479,9 @@ test('New model keeps the first destination layer on screen and offers a compact
   page,
 }) => {
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/providers/geo/model?*', (route) =>
     route.fulfill({ json: { data: { id: 'geo-model', metadata: {}, thinking_level_map: [] } } }),
   )
@@ -2391,11 +2555,13 @@ test('Model editor keeps lanes, disabled area and footer on the form column at e
     ],
   }
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/models/wide-route', (route) => route.fulfill({ json: { data: saved } }))
-  await page.route('**/api/v1/models/wide-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/wide-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: routePage([]) } }),
+  )
 
   const stackBoxes = async () => {
     const form = (await page.locator('form').first().boundingBox())!
@@ -2484,11 +2650,13 @@ async function mockScrollRoute(page: Page): Promise<void> {
     targets: [target('a', 3, true), target('b', 2, true), target('c', 1, true), target('d', 0, false)],
   }
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [geometryProvider('geo', 'Geo service')] } }),
+    route.fulfill({ json: { data: routePage([geometryProvider('geo', 'Geo service')]) } }),
   )
-  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+  await page.route('**/api/v1/providers/geo/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
   await page.route('**/api/v1/models/scroll-route', (route) => route.fulfill({ json: { data: saved } }))
-  await page.route('**/api/v1/models/scroll-route/target-statuses', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models/scroll-route/target-statuses', (route) =>
+    route.fulfill({ json: { data: routePage([]) } }),
+  )
 }
 
 test('Dragging a destination toward the page edge scrolls the page so it can reach the disabled area', async ({
@@ -2707,14 +2875,14 @@ test('Destination provider options filter by route purpose and keep readable nam
       },
     ],
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/providers/provider-devin-uuid/models', (route) =>
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             { id: 'devin-chat', name: 'Devin Chat', available: true, route_purposes: ['inference'], specification: {} },
-          ],
+          ]),
         },
       },
     }),
@@ -2723,7 +2891,7 @@ test('Destination provider options filter by route purpose and keep readable nam
     route.fulfill({
       json: {
         data: {
-          models: [
+          ...routePage([
             {
               id: 'antigravity-search',
               name: 'Antigravity Search',
@@ -2731,7 +2899,7 @@ test('Destination provider options filter by route purpose and keep readable nam
               route_purposes: ['web_search'],
               specification: {},
             },
-          ],
+          ]),
         },
       },
     }),
@@ -2741,7 +2909,7 @@ test('Destination provider options filter by route purpose and keep readable nam
   )
   await page.route('**/api/v1/models/mismatched-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/mismatched-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
 
   await page.goto('/models/new')
@@ -2844,12 +3012,12 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
         },
       ],
     }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
     await page.route('**/api/v1/providers/provider-devin-uuid/models', (route) =>
       route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'devin-chat',
                 name: 'Devin Chat',
@@ -2857,14 +3025,14 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
                 route_purposes: ['inference'],
                 specification: {},
               },
-            ],
+            ]),
           },
         },
       }),
     )
     await page.route('**/api/v1/models/unconfigured-route', (route) => route.fulfill({ json: { data: unconfigured } }))
     await page.route('**/api/v1/models/unconfigured-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
 
     const purposeSelect = page.getByRole('combobox', { name: zh ? '用途' : 'Purpose', exact: true })
@@ -2993,10 +3161,10 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     | undefined
   let regenPayload: Record<string, unknown> | undefined
   const upgrade = { ...summary, id: 'gemini-4.1-neon', name: 'Gemini 4.1 Neon' }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = [summary, { ...upgrade, available: !route.request().url().includes('/pool-c/') }]
-    return route.fulfill({ json: { data: { models } } })
+    return route.fulfill({ json: { data: { ...routePage(models) } } })
   })
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({
@@ -3010,7 +3178,7 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
     }),
   )
   await page.route('**/api/v1/models/pooled-route', (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedPayload = route.request().postDataJSON()
       return route.fulfill({ json: { data: saved } })
     }
@@ -3019,16 +3187,18 @@ test('Model editor pools same-model accounts, deduplicates strategy labels, and 
   await page.route('**/api/v1/models/pooled-route/target-statuses', (route) =>
     route.fulfill({
       json: {
-        data: saved.targets.map((item) => ({
-          target_id: item.id,
-          backend_kind: 'provider',
-          provider_id: item.provider_id,
-          model: item.model,
-          state: 'available',
-          credential_invalid: false,
-          allowance_suspended: item.id === 't2',
-          cooldown_remaining_ms: null,
-        })),
+        data: routePage(
+          saved.targets.map((item) => ({
+            target_id: item.id,
+            backend_kind: 'provider',
+            provider_id: item.provider_id,
+            model: item.model,
+            state: 'available',
+            credential_invalid: false,
+            allowance_suspended: item.id === 't2',
+            cooldown_remaining_ms: null,
+          })),
+        ),
       },
     }),
   )
@@ -3187,11 +3357,11 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       ],
     }
 
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [] } } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+    await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { ...routePage([]) } } }))
     await page.route('**/api/v1/models/shared-account-route', (route) => route.fulfill({ json: { data: saved } }))
     await page.route('**/api/v1/models/shared-account-route/target-statuses', (route) =>
-      route.fulfill({ json: { data: [] } }),
+      route.fulfill({ json: { data: routePage([]) } }),
     )
 
     await page.setViewportSize({ width: 1280, height: 900 })
@@ -3276,11 +3446,11 @@ test('Model editor separates same model across different provider types into ind
         }[]
       }
     | undefined
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const models = route.request().url().includes('/or-a/') ? [summary] : [summary, upgrade]
-    return route.fulfill({ json: { data: { models } } })
+    return route.fulfill({ json: { data: { ...routePage(models) } } })
   })
   await page.route(
     '**/api/v1/providers/ag-b/models',
@@ -3299,14 +3469,14 @@ test('Model editor separates same model across different provider types into ind
     }),
   )
   await page.route('**/api/v1/models/cross-type-route', (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedPayload = route.request().postDataJSON()
       return route.fulfill({ json: { data: saved } })
     }
     return route.fulfill({ json: { data: saved } })
   })
   await page.route('**/api/v1/models/cross-type-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
   await page.route('**/api/v1/models/cross-type-route/target-groups/thinking-map/regenerate', (route) => {
     regenPayload = route.request().postDataJSON()
@@ -3456,17 +3626,17 @@ test('Batch add sheet filters strictly to same provider type accounts that have 
   }
 
   const fetchedModelProviderIds: string[] = []
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   await page.route('**/api/v1/providers/*/models', (route) => {
     const match = /\/api\/v1\/providers\/([^/]+)\/models/.exec(route.request().url())
     const providerId = match?.[1] ?? ''
     fetchedModelProviderIds.push(providerId)
-    return route.fulfill({ json: { data: { models: inventories[providerId] ?? [] } } })
+    return route.fulfill({ json: { data: { ...routePage(inventories[providerId] ?? []) } } })
   })
   await page.route('**/api/v1/models/batch-filter-route', (route) => route.fulfill({ json: { data: saved } }))
   await page.route('**/api/v1/models/batch-filter-route/target-statuses', (route) =>
-    route.fulfill({ json: { data: [] } }),
+    route.fulfill({ json: { data: routePage([]) } }),
   )
 
   await page.setViewportSize({ width: 1280, height: 900 })
@@ -3537,9 +3707,11 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
     ],
   }
 
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
-  await page.route('**/api/v1/providers/*/models', (route) => route.fulfill({ json: { data: { models: [summary] } } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+  await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
+  await page.route('**/api/v1/providers/*/models', (route) =>
+    route.fulfill({ json: { data: { ...routePage([summary]) } } }),
+  )
   await page.route('**/api/v1/providers/*/model?*', (route) =>
     route.fulfill({ json: { data: { id: 'gemini-2.5-pro', metadata: {}, thinking_level_map: [] } } }),
   )
@@ -3547,7 +3719,7 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
   await page.route('**/api/v1/models/flat-to-pooled-route/target-statuses', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             target_id: 't1',
             backend_kind: 'provider',
@@ -3556,7 +3728,7 @@ test('Single-account target renders as flat row and upgrades to pooled group whe
             state: 'available',
             cooldown_remaining_ms: null,
           },
-        ],
+        ]),
       },
     }),
   )
@@ -3775,13 +3947,13 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     }
 
     let flatProviderDisabled = true
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: providers } }))
-    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: descriptors } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(providers) } }))
+    await page.route('**/api/v1/vendors', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
     await page.route('**/api/v1/providers/codex-disabled/models', (route) =>
-      route.fulfill({ json: { data: { models: [codexSummary] } } }),
+      route.fulfill({ json: { data: { ...routePage([codexSummary]) } } }),
     )
     await page.route('**/api/v1/providers/ag-*/models', (route) =>
-      route.fulfill({ json: { data: { models: [agSummary] } } }),
+      route.fulfill({ json: { data: { ...routePage([agSummary]) } } }),
     )
     await page.route('**/api/v1/providers/*/model?*', (route) =>
       route.fulfill({ json: { data: { id: 'gpt-6.3-astra', metadata: {}, thinking_level_map: [] } } }),
@@ -3790,7 +3962,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.route('**/api/v1/models/disabled-provider-route/target-statuses', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               target_id: 'target-flat-disabled',
               backend_kind: 'provider',
@@ -3824,7 +3996,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
               allowance_suspended: false,
               cooldown_remaining_ms: null,
             },
-          ],
+          ]),
         },
       }),
     )

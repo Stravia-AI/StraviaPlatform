@@ -39,12 +39,13 @@ use std::collections::BTreeMap;
 use anyhow::bail;
 use serde_json::Value;
 
+use super::ThinkingReplay;
 use super::connect::{ConnectFrame, ConnectFrameReader};
 use super::proto::{ProtoField, parse_fields};
-use super::{CUSTOM_TOOL_META, ThinkingReplay};
 use stravia_protocol_contract::protocol::ir::AiError;
 use stravia_protocol_contract::protocol::ir::AiErrorKind;
 use stravia_protocol_contract::protocol::ir::AiStreamDelta;
+use stravia_protocol_contract::protocol::ir::ToolArgumentsFormat;
 use stravia_protocol_contract::protocol::ir::ToolCall;
 use stravia_protocol_contract::protocol::ir::Usage;
 use stravia_protocol_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
@@ -76,7 +77,8 @@ struct OpenToolCall {
     id: String,
     name: String,
     arguments: String,
-    custom: bool,
+    format: ToolArgumentsFormat,
+    started: bool,
 }
 
 #[derive(Default)]
@@ -610,39 +612,57 @@ impl DevinConnectStreamParser {
         };
         let id = string_of(1).unwrap_or_default();
         let name = string_of(2).unwrap_or_default();
+        let json_args = string_of(3);
         let custom_args = string_of(4);
+        let empty_json_marker = string_of(5);
         let custom = custom_args.is_some()
             || sub
                 .iter()
                 .any(|f| f.number == 6 && f.wire_type == 0 && f.scalar != 0);
-        let args = if !custom && string_of(5).is_some() {
+        let has_json_payload = !custom
+            && (json_args.as_deref().is_some_and(|s| !s.is_empty()) || empty_json_marker.is_some());
+        let args = if !custom && empty_json_marker.is_some() {
             "{}".to_owned()
         } else {
-            custom_args.or_else(|| string_of(3)).unwrap_or_default()
+            custom_args.or(json_args).unwrap_or_default()
+        };
+
+        let format = if custom {
+            ToolArgumentsFormat::PlainText
+        } else {
+            ToolArgumentsFormat::Json
         };
 
         let index = match self.open_tool {
             // A fragment carrying a DIFFERENT id starts a new call; an id-less
             // fragment appends to the currently open one.
             Some(open) if id.is_empty() || id == self.tools[&open].id => open,
-            _ => {
+            prev => {
+                if let Some(prev_index) = prev
+                    && let Some(prev_call) = self.tools.get_mut(&prev_index)
+                    && !prev_call.started
+                {
+                    prev_call.started = true;
+                    deltas.push(AiStreamDelta::ToolCallStart {
+                        index: prev_index,
+                        id: prev_call.id.clone(),
+                        name: prev_call.name.clone(),
+                        format: prev_call.format,
+                    });
+                }
                 let index = self.next_output_index;
                 self.next_output_index += 1;
                 self.tools.insert(
                     index,
                     OpenToolCall {
-                        id: id.clone(),
+                        id,
                         name: name.clone(),
                         arguments: String::new(),
-                        custom: false,
+                        format,
+                        started: false,
                     },
                 );
                 self.open_tool = Some(index);
-                deltas.push(AiStreamDelta::ToolCallStart {
-                    index,
-                    id,
-                    name: name.clone(),
-                });
                 index
             }
         };
@@ -650,8 +670,8 @@ impl DevinConnectStreamParser {
         if call.name.is_empty() && !name.is_empty() {
             call.name = name;
         }
-        if custom && !call.custom {
-            if !call.arguments.is_empty() {
+        if custom && !call.format.is_plain_text() {
+            if call.started || !call.arguments.is_empty() {
                 self.done = true;
                 deltas.push(AiStreamDelta::StreamError {
                     error: AiError::new(
@@ -661,22 +681,18 @@ impl DevinConnectStreamParser {
                 });
                 return;
             }
-            call.custom = true;
-            call.arguments.push_str("{\"input\":\"");
-            deltas.push(AiStreamDelta::ToolCallDelta {
+            call.format = ToolArgumentsFormat::PlainText;
+        }
+        if !call.started && (custom || has_json_payload) {
+            call.started = true;
+            deltas.push(AiStreamDelta::ToolCallStart {
                 index,
-                arguments: "{\"input\":\"".into(),
+                id: call.id.clone(),
+                name: call.name.clone(),
+                format: call.format,
             });
         }
         if !args.is_empty() {
-            // canonical 工具参数是 JSON；custom 原文作为 input 字符串逐片转义，
-            // 保证 Anthropic/Chat 客户端也不会把非 JSON 参数替换成空对象。
-            let args = if call.custom {
-                let quoted = serde_json::to_string(&args).expect("string JSON encoding");
-                quoted[1..quoted.len() - 1].to_owned()
-            } else {
-                args
-            };
             call.arguments.push_str(&args);
             deltas.push(AiStreamDelta::ToolCallDelta {
                 index,
@@ -688,27 +704,22 @@ impl DevinConnectStreamParser {
     /// Close every open tool call. Emitted when the stream ends or an
     /// end-of-stream trailer arrives.
     fn finish_tools(&mut self, deltas: &mut Vec<AiStreamDelta>) {
-        for (index, mut call) in std::mem::take(&mut self.tools) {
-            if call.custom {
-                call.arguments.push_str("\"}");
-                deltas.push(AiStreamDelta::ToolCallDelta {
+        for (index, call) in std::mem::take(&mut self.tools) {
+            if !call.started {
+                deltas.push(AiStreamDelta::ToolCallStart {
                     index,
-                    arguments: "\"}".into(),
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    format: call.format,
                 });
             }
             let tool_call = ToolCall {
                 id: (call.id).into(),
                 name: call.name,
                 arguments: call.arguments,
+                format: call.format,
             };
-            let mut item = AiItem::function_call(tool_call.clone());
-            if call.custom {
-                item.meta = Some(
-                    stravia_protocol_contract::protocol::ir::AiItemMetadata::boxed(
-                        serde_json::json!({CUSTOM_TOOL_META: true}),
-                    ),
-                );
-            }
+            let item = AiItem::function_call(tool_call.clone());
             deltas.push(AiStreamDelta::ToolCallComplete { index, tool_call });
             deltas.push(AiStreamDelta::ItemDone { index, item });
         }
@@ -1590,6 +1601,15 @@ mod tests {
         }
         deltas.extend(parser.parse_chunk(&trailer_frame("{}")).unwrap());
         deltas.extend(parser.finish().unwrap());
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            AiStreamDelta::ToolCallStart {
+                index: 0,
+                name,
+                format: ToolArgumentsFormat::PlainText,
+                ..
+            } if name == "edit"
+        )));
         let arguments: String = deltas
             .iter()
             .filter_map(|d| match d {
@@ -1597,10 +1617,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            serde_json::from_str::<Value>(&arguments).unwrap()["input"],
-            "line \"one\"\nline two"
-        );
+        assert_eq!(arguments, "line \"one\"\nline two");
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            AiStreamDelta::ItemDone { item, .. }
+                if item.is_custom_tool_call() && item.meta.is_none()
+        )));
         let prompts = replay_wire(&deltas);
         let call = prompts
             .iter()
@@ -1614,5 +1636,119 @@ mod tests {
                 .iter()
                 .any(|f| f.number == 6 && f.scalar == 1)
         );
+    }
+
+    #[test]
+    fn devin_two_stage_custom_tool_emits_single_start_without_duplicating_name() {
+        use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+
+        let mut parser = DevinConnectStreamParser::new();
+        let mut deltas = Vec::new();
+
+        // Stage 1: id + name only (field 6 custom flag not yet arrived).
+        let mut call1 = Vec::new();
+        write_string_field(&mut call1, 1, "tc_two_stage");
+        write_string_field(&mut call1, 2, "edit");
+        let mut payload1 = Vec::new();
+        write_message_field(&mut payload1, 6, &call1);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload1)).unwrap());
+
+        // Stage 2: custom flag (field 6 = 1) + raw input fragment.
+        let mut call2 = Vec::new();
+        write_string_field(&mut call2, 1, "tc_two_stage");
+        write_varint_field(&mut call2, 6, 1);
+        write_string_field(&mut call2, 4, "ls -la");
+        let mut payload2 = Vec::new();
+        write_message_field(&mut payload2, 6, &call2);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload2)).unwrap());
+
+        deltas.extend(parser.parse_chunk(&trailer_frame("{}")).unwrap());
+        deltas.extend(parser.finish().unwrap());
+
+        let starts: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiStreamDelta::ToolCallStart { .. }))
+            .collect();
+        assert_eq!(
+            starts.len(),
+            1,
+            "two-stage custom tool must emit exactly one ToolCallStart, got {starts:?}"
+        );
+        assert!(matches!(
+            starts[0],
+            AiStreamDelta::ToolCallStart {
+                id,
+                name,
+                format: ToolArgumentsFormat::PlainText,
+                ..
+            } if id == "tc_two_stage" && name == "edit"
+        ));
+
+        let mut acc = StreamResponseAccumulator::default();
+        acc.apply_all(&deltas);
+        let call = acc.tool_calls().next().expect("accumulated tool call");
+        assert_eq!(
+            call.name, "edit",
+            "tool name must not duplicate to editedit"
+        );
+        assert_eq!(call.arguments, "ls -la");
+        assert!(call.format.is_plain_text());
+    }
+
+    #[test]
+    fn devin_two_stage_custom_tool_with_empty_json_args_in_stage1_defers_start() {
+        use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
+
+        let mut parser = DevinConnectStreamParser::new();
+        let mut deltas = Vec::new();
+
+        // Stage 1: id + name + empty field 3 (`#3=""`), custom flag `#6=1` not yet sent.
+        let mut call1 = Vec::new();
+        write_string_field(&mut call1, 1, "tc_empty_json_stage1");
+        write_string_field(&mut call1, 2, "edit");
+        write_string_field(&mut call1, 3, "");
+        let mut payload1 = Vec::new();
+        write_message_field(&mut payload1, 6, &call1);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload1)).unwrap());
+        assert!(
+            !deltas
+                .iter()
+                .any(|d| matches!(d, AiStreamDelta::ToolCallStart { .. })),
+            "empty #3=\"\" in stage 1 must not prematurely emit ToolCallStart(Json)"
+        );
+
+        // Stage 2: custom flag (`#6=1`) + raw input (`#4="ls"`).
+        let mut call2 = Vec::new();
+        write_string_field(&mut call2, 1, "tc_empty_json_stage1");
+        write_varint_field(&mut call2, 6, 1);
+        write_string_field(&mut call2, 4, "ls");
+        let mut payload2 = Vec::new();
+        write_message_field(&mut payload2, 6, &call2);
+        deltas.extend(parser.parse_chunk(&data_frame(&payload2)).unwrap());
+
+        deltas.extend(parser.parse_chunk(&trailer_frame("{}")).unwrap());
+        deltas.extend(parser.finish().unwrap());
+
+        let starts: Vec<_> = deltas
+            .iter()
+            .filter(|d| matches!(d, AiStreamDelta::ToolCallStart { .. }))
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert!(matches!(
+            starts[0],
+            AiStreamDelta::ToolCallStart {
+                id,
+                name,
+                format: ToolArgumentsFormat::PlainText,
+                ..
+            } if id == "tc_empty_json_stage1" && name == "edit"
+        ));
+
+        let mut acc = StreamResponseAccumulator::default();
+        acc.apply_all(&deltas);
+        let call = acc.tool_calls().next().expect("accumulated tool call");
+        assert_eq!(call.name, "edit");
+        assert_eq!(call.arguments, "ls");
+        assert!(call.format.is_plain_text());
     }
 }

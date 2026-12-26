@@ -30,6 +30,27 @@ use crate::commands::NativeAdminSession;
 const APPROVAL_WINDOW: Duration = Duration::from_secs(180);
 const APPROVAL_CHANGED: &str = "cli-approval-changed";
 
+/// 事件仅用于唤醒主窗口；审批详情和决定仍通过原生管理会话读取和提交。
+pub(crate) async fn notify_step_up(
+    State(app): State<AppHandle>,
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    response: Response,
+) -> Response {
+    if method == axum::http::Method::POST
+        && uri.path() == "/api/v1/cli/v2/approvals"
+        && response.status().is_success()
+        && let Err(error) = app.emit_to(
+            EventTarget::webview_window("main"),
+            "cli-step-up-changed",
+            (),
+        )
+    {
+        tracing::warn!(%error,"failed to notify desktop about step-up request");
+    }
+    response
+}
+
 struct Pending {
     id: Uuid,
     request: AuthorizationRequest,
@@ -62,9 +83,16 @@ pub(crate) fn install(
     app: &AppHandle,
     gateway: &Gateway,
     admin: AdminAuth,
+    mut extensions: HttpAppExtensions,
 ) -> anyhow::Result<HttpAppExtensions> {
-    let provider: Arc<dyn AdminAuthProvider> = Arc::new(SingleAdminAuthProvider::new(admin));
-    let authorizer: Arc<dyn AdminAuthorizer> = Arc::new(SingleAdminAuthorizer);
+    let provider: Arc<dyn AdminAuthProvider> = extensions
+        .admin_auth_provider
+        .take()
+        .unwrap_or_else(|| Arc::new(SingleAdminAuthProvider::new(admin)));
+    let authorizer: Arc<dyn AdminAuthorizer> = extensions
+        .admin_authorizer
+        .take()
+        .unwrap_or_else(|| Arc::new(SingleAdminAuthorizer));
     let auth = CliAuth::new(
         gateway.storage.clone(),
         provider.clone(),
@@ -82,7 +110,11 @@ pub(crate) fn install(
         }),
         "CLI approvals already installed"
     );
-    Ok(HttpAppExtensions::default()
+    let routes = match extensions.extra_public_routes.take() {
+        Some(extra) => routes.merge(extra),
+        None => routes,
+    };
+    Ok(extensions
         .with_admin_auth_provider(provider)
         .with_admin_authorizer(authorizer)
         .with_extra_public_routes(routes))

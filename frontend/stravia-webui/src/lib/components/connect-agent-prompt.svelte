@@ -17,9 +17,10 @@ interface Props {
   input: ConnectClientApplyRequest | undefined
   client: string
   disabled: boolean
+  onForbidden: (error: unknown) => void
 }
 
-let { projectId, keyId, input, client, disabled }: Props = $props()
+let { projectId, keyId, input, client, disabled, onForbidden }: Props = $props()
 let confirming = $state(false)
 let copying = $state(false)
 let trigger = $state<HTMLButtonElement | null>(null)
@@ -43,6 +44,9 @@ export function cancelCopy(): void {
 }
 
 onDestroy(cancelCopy)
+$effect(() => {
+  if (disabled || !input || !keyId) cancelCopy()
+})
 
 const confirmCopy: MouseEventHandler<HTMLElement> = ({ currentTarget }) => void copyPrompt(currentTarget)
 
@@ -65,8 +69,10 @@ async function copyPrompt(action: HTMLElement): Promise<void> {
         if (disabled) throw new Error('Connection plan unavailable')
         return m.connect_agent_prompt({ client, url })
       },
-      (error) => {
+      (error: unknown) => {
         issuanceFailed = true
+        if (!signal.aborted && error && typeof error === 'object' && 'status' in error && error.status === 403)
+          onForbidden(error)
         throw error
       },
     )

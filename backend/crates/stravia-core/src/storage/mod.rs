@@ -17,6 +17,74 @@ mod worker_tests;
 pub use money::CUSTOM_CURRENCY_SETTING_KEY;
 pub use traits::WorkerStorage;
 
+// 老配置没有版本号，按第 0 版读取。版本与配置在同一 CAS 中替换，相同内容重存也推进版本。
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct VersionedSetting<T> {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(flatten)]
+    pub value: T,
+}
+impl<T: Default + serde::de::DeserializeOwned> VersionedSetting<T> {
+    pub fn read(raw: Option<&str>) -> serde_json::Result<Self> {
+        raw.map(serde_json::from_str)
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+}
+
+fn active_download_conflict(
+    model: &str,
+    id: String,
+    status: String,
+) -> crate::error::ResourceInUseError {
+    crate::error::ResourceInUseError::new(
+        "download job already active for model",
+        vec![crate::error::ResourceBlocker {
+            kind: "model_download_job".to_owned(),
+            id,
+            label: model.to_owned(),
+            detail: Some(status),
+        }],
+    )
+}
+
+/// 文本路由不能使用未确认的模型，或改绑到不同空间的权重。
+#[derive(Debug, thiserror::Error)]
+#[error("Select a replica in the same model space, or create a new Route for a different space")]
+pub struct RouteSpaceMismatch;
+
+/// 所有目标必须匹配，包括禁用目标和未找到的库存项。仅首次绑定返回待插入的身份。
+fn checked_text_space<'a>(
+    purpose: crate::db::models::RoutePurpose,
+    frozen: Option<&str>,
+    targets: impl Iterator<
+        Item = Option<(
+            &'a str,
+            &'a stravia_worker_contract::ModelCapabilityMetadata,
+        )>,
+    >,
+) -> Result<Option<String>, RouteSpaceMismatch> {
+    let mut first = None;
+    for target in targets {
+        let (engine, capabilities) = target.ok_or(RouteSpaceMismatch)?;
+        let (actual, meta) =
+            crate::db::models::worker_text_model(engine, capabilities).ok_or(RouteSpaceMismatch)?;
+        if actual != purpose
+            || frozen
+                .or(first.as_deref())
+                .is_some_and(|id| id != meta.space_id)
+        {
+            return Err(RouteSpaceMismatch);
+        }
+        if first.is_none() {
+            first = Some(meta.space_id);
+        }
+    }
+    let space = first.ok_or(RouteSpaceMismatch)?;
+    Ok(frozen.is_none().then_some(space))
+}
+
 fn validate_admission(admission: &PromptAdmission) -> anyhow::Result<Option<i64>> {
     anyhow::ensure!(
         (admission.ordinal == 0
@@ -316,6 +384,47 @@ pub use traits::{
     ProviderCostPlan, ProviderModelStore, ProviderStore, RouteSchedulingUsage, RouteStore,
     SettingsStore, Storage, StorageBootstrap, UsageStatsStore, WorkerStore,
 };
+
+#[cfg(test)]
+async fn assert_project_readback_rollback(store: &dyn traits::ProjectStore) -> anyhow::Result<()> {
+    use crate::db::models::{CreateProject, UpdateProject};
+    let original = store.get_default().await?.expect("default project");
+    let result = store
+        .create(CreateProject {
+            name: "reject-readback".into(),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "project missing after create"
+    );
+    assert_eq!(
+        store.get_default().await?.unwrap().description,
+        original.description
+    );
+    let saved = store
+        .create(CreateProject {
+            name: "unchanged".into(),
+            ..Default::default()
+        })
+        .await?;
+    let result = store
+        .update(
+            &saved.id,
+            UpdateProject {
+                name: Some("reject-readback".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "project missing after update"
+    );
+    assert_eq!(store.get(&saved.id).await?.unwrap().name, saved.name);
+    Ok(())
+}
 
 #[cfg(test)]
 mod route_snapshot_cache_tests {

@@ -91,6 +91,15 @@ Bundle 内的分支状态只从截止快照内的交付和回传推导；晚到�
 | Client Errors（客户端错误） | 单次请求最终 Failed 或 Rejected；不包括同一请求内已吸收的上游失败。后来另发请求成功不抹掉旧错误。 |
 | Upstream Error（上游错误） | 每次来源为上游的失败 Target 尝试，含独立能力、真实非 2xx、连接／传输失败、首 Token 超时、200 后流错误和凭据拒绝。未发送的本地准备、主动取消、中断或未知来源不入。 |
 
+文本向量化和重排以[实例准入事务提交](../adr/0118-local-instance-request-window.md)为受理和计次的分界，不以首次投递为界。受理前因请求体、批量或内联大小超限、实例窗口拒绝而终止时，记为 `rejected`，不计入可用率或实例次数。请求体超过 2 MiB 时不解析正文或凭据。
+
+| 目标 RPM 最终错误 | 受理前 | 受理后（即使尚未投递） |
+| --- | --- | --- |
+| 额度耗尽（429 `target_rpm_exceeded`） | `rejected`，不计实例次数 | `failed`，保留一次实例计数 |
+| 等待队列已满（503 `target_rpm_queue_full`） | `failed`，不计实例次数 | `failed`，保留一次实例计数 |
+
+例如受理后目标降限，重新选路或等待仍无法投递时，以上两种失败均计入可用率，不记上游错误。节点收到任务后返回的输入错误仍计为失败。受理后失败或取消不退次；同一请求重试或快切不重复计实例次数，每次实际发送各占目标 RPM。
+
 请求级分母 `T` 是非取消、非断线、非 Rejected 的已终结 Run：最终完成、完整交付工具（`waiting_client` 或 `superseded`）或最终失败。隐藏轮与多次尝试不增加该分母。
 设 `F` 为 Failed Request、`R` 为 Recovered Request：
 
@@ -206,7 +215,7 @@ Debug 目录先重命名再删除，启动会完成中断删除并清理孤儿�
   1. **1 小时滚动池（`rolling/<bucket>/`）**：按 10 分钟分桶落盘，正常完成的请求与平台操作自然随桶淘汰（`rm -rf` 整桶），支持 1 小时内无损回溯与导出。
   2. **自动固化区（`pinned/`）**：请求失败（`FailedRequest`）、被拒（`RejectedRequest`）、存在失败尝试后恢复（`RecoveredRequest`）、出现观测缺口（`ObservationGap`）或平台操作错误（`PlatformOp`，单主体保留上限 20 条）时，将 Trace、错误因果链、白盒管线决策检查点、运行环境快照与 `[-2s, +0.5s]` 进程内存环形日志自动固化至 Pinned 区，随所属数据库记录及 `log_retention_days` 保留；触发了关联平台操作（如 OAuth 预刷新/401 刷新）的推理运行失败时会级联固化关联 `linked_op_id`。
 - **共享内容存储零拷贝与分块去重**：命中共享 `content_store` 的 ≥512B 正文直接写入摘要引用（固化时检查引用保护并仅回填未受保护正文），其余大载荷按 FastCDC + Zstd 落入桶内/Pinned CAS，Base64 媒体走快速路径直压，流式 SSE 增量按帧合并，导出 ZIP 时无损还原。
-- **白盒管线决策检查点**：记录入站解析、归属判定、Hook/脱敏改动摘要、路由选路与淘汰原因、协议转换/投影阶段及耗时瀑布/关键排障响应头（如 `x-request-id`、`cf-ray`、`retry-after`），绝不复制完整 canonical 正文或明文凭据。
+- **白盒管线决策检查点**：记录入站解析、归属判定、Hook/脱敏改动摘要、路由选路与淘汰原因、协议转换/投影阶段及耗时瀑布/关键排障响应头（如 `x-request-id`、`cf-ray`、`retry-after`），绝不复制完整 canonical 正文或明文凭据；前缀与缓存诊断检查点及压缩前 Wire 录制边界见 [ADR-0119](../adr/0119-prefix-trajectory-affinity-and-observation-seams.md)。
 - **进程崩溃兜底**：安装链式 panic hook 将脱敏崩溃遗言原子落盘至 `observation-debug/crashes/`，下次启动自动扫描并固化为 `process_crash` 平台错误。
 
 四方向捕获只记录实际应用协议收发：

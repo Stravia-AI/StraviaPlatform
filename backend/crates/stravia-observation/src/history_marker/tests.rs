@@ -84,6 +84,7 @@ fn call(id: &str) -> ToolCall {
         id: id.into(),
         name: "web_search".into(),
         arguments: r#"{"query":"rust"}"#.into(),
+        format: Default::default(),
     }
 }
 
@@ -1359,6 +1360,7 @@ async fn resolver_keeps_tool_use_mirrors_with_their_fragments() {
         id: "call-mirrored".into(),
         name: "sum".into(),
         arguments: r#"{"a":17,"b":25}"#.into(),
+        format: Default::default(),
     };
     let unmatched_call = call("call-unmatched");
     let tool_use = ContentBlock::ToolUse {

@@ -388,6 +388,7 @@ function openItemCard(item: DiscoverModelItem, pkg: DiscoverModelPackage | null)
     hub: 'huggingface',
     repo_id: effectiveRepo,
     revision: pkg?.source_revision ?? undefined,
+    engine_id: item.engine_id,
     engine_family: item.family,
     display_name: item.display_name,
     discoverItem: item,

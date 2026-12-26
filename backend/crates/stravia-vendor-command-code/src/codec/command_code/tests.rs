@@ -3,6 +3,121 @@ use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::MessageContent;
 use stravia_runtime_contract::protocol::ir::ToolChoice;
 
+fn inline_request(name: &str) -> AiRequest {
+    let fixtures: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+    )))
+    .unwrap();
+    stravia_protocol_codec::registry::ProtocolRegistry::global()
+        .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+        .unwrap()
+        .decode_request(fixtures[name].clone())
+        .unwrap()
+}
+
+#[test]
+fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
+    let encode = |req| {
+        CommandCodeGenerateV1
+            .encode_request(req)
+            .map(|mut body| body["params"].take())
+    };
+    for content in [
+        MessageContent::Text(String::new().into()),
+        MessageContent::Blocks(Vec::new()),
+        MessageContent::Blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content: serde_json::json!([]),
+            content_kind: Some(
+                stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+            ),
+            is_error: None,
+            cache_control: None,
+        }]),
+    ] {
+        let mut req = inline_request("parallel_complete");
+        req.items[2].content = content;
+        let body = encode(req).unwrap();
+        let messages = &body["messages"];
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[2]["content"][0]["toolCallId"], "a");
+        assert_eq!(messages[2]["content"][0]["output"]["value"], "");
+        assert_eq!(messages[3]["content"][0]["toolCallId"], "b");
+        assert_eq!(
+            messages[5]["content"][0]["text"],
+            "<system-reminder>review</system-reminder>"
+        );
+    }
+    let mut unsupported = inline_request("result");
+    unsupported.items[2].content = MessageContent::Blocks(vec![ContentBlock::ToolResult {
+        tool_use_id: "a".into(),
+        content: json!([{"type": "redacted_thinking", "data": "hidden"}]),
+        content_kind: Some(
+            stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+        ),
+        is_error: None,
+        cache_control: None,
+    }]);
+    assert!(encode(unsupported).is_err());
+    let mut req = inline_request("result");
+    // 即使没有内联指令，出口也不能吞掉同条重复调用。
+    req.items.pop();
+    let calls = req.items[1].tool_calls.as_mut().unwrap();
+    calls.push(calls[0].clone());
+    assert!(encode(req).is_err());
+}
+
+#[test]
+fn inline_instructions_keep_order_and_tool_boundaries() {
+    let encode = |request| {
+        CommandCodeGenerateV1
+            .encode_request(request)
+            .map(|mut body| body["params"].take())
+    };
+    let mut request = inline_request("tail");
+    request.items[2].role = Role::Developer;
+    let body = encode(request).unwrap();
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(body["system"][0]["text"], "base\npolicy");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["text"], "question");
+    for (index, text) in [(1, "hook"), (2, "skill")] {
+        assert_eq!(messages[index]["role"], "user");
+        assert_eq!(
+            messages[index]["content"][0]["text"],
+            format!("<system-reminder>{text}</system-reminder>")
+        );
+    }
+    let mut request = inline_request("consecutive");
+    request.items.insert(
+        0,
+        serde_json::from_value(json!({"role":"developer","content":"leading"})).unwrap(),
+    );
+    let body = encode(request).unwrap();
+    assert_eq!(body["system"][0]["text"], "leading");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["text"], "first");
+    assert_eq!(
+        messages[1]["content"][0]["text"],
+        "<system-reminder>context</system-reminder>"
+    );
+    assert_eq!(messages[2]["content"][0]["text"], "second");
+    let body = encode(inline_request("result")).unwrap();
+    let messages = &body["messages"];
+    assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(messages[1]["content"][0]["toolCallId"], "a");
+    assert_eq!(messages[2]["content"][0]["toolCallId"], "a");
+    assert_eq!(messages[2]["content"][0]["output"]["value"], "ok");
+    assert_eq!(
+        messages[3]["content"][0]["text"],
+        "<system-reminder>review</system-reminder>"
+    );
+    for name in ["parallel_interrupted", "mixed"] {
+        assert!(encode(inline_request(name)).is_err(), "{name}");
+    }
+}
+
 #[test]
 fn unknown_controls_cannot_change_the_native_envelope_or_tool_schema() {
     let mut request = AiRequest::new("model", Vec::new());
@@ -593,4 +708,55 @@ fn private_thinking_control_only_encodes_effort() {
     let body = CommandCodeGenerateV1.encode_request(request).unwrap();
     assert!(body["params"].get("reasoning_effort").is_none());
     assert!(body["params"].get("thinking").is_none());
+}
+
+#[test]
+fn command_code_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+    use stravia_protocol_contract::protocol::ir::{AiItemMetadata, MessageContent, Role, ToolCall};
+
+    let mut call_item = AiItem::function_call(ToolCall::plain_text(
+        "call_cc_1",
+        "exec",
+        "node \"\\${p}view.cjs\"",
+    ));
+    let mut meta = AiItemMetadata::default();
+    meta.insert_extension("__stravia_verified_history_replay", json!(true))
+        .unwrap();
+    meta.insert_extension(
+        "__open_responses_item_fields",
+        json!({"secret_note": "private"}),
+    )
+    .unwrap();
+    call_item.meta = Some(Box::new(meta));
+
+    let request = AiRequest::new(
+        "model",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text("run".to_owned().into()),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            call_item,
+            AiItem::function_call_output("call_cc_1", json!("ok")),
+        ],
+    );
+    let body = CommandCodeGenerateV1.encode_request(request).unwrap();
+    let serialized = serde_json::to_string(&body).unwrap();
+    let tool_input = body["params"]["messages"][1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| {
+            (part.get("type") == Some(&json!("tool-call"))).then(|| part["input"].clone())
+        });
+    assert_eq!(
+        tool_input,
+        Some(json!({"input": "node \"\\${p}view.cjs\""}))
+    );
+    assert!(!serialized.contains("__stravia_"));
+    assert!(!serialized.contains("__open_responses_"));
+    assert!(!serialized.contains("__devin_"));
 }

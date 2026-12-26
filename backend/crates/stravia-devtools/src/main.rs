@@ -1,10 +1,10 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use stravia_devtools::migrate_data;
 use tracing_subscriber::EnvFilter;
 
 mod capture_client;
 mod fixture;
-mod migrate_data;
 mod plugin_catalog;
 mod protocol;
 mod record;

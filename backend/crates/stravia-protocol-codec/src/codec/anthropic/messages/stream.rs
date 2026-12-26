@@ -7,7 +7,7 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::MessageContent;
-use stravia_runtime_contract::protocol::ir::request::ToolCall;
+use stravia_runtime_contract::protocol::ir::request::{ToolArgumentsFormat, ToolCall};
 use stravia_runtime_contract::protocol::ir::usage::ServerToolUsage;
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 
@@ -99,11 +99,11 @@ impl AnthropicResponseParser {
                                 .get("input")
                                 .cloned()
                                 .unwrap_or(Value::Object(Default::default()));
-                            items.push(AiItem::function_call(ToolCall {
-                                id: (tc_id.to_string()).into(),
-                                name: name.to_string(),
-                                arguments: input.to_string(),
-                            }));
+                            items.push(AiItem::function_call(ToolCall::json(
+                                tc_id.to_string(),
+                                name.to_string(),
+                                input.to_string(),
+                            )));
                         }
                     }
                     Some("server_tool_use") => {
@@ -396,12 +396,17 @@ impl AnthropicResponseFormatter {
                     content.push(block);
                 }
             } else if let Some(call) = item.function_call_ref() {
-                let Ok(input) = serde_json::from_str::<Value>(&call.arguments) else {
-                    continue;
+                let input = if call.format.is_plain_text() {
+                    serde_json::json!({ "input": call.arguments })
+                } else {
+                    let Ok(input) = serde_json::from_str::<Value>(&call.arguments) else {
+                        continue;
+                    };
+                    if !input.is_object() {
+                        continue;
+                    }
+                    input
                 };
-                if !input.is_object() {
-                    continue;
-                }
                 content.push(serde_json::json!({
                     "type": "tool_use",
                     "id": call.id,
@@ -607,6 +612,7 @@ fn parse_anthropic_event(
                             index: idx,
                             id,
                             name,
+                            format: ToolArgumentsFormat::Json,
                         });
                     }
                     // redacted_thinking 的 content_block_start 已带完整密文，没有后续 delta，
@@ -920,6 +926,7 @@ pub struct AnthropicStreamFormatter {
     active_thinking_activity_id: Option<String>,
     in_text_block: bool,
     in_tool_block: bool,
+    in_plain_text_tool_block: bool,
     message_started: bool,
     emitted_web_search_requests: u32,
     pending_activities: std::collections::HashMap<String, AnthropicPendingActivity>,
@@ -942,6 +949,7 @@ impl AnthropicStreamFormatter {
             active_thinking_activity_id: None,
             in_text_block: false,
             in_tool_block: false,
+            in_plain_text_tool_block: false,
             message_started: false,
             emitted_web_search_requests: 0,
             pending_activities: std::collections::HashMap::new(),
@@ -1573,7 +1581,12 @@ impl AnthropicStreamFormatter {
                         delta_ev.to_string(),
                     ));
                 }
-                AiStreamDelta::ToolCallStart { index: _, id, name } => {
+                AiStreamDelta::ToolCallStart {
+                    index: _,
+                    id,
+                    name,
+                    format,
+                } => {
                     self.ensure_message_start(&mut events);
                     self.close_thinking_block_if_open(&mut events);
                     self.close_text_block_if_open(&mut events);
@@ -1593,15 +1606,34 @@ impl AnthropicStreamFormatter {
                         block_start.to_string(),
                     ));
                     self.in_tool_block = true;
+                    self.in_plain_text_tool_block = format.is_plain_text();
+                    if self.in_plain_text_tool_block {
+                        let open_ev = serde_json::json!({
+                            "type": "content_block_delta",
+                            "index": self.block_index,
+                            "delta": {"type": "input_json_delta", "partial_json": "{\"input\":\""}
+                        });
+                        events.push(SseEvent::new(
+                            Some("content_block_delta"),
+                            open_ev.to_string(),
+                        ));
+                    }
                 }
                 AiStreamDelta::ToolCallDelta {
                     index: _,
                     arguments,
                 } => {
+                    let partial_json = if self.in_plain_text_tool_block {
+                        let encoded =
+                            serde_json::to_string(arguments).expect("string serializes to JSON");
+                        encoded[1..encoded.len() - 1].to_owned()
+                    } else {
+                        arguments.clone()
+                    };
                     let delta_ev = serde_json::json!({
                         "type": "content_block_delta",
                         "index": self.block_index,
-                        "delta": {"type": "input_json_delta", "partial_json": arguments}
+                        "delta": {"type": "input_json_delta", "partial_json": partial_json}
                     });
                     events.push(SseEvent::new(
                         Some("content_block_delta"),
@@ -1612,14 +1644,28 @@ impl AnthropicStreamFormatter {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "type": "error",
-                        "error": {
-                            "type": error.kind.to_string(),
-                            "message": error.message,
-                        }
-                    });
-                    events.push(SseEvent::new(Some("error"), error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": error.kind.to_string(),
+                                "code": code,
+                                "message": message,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "type": "error",
+                            "error": {
+                                "type": error.kind.to_string(),
+                                "message": error.message,
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(Some("error"), payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
                     self.ensure_message_start(&mut events);
@@ -1741,6 +1787,18 @@ impl AnthropicStreamFormatter {
     fn close_tool_block_if_open(&mut self, events: &mut Vec<SseEvent>) {
         if !self.in_tool_block {
             return;
+        }
+        if self.in_plain_text_tool_block {
+            let close_ev = serde_json::json!({
+                "type": "content_block_delta",
+                "index": self.block_index,
+                "delta": {"type": "input_json_delta", "partial_json": "\"}"}
+            });
+            events.push(SseEvent::new(
+                Some("content_block_delta"),
+                close_ev.to_string(),
+            ));
+            self.in_plain_text_tool_block = false;
         }
         let stop = serde_json::json!({
             "type": "content_block_stop",

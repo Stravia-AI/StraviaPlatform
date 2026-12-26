@@ -283,7 +283,16 @@ pub(crate) struct SupervisorConfig {
 }
 
 impl SupervisorConfig {
+    #[cfg(test)]
     pub(crate) fn new(default_runtime_root: PathBuf, state_dir: PathBuf) -> Self {
+        Self::with_updater(default_runtime_root, state_dir, None)
+    }
+
+    fn with_updater(
+        default_runtime_root: PathBuf,
+        state_dir: PathBuf,
+        updater_url: Option<&str>,
+    ) -> Self {
         Self {
             default_runtime_root,
             state_dir,
@@ -291,7 +300,7 @@ impl SupervisorConfig {
             max_consecutive_crashes: DEFAULT_MAX_CONSECUTIVE_CRASHES,
             shutdown_drain_timeout: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
             healthy_stability_window: DEFAULT_HEALTHY_STABILITY_WINDOW,
-            distribution: WorkerDistributionConfig::from_env(),
+            distribution: WorkerDistributionConfig::from_updater_url(updater_url),
         }
     }
 }
@@ -346,11 +355,16 @@ enum SupervisorCommand {
         restart_if_enabled: bool,
         reply: oneshot::Sender<Result<DesktopWorkerState, DesktopWorkerError>>,
     },
-    VerifyStoppedForPurge {
-        reply: oneshot::Sender<Result<WorkerLayout, DesktopWorkerError>>,
+    ImportLlama {
+        request: OfflinePackageImportRequest,
+        guard: StorageOpGuard,
+        reply: oneshot::Sender<Result<OfflinePackageImportResult, DesktopWorkerError>>,
     },
-    RefreshAfterPurge {
-        reply: oneshot::Sender<DesktopWorkerState>,
+    Purge {
+        scopes: Vec<WorkerStoragePurgeScope>,
+        force_with_references: bool,
+        guard: StorageOpGuard,
+        reply: oneshot::Sender<Result<DesktopWorkerState, DesktopWorkerError>>,
     },
     PortSwitched {
         port: u16,
@@ -412,8 +426,9 @@ impl DesktopWorkerSupervisor {
         preferences: Arc<dyn DesktopPreferenceStore>,
         default_runtime_root: PathBuf,
         state_dir: PathBuf,
+        updater_url: Option<&str>,
     ) -> Arc<Self> {
-        let config = SupervisorConfig::new(default_runtime_root, state_dir);
+        let config = SupervisorConfig::with_updater(default_runtime_root, state_dir, updater_url);
         let host_bridge = Arc::new(GatewaySidecarHostBridge::new(gateway, runtime));
         let event_sink = Arc::new(TauriWorkerEventSink::new(app));
         Self::new_with_lazy_distribution(config, preferences, host_bridge, event_sink)
@@ -691,6 +706,19 @@ impl DesktopWorkerSupervisor {
                     core_install: Some(core_install),
                 })
             }
+            OfflinePackageKind::EngineLlama => {
+                let (reply, result) = oneshot::channel();
+                self.cmd_tx
+                    .send(SupervisorCommand::ImportLlama {
+                        request,
+                        guard: _guard,
+                        reply,
+                    })
+                    .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
+                result
+                    .await
+                    .map_err(|_| DesktopWorkerError::supervisor_unavailable())?
+            }
             OfflinePackageKind::IrisBundle | OfflinePackageKind::EngineAudio => {
                 let distribution = self.distribution.clone();
                 tokio::task::spawn_blocking(move || {
@@ -908,45 +936,18 @@ impl DesktopWorkerSupervisor {
             ));
         }
 
-        // Hard gate: MUST require process_state == Stopped && !enabled.
-        let (check_tx, check_rx) = oneshot::channel();
+        let (reply, result) = oneshot::channel();
         self.cmd_tx
-            .send(SupervisorCommand::VerifyStoppedForPurge { reply: check_tx })
+            .send(SupervisorCommand::Purge {
+                scopes,
+                force_with_references,
+                guard: _guard,
+                reply,
+            })
             .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
-        let layout = check_rx
+        result
             .await
-            .map_err(|_| DesktopWorkerError::supervisor_unavailable())??;
-
-        // Reference protection: query model_backends + WorkerDeleteGuard unless explicitly forced.
-        if !force_with_references {
-            let blockers = self
-                .host_bridge
-                .find_storage_purge_blockers()
-                .await
-                .map_err(|err| {
-                    DesktopWorkerError::purge_failed(format!(
-                        "Failed to evaluate worker storage references: {err}"
-                    ))
-                })?;
-            if !blockers.is_empty() {
-                return Err(DesktopWorkerError::resource_in_use(
-                    "Cannot purge desktop worker storage while this local worker is still referenced by routes or extensions.",
-                    blockers,
-                ));
-            }
-        }
-
-        tokio::task::spawn_blocking(move || execute_scoped_purge(&layout, &scopes))
-            .await
-            .map_err(|err| DesktopWorkerError::purge_failed(err.to_string()))??;
-
-        let (refresh_tx, refresh_rx) = oneshot::channel();
-        self.cmd_tx
-            .send(SupervisorCommand::RefreshAfterPurge { reply: refresh_tx })
-            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?;
-        refresh_rx
-            .await
-            .map_err(|_| DesktopWorkerError::supervisor_unavailable())
+            .map_err(|_| DesktopWorkerError::supervisor_unavailable())?
     }
 
     pub(crate) fn notify_port_switched(&self, port: u16) {
@@ -1102,6 +1103,60 @@ impl SupervisorActor {
         self.state.read().clone()
     }
 
+    fn stopped_layout(&self) -> Result<WorkerLayout, DesktopWorkerError> {
+        let state = self.snapshot();
+        if state.enabled
+            || state.process_state != DesktopWorkerProcessState::Stopped
+            || self.active_child.is_some()
+            || self.pending_backoff.is_some()
+        {
+            return Err(DesktopWorkerError::worker_must_be_stopped(
+                "Disable the desktop worker and wait until it stops before changing offline storage.",
+            ));
+        }
+        Ok(self.current_layout())
+    }
+
+    // 停机检查、引用检查与清理必须在同一条 actor 命令内，不能让启用请求插入其间。
+    async fn purge_stopped_storage(
+        &self,
+        scopes: Vec<WorkerStoragePurgeScope>,
+        force_with_references: bool,
+    ) -> Result<DesktopWorkerState, DesktopWorkerError> {
+        let layout = self.stopped_layout()?;
+        if !force_with_references {
+            let blockers = self
+                .host_bridge
+                .find_storage_purge_blockers()
+                .await
+                .map_err(|err| {
+                    DesktopWorkerError::purge_failed(format!(
+                        "Failed to evaluate worker storage references: {err}"
+                    ))
+                })?;
+            if !blockers.is_empty() {
+                return Err(DesktopWorkerError::resource_in_use(
+                    "Cannot purge desktop worker storage while this local worker is still referenced by routes or extensions.",
+                    blockers,
+                ));
+            }
+        }
+        let (installed_core_version, disk_usage_breakdown) =
+            tokio::task::spawn_blocking(move || {
+                execute_scoped_purge(&layout, &scopes)?;
+                let version = layout.read_active_binary()?.map(|binary| binary.version);
+                Ok::<_, DesktopWorkerError>((version, compute_disk_usage_breakdown(&layout)))
+            })
+            .await
+            .map_err(|err| DesktopWorkerError::purge_failed(err.to_string()))??;
+        Ok(self.update_state(|state| {
+            state.installed_core_version = installed_core_version;
+            state.disk_usage_breakdown = disk_usage_breakdown;
+            state.last_exit_error = None;
+            state.operation_progress = None;
+        }))
+    }
+
     async fn handle_command(&mut self, cmd: SupervisorCommand) -> bool {
         match cmd {
             SupervisorCommand::AutoStartIfEnabled { reply } => {
@@ -1194,37 +1249,39 @@ impl SupervisorActor {
                 let _ = reply.send(result);
                 false
             }
-            SupervisorCommand::VerifyStoppedForPurge { reply } => {
-                let state = self.snapshot();
-                let result = if state.enabled
-                    || state.process_state != DesktopWorkerProcessState::Stopped
-                    || self.active_child.is_some()
-                    || self.pending_backoff.is_some()
-                {
-                    Err(DesktopWorkerError::worker_must_be_stopped(
-                        "Desktop worker must be disabled and stopped before purging storage.",
-                    ))
-                } else {
-                    Ok(self.current_layout())
+            SupervisorCommand::ImportLlama {
+                request,
+                guard,
+                reply,
+            } => {
+                let result = match self.stopped_layout() {
+                    Ok(layout) => {
+                        let progress = ProgressEmitter::new(
+                            Arc::clone(&self.state),
+                            Arc::clone(&self.event_sink),
+                        );
+                        WorkerDistributionService::import_offline_llama(
+                            &layout, &request, &progress,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
                 };
+                drop(guard);
                 let _ = reply.send(result);
                 false
             }
-            SupervisorCommand::RefreshAfterPurge { reply } => {
-                let layout = self.current_layout();
-                let installed_core_version = layout
-                    .read_active_binary()
-                    .ok()
-                    .flatten()
-                    .map(|binary| binary.version);
-                let disk_usage_breakdown = compute_disk_usage_breakdown(&layout);
-                let snapshot = self.update_state(|state| {
-                    state.installed_core_version = installed_core_version;
-                    state.disk_usage_breakdown = disk_usage_breakdown;
-                    state.last_exit_error = None;
-                    state.operation_progress = None;
-                });
-                let _ = reply.send(snapshot);
+            SupervisorCommand::Purge {
+                scopes,
+                force_with_references,
+                guard,
+                reply,
+            } => {
+                let result = self
+                    .purge_stopped_storage(scopes, force_with_references)
+                    .await;
+                drop(guard);
+                let _ = reply.send(result);
                 false
             }
             SupervisorCommand::PortSwitched { port } => {
@@ -3787,7 +3844,74 @@ sleep 60
             .await
             .expect_err("running sidecar must reject purge");
         assert_eq!(err.code, "WORKER_MUST_BE_STOPPED");
+        let err = supervisor
+            .import_offline_package(OfflinePackageImportRequest {
+                package_kind: OfflinePackageKind::EngineLlama,
+                archive_path: "unused.tar.gz".into(),
+                signature_path: None,
+                version: None,
+                variant: None,
+                drain_mode: CoreUpdateDrainMode::Force,
+            })
+            .await
+            .expect_err("force cannot bypass the stopped gate");
+        assert_eq!(err.code, "WORKER_MUST_BE_STOPPED");
 
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_WORKER_BIN and STRAVIA_TEST_LLAMA_ARCHIVE"]
+    async fn stopped_sidecar_imports_purges_and_reinstalls_verified_text_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = DesktopWorkerSupervisor::new_with_components(
+            SupervisorConfig::new(dir.path().join("runtime"), dir.path().join("state")),
+            Arc::new(InMemoryPrefs::new(false, None)),
+            Arc::new(MockHostBridge::new(23471)),
+            Arc::new(LocalActiveCoreProvider),
+            Arc::new(RecordingEventSink::new()),
+        );
+        let layout = supervisor.layout();
+        let bin_dir = layout.version_dir("1.0.0").unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        std::os::unix::fs::symlink(
+            std::env::var_os("STRAVIA_TEST_WORKER_BIN").unwrap(),
+            bin_dir.join("stravia-worker"),
+        )
+        .unwrap();
+        layout
+            .write_active_pointer(&ActiveBinaryPointer {
+                version: "1.0.0".into(),
+                binary_rel_path: "stravia-worker".into(),
+                sha256: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        let request = OfflinePackageImportRequest {
+            package_kind: OfflinePackageKind::EngineLlama,
+            archive_path: std::env::var("STRAVIA_TEST_LLAMA_ARCHIVE").unwrap(),
+            signature_path: None,
+            version: None,
+            variant: Some("cpu".into()),
+            drain_mode: CoreUpdateDrainMode::Graceful,
+        };
+        let first = supervisor
+            .import_offline_package(request.clone())
+            .await
+            .unwrap();
+        assert!(Path::new(&first.install_dir).join("libllama.so").is_file());
+        assert!(supervisor.state().disk_usage_breakdown.engine_llama > 0);
+        let purged = supervisor
+            .purge_storage(vec![WorkerStoragePurgeScope::EngineLlama], false)
+            .await
+            .unwrap();
+        assert_eq!(purged.disk_usage_breakdown.engine_llama, 0);
+        let second = supervisor.import_offline_package(request).await.unwrap();
+        assert_eq!(
+            first.provenance.archive_sha256,
+            second.provenance.archive_sha256
+        );
+        assert!(Path::new(&second.install_dir).join("libllama.so").is_file());
         supervisor.shutdown().await;
     }
 

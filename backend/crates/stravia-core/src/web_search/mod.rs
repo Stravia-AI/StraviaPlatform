@@ -23,7 +23,7 @@ async fn bound_route(
         return Ok(None);
     };
     let eligible = gateway
-        .vendor_route_eligible(&route, stravia_vendor_sdk::Capability::Search)
+        .vendor_route_eligible(&route, stravia_vendor_sdk::Capability::Search, None)
         .await?;
     Ok(eligible.then_some(route))
 }

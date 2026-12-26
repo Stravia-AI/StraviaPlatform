@@ -42,6 +42,7 @@ async fn sqlite_app_fixture(
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))
@@ -272,6 +273,7 @@ async fn project_models_expose_only_callable_models_and_client_fields() -> anyho
         );
         for model in models {
             assert_eq!(model["context_window"], 128000);
+            assert_eq!(model["max_output_tokens"], 8192);
             assert_eq!(
                 model["modalities"],
                 json!({"input":["text", "image"], "output":["text"]})
@@ -430,7 +432,7 @@ async fn effective_config_inherits_global_validates_routes_and_preserves_unknown
         &app,
         &token,
         Method::GET,
-        &format!("/api/v1/projects/{project_id}/effective-config"),
+        &format!("/api/v1/projects/{project_id}/capabilities"),
         None,
     )
     .await?;
@@ -791,11 +793,13 @@ async fn media_understanding_runtime_respects_global_off_project_on_and_global_o
         &token,
         Method::PUT,
         "/api/v1/media-understanding/image",
-        Some(json!({
-            "enabled": true,
-            "model_id": vision_a.id,
-            "thinking_level": "medium"
-        })),
+        Some(
+            json!({"revision":gw.admin().get_media_understanding_config().await?.image.revision,
+                "enabled": true,
+                "model_id": vision_a.id,
+                "thinking_level": "medium"
+            }),
+        ),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
@@ -909,10 +913,12 @@ async fn media_generation_runtime_respects_per_project_overrides_and_routes() ->
         &token,
         Method::PUT,
         "/api/v1/media-generation/config",
-        Some(json!({
-            "image": { "enabled": false },
-            "speech": { "enabled": true }
-        })),
+        Some(
+            json!({"revision":gw.admin().get_media_generation_config().await?.revision,
+                "image": { "enabled": false },
+                "speech": { "enabled": true }
+            }),
+        ),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);

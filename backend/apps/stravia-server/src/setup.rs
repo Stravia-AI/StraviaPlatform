@@ -141,24 +141,37 @@ struct SetupStateResponse {
     username: Option<String>,
 }
 
+async fn prepare_gateway(
+    config: GatewayConfig,
+    hook: Option<&dyn crate::PostPrepareHook>,
+) -> anyhow::Result<stravia_core::PreparedGateway> {
+    match hook {
+        Some(hook) => hook.prepare_gateway(config).await,
+        None => Gateway::prepare(config).await,
+    }
+}
+
 pub async fn prepare_server_app(
     mut startup: ServerStartupConfig,
 ) -> anyhow::Result<PreparedServerApp> {
+    startup.gateway.validate_instance_window_mode()?;
     let file = read_server_config(&startup.config_path)?;
     if let Some(cache) = file.as_ref().and_then(|config| config.cache.as_ref()) {
         startup.gateway.cache = cache.gateway_cache()?;
     }
     if let Some(database) = file.and_then(|config| config.database) {
         let gateway_config = gateway_config(&startup.gateway, &database)?;
-        let prepared = Gateway::prepare(gateway_config).await.map_err(|error| {
+        let prepared = prepare_gateway(
+            gateway_config,
+            startup.extensions.post_prepare_hook.as_deref(),
+        )
+        .await
+        .map_err(|error| {
             error.context(format!(
                 "configured database is unavailable or incompatible ({})",
                 startup.config_path.display()
             ))
         })?;
-        if let Some(hook) = startup.extensions.post_prepare_hook.as_ref() {
-            hook.after_core_migrations(&prepared).await?;
-        }
         let auth = AdminAuth::new(Arc::clone(prepared.storage()));
         if auth.has_admin().await.map_err(auth_to_anyhow)? {
             use stravia_admin::PreparedGatewayAdminExt;
@@ -261,9 +274,19 @@ pub fn gateway_config(
 }
 
 pub async fn recover_admin(config_path: &Path, base: GatewayConfig) -> anyhow::Result<()> {
+    recover_admin_with_hook(config_path, base, None).await
+}
+
+/// 读取指定配置，将数据库选择合入 base，并按 hook 执行与正常启动相同的迁移。
+/// 传 None 仅用于社区版。配置、预检或迁移失败时不进入交互；成功重置凭据并撤销会话。
+pub async fn recover_admin_with_hook(
+    config_path: &Path,
+    base: GatewayConfig,
+    hook: Option<&dyn crate::PostPrepareHook>,
+) -> anyhow::Result<()> {
     let database = read_database_config(config_path)?
         .context("server configuration does not exist; initial setup is required")?;
-    let prepared = Gateway::prepare(gateway_config(&base, &database)?)
+    let prepared = prepare_gateway(gateway_config(&base, &database)?, hook)
         .await
         .context("open configured database")?;
     let auth = AdminAuth::new(Arc::clone(prepared.storage()));
@@ -466,23 +489,32 @@ async fn complete_setup(
         tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
     }
-    if let Err(error) = save_database_config(&runtime.startup.config_path, &database) {
-        tracing::warn!(error = %error, "server configuration save failed");
-        return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed");
-    }
 
-    let prepared = match Gateway::prepare(gateway_config).await {
+    // 首次设置需先验证旧配置及目标目录，把新内容写入同目录临时文件。
+    // 历史冲突时直接丢弃临时文件；仅在双账迁移成功后原子发布。
+    let path = &runtime.startup.config_path;
+    let staged = match stage_database_config(path, &database) {
+        Ok(staged) => staged,
+        Err(error) => {
+            tracing::warn!(error = %error, "server configuration staging failed");
+            return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed");
+        }
+    };
+    let prepared = match prepare_gateway(
+        gateway_config,
+        runtime.startup.extensions.post_prepare_hook.as_deref(),
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(error) => {
             tracing::warn!(error = %redacted_database_error(&error), "database migration failed");
             return auth_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
-    if let Some(hook) = runtime.startup.extensions.post_prepare_hook.as_ref()
-        && let Err(error) = hook.after_core_migrations(&prepared).await
-    {
-        tracing::warn!(error = %redacted_database_error(&error), "post-prepare migration hook failed");
-        return auth_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    if let Err(error) = staged.persist(path) {
+        tracing::warn!(error = %error.error, "atomic server configuration replacement failed");
+        return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed");
     }
     let storage = prepared.storage();
     let artifact_json = match serde_json::to_string(&artifact_settings) {
@@ -590,9 +622,13 @@ async fn preflight_database(data_dir: &Path, database: &DatabaseConfig) -> anyho
             let parent = paths.database_dir();
             std::fs::create_dir_all(&parent).context("create SQLite directory")?;
             tempfile::NamedTempFile::new_in(&parent).context("SQLite directory is not writable")?;
+            // 连接探测不应创建目标文件，也不能在旧库验证前触发 WAL 检查点。
+            if !paths.database().try_exists()? {
+                return Ok(());
+            }
             let options = SqliteConnectOptions::new()
                 .filename(paths.database())
-                .create_if_missing(true);
+                .read_only(true);
             let pool = SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect_with(options)
@@ -619,7 +655,10 @@ async fn preflight_database(data_dir: &Path, database: &DatabaseConfig) -> anyho
     Ok(())
 }
 
-fn save_database_config(path: &Path, database: &DatabaseConfig) -> anyhow::Result<()> {
+fn stage_database_config(
+    path: &Path,
+    database: &DatabaseConfig,
+) -> anyhow::Result<tempfile::NamedTempFile> {
     validate_database_config(database)?;
     let parent = path
         .parent()
@@ -628,6 +667,13 @@ fn save_database_config(path: &Path, database: &DatabaseConfig) -> anyhow::Resul
     std::fs::create_dir_all(parent).context("create configuration directory")?;
     // 初始配置可以只有 cache；选择数据库时不能丢掉 Redis 地址和共享预算。
     let mut config = read_server_config(path)?.unwrap_or_default();
+    if path.try_exists()? {
+        // rename 在 Unix 上可能覆盖只读文件；不能把目录可写当成目标文件可写。
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .context("configuration is not writable")?;
+    }
     config.database = Some(database.clone());
     let source = toml::to_string_pretty(&config)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
@@ -641,11 +687,7 @@ fn save_database_config(path: &Path, database: &DatabaseConfig) -> anyhow::Resul
     }
     temporary.write_all(source.as_bytes())?;
     temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .context("atomically replace server configuration")?;
-    Ok(())
+    Ok(temporary)
 }
 
 fn validate_database_config(database: &DatabaseConfig) -> anyhow::Result<()> {
@@ -752,6 +794,19 @@ mod tests {
             serve_embedded_webui: false,
             extensions: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_instance_window_mode_rejects_first_setup() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = startup(dir.path());
+        config.gateway.test_instance_window_mode = Some("invalid");
+        let error = prepare_server_app(config)
+            .await
+            .err()
+            .expect("must not enter setup");
+        assert!(error.to_string().contains("STRAVIA_INSTANCE_WINDOW_MODE"));
+        Ok(())
     }
 
     fn post(path: &str, input: Value, session: &str) -> anyhow::Result<Request> {

@@ -1,3 +1,5 @@
+import { emptyStats } from './stats-fixtures'
+import { routePage } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -23,11 +25,12 @@ interface Mock {
   posts?: unknown[]
   /** 非空时 POST 失败并返回该信息。 */
   postFailure?: string
+  uncertain?: boolean
   /** 额度快照；缺省时目标集合为空，表示该供应商没有额度读取。 */
   allowance?: Record<string, unknown>
   stats?: unknown[]
   statsSpans?: number[]
-  customCurrency?: { symbol: string; usd_rate: string } | null
+  customCurrency?: { symbol: string; usd_rate: string; first_rate: string; configured_at: string } | null
 }
 
 function plan(index: number, overrides: Partial<CostPlan> = {}): CostPlan {
@@ -63,6 +66,7 @@ function snapshot(billing: Record<string, unknown> | undefined, planLabel = 'Max
 
 function statsRow(overrides: Record<string, unknown> = {}) {
   return {
+    ...emptyStats.provider,
     provider_id: 'cost-provider',
     deleted: false,
     provider: 'Cost provider',
@@ -92,10 +96,11 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
   await page.route('**/api/v1/provider-allowances', (route) =>
     route.fulfill({
       json: {
-        data:
+        data: routePage(
           vendor === 'openai-codex' && mock.allowance
             ? [{ ...mock.allowance, refreshing: false, snapshot: mock.allowance }]
             : [],
+        ),
       },
     }),
   )
@@ -105,7 +110,7 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
     if (path === '/providers' && request.method() === 'GET') {
       await route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'cost-provider',
               name: 'Cost provider',
@@ -120,16 +125,24 @@ async function mockCostProvider(page: Page, mock: Mock = {}, vendor: 'openai' | 
               created_at: TIMESTAMP,
               updated_at: TIMESTAMP,
             },
-          ],
+          ]),
         },
       })
     } else if (path === '/providers/cost-provider/cost-plans' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: state.plans } })
+      await route.fulfill({ json: { data: routePage(state.plans) } })
     } else if (path === '/providers/cost-provider/cost-plans' && request.method() === 'POST') {
       const body = request.postDataJSON() as Pick<CostPlan, 'basis'> & Partial<CostPlan>
       mock.posts?.push(body)
       if (mock.postFailure) {
-        await route.fulfill({ status: 500, json: { error: mock.postFailure } })
+        await route.fulfill({
+          status: mock.uncertain ? 500 : 400,
+          json: {
+            code: 'PLAN_WRITE_FAILED',
+            message: mock.postFailure,
+            commit_state: mock.uncertain ? 'unknown' : 'none',
+            retryable: false,
+          },
+        })
         return
       }
       const created = plan(100 + state.plans.length, {
@@ -219,6 +232,20 @@ test('an invalid subscription price blocks saving and names the problem', async 
   await expect(sheet.getByText('Enter an amount of 0 or more.')).toHaveCount(0)
 })
 
+test('unknown cost write closes the submission and does not offer replay', async ({ page }) => {
+  const posts: unknown[] = []
+  await mockCostProvider(page, { posts, postFailure: 'uncertain', uncertain: true })
+  await page.goto('/providers/cost-provider?view=cost')
+  await page.getByRole('button', { name: 'Edit Mode' }).click()
+  const sheet = page.getByRole('dialog', { name: 'Edit cost basis' })
+  await sheet.getByRole('radio', { name: 'Subscription-based' }).click()
+  await sheet.getByLabel('Subscription price').fill('9.99')
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(sheet).toHaveCount(0)
+  await expect(page.getByText(/Could not confirm the change/)).toBeVisible()
+  expect(posts).toHaveLength(1)
+})
+
 test('a failed append keeps the Sheet and the typed price, and the history unchanged', async ({ page }) => {
   const posts: unknown[] = []
   await mockCostProvider(page, { posts, postFailure: 'cost plan write failed' })
@@ -231,7 +258,7 @@ test('a failed append keeps the Sheet and the typed price, and the history uncha
   await sheet.getByRole('button', { name: 'Save', exact: true }).click()
 
   await expect.poll(() => posts.length).toBe(1)
-  await expect(sheet.getByRole('alert').filter({ hasText: 'cost plan write failed' })).toBeVisible()
+  await expect(sheet.getByRole('alert')).toHaveText('Request failed')
   await expect(sheet.getByLabel('Subscription price')).toHaveValue('9.99')
   await expect(sheet.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
   await expect(page.getByText('No cost basis changes recorded.')).toBeVisible()
@@ -334,7 +361,7 @@ test('with a custom currency the detected list price is converted at the current
   const posts: unknown[] = []
   await mockCostProvider(page, {
     posts,
-    customCurrency: { symbol: '¥', usd_rate: '7.25' },
+    customCurrency: { symbol: '¥', usd_rate: '7.25', first_rate: '7.25', configured_at: TIMESTAMP },
     allowance: snapshot({ kind: 'subscription', period: 'month', price: { amount: '19.99', currency: 'USD' } }),
   })
   await page.goto('/providers/cost-provider?view=cost')

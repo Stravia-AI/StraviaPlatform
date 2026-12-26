@@ -83,6 +83,8 @@ pub struct AnthropicSystemBlock {
 pub struct AnthropicMessage {
     pub role: String,
     pub content: AnthropicContent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clear_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

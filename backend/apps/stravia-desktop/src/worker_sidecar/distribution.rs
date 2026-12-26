@@ -28,7 +28,6 @@ use super::{
 };
 
 pub(crate) const DEFAULT_UPDATER_BASE_URL: &str = "https://updater.stravia.cn";
-pub(crate) const UPDATER_URL_ENV: &str = "STRAVIA_UPDATER_URL";
 
 /// Independent official Worker Runtime Minisign public key embedded in `stravia-desktop`.
 ///
@@ -62,14 +61,13 @@ pub(crate) struct WorkerDistributionConfig {
 
 impl Default for WorkerDistributionConfig {
     fn default() -> Self {
-        Self::from_env()
+        Self::from_updater_url(None)
     }
 }
 
 impl WorkerDistributionConfig {
-    pub(crate) fn from_env() -> Self {
-        let updater_base_url = std::env::var(UPDATER_URL_ENV)
-            .ok()
+    pub(crate) fn from_updater_url(updater_url: Option<&str>) -> Self {
+        let updater_base_url = updater_url
             .map(|value| value.trim().trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_UPDATER_BASE_URL.to_string());
@@ -185,6 +183,7 @@ pub enum OfflinePackageKind {
     WorkerCore,
     IrisBundle,
     EngineAudio,
+    EngineLlama,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -217,7 +216,11 @@ pub struct ComponentActiveEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
     pub dir_name: String,
-    pub provenance: ComponentProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ComponentProvenance>,
+    // Worker 写入的 ABI、构建摘要、设备等字段不能因另一个组件离线导入而丢失。
+    #[serde(flatten)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +229,8 @@ pub struct ComponentsActiveManifest {
     pub components: BTreeMap<String, ComponentActiveEntry>,
     #[serde(default)]
     pub updated_at_ms: i64,
+    #[serde(flatten)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1260,6 +1265,119 @@ impl WorkerDistributionService {
         ))
     }
 
+    /// 委托已安装的 Worker 执行与远程安装相同的构建准入、独立探针和原子激活。
+    /// 调用方须保证侧车处于停机状态，避免两个进程同时操作组件账本。
+    pub(crate) async fn import_offline_llama(
+        layout: &WorkerLayout,
+        request: &OfflinePackageImportRequest,
+        progress: &ProgressEmitter,
+    ) -> Result<OfflinePackageImportResult, DesktopWorkerError> {
+        use stravia_worker_contract::{
+            COMPONENT_ID_ENGINE_LLAMA,
+            llama_builds::{LLAMA_ASSETS, LLAMA_BUILD},
+        };
+        #[derive(Deserialize)]
+        struct ImportReceipt {
+            component_id: String,
+            version: String,
+            variant: String,
+            active_dir: String,
+        }
+        let _reset = ProgressResetGuard::new(progress);
+        let binary = layout
+            .read_active_binary()?
+            .ok_or_else(|| DesktopWorkerError::worker_core_missing(layout.runtime_root()))?;
+        let asset = LLAMA_ASSETS
+            .iter()
+            .find(|asset| {
+                !asset.companion
+                    && asset.os == std::env::consts::OS
+                    && asset.arch == std::env::consts::ARCH
+                    && request
+                        .variant
+                        .as_deref()
+                        .is_none_or(|variant| variant == asset.variant)
+            })
+            .ok_or_else(|| {
+                DesktopWorkerError::invalid_archive(
+                    "No approved llama.cpp build for this system and backend.",
+                )
+            })?;
+        if request.signature_path.is_some()
+            || request
+                .version
+                .as_deref()
+                .is_some_and(|version| version != LLAMA_BUILD)
+        {
+            return Err(DesktopWorkerError::invalid_archive(
+                "Select the approved upstream llama.cpp archive without a separate signature.",
+            ));
+        }
+        progress.set(Some(DesktopWorkerOperationProgress {
+            kind: "offline_import".into(),
+            stage: "verifying".into(),
+            completed_bytes: 0,
+            total_bytes: None,
+            message: None,
+        }));
+        let output = tokio::process::Command::new(&binary.binary_path)
+            .args([
+                "component",
+                "import",
+                "--component",
+                COMPONENT_ID_ENGINE_LLAMA,
+                "--runtime-root",
+            ])
+            .arg(layout.runtime_root())
+            .arg("--state-dir")
+            .arg(layout.state_dir())
+            .args([
+                "--version",
+                LLAMA_BUILD,
+                "--variant",
+                asset.variant,
+                "--sha256",
+                asset.sha256,
+                "--json",
+                "--",
+            ])
+            .arg(&request.archive_path)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|err| DesktopWorkerError::sidecar_spawn_failed(err.to_string()))?;
+        if !output.status.success() {
+            return Err(DesktopWorkerError::invalid_archive(
+                "Worker could not verify or activate this llama.cpp archive. Check the Worker version, package and device.",
+            ));
+        }
+        let receipt: ImportReceipt = serde_json::from_slice(&output.stdout).map_err(|_| {
+            DesktopWorkerError::invalid_archive("Invalid component import response from Worker.")
+        })?;
+        if receipt.component_id != COMPONENT_ID_ENGINE_LLAMA
+            || receipt.version != LLAMA_BUILD
+            || receipt.variant != asset.variant
+        {
+            return Err(DesktopWorkerError::invalid_archive(
+                "Worker returned a different engine build.",
+            ));
+        }
+        Ok(OfflinePackageImportResult {
+            package_kind: OfflinePackageKind::EngineLlama,
+            version: receipt.version,
+            variant: Some(receipt.variant),
+            install_dir: receipt.active_dir,
+            provenance: ComponentProvenance {
+                source: "third_party_offline_import".into(),
+                trusted_by_stravia_minisign: false,
+                archive_sha256: asset.sha256.to_owned(),
+                imported_at_ms: now_timestamp_ms(),
+                upstream: Some("ggml-org/llama.cpp".into()),
+            },
+            core_install: None,
+        })
+    }
+
     pub(crate) fn import_offline_component(
         &self,
         layout: &WorkerLayout,
@@ -1348,9 +1466,9 @@ impl WorkerDistributionService {
                 };
                 ("engine-audio", Some(variant), dir_name, provenance)
             }
-            OfflinePackageKind::WorkerCore => {
+            OfflinePackageKind::WorkerCore | OfflinePackageKind::EngineLlama => {
                 return Err(DesktopWorkerError::invalid_archive(
-                    "WorkerCore packages must use stage_offline_core_package.",
+                    "This component requires a dedicated installer.",
                 ));
             }
         };
@@ -1376,7 +1494,8 @@ impl WorkerDistributionService {
                 version: version.clone(),
                 variant: variant.clone(),
                 dir_name,
-                provenance: provenance.clone(),
+                provenance: Some(provenance.clone()),
+                metadata: BTreeMap::new(),
             },
         ) {
             if let Some(backup_dir) = replaced_backup_dir.as_ref()
@@ -1589,17 +1708,9 @@ fn update_components_active_manifest(
     })?;
     let active_path = layout.components_active_pointer_path();
     let mut manifest: ComponentsActiveManifest = match fs::read(&active_path) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                tracing::warn!(
-                    path = %active_path.display(),
-                    %error,
-                    "existing components active.json is invalid; resetting manifest"
-                );
-                ComponentsActiveManifest::default()
-            }
-        },
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            DesktopWorkerError::invalid_active_pointer(format!("Invalid component registry: {err}"))
+        })?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => ComponentsActiveManifest::default(),
         Err(err) => {
             return Err(DesktopWorkerError::invalid_active_pointer(format!(
@@ -1893,8 +2004,10 @@ mod tests {
             dir.path().join("worker-state"),
         );
         let kp = TestMinisignKeypair::from_seed([11u8; 32], *b"OFFLINE1");
-        let mut cfg = WorkerDistributionConfig::from_env();
-        cfg.minisign_public_key = kp.public_key().to_string();
+        let cfg = WorkerDistributionConfig {
+            minisign_public_key: kp.public_key().to_string(),
+            ..Default::default()
+        };
         let svc = WorkerDistributionService::new(cfg);
         let progress = dummy_progress(&layout);
 

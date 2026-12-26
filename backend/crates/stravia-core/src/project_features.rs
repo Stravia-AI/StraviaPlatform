@@ -403,17 +403,45 @@ impl EffectiveProjectConfigResolver {
         self.resolve_web_search(&project_id).await
     }
 
+    /// CLI 追问按本次项目授权记录解析一次原模态。仅继承时需要读取全局音频配置。
+    pub(crate) async fn cli_media_config(
+        &self,
+        project: &crate::storage::traits::ProjectAccessRecord,
+        kind: MediaKind,
+    ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
+        let overrides = ProjectFeatureOverrides::from_json(&project.feature_overrides_json)?
+            .media_understanding;
+        let snapshot = self
+            .gateway
+            .media_snapshot(kind, matches!(overrides.audio, FeatureOverride::Inherit))
+            .await?;
+        let definition = snapshot.config;
+        Ok(match kind {
+            MediaKind::Image => (
+                merge_image_understanding(definition, &overrides.image),
+                Default::default(),
+            ),
+            MediaKind::Audio => {
+                let audio =
+                    if matches!(overrides.audio, FeatureOverride::Inherit) && definition.enabled {
+                        snapshot.audio
+                    } else {
+                        Default::default()
+                    };
+                merge_audio_understanding(definition, audio, &overrides.audio)
+            }
+        })
+    }
+
     pub async fn resolve_media_understanding_image(
         &self,
         project_id: &str,
     ) -> anyhow::Result<AgentDefinitionConfig> {
         let global = self
             .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Image.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+            .media_snapshot(MediaKind::Image, false)
+            .await?
+            .config;
         let overrides = self.load_overrides(project_id).await?;
         Ok(merge_image_understanding(
             global,
@@ -425,17 +453,18 @@ impl EffectiveProjectConfigResolver {
         &self,
         project_id: &str,
     ) -> anyhow::Result<(AgentDefinitionConfig, AudioUnderstandingConfig)> {
-        let global_def = self
-            .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Audio.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
-        let global_audio = crate::media::stt_bridge::load_audio_config(&self.gateway.storage)
-            .await
-            .unwrap_or_default();
         let overrides = self.load_overrides(project_id).await?;
+        let snapshot = self
+            .gateway
+            .media_snapshot(
+                MediaKind::Audio,
+                matches!(
+                    overrides.media_understanding.audio,
+                    FeatureOverride::Inherit
+                ),
+            )
+            .await?;
+        let (global_def, global_audio) = (snapshot.config, snapshot.audio);
         Ok(merge_audio_understanding(
             global_def,
             global_audio,
@@ -554,27 +583,25 @@ impl EffectiveProjectConfigResolver {
 
         let global_image = self
             .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Image.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+            .media_snapshot(MediaKind::Image, false)
+            .await?
+            .config;
         let global_media_understanding_image_enabled = global_image.enabled;
         let media_understanding_image =
             merge_image_understanding(global_image, &overrides.media_understanding.image);
 
-        let global_audio_def = self
+        let snapshot = self
             .gateway
-            .agent_definitions
-            .get_current(&AgentDefinitionId::new(MediaKind::Audio.definition_id()))
-            .await
-            .map(|record| record.config)
-            .unwrap_or_default();
+            .media_snapshot(
+                MediaKind::Audio,
+                matches!(
+                    overrides.media_understanding.audio,
+                    FeatureOverride::Inherit
+                ),
+            )
+            .await?;
+        let (global_audio_def, global_audio_settings) = (snapshot.config, snapshot.audio);
         let global_media_understanding_audio_enabled = global_audio_def.enabled;
-        let global_audio_settings =
-            crate::media::stt_bridge::load_audio_config(&self.gateway.storage)
-                .await
-                .unwrap_or_default();
         let (media_understanding_audio, media_understanding_audio_settings) =
             merge_audio_understanding(
                 global_audio_def,
@@ -813,6 +840,38 @@ pub(crate) struct GatewayAgentDefinitionConfigResolver(pub(crate) Gateway);
 
 #[async_trait::async_trait]
 impl crate::agent::AgentDefinitionConfigResolver for GatewayAgentDefinitionConfigResolver {
+    async fn model_limits(
+        &self,
+        model_id: &str,
+        capability_grant: bool,
+    ) -> Result<(Option<u32>, Option<u64>), stravia_runtime_contract::agent::AgentRunError> {
+        // 与 Model Turn 一致：能力授权使用内部路由 ID，普通绑定使用公开模型名。
+        let route = {
+            let cache = self.0.model_cache.read().await;
+            if capability_grant {
+                cache
+                    .models
+                    .iter()
+                    .find(|route| route.id.as_str() == model_id)
+            } else {
+                cache.resolve(model_id)
+            }
+            .cloned()
+        };
+        let Some(mut route) = route else {
+            return Ok((None, None));
+        };
+        crate::admin_seam::project_basic_route_targets(&self.0, std::slice::from_mut(&mut route))
+            .await
+            .map_err(|error| {
+                stravia_runtime_contract::agent::AgentRunError::new(
+                    "model_unavailable",
+                    error.to_string(),
+                )
+            })?;
+        Ok((route.max_output_tokens, route.context_window))
+    }
+
     async fn resolve(
         &self,
         principal: &Principal,

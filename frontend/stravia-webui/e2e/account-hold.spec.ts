@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Provider, ProviderAccountHold, ProviderAllowanceSnapshot } from '../src/lib/types'
 import { installDesktop, prepareApp } from './prepare-app'
@@ -71,7 +72,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
     if (request.method() === 'GET' && path === '/providers') {
-      await route.fulfill({ json: { data: [makeProvider(providerId, 'Antigravity Primary', hold)] } })
+      await route.fulfill({ json: { data: routePage([makeProvider(providerId, 'Antigravity Primary', hold)]) } })
       return
     }
     if (request.method() === 'GET' && path === `/providers/${providerId}`) {
@@ -174,7 +175,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
     if (path === '/provider-allowances') {
       await route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               guard_supported: false,
               suspension: null,
@@ -186,7 +187,7 @@ async function setupHeldApp(page: Page, initialHold: ProviderAccountHold, probes
               snapshot,
               refreshing: false,
             },
-          ],
+          ]),
         },
       })
       return
@@ -344,7 +345,7 @@ test('appeal opens no waiting tab during the probe or on failure and navigates o
   } finally {
     gate.resolve()
   }
-  await expect(page.getByTestId('account-hold-feedback')).toContainText('Probe unavailable')
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('请求失败')
   expect(popups).toHaveLength(0)
   await expectPopup(page, action, freshUrl)
   await expect(page.getByTestId('account-hold-feedback')).toHaveCount(0)
@@ -366,7 +367,7 @@ test('missing links endpoint never falls back to resume or the retained verifica
   )
   await page.goto(`/admin/providers/${providerId}?view=allowance`)
   await page.getByTestId('account-hold-action-link').click()
-  await expect(page.getByTestId('account-hold-feedback')).toContainText('Endpoint unavailable')
+  await expect(page.getByTestId('account-hold-feedback')).toContainText('Request failed')
   await expect.poll(() => page.context().pages().length).toBe(1)
   await expect(page.getByTestId('account-hold-action-link')).toBeEnabled()
   expect(resumeRequests).toEqual([])

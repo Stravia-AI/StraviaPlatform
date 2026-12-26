@@ -9,7 +9,7 @@ use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::MessageContent;
 use stravia_runtime_contract::protocol::ir::Role;
-use stravia_runtime_contract::protocol::ir::request::ToolCall;
+use stravia_runtime_contract::protocol::ir::request::{ToolArgumentsFormat, ToolCall};
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 
@@ -115,15 +115,14 @@ impl OpenAIResponseParser {
                 arr.iter()
                     .filter_map(|tc| {
                         let func = tc.get("function")?;
-                        Some(ToolCall {
-                            id: (tc.get("id")?.as_str()?.to_string()).into(),
-                            name: func.get("name")?.as_str()?.to_string(),
-                            arguments: func
-                                .get("arguments")
+                        Some(ToolCall::json(
+                            tc.get("id")?.as_str()?.to_string(),
+                            func.get("name")?.as_str()?.to_string(),
+                            func.get("arguments")
                                 .and_then(|a| a.as_str())
                                 .unwrap_or("")
                                 .to_string(),
-                        })
+                        ))
                     })
                     .collect()
             })
@@ -188,12 +187,17 @@ impl OpenAIResponseFormatter {
         let tool_calls: Vec<Value> = resp
             .tool_calls()
             .map(|call| {
+                let arguments = if call.format.is_plain_text() {
+                    crate::codec::namespace_tools::wrap_custom_tool_input(&call.arguments)
+                } else {
+                    call.arguments.clone()
+                };
                 serde_json::json!({
                     "id": call.id,
                     "type": "function",
                     "function": {
                         "name": call.name,
-                        "arguments": call.arguments,
+                        "arguments": arguments,
                     }
                 })
             })
@@ -595,15 +599,17 @@ impl OpenAIStreamParser {
             deltas.extend(self.flush_pending_text());
             self.done = true;
             self.pending_tool_terminal_error = false;
+            let mut stream_error = stravia_runtime_contract::protocol::ir::AiError::new(
+                stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream stream error"),
+            )
+            .with_raw(chunk.clone());
+            stravia_runtime_contract::redaction::strip_platform_redaction_marker(&mut stream_error);
             deltas.push(AiStreamDelta::StreamError {
-                error: stravia_runtime_contract::protocol::ir::AiError::new(
-                    stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
-                    error
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream stream error"),
-                )
-                .with_raw(chunk.clone()),
+                error: stream_error,
             });
             return Ok(());
         }
@@ -725,6 +731,7 @@ impl OpenAIStreamParser {
                                 index: idx,
                                 id: id.to_string(),
                                 name: name.to_string(),
+                                format: ToolArgumentsFormat::Json,
                             });
                         }
                         if let Some(args) = func.get("arguments").and_then(|v| v.as_str())
@@ -845,6 +852,8 @@ pub struct OpenAIStreamFormatter {
     native_choices_seen: bool,
     native_choice_index: u64,
     tool_index_map: std::collections::HashMap<usize, usize>,
+    plain_text_tools: std::collections::BTreeSet<usize>,
+    plain_text_tool_ids: std::collections::HashMap<String, usize>,
     pending_done: bool,
     pending_activities: std::collections::HashMap<String, (String, String)>,
     emitted_activity_markers: std::collections::HashSet<String>,
@@ -869,6 +878,8 @@ impl OpenAIStreamFormatter {
             native_choices_seen: false,
             native_choice_index: 0,
             tool_index_map: std::collections::HashMap::new(),
+            plain_text_tools: std::collections::BTreeSet::new(),
+            plain_text_tool_ids: std::collections::HashMap::new(),
             pending_done: false,
             pending_activities: std::collections::HashMap::new(),
             emitted_activity_markers: std::collections::HashSet::new(),
@@ -1139,46 +1150,134 @@ impl OpenAIStreamFormatter {
                     });
                     events.push(SseEvent::new(None, chunk.to_string()));
                 }
-                AiStreamDelta::ToolCallStart { index, id, name } => {
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    id,
+                    name,
+                    format,
+                } => {
                     self.saw_tool_call = true;
-                    let index = self.tool_index(*index);
+                    let mapped_index = self.tool_index(*index);
                     let chunk = serde_json::json!({
                         "id": self.id,
                         "object": "chat.completion.chunk",
                         "model": self.model,
                         "choices": [{"index": self.native_choice_index, "delta": {
-                            "tool_calls": [{"index": index, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]
+                            "tool_calls": [{"index": mapped_index, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]
+                        }, "finish_reason": null}]
+                    });
+                    events.push(SseEvent::new(None, chunk.to_string()));
+                    if format.is_plain_text() {
+                        if !id.is_empty() {
+                            self.plain_text_tool_ids.insert(id.clone(), *index);
+                        }
+                        if self.plain_text_tools.insert(*index) {
+                            let open_chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {
+                                    "tool_calls": [{"index": mapped_index, "function": {"arguments": "{\"input\":\""}}]
+                                }, "finish_reason": null}]
+                            });
+                            events.push(SseEvent::new(None, open_chunk.to_string()));
+                        }
+                    }
+                }
+                AiStreamDelta::ToolCallDelta { index, arguments } => {
+                    self.saw_tool_call = true;
+                    let mapped_index = self.tool_index(*index);
+                    let wire_args = if self.plain_text_tools.contains(index) {
+                        json_escape_string_fragment(arguments)
+                    } else {
+                        arguments.clone()
+                    };
+                    let chunk = serde_json::json!({
+                        "id": self.id,
+                        "object": "chat.completion.chunk",
+                        "model": self.model,
+                        "choices": [{"index": self.native_choice_index, "delta": {
+                            "tool_calls": [{"index": mapped_index, "function": {"arguments": wire_args}}]
                         }, "finish_reason": null}]
                     });
                     events.push(SseEvent::new(None, chunk.to_string()));
                 }
-                AiStreamDelta::ToolCallDelta { index, arguments } => {
-                    self.saw_tool_call = true;
-                    let index = self.tool_index(*index);
-                    let chunk = serde_json::json!({
-                        "id": self.id,
-                        "object": "chat.completion.chunk",
-                        "model": self.model,
-                        "choices": [{"index": self.native_choice_index, "delta": {
-                            "tool_calls": [{"index": index, "function": {"arguments": arguments}}]
-                        }, "finish_reason": null}]
-                    });
-                    events.push(SseEvent::new(None, chunk.to_string()));
+                AiStreamDelta::ToolCallComplete { index, tool_call } => {
+                    self.plain_text_tool_ids.remove(tool_call.id.as_str());
+                    if self.plain_text_tools.remove(index) {
+                        let mapped_index = self.tool_index(*index);
+                        let close_chunk = serde_json::json!({
+                            "id": self.id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": self.native_choice_index, "delta": {
+                                "tool_calls": [{"index": mapped_index, "function": {"arguments": "\"}"}}]
+                            }, "finish_reason": null}]
+                        });
+                        events.push(SseEvent::new(None, close_chunk.to_string()));
+                    }
+                }
+                AiStreamDelta::ItemDone { item, .. } => {
+                    // ItemDone.index is the output item index, not the tool-call
+                    // index space: close only plain-text tool calls actually
+                    // completed by this item (matched by call.id).
+                    for call in item.tool_calls.iter().flatten() {
+                        if let Some(tool_index) = self.plain_text_tool_ids.remove(call.id.as_str())
+                            && self.plain_text_tools.remove(&tool_index)
+                        {
+                            let mapped_index = self.tool_index(tool_index);
+                            let close_chunk = serde_json::json!({
+                                "id": self.id,
+                                "object": "chat.completion.chunk",
+                                "model": self.model,
+                                "choices": [{"index": self.native_choice_index, "delta": {
+                                    "tool_calls": [{"index": mapped_index, "function": {"arguments": "\"}"}}]
+                                }, "finish_reason": null}]
+                            });
+                            events.push(SseEvent::new(None, close_chunk.to_string()));
+                        }
+                    }
                 }
                 AiStreamDelta::Usage(u) => {
                     crate::accumulator::merge_usage_snapshot(&mut self.usage, u);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "error": {
-                            "message": error.message,
-                            "type": error.kind.to_string(),
-                            "code": error.kind.to_string(),
-                        }
-                    });
-                    events.push(SseEvent::new(None, error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "error": {
+                                "message": message,
+                                "type": error.kind.to_string(),
+                                "code": code,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "error": {
+                                "message": error.message,
+                                "type": error.kind.to_string(),
+                                "code": error.kind.to_string(),
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(None, payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
+                    let open_plain = std::mem::take(&mut self.plain_text_tools);
+                    for index in open_plain {
+                        let mapped_index = self.tool_index(index);
+                        let close_chunk = serde_json::json!({
+                            "id": self.id,
+                            "object": "chat.completion.chunk",
+                            "model": self.model,
+                            "choices": [{"index": self.native_choice_index, "delta": {
+                                "tool_calls": [{"index": mapped_index, "function": {"arguments": "\"}"}}]
+                            }, "finish_reason": null}]
+                        });
+                        events.push(SseEvent::new(None, close_chunk.to_string()));
+                    }
                     let final_reason = if self.saw_tool_call {
                         "tool_calls".to_string()
                     } else {
@@ -1211,6 +1310,11 @@ impl OpenAIStreamFormatter {
             vec![]
         }
     }
+}
+
+fn json_escape_string_fragment(raw: &str) -> String {
+    let encoded = serde_json::to_string(raw).expect("string serializes to JSON");
+    encoded[1..encoded.len() - 1].to_owned()
 }
 
 /// Chat Completions has no `refusal` finish reason; `content_filter` is the

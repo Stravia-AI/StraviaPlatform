@@ -27,6 +27,12 @@ pub trait PublicSearchHost: Send + Sync {
 pub trait SearchSettingsHost: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<String>, WebSearchError>;
     async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError>;
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> Result<bool, WebSearchError>;
 }
 
 /// Opaque host publication lease held across report validation and Turn commit.

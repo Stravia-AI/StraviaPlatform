@@ -79,6 +79,9 @@ pub(crate) fn anchor_tail(messages: &[Value]) -> Option<(usize, Value)> {
         .enumerate()
         .rev()
         .find_map(|(index, message)| {
+            if message["clear_at"] == "next_user_message" {
+                return None;
+            }
             let block_index = match message.get("content")? {
                 Value::String(text) if !text.is_empty() => None,
                 Value::Array(blocks) => Some(blocks.iter().rposition(cacheable_block)?),

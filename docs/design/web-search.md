@@ -117,7 +117,7 @@ HTML 附问题不会替用户回答，返回 `question_applied=false`；
 - 网页及供应商输出不可信。普通进度事件只暴露标识、阶段、序号；
   错误不返回原始报文、凭据、请求头或堆栈。
 - Admin 使用 `GET/PUT /api/v1/web-search/config` 与 `GET /api/v1/web-search/external-routes`；
-  `web_search_config` 拥有 Revision、启停与 External Route 绑定。
+  `web_search_config` 拥有 Revision、启停与 External Route 绑定。保存时提交上次读取的 `revision`；收到 `409` 后先重新读取配置，再决定是否保存。
 - 未绑定时配置页不自动选择、绑定或启用；Route 绑定显式保存，启停不会提交草稿。
 - 已绑定 Search Route 即使停用也须先解绑才能改用途；解除绑定后自动停用 Web Search。
   External Search 不要求 Web Provider。

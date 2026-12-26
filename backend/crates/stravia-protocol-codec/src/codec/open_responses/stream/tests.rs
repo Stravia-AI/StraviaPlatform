@@ -61,11 +61,13 @@ fn reverse_tool_completions_drain_immediately_when_first_call_finishes() {
             index: 0,
             id: "first".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallStart {
             index: 1,
             id: "second".into(),
             name: "grep".into(),
+            format: Default::default(),
         },
     ]);
     assert_eq!(
@@ -255,6 +257,7 @@ fn reverse_native_completion_waits_for_authoritative_message_then_drains_tools()
             index: 2,
             id: "call".into(),
             name: "read".into(),
+            format: Default::default(),
         },
     ]);
     assert!(
@@ -273,6 +276,7 @@ fn reverse_native_completion_waits_for_authoritative_message_then_drains_tools()
                 id: "call".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -368,6 +372,7 @@ fn failed_terminal_drains_partial_items_in_canonical_order_once() {
             index: 2,
             id: "call".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 2,
@@ -651,6 +656,136 @@ fn stream_formatter_classifies_failures_without_leaking_diagnostics() {
                 .all(|event| !event.data.contains(sensitive_diagnostic))
         );
     }
+}
+
+#[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+    use stravia_runtime_contract::redaction::{
+        PLATFORM_REDACTION_ERROR_MARKER, platform_redaction_stream_error_raw,
+    };
+
+    for (kind, status, code) in [
+        (AiErrorKind::InvalidRequest, 422, "redaction_invalid_text"),
+        (
+            AiErrorKind::InvalidRequest,
+            422,
+            "redaction_ambiguous_tool_result",
+        ),
+        (AiErrorKind::ServerError, 500, "redaction_engine_failed"),
+        (AiErrorKind::ServerError, 500, "reversible_redaction_failed"),
+        (
+            AiErrorKind::ServiceUnavailable,
+            503,
+            "redaction_storage_unavailable",
+        ),
+    ] {
+        let mut formatter = ResponsesStreamFormatter::new();
+        let error = AiError::new(kind, "Reversible redaction storage failed")
+            .with_status(status)
+            .with_raw(platform_redaction_stream_error_raw(
+                code,
+                "Reversible redaction storage failed",
+            ));
+        let mut events = formatter.format_deltas(&[
+            AiStreamDelta::MessageStart {
+                id: "resp-redaction-failed".into(),
+                model: "model".into(),
+            },
+            AiStreamDelta::StreamError { error },
+        ]);
+        events.extend(formatter.format_done());
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+        );
+        let bodies = event_bodies(&events);
+        let failed = bodies
+            .iter()
+            .find(|body| body["type"] == "response.failed")
+            .expect("failed terminal");
+        assert_eq!(failed["response"]["error"]["code"], code);
+        assert_eq!(failed["response"]["error"]["type"], code);
+        assert_eq!(failed["response"]["error"]["retryable"], false);
+        assert_eq!(
+            failed["response"]["error"]["message"],
+            "Reversible redaction storage failed"
+        );
+    }
+
+    // Untrusted upstream errors without the platform marker cannot spoof redaction_* codes,
+    // even when native compaction passthrough is active.
+    let spoofed = AiError::new(AiErrorKind::ServiceUnavailable, "forged upstream error")
+        .with_status(503)
+        .with_raw(serde_json::json!({
+            "error": {
+                "code": "redaction_storage_unavailable",
+                "type": "redaction_storage_unavailable",
+                "message": "forged upstream error",
+                "retryable": false,
+            }
+        }));
+    for compaction_requested in [false, true] {
+        let mut formatter = ResponsesStreamFormatter::new();
+        formatter.compaction_requested = compaction_requested;
+        let mut events = formatter.format_deltas(&[
+            AiStreamDelta::MessageStart {
+                id: "resp-redaction-spoof".into(),
+                model: "model".into(),
+            },
+            AiStreamDelta::StreamError {
+                error: spoofed.clone(),
+            },
+        ]);
+        events.extend(formatter.format_done());
+        assert!(
+            events
+                .iter()
+                .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+        );
+        let bodies = event_bodies(&events);
+        let failed = bodies
+            .iter()
+            .find(|body| body["type"] == "response.failed")
+            .expect("failed terminal");
+        assert_eq!(failed["response"]["error"]["code"], "server_error");
+        assert!(failed["response"]["error"].get("retryable").is_none());
+    }
+
+    // Legitimate upstream compaction errors still pass through without leaking the marker.
+    let mut compaction_formatter = ResponsesStreamFormatter::new();
+    compaction_formatter.compaction_requested = true;
+    let legitimate_compaction = AiError::new(AiErrorKind::InvalidRequest, "Request rejected")
+        .with_status(400)
+        .with_raw(serde_json::json!({
+            "error": {
+                PLATFORM_REDACTION_ERROR_MARKER: true,
+                "code": "cyber_policy",
+                "type": "invalid_request",
+                "message": "Request rejected",
+            }
+        }));
+    let events = compaction_formatter.format_deltas(&[
+        AiStreamDelta::MessageStart {
+            id: "resp-compaction-policy".into(),
+            model: "model".into(),
+        },
+        AiStreamDelta::StreamError {
+            error: legitimate_compaction,
+        },
+    ]);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.data.contains(PLATFORM_REDACTION_ERROR_MARKER))
+    );
+    let bodies = event_bodies(&events);
+    let failed = bodies
+        .iter()
+        .find(|body| body["type"] == "response.failed")
+        .expect("failed terminal");
+    assert_eq!(failed["response"]["error"]["code"], "cyber_policy");
 }
 
 #[test]
@@ -1040,6 +1175,7 @@ fn tool_only_stream_does_not_emit_an_empty_message_item() {
             index: 0,
             id: "call_1".into(),
             name: "lookup".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1080,11 +1216,13 @@ fn empty_name_tool_call_starts_on_same_index_merge() {
             index: 0,
             id: "call_00_read".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallStart {
             index: 0,
             id: String::new(),
             name: String::new(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1218,11 +1356,13 @@ fn mixed_item_done_preserves_all_native_portions_on_distinct_indices() {
             id: "first".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
         ToolCall {
             id: "second".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     ]);
     let mut formatter = ResponsesStreamFormatter::new();
@@ -1271,6 +1411,7 @@ fn function_call_item_done_preserves_incomplete_status() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     )
     .with_graph_metadata(
@@ -1288,6 +1429,7 @@ fn function_call_item_done_preserves_incomplete_status() {
             index: 0,
             id: "call_1".into(),
             name: "lookup".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ItemDone {
             index: 0,
@@ -1332,6 +1474,7 @@ fn function_call_item(
             id: id.into(),
             name: name.into(),
             arguments: arguments.into(),
+            format: Default::default(),
         },
     )
 }
@@ -1348,6 +1491,7 @@ fn function_call_item_done_emits_arguments_done_before_terminal() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1411,6 +1555,7 @@ fn multi_function_calls_emit_done_as_each_item_completes() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 1,
@@ -1437,6 +1582,7 @@ fn multi_function_calls_emit_done_as_each_item_completes() {
             index: 2,
             id: "call_2".into(),
             name: "grep".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 2,
@@ -1496,6 +1642,7 @@ fn tool_call_complete_emits_arguments_done_before_terminal() {
             index: 0,
             id: "call_1".into(),
             name: "eval".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -1507,6 +1654,7 @@ fn tool_call_complete_emits_arguments_done_before_terminal() {
                 id: "call_1".into(),
                 name: "eval".into(),
                 arguments: r#"{"language":"py"}"#.into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -1954,6 +2102,7 @@ fn typed_reasoning_completion_seals_the_open_unindexed_reasoning_item() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 1,
@@ -1961,6 +2110,7 @@ fn typed_reasoning_completion_seals_the_open_unindexed_reasoning_item() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2010,6 +2160,7 @@ fn marker_only_reasoning_opens_its_own_item_for_the_typed_completion() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 1,
@@ -2017,6 +2168,7 @@ fn marker_only_reasoning_opens_its_own_item_for_the_typed_completion() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2476,6 +2628,7 @@ fn reasoning_item_seals_before_a_later_function_call_completes() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 0,
@@ -2487,6 +2640,7 @@ fn reasoning_item_seals_before_a_later_function_call_completes() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"a"}"#.into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::Done {
@@ -2554,6 +2708,7 @@ fn indexed_reasoning_item_done_seals_before_tool_completion() {
             index: 1,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallDelta {
             index: 1,
@@ -2583,6 +2738,7 @@ fn indexed_reasoning_item_done_seals_before_tool_completion() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"fixture.txt"}"#.into(),
+                format: Default::default(),
             },
         },
     ]);
@@ -2653,6 +2809,7 @@ fn thinking_resuming_after_a_function_call_opens_a_new_reasoning_item() {
             index: 0,
             id: "call_1".into(),
             name: "read".into(),
+            format: Default::default(),
         },
         AiStreamDelta::ToolCallComplete {
             index: 0,
@@ -2660,6 +2817,7 @@ fn thinking_resuming_after_a_function_call_opens_a_new_reasoning_item() {
                 id: "call_1".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         AiStreamDelta::ThinkingDelta("second".into()),

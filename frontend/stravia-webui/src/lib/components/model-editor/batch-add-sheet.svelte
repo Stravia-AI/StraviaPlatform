@@ -25,6 +25,7 @@ import {
   type RouteTargetGroupScope,
 } from '../route-targets-form.js'
 import { workerModelCapabilityLabels, workerSearchOption } from './worker-model-badges.js'
+import { isTextPurpose, textModelMetadata } from '#lib/worker-text.js'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -106,7 +107,7 @@ let workerModelsError = $state('')
 let lastSessionId = -1
 let generation = 0
 
-const hasProviderGroupContext = $derived(Boolean(model.trim() && providerType.trim()))
+const hasProviderGroupContext = $derived(!isTextPurpose(purpose) && Boolean(model.trim() && providerType.trim()))
 const sourceOptions = $derived<readonly SegmentedControlOption<TargetBackendKind>[]>([
   { value: 'provider', label: m.model_editor_target_source_provider(), disabled: !hasProviderGroupContext },
   { value: 'worker', label: m.model_editor_target_source_worker() },
@@ -174,8 +175,8 @@ function fetchWorkerInventory(workerId: string): void {
   }
 
   loadingWorkerModels = true
-  void admin.workers
-    .listModels(workerId)
+  void admin.workers.models
+    .list(workerId)
     .then((items) => {
       if (!current()) return
       fetchedWorkerInventories.set(workerId, items)
@@ -292,6 +293,7 @@ const workerModelEntries = $derived.by(() => {
   const query = workerSearch.trim().toLowerCase()
   return activeWorkerInventory
     .filter((item) => {
+      if (!workerModelSupportsPurpose(item, purpose)) return false
       if (!query) return true
       const name = (item.display_name ?? '').toLowerCase()
       return (
@@ -304,10 +306,9 @@ const workerModelEntries = $derived.by(() => {
       const compositeKey = workerModelCompositeKey(item.engine_id, item.model_id)
       const routeKey = `${selectedWorkerId}\u0000${compositeKey}`
       const alreadyInRoute = existingWorkerDestinations.has(routeKey)
-      const purposeMatch = workerModelSupportsPurpose(item, purpose)
       const ready = item.install_state === 'ready' && item.selection_policy !== 'force_disabled'
       const selectable = !alreadyInRoute && isWorkerModelSelectable(item, purpose)
-      return { item, compositeKey, alreadyInRoute, purposeMatch, ready, selectable }
+      return { item, compositeKey, alreadyInRoute, ready, selectable }
     })
     .toSorted((left, right) => {
       const rank = (entry: { selectable: boolean; alreadyInRoute: boolean }) =>
@@ -416,7 +417,7 @@ const guard = new DraftGuard({
     </Sheet.Header>
 
     <div class="route-overlay-body flex flex-col gap-3">
-      {#if allowWorkers}
+      {#if allowWorkers && !isTextPurpose(purpose)}
         <div class="flex items-center justify-between gap-2">
           <SegmentedControl
             id="batch-add-source"
@@ -616,6 +617,7 @@ const guard = new DraftGuard({
                 {@const checked = selectedWorkerModelKeys.has(entry.compositeKey)}
                 {@const checkboxId = `batch-add-worker-model-${entry.item.engine_id}-${entry.item.model_id}`}
                 {@const caps = workerModelCapabilityLabels(entry.item.capabilities)}
+                {@const text = textModelMetadata(entry.item.capabilities)}
                 {@const vramText = formatBinaryBytes(
                   entry.item.capabilities.estimated_vram_bytes ?? entry.item.disk_bytes,
                 )}
@@ -641,6 +643,11 @@ const guard = new DraftGuard({
                       <span class="block truncate font-technical text-xs text-muted-foreground">
                         {entry.item.engine_id} / {entry.item.model_id}
                       </span>
+                      {#if text}
+                        <span class="text-xs text-muted-foreground wrap-anywhere">
+                          {m.workers_text_model_space({ space: text.space_id })}
+                        </span>
+                      {/if}
                       <div class="flex flex-wrap items-center gap-1.5">
                         <StatusIndicator
                           compact
@@ -665,8 +672,6 @@ const guard = new DraftGuard({
                   <div class="flex shrink-0 items-center gap-1.5">
                     {#if entry.alreadyInRoute}
                       <Badge variant="secondary">{m.model_editor_batch_add_worker_already_added()}</Badge>
-                    {:else if !entry.purposeMatch}
-                      <Badge variant="secondary">{m.model_editor_batch_add_worker_incompatible()}</Badge>
                     {/if}
                   </div>
                 </label>

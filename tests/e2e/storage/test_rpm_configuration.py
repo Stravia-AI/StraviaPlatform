@@ -112,12 +112,12 @@ def test_destination_rpm_limits_and_restart(
             return http_request(method, f"{base}/api/v1/{path}", payload=payload, headers=env["auth"])
 
         _, body = request("GET", "api-keys")
-        key = next(item for item in body["data"] if item["name"] == f"{route_id}-key")
+        key = next(item for item in body["data"]["items"] if item["name"] == f"{route_id}-key")
         assert key["rpm_limit"] is None
         assert request("PUT", "user-quota/rpm", {"rpm_limit": 1})[0] == 200
-        _, body = request("PUT", f"api-keys/{key['id']}", {"rpm_limit": 1})
+        _, body = request("PATCH", f"api-keys/{key['id']}", {"rpm_limit": 1})
         assert body["data"]["rpm_limit"] == 1
-        _, body = request("PUT", f"api-keys/{key['id']}", {"name": f"{route_id}-renamed"})
+        _, body = request("PATCH", f"api-keys/{key['id']}", {"name": f"{route_id}-renamed"})
         assert body["data"]["rpm_limit"] == 1
 
         def infer():
@@ -127,14 +127,19 @@ def test_destination_rpm_limits_and_restart(
 
         status, body = request("GET", "settings/rpm_admission")
         assert status == 200, body
-        config = json.loads(body["data"])
+        def put_config(value):
+            snapshot = request("GET", "settings/rpm_admission")[1]["data"]
+            snapshot["setting"]["value"] = value
+            return request("PUT", "settings/rpm_admission", snapshot)
+
+        config = body["data"]["setting"]["value"]
         assert (config["preferred_wait_ms"], config["total_wait_ms"], config["queue_capacity"]) == (5000, 30000, 128)
         status, body = request("GET", f"models/{route_id}")
         assert status == 200, body
         target = body["data"]["targets"][0]
         destination = {"provider_id": target["provider_id"], "model": target["model"], "rpm_limit": 3}
         config["destinations"] = [destination]
-        status, body = request("PUT", "settings/rpm_admission", {"value": json.dumps(config)})
+        status, body = put_config(config)
         assert status == 200, body
         target_id = target["id"]
         for invalid in (
@@ -147,7 +152,7 @@ def test_destination_rpm_limits_and_restart(
             {**config, "queue_capacity": 0},
             {**config, "concurrency_limit": 5},
         ):
-            assert "error" in request("PUT", "settings/rpm_admission", {"value": json.dumps(invalid)})[1]
+            assert put_config(invalid)[1]["commit_state"] == "none"
 
         status, body = infer()
         assert status == 200, body
@@ -168,7 +173,7 @@ def test_destination_rpm_limits_and_restart(
         status, body = infer()
         assert status == 200, body
         assert len(mock.captured_requests) == 2
-        _, body = request("PUT", f"api-keys/{key['id']}", {"rpm_limit": None})
+        _, body = request("PATCH", f"api-keys/{key['id']}", {"rpm_limit": None})
         assert body["data"]["rpm_limit"] is None
         status, body = infer()
         assert status == 429 and body["error"]["type"] == "STRAVIA_USER_RPM_LIMIT", body
@@ -181,19 +186,19 @@ def test_destination_rpm_limits_and_restart(
         # 根请求已不限，但目的地发送额度仍限制实际上游请求。
         config["preferred_wait_ms"] = 0
         config["total_wait_ms"] = 0
-        status, body = request("PUT", "settings/rpm_admission", {"value": json.dumps(config)})
+        status, body = put_config(config)
         assert status == 200, body
         status, body = infer()
         assert status == 429, body
         assert len(mock.captured_requests) == 4
         status, body = request("GET", "settings/rpm_admission")
         assert status == 200, body
-        assert json.loads(body["data"]) == config
+        assert body["data"]["setting"]["value"] == config
         status, body = request("GET", f"models/{route_id}")
         assert status == 200, body
         assert body["data"]["targets"][0]["id"] == target_id
         config["destinations"] = []
-        status, body = request("PUT", "settings/rpm_admission", {"value": json.dumps(config)})
+        status, body = put_config(config)
         assert status == 200, body
         status, body = infer()
         assert status == 200, body

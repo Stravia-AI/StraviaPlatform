@@ -57,7 +57,9 @@ async function prepareChat(page: Page) {
     { id: 'default', name: 'Alpha', allow_all_models: true, model_ids: [], is_enabled: true, is_default: true },
     { id: 'second', name: 'Beta', allow_all_models: true, model_ids: [], is_enabled: true, is_default: false },
   ]
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   for (const project of projects) {
     await page.route('**/api/v1/projects/' + project.id, (route) => route.fulfill({ json: { data: project } }))
     await page.route('**/api/v1/projects/' + project.id + '/models', (route) =>
@@ -68,7 +70,12 @@ async function prepareChat(page: Page) {
     const url = new URL(route.request().url())
     const keys = catalog.keys.filter((item) => item.project_id === url.searchParams.get('project_id'))
     const id = url.pathname.split('/')[4]
-    const data = id ? keys.find((item) => item.id === id) : keys
+    const previews = keys.map((item) => ({ ...item, key: undefined, key_preview: '••••••••' }))
+    const data = url.pathname.endsWith('/reveal')
+      ? keys.find((item) => item.id === id)
+      : id
+        ? previews.find((item) => item.id === id)
+        : { items: previews, total: keys.length }
     return data ? route.fulfill({ json: { data } }) : route.fulfill({ status: 404, json: { error: 'Not found' } })
   })
   // Intercept at the page fetch seam: the preview server deliberately returns
@@ -1612,7 +1619,7 @@ test('history directory errors remain distinct from a deleted Key', async ({ pag
   })
   await page.goto('/projects/default/chat?view=history')
   await page.reload()
-  await expect(page.getByRole('alert')).toContainText('Key directory unavailable')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(page.getByRole('main')).not.toContainText('Read-only')
   await expect(
     page.getByRole('main').getByRole('link', { name: 'Readable despite directory error', exact: true }),
@@ -1642,7 +1649,7 @@ test('failed IndexedDB clear keeps history and the confirmation retryable', asyn
   await openClearAll(page)
   const confirmation = page.getByRole('alertdialog')
   await confirmation.getByRole('button', { name: 'Clear all conversations', exact: true }).click()
-  await expect(confirmation.getByRole('alert')).toContainText('Local deletion unavailable')
+  await expect(confirmation.getByRole('alert')).toContainText('Request failed')
   await expect(
     page.getByRole('main').getByRole('link', { name: 'Keep until clear succeeds', exact: true }),
   ).toBeVisible()

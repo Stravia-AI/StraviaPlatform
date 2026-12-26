@@ -12,6 +12,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import pytest
 
@@ -38,7 +39,10 @@ def admin(env: dict[str, Any], method: str, path: str, payload: Any = None) -> A
     assert 200 <= status < 300, (status, body)
     assert "error" not in body, body
     if method == "DELETE":
-        assert body == {"ok": True}, body
+        if path.startswith(("models/", "providers/")):
+            assert status == 204 and body == "", (status, body)
+        else:
+            assert body == {"ok": True}, body
         return None
     return body["data"]
 
@@ -218,12 +222,12 @@ def test_user_spend_across_projects_and_independent_resets(usage_env):
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 4})
     key_path = f"api-keys/{key['id']}"
     project = f"projects/{second}"
-    admin(env, "PUT", project, {"spend_limit": "0.02"})
+    admin(env, "PATCH", project, {"spend_limit": "0.02"})
     with ThreadPoolExecutor(max_workers=1) as executor:
         pending = executor.submit(call, env, key, route, "blocked")
         assert env["entered"].wait(10)
         try:
-            admin(env, "PUT", key_path, {"project_id": second})
+            admin(env, "POST", key_path + "/rebind", {"project_id": second})
             call(env, other, route)
             wait_spent(env, other, "0.02")
         finally:
@@ -309,11 +313,11 @@ def test_spend_limit_rejects_every_protocol_without_rpm_or_retry_after(usage_env
     assert all(row["error"]["code"] == "spend_limit" for row in rejections)
 
     # Protocol rejections must not consume the second RPM slot.
-    raised = admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.04"})
+    raised = admin(env, "PATCH", f"api-keys/{key['id']}", {"spend_limit": "0.04"})
     assert raised["is_enabled"] is True
     call(env, key, route, "after-raise")
     wait_spent(env, key, "0.04")
-    admin(env, "PUT", f"api-keys/{key['id']}", {"rpm_limit": None})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"rpm_limit": None})
     admin(env, "POST", f"api-keys/{key['id']}/spend/reset")
     call(env, key, route, "after-reset")
     assert wait_spent(env, key, "0.02")["is_enabled"] is True
@@ -340,7 +344,7 @@ def test_token_billing_unknown_usage_and_peak_rule_coverage(usage_env):
     wait_spent(env, key, "0.00012")
 
     # Per-call charges do not need known token usage.
-    admin(env, "PUT", f"models/{route['model_id']}", {
+    admin(env, "PATCH", f"models/{route['model_id']}", {
         "billing": {"mode": "per_call", "amount": "0.02", "currency": "usd"},
     })
     call(env, key, route, "unknown")
@@ -363,20 +367,70 @@ def test_billing_validation_preserves_configuration_and_null_clears_it(usage_env
         }}},
     ]
     for billing in invalid:
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/{path}",
+        status, body = http_request("PATCH", f"{env['admin']}/api/v1/{path}",
                                     {"billing": billing}, env["auth"])
         assert status >= 400 or "error" in body, body
         assert admin(env, "GET", path)["billing"] == route["billing"]
-    admin(env, "PUT", path, {"display_name": "Updated without billing"})
+    admin(env, "PATCH", path, {"display_name": "Updated without billing"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    assert admin(env, "PUT", path, {"billing": None})["billing"] is None
+    assert admin(env, "PATCH", path, {"billing": None})["billing"] is None
     call(env, key, route, "after-clear")
     clear(env)
     wait_spent(env, key, "0.02")
     row = stats(env, "models")[0]
     money(row["cost"], "0.00006", 2)
     money(row["billing"], "0.02", 1)
+
+
+def test_connect_copy_commits_once_and_refresh_never_replays(usage_env):
+    env = usage_env
+    provider, route, _ = priced_route(env, "copy-atomic")
+    path = f"providers/{provider['id']}"
+    model = admin(env, "GET", f"{path}/model?model_id=gpt-4o-mini")
+    disabled = admin(env, "PATCH", f"{path}/model/selection", {
+        "model_id": "gpt-4o-mini", "revision": model["revision"], "policy": "force_disabled",
+    })
+    request_id = str(uuid4())
+    payload = {"request_id": request_id, "copy_targets": True, "input": {
+        "name": "atomic-copy",
+        "source": {"type": "custom", "vendor": "custom", "channel": "default",
+                   "protocol": "openai-compatible", "base_url": env["mock"]},
+        "credential": {"type": "api_key", "value": "local-copy-key"}, "vendor_options": {},
+    }}
+    status, body = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", payload, env["auth"])
+    assert status == 409 and body["code"] == "PROVIDER_MODEL_UNAVAILABLE", body
+    assert [row["id"] for row in admin(env, "GET", "providers")["items"]] == [provider["id"]]
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
+    admin(env, "PATCH", f"{path}/model/selection", {
+        "model_id": "gpt-4o-mini", "revision": disabled["revision"], "policy": "auto",
+    })
+    result = admin(env, "POST", f"{path}/connect-copy", payload)
+    assert result["published"] is True
+    copied = result["provider"]
+    assert admin(env, "GET", f"{path}/copies/{request_id}")["provider"]["id"] == copied["id"]
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 2
+    admin(env, "POST", "models", {
+        "model_id": "late-source", "purpose": "inference",
+        "targets": [{"backend_kind": "provider", "provider_id": provider["id"], "model": "gpt-4o-mini"}],
+    })
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/providers/actions/publish-bindings", headers=env["auth"])
+    assert status == 204
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    assert admin(env, "POST", f"{path}/connect-copy", payload)["provider"]["id"] == copied["id"]
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    unchecked = {**payload, "copy_targets": False, "request_id": str(uuid4()),
+                 "input": {**payload["input"], "name": "unchecked-copy"}}
+    saved = admin(env, "POST", f"{path}/connect-copy", unchecked)["provider"]
+    assert admin(env, "GET", f"{path}/copies/{unchecked['request_id']}")["provider"]["id"] == saved["id"]
+    assert len(admin(env, "GET", "models/late-source")["targets"]) == 1
+    conflict = {**unchecked, "input": {**unchecked["input"], "name": "another"}}
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", conflict, env["auth"])
+    assert status == 409
+    admin(env, "DELETE", f"providers/{saved['id']}")
+    status, _ = http_request("POST", f"{env['admin']}/api/v1/{path}/connect-copy", unchecked, env["auth"])
+    assert status == 404
+    assert all(row["id"] != saved["id"] for row in admin(env, "GET", "providers")["items"])
 
 
 def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
@@ -387,14 +441,17 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     plan = admin(env, "POST", f"providers/{provider['id']}/cost-plans", {
         "basis": "subscription", "period": "month", "price": {"amount": "2628000", "currency": "usd"},
     })
-    assert admin(env, "GET", f"providers/{provider['id']}/cost-plans") == [plan]
+    assert admin(env, "GET", f"providers/{provider['id']}/cost-plans") == {"items": [plan], "total": 1}
     current = admin(env, "GET", f"providers/{provider['id']}")
     assert current["cost_plan"] == plan
-    listed = next(row for row in admin(env, "GET", "providers") if row["id"] == provider["id"])
+    listed = next(row for row in admin(env, "GET", "providers")["items"] if row["id"] == provider["id"])
     assert listed["cost_plan"] == plan
-    copied = admin(env, "POST", f"providers/{provider['id']}/copy", {})
-    assert copied["cost_plan"] is None
-    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == []
+    copy_input = {"request_id": str(uuid4()), "copy_targets": True, "input": {
+        "name": "subscription-copy",
+        "source": {"type": "custom", "vendor": "custom", "channel": "default",
+                   "protocol": "openai-compatible", "base_url": env["mock"]},
+        "credential": {"type": "api_key", "value": "local-copy-key"}, "vendor_options": {},
+    }}
     before_series = time.time_ns() // 1_000_000
     quarter_hour = 900_000
     window = {
@@ -421,6 +478,17 @@ def test_subscription_history_stops_at_delete_and_copy_is_usage(usage_env):
     money(overview["subscription"]["usage_equivalent_cost"], "0.00003", 1)
     assert_subscription_multiple(overview["subscription"])
     money(stats(env, "models")[0]["cost"], "0.00003", 1)
+    copy_url = f"{env['admin']}/api/v1/providers/{provider['id']}/connect-copy"
+    status, _ = http_request("POST", copy_url, copy_input, {"Origin": env["admin"], "X-Stravia-CSRF": "1"})
+    assert status == 401
+    assert len(admin(env, "GET", f"models/{route['model_id']}")["targets"]) == 1
+    status, body = http_request("POST", copy_url, copy_input, env["auth"])
+    assert status == 200, body
+    copied = body["data"]["provider"]
+    assert admin(env, "GET", f"providers/{copied['id']}")["cost_plan"] is None
+    bound = admin(env, "GET", f"models/{route['model_id']}")
+    assert {target["provider_id"] for target in bound["targets"]} == {provider["id"], copied["id"]}
+    assert admin(env, "GET", f"providers/{copied['id']}/cost-plans") == {"items": [], "total": 0}
     admin(env, "DELETE", f"models/{route['model_id']}")
     before_delete = time.time_ns() // 1_000_000
     admin(env, "DELETE", f"providers/{provider['id']}")
@@ -548,7 +616,7 @@ def test_api_key_spend_available_tracks_limit_and_spend(usage_env):
     })
     assert admin(env, "GET", f"api-keys/{unlimited['id']}")["spend_available"] is None
     # 限额降到已用金额以下时可用余额钳到 0，不出现负余额。
-    admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
     assert admin(env, "GET", f"api-keys/{key['id']}")["spend_available"] == "0"
 
 
@@ -566,7 +634,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
               "time": clock, "timezone": "UTC"}
     monthly = {"type": "monthly", "day": 31, "time": clock, "timezone": "UTC"}
     for path, policy in [(key_path, weekly), (project_path, monthly)]:
-        configured = admin(env, "PUT", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
+        configured = admin(env, "PATCH", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
         assert configured["spend_available"] == "0" and configured["spend_reset_policy"] == policy
         assert configured["spend"]["reset_at"] is None
     param = "%s" if env["backend"] == "postgres" else "?"
@@ -575,7 +643,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     _run_sql(env, [expire_key])
     renewed = admin(env, "GET", key_path)
     assert renewed["spend_available"] == "0.02" and renewed["spend"]["reset_at"]
-    assert next(k for k in admin(env, "GET", "api-keys") if k["id"] == key["id"])["spend"] == renewed["spend"]
+    assert next(k for k in admin(env, "GET", "api-keys")["items"] if k["id"] == key["id"])["spend"] == renewed["spend"]
     status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "project-full"}])
     assert status == 429
     assert admin(env, "GET", project_path)["spend_available"] == "0"
@@ -585,7 +653,7 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert wait_spent(env, key, "0.02")["spend"]["reset_at"] == renewed["spend"]["reset_at"]
     assert admin(env, "GET", project_path)["spend"]["spent"] == "0.02"
     for path in [key_path, project_path]:
-        raised = admin(env, "PUT", path, {"spend_limit": "1"})
+        raised = admin(env, "PATCH", path, {"spend_limit": "1"})
         assert raised["spend_available"] == "0.98"
     _run_sql(env, [expire_project, expire_key])
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -595,9 +663,9 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
     assert admin(env, "GET", project_path)["spend"]["spent"] == "0.08"
     cleared = admin(env, "POST", f"{key_path}/spend/reset")
     assert cleared["spent"] == "0" and cleared["next_reset_at"] == current["spend"]["next_reset_at"]
-    fixed = admin(env, "PUT", project_path, {"spend_reset_policy": None})
+    fixed = admin(env, "PATCH", project_path, {"spend_reset_policy": None})
     assert fixed["spend_available"] == "0.92" and fixed["spend"]["next_reset_at"] is None
-    unlimited = admin(env, "PUT", key_path, {"spend_limit": None})
+    unlimited = admin(env, "PATCH", key_path, {"spend_limit": None})
     assert unlimited["spend_reset_policy"] is None and unlimited["spend_available"] is None
     money(stats(env, "api-keys")[0]["billing"], "0.12", 6)
 
@@ -667,12 +735,12 @@ def test_changed_prices_and_billing_do_not_reprice_past_attempts(usage_env):
                                       billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    detail = admin(env, "GET", f"providers/{provider['id']}/model?" + urlencode({"model": "gpt-4o-mini"}))
-    admin(env, "PUT", f"providers/{provider['id']}/model", {
+    detail = admin(env, "GET", f"providers/{provider['id']}/model?" + urlencode({"model_id": "gpt-4o-mini"}))
+    admin(env, "PATCH", f"providers/{provider['id']}/model", {
         "model_id": "gpt-4o-mini", "revision": detail["revision"],
         "changes": {"cost.input": {"amount": "10", "currency": "usd"}},
     })
-    admin(env, "PUT", f"models/{route['model_id']}", {
+    admin(env, "PATCH", f"models/{route['model_id']}", {
         "billing": {"mode": "per_call", "amount": "0.04", "currency": "usd"},
     })
     call(env, key, route, "changed-price")
@@ -712,7 +780,7 @@ def key_reader(env, key, route_ids=(), *, explicit=True):
         "model_id": "key-reader", "purpose": "inference",
         "targets": [{"backend_kind": "provider", "provider_id": pid, "model": "gpt-4o-mini"}],
     })
-    admin(env, "PUT", "projects/" + key["project_id"], {"model_ids": [*route_ids, parent["id"]]})
+    admin(env, "PATCH", "projects/" + key["project_id"], {"model_ids": [*route_ids, parent["id"]]})
 
     def read(path):
         extra = {} if not explicit else {"tools": [{"type": "function", "function": {
@@ -731,10 +799,12 @@ def test_injected_internal_model_uses_called_route_billing_and_root_key(usage_en
     env = usage_env
     _, route, key = priced_route(env, "injected-media-billing", input_modalities=("text", "image"),
                                 billing={"mode": "per_call", "amount": "0.03", "currency": "usd"})
+    understanding = admin(env, "GET", "media-understanding")
     admin(env, "PUT", "media-understanding/image", {
+        "revision": understanding["image"]["revision"],
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
     })
-    admin(env, "PUT", f"api-keys/{key['id']}", {
+    admin(env, "PATCH", f"api-keys/{key['id']}", {
         "transparent_injection_enabled": True,
     })
     auth = {"Authorization": f"Bearer {key['key']}"}
@@ -968,7 +1038,7 @@ def test_postgres_peer_currency_refresh_uses_snapshot_and_converted_limit(
 
             # Prove B consumed an epoch published after startup before changing
             # currency, removing the poller-initialization ordering race.
-            admin(env_a, "PUT", f"models/{route['model_id']}", {
+            admin(env_a, "PATCH", f"models/{route['model_id']}", {
                 "display_name": "peer-currency refreshed",
             })
 

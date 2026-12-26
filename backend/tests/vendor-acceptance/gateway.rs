@@ -435,6 +435,16 @@ async fn synthetic_oauth_provider_named(
     name: &str,
     expired: bool,
 ) -> anyhow::Result<stravia_core::db::models::Provider> {
+    synthetic_oauth_connection(gateway, vendor, name, expired, None).await
+}
+
+async fn synthetic_oauth_connection(
+    gateway: &Gateway,
+    vendor: &str,
+    name: &str,
+    expired: bool,
+    source: Option<&str>,
+) -> anyhow::Result<stravia_core::db::models::Provider> {
     let (channel, protocol, base_url) = match vendor {
         "antigravity" => (
             "oauth",
@@ -475,7 +485,12 @@ async fn synthetic_oauth_provider_named(
         refresh_token: Some("synthetic-refresh".into()),
         expires_at: Some("2099-01-01T00:00:00Z".into()),
         resource_url: Some(base_url.into()),
-        raw: json!({"project_id": "synthetic-project"}),
+        // 只有 Antigravity 的 OAuth 连接携带项目范围；其他驱动续期不会回传此字段。
+        raw: if vendor == "antigravity" {
+            json!({"project_id": "synthetic-project"})
+        } else {
+            json!({})
+        },
         ..Default::default()
     };
     let runtime = {
@@ -500,26 +515,39 @@ async fn synthetic_oauth_provider_named(
     );
     drop(operation);
     *runtime.publication.lock().await = Some(publication);
-    let provider = gateway
-        .admin()
-        .create_provider_with_oauth_session(
-            &session.session_id,
-            CreateProvider {
-                name: Some(name.to_owned()),
-                source: ProviderSourceInput::Custom {
-                    vendor: vendor.into(),
-                    channel: channel.into(),
-                    protocol: Some(protocol.into()),
-                    base_url: base_url.into(),
-                    models_source: None,
-                    static_models: None,
-                },
-                credential: ProviderCredentialInput::None,
-                vendor_options: Default::default(),
-                proxy_mode: "none".into(),
-            },
-        )
-        .await?;
+    let input = CreateProvider {
+        name: Some(name.to_owned()),
+        source: ProviderSourceInput::Custom {
+            vendor: vendor.into(),
+            channel: channel.into(),
+            protocol: Some(protocol.into()),
+            base_url: base_url.into(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::None,
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    };
+    let provider = if let Some(source) = source {
+        let (provider, published) = gateway
+            .admin()
+            .connect_provider_copy(
+                source,
+                uuid::Uuid::new_v4(),
+                true,
+                input,
+                Some(&session.session_id),
+            )
+            .await?;
+        assert!(published);
+        provider
+    } else {
+        gateway
+            .admin()
+            .create_provider_with_oauth_session(&session.session_id, input)
+            .await?
+    };
     if expired {
         let credential = gateway
             .storage

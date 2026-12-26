@@ -23,7 +23,7 @@ pub(super) fn parse_spend_limit(value: Option<&str>) -> anyhow::Result<Option<i6
     }
     let amount = value
         .parse::<rust_decimal::Decimal>()
-        .with_context(|| format!("invalid spend limit: {value}"))?;
+        .context("invalid spend limit")?;
     anyhow::ensure!(
         amount > rust_decimal::Decimal::ZERO,
         "spend limit must be positive"
@@ -200,6 +200,11 @@ mod tests {
     use super::*;
     use crate::storage::traits::NewProviderCostPlan;
 
+    #[test]
+    fn invalid_spend_limit_is_not_echoed() {
+        let err = parse_spend_limit(Some("private-input")).unwrap_err();
+        assert!(!format!("{err:#}").contains("private-input"));
+    }
     fn plan(
         basis: CostBasis,
         period: Option<SubscriptionPeriod>,

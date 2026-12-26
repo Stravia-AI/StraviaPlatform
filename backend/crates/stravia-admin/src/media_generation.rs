@@ -8,8 +8,7 @@ impl AdminService {
     pub async fn get_media_generation_config(
         &self,
     ) -> Result<MediaGenerationConfigView, GenerationError> {
-        let config = media_generation::config::load(&self.gw).await?;
-        media_generation::config::view(&self.gw, config).await
+        media_generation::config::admin_view(&self.gw).await
     }
 
     pub async fn update_media_generation_config(

@@ -113,7 +113,7 @@ impl ResponsesEncoder {
                 continue;
             }
             if item.role == Role::Tool {
-                let output_type = if crate::codec::namespace_tools::is_custom_tool_item(&item) {
+                let output_type = if item.is_custom_tool_output() {
                     "custom_tool_call_output"
                 } else {
                     "function_call_output"
@@ -179,9 +179,8 @@ impl ResponsesEncoder {
 
             if let Some(tool_calls) = item.tool_calls.take() {
                 let single_call = tool_calls.len() == 1;
-                let is_custom = crate::codec::namespace_tools::is_custom_tool_item(&item);
                 for tool_call in tool_calls {
-                    let mut call = if is_custom {
+                    let mut call = if tool_call.format.is_plain_text() {
                         let mut obj = serde_json::json!({
                             "type": "custom_tool_call",
                         });

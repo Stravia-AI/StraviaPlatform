@@ -1,7 +1,8 @@
 <script lang="ts">
 import { resolve } from '$app/paths'
 import { createQuery } from '@tanstack/svelte-query'
-import { admin } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions } from '#lib/admin-client.js'
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import { adminPath } from '#lib/admin-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import PageHeader from '#lib/components/page-header.svelte'
@@ -16,8 +17,13 @@ import { featureTemplates } from '#lib/feature-templates.js'
 import * as m from '#lib/paraglide/messages.js'
 import { isPlainObject } from '#lib/view-state-storage.js'
 
+const capabilities = createQuery(() => capabilitiesQueryOptions())
 const projects = createQuery(() => ({ queryKey: ['projects'], queryFn: admin.projects.list, staleTime: 0 }))
-const search = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
+const search = createQuery(() => ({
+  queryKey: ['web-search-config'],
+  queryFn: admin.webSearch.config.get,
+  staleTime: 0,
+}))
 const understanding = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,
@@ -29,7 +35,7 @@ const generation = createQuery(() => ({
 const settingKey = 'reversible_redaction_enabled'
 const protection = createQuery(() => ({
   queryKey: ['setting', settingKey],
-  queryFn: () => admin.settings.get(settingKey),
+  queryFn: ({ signal }) => admin.settings.get(settingKey, signal),
 }))
 
 function overridden(value: unknown): boolean {
@@ -40,6 +46,7 @@ const counts = $derived.by(() => {
   if (!projects.isSuccess || projects.isFetching) return
   const result = { search: 0, image: 0, audio: 0, generation: 0, speech: 0, protection: 0 }
   for (const { feature_overrides: features } of projects.data) {
+    if (!isPlainObject(features)) continue
     if (overridden(features.web_search)) result.search++
     if (isPlainObject(features.media_understanding)) {
       if (overridden(features.media_understanding.image)) result.image++
@@ -72,7 +79,7 @@ const defaults = $derived({
   },
   '/reversible-redaction': {
     query: protection,
-    rows: [[m.feature_defaults_status(), protection.data === 'true', counts?.protection]],
+    rows: [[m.feature_defaults_status(), protection.data?.setting.value === true, counts?.protection]],
   },
 } as const)
 </script>
@@ -122,4 +129,7 @@ const defaults = $derived({
       {/if}
     </SettingsSection>
   {/each}
+  <div class="empty:hidden">
+    <ExtensionSlot slot="feature-defaults:sections" capabilities={capabilities.data?.capabilities ?? []} />
+  </div>
 </RoutePage>

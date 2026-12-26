@@ -23,8 +23,18 @@ use stravia_web_access_contract::read_path::{HISTORY_ROOT, HistoryNode, HistoryP
 use crate::interaction_observation::{
     InteractionObservation, ObservationEvent, RecallInteraction, RecallScope,
 };
-use page::{ChunkMark, FileCursor, Offer, Page, Position, invalid_cursor, outside, stale_cursor};
+use page::{
+    ChunkMark, FileCursor, Offer, Page, PageError, Position, invalid_cursor, outside, stale_cursor,
+};
 use render::{Transcript, TranscriptState};
+
+/// 历史游标的编码字符上限，不包括路径与选择器前缀。
+pub const CURSOR_LIMIT: usize = 8192;
+/// CLI 的链接验签、位置校验均采用同一条不透露归属的提示。
+pub const CLI_INVALID_PAGE: &str = "The page link is no longer valid, so this page cannot be continued. Read the original path again, or run the search again; nothing is rerun automatically.";
+/// 生成下一页失败不同于传入了无效的链接。
+pub const CLI_PAGE_TOO_LONG: &str =
+    "The next page link exceeds its length limit, so paging cannot continue from this page.";
 
 const UNAVAILABLE: &str =
     "History entry unavailable: it does not exist, has expired, or was cleared.";
@@ -43,6 +53,61 @@ pub async fn read(
     path: HistoryPath,
     current_interaction: Option<&str>,
 ) -> Result<Value, PlatformToolError> {
+    read_page(
+        observation,
+        mappings,
+        retention,
+        principal,
+        project_id,
+        path,
+        Delivery::Plain(current_interaction),
+    )
+    .await
+}
+
+type Seal<'a> = dyn Fn(&str, &mut Vec<u8>) -> Result<(), PlatformToolError> + Sync + 'a;
+
+enum Delivery<'a> {
+    Plain(Option<&'a str>),
+    Cli(&'a Seal<'a>),
+}
+
+/// 为已核对正文权限和入站游标的 CLI 主体读取一页，项目只取自该主体。
+/// 仅在存在后页时将规范地址和序列化位置交给 `seal` 追加认证信息；失败不交付部分结果。
+pub async fn read_cli(
+    observation: &InteractionObservation,
+    mappings: &dyn MappingStore,
+    retention: &crate::history_retention::HistoryRetention,
+    principal: &Principal,
+    path: HistoryPath,
+    seal: impl Fn(&str, &mut Vec<u8>) -> Result<(), PlatformToolError> + Sync + Send,
+) -> Result<Value, PlatformToolError> {
+    let (_, project_id) = principal.cli_identity().ok_or_else(unavailable)?;
+    read_page(
+        observation,
+        mappings,
+        retention,
+        principal,
+        project_id,
+        path,
+        Delivery::Cli(&seal),
+    )
+    .await
+}
+
+async fn read_page(
+    observation: &InteractionObservation,
+    mappings: &dyn MappingStore,
+    retention: &crate::history_retention::HistoryRetention,
+    principal: &Principal,
+    project_id: &str,
+    path: HistoryPath,
+    delivery: Delivery<'_>,
+) -> Result<Value, PlatformToolError> {
+    let (current_interaction, seal) = match delivery {
+        Delivery::Plain(current) => (current, None),
+        Delivery::Cli(seal) => (None, Some(seal)),
+    };
     let secrets = KnownSecrets::load(mappings, principal)
         .await
         .map_err(mapping_error)?;
@@ -52,6 +117,7 @@ pub async fn read(
         mappings,
         secrets,
         retention_days: retention.days(),
+        seal,
         current_interaction,
         active_since: chrono::Utc::now()
             .timestamp_millis()
@@ -59,6 +125,7 @@ pub async fn read(
     }
     .read(project_id, &path)
     .await
+    .map_err(|error| error.into_tool_error(principal.cli_identity().is_some()))
 }
 
 fn mapping_error(error: RedactionError) -> PlatformToolError {
@@ -105,6 +172,7 @@ struct Recall<'a> {
     mappings: &'a dyn MappingStore,
     secrets: KnownSecrets,
     retention_days: u32,
+    seal: Option<&'a Seal<'a>>,
     /// 发起检索的 Interaction；来自准入时的内存归属，由执行上下文传入。
     current_interaction: Option<&'a str>,
     /// 最近活动时间严格大于它的 Interaction 才在回看窗口内，与到期清理互补。
@@ -141,7 +209,7 @@ impl Recall<'_> {
         Ok(&cache[source])
     }
 
-    async fn read(&self, project_id: &str, path: &HistoryPath) -> Result<Value, PlatformToolError> {
+    async fn read(&self, project_id: &str, path: &HistoryPath) -> Result<Value, PageError> {
         let scope = self.observation.recall(project_id, self.active_since);
         let address = path.node.address();
         let search_cursor = match &path.cursor {
@@ -192,7 +260,7 @@ impl Recall<'_> {
         address: &str,
         path: &HistoryPath,
         cursor: Option<SearchPageCursor>,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<Value, PageError> {
         use search_store::SearchScope;
         let search_scope = match &path.node {
             HistoryNode::Root => SearchScope::Root,
@@ -350,16 +418,20 @@ impl Recall<'_> {
         }
         let next = if results.has_more {
             let last = results.interactions.last().ok_or_else(invalid_cursor)?;
-            Some(page::encode(&SearchPageCursor {
-                v: 1,
-                kind: "search".to_owned(),
-                path: address.to_owned(),
-                query: question.to_owned(),
-                exclude: original_exclude,
-                score: last.score,
-                at: last.latest_hit_at,
-                id: last.id.clone(),
-            })?)
+            Some(page::encode(
+                address,
+                self.seal,
+                &SearchPageCursor {
+                    v: 1,
+                    kind: "search".to_owned(),
+                    path: address.to_owned(),
+                    query: question.to_owned(),
+                    exclude: original_exclude,
+                    score: last.score,
+                    at: last.latest_hit_at,
+                    id: last.id.clone(),
+                },
+            )?)
         } else {
             None
         };
@@ -384,7 +456,7 @@ impl Recall<'_> {
     fn directory_after(
         address: &str,
         path: &HistoryPath,
-    ) -> Result<Option<(i64, String)>, PlatformToolError> {
+    ) -> Result<Option<(i64, String)>, PageError> {
         let Some(encoded) = &path.cursor else {
             return Ok(None);
         };
@@ -396,16 +468,21 @@ impl Recall<'_> {
     }
 
     fn directory_next(
+        &self,
         address: &str,
         last: Option<(i64, &str)>,
-    ) -> Result<Option<String>, PlatformToolError> {
+    ) -> Result<Option<String>, PageError> {
         last.map(|(at, id)| {
-            page::encode(&DirectoryCursor {
-                v: 1,
-                path: address.to_owned(),
-                at,
-                id: id.to_owned(),
-            })
+            page::encode(
+                address,
+                self.seal,
+                &DirectoryCursor {
+                    v: 1,
+                    path: address.to_owned(),
+                    at,
+                    id: id.to_owned(),
+                },
+            )
         })
         .transpose()
     }
@@ -415,7 +492,7 @@ impl Recall<'_> {
         scope: RecallScope<'_>,
         address: &str,
         path: &HistoryPath,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<Value, PageError> {
         let after = Self::directory_after(address, path)?;
         let listing = scope
             .chains(after.as_ref(), CHAIN_PAGE)
@@ -437,7 +514,7 @@ impl Recall<'_> {
             content.push_str(&render::chain_line(chain, &preview, secrets));
             content.push('\n');
         }
-        let next = Self::directory_next(
+        let next = self.directory_next(
             address,
             listing
                 .chains
@@ -454,7 +531,7 @@ impl Recall<'_> {
         address: &str,
         path: &HistoryPath,
         root_id: &str,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<Value, PageError> {
         let after = Self::directory_after(address, path)?;
         let listing = scope
             .members(root_id, after.as_ref(), MEMBER_PAGE)
@@ -481,7 +558,7 @@ impl Recall<'_> {
             content.push('\n');
             previous = Some(&member.id);
         }
-        let next = Self::directory_next(
+        let next = self.directory_next(
             address,
             listing
                 .members
@@ -498,7 +575,7 @@ impl Recall<'_> {
         path: &HistoryPath,
         interaction: &RecallInteraction<'_>,
         index: u32,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<Value, PageError> {
         let tool = interaction
             .tool(index)
             .await
@@ -523,7 +600,7 @@ impl Recall<'_> {
             None => {
                 let position = Position::start(page::resolve(path.lines.as_deref(), Some(total))?);
                 if position.last_start() > total {
-                    return Err(outside());
+                    return Err(outside().into());
                 }
                 position
             }
@@ -544,12 +621,16 @@ impl Recall<'_> {
         let (content, ranges, next) = page.finish();
         let next = next
             .map(|position| {
-                page::encode(&FileCursor {
-                    v: 1,
-                    path: address.to_owned(),
-                    position,
-                    chunk: None,
-                })
+                page::encode(
+                    address,
+                    self.seal,
+                    &FileCursor {
+                        v: 1,
+                        path: address.to_owned(),
+                        position,
+                        chunk: None,
+                    },
+                )
             })
             .transpose()?;
         Ok(page::output(address, content, Some(ranges), next))
@@ -560,7 +641,7 @@ impl Recall<'_> {
         address: &str,
         path: &HistoryPath,
         interaction: &RecallInteraction<'_>,
-    ) -> Result<Value, PlatformToolError> {
+    ) -> Result<Value, PageError> {
         let additional = self.additional_secrets(interaction.principal()).await?;
         let secrets = additional.as_ref().unwrap_or(&self.secrets);
         let transcript = Transcript::new(interaction, secrets);
@@ -615,19 +696,23 @@ impl Recall<'_> {
             }
         }
         if last_line < check_through {
-            return Err(outside());
+            return Err(outside().into());
         }
         if last_line < resume_line {
             return Err(stale_cursor());
         }
         let (content, ranges, next) = page.finish();
         let next = match (next, stopped_in) {
-            (Some(position), Some(chunk)) => Some(page::encode(&FileCursor {
-                v: 1,
-                path: address.to_owned(),
-                position,
-                chunk: Some(chunk),
-            })?),
+            (Some(position), Some(chunk)) => Some(page::encode(
+                address,
+                self.seal,
+                &FileCursor {
+                    v: 1,
+                    path: address.to_owned(),
+                    position,
+                    chunk: Some(chunk),
+                },
+            )?),
             _ => None,
         };
         Ok(page::output(address, content, Some(ranges), next))
@@ -638,7 +723,7 @@ impl Recall<'_> {
         &self,
         transcript: Transcript<'w>,
         interaction: &'w RecallInteraction<'w>,
-    ) -> Result<u64, PlatformToolError> {
+    ) -> Result<u64, PageError> {
         let mut walker = self
             .walker(transcript, interaction, &ChunkMark::header())
             .await?;
@@ -655,7 +740,7 @@ impl Recall<'_> {
         transcript: Transcript<'w>,
         interaction: &'w RecallInteraction<'w>,
         mark: &ChunkMark,
-    ) -> Result<Walker<'w>, PlatformToolError> {
+    ) -> Result<Walker<'w>, PageError> {
         let Some(event) = mark.event else {
             return Ok(Walker {
                 interaction,
@@ -709,7 +794,7 @@ struct Walker<'w> {
 }
 
 impl Walker<'_> {
-    async fn next(&mut self) -> Result<Option<Chunk>, PlatformToolError> {
+    async fn next(&mut self) -> Result<Option<Chunk>, PageError> {
         if self.header_pending {
             self.header_pending = false;
             return Ok(Some(self.chunk(None, self.transcript.header())));

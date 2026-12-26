@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use stravia_admin::GatewayAdminExt;
 
-use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
 use stravia_admin::identity::AdminAuth;
@@ -13,10 +12,7 @@ use stravia_core::db::models::{CreateApiKey, CreateRoute, CreateTarget, RoutePur
 use stravia_core::pricing::BillingConfig;
 use stravia_core::{Gateway, GatewayBuilder, WorkerControlPlaneConfig};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
-use stravia_worker::{
-    CreateWorker, UpdateWorker, UpdateWorkerModelOperations, WorkerAdmissionPolicy,
-    WorkerAdmissionRejection, WorkerAdmissionRequest,
-};
+use stravia_worker::{CreateWorker, UpdateWorker, UpdateWorkerModelOperations};
 use stravia_worker_contract::{
     AudioFormat, CapabilitySlot, DeploymentMode, HardwareSnapshot, Hello, ModelCapabilityMetadata,
     ModelInstallState, ModelPurposeKind, NodePolicy, NodeSnapshot, OpenStreamAck,
@@ -34,6 +30,9 @@ use tungstenite_deflate::Message as WsMessage;
 use tungstenite_deflate::client::IntoClientRequest;
 
 use crate::{AdminEntryPolicy, AdminMode, HttpAppConfig, build_http_app, start_http_server};
+
+#[path = "text_upgrade.rs"]
+mod text_upgrade;
 
 /// Minimal valid WAV header + PCM payload (passes `stravia_media::audio::bytes_match_mime("audio/wav", ...)`).
 fn valid_wav_bytes() -> Vec<u8> {
@@ -65,24 +64,6 @@ fn valid_mp3_bytes() -> Vec<u8> {
     out
 }
 
-/// Test-only admission policy allowing multiple mock workers online concurrently for failover tests.
-#[derive(Debug, Default)]
-struct MultiWorkerTestAdmissionPolicy;
-
-#[async_trait]
-impl WorkerAdmissionPolicy for MultiWorkerTestAdmissionPolicy {
-    fn max_online_workers(&self) -> Option<usize> {
-        Some(8)
-    }
-
-    async fn evaluate_connect(
-        &self,
-        _req: &WorkerAdmissionRequest,
-    ) -> Result<(), WorkerAdmissionRejection> {
-        Ok(())
-    }
-}
-
 async fn start_test_server(
     _use_sqlite: bool,
 ) -> anyhow::Result<(Gateway, crate::RunningHttpServer, tempfile::TempDir)> {
@@ -94,15 +75,21 @@ async fn start_server_with_tool_wait(
 ) -> anyhow::Result<(Gateway, crate::RunningHttpServer, tempfile::TempDir)> {
     stravia_core::test_support::enable_shared_test_cache();
     let tmp = tempfile::tempdir()?;
-    let gateway = GatewayBuilder::new(GatewayConfig {
+    let (gateway, server) = start_in(GatewayConfig {
         data_dir: tmp.path().to_path_buf(),
         test_tool_wait_elapsed,
         ..Default::default()
     })
-    .worker_control_plane_config(WorkerControlPlaneConfig::default())
-    .worker_admission_policy(Arc::new(MultiWorkerTestAdmissionPolicy))
-    .build()
     .await?;
+    Ok((gateway, server, tmp))
+}
+
+async fn start_in(config: GatewayConfig) -> anyhow::Result<(Gateway, crate::RunningHttpServer)> {
+    let gateway = GatewayBuilder::new(config)
+        .worker_control_plane_config(WorkerControlPlaneConfig::default())
+        .worker_admission_policy(Arc::new(crate::tests::MultiWorkerTestAdmissionPolicy))
+        .build()
+        .await?;
     let admin_auth = AdminAuth::new(gateway.storage.clone());
     let admin_entry = AdminEntryPolicy::new(&["https://strict-admin.example.com".to_owned()], &[])?;
     let router = build_http_app(
@@ -118,7 +105,7 @@ async fn start_server_with_tool_wait(
         },
     );
     let server = start_http_server("127.0.0.1:0", router).await?;
-    Ok((gateway, server, tmp))
+    Ok((gateway, server))
 }
 
 async fn create_active_worker(gateway: &Gateway, name: &str) -> anyhow::Result<(String, String)> {
@@ -605,6 +592,7 @@ async fn streaming_audio_pcm_mp3_and_sse_bypass_compression_layer_and_stream_inc
     }
     assert_eq!(decoded_pcm, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(saw_done);
+    assert_eq!(gateway.instance_window_status().await?.total, 3);
 
     worker_task.await?;
     server.shutdown().await?;
@@ -1553,7 +1541,7 @@ async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyh
             Request::put("/api/v1/media-generation/config")
                 .header("content-type", "application/json")
                 .body(Body::from(
-                    json!({
+                    json!({"revision":get_json["data"]["revision"],
                         "image": {"enabled": false},
                         "speech": {"enabled": true}
                     })
@@ -1578,7 +1566,7 @@ async fn media_generation_config_http_roundtrip_and_dynamic_candidates() -> anyh
         .clone()
         .oneshot(Request::delete("/api/v1/models/tts-admin-route").body(Body::empty())?)
         .await?;
-    assert_eq!(delete_ok.status(), StatusCode::OK);
+    assert_eq!(delete_ok.status(), StatusCode::NO_CONTENT);
     let get_resp = app
         .oneshot(Request::get("/api/v1/media-generation/config").body(Body::empty())?)
         .await?;

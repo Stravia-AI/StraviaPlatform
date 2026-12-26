@@ -649,6 +649,8 @@ mod tests {
             output: Default::default(),
             failed_request: false,
             client_output_delivered: true,
+            tool_call_count: 0,
+            thinking_count: 0,
             usage: Default::default(),
             debug_status: "none".into(),
             observation_gap: false,

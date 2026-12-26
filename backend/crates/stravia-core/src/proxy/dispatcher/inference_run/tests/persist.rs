@@ -542,6 +542,7 @@ async fn delivered_tool_resumes_before_source_generation_commit(websocket: bool)
                 id: "commit-window-tool".into(),
                 name: "inspect".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("commit-window-tool", serde_json::json!("tool result")),
         ],

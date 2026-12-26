@@ -13,6 +13,7 @@ pub fn omp_catalog(
 ) -> JsonValue {
     let models = models
         .iter()
+        .filter(|model| !super::excluded_from_client_config(model))
         .map(|model| {
             let levels = model
                 .supported_thinking_levels
@@ -46,6 +47,11 @@ pub fn omp_catalog(
                     thinking["defaultLevel"] = json!(default);
                 }
                 value.insert("thinking".to_owned(), thinking);
+            }
+            value.insert("maxTokens".into(), json!(model.output_limit()));
+            // 兼容窗内保留旧目录格式及静态 models.yml 迁移比对，新插件读取 /v1/models。
+            if let Some(output) = model.effective_max_output_tokens() {
+                value.insert("maxOutputTokens".into(), json!(output));
             }
             insert_optional_context(&mut value, model, "contextWindow");
             JsonValue::Object(value)

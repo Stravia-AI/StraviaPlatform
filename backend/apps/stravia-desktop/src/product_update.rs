@@ -262,7 +262,7 @@ pub async fn download_product_update(
     };
 
     #[cfg(not(feature = "desktop-e2e"))]
-    let result = download_verified_update(&app, &gateway, &version, &available.manifest_url)
+    let result = download_verified_update(&app, &gateway, &version, status.channel, &available)
         .await
         .map(|(update, bytes, downloaded_bytes, total_bytes)| {
             (
@@ -309,9 +309,10 @@ async fn download_verified_update(
     app: &AppHandle,
     gateway: &Gateway,
     version: &str,
-    manifest_url: &str,
+    channel: UpdateChannel,
+    available: &stravia_admin::updates::AvailableUpdate,
 ) -> Result<(Update, Vec<u8>, u64, Option<u64>), String> {
-    let endpoint = url::Url::parse(manifest_url).map_err(|error| error.to_string())?;
+    let endpoint = url::Url::parse(&available.manifest_url).map_err(|error| error.to_string())?;
     if endpoint.scheme() != "https" {
         return Err("Updater manifests must use HTTPS".to_string());
     }
@@ -335,18 +336,40 @@ async fn download_verified_update(
     }
     let settings = gateway.storage.settings();
     let proxy = updater_proxy_settings(settings).await?;
-    builder = builder.configure_client(
-        proxy
-            .reqwest_client_config()
-            .map_err(|error| error.to_string())?,
+    let configure = proxy
+        .reqwest_client_config()
+        .map_err(|error| error.to_string())?;
+    let channel_feed = matches!(
+        gateway.config.product_update_feed,
+        stravia_core::config::ProductUpdateFeedConfig::ChannelLatest { .. }
     );
+    builder = builder.configure_client(move |client| {
+        let client = configure(client);
+        if channel_feed {
+            client.redirect(reqwest::redirect::Policy::none())
+        } else {
+            client
+        }
+    });
 
+    if let Some(current) = gateway.config.product_version.clone() {
+        builder = builder
+            .version_comparator(move |_, release| release.version.cmp_precedence(&current).is_gt());
+    }
     let updater = builder.build().map_err(|error| error.to_string())?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "The selected updater manifest has no newer version".to_string())?;
+    let update = if channel_feed {
+        let manifest = gateway
+            .admin()
+            .verified_product_update_manifest(channel, available)
+            .await
+            .map_err(|error| error.to_string())?;
+        // restore_update 不重新发起请求，并要求安装包签名绑定版本。
+        updater.restore_update(manifest)
+    } else {
+        updater.check().await
+    }
+    .map_err(|error| error.to_string())?
+    .ok_or_else(|| "The selected updater manifest has no newer version".to_string())?;
     if update.version != version {
         return Err(format!(
             "Updater manifest returned version {}, expected {version}",
@@ -711,7 +734,11 @@ mod tests {
 
         let temp = tempfile::tempdir().expect("temporary diagnostics");
         let launch = || {
-            let diagnostics = StartupDiagnostics::initialize(Some(temp.path().into())).diagnostics;
+            let diagnostics = StartupDiagnostics::initialize(
+                &crate::DesktopHostConfig::community_default(),
+                Some(temp.path().into()),
+            )
+            .diagnostics;
             Arc::new(StartupController::new_with_previous_failure(
                 diagnostics,
                 false,

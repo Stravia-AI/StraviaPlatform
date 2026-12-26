@@ -19,6 +19,17 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.fixture
+def enforce_instance_window(monkeypatch):
+    """在 usage_env 启动服务及其重启进程前显式启用实例限流。"""
+    monkeypatch.setenv("STRAVIA_INSTANCE_WINDOW_MODE", "enforce")
+
+
+@pytest.fixture
+def count_only_instance_window(monkeypatch):
+    monkeypatch.setenv("STRAVIA_INSTANCE_WINDOW_MODE", "count-only")
+
+
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))

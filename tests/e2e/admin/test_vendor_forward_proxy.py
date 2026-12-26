@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import WebSession, create_scoped_project, http_request
 from tests.e2e.storage.test_vendor_plugins import _create_connection, _install_plugin
 
@@ -210,13 +211,11 @@ def test_vendor_transport_through_forward_proxy(
     settings = f"{admin_env['admin']}/api/v1/settings/outbound_proxy"
     status, body = http_request("GET", settings, headers=admin_env["auth"])
     assert status == 200, body
-    original = body["data"] or json.dumps({"proxies": []})
+    original = body["data"]["setting"]["value"]
     with _origin() as (origin, received), _forward_proxy(proxy_scheme, urlsplit(origin).port) as (proxy, forwarded, errors):
         provider_id: str | None = None
         try:
-            status, body = http_request("PUT", settings, headers=admin_env["auth"], payload={
-                "value": json.dumps({"proxies": [{"id": "e2e-forward", "name": "E2E Forward", "url": proxy}]}),
-            })
+            status, body = save_setting(settings, {"proxies": [{"id": "e2e-forward", "name": "E2E Forward", "url": proxy}]}, admin_env["auth"])
             assert status == 200 and not body.get("error"), body
             model = f"proxy-forward-{proxy_scheme}-{transport}"
             connection = _create_connection(
@@ -227,7 +226,7 @@ def test_vendor_transport_through_forward_proxy(
             options = {"mode": "base"}
             if transport == "websocket":
                 options = {"mode": "websocket", "auxUrl": origin.replace("http://", "ws://", 1) + "/socket"}
-            status, body = manual_session.request("PUT", f"/api/v1/providers/{provider_id}", {
+            status, body = manual_session.request("PATCH", f"/api/v1/providers/{provider_id}", {
                 "proxy_mode": "e2e-forward", "vendor_options": options,
             })
             assert status == 200, body
@@ -252,6 +251,6 @@ def test_vendor_transport_through_forward_proxy(
                 assert forwarded[0] == {"method": request["method"], "target": origin + request["path"]}
         finally:
             if provider_id:
-                manual_session.request("PUT", f"/api/v1/providers/{provider_id}", {"proxy_mode": "none"})
-            status, body = http_request("PUT", settings, headers=admin_env["auth"], payload={"value": original})
+                manual_session.request("PATCH", f"/api/v1/providers/{provider_id}", {"proxy_mode": "none"})
+            status, body = save_setting(settings, original, admin_env["auth"])
             assert status == 200 and not body.get("error"), body

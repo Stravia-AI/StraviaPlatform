@@ -89,6 +89,13 @@ pub trait ProviderStore: Send + Sync {
     async fn get(&self, id: &str) -> anyhow::Result<Option<Provider>>;
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider>;
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider>;
+    /// 仅在连接代际仍匹配时，原子替换凭据、切换认证模式并恢复凭据健康状态。
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider>;
     /// 原子移除连接、关联目标及由此失去所有启用目标的路由。调用方须先校验平台能力引用；存储失败返回错误。
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
@@ -165,6 +172,25 @@ pub trait ProviderStore: Send + Sync {
         model_id: Option<&str>,
         observed_through_micros: i64,
     ) -> anyhow::Result<()>;
+    /// 提交一次性权益之前，在单个存储快照中同时检查启用状态和凭据代际。
+    async fn allowance_credentials_current(
+        &self,
+        _provider_id: &str,
+        _expected: ProviderCredentialVersion,
+        _connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("consistent allowance credential check is unsupported")
+    }
+    /// 自动恢复须与读取时的凭据代际一致；不支持条件写的后端不得退化为手动清除。
+    async fn resume_model_allowance_suspensions(
+        &self,
+        _provider_id: &str,
+        _expected: ProviderCredentialVersion,
+        _connection_id: Option<&str>,
+        _observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("conditional model allowance recovery is unsupported")
+    }
     async fn allowance_suspended_provider_ids(&self) -> anyhow::Result<HashSet<String>>;
     /// ADR-0111 条件写：按 `providers.revision`、OAuth `connection_id` 与
     /// `started_at_micros > cleared_at_micros` 持久化账号挂起。
@@ -273,10 +299,11 @@ pub(crate) async fn verify_appeal_hold_storage_contract(
 #[cfg(test)]
 pub(crate) async fn verify_model_allowance_suspension_storage_contract(
     providers: &dyn ProviderStore,
-    models: &dyn ProviderModelStore,
+    storage: &dyn Storage,
     provider_id: &str,
     other_provider_id: &str,
 ) -> anyhow::Result<()> {
+    let models = storage.provider_models();
     use crate::provider_models::{
         ProviderModelMetadata, ProviderModelPresence, ProviderModelSourceKind, SnapshotState,
     };
@@ -330,9 +357,21 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .await
             .is_err()
     );
-    providers
-        .clear_model_allowance_suspensions(provider_id, None, 20)
-        .await?;
+    let provider = providers.get(provider_id).await?.unwrap();
+    let version = ProviderCredentialVersion {
+        provider_revision: provider.revision,
+        oauth_status_version: None,
+    };
+    assert!(
+        providers
+            .allowance_credentials_current(provider_id, version, None)
+            .await?
+    );
+    assert!(
+        providers
+            .resume_model_allowance_suspensions(provider_id, version, None, 20)
+            .await?
+    );
     let states = providers.model_allowance_suspensions().await?;
     assert_eq!(
         states[provider_id]["a"],
@@ -372,6 +411,65 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .await?
             .contains(provider_id)
     );
+    let bound = providers
+        .bind_oauth(
+            provider_id,
+            provider.revision,
+            UpsertOAuthCredential {
+                driver_key: "fixture".into(),
+                scheme: "oauth".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let oauth = storage.oauth_credentials().get(provider_id).await?.unwrap();
+    let current = ProviderCredentialVersion {
+        provider_revision: bound.revision,
+        oauth_status_version: Some(oauth.status_version),
+    };
+    let connection = Some(oauth.connection_id.as_str());
+    for (expected, id) in [
+        (version, None),
+        (current, Some("other-connection")),
+        (
+            ProviderCredentialVersion {
+                provider_revision: bound.revision - 1,
+                ..current
+            },
+            connection,
+        ),
+        (
+            ProviderCredentialVersion {
+                oauth_status_version: Some(oauth.status_version + 1),
+                ..current
+            },
+            connection,
+        ),
+    ] {
+        assert!(
+            !providers
+                .allowance_credentials_current(provider_id, expected, id)
+                .await?
+        );
+        assert!(
+            !providers
+                .resume_model_allowance_suspensions(provider_id, expected, id, 40)
+                .await?
+        );
+    }
+    assert!(
+        providers
+            .allowance_credentials_current(provider_id, current, connection)
+            .await?
+    );
+    assert!(
+        providers
+            .resume_model_allowance_suspensions(provider_id, current, connection, 40)
+            .await?
+    );
+    providers
+        .record_model_allowance_suspension(provider_id, "a", 50, until_ms)
+        .await?;
     assert!(models.delete_manual(provider_id, "a").await?);
     assert!(
         !providers
@@ -385,6 +483,52 @@ pub(crate) async fn verify_model_allowance_suspension_storage_contract(
             .model_allowance_suspensions()
             .await?
             .contains_key(other_provider_id)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_oauth_binding_generation(
+    providers: &dyn ProviderStore,
+    oauth: &dyn OAuthCredentialStore,
+    id: &str,
+) -> anyhow::Result<()> {
+    let before = providers.get(id).await?.unwrap();
+    let credential = |token: &str| UpsertOAuthCredential {
+        driver_key: "fixture".into(),
+        scheme: "oauth".into(),
+        access_token: token.into(),
+        ..Default::default()
+    };
+    let current = providers
+        .update(
+            id,
+            UpdateProvider {
+                name: Some("changed".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(
+        providers
+            .bind_oauth(id, before.revision, credential("stale"))
+            .await
+            .is_err()
+    );
+    assert!(oauth.get(id).await?.is_none());
+    let (a, b) = tokio::join!(
+        providers.bind_oauth(id, current.revision, credential("first")),
+        providers.bind_oauth(id, current.revision, credential("second"))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let saved = providers.get(id).await?.unwrap();
+    assert_eq!(saved.name, "changed");
+    assert_eq!(saved.auth_mode, "oauth");
+    assert!(saved.api_key.is_empty());
+    assert_eq!(saved.revision, current.revision + 1);
+    assert_eq!(
+        oauth.get(id).await?.unwrap().access_token,
+        if a.is_ok() { "first" } else { "second" }
     );
     Ok(())
 }
@@ -699,14 +843,28 @@ pub struct WebAccessRuntimeConfig {
     pub api_key_permissions: WebAccessApiKeyPermissions,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WebProviderConflict {
+    #[error("WEB_PROVIDER_NAME_CONFLICT")]
+    Name,
+    #[error("WEB_PROVIDER_SINGLETON_CONFLICT")]
+    Singleton,
+}
+
 #[async_trait]
 pub trait WebProviderStore: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<WebProvider>>;
     async fn get(&self, id: &str) -> anyhow::Result<Option<WebProvider>>;
-    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider>;
+    async fn create(&self, input: CreateWebProvider) -> anyhow::Result<WebProvider> {
+        self.create_with_policy(input, false).await
+    }
+    async fn create_with_policy(
+        &self,
+        input: CreateWebProvider,
+        singleton: bool,
+    ) -> anyhow::Result<WebProvider>;
     async fn update(&self, id: &str, input: UpdateWebProvider) -> anyhow::Result<WebProvider>;
     async fn delete(&self, id: &str) -> anyhow::Result<()>;
-    async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool>;
     async fn record_test_result(
         &self,
         provider_id: &str,
@@ -724,15 +882,81 @@ pub(crate) fn validate_web_access_provider_lists(
     providers: &[WebProvider],
     settings: &WebAccessSettings,
 ) -> anyhow::Result<()> {
+    let known: HashSet<_> = providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect();
     for id in settings
         .search_provider_ids
         .iter()
         .chain(&settings.fetch_provider_ids)
     {
-        if !providers.iter().any(|provider| provider.id == *id) {
+        if !known.contains(id.as_str()) {
             anyhow::bail!("Web Provider not found: {id}");
         }
     }
+    Ok(())
+}
+
+/// COMMIT 已发起；不能把缺失的响应当成回滚。
+#[derive(Debug, thiserror::Error)]
+#[error("binding commit outcome unknown")]
+pub struct BindingCommitUnknown;
+
+/// 复制只追加新目标，不能用校验时读取的旧快照替换其他实例刚写入的目标。
+#[derive(Default)]
+pub struct BindingChanges {
+    pub model_changes: Vec<ModelChangeRecord>,
+    pub models: Vec<NewProviderModelRecord>,
+    pub connection: Option<(Provider, Option<UpsertOAuthCredential>)>,
+    pub append_to: Option<String>,
+    pub publication: Option<crate::plugin::VendorPublicationFence>,
+}
+
+pub(super) fn append_targets(
+    route: &mut PutRoute,
+    current: &RouteConfig,
+    destination: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        route.id.as_ref() == Some(&current.id) && route.purpose == current.purpose,
+        "Route changed during copy"
+    );
+    let targets = route
+        .targets
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("missing copied targets"))?;
+    let mut additions = Vec::new();
+    for target in targets.drain(..) {
+        let dest = target.resolve_destination()?;
+        if !current
+            .targets
+            .iter()
+            .any(|saved| saved.destination == dest)
+        {
+            anyhow::ensure!(
+                target.provider_id == destination,
+                "Route changed during copy"
+            );
+            additions.push(target);
+        }
+    }
+    targets.extend(current.targets.iter().map(|saved| {
+        let mut target = crate::db::models::CreateTarget::from_target_config(saved);
+        if current.purpose != Some(crate::db::models::RoutePurpose::Inference) {
+            target.thinking_level_map.clear();
+        }
+        target
+    }));
+    targets.extend(additions);
+    route.display_name.clone_from(&current.display_name);
+    route.selection_strategy.clone_from(&current.balance);
+    route.is_enabled = current.is_enabled;
+    route.default_thinking_level = current
+        .default_thinking_level
+        .as_deref()
+        .and_then(|value| stravia_runtime_contract::thinking::ThinkingLevel::from_wire(value).ok());
+    route.billing = None;
     Ok(())
 }
 
@@ -741,11 +965,15 @@ pub trait RouteStore: Send + Sync {
     async fn list(&self) -> anyhow::Result<Vec<RouteConfig>>;
     async fn list_active(&self) -> anyhow::Result<Vec<RouteConfig>>;
     async fn get(&self, route_id: &str) -> anyhow::Result<Option<RouteConfig>>;
-    /// `targets: None` changes only Route fields; Target rows must not be read or rewritten.
-    /// `Some` atomically replaces the set while retaining IDs for matching destinations.
+    /// 按内部 `models.id` 读取首次绑定时冻结的空间；从未绑定文本模型或路由已删除时返回 None。
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>>;
+    /// `targets: None` 不重写目标；`Some` 原子替换目标集并保留相同目的地的 ID。
+    /// 文本路由在保存事务中核验完整目标集（含禁用目标），不允许覆盖已冻结的空间。
+    /// 原用途、目标不变的停用操作不要求修复已漂移的副本，重新启用时仍须校验。
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig>;
-    /// 按顺序原子写入一组已准备的路由，目标替换语义与 put 相同；任一写入失败则全部回滚。
-    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()>;
+    /// 在同一事务内新增所需清单项并按顺序写入路由。目标替换语义与 put 相同，冲突时全部回滚。
+    async fn put_batch(&self, routes: Vec<PutRoute>, changes: BindingChanges)
+    -> anyhow::Result<()>;
     async fn delete(&self, route_id: &str) -> anyhow::Result<()>;
 }
 
@@ -755,6 +983,28 @@ pub trait ProviderModelStore: Send + Sync {
         &self,
         provider_id: &str,
     ) -> anyhow::Result<Vec<ProviderModelRecord>>;
+    /// 路由投影只读规格，不加载价格规则。持久化后端批量选取精确命中行，
+    /// 仅未命中的 Provider 需要完整清单供 ModelIndex 判断别名唯一性。
+    async fn route_model_specs(
+        &self,
+        targets: &HashSet<(String, String)>,
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
+        let mut records = Vec::new();
+        for provider in targets
+            .iter()
+            .map(|(provider, _)| provider)
+            .collect::<HashSet<_>>()
+        {
+            records.extend(self.list_for_provider(provider).await?);
+        }
+        crate::provider_models::ModelIndex::project_rows(
+            targets,
+            records,
+            |row| (&row.provider_id, &row.model_id),
+            Ok,
+        )
+    }
+
     /// 每个 Provider 的 Provider Model 总数、可用数与可用模型声明的路由用途；没有清单的 Provider 不在结果中。
     /// 可用性与用途判定分别与 [`ProviderModelRecord::effective_available`] 和
     /// [`crate::provider_models::ProviderModelMetadata::supports_route_purpose`] 同源。
@@ -770,12 +1020,11 @@ pub trait ProviderModelStore: Send + Sync {
         provider_id: &str,
         model_id: &str,
     ) -> anyhow::Result<Option<ProviderModelRecord>>;
-    /// 按精确 model_id 查找；未命中时回退到“`/` 最右段 + 忽略大小写”的宽松匹配。
+    /// 优先精确 model_id；别名必须唯一，两个带命名空间的 ID 只允许大小写差异。
     ///
     /// `/v1/models` 同步的清单 ID 可能带命名空间前缀或大小写差异
     /// （`zhipuai/glm-4.6` vs `glm-4.6`、`GLM-4.6`），而路由 Target 的 model
-    /// 保留用户输入，读取侧用宽松匹配提高命中率。多个清单 ID 归一到同一
-    /// 匹配键时视为歧义并返回 None，保持错误可见；写入路径仍走 `get` 保证身份精确。
+    /// 保留用户输入。限定名先按完整名称忽略大小写匹配，再尝试全局唯一的短名。
     async fn find(
         &self,
         provider_id: &str,
@@ -785,19 +1034,34 @@ pub trait ProviderModelStore: Send + Sync {
             return Ok(Some(record));
         }
         let needle = model_id_match_key(model_id);
+        if model_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let records = self.list_for_provider(provider_id).await?;
+        if model_id.contains('/') {
+            let mut qualified = records
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.model_id.eq_ignore_ascii_case(model_id.trim()));
+            if let Some((index, _)) = qualified.next() {
+                if qualified.next().is_some() {
+                    return Ok(None);
+                }
+                return Ok(records.into_iter().nth(index));
+            }
+        }
         if needle.is_empty() {
             return Ok(None);
         }
-        let mut matches = self
-            .list_for_provider(provider_id)
-            .await?
+        let mut matches = records
             .into_iter()
             .filter(|record| model_id_match_key(&record.model_id) == needle);
         let matched = matches.next();
         if matches.next().is_some() {
             return Ok(None);
         }
-        Ok(matched)
+        Ok(matched
+            .filter(|row| crate::provider_models::model_alias_allowed(model_id, &row.model_id)))
     }
     async fn apply_reconciliation(
         &self,
@@ -931,6 +1195,7 @@ pub trait MoneyStore: Send + Sync {
         &self,
         symbol: &str,
         usd_rate: Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency>;
     async fn provider_cost_plans(&self, provider_id: &str)
     -> anyhow::Result<Vec<ProviderCostPlan>>;
@@ -967,6 +1232,7 @@ pub trait MoneyStore: Send + Sync {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend>;
     /// Resets the cumulative columns only; details and stats stay untouched.
     async fn reset_api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend>;
@@ -990,6 +1256,7 @@ impl MoneyStore for UnsupportedMoneyStore {
         &self,
         _symbol: &str,
         _usd_rate: Decimal,
+        _expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
@@ -1021,6 +1288,7 @@ impl MoneyStore for UnsupportedMoneyStore {
         &self,
         _user_id: &str,
         _change: UserSpendChange,
+        _expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
         anyhow::bail!("selected storage backend does not support money configuration")
     }
@@ -1067,7 +1335,12 @@ pub trait ApiKeyStore: Send + Sync {
     /// 读取稳定管理用户 ID 的跨项目入口上限；未配置返回 None，存储错误向上传播。
     async fn user_rpm_limit(&self, user_id: &str) -> anyhow::Result<Option<i32>>;
     /// 设置已授权用户的正整数入口上限，None 恢复不限；失败不发布新配置。
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()>;
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()>;
     /// Return matching keys and their pre-pagination count. An absent limit lists every match.
     async fn query_keys(
         &self,
@@ -1310,6 +1583,11 @@ pub struct PromptAdmission {
     pub controls_digest: String,
 }
 
+/// 父准入已被清理。由插入准入的同一事务确认，事务随之整体回滚，调用方可以换一个父节点重来。
+#[derive(Debug, thiserror::Error)]
+#[error("admission parent not found")]
+pub(crate) struct AdmissionParentMissing;
+
 #[async_trait]
 pub trait PromptAdmissionStore: Send + Sync {
     fn memory_history_lock(&self) -> Option<Arc<tokio::sync::RwLock<()>>> {
@@ -1342,6 +1620,13 @@ pub trait PromptAdmissionStore: Send + Sync {
     async fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<u64>;
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
     async fn clear(&self) -> anyhow::Result<u64>;
+    /// 仅供内存原子状态与准入联合清理使用；调用方已持有同一把历史写锁，不能重入。
+    async fn clear_memory_locked(
+        &self,
+        _history: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<u64> {
+        anyhow::bail!("memory admission history lock unavailable")
+    }
 }
 
 #[async_trait]
@@ -1453,6 +1738,102 @@ pub(crate) async fn verify_worker_storage_contract(
         .expect("worker exists");
     assert_eq!(updated.name, "GPU Worker Alpha");
     assert_eq!(updated.notes, "rack-2");
+
+    // 清除代理与不涉及代理的策略更新无论以何种顺序取得锁，均不能复活旧代理或回滚策略。
+    let with_policy = |proxy_override, limit| UpdateWorker {
+        node_policy: Some(NodePolicy {
+            proxy_override,
+            max_concurrent_tasks: Some(limit),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let proxy = stravia_worker_contract::OutboundProxyPolicy::System;
+    workers
+        .update_worker(&remote.id, with_policy(Some(proxy.clone()), 2))
+        .await?
+        .unwrap();
+    let preserved = workers
+        .update_worker(&remote.id, with_policy(None, 3))
+        .await?
+        .unwrap();
+    assert_eq!(preserved.node_policy.proxy_override, Some(proxy));
+    let (cleared, changed) = tokio::try_join!(
+        workers.update_worker(
+            &remote.id,
+            UpdateWorker {
+                clear_proxy_override: true,
+                ..Default::default()
+            }
+        ),
+        workers.update_worker(&remote.id, with_policy(None, 4)),
+    )?;
+    assert!(cleared.unwrap().node_policy.proxy_override.is_none());
+    assert_eq!(changed.unwrap().node_policy.max_concurrent_tasks, Some(4));
+    let merged = workers.get_worker(&remote.id).await?.unwrap();
+    assert!(merged.node_policy.proxy_override.is_none());
+    assert_eq!(merged.node_policy.max_concurrent_tasks, Some(4));
+
+    // 两个扩展分别写自己的策略，同时修改普通节点字段；最后一笔不能覆盖前两笔。
+    let (first, second, renamed) = tokio::try_join!(
+        workers.set_extension_policy(&remote.id, "example.a.v1", serde_json::json!({"limit": 2})),
+        workers.set_extension_policy(&remote.id, "example.b.v1", serde_json::json!([false, 0])),
+        workers.update_worker(
+            &remote.id,
+            UpdateWorker {
+                notes: Some("rack-3".into()),
+                ..Default::default()
+            }
+        ),
+    )?;
+    assert_eq!(
+        first.unwrap().node_policy.extension_policies["example.a.v1"]["limit"],
+        2
+    );
+    assert_eq!(
+        second.unwrap().node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    assert_eq!(renamed.unwrap().notes, "rack-3");
+    let latest = workers.get_worker(&remote.id).await?.unwrap();
+    assert_eq!(latest.notes, "rack-3");
+    assert_eq!(latest.node_policy.max_concurrent_tasks, Some(4));
+    assert_eq!(
+        latest.node_policy.extension_policies["example.a.v1"]["limit"],
+        2
+    );
+    assert_eq!(
+        latest.node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    let replaced = workers
+        .set_extension_policy(
+            &remote.id,
+            " example.a.v1 ",
+            serde_json::json!({"on": false}),
+        )
+        .await?
+        .unwrap();
+    assert_eq!(
+        replaced.node_policy.extension_policies["example.a.v1"],
+        serde_json::json!({"on": false})
+    );
+    assert_eq!(
+        replaced.node_policy.extension_policies["example.b.v1"],
+        serde_json::json!([false, 0])
+    );
+    assert!(
+        workers
+            .set_extension_policy(&remote.id, " ", serde_json::Value::Null)
+            .await
+            .is_err()
+    );
+    assert!(
+        workers
+            .set_extension_policy("missing", "example.a.v1", serde_json::Value::Null)
+            .await?
+            .is_none()
+    );
 
     let hw = HardwareSnapshot {
         os: "linux".to_owned(),
@@ -1582,6 +1963,60 @@ pub(crate) async fn verify_worker_storage_contract(
             .consume_enrollment_token(disabled_token.token.expose_secret(), 1_003_000)
             .await?
             .is_some()
+    );
+
+    // 目标已更新、源状态不符时也必须回滚。两条并发切换最多一条能占用同一源节点。
+    let target = &disabled_worker.id;
+    workers
+        .update_worker(
+            target,
+            UpdateWorker {
+                admin_state: Some(WorkerAdminState::Disabled),
+                ..Default::default()
+            },
+        )
+        .await?;
+    for invalid in [&sidecar1.id, target, &String::from("absent")] {
+        assert!(
+            workers
+                .switch_remote_worker(invalid, target)
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            workers.get_worker(target).await?.unwrap().admin_state,
+            WorkerAdminState::Disabled
+        );
+    }
+    let (a, b) = tokio::join!(
+        workers.switch_remote_worker(&remote.id, target),
+        workers.switch_remote_worker(&remote.id, target),
+    );
+    assert_ne!(a?.is_some(), b?.is_some());
+    assert_eq!(
+        workers.get_worker(&remote.id).await?.unwrap().admin_state,
+        WorkerAdminState::Disabled
+    );
+    assert_eq!(
+        workers.get_worker(target).await?.unwrap().admin_state,
+        WorkerAdminState::Active
+    );
+    assert!(
+        workers
+            .switch_remote_worker(target, &remote.id)
+            .await?
+            .is_some()
+    );
+    workers.revoke_all_worker_credentials(target).await?;
+    assert!(
+        workers
+            .switch_remote_worker(&remote.id, target)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        workers.get_worker(&remote.id).await?.unwrap().admin_state,
+        WorkerAdminState::Active
     );
 
     // 4. Credential verification + 5-minute dual-key rotation + confirmation + revocation.
@@ -1955,36 +2390,28 @@ pub(crate) async fn verify_worker_storage_contract(
         "download job must refuse persisting secrets inside request_spec_json"
     );
 
-    let job = workers
-        .create_download_job(
-            CreateWorkerModelDownloadJob {
-                worker_id: remote.id.clone(),
-                engine_id: "llama.cpp".to_owned(),
-                worker_model_id: "qwen3-8b".to_owned(),
-                request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
-                total_bytes: 1000,
-                selected_mirror: None,
-            },
-            1_070_000,
-        )
-        .await?;
-    assert!(
-        workers
-            .create_download_job(
-                CreateWorkerModelDownloadJob {
-                    worker_id: remote.id.clone(),
-                    engine_id: "llama.cpp".to_owned(),
-                    worker_model_id: "qwen3-8b".to_owned(),
-                    request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
-                    total_bytes: 1000,
-                    selected_mirror: None,
-                },
-                1_070_100
-            )
-            .await
-            .is_err(),
-        "duplicate active download job for same model must be rejected"
+    let input = CreateWorkerModelDownloadJob {
+        worker_id: remote.id.clone(),
+        engine_id: "llama.cpp".to_owned(),
+        worker_model_id: "qwen3-8b".to_owned(),
+        request_spec_json: serde_json::json!({ "repo": "Qwen/Qwen3-8B-GGUF" }),
+        total_bytes: 1000,
+        selected_mirror: None,
+    };
+    let pair = tokio::join!(
+        workers.create_download_job(input.clone(), 1_070_000),
+        workers.create_download_job(input.clone(), 1_070_000)
     );
+    let (job, conflict) = match pair {
+        (Ok(job), Err(error)) | (Err(error), Ok(job)) => {
+            (job, error.downcast::<ResourceInUseError>()?)
+        }
+        _ => anyhow::bail!("expected one accepted download and one resource_in_use conflict"),
+    };
+    assert_eq!(conflict.code(), "resource_in_use");
+    assert_eq!(conflict.blockers[0].id, job.id);
+    assert_eq!(conflict.blockers[0].kind, "model_download_job");
+
     let running = workers
         .transition_download_job(
             &job.id,
@@ -2039,24 +2466,52 @@ pub(crate) async fn verify_worker_storage_contract(
         .unwrap();
     assert_eq!(failed.finished_at, Some(1_073_000));
 
-    let retried = workers
+    let retry = TransitionDownloadJob {
+        expected_statuses: vec![WorkerDownloadJobStatus::Failed],
+        next_status: WorkerDownloadJobStatus::Queued,
+        stage: Some(Some(WorkerDownloadJobStage::Preflight)),
+        downloaded_bytes: None,
+        total_bytes: None,
+        selected_mirror: None,
+        increment_retry_count: true,
+        error_code: Some(None),
+        error_message: Some(None),
+    };
+    let active = workers
+        .create_download_job(input.clone(), 1_073_100)
+        .await?;
+    let conflict = workers
+        .transition_download_job(&job.id, retry.clone(), 1_073_200)
+        .await
+        .unwrap_err()
+        .downcast::<ResourceInUseError>()?;
+    assert_eq!(conflict.code(), "resource_in_use");
+    assert_eq!(conflict.blockers[0].id, active.id);
+    let unchanged = workers.get_download_job(&job.id).await?.unwrap();
+    assert_eq!(unchanged.status, WorkerDownloadJobStatus::Failed);
+    assert_eq!(unchanged.retry_count, 0);
+    workers
         .transition_download_job(
-            &job.id,
+            &active.id,
             TransitionDownloadJob {
-                expected_statuses: vec![WorkerDownloadJobStatus::Failed],
-                next_status: WorkerDownloadJobStatus::Queued,
-                stage: Some(Some(WorkerDownloadJobStage::Preflight)),
-                downloaded_bytes: None,
-                total_bytes: None,
-                selected_mirror: None,
-                increment_retry_count: true,
-                error_code: Some(None),
-                error_message: Some(None),
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Failed,
+                stage: None,
+                increment_retry_count: false,
+                ..retry.clone()
             },
-            1_074_000,
+            1_073_300,
         )
         .await?
         .unwrap();
+    let (one, two) = tokio::join!(
+        workers.transition_download_job(&job.id, retry.clone(), 1_074_000),
+        workers.transition_download_job(&job.id, retry.clone(), 1_074_000)
+    );
+    let retried = match (one?, two?) {
+        (Some(job), None) | (None, Some(job)) => job,
+        _ => anyhow::bail!("concurrent retries must reactivate a failed job exactly once"),
+    };
     assert_eq!(retried.retry_count, 1);
     assert_eq!(retried.finished_at, None);
 
@@ -2121,6 +2576,35 @@ pub(crate) async fn verify_worker_storage_contract(
         "terminal completed job cannot transition back to running"
     );
 
+    // 同模型没有活跃行时，重试旧任务与新入队必须竞争同一个名额。
+    let (requeue, enqueue) = tokio::join!(
+        workers.transition_download_job(&active.id, retry.clone(), 1_077_000),
+        workers.create_download_job(input, 1_077_000)
+    );
+    let (winner, conflict, terminal_count) = match (requeue, enqueue) {
+        (Ok(Some(job)), Err(error)) => (job, error, 2),
+        (Err(error), Ok(job)) => (job, error, 3),
+        _ => anyhow::bail!("expected exactly one active download"),
+    };
+    assert_eq!(
+        conflict.downcast::<ResourceInUseError>()?.blockers[0].id,
+        winner.id
+    );
+    workers
+        .transition_download_job(
+            &winner.id,
+            TransitionDownloadJob {
+                expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                next_status: WorkerDownloadJobStatus::Cancelled,
+                stage: None,
+                increment_retry_count: false,
+                ..retry
+            },
+            1_078_000,
+        )
+        .await?
+        .unwrap();
+
     // 9. Bounded sweeps (LIMIT + ephemeral_keys + retention).
     let swept_tokens = workers
         .sweep_expired_enrollment_tokens(2_000_000, 1_900_000, 1)
@@ -2154,7 +2638,7 @@ pub(crate) async fn verify_worker_storage_contract(
     );
     assert_eq!(
         workers.sweep_terminal_download_jobs(2_000_000, 100).await?,
-        1
+        terminal_count
     );
 
     // 9b. Worker telemetry 1m buckets: upsert, additive merge, nullable CPU/GPU, range query, bounded sweep.

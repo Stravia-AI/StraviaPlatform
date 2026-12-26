@@ -238,7 +238,7 @@ def test_manual_wasm_preserves_interleaved_headers_on_upstream_wire(
             secret="wire-manual-credential",
         )
         status, body = session.request(
-            "PUT", f"/api/v1/providers/{connection['provider_id']}",
+            "PATCH", f"/api/v1/providers/{connection['provider_id']}",
             {"vendor_options": {"mode": "ordered-headers"}},
         )
         assert status == 200, body

@@ -3,6 +3,8 @@ mod cli_approval;
 mod commands;
 mod desktop_gateway_runtime;
 mod desktop_icons;
+mod host;
+pub use host::{DesktopHostConfig, DesktopHostHooks, DesktopHttpExtensions};
 mod product_update;
 mod startup;
 mod window_geometry;
@@ -21,7 +23,7 @@ use desktop_gateway_runtime::{
 use startup::{StartupController, StartupDiagnostics, StartupStage, safe_error_details};
 use stravia_admin::identity::AdminAuth;
 use stravia_core::{Gateway, config::GatewayConfig, data_paths::DataPaths};
-use stravia_server::{AdminMode, HttpAppConfig, build_http_app, desktop_origins};
+use stravia_server::build_http_app;
 use tauri::{
     Emitter, Manager,
     menu::{Menu, MenuItem},
@@ -53,22 +55,23 @@ impl TrayLocale {
         }
     }
 
-    fn quit_stravia(self) -> &'static str {
+    fn quit(self, product: &str) -> String {
         match self {
-            Self::EnUs => "Quit Stravia",
-            Self::ZhCn => "退出 Stravia",
+            Self::EnUs => format!("Quit {product}"),
+            Self::ZhCn => format!("退出 {product}"),
         }
     }
 
-    fn tooltip(self) -> &'static str {
+    fn tooltip(self, product: &str) -> String {
         match self {
-            Self::EnUs => "Stravia Agent infra",
-            Self::ZhCn => "Stravia 智能体基础设施",
+            Self::EnUs => format!("{product} Agent infra"),
+            Self::ZhCn => format!("{product} 智能体基础设施"),
         }
     }
 }
 
 pub(crate) struct DesktopTray {
+    product: &'static str,
     tray: TrayIcon,
     show: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
@@ -77,9 +80,10 @@ pub(crate) struct DesktopTray {
 impl DesktopTray {
     pub(crate) fn set_locale(&self, locale: &str) -> tauri::Result<()> {
         let locale = TrayLocale::parse(locale);
+        let product = self.product;
         self.show.set_text(locale.show_dashboard())?;
-        self.quit.set_text(locale.quit_stravia())?;
-        self.tray.set_tooltip(Some(locale.tooltip()))?;
+        self.quit.set_text(locale.quit(product))?;
+        self.tray.set_tooltip(Some(locale.tooltip(product)))?;
         Ok(())
     }
 }
@@ -110,29 +114,89 @@ impl PortSwitchPublisher for TauriPortSwitchPublisher {
 static DESKTOP_LOG_GUARD: parking_lot::Mutex<Option<stravia_core::logging::RuntimeLoggingGuard>> =
     parking_lot::Mutex::new(None);
 
+#[cfg(feature = "ce-app")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // tracing 全局初始化放在 setup 内：日志目录依赖 app_log_dir，此处尚不可见。
-    // setup 前的极早期故障由 StartupDiagnostics 的独立日志文件覆盖。
+    run_desktop(
+        DesktopHostConfig::community_build(cfg!(feature = "desktop-e2e")),
+        desktop_context(),
+        (),
+        false,
+    );
+}
 
-    let early_diagnostics = StartupDiagnostics::initialize(Some(
-        std::env::temp_dir()
-            .join("stravia-desktop")
-            .join("early-diagnostics"),
-    ))
-    .diagnostics;
-    let early_previous_failure = early_diagnostics.previous_failure();
-    // 单实例插件可能正常终止第二次启动；只有真正的构建失败才保留早期失败标记。
-    early_diagnostics.mark_clean();
-    let active_diagnostics = Arc::new(parking_lot::Mutex::new(Arc::clone(&early_diagnostics)));
+/// 使用宿主自己的 Tauri 资源、标识和能力声明启动桌面应用。
+/// 在创建临时文件或注册单实例插件前拒绝不匹配的打包配置。
+pub fn run_with(
+    host: DesktopHostConfig,
+    context: tauri::Context<tauri::Wry>,
+    hooks: impl DesktopHostHooks,
+) {
+    run_desktop(host, context, hooks, true);
+}
+
+fn install_desktop_logging(
+    app: &tauri::AppHandle,
+    startup: &StartupController,
+) -> Option<&'static str> {
+    let host = app.state::<DesktopHostConfig>();
+    let log_dir = app.path().app_log_dir().ok();
+    let init = StartupDiagnostics::initialize(&host, log_dir.clone());
+    let level = std::env::var("STRAVIA_LOG_LEVEL").unwrap_or_else(|_| "debug".into());
+    *DESKTOP_LOG_GUARD.lock() = Some(stravia_core::logging::init_runtime_logging(
+        &format!("stravia={level},tower_http={level}"),
+        log_dir,
+        host.diagnostics_tag,
+    ));
+    startup.install_diagnostics(init.diagnostics);
+    init.warning
+}
+
+fn install_window_geometry(app: &tauri::AppHandle) {
+    match WindowGeometry::open(app) {
+        Ok(geometry) => {
+            app.manage(geometry);
+        }
+        Err(error) => tracing::warn!(%error, "failed to open desktop window geometry store"),
+    }
+}
+
+fn run_desktop(
+    host: DesktopHostConfig,
+    context: tauri::Context<tauri::Wry>,
+    hooks: impl DesktopHostHooks,
+    defer_logging: bool,
+) {
+    host.validate(context.config())
+        .expect("invalid desktop host configuration");
+    GatewayConfig::default()
+        .validate_instance_window_mode()
+        .expect("invalid instance window configuration");
+    let product = host.product_name;
+    // 自定义宿主须等到 setup 能解析最终数据根后，才可选择临时诊断目录。
+    let early = (!defer_logging).then(|| {
+        let init =
+            StartupDiagnostics::initialize(&host, Some(host.diagnostics_dir("early-diagnostics")));
+        // 单实例插件可能正常终止第二次启动；只有真正的构建失败才保留早期失败标记。
+        init.diagnostics.mark_clean();
+        init.diagnostics
+    });
+    let active_diagnostics = Arc::new(parking_lot::Mutex::new(early));
     let setup_diagnostics = Arc::clone(&active_diagnostics);
-    let root_override = desktop_root_override();
+    let mut environment = host.environment(|key| std::env::var_os(key));
+    let root_override = desktop_root_override(&host, environment.data_dir.take());
     let restart_env = restart_environment(tauri::Env::default(), &root_override);
     let builder = tauri::Builder::default().manage(restart_env);
     #[cfg(feature = "desktop-e2e")]
-    let builder = builder
-        .plugin(tauri_plugin_wdio::init())
-        .plugin(tauri_plugin_wdio_webdriver::init());
+    let builder = if host.is_community_e2e() {
+        builder
+            .plugin(tauri_plugin_wdio::init())
+            .plugin(tauri_plugin_wdio_webdriver::init())
+    } else {
+        builder
+    };
+    let product_updates_enabled = host.product_updates_enabled;
+    let builder = builder.manage(host);
 
     let application = builder
         .on_window_event(|window, event| {
@@ -163,60 +227,60 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_process::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init());
+    let application = if product_updates_enabled {
+        application.plugin(tauri_plugin_updater::Builder::new().build())
+    } else {
+        application
+    };
+    let application = application
         .plugin(tauri_plugin_store::Builder::default().build())
         .setup(move |app| {
-            let log_dir = app.path().app_log_dir().ok();
-            let diagnostics_init = StartupDiagnostics::initialize(log_dir.clone());
-            // 与 desktop-startup.log 同目录，按天滚动；STRAVIA_LOG_LEVEL 与服务端一致。
-            let level = std::env::var("STRAVIA_LOG_LEVEL").unwrap_or_else(|_| "debug".into());
-            *DESKTOP_LOG_GUARD.lock() = Some(stravia_core::logging::init_runtime_logging(
-                &format!("stravia={level},tower_http={level}"),
-                log_dir,
-                "stravia-desktop",
-            ));
-            {
-                let mut active = setup_diagnostics.lock();
-                active.mark_clean();
-                *active = Arc::clone(&diagnostics_init.diagnostics);
-            }
-            let startup = Arc::new(StartupController::new_with_previous_failure(
-                Arc::clone(&diagnostics_init.diagnostics),
-                early_previous_failure,
-            ));
+            let data_dir = root_override.and_then(|root| desktop_runtime_dir(app.handle(), root.as_deref()));
+            let preferred_shell_root = data_dir.as_deref().ok();
+            let early = setup_diagnostics.lock().take().unwrap_or_else(|| {
+                let host = app.state::<DesktopHostConfig>();
+                StartupDiagnostics::initialize_outside(
+                    &host,
+                    Some(host.diagnostics_dir("early-diagnostics")),
+                    preferred_shell_root,
+                ).diagnostics
+            });
+            let startup = Arc::new(StartupController::new_with_previous_failure(early, false));
+            let warning = if defer_logging {
+                None
+            } else {
+                install_desktop_logging(app.handle(), &startup)
+            };
+            *setup_diagnostics.lock() = Some(Arc::clone(startup.diagnostics()));
             if !app.manage(Arc::clone(&startup)) {
                 fatal_startup(
-                    &diagnostics_init.diagnostics,
-                    "Stravia could not initialize desktop startup state. Restart the application.",
+                    startup.diagnostics(),
+                    &format!("{product} could not initialize desktop startup state. Restart the application."),
                 );
             }
 
-            match WindowGeometry::open(app.handle()) {
-                Ok(geometry) => {
-                    app.manage(geometry);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "failed to open desktop window geometry store");
-                }
+            hooks.install_plugins(app.handle())?;
+            let defer_geometry = defer_logging && preferred_shell_root.is_some_and(|root| {
+                app.path().app_config_dir().is_ok_and(|path| host::overlaps_data_dir(&path, root))
+            });
+            if !defer_geometry {
+                install_window_geometry(app.handle());
             }
-            let preferred_shell_root = root_override
-                .as_ref()
-                .ok()
-                .and_then(|root| desktop_runtime_dir(app.handle(), root.as_deref()).ok());
             let used_shell_fallback = match build_main_window(
                 app.handle(),
-                preferred_shell_root.as_deref(),
+                preferred_shell_root,
                 !launched_in_background(),
+                !defer_logging,
             ) {
                 Ok(used_fallback) => used_fallback,
                 Err(_) => fatal_startup(
-                    &diagnostics_init.diagnostics,
-                    "Stravia could not create its desktop window. Check the installed desktop runtime and permissions for its WebView data directory, then restart.",
+                    startup.diagnostics(),
+                    &format!("{product} could not create its desktop window. Check the installed desktop runtime and permissions for its WebView data directory, then restart."),
                 ),
             };
-            diagnostics_init.diagnostics.install_panic_hook();
-            if let Some(details) = diagnostics_init.warning {
+            startup.diagnostics().install_panic_hook();
+            if let Some(details) = warning {
                 startup.warning(app.handle(), "diagnostics", details);
             }
             if used_shell_fallback {
@@ -230,7 +294,7 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let startup_task = Arc::clone(&startup);
             tauri::async_runtime::spawn(async move {
-                initialize_desktop(app_handle, root_override, startup_task).await;
+                initialize_desktop(app_handle, data_dir, environment, startup_task, hooks, defer_logging, defer_geometry).await;
             });
             Ok(())
         })
@@ -269,14 +333,17 @@ pub fn run() {
             worker_sidecar::commands::migrate_desktop_worker_runtime_root,
             worker_sidecar::commands::purge_desktop_worker_storage,
         ])
-        .build(desktop_context());
+        .build(context);
 
     let application = match application {
         Ok(application) => application,
         Err(error) => {
-            let diagnostics = Arc::clone(&active_diagnostics.lock());
             let details = safe_desktop_build_error(&error);
-            fatal_startup(&diagnostics, details);
+            if let Some(diagnostics) = active_diagnostics.lock().as_ref() {
+                fatal_startup(diagnostics, details);
+            }
+            show_native_fatal_error(product, details);
+            std::process::exit(1);
         }
     };
 
@@ -294,6 +361,11 @@ pub fn run() {
             show_main_window(app);
         }
 
+        if let tauri::RunEvent::ExitRequested { .. } = &event
+            && let Some(startup) = app.try_state::<Arc<StartupController>>()
+        {
+            startup.request_shutdown();
+        }
         if let tauri::RunEvent::ExitRequested { .. } = &event
             && let (Some(geometry), Some(window)) = (
                 app.try_state::<WindowGeometry>(),
@@ -348,6 +420,7 @@ async fn shutdown_sidecar_before_http<F, Fut>(
 }
 
 pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupController) {
+    startup.request_shutdown();
     startup.wait_for_initialization().await;
     if let Some(approvals) = app.try_state::<cli_approval::Approvals>() {
         approvals.shutdown();
@@ -458,11 +531,44 @@ fn restart_environment(
     environment
 }
 
+async fn prepare_desktop_data(
+    data_dir: &Path,
+    startup: &StartupController,
+    first_run_gate: impl AsyncFnOnce(&Path, tokio::sync::watch::Receiver<bool>) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<InstanceLock>> {
+    let mut shutdown = startup.shutdown_signal();
+    if startup.is_shutting_down() {
+        return Ok(None);
+    }
+    let gate_shutdown = shutdown.clone();
+    let gate = tokio::select! {
+        biased;
+        _ = shutdown.changed() => return Ok(None),
+        result = first_run_gate(data_dir, gate_shutdown) => result,
+    };
+    if startup.is_shutting_down() {
+        return Ok(None);
+    }
+    gate?;
+    let paths = DataPaths::new(data_dir);
+    paths.prepare()?;
+    if startup.is_shutting_down() {
+        return Ok(None);
+    }
+    Ok(Some(InstanceLock::new(paths.lock()?)))
+}
+
 async fn initialize_desktop(
     app: tauri::AppHandle,
-    root_override: anyhow::Result<Option<PathBuf>>,
+    data_dir: anyhow::Result<PathBuf>,
+    environment: host::DesktopEnvironment,
     startup: Arc<StartupController>,
+    hooks: impl DesktopHostHooks,
+    defer_logging: bool,
+    defer_geometry: bool,
 ) {
+    let host = app.state::<DesktopHostConfig>();
+    let product = host.product_name;
     let _done = InitializationDone(Arc::clone(&startup));
     let mut stage = StartupStage::DataDirectory;
     let mut gateway = None;
@@ -472,11 +578,32 @@ async fn initialize_desktop(
 
     let result: anyhow::Result<()> = async {
         startup.stage(&app, stage);
-        let root_override = root_override?;
-        let data_dir = desktop_runtime_dir(&app, root_override.as_deref())?;
-        let paths = DataPaths::new(&data_dir);
-        paths.prepare()?;
-        let lock = InstanceLock::new(paths.lock()?);
+        let data_dir = data_dir?;
+        let Some(lock) = prepare_desktop_data(&data_dir, &startup, async |target, shutdown| {
+            hooks.first_run_gate(&app, target, shutdown).await
+        })
+        .await? else {
+            return Ok(());
+        };
+        if startup.is_shutting_down() {
+            return Ok(());
+        }
+        if defer_logging {
+            let warning = install_desktop_logging(&app, &startup);
+            startup.diagnostics().install_panic_hook();
+            if let Some(details) = warning {
+                startup.warning(&app, "diagnostics", details);
+            }
+        }
+        if defer_geometry {
+            install_window_geometry(&app);
+            if let (Some(geometry), Some(window)) = (
+                app.try_state::<WindowGeometry>(),
+                app.get_webview_window("main"),
+            ) {
+                geometry.start_tracking(&window.as_ref().window());
+            }
+        }
         if !app.manage(lock) || !app.manage(data_dir.clone()) {
             anyhow::bail!("desktop data state was already installed");
         }
@@ -502,7 +629,7 @@ async fn initialize_desktop(
                                         startup.warning(
                                             &app,
                                             "autostart",
-                                            "Launch at login could not be refreshed; Stravia will continue without changing it.",
+                                            &format!("Launch at login could not be refreshed; {product} will continue without changing it."),
                                         );
                                     }
                                 }
@@ -510,7 +637,7 @@ async fn initialize_desktop(
                                 Err(_) => startup.warning(
                                     &app,
                                     "autostart",
-                                    "Launch at login status is unavailable; Stravia will continue normally.",
+                                    &format!("Launch at login status is unavailable; {product} will continue normally."),
                                 ),
                             }
                         }
@@ -518,14 +645,14 @@ async fn initialize_desktop(
                     Err(_) => startup.warning(
                         &app,
                         "autostart",
-                        "Launch at login integration is unavailable; Stravia will continue normally.",
+                        &format!("Launch at login integration is unavailable; {product} will continue normally."),
                     ),
                 }
             }
             Err(_) => startup.warning(
                 &app,
                 "autostart",
-                "Launch at login cannot use the selected data directory; Stravia will continue normally.",
+                &format!("Launch at login cannot use the selected data directory; {product} will continue normally."),
             ),
         }
         if startup.is_shutting_down() {
@@ -537,17 +664,20 @@ async fn initialize_desktop(
         let progress_startup = Arc::clone(&startup);
         let progress_app = app.clone();
         gateway = Some({
-            use stravia_admin::GatewayBuilderAdminExt;
             #[cfg(feature = "desktop-e2e")]
-            let parity = std::env::var_os("STRAVIA_CLI_PARITY_PYTHON").is_some();
+            let parity = host.is_community_e2e() && std::env::var_os("STRAVIA_CLI_PARITY_PYTHON").is_some();
             #[cfg(feature = "desktop-e2e")]
             let model = std::env::var("STRAVIA_CLI_PARITY_MODEL").ok().filter(|_| parity);
             let config = GatewayConfig {
                     data_dir: data_dir.clone(),
-                    product_update_download_supported: true,
+                    product_updates_enabled: host.product_updates_enabled,
+                    product_version: host.product_version.clone(),
+                    product_update_download_supported: host.product_updates_enabled,
                     system_proxy_source: stravia_core::config::SystemProxySource::OperatingSystem,
                     // 未覆盖时由 Core 选择内置生产更新源，避免打包与运行环境各维护一份默认值。
-                    update_source_url: std::env::var("STRAVIA_UPDATER_URL").ok(),
+                    update_source_url: environment.updater_url.clone(),
+                    product_update_source: environment.product_update_source,
+                    product_update_feed: host.product_update_feed.clone(),
                     // 桌面冒烟只使用本地快照，避免测试启动直接访问生产 Catalog。
                     catalog_base_url: (!cfg!(feature = "desktop-e2e")).then(|| {
                         stravia_core::provider_catalog::CATALOG_BASE_URL.to_owned()
@@ -569,18 +699,16 @@ async fn initialize_desktop(
             stravia_core::startup_progress::observe_startup(
                 move |progress| progress_startup.progress(&progress_app, progress),
                 async {
-                    // 计量 Agent 必须在首次同步定义时注册，不能等 Builder 二次装配。
+                    let builder = stravia_core::GatewayBuilder::new(config);
+                    // 计量 Agent 必须通过工厂在首次同步时注册，不能绕过宿主装配。
                     #[cfg(feature = "desktop-e2e")]
-                    if parity {
-                        use stravia_admin::PreparedGatewayAdminExt;
-                        let host = stravia_server::test_cli_catalog::Host {
+                    let builder = if parity {
+                        builder.extension_factory(Arc::new(stravia_server::test_cli_catalog::Host {
                             catalog: Some(data_dir.join("extensions.json")),
                             accounting: model.is_some(),
-                        };
-                        return Gateway::prepare(config).await?.with_admin()
-                            .start_with_extensions(Some(Arc::new(host))).await;
-                    }
-                    stravia_core::GatewayBuilder::new(config).with_admin().build().await
+                        }))
+                    } else { builder };
+                    host::build_gateway(&hooks, builder).await
                 },
             )
             .await?
@@ -594,6 +722,7 @@ async fn initialize_desktop(
         // 持 check_lock 写入当前时间的新鲜夹具，与 Gateway 首次后台检查互斥且命中 1h 缓存，
         // 避免后台检查晚到时在 debug 构建中写入 UPDATE_CHECK_DISABLED 覆盖夹具。
         #[cfg(feature = "desktop-e2e")]
+        if host.is_community_e2e() {
         gateway_ref
             .admin()
             .seed_e2e_available_update(
@@ -602,6 +731,7 @@ async fn initialize_desktop(
                 "https://updates.example.com/api/v1/releases/v9.9.9/manifest.json",
             )
             .await?;
+        }
 
         stage = StartupStage::Session;
         startup.stage(&app, stage);
@@ -613,21 +743,12 @@ async fn initialize_desktop(
 
         stage = StartupStage::Http;
         startup.stage(&app, stage);
-        let cors_origins = desktop_origins();
-        let extensions = cli_approval::install(&app, gateway_ref, admin_auth.clone())?;
-        let app_router = build_http_app(
-            Gateway::clone(gateway_ref),
-            HttpAppConfig {
-                admin_auth,
-                admin_mode: AdminMode::Desktop,
-                admin_entry: Default::default(),
-                desktop_cors_origins: cors_origins.clone(),
-                proxy_cors_origins: cors_origins,
-                serve_embedded_webui: false,
-                extensions,
-            },
-        );
-        let port_store = desktop_preference_store(&app, &data_dir)?;
+        let mut http = host::http_config(&hooks, gateway_ref, admin_auth)?;
+        http.extensions = cli_approval::install(&app, gateway_ref, http.admin_auth.clone(), http.extensions)?;
+        let app_router = build_http_app(Gateway::clone(gateway_ref), http)
+            .layer(axum::middleware::map_response_with_state(app.clone(), cli_approval::notify_step_up));
+        let state_root = host.state_root(&data_dir);
+        let port_store = desktop_preference_store(&app, &state_root)?;
         let silent_start = launched_in_background()
             && port_store
                 .load()
@@ -641,6 +762,7 @@ async fn initialize_desktop(
         }
         runtime = Some(
             DesktopGatewayRuntime::start(
+                &host,
                 app_router,
                 Arc::clone(&port_store),
                 Arc::new(SystemPortOwnerResolver),
@@ -706,8 +828,8 @@ async fn initialize_desktop(
         let update_installed = app.manage(product_update::DesktopUpdateState::default());
         let session_installed = app.manage(native_session);
         let default_worker_runtime_root =
-            worker_sidecar::WorkerLayout::default_runtime_root(&app, &data_dir);
-        let worker_state_dir = worker_sidecar::WorkerLayout::state_dir_for_data_dir(&data_dir);
+            worker_sidecar::WorkerLayout::default_runtime_root(&app, &state_root);
+        let worker_state_dir = worker_sidecar::WorkerLayout::state_dir_for_data_dir(&state_root);
         let worker_supervisor = worker_sidecar::supervisor::DesktopWorkerSupervisor::new_for_desktop(
             app.clone(),
             Gateway::clone(gateway_ref),
@@ -715,6 +837,7 @@ async fn initialize_desktop(
             Arc::clone(&port_store),
             default_worker_runtime_root,
             worker_state_dir,
+            environment.updater_url.as_deref(),
         );
         let worker_installed = app.manage(Arc::clone(&worker_supervisor));
         anyhow::ensure!(
@@ -739,7 +862,7 @@ async fn initialize_desktop(
                     startup.warning(
                         &app,
                         "tray",
-                        "The system tray is unavailable; closing the window will exit Stravia.",
+                        &format!("The system tray is unavailable; closing the window will exit {product}."),
                     );
                     show_main_window(&app);
                 }
@@ -748,7 +871,7 @@ async fn initialize_desktop(
                 startup.warning(
                     &app,
                     "tray",
-                    "The system tray is unavailable; closing the window will exit Stravia.",
+                    &format!("The system tray is unavailable; closing the window will exit {product}."),
                 );
                 show_main_window(&app);
             }
@@ -757,7 +880,7 @@ async fn initialize_desktop(
             startup.warning(
                 &app,
                 "icons",
-                "Some desktop icons could not be applied; Stravia will continue normally.",
+                &format!("Some desktop icons could not be applied; {product} will continue normally."),
             );
         }
         runtime_ref.set_switch_publisher(Arc::new(TauriPortSwitchPublisher { app: app.clone() }));
@@ -777,7 +900,7 @@ async fn initialize_desktop(
             });
         }
         #[cfg(feature = "desktop-e2e")]
-        if std::env::var_os("STRAVIA_TEST_STORAGE_FAULT").is_some() {
+        if host.is_community_e2e() && std::env::var_os("STRAVIA_TEST_STORAGE_FAULT").is_some() {
             use std::io::Write;
             if let Some(session) = app.try_state::<commands::NativeAdminSession>() {
                 let access = session.test_access().await?;
@@ -805,13 +928,15 @@ async fn initialize_desktop(
         )
         .await;
     }
-    if let Err(error) = result {
-        let details = safe_error_details(stage, &error);
-        tracing::error!(code = stage.code(), "desktop startup failed");
-        startup.fail(&app, stage, details);
-        show_main_window(&app);
-    } else if startup.is_shutting_down() && !installed {
+    if startup.is_shutting_down() && !installed {
         startup.mark_clean_shutdown();
+    } else if let Err(error) = result {
+        let details = safe_error_details(stage, &error, product);
+        tracing::error!(code = stage.code(), %details, "desktop startup failed");
+        startup.fail(&app, stage, &details);
+        if !startup.is_shutting_down() {
+            show_main_window(&app);
+        }
     }
 }
 
@@ -851,10 +976,11 @@ fn setup_tray(
     locale: Option<&str>,
 ) -> Result<DesktopTray, Box<dyn std::error::Error>> {
     // 托盘标签沿用业务初始化读取到的持久化界面语言。
+    let product = app.state::<DesktopHostConfig>().product_name;
     let locale = locale.map_or(TrayLocale::EnUs, TrayLocale::parse);
 
     let show = MenuItem::with_id(app, "show", locale.show_dashboard(), true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", locale.quit_stravia(), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", locale.quit(product), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &quit])?;
     #[cfg(target_os = "windows")]
     remove_menu_check_gutter(&menu);
@@ -866,7 +992,7 @@ fn setup_tray(
         tray_builder.icon(desktop_icons::tray_image())
     };
     let tray = tray_builder
-        .tooltip(locale.tooltip())
+        .tooltip(locale.tooltip(product))
         .menu(&menu)
         // 左键只唤出主窗口；默认行为会连菜单一起弹出。
         .show_menu_on_left_click(false)
@@ -891,7 +1017,12 @@ fn setup_tray(
         })
         .build(app)?;
 
-    Ok(DesktopTray { tray, show, quit })
+    Ok(DesktopTray {
+        product,
+        tray,
+        show,
+        quit,
+    })
 }
 
 // Windows 弹出菜单默认在文字左侧预留勾选/图标列；菜单项没有图标，去掉这段空隙。
@@ -946,8 +1077,9 @@ fn shell_profile_key(path: &Path) -> u64 {
     fnv1a(path.to_string_lossy().bytes())
 }
 
-fn usable_existing_webview_profile(data_dir: &Path) -> Option<PathBuf> {
-    let profile = DataPaths::new(data_dir).desktop_webview();
+fn usable_existing_webview_profile(data_dir: &Path, host: &DesktopHostConfig) -> Option<PathBuf> {
+    let profile = host.legacy_webview(data_dir)?;
+    let product = host.product_name;
     if !profile.is_dir() {
         return None;
     }
@@ -959,33 +1091,31 @@ fn usable_existing_webview_profile(data_dir: &Path) -> Option<PathBuf> {
         .ok()?;
     drop(file);
     if std::fs::remove_file(&probe).is_err() {
-        eprintln!("Stravia could not verify its existing WebView profile safely.");
+        eprintln!("{product} could not verify its existing WebView profile safely.");
         return None;
     }
     Some(profile)
 }
 
 fn independent_webview_profile(
-    app: &tauri::AppHandle,
+    candidates: [Option<PathBuf>; 2],
+    temporary_profile: impl FnOnce() -> PathBuf,
     data_dir: Option<&Path>,
     profile_name: &str,
 ) -> Result<(PathBuf, bool), std::io::Error> {
-    let candidates = [
-        app.path().app_local_data_dir().ok(),
-        app.path().app_config_dir().ok(),
-    ];
+    let overlaps = |path: &Path| data_dir.is_some_and(|root| host::overlaps_data_dir(path, root));
     for root in candidates.into_iter().flatten() {
-        if data_dir.is_some_and(|data_dir| root.starts_with(data_dir)) {
-            continue;
-        }
         let profile = root.join("recovery-webview").join(profile_name);
-        if std::fs::create_dir_all(&profile).is_ok() {
+        if !overlaps(&profile) && std::fs::create_dir_all(&profile).is_ok() {
             return Ok((profile, false));
         }
     }
-    let temporary = std::env::temp_dir()
-        .join("stravia-desktop-shell")
-        .join(profile_name);
+    let temporary = temporary_profile();
+    if overlaps(&temporary) {
+        return Err(std::io::Error::other(
+            "no independent WebView profile directory is available",
+        ));
+    }
     std::fs::create_dir_all(&temporary)?;
     Ok((temporary, true))
 }
@@ -998,6 +1128,7 @@ fn build_main_window(
     app: &tauri::AppHandle,
     preferred_data_dir: Option<&Path>,
     visible: bool,
+    allow_legacy_profile: bool,
 ) -> Result<bool, anyhow::Error> {
     let mut window_config = app
         .config()
@@ -1016,12 +1147,25 @@ fn build_main_window(
     let mica = window_material == window_material::WindowMaterial::Mica;
     let profile_key = shell_profile_key(preferred_data_dir.unwrap_or_else(|| Path::new("default")));
     let profile_name = format!("{profile_key:016x}");
-    let (webview_dir, used_fallback) =
-        if let Some(profile) = preferred_data_dir.and_then(usable_existing_webview_profile) {
-            (profile, false)
-        } else {
-            independent_webview_profile(app, preferred_data_dir, &profile_name)?
-        };
+    let (webview_dir, used_fallback) = if allow_legacy_profile
+        && let Some(profile) = preferred_data_dir
+            .and_then(|dir| usable_existing_webview_profile(dir, &app.state::<DesktopHostConfig>()))
+    {
+        (profile, false)
+    } else {
+        independent_webview_profile(
+            [
+                app.path().app_local_data_dir().ok(),
+                app.path().app_config_dir().ok(),
+            ],
+            || {
+                app.state::<DesktopHostConfig>()
+                    .temporary_profile(&profile_name)
+            },
+            preferred_data_dir,
+            &profile_name,
+        )?
+    };
     // 原生窗口必须带着位置创建；Windows 可能在 WebView 初始化时重置创建后的坐标。
     let window = tauri::WebviewWindowBuilder::from_config(app, &window_config)?
         .initialization_script(window_material.initialization_script())
@@ -1077,14 +1221,18 @@ fn fatal_startup(diagnostics: &StartupDiagnostics, details: &str) -> ! {
         || format!("{details}\n\nNo writable desktop startup log is available."),
         |path| format!("{details}\n\nStartup log: {}", path.display()),
     );
-    show_native_fatal_error(&message);
+    show_native_fatal_error(diagnostics.product_name, &message);
     std::process::exit(1);
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
+        let product = app.state::<DesktopHostConfig>().product_name;
         show_native_fatal_error(
-            "Stravia could not open its recovery window. Review the desktop startup log and restart the application.",
+            product,
+            &format!(
+                "{product} could not open its recovery window. Review the desktop startup log and restart the application."
+            ),
         );
         app.exit(1);
         return;
@@ -1110,10 +1258,10 @@ fn show_main_window(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "windows")]
-fn show_native_fatal_error(message: &str) {
+fn show_native_fatal_error(product: &str, message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-    let title = "Stravia\0".encode_utf16().collect::<Vec<_>>();
+    let title = format!("{product}\0").encode_utf16().collect::<Vec<_>>();
     let body = format!("{message}\0").encode_utf16().collect::<Vec<_>>();
     let result = unsafe {
         MessageBoxW(
@@ -1133,7 +1281,7 @@ fn show_native_fatal_error(message: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn show_native_fatal_error(message: &str) {
+fn show_native_fatal_error(product: &str, message: &str) {
     use std::ffi::{CString, c_char, c_void};
 
     #[link(name = "gtk-3")]
@@ -1152,10 +1300,10 @@ fn show_native_fatal_error(message: &str) {
         fn gtk_widget_destroy(widget: *mut c_void);
     }
 
-    let title = c"Stravia";
+    let title = CString::new(product).expect("invalid desktop product name");
     let format = c"%s";
     let Ok(body) = CString::new(message.replace('\0', " ")) else {
-        eprintln!("Stravia could not create its desktop window.");
+        eprintln!("{product} could not create its desktop window.");
         return;
     };
     let shown = unsafe {
@@ -1182,14 +1330,16 @@ fn show_native_fatal_error(message: &str) {
         }
     };
     if !shown {
-        eprintln!("Stravia could not create its desktop window.");
+        eprintln!("{product} could not create its desktop window.");
     }
 }
 
+#[cfg(any(feature = "ce-app", test))]
 fn desktop_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
 
+#[cfg(feature = "ce-app")]
 pub fn verify_packaged_context() -> anyhow::Result<()> {
     let context = desktop_context();
     #[cfg(not(debug_assertions))]
@@ -1226,28 +1376,123 @@ pub fn verify_packaged_context() -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn show_native_fatal_error(message: &str) {
+fn show_native_fatal_error(product: &str, message: &str) {
     use std::process::Command;
 
-    let script = "on run argv\ndisplay dialog (item 1 of argv) with title \"Stravia\" buttons {\"OK\"} default button \"OK\" with icon stop\nend run";
+    let script = "on run argv\ndisplay dialog (item 1 of argv) with title (item 2 of argv) buttons {\"OK\"} default button \"OK\" with icon stop\nend run";
     if !Command::new("/usr/bin/osascript")
-        .args(["-e", script, "--", message])
+        .args(["-e", script, "--", message, product])
         .status()
         .is_ok_and(|status| status.success())
     {
-        eprintln!("Stravia could not create its desktop window.");
+        eprintln!("{product} could not create its desktop window.");
     }
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn show_native_fatal_error(_message: &str) {
-    eprintln!("Stravia could not create its desktop window.");
+fn show_native_fatal_error(product: &str, _message: &str) {
+    eprintln!("{product} could not create its desktop window.");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InstanceLock, shutdown_sidecar_before_http};
+    use super::{
+        DesktopHostConfig, InstanceLock, StartupController, StartupDiagnostics,
+        prepare_desktop_data, shutdown_sidecar_before_http,
+    };
     use stravia_core::data_paths::DataPaths;
+
+    fn early_startup(dir: &tempfile::TempDir) -> StartupController {
+        let diagnostics = StartupDiagnostics::initialize(
+            &DesktopHostConfig::community_default(),
+            Some(dir.path().join("early")),
+        )
+        .diagnostics;
+        StartupController::new_with_previous_failure(diagnostics, false)
+    }
+
+    #[tokio::test]
+    async fn first_run_gate_sees_an_untouched_target_before_desktop_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = early_startup(&dir);
+        let target = dir.path().join("app-data");
+        let logs = target.join("logs");
+        let _lock = prepare_desktop_data(&target, &startup, async |path, _| {
+            assert_eq!(path, target);
+            startup.diagnostics().record("INFO", "gate", "waiting");
+            assert!(!logs.try_exists().unwrap());
+            assert!(!path.try_exists().unwrap());
+            Ok(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(target.join(".instance.lock").is_file());
+        let init = StartupDiagnostics::initialize(
+            &DesktopHostConfig::community_default(),
+            Some(logs.clone()),
+        );
+        startup.install_diagnostics(init.diagnostics);
+        assert!(startup.diagnostics().path().unwrap().starts_with(logs));
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_a_pending_gate_without_creating_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = early_startup(&dir);
+        let target = dir.path().join("app-data");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let preparation = prepare_desktop_data(&target, &startup, async |_, shutdown| {
+            tx.send(shutdown).unwrap();
+            std::future::pending().await
+        });
+        let shutdown = async {
+            let mut signal = rx.await.unwrap();
+            assert!(startup.begin_shutdown());
+            signal.changed().await.unwrap();
+            assert!(*signal.borrow());
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(preparation, shutdown)
+        })
+        .await
+        .expect("shutdown must not wait for user input");
+        assert!(result.unwrap().is_none());
+        assert!(!target.try_exists().unwrap());
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_gate_completion_wins_over_success_and_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app-data");
+        for failed in [false, true] {
+            let startup = early_startup(&dir);
+            let result = prepare_desktop_data(&target, &startup, async |_, _| {
+                startup.request_shutdown();
+                anyhow::ensure!(!failed, "gate cancelled");
+                Ok(())
+            })
+            .await;
+            assert!(result.unwrap().is_none());
+            assert!(!target.try_exists().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_run_gate_failure_prevents_data_preparation_and_locking() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new-data");
+        let startup = early_startup(&dir);
+        let result = prepare_desktop_data(&target, &startup, async |path, _| {
+            assert_eq!(path, target);
+            assert!(!path.try_exists().unwrap());
+            assert!(!path.join(".instance.lock").try_exists().unwrap());
+            anyhow::bail!("gate rejected startup")
+        })
+        .await;
+        assert_eq!(result.err().unwrap().to_string(), "gate rejected startup");
+        assert!(!target.try_exists().unwrap());
+    }
 
     #[test]
     fn instance_lock_release_unblocks_restarted_instance_before_process_exit() {

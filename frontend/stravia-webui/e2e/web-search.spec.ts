@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page, type Request } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -63,7 +64,9 @@ test('web fetch proxy saves immediately, preserves provider lists, omits success
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
@@ -114,6 +117,47 @@ test('web fetch proxy saves immediately, preserves provider lists, omits success
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
 })
 
+test('web search keeps a committed write locked across navigation and malformed GETs', async ({ page }) => {
+  let state = 'initial'
+  const writes: number[] = []
+  await page.route('**/api/v1/web-search/config', (route) => {
+    if (route.request().method() === 'PUT') {
+      writes.push(route.request().postDataJSON().revision)
+      state = 'broken'
+      return route.fulfill({
+        status: 500,
+        json: { code: 'OPERATION_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
+      })
+    }
+    if (state === 'broken') return route.fulfill({ json: { data: { enabled: false } } })
+    return route.fulfill({
+      json: {
+        data: {
+          enabled: true,
+          revision: state === 'initial' ? 1 : 2,
+          updated_at: '',
+          backend: { kind: 'external', route_id: 'search' },
+        },
+      },
+    })
+  })
+  await page.goto('/web-search')
+  const toggle = page.getByRole('switch', { name: 'Enable web search' })
+  await toggle.click()
+  await expect(toggle).toBeDisabled()
+  await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Global defaults' }).click()
+  const section = page.getByRole('region', { name: 'Web search' })
+  await section.getByRole('link', { name: 'Configure' }).click()
+  await expect(toggle).toBeDisabled()
+  const retry = page.getByRole('button', { name: 'Retry' }).first()
+  await expect(retry).toBeVisible({ timeout: 23000 })
+  state = 'valid'
+  await retry.click()
+  await expect(toggle).toBeEnabled()
+  await toggle.click()
+  await expect.poll(() => writes).toEqual([1, 2])
+})
+
 test('web fetch proxy locks while saving, rolls back on save failure, and recovers on retry', async ({ page }) => {
   let failSave = true
   let releaseSave: (() => void) | undefined
@@ -126,7 +170,9 @@ test('web fetch proxy locks while saving, rolls back on save failure, and recove
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/web-access/settings', async (route) => {
@@ -161,7 +207,7 @@ test('web fetch proxy locks while saving, rolls back on save failure, and recove
   // 保存失败后回到服务器确认值并显示内联破坏性错误提示。
   releaseSave?.()
   const alert = fetchSection.getByRole('alert')
-  await expect(alert).toContainText('Fixture fetch proxy save unavailable')
+  await expect(alert).toContainText('Request failed')
   await expect(proxySelect).toBeEnabled()
   await expect(proxySelect).toContainText('Use system proxy')
 
@@ -182,7 +228,9 @@ test('web fetch settings recover from initial load failure without displaying an
 
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/web-access/settings', (route) =>
@@ -197,7 +245,7 @@ test('web fetch settings recover from initial load failure without displaying an
   const fetchSection = page.locator('#web-fetch')
   const alert = fetchSection.getByRole('alert')
   await expect(alert).toContainText(copy['en-US'].loadFailed)
-  await expect(alert).toContainText('Fetch settings temporarily unavailable')
+  await expect(alert).toContainText('Request failed')
   await expect(page.locator('#web-fetch-proxy-mode')).toHaveCount(0)
 
   unavailable = false

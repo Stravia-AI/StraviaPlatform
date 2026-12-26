@@ -740,7 +740,7 @@ async fn memory_checkpoint_survives_turn_and_compaction_references() -> anyhow::
         store
             .fork_atomic_state(&principal, "expired", Some(&checkpoint_id), REOPEN_LEASE)
             .await,
-        Err(PluginStorageError::StaleOperation)
+        Err(PluginStorageError::MissingLineage)
     ));
     assert_eq!(
         store
@@ -2014,10 +2014,84 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
         (
             original.index,
             original.mixed_providers,
-            original.lineage_branched
+            original.lineage_branched,
+            original.trajectory_epoch,
         ),
-        (1, true, false)
+        (1, true, false, 0)
     );
+    // 同供应商跨账号/跨 provider 切换与切回（B -> A -> B -> B）验证 trajectory_epoch 推进与持久化：
+    // 已有生效连接为 provider_b（epoch 0）-> 切至 provider_a（epoch 1）-> 切回 provider_b（epoch 2）-> 连续 provider_b（仍 epoch 2）。
+    let effective_a = crate::plugin::store::EffectiveProvider {
+        vendor_id: "synthetic".into(),
+        provider_id: provider_a.to_string(),
+        oauth_connection_id: None,
+    };
+    store
+        .register_model_turns_batch(
+            &context,
+            &[
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective_a.clone()),
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective.clone()),
+                crate::plugin::atomic_lease::PendingModelTurn::Completed(effective.clone()),
+            ],
+        )
+        .await?;
+    let switched_back = store
+        .read_model_turn_cursor(&context)
+        .await?
+        .expect("cursor persisted after A->B->A batch");
+    assert_eq!(switched_back.effective_provider.as_ref(), Some(&effective));
+    assert_eq!(switched_back.trajectory_epoch, 2);
+
+    // 同一 provider 更换 oauth_connection_id 也应视为生效连接变化并递增 trajectory_epoch。
+    let effective_b_oauth = crate::plugin::store::EffectiveProvider {
+        vendor_id: "synthetic".into(),
+        provider_id: provider_b.to_string(),
+        oauth_connection_id: Some("oauth-acct-2".into()),
+    };
+    store
+        .register_model_turns_batch(
+            &context,
+            &[crate::plugin::atomic_lease::PendingModelTurn::Completed(
+                effective_b_oauth.clone(),
+            )],
+        )
+        .await?;
+    let oauth_switched = store
+        .read_model_turn_cursor(&context)
+        .await?
+        .expect("cursor persisted after oauth switch");
+    assert_eq!(
+        oauth_switched.effective_provider.as_ref(),
+        Some(&effective_b_oauth)
+    );
+    assert_eq!(oauth_switched.trajectory_epoch, 3);
+
+    // checkpoint 分叉应完整继承 trajectory_epoch，并与原谱系隔离演化。
+    store
+        .checkpoint_atomic_state("cursor-test", &admission, "epoch-checkpoint", &lease)
+        .await?;
+    let epoch_branch = stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let epoch_branch_lease =
+        stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
+    let epoch_branch_context = AtomicConversationContext {
+        principal: "cursor-test".into(),
+        admission_id: epoch_branch.clone(),
+        atomic_lease_id: epoch_branch_lease.clone(),
+    };
+    store
+        .fork_atomic_state(
+            "cursor-test",
+            &epoch_branch,
+            Some("epoch-checkpoint"),
+            &epoch_branch_lease,
+        )
+        .await?;
+    let inherited_epoch = store
+        .read_model_turn_cursor(&epoch_branch_context)
+        .await?
+        .expect("forked lineage inherits trajectory_epoch");
+    assert_eq!(inherited_epoch.trajectory_epoch, 3);
     let fenced = AtomicConversationContext {
         atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
             .into_string(),
@@ -2029,6 +2103,26 @@ async fn model_turn_cursor_scenario(storage: &DynStorage) -> anyhow::Result<()> 
             .await,
         Err(PluginStorageError::StaleOperation)
     ));
+    Ok(())
+}
+
+#[test]
+fn model_turn_cursor_json_backward_compatibility() -> anyhow::Result<()> {
+    // 历史持久化 JSON（不含 trajectory_epoch）必须无缝反序列化为 trajectory_epoch == 0。
+    let legacy_json = r#"{"version":1,"model_turn_id":"turn-1","index":2,"first_provider_id":"prov-a","mixed_providers":true,"effective_provider":{"vendor_id":"openai-codex","provider_id":"prov-a","oauth_connection_id":null}}"#;
+    let cursor: crate::plugin::store::ModelTurnCursor = serde_json::from_str(legacy_json)?;
+    assert_eq!(cursor.index, 2);
+    assert_eq!(cursor.trajectory_epoch, 0);
+    // trajectory_epoch == 0 序列化时省略字段，保持与历史格式兼容。
+    let reencoded = serde_json::to_string(&cursor)?;
+    assert!(!reencoded.contains("trajectory_epoch"));
+
+    // 发生切换后 trajectory_epoch >= 1 持久化并完整往返。
+    let upgraded_json = r#"{"version":1,"model_turn_id":"turn-2","index":3,"first_provider_id":"prov-a","mixed_providers":true,"effective_provider":{"vendor_id":"openai-codex","provider_id":"prov-b","oauth_connection_id":"conn-2"},"trajectory_epoch":2}"#;
+    let upgraded: crate::plugin::store::ModelTurnCursor = serde_json::from_str(upgraded_json)?;
+    assert_eq!(upgraded.trajectory_epoch, 2);
+    let encoded_upgraded = serde_json::to_string(&upgraded)?;
+    assert!(encoded_upgraded.contains("\"trajectory_epoch\":2"));
     Ok(())
 }
 
@@ -2096,6 +2190,102 @@ async fn memory_mirrored_model_turn_cursor_checkpoint() -> anyhow::Result<()> {
         .attach_atomic_history_pool(pool, storage.prompt_admissions().as_ref())
         .await?;
     model_turn_cursor_scenario(&storage).await
+}
+
+#[tokio::test]
+async fn memory_mirrored_read_model_turn_cursor_rejects_stale_mirror() -> anyhow::Result<()> {
+    use crate::plugin::atomic_lease::PendingModelTurn;
+    use crate::plugin::execution::AtomicConversationContext;
+    use crate::plugin::store::EffectiveProvider;
+
+    let pool = crate::test_support::migrated_sqlite_pool().await?;
+    let storage: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    let store = storage.vendor_plugins();
+    store
+        .attach_atomic_history_pool(pool.clone(), storage.prompt_admissions().as_ref())
+        .await?;
+
+    let expired_ctx = AtomicConversationContext {
+        principal: "memory-mirror-cursor".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+    let deleted_ctx = AtomicConversationContext {
+        principal: "memory-mirror-cursor".into(),
+        admission_id: stravia_runtime_contract::identifier::GenerationChainId::new().into_string(),
+        atomic_lease_id: stravia_runtime_contract::identifier::GenerationChainId::new()
+            .into_string(),
+    };
+
+    for ctx in [&expired_ctx, &deleted_ctx] {
+        store
+            .fork_atomic_state(
+                &ctx.principal,
+                &ctx.admission_id,
+                None,
+                &ctx.atomic_lease_id,
+            )
+            .await?;
+        store
+            .register_model_turns_batch(
+                ctx,
+                &[
+                    PendingModelTurn::Register {
+                        model_turn_id: "turn-0".into(),
+                        provider_id: "provider-a".into(),
+                    },
+                    PendingModelTurn::Completed(EffectiveProvider {
+                        vendor_id: "base".into(),
+                        provider_id: "provider-a".into(),
+                        oauth_connection_id: None,
+                    }),
+                ],
+            )
+            .await?;
+        let cursor = store
+            .read_model_turn_cursor(ctx)
+            .await?
+            .expect("mirrored cursor should be readable while lease and lineage are valid");
+        assert_eq!(
+            cursor
+                .effective_provider
+                .as_ref()
+                .map(|provider| provider.provider_id.as_str()),
+            Some("provider-a")
+        );
+    }
+
+    // 1. 镜像 SQLite 租约过期后，只读游标必须返回 StaleOperation。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE vendor_atomic_leases SET expires_at_ms = 0 \
+         WHERE principal = $1 AND admission_id = $2 AND lease_id = $3",
+    )
+    .bind(&expired_ctx.principal)
+    .bind(&expired_ctx.admission_id)
+    .bind(&expired_ctx.atomic_lease_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        store.read_model_turn_cursor(&expired_ctx).await,
+        Err(PluginStorageError::StaleOperation)
+    ));
+
+    // 2. 镜像 SQLite lineage 行被删除后，只读游标必须返回 StaleOperation。
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("DELETE FROM vendor_atomic_lineages WHERE principal = $1 AND admission_id = $2")
+        .bind(&deleted_ctx.principal)
+        .bind(&deleted_ctx.admission_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        store.read_model_turn_cursor(&deleted_ctx).await,
+        Err(PluginStorageError::StaleOperation)
+    ));
+    Ok(())
 }
 
 #[tokio::test]

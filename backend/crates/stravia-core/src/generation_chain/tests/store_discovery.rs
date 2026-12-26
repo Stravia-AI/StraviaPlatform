@@ -2372,6 +2372,7 @@ async fn observation_tool_result_evidence_requires_a_pending_parent_call() {
         id: "pending-call".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     });
     let mut root = chain
         .begin(owner.clone(), responses_request(vec![question.clone()]))
@@ -2425,6 +2426,7 @@ async fn edited_tool_history_does_not_merge_a_later_user_into_tool_continuation(
         id: "lookup-call".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     });
     let mut root = chain
         .begin(owner.clone(), responses_request(vec![question.clone()]))
@@ -3309,6 +3311,7 @@ async fn previous_response_materializes_the_ordered_item_graph_without_collapsin
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
         .with_graph_metadata(
             Some("fc_1".into()),
@@ -3376,6 +3379,7 @@ async fn automatic_parent_matches_a_combined_assistant_turn() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }),
     ];
     let assistant = AiItem {
@@ -3396,6 +3400,7 @@ async fn automatic_parent_matches_a_combined_assistant_turn() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"value\":1}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -4075,6 +4080,7 @@ async fn generation_history_preserves_instructions_across_standard_protocols_and
                         id: "call_lookup".into(),
                         name: "lookup".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     })];
                 } else {
                     response.push_output_text("answer");
@@ -4754,6 +4760,7 @@ async fn automatic_prefix_preserves_parallel_tool_result_ids_after_duplicate_eff
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
     })
     .collect();
@@ -4863,6 +4870,7 @@ fn client_tool_result_remap_preserves_ids_present_in_effective_history() {
             id: id.into(),
             name: name.into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
     };
     let client_history = vec![

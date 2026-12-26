@@ -233,6 +233,7 @@ def test_public_tool_execution_cleanup_and_restart(
                              "first_token_timeout_ms": 200_000}],
             })
         admin(session, "PUT", "/api/v1/media-generation/config", {
+            "revision": admin(session, "GET", "/api/v1/media-generation/config")["revision"],
             "image": {"enabled": True},
             "speech": {"enabled": False},
         })

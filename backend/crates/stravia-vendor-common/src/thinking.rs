@@ -134,7 +134,7 @@ fn apply_compatible_control(vendor_id: &str, model: &str, request: &mut AiReques
 
 fn encode_toggle(profile: ToggleProfile, enabled: bool) -> (&'static str, Value) {
     match profile {
-        ToggleProfile::Thinking => (
+        ToggleProfile::Thinking | ToggleProfile::ThinkingWithEffort => (
             "thinking",
             json!({"type": if enabled { "enabled" } else { "disabled" }}),
         ),
@@ -164,6 +164,7 @@ fn encode_toggle(profile: ToggleProfile, enabled: bool) -> (&'static str, Value)
 #[derive(Clone, Copy)]
 enum ToggleProfile {
     Thinking,
+    ThinkingWithEffort,
     PreservedThinking,
     EnableThinking,
     ChatTemplateArgs,
@@ -175,13 +176,45 @@ impl ToggleProfile {
     fn needs_effort_companion(self) -> bool {
         matches!(
             self,
-            Self::PreservedThinking | Self::EnableThinking | Self::ChatTemplateArgs
+            Self::ThinkingWithEffort
+                | Self::PreservedThinking
+                | Self::EnableThinking
+                | Self::ChatTemplateArgs
         )
     }
 }
 
 fn toggle_profile(vendor_id: &str, model: &str) -> Option<ToggleProfile> {
-    if contains_ascii_case_insensitive(model, "minimax-m3") {
+    // M3.1 Flash（含 M3-1 别名）使用 effort，不继承 M3 的纯开关协议。
+    let name = model.rsplit('/').next().unwrap_or(model);
+    if [
+        "minimax-m3",
+        "minimax-m3-free",
+        "minimax-m3-preview",
+        "minimax-m3@eu",
+    ]
+    .iter()
+    .any(|id| name.eq_ignore_ascii_case(id))
+    {
+        // 这些分销商的 M3 用 reasoning_effort 表达档位，不可用纯开关替代。
+        if vendor_is(
+            vendor_id,
+            &[
+                "abliteratedllm",
+                "fireworks-ai",
+                "frogbot",
+                "greenpt",
+                "hyper",
+                "kenari",
+                "kilo",
+                "llmgateway",
+                "llmgateway-providers",
+                "ollama-cloud",
+                "requesty",
+            ],
+        ) {
+            return None;
+        }
         return if vendor_is(vendor_id, &["nvidia", "lilac"]) {
             Some(ToggleProfile::ChatTemplateThinkingMode)
         } else {
@@ -197,10 +230,12 @@ fn toggle_profile(vendor_id: &str, model: &str) -> Option<ToggleProfile> {
         return Some(ToggleProfile::ChatTemplateArgs);
     }
 
+    if vendor_is(vendor_id, &["deepseek"]) {
+        return Some(ToggleProfile::ThinkingWithEffort);
+    }
     if vendor_is(
         vendor_id,
         &[
-            "deepseek",
             "xiaomi",
             "xiaomi-token-plan-sgp",
             "xiaomi-token-plan-cn",
@@ -267,6 +302,112 @@ mod tests {
             model_metadata: None,
             client_headers: Vec::new(),
             operation_metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn deepseek_keeps_enabled_effort_and_clears_disabled_controls() {
+        let p = provider("deepseek-v4-pro");
+        for effort in ["low", "high", "max", "none", "off"] {
+            let mut req = AiRequest::new("deepseek-v4-pro", Vec::new());
+            let control = TargetThinkingControl::Effort {
+                value: effort.into(),
+            };
+            let enabled = !matches!(effort, "none" | "off");
+            let level = if enabled {
+                ThinkingLevel::from_wire(effort).unwrap()
+            } else {
+                ThinkingLevel::Off
+            };
+            req.reasoning.level = Some(level);
+            req.reasoning.target_control = Some(control.clone());
+            apply("deepseek", &p, &p.protocol, &mut req).unwrap();
+            assert_eq!(
+                req.meta.vendor.egress["thinking"],
+                json!({"type": if enabled { "enabled" } else { "disabled" }})
+            );
+            assert_eq!(req.reasoning.target_control, enabled.then_some(control));
+            assert_eq!(req.reasoning.level, enabled.then_some(level));
+        }
+    }
+
+    #[test]
+    fn minimax_m3_distributors_preserve_declared_efforts() {
+        for (vendor, model, effort) in [
+            ("abliteratedllm", "minimax-m3", "low"),
+            ("frogbot", "minimax-m3", "medium"),
+            ("hyper", "minimax-m3", "high"),
+            ("kenari", "minimax-m3", "none"),
+            ("requesty", "minimax-m3", "max"),
+            ("requesty", "minimax-m3@eu", "medium"),
+            ("greenpt", "minimax-m3", "minimal"),
+            ("llmgateway", "minimax-m3", "xhigh"),
+            ("llmgateway-providers", "tencent/minimax-m3", "xhigh"),
+            (
+                "fireworks-ai",
+                "accounts/fireworks/models/minimax-m3",
+                "medium",
+            ),
+            ("kilo", "minimax/minimax-m3", "none"),
+            ("ollama-cloud", "minimax-m3", "none"),
+        ] {
+            let p = provider(model);
+            let mut req = AiRequest::new(model, Vec::new());
+            let level = ThinkingLevel::from_wire(effort).unwrap();
+            let control = TargetThinkingControl::Effort {
+                value: effort.into(),
+            };
+            req.reasoning.level = Some(level);
+            req.reasoning.target_control = Some(control.clone());
+            apply(vendor, &p, &p.protocol, &mut req).unwrap();
+            assert_eq!(
+                req.reasoning.target_control,
+                Some(control),
+                "{vendor}/{model}"
+            );
+            assert_eq!(req.reasoning.level, Some(level));
+            assert!(req.meta.vendor.egress.is_empty());
+        }
+    }
+
+    #[test]
+    fn minimax_m3_toggle_does_not_consume_flash_effort() {
+        for vendor in ["minimax", "opencode", "nvidia", "lilac", "ollama-cloud"] {
+            for model in [
+                "MiniMax-M3",
+                "minimax-m3-free",
+                "minimax-m3-preview",
+                "MiniMax-M3.1-Flash",
+                "minimax-m3.1-flash-free",
+                "minimax-m3-1-flash",
+                "MiniMax-M3.1-Flash-Preview",
+                "minimaxai/minimax-m3.1-flash",
+            ] {
+                let p = provider(model);
+                let mut req = AiRequest::new(model, Vec::new());
+                let control = TargetThinkingControl::Effort {
+                    value: "max".into(),
+                };
+                req.reasoning.target_control = Some(control.clone());
+                req.reasoning.level = Some(ThinkingLevel::Max);
+                apply(vendor, &p, &p.protocol, &mut req).unwrap();
+                if model.to_ascii_lowercase().contains("flash") || vendor == "ollama-cloud" {
+                    assert!(req.meta.vendor.egress.is_empty(), "{vendor}/{model}");
+                    assert_eq!(req.reasoning.target_control, Some(control));
+                    assert_eq!(req.reasoning.level, Some(ThinkingLevel::Max));
+                } else {
+                    assert!(req.reasoning.target_control.is_none());
+                    assert!(req.reasoning.level.is_none());
+                    if matches!(vendor, "nvidia" | "lilac") {
+                        assert_eq!(
+                            req.meta.vendor.egress["chat_template_kwargs"]["thinking_mode"],
+                            "enabled"
+                        );
+                    } else {
+                        assert_eq!(req.meta.vendor.egress["thinking"]["type"], "adaptive");
+                    }
+                }
+            }
         }
     }
 

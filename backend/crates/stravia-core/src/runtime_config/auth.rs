@@ -319,12 +319,17 @@ impl ApiKeyStore for RuntimeConfig {
         store.user_rpm_limit(user_id).await
     }
 
-    async fn set_user_rpm_limit(&self, user_id: &str, limit: Option<i32>) -> anyhow::Result<()> {
+    async fn set_user_rpm_limit(
+        &self,
+        user_id: &str,
+        limit: Option<i32>,
+        expected: Option<i32>,
+    ) -> anyhow::Result<()> {
         let Some(store) = self.source.api_keys() else {
             anyhow::bail!("API key store is unavailable");
         };
         let mutation = self.projection.begin_domains(Domains::AUTH);
-        let result = store.set_user_rpm_limit(user_id, limit).await;
+        let result = store.set_user_rpm_limit(user_id, limit, expected).await;
         mutation.finish();
         result
     }
@@ -417,14 +422,31 @@ impl RouteStore for RuntimeConfig {
         self.source.routes().get(route_id).await
     }
 
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>> {
+        self.source.routes().text_space_id(route_key).await
+    }
+
     async fn put(&self, route: PutRoute) -> anyhow::Result<RouteConfig> {
         self.source.routes().put(route).await
     }
 
-    async fn put_batch(&self, routes: Vec<PutRoute>) -> anyhow::Result<()> {
-        self.source.routes().put_batch(routes).await
+    async fn put_batch(
+        &self,
+        routes: Vec<PutRoute>,
+        changes: crate::storage::traits::BindingChanges,
+    ) -> anyhow::Result<()> {
+        let mut domains = Domains::SETTINGS;
+        if changes.connection.is_some() {
+            domains = domains.union(Domains::PROVIDERS);
+        }
+        if !changes.models.is_empty() {
+            domains = domains.union(Domains::MODELS);
+        }
+        let mutation = self.projection.begin_domains(domains);
+        let result = self.source.routes().put_batch(routes, changes).await;
+        mutation.finish();
+        result
     }
-
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
         // Deleting a route cascades into `project_models`; clear cached
         // project bindings atomically with the delete.
@@ -445,6 +467,7 @@ impl MoneyStore for RuntimeConfig {
         &self,
         symbol: &str,
         usd_rate: Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
         // Initial currency configuration converts key and project spend limits
         // in the same transaction; invalidate their cached access records.
@@ -452,7 +475,7 @@ impl MoneyStore for RuntimeConfig {
         let result = self
             .source
             .money()
-            .save_custom_currency(symbol, usd_rate)
+            .save_custom_currency(symbol, usd_rate, expected)
             .await;
         mutation.finish();
         result
@@ -494,8 +517,12 @@ impl MoneyStore for RuntimeConfig {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
-        self.source.money().change_user_spend(user_id, change).await
+        self.source
+            .money()
+            .change_user_spend(user_id, change, expected)
+            .await
     }
 
     async fn api_key_spend(&self, api_key_id: &str) -> anyhow::Result<ApiKeySpend> {

@@ -1,4 +1,5 @@
-import { infiniteQueryOptions } from '@tanstack/svelte-query'
+import { SvelteMap } from 'svelte/reactivity'
+import { infiniteQueryOptions, type QueryClient, type QueryFunctionContext } from '@tanstack/svelte-query'
 
 import { admin } from '#lib/admin-client.js'
 import { HIT_REUSE_PAGE_SIZE } from '#lib/credential-hit-records.js'
@@ -6,29 +7,83 @@ import { HIT_REUSE_PAGE_SIZE } from '#lib/credential-hit-records.js'
 export const CUSTOM_CREDENTIAL_RULES_KEY = ['credential-protection-custom-rules']
 export const CREDENTIAL_RULES_KEY = ['credential-protection-rules']
 
+// 每个管理缓存独立；创建、单规则与内置全集的锁均跨页面挂载保留。
+class RuleWrites {
+  readonly pending = new SvelteMap<string, 'writing' | 'refresh'>()
+  constructor(private readonly client: QueryClient) {}
+  async write(id: string, action: () => Promise<unknown>, verified?: (ok: boolean) => void) {
+    if (this.pending.has(id)) throw new Error('Rule change pending')
+    this.pending.set(id, 'writing')
+    try {
+      await action()
+    } catch (error) {
+      if (
+        error &&
+        typeof error === 'object' &&
+        ('commit_state' in error
+          ? error.commit_state === 'none'
+          : 'status' in error && typeof error.status === 'number' && error.status >= 400 && error.status < 500)
+      )
+        this.pending.delete(id)
+      if (this.pending.has(id)) void this.refresh(id)
+      throw error
+    }
+    // 保存请求已结束；核实不得一直占住表单和页面离开守卫。
+    void this.refresh(id).then((ok) => verified?.(ok))
+  }
+  private async refresh(id: string) {
+    this.pending.set(id, 'refresh')
+    const queryKey = id === 'builtin' ? CREDENTIAL_RULES_KEY : CUSTOM_CREDENTIAL_RULES_KEY
+    try {
+      await this.client.cancelQueries({ queryKey })
+      await this.client.invalidateQueries({ queryKey, refetchType: 'all' }, { throwOnError: true })
+      return !this.pending.has(id)
+    } catch {
+      return false
+    }
+  }
+}
+const sessions = new WeakMap<QueryClient, RuleWrites>()
+export function ruleWrites(client: QueryClient) {
+  let session = sessions.get(client)
+  if (!session) {
+    session = new RuleWrites(client)
+    sessions.set(client, session)
+  }
+  return session
+}
+function snapshot<T>(builtin: boolean, read: (signal: AbortSignal) => Promise<T>) {
+  return async ({ client, signal }: QueryFunctionContext) => {
+    const locks = sessions.get(client)?.pending
+    const ready = locks ? [...locks].filter(([id, phase]) => phase === 'refresh' && (id === 'builtin') === builtin) : []
+    const result = await read(signal)
+    signal.throwIfAborted()
+    for (const [id] of ready) locks?.delete(id)
+    return result
+  }
+}
+
 /** 凭据保护页与请求记录里的命中高亮共用同一份缓存。 */
 export const credentialRulesQuery = (enabled = true) => ({
   queryKey: CREDENTIAL_RULES_KEY,
-  queryFn: admin.credentialProtection.rules,
+  queryFn: snapshot(true, admin.credentialProtection.rules),
+  retry: false,
   enabled,
 })
 
 export const customCredentialRulesQuery = (enabled = true) => ({
   queryKey: CUSTOM_CREDENTIAL_RULES_KEY,
-  queryFn: admin.credentialProtection.customRules.list,
+  queryFn: snapshot(false, admin.credentialProtection.customRules.list),
+  retry: false,
   enabled,
 })
 
-/**
- * 命中详情只在侧栏打开且选中了某条命中时请求；键里带记录 ID、命中下标与明文变体，切换时不会沿用上一条的数据。
- * 遮罩与明文分开缓存：隐藏明文后立刻回到已缓存的遮罩结果，不重新请求。
- * 404 表示该条目已过期或下标不存在，重试没有意义，交由界面直接说明。
- */
-export const credentialHitDetailQuery = (recordId: string | null, index: number, enabled: boolean, reveal = false) => ({
-  queryKey: ['credential-protection-hit-detail', recordId, index, reveal ? 'revealed' : 'masked'],
-  queryFn: () => {
+/** 仅缓存遮罩。明文由侧栏单次请求，绝不交给 QueryClient。 */
+export const credentialHitDetailQuery = (recordId: string | null, index: number, enabled: boolean) => ({
+  queryKey: ['credential-protection-hit-detail', recordId, index, 'masked'],
+  queryFn: ({ signal }: QueryFunctionContext) => {
     if (recordId === null) throw new Error('Hit detail requested without a record')
-    return admin.credentialProtection.hit(recordId, index, { reveal })
+    return admin.credentialProtection.hit(recordId, index, {}, signal)
   },
   enabled: enabled && recordId !== null,
   retry: false,
@@ -38,9 +93,9 @@ export const credentialHitDetailQuery = (recordId: string | null, index: number,
 export const credentialHitReusesQuery = (recordId: string | null, enabled: boolean) =>
   infiniteQueryOptions({
     queryKey: ['credential-protection-hit-reuses', recordId],
-    queryFn: ({ pageParam }) => {
+    queryFn: ({ pageParam, signal }) => {
       if (recordId === null) throw new Error('Reuse history requested without a record')
-      return admin.credentialProtection.reuses(recordId, { cursor: pageParam, limit: HIT_REUSE_PAGE_SIZE })
+      return admin.credentialProtection.reuses(recordId, { cursor: pageParam, limit: HIT_REUSE_PAGE_SIZE }, signal)
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,

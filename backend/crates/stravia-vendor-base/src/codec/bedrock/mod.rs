@@ -34,6 +34,7 @@ use stravia_protocol_contract::protocol::ir::ToolCall;
 use stravia_protocol_contract::protocol::ir::ToolChoice;
 use stravia_protocol_contract::protocol::ir::ToolSpec;
 use stravia_protocol_contract::protocol::ir::Usage;
+use stravia_protocol_contract::protocol::ir::instructions::additional_tool_calls;
 
 pub struct BedrockConverseV1;
 
@@ -111,6 +112,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
         requires_stream_flag: false,
     },
     unknown_field_policy: VendorFieldPolicy::Drop,
+    mid_conversation_system: EndpointCapabilities::EMPTY.mid_conversation_system,
 };
 
 impl PrivateAdapter for BedrockConverseV1 {
@@ -250,17 +252,21 @@ impl PrivateAdapter for BedrockConverseV1 {
         Ok(request)
     }
 
-    fn encode_request(
+    fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, Vec<(String, String)>)> {
+        self.encode_request_with_metadata(request, None)
+    }
+
+    fn encode_request_with_metadata(
         &self,
         mut request: AiRequest,
+        metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
     ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
         use stravia_protocol_contract::thinking::{
             TargetThinkingControl, ThinkingLevel, effort_is_off,
         };
         use stravia_vendor_sdk::platform::{
-            AnthropicThinkingCapabilities, EvaluateAnthropicThinkingInput,
-            evaluate_anthropic_thinking, fit_budget_within_auto_limit, resolve_anthropic_effort,
-            static_budget_for_effort,
+            EvaluateAnthropicThinkingInput, evaluate_anthropic_thinking,
+            fit_budget_within_auto_limit, resolve_anthropic_effort, static_budget_for_effort,
         };
 
         request.normalize_parameters();
@@ -272,7 +278,7 @@ impl PrivateAdapter for BedrockConverseV1 {
                     if effort_is_off(value) {
                         (true, None, true)
                     } else {
-                        (false, Some(value.clone()), true)
+                        (false, Some(value.trim().to_ascii_lowercase()), true)
                     }
                 }
                 None => match request.reasoning.level {
@@ -281,54 +287,121 @@ impl PrivateAdapter for BedrockConverseV1 {
                     Some(_) => (false, None, true),
                 },
             };
-        stravia_vendor_common::ensure_native_platform();
-        let caps = AnthropicThinkingCapabilities::default();
-        let profile = evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
-            model_id: request.model.clone(),
-            raw_capabilities: None,
-            declared_efforts: None,
-            capabilities_override: Some(caps.clone()),
-        })
-        .map_err(|err| anyhow::anyhow!(err.message))?;
+        let profile = if claude {
+            stravia_vendor_common::ensure_native_platform();
+            let extensions = metadata.map(|metadata| &metadata.extensions);
+            let raw_capabilities = extensions
+                .and_then(|fields| {
+                    fields
+                        .get("capabilities")
+                        .filter(|value| value.is_object())
+                        .or_else(|| {
+                            fields
+                                .get("anthropic_capabilities")
+                                .filter(|value| value.is_object())
+                        })
+                })
+                .cloned();
+            let declared_efforts = extensions
+                .and_then(|fields| fields.get("reasoning_efforts"))
+                .and_then(Value::as_array)
+                .map(|values| {
+                    let mut efforts = Vec::new();
+                    for value in values.iter().filter_map(Value::as_str) {
+                        let effort = value.trim().to_ascii_lowercase();
+                        if !effort.is_empty()
+                            && !effort_is_off(&effort)
+                            && !efforts.contains(&effort)
+                        {
+                            efforts.push(effort);
+                        }
+                    }
+                    efforts
+                });
+            Some(
+                evaluate_anthropic_thinking(&EvaluateAnthropicThinkingInput {
+                    model_id: request.model.clone(),
+                    raw_capabilities,
+                    declared_efforts,
+                    capabilities_override: None,
+                })
+                .map_err(|err| anyhow::anyhow!(err.message))?,
+            )
+        } else {
+            None
+        };
+        let nova_level = if requested_thinking
+            && matches!(
+                request.model.strip_suffix("amazon.nova-2-lite-v1:0"),
+                Some("" | "eu." | "global." | "jp." | "us.")
+            ) {
+            if is_off {
+                Some(ThinkingLevel::Off)
+            } else {
+                explicit_effort
+                    .as_deref()
+                    .map(ThinkingLevel::from_wire)
+                    .transpose()?
+                    .or(request.reasoning.level)
+                    .and_then(|level| {
+                        level.clamp(&[
+                            ThinkingLevel::Low,
+                            ThinkingLevel::Medium,
+                            ThinkingLevel::High,
+                        ])
+                    })
+            }
+        } else {
+            None
+        };
+        let nova_high = nova_level == Some(ThinkingLevel::High);
+        if nova_high {
+            request.generation.max_tokens = None;
+            request.parameters.top_k = None;
+        }
+        let requested_thinking = requested_thinking
+            && !profile
+                .as_ref()
+                .is_some_and(|p| p.capabilities.thinking == Some(false));
         let thinking = claude && requested_thinking && !is_off;
-        let strip_sampling = thinking
-            || (claude
-                && requested_thinking
+        let strip_sampling = nova_high
+            || thinking
+            || (requested_thinking
                 && is_off
-                && (profile.always_on || profile.between_tools));
+                && profile
+                    .as_ref()
+                    .is_some_and(|p| p.always_on || p.between_tools));
         if strip_sampling {
             request.generation.temperature = None;
             request.generation.top_p = None;
         }
-        let mut body =
-            Map::from_iter([("messages".into(), Value::Array(encode_messages(&request)?))]);
+        let (leading, messages) = encode_messages(&request.items)?;
+        let mut body = Map::from_iter([("messages".into(), Value::Array(messages))]);
         let mut system = Vec::new();
         if let Some(instructions) = &request.instructions
             && !instructions.trim().is_empty()
         {
             system.push(json!({"text": instructions}));
         }
-        for item in &request.items {
-            if matches!(item.role, Role::System | Role::Developer) {
-                match &item.content {
-                    MessageContent::Text(text) if !text.trim().is_empty() => {
-                        system.push(json!({"text": text}));
-                    }
-                    MessageContent::Blocks(blocks) => {
-                        for block in blocks {
-                            if let ContentBlock::Text {
-                                text,
-                                cache_control,
-                            } = block
-                                && !text.trim().is_empty()
-                            {
-                                system.push(json!({"text": text}));
-                                append_cache_point(&mut system, cache_control.as_ref());
-                            }
+        for item in leading {
+            match &item.content {
+                MessageContent::Text(text) if !text.trim().is_empty() => {
+                    system.push(json!({"text": text}));
+                }
+                MessageContent::Blocks(blocks) => {
+                    for block in blocks {
+                        if let ContentBlock::Text {
+                            text,
+                            cache_control,
+                        } = block
+                            && !text.trim().is_empty()
+                        {
+                            system.push(json!({"text": text}));
+                            append_cache_point(&mut system, cache_control.as_ref());
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         if !system.is_empty() {
@@ -360,7 +433,17 @@ impl PrivateAdapter for BedrockConverseV1 {
         if let Some(value) = encode_output_config(&request)? {
             body.insert("outputConfig".into(), value);
         }
-        if claude {
+        if let Some(level) = nova_level {
+            let config = if level == ThinkingLevel::Off {
+                json!({"type": "disabled"})
+            } else {
+                json!({"type": "enabled", "maxReasoningEffort": level.as_str()})
+            };
+            body.insert(
+                "additionalModelRequestFields".into(),
+                json!({"reasoningConfig": config}),
+            );
+        } else if let Some(profile) = profile {
             let mut native = Map::new();
             if let Some(top_k) = request.parameters.top_k.filter(|_| !strip_sampling) {
                 native.insert("top_k".into(), top_k.into());
@@ -394,9 +477,9 @@ impl PrivateAdapter for BedrockConverseV1 {
                     json!({"type": "enabled", "budget_tokens": budget})
                 };
                 native.insert("thinking".into(), config);
-                if let Some(effort) = requested_effort
-                    .and_then(|value| resolve_anthropic_effort(&request.model, &caps, value))
-                {
+                if let Some(effort) = requested_effort.and_then(|value| {
+                    resolve_anthropic_effort(&request.model, &profile.capabilities, value)
+                }) {
                     native.insert("output_config".into(), json!({"effort": effort}));
                 }
             } else if requested_thinking && is_off {
@@ -453,11 +536,11 @@ impl PrivateAdapter for BedrockConverseV1 {
                 }),
                 ContentBlock::ToolUse {
                     id, name, input, ..
-                } => response.push_tool_call(ToolCall {
+                } => response.push_tool_call(ToolCall::json(
                     id,
                     name,
-                    arguments: serde_json::to_string(&input)?,
-                }),
+                    serde_json::to_string(&input)?,
+                )),
                 other => bail!(
                     "unsupported Bedrock output block `{}`",
                     content_block_name(&other)
@@ -515,8 +598,14 @@ impl PrivateAdapter for BedrockConverseV1 {
                 _ => {}
             }
             for call in item.tool_calls.as_deref().unwrap_or_default() {
-                if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&call.arguments)
-                {
+                let input = if call.format.is_plain_text() {
+                    Some(json!({ "input": call.arguments }))
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .ok()
+                        .filter(Value::is_object)
+                };
+                if let Some(input) = input {
                     content.push(json!({"toolUse": {
                         "toolUseId": call.id, "name": call.name, "input": input,
                     }}));
@@ -594,15 +683,16 @@ impl BedrockStreamParser {
         if let Some(start) = payload.get("contentBlockStart") {
             let index = required_usize(start, "contentBlockIndex")?;
             if let Some(tool_use) = start.pointer("/start/toolUse") {
-                let call = ToolCall {
-                    id: (required_string(tool_use, "toolUseId")?).into(),
-                    name: required_string(tool_use, "name")?,
-                    arguments: String::new(),
-                };
+                let call = ToolCall::json(
+                    required_string(tool_use, "toolUseId")?,
+                    required_string(tool_use, "name")?,
+                    String::new(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 self.tools.insert(index, call);
             }
@@ -734,11 +824,35 @@ fn take_event_frame(buffer: &mut Vec<u8>) -> anyhow::Result<Option<Value>> {
     Ok(Some(payload))
 }
 
-fn encode_messages(request: &AiRequest) -> anyhow::Result<Vec<Value>> {
+/// 裁剪可能删除首条对话、非文本指令块或未配齐的调用。先在出站副本固化原始边界，
+/// 防止裁剪后内联指令变成前导指令。配置更新是控制项，不是消息。
+pub(crate) fn prepare_history(request: &mut AiRequest) -> Result<(), &'static str> {
+    request.fold_configuration_updates();
+    stravia_protocol_contract::protocol::ir::instructions::materialize_inline_instructions(
+        &mut request.items,
+    )?;
+    // 裸空块列表会被宿主按无内容消息裁掉；空结果仍须占用对应的工具槽位。
+    for item in &mut request.items {
+        if item.role == Role::Assistant {
+            additional_tool_calls(item)?;
+        }
+        if item.role == Role::Tool
+            && matches!(&item.content, MessageContent::Blocks(blocks) if blocks.is_empty())
+        {
+            item.content = MessageContent::Text(String::new().into());
+        }
+    }
+    Ok(())
+}
+
+fn encode_messages(items: &[AiItem]) -> anyhow::Result<(&[AiItem], Vec<Value>)> {
+    let (leading, projected) =
+        stravia_protocol_contract::protocol::ir::instructions::project_instructions(items);
     let mut messages = Vec::new();
-    for item in &request.items {
+    for item in projected {
+        let item = item.map_err(anyhow::Error::msg)?;
         match item.role {
-            Role::System | Role::Developer => {}
+            Role::System | Role::Developer => unreachable!("instructions already projected"),
             Role::User => {
                 let content = encode_user_content(&item.content)?;
                 if !content.is_empty() {
@@ -746,7 +860,7 @@ fn encode_messages(request: &AiRequest) -> anyhow::Result<Vec<Value>> {
                 }
             }
             Role::Assistant => {
-                let content = encode_assistant_content(item)?;
+                let content = encode_assistant_content(item.source)?;
                 // 只含无法承载的受保护推理载荷（且无 tool call）的条目编码为空；
                 // 空 assistant 消息会被上游拒绝，整条跳过。tool 结果只依赖其它
                 // 条目的 tool call，跳过不会破坏配对。
@@ -755,14 +869,22 @@ fn encode_messages(request: &AiRequest) -> anyhow::Result<Vec<Value>> {
                 }
             }
             Role::Tool => {
-                let content = encode_tool_result(item)?;
+                let content = encode_tool_result(item.source)?;
                 if !content.is_empty() {
                     messages.push(json!({"role": "user", "content": content}));
+                } else if let Some(id) = item.source.tool_call_id.as_deref()
+                    && messages.iter().rev().any(|message| {
+                        message["content"].as_array().is_some_and(|parts| {
+                            parts.iter().any(|part| part["toolUse"]["toolUseId"] == id)
+                        })
+                    })
+                {
+                    bail!("Bedrock cannot represent the result of a retained tool call");
                 }
             }
         }
     }
-    Ok(messages)
+    Ok((leading, messages))
 }
 
 fn encode_user_content(content: &MessageContent) -> anyhow::Result<Vec<Value>> {
@@ -1001,8 +1123,15 @@ fn encode_assistant_content(item: &AiItem) -> anyhow::Result<Vec<Value>> {
             parts
         }
     };
-    for call in item.tool_calls.as_deref().unwrap_or_default() {
-        if let Ok(input @ Value::Object(_)) = serde_json::from_str::<Value>(&call.arguments) {
+    for call in additional_tool_calls(item).map_err(anyhow::Error::msg)? {
+        let input = if call.format.is_plain_text() {
+            Some(json!({ "input": call.arguments }))
+        } else {
+            serde_json::from_str::<Value>(&call.arguments)
+                .ok()
+                .filter(Value::is_object)
+        };
+        if let Some(input) = input {
             content.push(json!({"toolUse": {
                 "toolUseId": call.id, "name": call.name, "input": input,
             }}));
@@ -1040,17 +1169,15 @@ fn bedrock_tool_result_content(
         return vec![json!({"json": content})];
     }
     if let Some(text) = content.as_str() {
-        return (!text.is_empty())
-            .then(|| json!({"text": text}))
-            .into_iter()
-            .collect();
+        return vec![json!({"text": text})];
+    }
+    if content.as_array().is_some_and(Vec::is_empty) {
+        return vec![json!({"text": ""})];
     }
     let mut parts = Vec::new();
     for block in content.as_array().into_iter().flatten() {
         if let Some(text) = super::tool_result_block_text(block) {
-            if !text.is_empty() {
-                parts.push(json!({"text": text}));
-            }
+            parts.push(json!({"text": text}));
             continue;
         }
         match block.get("type").and_then(Value::as_str) {
@@ -1095,6 +1222,7 @@ fn encode_tool_result(item: &AiItem) -> anyhow::Result<Vec<Value>> {
     let mut is_error = false;
     let content = match &item.content {
         MessageContent::Text(text) => vec![json!({"text": text})],
+        MessageContent::Blocks(blocks) if blocks.is_empty() => vec![json!({"text": ""})],
         MessageContent::Blocks(blocks) => {
             let mut parts = Vec::new();
             for block in blocks {
@@ -1118,16 +1246,14 @@ fn encode_tool_result(item: &AiItem) -> anyhow::Result<Vec<Value>> {
             parts
         }
     };
-    Ok((!content.is_empty())
-        .then(|| {
-            let mut result = json!({"toolUseId": tool_use_id, "content": content});
-            if is_error {
-                result["status"] = json!("error");
-            }
-            json!({"toolResult": result})
-        })
-        .into_iter()
-        .collect())
+    if content.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut result = json!({"toolUseId": tool_use_id, "content": content});
+    if is_error {
+        result["status"] = json!("error");
+    }
+    Ok(vec![json!({"toolResult": result})])
 }
 
 fn encode_inference_config(request: &AiRequest) -> Map<String, Value> {

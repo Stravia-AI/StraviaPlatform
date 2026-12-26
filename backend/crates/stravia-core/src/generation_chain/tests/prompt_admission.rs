@@ -753,6 +753,7 @@ fn history_boundaries_preserve_gap_identity_and_reject_intra_item_merge() {
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{\"value\":1}".into(),
+        format: Default::default(),
     };
     let split = responses_request(vec![
         AiItem::thinking("reasoning", Some("opaque".into())),

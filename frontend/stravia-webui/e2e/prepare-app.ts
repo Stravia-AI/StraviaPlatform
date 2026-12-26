@@ -1,7 +1,60 @@
+import { emptyStats } from './stats-fixtures'
 import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
 import type { UpdateStatus } from '../src/lib/product-update'
 import type { CapabilitiesResponse, ProviderMetadata, UserSpend } from '../src/lib/types'
+
+export function projectCapabilitiesFixture(project_id: string, enabled = false) {
+  const inherited = {
+    mode: 'inherit',
+    override: { mode: 'inherit' },
+    effective: { enabled: false },
+    global_enabled: false,
+  }
+  const generation = {
+    ...inherited,
+    validation: { valid: false, code: 'media_generation_no_eligible_routes', message: null },
+  }
+  const understanding = {
+    ...inherited,
+    effective: { enabled: false, model_id: null, thinking_level: null, state: 'disabled', eligible_models: [] },
+  }
+  return {
+    project_id,
+    web_search: {
+      ...inherited,
+      global_enabled: enabled,
+      effective: {
+        enabled,
+        revision: 1,
+        updated_at: '',
+        backend: enabled ? { kind: 'external', route_id: 'search' } : null,
+      },
+    },
+    web_fetch: { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled } },
+    media_understanding: {
+      image: understanding,
+      audio: {
+        ...understanding,
+        effective: {
+          ...understanding.effective,
+          mode: 'native_inference',
+          eligible_text_models: [],
+          eligible_stt_routes: [],
+        },
+      },
+    },
+    media_generation: { image: generation, speech: generation },
+    reversible_redaction: {
+      ...inherited,
+      effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
+    },
+  }
+}
+
+export function routePage(items: unknown[]) {
+  return { items, total: items.length }
+}
 
 export const defaultImageCompressionSettings = {
   enabled: true,
@@ -24,6 +77,16 @@ export const communityCapabilities = {
   degraded_reason: null,
   auth_mode: 'single_admin',
 } satisfies CapabilitiesResponse
+
+/** 当前社区版空实例的滚动额度快照，供全局概览和额度状态测试共用。 */
+export const emptyInstanceWindow = {
+  version: 1,
+  window_seconds: 86_400,
+  total: 0,
+  limit: 10_000,
+  available: 10_000,
+  earliest_release_at_ms: null,
+}
 
 const codexManualInput = {
   type: 'callback_url',
@@ -200,17 +263,55 @@ const providerDescriptors = [
   },
 ] satisfies ProviderMetadata[]
 
-const settingValues: Record<string, string> = {
-  artifact_settings: JSON.stringify({
+const settingValues: Record<string, unknown> = {
+  artifact_settings: {
     client_base_url: 'https://client.example/stravia',
     external_signed_downloads: false,
     file_public_base_url: null,
     s3: null,
     image_compression: defaultImageCompressionSettings,
-  }),
-  log_retention_days: '7',
-  outbound_proxy: JSON.stringify({ proxies: [] }),
+  },
+  log_retention_days: 7,
+  outbound_proxy: { proxies: [] },
   update_proxy_mode: 'none',
+  platform_tool_display: 'auto',
+  reversible_redaction_enabled: false,
+  rpm_admission: { preferred_wait_ms: 5000, total_wait_ms: 30000, queue_capacity: 128, destinations: [] },
+}
+export function settingResponse(route: Route, stored?: unknown) {
+  const request = route.request(),
+    key = new URL(request.url()).pathname.split('/').at(-1)!
+  const change = request.method() === 'PUT' ? request.postDataJSON() : undefined
+  let value = change?.setting.value ?? stored ?? settingValues[key]
+  if (key === 'artifact_settings') {
+    const s3 = value.s3
+    value = {
+      worker_s3_presigned_downloads: false,
+      image_compression: defaultImageCompressionSettings,
+      ...value,
+      s3: s3
+        ? {
+            endpoint: s3.endpoint,
+            bucket: s3.bucket,
+            region: s3.region,
+            credentials_expires_at: s3.credentials_expires_at,
+          }
+        : null,
+    }
+  }
+  if (key === 'outbound_proxy')
+    value = {
+      proxies: value.proxies.map((p: { id: string; name: string; url: string }) => {
+        const url = new URL(p.url)
+        const has_credentials = !!url.username || !!url.password
+        url.username = ''
+        url.password = ''
+        return { id: p.id, name: p.name, url: has_credentials ? url.href : p.url, has_credentials }
+      }),
+    }
+  if (key === 'log_retention_days') value = Number(value)
+  if (key === 'reversible_redaction_enabled') value = value === true || value === 'true'
+  return { revision: change ? change.revision + 1 : 0, setting: { key, value } }
 }
 
 interface DesktopOptions {
@@ -246,7 +347,7 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
         unregisterCallback(id: number) {
           callbacks.delete(id)
         },
-        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown }) {
+        async invoke(command: string, args?: { event?: string; handler?: number; input?: unknown; request?: unknown }) {
           await Promise.resolve()
           calls.push(command)
           if (command === 'plugin:event|listen') {
@@ -258,6 +359,15 @@ export async function installDesktop(page: Page, options: DesktopOptions): Promi
           if (command === 'get_desktop_startup_state') return host.__desktopState
           if (command === 'get_server_port') return Number(location.port)
           if (command === 'get_admin_session') return { access_token: 'desktop-session' }
+          if (
+            host.__desktopWorker &&
+            (command === 'get_desktop_worker_state' ||
+              command === 'disable_desktop_worker' ||
+              command === 'import_desktop_worker_offline_package')
+          ) {
+            const worker = host.__desktopWorker as (command: string, request: unknown) => Promise<unknown>
+            return worker(command, args?.request)
+          }
           if (command === 'plan_connect_client' || command === 'apply_connect_client') {
             const connect = host.__connectClient as (command: string, input: unknown) => Promise<unknown>
             return connect(command, args?.input)
@@ -288,6 +398,7 @@ export async function isolateUpdateCheck(context: BrowserContext): Promise<void>
   const data: UpdateStatus = {
     current_version: '0.0.0',
     channel: 'release',
+    revision: 0,
     check_status: 'up-to-date',
     last_success_at: null,
     last_failure: null,
@@ -386,6 +497,7 @@ export async function prepareApp(
   let updateStatus: UpdateStatus = {
     current_version: '0.1.5',
     channel: 'release',
+    revision: 0,
     check_status: 'up-to-date',
     last_success_at: '2026-09-05T00:00:00Z',
     last_failure: null,
@@ -407,6 +519,31 @@ export async function prepareApp(
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
 
+    if (path === '/api-keys') {
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
+      return
+    }
+    if (path === '/projects' && request.method() === 'GET') {
+      await route.fulfill({
+        json: {
+          data: {
+            items: [
+              {
+                id: 'default',
+                name: 'Default',
+                is_default: true,
+                is_enabled: true,
+                allow_all_models: true,
+                model_ids: [],
+                feature_overrides: {},
+              },
+            ],
+            total: 1,
+          },
+        },
+      })
+      return
+    }
     if (path === '/projects/default') {
       await route.fulfill({
         json: {
@@ -417,32 +554,30 @@ export async function prepareApp(
             is_enabled: true,
             allow_all_models: true,
             model_ids: [],
+            feature_overrides: {},
           },
         },
       })
       return
     }
-    if (/^\/projects\/[^/]+\/effective-config$/.test(path)) {
-      const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-      await route.fulfill({
-        json: {
-          data: {
-            project_id: path.split('/')[2],
-            web_search: inherited,
-            web_fetch: inherited,
-            media_understanding: { image: inherited, audio: inherited },
-            media_generation: { image: inherited, speech: inherited },
-            reversible_redaction: {
-              ...inherited,
-              effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
-            },
-          },
-        },
-      })
+    if (/^\/projects\/[^/]+\/capabilities$/.test(path)) {
+      await route.fulfill({ json: { data: projectCapabilitiesFixture(path.split('/')[2]) } })
       return
     }
     if (path === '/plugin-marketplace') {
-      await route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } })
+      await route.fulfill({
+        json: {
+          data: {
+            sources: [],
+            entries: [],
+            bundled: [],
+            refreshing: false,
+            update_count: 0,
+            auto_updates: [],
+            pending_auto_updates: [],
+          },
+        },
+      })
       return
     }
     if (path === '/startup') {
@@ -457,7 +592,7 @@ export async function prepareApp(
         spend_limit: null,
         spend_available: null,
         spend_reset_policy: null,
-        spend: { spent: '0', reset_at: null },
+        spend: { spent: '0', reset_at: null, next_reset_at: null },
       }
       await route.fulfill({ json: { data } })
       return
@@ -491,11 +626,15 @@ export async function prepareApp(
       return handlePreferences(route, preferences, username, path)
     }
     if (path === '/status') {
-      await route.fulfill({ json: { data: { status: 'running' } } })
+      await route.fulfill({ json: { status: 'running', version: '1.0' } })
       return
     }
     if (path === '/capabilities') {
       await route.fulfill({ json: communityCapabilities })
+      return
+    }
+    if (path === '/instance-window') {
+      await route.fulfill({ json: emptyInstanceWindow })
       return
     }
     if (path === '/updates' || path === '/updates/check') {
@@ -520,6 +659,7 @@ export async function prepareApp(
       updateStatus = {
         ...updateStatus,
         channel,
+        revision: updateStatus.revision + 1,
         check_status: 'idle',
         last_success_at: null,
         last_failure: null,
@@ -531,7 +671,11 @@ export async function prepareApp(
     }
     if (path === '/updates/skipped-version') {
       const version = request.postDataJSON()?.version as string | null
-      updateStatus = { ...updateStatus, skipped: version != null && version === updateStatus.available_update?.version }
+      updateStatus = {
+        ...updateStatus,
+        revision: updateStatus.revision + 1,
+        skipped: version != null && version === updateStatus.available_update?.version,
+      }
       await route.fulfill({ json: { data: updateStatus } })
       return
     }
@@ -541,8 +685,7 @@ export async function prepareApp(
       return
     }
     if (path.startsWith('/settings/')) {
-      const key = path.slice('/settings/'.length)
-      await route.fulfill({ json: { data: request.method() === 'GET' ? (settingValues[key] ?? '') : null } })
+      await route.fulfill({ json: { data: settingResponse(route) } })
       return
     }
     if (path.endsWith('/logo')) {
@@ -553,24 +696,31 @@ export async function prepareApp(
       return
     }
     if (path === '/vendors') {
-      await route.fulfill({ json: { data: providerDescriptors } })
+      await route.fulfill({ json: { data: routePage(providerDescriptors) } })
       return
     }
-    if (path === '/providers/configuration-preview') {
+    if (path === '/providers/actions/configuration-preview') {
       const input = request.postDataJSON() as { base_url?: string }
       await route.fulfill({ json: { data: { base_url: input.base_url ?? '', issues: [], network_permissions: [] } } })
+      return
+    }
+    if (path === '/providers' || path === '/models' || path === '/workers' || path.endsWith('/target-statuses')) {
+      await route.fulfill({ json: { data: routePage([]) } })
       return
     }
     if (path === '/catalog/models') {
       await route.fulfill({
         json: {
-          revision: 'test-catalog',
-          generated_at: '2026-08-20T14:01:40Z',
-          models: [
-            { id: 'openai/gpt-5.4', name: 'GPT-5.4' },
-            { id: 'openai/gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
-            { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6' },
-          ],
+          data: {
+            revision: 'test-catalog',
+            generated_at: '2026-08-20T14:01:40Z',
+            total: 3,
+            items: [
+              { id: 'openai/gpt-5.4', name: 'GPT-5.4' },
+              { id: 'openai/gpt-5.3-codex-spark', name: 'GPT-5.3 Codex Spark' },
+              { id: 'anthropic/claude-opus-4.6', name: 'Claude Opus 4.6' },
+            ],
+          },
         },
       })
       return
@@ -613,19 +763,11 @@ export async function prepareApp(
       return
     }
     if (path === '/stats/overview') {
-      await route.fulfill({
-        json: {
-          data: {
-            total_requests: 0,
-            terminal_request_count: 0,
-            failed_request_count: 0,
-            total_input_tokens: null,
-            total_output_tokens: null,
-            currency: { kind: 'usd', symbol: '$' },
-            billing: { amount: '0', known_count: 0, unknown_count: 0 },
-          },
-        },
-      })
+      await route.fulfill({ json: { data: emptyStats.overview } })
+      return
+    }
+    if (path.startsWith('/stats/') && path !== '/stats/runtime-resources') {
+      await route.fulfill({ json: { data: [] } })
       return
     }
     if (path === '/stats/runtime-resources') {
@@ -713,8 +855,22 @@ export async function prepareApp(
       return
     }
     if (path === '/media-understanding') {
-      const disabled = { enabled: false, model_id: null, thinking_level: null, state: 'disabled', eligible_models: [] }
-      await route.fulfill({ json: { data: { image: disabled, audio: disabled } } })
+      const disabled = {
+        revision: 1,
+        enabled: false,
+        model_id: null,
+        thinking_level: null,
+        state: 'disabled',
+        eligible_models: [],
+      }
+      await route.fulfill({
+        json: {
+          data: {
+            image: disabled,
+            audio: { ...disabled, mode: 'native_inference', eligible_text_models: [], eligible_stt_routes: [] },
+          },
+        },
+      })
       return
     }
     if (path === '/media-generation/config') {
@@ -722,6 +878,7 @@ export async function prepareApp(
       await route.fulfill({
         json: {
           data: {
+            revision: 1,
             config: { image: { enabled: false }, speech: { enabled: false } },
             validation: { image: missing, speech: missing },
           },
@@ -771,7 +928,9 @@ export async function prepareApp(
       return
     }
     if (path === '/platform-llm') {
-      await route.fulfill({ json: { data: { route_id: null, status: 'unset', route: null, eligible_routes: [] } } })
+      await route.fulfill({
+        json: { data: { revision: 1, route_id: null, status: 'unset', route: null, eligible_routes: [] } },
+      })
       return
     }
 

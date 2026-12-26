@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 from tests.e2e.storage.test_cli_tools import set_fetch
@@ -83,11 +84,9 @@ def web(cli, admin_env):
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
-            status, saved = http_request("PUT", admin_env["admin"] + "/api/v1/settings/outbound_proxy", {
-                "value": json.dumps({"proxies": [{"id": "fixture", "name": "Fixture",
-                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}),
-            }, admin_env["auth"])
-            assert status == 200 and saved == {"ok": True}, saved
+            status, saved = save_setting(admin_env["admin"] + "/api/v1/settings/outbound_proxy", {"proxies": [{"id": "fixture", "name": "Fixture",
+                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}, admin_env["auth"])
+            assert status == 200 and saved["data"]["setting"]["key"] == "outbound_proxy", saved
             admin(admin_env, "PUT", "web-access/settings", {
                 "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
             })
@@ -116,7 +115,7 @@ def test_read_ranges_and_continue_without_refetch_after_generic_call(cli, web, a
     assert success(cli(*call(page["next_path"]))) == last
     assert success(cli("read", page["read_path"] + ":-1"))["structured_content"]["content"] == LINES[-1]
     assert success(cli("read", ARTICLE + ":1+2"))["structured_content"]["content"] == "".join(LINES[:2])
-    assert admin(admin_env, "GET", "api-keys") == []
+    assert admin(admin_env, "GET", "api-keys")["items"] == []
     set_fetch(admin_env, project, False)
     for path in (ARTICLE, page["next_path"]):
         rejected(cli("read", path), 4)

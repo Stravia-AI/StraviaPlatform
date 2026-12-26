@@ -559,6 +559,39 @@ async fn search_strictly_filters_sources_outside_allowed_domains() {
     assert_eq!(response.results[1].url, "https://docs.rs/");
 }
 #[tokio::test]
+async fn web_provider_concurrent_name_and_singleton_conflicts() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let store = gateway.storage.web_providers().unwrap();
+    for (kind, second, singleton) in [("multiple", "MULTIPLE", false), ("single", "other", true)] {
+        let input = |name: &str| crate::db::models::CreateWebProvider {
+            name: name.into(),
+            kind: kind.into(),
+            api_key: None,
+            proxy_mode: "none".into(),
+            config: None,
+        };
+        let (a, b) = tokio::join!(
+            store.create_with_policy(input(kind), singleton),
+            store.create_with_policy(input(second), singleton)
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert!(
+            a.err()
+                .or_else(|| b.err())
+                .unwrap()
+                .is::<crate::storage::traits::WebProviderConflict>()
+        );
+    }
+    assert_eq!(store.list().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unavailable_factory_skips_offline_provider_while_retaining_available_sources() {
     let directory = tempfile::tempdir().unwrap();
     let worker_available = Arc::new(std::sync::atomic::AtomicBool::new(false));

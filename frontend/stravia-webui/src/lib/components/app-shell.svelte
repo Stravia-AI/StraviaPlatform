@@ -5,7 +5,8 @@ import type { Path } from '$app/types'
 import { resolve } from '$app/paths'
 import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
-import { createQuery } from '@tanstack/svelte-query'
+import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import { ScrollArea } from 'bits-ui'
 import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
 import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
@@ -33,6 +34,7 @@ import ProjectSwitcher from '#lib/components/project-switcher.svelte'
 import ProjectLaunch from '#lib/components/project-launch.svelte'
 import ProjectScope from '#lib/components/project-scope.svelte'
 import ConsoleChatNavigation from '#lib/components/console-chat-navigation.svelte'
+import EditionInfo from '#lib/components/edition-info.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -90,6 +92,7 @@ const workspace = useWorkspaceNavigation(
   () => jumpOpen,
 )
 const { projectQuery, capabilitiesQuery, workspaceHref, isCurrent } = workspace
+const queryClient = useQueryClient()
 const {
   route,
   managedId,
@@ -400,6 +403,7 @@ onMount(() => {
               onNavigate={selectNavigation} />
           {/key}
         {/if}
+        <EditionInfo sidebar capabilities={capabilitiesQuery.isSuccess ? capabilitiesQuery.data : undefined} />
         {#if inAdmin}
           {@render workspaceLink(returnTask ?? '/projects', m.app_shell_project_workspace(), PanelsTopLeftIcon)}
         {:else}
@@ -790,7 +794,11 @@ onMount(() => {
                   retrying={projectQuery.isFetching} />
               {/if}
               {#key project.id}
-                <ProjectScope {project}>{@render children()}</ProjectScope>
+                <ProjectScope
+                  {project}
+                  stale={projectSnapshotStale(queryClient, ['project', project.id], projectQuery)}>
+                  {@render children()}
+                </ProjectScope>
               {/key}
             {:else if !projectQuery.isFetchedAfterMount || projectQuery.isPending}
               <p role="status" class="text-sm text-muted-foreground">{m.common_loading()}</p>

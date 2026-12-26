@@ -197,7 +197,7 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
         ]:
             status, body = http_request("GET", f"{base}/api/v1/{resource}/{identity}", headers=env["auth"])
             assert status == 404, (status, body)
-            assert body == {"error": error}
+            assert body == {"code": "HTTP_404", "message": error, "commit_state": "none", "retryable": False}, body
         wait_until_observations_swept(env, "observations/interactions/historical", "pre-retention interaction")
         assert snapshot(env) == before
         clear(env)

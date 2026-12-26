@@ -146,6 +146,59 @@ async fn model_allowance_suspension_survives_restart_and_invalidates_snapshots()
 }
 
 #[tokio::test]
+async fn copy_provider_misses_do_not_hide_later_results() -> anyhow::Result<()> {
+    let (_directory, _pool, source) = source().await?;
+    let config = RuntimeConfig::attach(source.clone()).await?;
+    for n in 0..3 {
+        let mut input = provider();
+        input.name = format!("Copy {n}");
+        let id = stravia_runtime_contract::identifier::ProviderId::new().into_string();
+        assert!(config.providers().get(&id).await?.is_none());
+        assert!(config.provider_models().find(&id, "short").await?.is_none());
+        let model = crate::provider_models::NewProviderModelRecord {
+            provider_id: id.clone(),
+            model_id: "b/short".into(),
+            source_kind: crate::provider_models::ProviderModelSourceKind::Manual,
+            snapshot_state: crate::provider_models::SnapshotState::Local,
+            source_metadata: None,
+            metadata_source_provider_id: None,
+            presence: crate::provider_models::ProviderModelPresence::Present,
+            selection_policy: crate::provider_models::ProviderModelSelectionPolicy::Auto,
+            metadata: crate::provider_models::ProviderModelMetadata::bare("b/short"),
+        };
+        source
+            .routes()
+            .put_batch(
+                vec![],
+                BindingChanges {
+                    models: vec![model],
+                    connection: Some((input.into_provider(id.clone()), None)),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(config.providers().get(&id).await?.unwrap().id, id);
+        assert_eq!(
+            config
+                .provider_models()
+                .find(&id, "short")
+                .await?
+                .unwrap()
+                .model_id,
+            "b/short"
+        );
+        assert!(
+            config
+                .provider_models()
+                .find(&id, "a/short")
+                .await?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn provider_changes_and_restart_keep_committed_configuration() -> anyhow::Result<()> {
     let (_directory, _pool, source) = source().await?;
     let config = RuntimeConfig::attach(source.clone()).await?;
@@ -360,7 +413,7 @@ async fn api_key_auth_projection_caches_reads_and_invalidates_immediately() -> a
         .spend_limit_nanos;
     config
         .money()
-        .save_custom_currency("CNY", rust_decimal::Decimal::new(72, 1))
+        .save_custom_currency("CNY", rust_decimal::Decimal::new(72, 1), None)
         .await?;
     let converted = auth
         .find_api_key("sk-hot-secret-2")

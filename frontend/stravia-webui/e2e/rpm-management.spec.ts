@@ -16,7 +16,7 @@ test('a global template change updates inheriting projects without touching proj
   management,
 }) => {
   const { id } = await api<Project>(page, '/projects', 'POST', { name: 'Independent' })
-  const effective = (project: string) => api<EffectiveProjectConfigView>(page, `/projects/${project}/effective-config`)
+  const effective = (project: string) => api<EffectiveProjectConfigView>(page, `/projects/${project}/capabilities`)
   await api(page, `/projects/${id}/features/reversible-redaction`, 'PUT', {
     mode: 'override',
     config: { enabled: true },
@@ -107,7 +107,7 @@ test('real management persists root and destination RPM limits and queue setting
       base_url: `${management.origin}/local-upstream/v1`,
     },
     credential: { type: 'api_key', value: 'local-test-secret' },
-    use_proxy: false,
+    proxy_mode: 'none',
   })
   await api(page, `/providers/${provider.id}/models`, 'POST', {
     model_id: 'rpm-upstream',
@@ -157,13 +157,17 @@ test('real management persists root and destination RPM limits and queue setting
   await keyLimit.fill('7')
   await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
   await expect(editor).toBeHidden()
-  expect((await api<ApiKey[]>(page, '/api-keys')).find((item) => item.id === key.id)?.rpm_limit).toBe(7)
+  expect((await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit).toBe(
+    7,
+  )
   await openKey()
   await expect(keyLimit).toHaveValue('7')
   await keyLimit.fill('')
   await editor.getByRole('button', { name: 'Save API Key', exact: true }).click()
   await expect(editor).toBeHidden()
-  expect((await api<ApiKey[]>(page, '/api-keys')).find((item) => item.id === key.id)?.rpm_limit).toBeNull()
+  expect(
+    (await api<{ items: ApiKey[] }>(page, '/api-keys')).items.find((item) => item.id === key.id)?.rpm_limit,
+  ).toBeNull()
   await openKey()
   await expect(keyLimit).toHaveValue('')
   await page.setViewportSize({ width: 390, height: 844 })
@@ -172,7 +176,8 @@ test('real management persists root and destination RPM limits and queue setting
   await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
   await page.setViewportSize({ width: 1280, height: 800 })
 
-  const readRpm = async () => JSON.parse(await api<string>(page, '/settings/rpm_admission')) as RpmConfig
+  const readRpm = async () =>
+    (await api<{ setting: { value: RpmConfig } }>(page, '/settings/rpm_admission')).setting.value
   await goto('/settings?view=advanced')
   // 队列设置以只读摘要呈现，编辑在 Sheet 中显式保存。
   const queue = page.locator('section[aria-labelledby="rpm-wait-title"]')
@@ -195,6 +200,27 @@ test('real management persists root and destination RPM limits and queue setting
     await expect(sheet).toBeHidden()
   }
   let queueSheet = await openQueue()
+  const before = await api<{ revision: number; setting: { key: string; value: RpmConfig } }>(
+    page,
+    '/settings/rpm_admission',
+  )
+  await queueSheet.locator('#rpm-preferred-wait').fill('1500')
+  before.setting.value.queue_capacity = 77
+  await api(page, '/settings/rpm_admission', 'PUT', before)
+  const readback = page.waitForResponse(
+    (response) => response.request().method() === 'GET' && response.url().endsWith('/settings/rpm_admission'),
+  )
+  const conflict = page.waitForResponse(
+    (response) => response.request().method() === 'PUT' && response.url().endsWith('/settings/rpm_admission'),
+  )
+  await queueSheet.getByRole('button', { name: 'Save RPM settings', exact: true }).click()
+  expect((await conflict).status()).toBe(409)
+  expect((await readback).ok()).toBe(true)
+  await expect(queueSheet.locator('#rpm-preferred-wait')).toHaveValue('1500')
+  expect((await readRpm()).queue_capacity).toBe(77)
+  await page.reload()
+  queueSheet = await openQueue()
+  await expect(queueSheet.locator('#rpm-queue-capacity')).toHaveValue('77')
   await queueSheet.locator('#rpm-preferred-wait').fill('1500')
   await queueSheet.locator('#rpm-total-wait').fill('9000')
   await queueSheet.locator('#rpm-queue-capacity').fill('16')
@@ -241,7 +267,7 @@ test('real management persists root and destination RPM limits and queue setting
   await expect(rpmTrigger).toHaveAccessibleName('RPM limit for rpm-upstream: Unlimited')
   expect(await readRpm()).toMatchObject({ preferred_wait_ms: 1500, total_wait_ms: 10000, queue_capacity: 16 })
 
-  const readModel = () => api<ProviderModelDetail>(page, `/providers/${provider.id}/model?model=rpm-upstream`)
+  const readModel = () => api<ProviderModelDetail>(page, `/providers/${provider.id}/model?model_id=rpm-upstream`)
   const initialMetadata = (await readModel()).metadata
   const table = page.locator('.route-desktop-table')
   const contextTrigger = table.getByRole('button', { name: 'Context tokens rpm-upstream', exact: true })
@@ -252,7 +278,7 @@ test('real management persists root and destination RPM limits and queue setting
   await contextTrigger.click()
   await cellEditor.getByRole('spinbutton', { name: 'Context tokens', exact: true }).fill('256000')
   const concurrent = await readModel()
-  await api(page, `/providers/${provider.id}/model`, 'PUT', {
+  await api(page, `/providers/${provider.id}/model`, 'PATCH', {
     model_id: 'rpm-upstream',
     changes: { description: 'Changed by another administrator' },
     revision: concurrent.revision,

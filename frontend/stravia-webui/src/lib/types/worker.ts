@@ -13,7 +13,8 @@ export type WorkerRuntimeConnectionState = 'offline' | 'online' | 'reconnecting_
 
 export type AcceleratorBackend = 'cuda' | 'vulkan' | 'metal' | 'cpu' | (string & {})
 
-export type WorkerCapability = 'tts' | 'stt' | 'media_preprocess' | 'image_generation' | (string & {})
+export type WorkerCapability =
+  'tts' | 'stt' | 'embedding' | 'rerank' | 'media_preprocess' | 'image_generation' | (string & {})
 
 export interface OnlineWorkerRef {
   id: string
@@ -264,12 +265,12 @@ export interface CreateWorkerRequest {
 }
 
 export interface UpdateWorkerRequest {
+  clear_proxy_override?: boolean
   name?: string
   notes?: string
   tags?: string[]
   node_policy?: NodePolicy
 }
-
 export interface DrainWorkerRequest {
   reason?: string
 }
@@ -321,22 +322,6 @@ export interface WorkerDownloadSettings {
   shard_concurrency?: number | null
 }
 
-export interface WorkerHubCredentialSummary {
-  hub: HubKind
-  configured: boolean
-  updated_at?: number | null
-}
-
-export interface WorkerHubCredentialsSummary {
-  huggingface: WorkerHubCredentialSummary
-  modelscope: WorkerHubCredentialSummary
-}
-
-export interface PutHubCredentialRequest {
-  hub: 'huggingface' | 'modelscope'
-  token: string
-}
-
 export type WorkerModelInstallState = 'ready' | 'unavailable'
 
 export type WorkerModelVramState = 'loaded' | 'idle'
@@ -348,7 +333,13 @@ export type WorkerModelSourceKind = 'engine_spec' | 'hf' | 'modelscope' | 'local
 export type WorkerModelLicenseClass = 'commercial_allowed' | 'conditional' | 'non_commercial' | 'unclear' | 'unknown'
 
 export type WorkerModelPurposeKind =
-  'audio_speech' | 'audio_transcription' | 'image_generation' | 'media_preprocess' | (string & {})
+  | 'audio_speech'
+  | 'audio_transcription'
+  | 'embedding'
+  | 'rerank'
+  | 'image_generation'
+  | 'media_preprocess'
+  | (string & {})
 
 export interface WorkerModelCapabilityMetadata {
   supported_purposes: WorkerModelPurposeKind[]
@@ -561,8 +552,6 @@ export type WorkerSseEvent =
 
 export type EngineSpecSourceKind = 'github_upstream' | 'stravia_updater' | 'local_import'
 
-export type ComponentDrainMode = 'graceful' | 'force'
-
 export type PreflightSeverity = 'ok' | 'warning' | 'error'
 
 export interface PreflightCheck {
@@ -609,43 +598,6 @@ export interface WorkerComponentItem {
   latest_release_url?: string | null
   update_available: boolean
   active_job_id?: string | null
-}
-
-export interface WorkerComponentsView {
-  worker_id: string
-  os?: string | null
-  arch?: string | null
-  source_kind: EngineSpecSourceKind
-  upstream_degraded: boolean
-  upstream_error?: string | null
-  components: WorkerComponentItem[]
-}
-
-export interface ComponentPreflightApiRequest {
-  variant?: string | null
-  version?: string | null
-  required_disk_bytes?: number | null
-}
-
-export interface ComponentInstallApiRequest {
-  variant?: string | null
-  version?: string | null
-  drain_mode?: ComponentDrainMode | null
-  source?: unknown
-}
-
-export interface ComponentUninstallApiRequest {
-  force?: boolean
-  drain_mode?: ComponentDrainMode | null
-}
-
-export interface ComponentJobAccepted {
-  job_id: string
-  worker_id: string
-  component_id: string
-  version?: string | null
-  variant?: string | null
-  drain_mode: ComponentDrainMode
 }
 
 // ── 4-Tier Hardware Fit, Installed Model Ops, Discovery, Hub, Card & Downloads ──
@@ -695,7 +647,7 @@ export interface ModelCheckUpdateResponse {
 
 export interface ProbeLocalModelsApiRequest {
   path: string
-  engine_id?: string | null
+  engine_id: string
 }
 
 export interface LocalModelCandidate {
@@ -838,6 +790,7 @@ export interface HubFileEntry {
 }
 
 export interface HubResolveApiRequest {
+  engine_id: string
   hub?: HubKind | null
   query?: string | null
   repo_id?: string | null
@@ -880,6 +833,7 @@ export interface HubResolveApiResponse {
 }
 
 export interface ModelCardApiRequest {
+  engine_id: string
   hub?: HubKind | null
   repo_id: string
   revision?: string | null

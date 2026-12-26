@@ -121,6 +121,9 @@ pub(crate) async fn scope_request<F: Future>(deadline: Instant, work: F) -> F::O
 
 pub(crate) enum ExecutionSource {
     Standalone,
+    Child {
+        run_id: String,
+    },
     InferenceRun {
         run_id: String,
         published_cancellation: CancellationToken,
@@ -398,6 +401,7 @@ fn legacy_catalog_result_keeps_user_fields_and_original_scope() {
         id: "call".into(),
         name: "extension.count".into(),
         arguments: json!({"scope":"group/private", "arguments":{}}).to_string(),
+        format: Default::default(),
     };
     let original = json!({"structured_content":"value", "content":["user field"]});
     let result = ContentBlock::ToolResult {
@@ -431,6 +435,7 @@ fn legacy_history_execution_cannot_be_retrieved_by_its_original_key() {
         id: "call".into(),
         name: crate::public_tools::read::TOOL_NAME.into(),
         arguments: json!({"path":"stravia://history/","body":{"question":"deploy"}}).to_string(),
+        format: Default::default(),
     };
     let result = ContentBlock::ToolResult {
         tool_use_id: call.id.clone(),
@@ -462,6 +467,20 @@ impl Gateway {
         source: ExecutionSource,
     ) -> Result<ToolExecutionOutput, PlatformToolError> {
         use stravia_runtime_contract::hook::PlatformExecutionPolicy;
+        if tool.is_composite() {
+            if !matches!(source, ExecutionSource::InferenceRun { .. })
+                || crate::tool_composition::current().is_none()
+            {
+                return Err(failure("Composite tools require a direct model call"));
+            }
+            // 父调用可跨请求等待；门和有界交接只属于实际派发的子调用。
+            let cancellation = context.cancellation.clone();
+            return tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Ok(ToolExecutionOutput::cancelled()),
+                result = tool.execute(arguments, context) => result.map(ToolExecutionOutput::ordinary),
+            };
+        }
         match tool.execution_policy(&arguments) {
             PlatformExecutionPolicy::Query => tool
                 .execute(arguments, context)
@@ -502,6 +521,7 @@ impl Gateway {
         mut context: ToolExecutionContext,
         source: ExecutionSource,
     ) -> Result<ToolExecutionOutput, PlatformToolError> {
+        let wait_terminal = matches!(source, ExecutionSource::Child { .. });
         let accepted = ACCEPTED_AT
             .try_with(|instant| *instant)
             .unwrap_or_else(|_| tokio::time::Instant::now());
@@ -542,12 +562,11 @@ impl Gateway {
                 retention_raw.as_deref(),
             ),
         );
-        let call = ToolCall {
-            id: stravia_runtime_contract::identifier::new_id().into(),
-            name: tool.external_name().to_owned(),
-            arguments: serde_json::to_string(&arguments)
-                .map_err(|error| failure(error.to_string()))?,
-        };
+        let call = ToolCall::json(
+            stravia_runtime_contract::identifier::new_id(),
+            tool.external_name().to_owned(),
+            serde_json::to_string(&arguments).map_err(|error| failure(error.to_string()))?,
+        );
         let marker = self
             .history_markers
             .create_platform(
@@ -574,7 +593,8 @@ impl Gateway {
                         }
                         ExecutionSource::Standalone => None,
                         // Hook session 的 run_id 不是诊断 Run 身份；缺少诊断时才使用会话 fallback。
-                        ExecutionSource::InferenceRun { run_id, .. } => Some(
+                        ExecutionSource::InferenceRun { run_id, .. }
+                        | ExecutionSource::Child { run_id } => Some(
                             observer
                                 .as_ref()
                                 .map(|observer| observer.run_id().to_owned())
@@ -795,6 +815,10 @@ impl Gateway {
                     }
                 }
                 initial.armed = false;
+                if wait_terminal {
+                    // 交接释放取消所有权，但组合的等待者只消费同一任务的最终交付。
+                    return rx.await.map_err(|_| failure("Background tool outcome unknown"))?;
+                }
                 let execution = self.history_markers.resolve_public_execution(&principal, &id).await.map_err(|error| failure(error.to_string()))?.ok_or_else(|| failure("Tool execution is unavailable"))?;
                 // 到期与完成竞争时仍交付原快速结果，不丢弃已完成的领域输出。
                 if let Ok(result) = rx.try_recv() { return result; }

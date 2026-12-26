@@ -1,6 +1,7 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const QUARTER = 900_000
 const HOUR = 3_600_000
@@ -41,6 +42,7 @@ async function stubStats(page: Page, imageCount = 0) {
       await route.fulfill({
         json: {
           data: {
+            ...emptyStats.overview,
             total_requests: 128,
             terminal_request_count: 128,
             failed_request_count: 2,
@@ -67,6 +69,7 @@ async function stubStats(page: Page, imageCount = 0) {
       for (let at = start; at < end; at += bucket) {
         const special = at === SPECIAL
         data.push({
+          ...emptyStats.series,
           bucket_start: at,
           bucket_ms: bucket,
           request_count: 1,
@@ -95,6 +98,7 @@ async function stubStats(page: Page, imageCount = 0) {
         json: {
           data: [
             {
+              ...emptyStats.model,
               model_id: 'm-1',
               model: period ? 'Hovered model' : 'Everyday model',
               deleted: false,
@@ -115,6 +119,7 @@ async function stubStats(page: Page, imageCount = 0) {
       await route.fulfill({
         json: {
           data: PROVIDERS.map(([provider_id, provider]) => ({
+            ...emptyStats.provider,
             provider_id,
             provider,
             deleted: false,
@@ -133,6 +138,7 @@ async function stubStats(page: Page, imageCount = 0) {
         json: {
           data: [
             {
+              ...emptyStats.apiKey,
               api_key_id: 'key-a',
               deleted: false,
               api_key_name: 'Desktop client',
@@ -243,6 +249,7 @@ test('usage panel switches between API Keys and Projects while preserving projec
       json: {
         data: [
           {
+            ...emptyStats.project,
             project_id: 'project-team',
             project_name: 'Team workspace',
             deleted: false,
@@ -406,11 +413,12 @@ for (const width of [1600, 320]) {
     await prepareApp(page)
     await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
     const requests = await stubStats(page)
-    await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
     await page.route('**/api/v1/stats/workers**', (route) =>
       route.fulfill({
         json: {
           data: ['a', 'b'].map((id) => ({
+            ...emptyStats.worker,
             worker_id: `node-${id}`,
             worker_name: 'Same name',
             upstream_request_count: 5,
@@ -429,6 +437,7 @@ for (const width of [1600, 320]) {
       route.fulfill({
         json: {
           data: ['a', 'b'].map((id) => ({
+            ...emptyStats.project,
             project_id: `team-${id}`,
             project_name: `Team ${id}`,
             request_count: 5,
@@ -591,6 +600,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
       await route.fulfill({
         json: {
           data: {
+            ...emptyStats.overview,
             total_requests: 120,
             terminal_request_count: 100,
             failed_request_count: 2,
@@ -620,6 +630,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
       const data = upstream
         ? [
             {
+              ...emptyStats.model,
               model_id: 'openai/gpt-4o',
               canonical_id: 'openai/gpt-4o',
               deleted: false,
@@ -640,6 +651,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               ],
             },
             {
+              ...emptyStats.model,
               model_id: 'anthropic/claude-sonnet-4-5',
               canonical_id: 'anthropic/claude-sonnet-4-5',
               deleted: false,
@@ -664,6 +676,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               ],
             },
             {
+              ...emptyStats.model,
               model_id: 'google/gemini-2.5-pro',
               canonical_id: 'google/gemini-2.5-pro',
               deleted: false,
@@ -680,6 +693,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               billing: money,
             },
             {
+              ...emptyStats.model,
               model_id: 'deepseek/deepseek-v3',
               canonical_id: 'deepseek/deepseek-v3',
               deleted: false,
@@ -696,6 +710,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               billing: money,
             },
             {
+              ...emptyStats.model,
               model_id: 'qwen/qwen-3',
               canonical_id: 'qwen/qwen-3',
               deleted: false,
@@ -712,8 +727,8 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
               billing: money,
             },
             {
+              ...emptyStats.model,
               model_id: 'custom/local-model',
-              canonical_id: null,
               deleted: false,
               model: 'Custom Local',
               request_count: 2,
@@ -730,6 +745,7 @@ test('Models panel toggles Route vs Upstream, shows merged variants on hover, an
           ]
         : [
             {
+              ...emptyStats.model,
               model_id: 'route-main',
               deleted: false,
               model: 'Route Main',
@@ -816,6 +832,7 @@ test('horizontally scrolling a side-by-side stats table keeps the scrollbar thum
       json: {
         data: [
           {
+            ...emptyStats.provider,
             provider_id: 'provider-long',
             provider: 'Antigravity Google AI Ultra Enterprise Dedicated Cluster (OpenCode)',
             deleted: true,

@@ -27,12 +27,16 @@ let {
   actions,
   table,
   columns,
+  extraFilter,
+  resetExtraFilter,
   searchOnly = false,
   unifiedView = false,
 }: {
   search: ResourceSearch
   label: string
   placeholder?: string
+  extraFilter?: Snippet
+  resetExtraFilter?: () => void
   searchOnly?: boolean
   actions?: Snippet
   table?: DataTableController<T>
@@ -185,6 +189,7 @@ function rememberPosition(node: HTMLElement) {
     </div>
   </div>
   <div class="flex min-h-0 flex-col gap-4 overflow-y-auto overscroll-contain p-4">
+    {@render extraFilter?.()}
     {#each groups as group (group.id)}
       <div class="flex min-w-0 flex-col gap-1.5">
         <h3 class="text-xs font-medium">{group.label}</h3>
@@ -215,7 +220,19 @@ function rememberPosition(node: HTMLElement) {
   </div>
   <div
     class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-    <Button variant="ghost" disabled={!selected} onclick={search.reset}>{m.resource_reset()}</Button>
+    <Button
+      variant="ghost"
+      disabled={!selected && !resetExtraFilter}
+      onclick={() => {
+        search.reset()
+        if (resetExtraFilter) {
+          // 外部条件可能切换搜索范围；同时清除切换后恢复的筛选。
+          resetExtraFilter()
+          search.reset()
+        }
+      }}>
+      {m.resource_reset()}
+    </Button>
     <Button onclick={() => (open = false)}>{m.resource_view({ count: search.rows.length })}</Button>
   </div>
 {/snippet}
@@ -273,7 +290,7 @@ function rememberPosition(node: HTMLElement) {
         {/if}
       </InputGroup.Root>
     {/key}
-    {#if !searchOnly && (groups.length || (narrow && table))}
+    {#if !searchOnly && (extraFilter || groups.length || (narrow && table))}
       <Root bind:open>
         <Trigger>
           {#snippet child({ props })}

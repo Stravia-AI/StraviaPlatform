@@ -36,6 +36,45 @@ use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 
 #[test]
+fn gemini_inline_instructions_stay_in_contents_after_empty_user_is_pruned() {
+    use crate::codec::google::gemini::decoder::GoogleDecoder;
+
+    let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let pair = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    for raw in [
+        None,
+        Some(json!({"role":"user","parts":[{"text":"first"},{"text":"second"}]})),
+    ] {
+        let mut wire = json!({"contents":[{"role":"user","parts":[{"text":"next"}]}]});
+        if let Some(system) = &raw {
+            wire["systemInstruction"] = system.clone();
+        }
+        let mut request = GoogleDecoder
+            .decode_with_model(wire, "model", false)
+            .unwrap();
+        let mut empty = request.items.last().unwrap().clone();
+        empty.content = MessageContent::Blocks(Vec::new());
+        let mut hook = empty.clone();
+        hook.role = Role::System;
+        hook.content = MessageContent::Text("hook".to_owned().into());
+        let next = request.items.len() - 1;
+        request.items.splice(next..next, [empty, hook]);
+
+        let body = pair.encode_request(request).unwrap().body;
+        assert_eq!(body.get("systemInstruction"), raw.as_ref());
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"<system-reminder>hook</system-reminder>"}]},
+                {"role":"user","parts":[{"text":"next"}]}
+            ])
+        );
+    }
+}
+
+#[test]
 fn gemini_tool_result_attachments_keep_payloads_and_call_boundaries() {
     let pair = ProtocolTransform::global()
         .bind(
@@ -553,6 +592,7 @@ fn thinking_replay_matrix_keeps_mixed_text_and_tool_associations() {
                     id: "call_lookup".into(),
                     name: "lookup".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -920,6 +960,7 @@ fn anthropic_tool_result_preserves_json_array_and_native_block_meanings() {
                     id: "call_lookup".into(),
                     name: "lookup".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }),
                 AiItem {
                     role: Role::Tool,
@@ -1104,6 +1145,7 @@ fn replay_drops_only_empty_thinking_and_retains_tools_and_hard_fields() {
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     mixed.meta = Some(
         stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
@@ -1377,6 +1419,7 @@ fn thinking_replay_native_reasoning_keeps_ciphertext_but_moves_content_before_to
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     // 可证明来源的混合条目原样交给 codec；Responses encoder 自行拆出独立 reasoning item。
     assert!(!super::prepare_thinking_replay(&mut request, |_, _| true));
@@ -2934,6 +2977,7 @@ fn responses_reasoning_before_tool_call_is_preserved_for_openai_compatible() {
                     id: "call_media".into(),
                     name: "understand_media".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 }]),
                 tool_call_id: None,
                 meta: None,
@@ -4398,6 +4442,7 @@ fn gemini_stream_encode_omits_invalid_tool_arguments() {
                 index: 0,
                 id: "call_passthrough".into(),
                 name: "local_probe".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -4441,6 +4486,7 @@ fn gemini_stream_encode_omits_argumentless_tool_call() {
             index: 0,
             id: "call_probe".into(),
             name: "local_probe".into(),
+            format: Default::default(),
         }])
         .expect("tool call start stays pending");
     let events = encoder
@@ -4490,11 +4536,13 @@ fn request_boundary_preserves_mixed_content_and_drops_invalid_calls_with_their_r
                     id: "bad-call".into(),
                     name: "invalid_probe".into(),
                     arguments: arguments.into(),
+                    format: Default::default(),
                 },
                 ToolCall {
                     id: "good-call".into(),
                     name: "valid_probe".into(),
                     arguments: "{\"key\":\"value\"}".into(),
+                    format: Default::default(),
                 },
             ]);
             let mut bad_result = AiItem::output_text("unsupported associated result");
@@ -4726,7 +4774,8 @@ fn anthropic_projection_validates_explicit_tool_completions() {
                     AiStreamDelta::ToolCallStart {
                         index,
                         id: id.into(),
-                        name: "lookup".into()
+                        name: "lookup".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index,
@@ -4743,6 +4792,7 @@ fn anthropic_projection_validates_explicit_tool_completions() {
                     id: id.into(),
                     name: "lookup".into(),
                     arguments: arguments.into(),
+                    format: Default::default(),
                 },
             }])
             .unwrap();
@@ -4861,6 +4911,7 @@ fn gemini_stream_encode_passes_valid_tool_arguments() {
                 index: 0,
                 id: "call_probe".into(),
                 name: "local_probe".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -5533,7 +5584,7 @@ fn responses_namespace_collision_fails_closed_on_non_responses_egress() {
 #[test]
 fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_project() {
     use crate::accumulator::StreamResponseAccumulator;
-    use crate::codec::namespace_tools::{NamespaceToolProjection, is_custom_tool_item};
+    use crate::codec::namespace_tools::NamespaceToolProjection;
 
     let patch = "*** Begin Patch\n*** Update File: main.rs\n@@\n-a\n+b\n*** End Patch";
     let raw_request = json!({
@@ -5689,7 +5740,7 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
     let mut acc = StreamResponseAccumulator::default();
     acc.apply_all(&restored_deltas);
     let accumulated = acc.into_ai_response();
-    assert!(is_custom_tool_item(&accumulated.items[0]));
+    assert!(accumulated.items[0].is_custom_tool_item());
     assert_eq!(
         accumulated.items[0].function_call_ref().unwrap().arguments,
         "*** Begin Patch\n*** End Patch"
@@ -5734,4 +5785,155 @@ fn responses_custom_tool_and_original_image_detail_roundtrip_and_cross_protocol_
         completed["response"]["output"][0]["input"],
         "*** Begin Patch\n*** End Patch"
     );
+}
+
+#[test]
+fn open_responses_stream_and_response_split_protocol_violations_from_transient_wire_errors() {
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .expect("open responses pair");
+
+    // 1. 瞬时故障（无效 UTF-8、半截 JSON、EOF 截断无终态事件）保持 TransformError::Wire。
+    let mut bad_utf8 = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        bad_utf8.decode_chunk(&[0xff, 0xfe]),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    let mut bad_json = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        bad_json.decode_chunk(b"event: response.created\ndata: {\"type\":\n\n"),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    let mut truncated_eof = ProtocolTransform::global()
+        .decode_stream(OPEN_RESPONSES_2026_04_24)
+        .unwrap();
+    assert!(matches!(
+        truncated_eof.finish(),
+        Err(TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        })
+    ));
+
+    // 2. 确定性协议违约归类为 TransformError::Protocol。
+    for frame in [
+        // event != payload["type"]
+        "event: response.output_text.delta\ndata: {\"type\":\"response.refusal.delta\",\"sequence_number\":0,\"delta\":\"no\"}\n\n",
+        // 空/空白 event: + {"type":""} 不得被静默吞掉
+        "event:\ndata: {\"type\":\"\"}\n\n",
+        "event:   \ndata: {\"type\":\"\"}\n\n",
+        // 缺失必填 response 字段
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0}\n\n",
+        // sequence_number 类型非法
+        "event: response.future.delta\ndata: {\"type\":\"response.future.delta\",\"sequence_number\":\"bad\"}\n\n",
+        // sequence_number 不连续
+        "event: response.future.delta\ndata: {\"type\":\"response.future.delta\",\"sequence_number\":3}\n\n",
+        // 未收到终态事件即发送 [DONE]
+        "data: [DONE]\n\n",
+    ] {
+        let mut decoder = ProtocolTransform::global()
+            .decode_stream(OPEN_RESPONSES_2026_04_24)
+            .unwrap();
+        assert!(
+            matches!(
+                decoder.decode_chunk(frame.as_bytes()),
+                Err(TransformError::Protocol {
+                    direction: "upstream_stream",
+                    ..
+                })
+            ),
+            "expected TransformError::Protocol for frame: {frame}"
+        );
+    }
+
+    // 非流式响应：未知 status / 缺必填字段归类为 TransformError::Protocol。
+    let mut bad_status = crate::codec::open_responses::formatter::response_resource_snapshot(
+        "resp_1",
+        "gpt-5.4",
+        "future_status",
+        Vec::new(),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+    );
+    assert!(matches!(
+        pair.decode_response(bad_status.clone()),
+        Err(TransformError::Protocol {
+            direction: "upstream_response",
+            ..
+        })
+    ));
+    bad_status.as_object_mut().unwrap().remove("temperature");
+    assert!(matches!(
+        pair.decode_response(bad_status),
+        Err(TransformError::Protocol {
+            direction: "upstream_response",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn wrapped_protocol_violation_error_chain_stays_protocol_error() {
+    let wrapped = crate::transform::protocol_violation(anyhow::anyhow!("mismatched event type"))
+        .context("outer decoding context");
+    // 幂等包装不丢弃原有错误链。
+    let rewrapped = crate::transform::protocol_violation(wrapped);
+    let err = crate::transform::upstream_decode_error(
+        OPEN_RESPONSES_2026_04_24,
+        crate::transform::TransformDirection::UpstreamStream,
+        rewrapped,
+    );
+    assert!(matches!(
+        err,
+        TransformError::Protocol {
+            direction: "upstream_stream",
+            ..
+        }
+    ));
+    assert!(err.to_string().contains("outer decoding context"));
+
+    // parse_websocket_event 传入空 type 经 upstream_decode_error 仍归类为 Protocol（非 Wire）。
+    let mut ws_parser = crate::codec::open_responses::parser::ResponsesStreamParser::new();
+    let ws_empty_err = ws_parser
+        .parse_websocket_event(&serde_json::json!({ "type": "" }))
+        .expect_err("empty websocket event type must fail");
+    assert!(matches!(
+        crate::transform::upstream_decode_error(
+            OPEN_RESPONSES_2026_04_24,
+            crate::transform::TransformDirection::UpstreamStream,
+            ws_empty_err,
+        ),
+        TransformError::Protocol {
+            direction: "upstream_stream",
+            ..
+        }
+    ));
+
+    // 普通上下文错误未标记 ProtocolViolation，仍保持可重试 Wire。
+    let transient = anyhow::anyhow!("unexpected EOF").context("outer transport context");
+    let wire_err = crate::transform::upstream_decode_error(
+        OPEN_RESPONSES_2026_04_24,
+        crate::transform::TransformDirection::UpstreamStream,
+        transient,
+    );
+    assert!(matches!(
+        wire_err,
+        TransformError::Wire {
+            direction: "upstream_stream",
+            ..
+        }
+    ));
 }

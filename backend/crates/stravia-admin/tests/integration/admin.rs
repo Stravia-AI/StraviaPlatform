@@ -2,7 +2,7 @@ use std::sync::Arc;
 use stravia_admin::GatewayAdminExt;
 
 use async_trait::async_trait;
-use stravia_admin::{CopyProviderOptions, ProviderConfigurationPreviewInput};
+use stravia_admin::ProviderConfigurationPreviewInput;
 use stravia_core::Gateway;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::*;
@@ -502,12 +502,14 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
         .admin()
         .get_provider_model(&provider.id, &model.id)
         .await?;
+    assert_eq!(original.metadata.registered_output(), Some(128_000));
     let changes = std::collections::BTreeMap::from([
         (
             "description".to_string(),
             serde_json::json!("Locally curated description"),
         ),
         ("limit.context".to_string(), serde_json::json!(256 * 1024)),
+        ("limit.output".to_string(), serde_json::json!(42_000)),
         (
             "reasoning_efforts".to_string(),
             serde_json::json!(["none", "low", "medium", "high", "xhigh"]),
@@ -572,6 +574,7 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
     for field in [
         ProviderModelField::Description,
         ProviderModelField::LimitContext,
+        ProviderModelField::LimitOutput,
         ProviderModelField::ReasoningEfforts,
         ProviderModelField::CostInput,
         ProviderModelField::CostOutput,
@@ -605,11 +608,13 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
         frozen.snapshot_state,
         SnapshotState::Imported { .. }
     ));
+    assert_eq!(frozen.metadata.registered_output(), Some(42_000));
     assert_eq!(
         frozen.pinned_fields,
         vec![
             ProviderModelField::Description,
             ProviderModelField::LimitContext,
+            ProviderModelField::LimitOutput,
             ProviderModelField::ReasoningEfforts,
             ProviderModelField::CostInput,
             ProviderModelField::CostOutput,
@@ -734,10 +739,16 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
             &model.id,
             RestoreProviderModelSync {
                 revision: enabled.revision,
-                fields: vec!["description".into(), "reasoning_efforts".into()],
+                fields: vec![
+                    "description".into(),
+                    "reasoning_efforts".into(),
+                    "limit.output".into(),
+                ],
             },
         )
         .await?;
+    assert_eq!(restored.metadata.registered_output(), Some(128_000));
+    assert_eq!(restored.metadata.registered_context(), Some(256 * 1024));
     assert_ne!(
         restored.metadata.description.as_deref(),
         Some("Locally curated description")
@@ -1170,6 +1181,7 @@ async fn custom_provider_resync_fills_bare_discovered_canonical_templates() -> a
                 selection_policy: ProviderModelSelectionPolicy::Auto,
                 metadata: ProviderModelMetadata {
                     limit: Some(stravia_core::provider_models::ModelLimit {
+                        output: None,
                         context: Some(256 * 1024),
                     }),
                     reasoning_efforts: Some(vec!["low".into(), "high".into()]),
@@ -1254,39 +1266,7 @@ async fn custom_provider_resync_fills_bare_discovered_canonical_templates() -> a
 }
 
 #[tokio::test]
-async fn copy_provider_creates_disabled_provider_with_copy_suffix() -> anyhow::Result<()> {
-    let (data_dir, gw) = build_gateway().await?;
-    let original = gw
-        .admin()
-        .create_provider(api_key_provider_input("source-provider"))
-        .await?;
-
-    let copied = gw.admin().copy_provider(&original.id).await?;
-
-    assert_ne!(copied.id, original.id);
-    assert_eq!(copied.name, "source-provider_Copy");
-    assert_eq!(copied.vendor, original.vendor);
-    assert_eq!(copied.protocol, original.protocol);
-    assert_eq!(copied.base_url, original.base_url);
-    assert_eq!(copied.preset_key, original.preset_key);
-    assert_eq!(copied.channel, original.channel);
-    assert_eq!(copied.models_source, original.models_source);
-    assert_eq!(copied.static_models, original.static_models);
-    assert_eq!(copied.api_key, original.api_key);
-    assert_eq!(copied.auth_mode, original.auth_mode);
-    assert_eq!(copied.proxy_mode, original.proxy_mode);
-    assert!(original.is_enabled);
-    assert!(!copied.is_enabled);
-
-    gw.shutdown().await;
-    drop(gw);
-    data_dir.close()?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn upgraded_cloud_provider_can_be_edited_and_copied_with_separated_fields()
--> anyhow::Result<()> {
+async fn upgraded_cloud_provider_can_be_edited_with_separated_fields() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
     let original = gw
         .storage
@@ -1319,24 +1299,18 @@ async fn upgraded_cloud_provider_can_be_edited_and_copied_with_separated_fields(
             },
         )
         .await?;
-    let copied = gw.admin().copy_provider(&updated.id).await?;
-
     assert_eq!(updated.name, "edited-upgraded-azure");
-    assert_eq!(copied.name, "edited-upgraded-azure_Copy");
-    assert!(!copied.is_enabled);
-    for provider in [&updated, &copied] {
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&provider.adapter_credentials)?,
-            serde_json::json!({"apiKey": "fixture-secret"})
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&provider.vendor_options)?,
-            serde_json::json!({
-                "apiVersion": "2025-04-01-preview",
-                "resourceName": "legacy-resource"
-            })
-        );
-    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&updated.adapter_credentials)?,
+        serde_json::json!({"apiKey": "fixture-secret"})
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&updated.vendor_options)?,
+        serde_json::json!({
+            "apiVersion": "2025-04-01-preview",
+            "resourceName": "legacy-resource"
+        })
+    );
     gw.shutdown().await;
     drop(gw);
     data_dir.close()?;
@@ -1392,26 +1366,7 @@ async fn provider_update_keeps_the_selected_option_immutable() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn copy_provider_uses_numbered_suffix_when_copy_name_exists() -> anyhow::Result<()> {
-    let (data_dir, gw) = build_gateway().await?;
-    let original = gw
-        .admin()
-        .create_provider(api_key_provider_input("source-provider"))
-        .await?;
-    gw.admin().copy_provider(&original.id).await?;
-
-    let second_copy = gw.admin().copy_provider(&original.id).await?;
-
-    assert_eq!(second_copy.name, "source-provider_Copy2");
-
-    gw.shutdown().await;
-    drop(gw);
-    data_dir.close()?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn copy_provider_can_copy_matching_route_targets_to_copied_provider() -> anyhow::Result<()> {
+async fn copy_provider_targets_adds_connected_provider_once() -> anyhow::Result<()> {
     let (data_dir, gw) = build_gateway().await?;
     let original = gw
         .admin()
@@ -1466,17 +1421,21 @@ async fn copy_provider_can_copy_matching_route_targets_to_copied_provider() -> a
         })
         .await?;
 
-    let copied = gw
-        .admin()
-        .copy_provider_with_options(
+    let admin = gw.admin();
+    let request = uuid::Uuid::new_v4();
+    let connect = || {
+        admin.connect_provider_copy(
             &original.id,
-            CopyProviderOptions {
-                append_targets: true,
-            },
+            request,
+            true,
+            api_key_provider_input("renamed-provider"),
+            None,
         )
-        .await?;
-
-    assert!(!copied.is_enabled);
+    };
+    let (copied, published) = connect().await?;
+    assert!(published);
+    assert!(copied.is_enabled);
+    assert_eq!(connect().await?.0.id, copied.id);
     let copied_provider_model = gw
         .admin()
         .get_provider_model(&copied.id, "source-upstream-model")
@@ -1577,7 +1536,15 @@ async fn copy_provider_does_not_append_targets_by_default() -> anyhow::Result<()
         })
         .await?;
 
-    gw.admin().copy_provider(&original.id).await?;
+    gw.admin()
+        .connect_provider_copy(
+            &original.id,
+            uuid::Uuid::new_v4(),
+            false,
+            api_key_provider_input("another-provider"),
+            None,
+        )
+        .await?;
 
     let models = gw.admin().list_models().await?;
     assert_eq!(models.len(), 1);

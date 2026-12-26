@@ -20,6 +20,7 @@ use crate::storage::traits::ProviderModelStore;
 
 #[derive(sqlx::FromRow)]
 struct ProviderModelRow {
+    vendor: Option<String>,
     provider_id: String,
     model_id: String,
     source_kind: String,
@@ -57,6 +58,7 @@ impl ProviderModelStore for PostgresStorage {
         let rows = sqlx::query_as::<_, ProviderModelRow>(
     r#"SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json, metadata_source_provider_id,
               presence, selection_policy, metadata_json::text AS metadata_json,
+              (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
               revision, created_at::text AS created_at, updated_at::text AS updated_at
        FROM provider_models
        WHERE provider_id = $1
@@ -72,6 +74,35 @@ impl ProviderModelStore for PostgresStorage {
                 decode_record(row, cost_rules)
             })
             .collect()
+    }
+
+    async fn route_model_specs(
+        &self,
+        targets: &std::collections::HashSet<(String, String)>,
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
+        let rows = sqlx::query_as::<_, ProviderModelRow>(
+            r#"WITH wanted(p, m) AS (
+                   SELECT value->>0, value->>1 FROM jsonb_array_elements($1::jsonb)
+               )
+               SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json,
+                      (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
+                      metadata_source_provider_id, presence, selection_policy, metadata_json::text AS metadata_json,
+                      revision, created_at::text AS created_at, updated_at::text AS updated_at
+               FROM provider_models
+               WHERE (provider_id, model_id) IN (SELECT p, m FROM wanted)
+                  OR provider_id IN (SELECT p FROM wanted WHERE NOT EXISTS (
+                      SELECT 1 FROM provider_models WHERE provider_id = p AND model_id = m
+                  ))"#,
+        )
+        .bind(serde_json::to_string(targets)?)
+        .fetch_all(&self.pool)
+        .await?;
+        crate::provider_models::ModelIndex::project_rows(
+            targets,
+            rows,
+            |row| (&row.provider_id, &row.model_id),
+            |row| decode_record(row, Vec::new()),
+        )
     }
 
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
@@ -674,7 +705,7 @@ async fn save_summary(
     Ok(())
 }
 
-async fn insert_change(
+pub(super) async fn insert_change(
     tx: &mut Transaction<'_, Postgres>,
     record: &ModelChangeRecord,
 ) -> anyhow::Result<()> {
@@ -708,6 +739,7 @@ async fn get_record(
     let row = sqlx::query_as::<_, ProviderModelRow>(
         r#"SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json, metadata_source_provider_id,
                   presence, selection_policy, metadata_json::text AS metadata_json,
+                  (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
                   revision, created_at::text AS created_at, updated_at::text AS updated_at
            FROM provider_models
            WHERE provider_id = $1 AND model_id = $2"#,
@@ -793,7 +825,8 @@ fn decode_record(
         created_at: row.created_at,
         updated_at: row.updated_at,
         cost_rules,
-    })
+    }
+    .with_legacy_discovered_output(row.vendor.as_deref()))
 }
 
 fn decode_rule(row: CostRuleRow) -> anyhow::Result<ProviderModelCostRule> {
@@ -875,7 +908,7 @@ async fn apply_discovered_metadata_update(
     replace_cost_rules(tx, provider_id, &update.model_id, &metadata.cost_rules()).await
 }
 
-async fn insert_record(
+pub(super) async fn insert_record(
     tx: &mut Transaction<'_, Postgres>,
     input: NewProviderModelRecord,
 ) -> anyhow::Result<()> {
@@ -1012,7 +1045,7 @@ async fn model_exists(
 }
 
 /// 持有 epoch 行锁直至整笔配置提交；解析与溢出行为与其他后端一致。
-async fn bump_config_epoch(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<()> {
+pub(super) async fn bump_config_epoch(tx: &mut Transaction<'_, Postgres>) -> anyhow::Result<()> {
     sqlx::query(
         r#"INSERT INTO settings (name, value, updated_at)
            VALUES ($1, '0', CURRENT_TIMESTAMP)
@@ -1302,6 +1335,36 @@ mod tests {
             )
             .await
             .expect("seed Provider Model");
+    }
+
+    #[tokio::test]
+    async fn route_projection_batches_legacy_specs_and_alias_candidates() {
+        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
+            return;
+        };
+        seed_provider_and_model(&storage, &pool).await;
+        sqlx::query(
+            "UPDATE provider_models SET metadata_json = $1::jsonb WHERE model_id = 'model'",
+        )
+        .bind(serde_json::json!({"id":"model", "max_tokens":128000}).to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE providers SET vendor = 'claude-code' WHERE id = 'provider'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO provider_models(provider_id, model_id, source_kind, presence, metadata_json) VALUES ('provider','unrelated','manual','present',$1::jsonb)")
+            .bind(serde_json::json!({"id":1}).to_string()).execute(&pool).await.unwrap();
+        for name in ["model", "MODEL"] {
+            let key = ("provider".into(), name.into());
+            let rows = storage
+                .route_model_specs(&std::collections::HashSet::from([key.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(rows[&key].metadata.registered_output(), Some(128_000));
+        }
+        cleanup(admin, pool, &schema).await;
     }
 
     async fn insert_route(pool: &PgPool, storage_id: &str, route_id: &str, enabled: bool) {

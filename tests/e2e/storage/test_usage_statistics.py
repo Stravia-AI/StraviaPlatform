@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
     create_scoped_project,
@@ -124,7 +125,7 @@ def usage_upstream():
                         sources.extend(source["path"] for source in envelope.get("media", []))
                 if sources:
                     answer = json.dumps({
-                        "answer": "A single pixel. " + " ".join(f"[{path}]" for path in sources),
+                        "answer": getattr(self.server, "media_answer_prefix", "A single pixel. ") + " ".join(f"[{path}]" for path in sources),
                         "artifacts": [{"path": path} for path in sources], "limitations": [],
                     })
             if request["messages"][-1]["role"] == "tool" and request["messages"][-1].get("tool_call_id") == "private-read":
@@ -422,7 +423,7 @@ def route_with_targets(env, model, targets):
 def provider_id(env, name):
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    return next(item["id"] for item in body["data"] if item["name"] == name)
+    return next(item["id"] for item in body["data"]["items"] if item["name"] == name)
 
 
 def _run_sql(env, statements):
@@ -471,10 +472,7 @@ def suspend_provider_allowance(env, provider):
 
 
 def set_retention_days(env, days):
-    status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/log_retention_days",
-        payload={"value": str(days)}, headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(str(days)), env["auth"])
     assert status == 200, body
 
 
@@ -662,10 +660,10 @@ def test_stats_filters_scope_overview_and_series_to_selected_identities(usage_en
     clear(env)
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    providers = {item["name"]: item["id"] for item in body["data"]}
+    providers = {item["name"]: item["id"] for item in body["data"]["items"]}
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
-    api_keys = {item["name"]: item["id"] for item in body["data"]}
+    api_keys = {item["name"]: item["id"] for item in body["data"]["items"]}
     provider_a = providers["usage-filter-a-provider"]
     provider_b = providers["usage-filter-b-provider"]
     key_a = api_keys["usage-filter-a-key"]
@@ -740,7 +738,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         ("providers", provider_id, {"name": "renamed provider"}),
         ("api-keys", key_id, {"name": "renamed key"}),
     ]:
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
+        status, body = http_request("PATCH", f"{env['admin']}/api/v1/{resource}/{identity}", payload=update, headers=env["auth"])
         assert status == 200, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 200, body
@@ -760,7 +758,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
         renamed_history[view] = rows[0]
     for resource, identity in [("api-keys", key_id), ("models", "usage-identity"), ("providers", provider_id)]:
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
-        assert status == 200, body
+        assert status == (200 if resource == "api-keys" else 204), body
         status, body = http_request("GET", f"{env['admin']}/api/v1/{resource}/{identity}", headers=env["auth"])
         missing_error = {
             "models": f"Route not found: {identity}",
@@ -768,7 +766,7 @@ def test_deleted_recreated_and_renamed_resources_keep_distinct_history(usage_env
             "api-keys": "api key not found",
         }[resource]
         assert status == 404, (status, body)
-        assert body == {"error": missing_error}, body
+        assert body == {"code": "HTTP_404", "message": missing_error, "commit_state": "none", "retryable": False}, body
     status, body = _proxy(env, key, "usage-identity", [{"role": "user", "content": "known"}])
     assert status == 401, body
     recreated_model, recreated_key = _create_route(env, "usage-identity")
@@ -827,7 +825,7 @@ def test_retention_setting_and_debug_cleanup_do_not_reset_usage(usage_env):
     assert status == 200, body
     assert body["data"]["always_on"] is True
     for days in (30, 7):
-        status, body = http_request("PUT", f"{env['admin']}/api/v1/settings/log_retention_days", payload={"value": str(days)}, headers=env["auth"])
+        status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(str(days)), env["auth"])
         assert status == 200, body
         assert {view: stats(env, view) for view in before} == before
     clear(env)
@@ -1114,7 +1112,7 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     _, no_target_key = _create_route(env, no_target_model, retry_budget=0)
     disabled = provider_id(env, f"{no_target_model}-provider")
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/providers/{disabled}",
+        "PATCH", f"{env['admin']}/api/v1/providers/{disabled}",
         payload={"is_enabled": False}, headers=env["auth"],
     )
     assert status == 200, body
@@ -1127,7 +1125,7 @@ def test_no_eligible_target_and_quota_suspension_fail_without_upstream_attempts(
     # SQL 直写不会刷新 SQLite 的停供快照。清理前一场景的 Provider，经管理 API 使路由缓存失效。
     for resource in (f"models/{no_target_model}", f"providers/{disabled}"):
         status, body = http_request("DELETE", f"{env['admin']}/api/v1/{resource}", headers=env["auth"])
-        assert status == 200, body
+        assert status == 204 and body == "", (status, body)
     status, body = _proxy(env, quota_key, quota_model, [{"role": "user", "content": "quota"}])
     assert status == 429, body
 
@@ -1239,9 +1237,11 @@ def test_capability_upstream_failure_counts_as_upstream_error(usage_env):
         )
         assert status == 200, body
         vision_route = body["data"]["id"]
+        status, snapshot = http_request("GET", env["admin"] + "/api/v1/media-understanding", headers=env["auth"])
+        assert status == 200
         status, body = http_request(
             "PUT", f"{env['admin']}/api/v1/media-understanding/image",
-            payload={"enabled": True, "model_id": vision_route, "thinking_level": "medium"},
+            payload={"revision": snapshot["data"]["image"]["revision"], "enabled": True, "model_id": vision_route, "thinking_level": "medium"},
             headers=env["auth"],
         )
         assert status == 200, body
@@ -1277,15 +1277,12 @@ def test_rpm_unsent_request_contributes_no_upstream_attempt(usage_env):
     target = body["data"]["targets"][0]
     status, body = http_request("GET", f"{env['admin']}/api/v1/settings/rpm_admission", headers=env["auth"])
     assert status == 200, body
-    config = json.loads(body["data"])
+    config = body["data"]["setting"]["value"]
     config.update({"preferred_wait_ms": 0, "total_wait_ms": 0})
     config["destinations"] = [{
         "provider_id": target["provider_id"], "model": target["model"], "rpm_limit": 1,
     }]
-    status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/rpm_admission",
-        payload={"value": json.dumps(config)}, headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/rpm_admission", config, env["auth"])
     assert status == 200, body
 
     status, body = _proxy(env, key, model, [{"role": "user", "content": "known"}])

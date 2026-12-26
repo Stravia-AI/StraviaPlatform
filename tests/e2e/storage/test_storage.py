@@ -461,7 +461,7 @@ def test_postgres_installs_schema_and_reconnects_without_replacing_owner(
                 assert status == 200, body
                 status, body = owner.request("GET", "/api/v1/providers")
                 assert status == 200, body
-                assert provider_id in {provider["id"] for provider in body["data"]}
+                assert provider_id in {provider["id"] for provider in body["data"]["items"]}
 
                 status, body = http_request(
                     "POST",

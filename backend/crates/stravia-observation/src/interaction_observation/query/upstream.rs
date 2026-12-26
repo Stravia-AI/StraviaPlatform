@@ -3,7 +3,7 @@ use super::*;
 // 上游错误按 Target 尝试计：尝试终态失败且错误来源为上游，含 capability 尝试。
 // 本地准备失败、未发送、取消、中断与观察丢失的尝试 error_source 不是上游或状态
 // 不是 failed，因此不会出现。明细随所属运行由保留期扫描删除。
-fn upstream_error_select() -> String {
+pub(super) fn upstream_error_select() -> String {
     format!(
         "
 SELECT a.id,a.run_id,a.interaction_id,i.root_id,r.route_id,
@@ -335,31 +335,89 @@ impl ObservationStore {
     pub async fn list_worker_target_attempts(
         &self,
         worker_id: &str,
+        after: Option<(bool, i64, &str)>,
         limit: i64,
-    ) -> anyhow::Result<Vec<WorkerTargetAttemptRecord>> {
+    ) -> anyhow::Result<(usize, Vec<WorkerTargetAttemptRecord>)> {
+        // 与管理层合并下载、推理任务时采用相同的降序键。游标只限制数据页，不能截断总数。
+        let (active, timestamp, id) = after.unwrap_or((false, 0, ""));
         let limit = limit.clamp(1, 500);
-        let rows: Vec<WorkerTargetAttemptRecord> = match self {
-            Self::Sqlite(pool, _) => sqlx::query_as(
-                "SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message \
-                 FROM target_attempt_observations \
-                 WHERE backend_kind='worker' AND worker_id=? \
-                 ORDER BY started_at DESC, id DESC LIMIT ?",
-            )
-            .bind(worker_id)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?,
-            Self::Postgres(pool, _) => sqlx::query_as(
-                "SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message \
-                 FROM target_attempt_observations \
-                 WHERE backend_kind='worker' AND worker_id=$1 \
-                 ORDER BY started_at DESC, id DESC LIMIT $2",
-            )
-            .bind(worker_id)
-            .bind(limit)
-            .fetch_all(pool)
-            .await?,
-        };
-        Ok(rows)
+        // 同一语句共享快照。空页仍保留一行总数，避免越过末尾时把总数误报为零。
+        const SQL: &str = "WITH page AS (
+            SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message
+            FROM target_attempt_observations
+            WHERE backend_kind='worker' AND worker_id=$1
+              AND ($2 OR (status='running',started_at,id) < ($3,$4,$5))
+            ORDER BY (status='running') DESC,started_at DESC,id DESC LIMIT $6
+        ) SELECT totals.total, page.* FROM (
+            SELECT COUNT(*) AS total FROM target_attempt_observations WHERE backend_kind='worker' AND worker_id=$1
+        ) totals LEFT JOIN page ON TRUE ORDER BY (page.status='running') DESC,page.started_at DESC,page.id DESC";
+        macro_rules! page {
+            ($pool:expr) => {{
+                let rows = sqlx::query(SQL)
+                    .bind(worker_id)
+                    .bind(after.is_none())
+                    .bind(active)
+                    .bind(timestamp)
+                    .bind(id)
+                    .bind(limit)
+                    .fetch_all($pool)
+                    .await?;
+                let first = rows.first().context("missing worker attempt count")?;
+                let count = usize::try_from(first.try_get::<i64, _>("total")?)?;
+                let items = if first.try_get::<Option<&str>, _>("id")?.is_none() {
+                    Vec::new()
+                } else {
+                    rows.iter()
+                        .map(WorkerTargetAttemptRecord::from_row)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                Ok((count, items))
+            }};
+        }
+        match self {
+            Self::Sqlite(pool, _) => page!(pool),
+            Self::Postgres(pool, _) => page!(pool),
+        }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn worker_attempts_count_and_cursor_are_independent_of_sample_size() -> anyhow::Result<()> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await?;
+    let store = ObservationStore::Sqlite(
+        pool.clone(),
+        crate::flight_recorder::FlightRecorderEngine::degraded(),
+    );
+    assert!(
+        store
+            .list_worker_target_attempts("w", None, 2)
+            .await
+            .is_err()
+    );
+    sqlx::query("CREATE TABLE target_attempt_observations AS WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<601)
+       SELECT CAST(n AS TEXT) AS id,NULL AS interaction_id,'r' AS run_id,'worker' AS backend_kind,'w' AS worker_id,NULL AS engine_id,NULL AS upstream_model,NULL AS route_purpose,
+       CASE WHEN n=1 THEN 'running' ELSE 'done' END AS status,n AS started_at,NULL AS duration_ms,NULL AS image_count,NULL AS input_characters,NULL AS audio_duration_ms,NULL AS error_code,NULL AS error_message FROM seq").execute(&pool).await?;
+    let (total, rows) = store.list_worker_target_attempts("w", None, 2).await?;
+    assert_eq!(total, 601);
+    assert_eq!((&*rows[0].id, &*rows[1].id), ("1", "601"));
+    let (total, next) = store
+        .list_worker_target_attempts("w", Some((false, 100, "100")), 2)
+        .await?;
+    assert_eq!(total, 601);
+    assert_eq!(next[0].id, "99");
+    let (count, empty) = store
+        .list_worker_target_attempts("w", Some((false, 2, "2")), 2)
+        .await?;
+    assert_eq!(count, 601);
+    assert!(empty.is_empty());
+    let (count, empty) = store
+        .list_worker_target_attempts("unknown", None, 2)
+        .await?;
+    assert_eq!(count, 0);
+    assert!(empty.is_empty());
+    Ok(())
 }

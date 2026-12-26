@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -10,6 +11,7 @@ const CURRENCY = { kind: 'usd' as const, symbol: '$' }
 const emptyMoney = { amount: '0', known_count: 0, unknown_count: 0 }
 const knownMoney = { amount: '0.01', known_count: 1, unknown_count: 0 }
 const overview = (requests = 12) => ({
+  ...emptyStats.overview,
   total_requests: requests,
   terminal_request_count: requests,
   failed_request_count: 0,
@@ -47,6 +49,7 @@ async function fixture(page: Page, intercept?: (route: Route, url: URL) => Promi
         json: {
           data: [
             {
+              ...emptyStats.series,
               bucket_ms: bucketMs,
               bucket_start: Number(url.searchParams.get('start_at')),
               request_count: 12,
@@ -182,7 +185,9 @@ test('project usage pins every query, preserves time and separates billing from 
     return true
   })
   const projects = ['alpha', 'beta'].map((id) => ({ id, name: id, is_enabled: true }))
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   for (const { id } of projects) {
     await page.route('**/api/v1/projects/' + id, (route) =>
       route.fulfill({ json: { data: { id, name: id, is_enabled: true } } }),
@@ -464,6 +469,7 @@ test.describe('statistics absolute time windows', () => {
       await route.fulfill({
         json: {
           data: [...totals].map(([bucket_start, tokens]) => ({
+            ...emptyStats.series,
             bucket_start,
             bucket_ms: bucketMs,
             request_count: tokens,
@@ -536,6 +542,7 @@ test.describe('statistics absolute time windows', () => {
       let data: Record<string, unknown>[]
       if (endpoint === 'models') {
         data = identities.map(({ suffix, deleted, requests }) => ({
+          ...emptyStats.model,
           model_id: `model-${suffix}`,
           model: 'Reused model name',
           deleted,
@@ -550,6 +557,7 @@ test.describe('statistics absolute time windows', () => {
         }))
       } else if (endpoint === 'providers') {
         data = identities.map(({ suffix, deleted, requests }) => ({
+          ...emptyStats.provider,
           provider_id: `provider-${suffix}`,
           provider: 'Reused service name',
           deleted,
@@ -562,6 +570,7 @@ test.describe('statistics absolute time windows', () => {
         }))
       } else if (endpoint === 'api-keys') {
         data = identities.map(({ suffix, deleted, requests }) => ({
+          ...emptyStats.apiKey,
           api_key_id: `key-${suffix}`,
           api_key_name: 'Reused key name',
           deleted,
@@ -736,6 +745,7 @@ test.describe('statistics range dialog validation', () => {
 
 const resourceTotal = 12
 const providerRows = Array.from({ length: resourceTotal }, (_, index) => ({
+  ...emptyStats.provider,
   provider_id: `provider-${index + 1}`,
   provider: `Service ${String(index + 1).padStart(2, '0')}`,
   deleted: false,
@@ -879,6 +889,7 @@ test.describe('statistics resource breakdowns', () => {
         json: {
           data: [
             {
+              ...emptyStats.provider,
               provider_id: 'p-failing',
               provider: 'Service 01',
               deleted: false,
@@ -891,6 +902,7 @@ test.describe('statistics resource breakdowns', () => {
               subscription: null,
             },
             {
+              ...emptyStats.provider,
               provider_id: 'p-healthy',
               provider: 'Service 02',
               deleted: false,
@@ -903,6 +915,7 @@ test.describe('statistics resource breakdowns', () => {
               subscription: null,
             },
             {
+              ...emptyStats.provider,
               provider_id: 'p-idle',
               provider: 'Service 03',
               deleted: false,
@@ -963,6 +976,7 @@ test.describe('statistics report without traffic', () => {
   test.use({ timezoneId: 'UTC' })
 
   const emptyOverview = {
+    ...emptyStats.overview,
     total_requests: 0,
     terminal_request_count: 0,
     failed_request_count: 0,
@@ -1032,7 +1046,7 @@ test.describe('statistics report without traffic', () => {
     })
     await page.goto('/stats')
     const models = page.getByRole('region', { name: 'Models', exact: true })
-    await expect(models.getByRole('alert')).toContainText('Model statistics unavailable')
+    await expect(models.getByRole('alert')).toContainText('Request failed')
     await expect(models.getByRole('button', { name: 'Retry', exact: true })).toBeVisible()
     await expect(models.getByText('No model traffic.')).toHaveCount(0)
     await expect(page.getByText('Some usage data could not be refreshed')).toBeVisible()

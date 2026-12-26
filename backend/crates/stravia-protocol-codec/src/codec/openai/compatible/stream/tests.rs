@@ -1056,6 +1056,67 @@ fn stream_formatter_encodes_canonical_stream_error() {
     assert_eq!(body["error"]["message"], "stream aborted");
 }
 
+#[test]
+fn stream_formatter_preserves_platform_redaction_error_codes_and_non_retryable() {
+    use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+    use stravia_runtime_contract::redaction::{
+        PLATFORM_REDACTION_ERROR_MARKER, platform_redaction_stream_error_raw,
+    };
+
+    let cases = [
+        (AiErrorKind::InvalidRequest, 422, "redaction_invalid_text"),
+        (
+            AiErrorKind::InvalidRequest,
+            422,
+            "redaction_ambiguous_tool_result",
+        ),
+        (AiErrorKind::ServerError, 500, "redaction_engine_failed"),
+        (AiErrorKind::ServerError, 500, "reversible_redaction_failed"),
+        (
+            AiErrorKind::ServiceUnavailable,
+            503,
+            "redaction_storage_unavailable",
+        ),
+    ];
+
+    for (kind, status, code) in cases {
+        let mut formatter = OpenAIStreamFormatter::new();
+        let error = AiError::new(kind.clone(), "Reversible redaction storage failed")
+            .with_status(status)
+            .with_raw(platform_redaction_stream_error_raw(
+                code,
+                "Reversible redaction storage failed",
+            ));
+        let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error }]);
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].data.contains(PLATFORM_REDACTION_ERROR_MARKER));
+        let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["type"], kind.to_string());
+        assert_eq!(body["error"]["retryable"], false);
+        assert_eq!(
+            body["error"]["message"],
+            "Reversible redaction storage failed"
+        );
+    }
+
+    // Untrusted upstream error without platform marker must not spoof a redaction code.
+    let mut formatter = OpenAIStreamFormatter::new();
+    let spoofed = AiError::new(AiErrorKind::ServiceUnavailable, "upstream failed")
+        .with_status(503)
+        .with_raw(serde_json::json!({
+            "error": {
+                "code": "redaction_storage_unavailable",
+                "message": "upstream failed",
+                "retryable": false,
+            }
+        }));
+    let events = formatter.format_deltas(&[AiStreamDelta::StreamError { error: spoofed }]);
+    let body: Value = serde_json::from_str(&events[0].data).expect("error JSON");
+    assert_eq!(body["error"]["code"], "service_unavailable");
+    assert!(body["error"].get("retryable").is_none());
+}
+
 // ── extract_usage cache-token variants ──
 
 #[test]
@@ -1255,6 +1316,7 @@ fn chat_tool_indices_are_dense_and_stable_across_interleaved_fragments() {
         index,
         id: format!("call_{name}"),
         name: name.into(),
+        format: Default::default(),
     };
     let fragment = |index, arguments: &str| AiStreamDelta::ToolCallDelta {
         index,
@@ -1346,9 +1408,9 @@ fn empty_name_continuations_stay_one_tool_call() {
     let starts: Vec<_> = deltas
         .iter()
         .filter_map(|delta| match delta {
-            AiStreamDelta::ToolCallStart { index, id, name } => {
-                Some((*index, id.as_str(), name.as_str()))
-            }
+            AiStreamDelta::ToolCallStart {
+                index, id, name, ..
+            } => Some((*index, id.as_str(), name.as_str())),
             _ => None,
         })
         .collect();
@@ -1614,4 +1676,50 @@ fn test_stream_duplicate_done_only_one_emitted() {
         done_count, 1,
         "expected exactly 1 Done (finish_reason + [DONE] deduped), got {done_count}: {deltas:?}"
     );
+}
+
+#[test]
+fn openai_stream_formatter_text_item_done_does_not_close_active_plain_text_tool() {
+    use stravia_runtime_contract::protocol::ir::{AiItem, ToolArgumentsFormat, ToolCall};
+
+    let mut formatter = OpenAIStreamFormatter::new();
+    let mut events = Vec::new();
+    events.extend(formatter.format_deltas(&[
+        AiStreamDelta::ToolCallStart {
+            index: 0,
+            id: "c_plain".into(),
+            name: "exec".into(),
+            format: ToolArgumentsFormat::PlainText,
+        },
+        AiStreamDelta::ToolCallDelta {
+            index: 0,
+            arguments: "echo ".into(),
+        },
+        // Output item 0 is a text message; its ItemDone must NOT prematurely close tool index 0.
+        AiStreamDelta::ItemDone {
+            index: 0,
+            item: AiItem::output_text("thinking done"),
+        },
+        AiStreamDelta::ToolCallDelta {
+            index: 0,
+            arguments: "hi".into(),
+        },
+        AiStreamDelta::ToolCallComplete {
+            index: 0,
+            tool_call: ToolCall::plain_text("c_plain", "exec", "echo hi"),
+        },
+    ]));
+
+    let mut args = String::new();
+    for ev in events {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ev.data)
+            && let Some(piece) = v.pointer("/choices/0/delta/tool_calls/0/function/arguments")
+            && let Some(s) = piece.as_str()
+        {
+            args.push_str(s);
+        }
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&args).expect("reconstructed wrapped JSON arguments must be valid");
+    assert_eq!(parsed, serde_json::json!({"input": "echo hi"}));
 }

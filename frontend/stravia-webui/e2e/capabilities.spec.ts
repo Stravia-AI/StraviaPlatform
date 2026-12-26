@@ -2,6 +2,18 @@ import { expect, test, type Page, type Request } from '@playwright/test'
 
 import { communityCapabilities, prepareApp } from './prepare-app'
 
+test('empty successful capabilities cannot label About as Professional Edition', async ({ page }) => {
+  await useLocale(page, 'en-US')
+  await page.route('**/api/v1/capabilities', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: '' }),
+  )
+  await page.goto('/admin/settings')
+  await expect(page.getByRole('alert').filter({ hasText: copy['en-US'].loadFailedTitle })).toBeVisible()
+  const about = page.getByRole('region', { name: 'About', exact: true })
+  await expect(about).toBeVisible()
+  await expect(about).not.toContainText('Professional Edition')
+})
+
 const builtInNavigation = [
   '/admin',
   '/features',
@@ -71,7 +83,7 @@ test.beforeEach(async ({ page }) => {
 })
 
 for (const locale of ['en-US', 'zh-CN'] as const) {
-  test(`Community Edition renders clean navigation and settings without commercial UI in ${locale}`, async ({
+  test(`Community Edition keeps built-in navigation and settings without commercial API calls in ${locale}`, async ({
     page,
   }) => {
     const text = copy[locale]
@@ -154,7 +166,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     const failure = page.getByRole('alert').filter({ hasText: text.loadFailedTitle })
     await expect(failure).toBeVisible()
     await expect(failure).toContainText(text.loadFailedDescription)
-    await expect(failure).toContainText('capability provider unavailable')
+    await expect(failure).not.toContainText('capability provider unavailable')
     await expectNoHorizontalOverflow(page)
 
     const failureBox = await failure.boundingBox()

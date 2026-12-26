@@ -9,6 +9,7 @@ import ModalitySelect from '#lib/components/modality-select.svelte'
 import PriceEditor from '#lib/components/price-editor.svelte'
 import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelte'
 import { localeState } from '#lib/localization.svelte.js'
+import { setModelLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import type { ProviderModelDetail, ProviderModelMetadata, ProviderModelSelectionPolicy } from '#lib/types.js'
 import {
@@ -172,10 +173,7 @@ function setModalityValues(target: 'input' | 'output', values: string[]): void {
   touch(`modalities.${target}`)
 }
 
-function setLimit(value: string): void {
-  metadata.limit = { context: value === '' ? null : Number(value) }
-  touch('limit.context')
-}
+const limitFields = ['context', 'output'] as const
 
 function setEfforts(values: string[]): void {
   metadata.reasoning_efforts = values
@@ -301,21 +299,27 @@ export function submit(): void {
 
       <FormSection title={m.provider_model_editor_capabilities()}>
         <Field.Group class={pairGrid}>
-          <Field.Field>
-            <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
-              <Field.Label for="provider-model-limit-context">{m.provider_model_editor_context()}</Field.Label>
-              {@render pinnedControl('limit.context', m.provider_model_editor_context())}
-            </div>
-            <Input
-              id="provider-model-limit-context"
-              type="number"
-              min="0"
-              step="1"
-              class="font-technical"
-              value={metadata.limit?.context ?? ''}
-              placeholder={m.model_specification_not_registered()}
-              oninput={(event: Event) => setLimit(inputValue(event))} />
-          </Field.Field>
+          {#each limitFields as field (field)}
+            {@const label = field === 'context' ? m.provider_model_editor_context() : m.provider_model_editor_output()}
+            <Field.Field>
+              <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
+                <Field.Label for={`provider-model-limit-${field}`}>{label}</Field.Label>
+                {@render pinnedControl(`limit.${field}`, label)}
+              </div>
+              <Input
+                id={`provider-model-limit-${field}`}
+                type="number"
+                min={field === 'output' ? 1 : 0}
+                step="1"
+                class="font-technical"
+                value={metadata.limit?.[field] ?? ''}
+                placeholder={m.model_specification_not_registered()}
+                oninput={(event: Event) => {
+                  setModelLimit(metadata, field, inputValue(event))
+                  touch(`limit.${field}`)
+                }} />
+            </Field.Field>
+          {/each}
           <Field.Field>
             <div class="flex min-h-6 flex-wrap items-center justify-between gap-1">
               <Field.Label for="provider-model-reasoning-efforts" hint={m.provider_model_editor_effort_help()}>

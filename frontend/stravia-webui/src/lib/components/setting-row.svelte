@@ -34,6 +34,7 @@ export interface SettingRowProps {
   nested?: boolean
   /** 提供后在行尾显示「编辑」，点击打开 Sheet 等显式保存表面；与只读 `value` 摘要配合使用。 */
   onedit?: () => void
+  disabled?: boolean
   /** 右侧控件、只读值或动作。可用 `{#snippet children({ titleId, descriptionId })}` 取得关联 id。 */
   children?: Snippet<[SettingRowIds]>
   class?: string
@@ -62,6 +63,7 @@ let {
   layout = 'auto',
   nested = false,
   onedit,
+  disabled = false,
   children,
   class: className,
 }: SettingRowProps = $props()
@@ -154,6 +156,7 @@ const hasControl = $derived(Boolean(children || value !== undefined || onedit))
             size="sm"
             aria-labelledby="{editId} {titleId}"
             aria-describedby={descriptionId}
+            {disabled}
             onclick={onedit}>
             {m.common_edit()}
           </Button>

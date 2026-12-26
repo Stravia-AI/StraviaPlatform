@@ -6,9 +6,10 @@ import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline } from '#lib/draft-guard.svelte.js'
+import { TEXT_ENGINE } from '#lib/worker-text.js'
 import type { WorkerDetailView, WorkerModelInventoryItem, WorkerModelSelectionPolicy } from '#lib/types/worker.js'
 import {
   parseTtsDefaults,
@@ -34,9 +35,11 @@ interface Props {
   onSaved?: (updated: WorkerModelInventoryItem) => void
 }
 
-let { open = $bindable(false), worker, model, onSaved }: Props = $props()
+let { open = $bindable(false), worker, model = $bindable(), onSaved }: Props = $props()
 
 const queryClient = useQueryClient()
+const modelLocked = workerWriteGuard(queryClient, 'worker-models')
+const verifying = $derived(modelLocked(worker.id))
 
 interface ConfigFormState {
   displayName: string
@@ -60,6 +63,28 @@ function formFromModel(item: WorkerModelInventoryItem | null): ConfigFormState {
 let form = $state<ConfigFormState>(formFromModel(untrack(() => model)))
 let saving = $state(false)
 let saveError = $state('')
+let needsBaseline = $state(false)
+$effect(() => {
+  if (!open || !model) {
+    needsBaseline = false
+    return
+  }
+  if (!needsBaseline || verifying || saving) return
+  // 核实锁仅由非手动的成功 GET 释放；失败时保留用户草稿。
+  const current = queryClient
+    .getQueryData<WorkerModelInventoryItem[]>(['worker-models', worker.id])
+    ?.find((item) => item.engine_id === model?.engine_id && item.model_id === model?.model_id)
+  if (!current) {
+    open = false
+    return
+  }
+  model = current
+  form = formFromModel(current)
+  syncedUpdatedAt = current.updated_at
+  baseline.reset()
+  needsBaseline = false
+  saveError = ''
+})
 let syncedModelIdentity = ''
 let syncedUpdatedAt: number | null = null
 
@@ -81,7 +106,7 @@ $effect(() => {
     saveError = ''
     return
   }
-  if (model.updated_at !== syncedUpdatedAt && !baseline.dirty && !saving) {
+  if (!needsBaseline && model.updated_at !== syncedUpdatedAt && !baseline.dirty && !saving) {
     syncedUpdatedAt = model.updated_at
     form = formFromModel(model)
     baseline.reset()
@@ -94,7 +119,7 @@ const selectionPolicyOptions: SegmentedControlOption<WorkerModelSelectionPolicy>
 ])
 
 const isTtsCapable = $derived.by(() => {
-  if (!model) return false
+  if (!model || model.engine_id === TEXT_ENGINE) return false
   const purposes = model.capabilities.supported_purposes ?? []
   return (
     purposes.includes('audio_speech') ||
@@ -129,39 +154,37 @@ function updateAliasField(index: number, field: 'alias' | 'target', value: strin
 }
 
 async function handleSave(): Promise<void> {
-  if (!model || saving || validationError) return
+  if (!model || verifying || needsBaseline || saving || validationError) return
 
   saving = true
   saveError = ''
   try {
-    const defaultsJson = serializeTtsDefaults(
-      {
-        defaultVoice: form.defaultVoice,
-        voiceAliases: form.voiceAliases,
-        fallbackUnknownVoiceToDefault: form.fallbackUnknownVoiceToDefault,
-      },
-      model.defaults_json,
-    )
+    const defaultsJson = isTtsCapable
+      ? serializeTtsDefaults(
+          {
+            defaultVoice: form.defaultVoice,
+            voiceAliases: form.voiceAliases,
+            fallbackUnknownVoiceToDefault: form.fallbackUnknownVoiceToDefault,
+          },
+          model.defaults_json,
+        )
+      : undefined
     const trimmedName = form.displayName.trim()
-    const updated = await admin.workers.models.update(worker.id, model.engine_id, model.model_id, {
-      display_name: trimmedName ? trimmedName : null,
-      selection_policy: form.selectionPolicy,
-      defaults_json: defaultsJson,
+    const target = model
+    await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
+      const updated = await admin.workers.models.update(worker.id, target.engine_id, target.model_id, {
+        display_name: trimmedName ? trimmedName : null,
+        selection_policy: form.selectionPolicy,
+        defaults_json: defaultsJson,
+      })
+      baseline.reset()
+      toast.success(m.workers_models_config_saved({ name: updated.display_name?.trim() || updated.model_id }))
+      open = false
+      onSaved?.(updated)
     })
-    queryClient.setQueryData<WorkerModelInventoryItem[]>(['worker-models', worker.id], (current) =>
-      current
-        ? current.map((item) =>
-            item.engine_id === updated.engine_id && item.model_id === updated.model_id ? updated : item,
-          )
-        : [updated],
-    )
-    await queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
-    baseline.reset()
-    toast.success(m.workers_models_config_saved({ name: updated.display_name?.trim() || updated.model_id }))
-    open = false
-    onSaved?.(updated)
   } catch (error) {
     saveError = localizeBackendErrorMessage(error)
+    if (workerNeedsVerification(error)) needsBaseline = true
   } finally {
     saving = false
   }
@@ -175,17 +198,24 @@ async function handleSave(): Promise<void> {
     title={m.workers_models_config_title()}
     draft={baseline}
     submitLabel={m.workers_save_settings()}
-    submitDisabled={Boolean(validationError) || !baseline.dirty}
+    submitDisabled={verifying || needsBaseline || Boolean(validationError) || !baseline.dirty}
     error={validationError || saveError}
     {saving}
     onsubmit={handleSave}>
     <div class="flex flex-wrap items-center gap-2">
+      {#if needsBaseline}<Button
+          type="button"
+          variant="outline"
+          disabled={saving}
+          onclick={() => queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })}>
+          {m.workers_switch_refresh()}
+        </Button>{/if}
       <Badge variant="outline" size="compact" class="font-technical">{model.engine_id}</Badge>
       <TechnicalValue value={model.model_id} copyable class="text-muted-foreground" />
     </div>
     <div class="flex flex-col gap-8">
       <SettingsSection id="worker-model-general" title={m.workers_models_config_general_section()}>
-        <fieldset class="m-0 border-0 p-0" disabled={saving}>
+        <fieldset class="m-0 border-0 p-0" disabled={saving || verifying || needsBaseline}>
           <SettingRow
             title={m.workers_models_config_display_name()}
             labelFor="worker-model-display-name"
@@ -214,7 +244,7 @@ async function handleSave(): Promise<void> {
       <SettingsSection
         id="worker-model-tts-defaults"
         title={isTtsCapable ? m.workers_models_config_tts_section() : m.workers_models_config_voice_defaults_section()}>
-        <fieldset class="m-0 border-0 p-0" disabled={saving}>
+        <fieldset class="m-0 border-0 p-0" disabled={saving || verifying || needsBaseline}>
           <SettingRow
             title={m.workers_models_config_default_voice()}
             labelFor="worker-model-default-voice"

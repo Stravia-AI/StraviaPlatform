@@ -10,13 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     WebSession, find_free_port, http_request, start_stravia_server, stop_stravia_server, wait_until_ready,
 )
 from tests.e2e.admin.test_observations import _wait_for
-from tests.e2e.storage.test_cli_files import submit
-from tests.e2e.storage.test_cli_tools import call, login, set_fetch, tools
-from tests.e2e.storage.test_cost_and_billing import admin, call as charge, money, priced_route, wait_spent
+from tests.e2e.storage.test_cli_files import frame, send, submit
+from tests.e2e.storage.test_cli_tools import call, cli_runs, login, set_fetch, tools
+from tests.e2e.storage.test_cost_and_billing import admin, call as charge, fetch_row, money, priced_route, wait_spent
 from tests.e2e.storage.test_tool_executions import HandoffController
 from tests.e2e.storage.test_usage_statistics import PNG, _run_sql, stats, usage_env  # noqa: F401
 
@@ -49,14 +50,99 @@ def configure_media_task(usage_env):
     image = f"projects/{project}/features/media-understanding/image"
     admin(usage_env, "DELETE", f"api-keys/{key['id']}")
     set_fetch(usage_env, project, False)
-    admin(usage_env, "PUT", image, {"mode": "override", "config": {
+    enabled = {"mode": "override", "config": {
         "enabled": True, "model_id": route["id"], "thinking_level": "medium",
-    }})
-    return project, image
+    }}
+    admin(usage_env, "PUT", image, enabled)
+    return project, image, enabled
 
 
+@pytest.mark.usefixtures("enforce_instance_window")
+def test_cli_media_continuation_authorizes_before_the_last_slot(usage_env):
+    from tests.e2e.storage.test_instance_window import seed, window
+    from tests.e2e.storage.test_omp_client import _png
+
+    env = usage_env
+    project, image, enabled = configure_media_task(env)
+    url, cli = tools(env, project), login(env)
+    seed(env, 9998)
+    source, report = submit(url, cli, base64.b64decode(PNG), "image/png")
+    query = {"path": report["path"], "body": {"question": "Compare", "attachments": [source]}}
+    _wait_for("parent media Run", lambda: cli_runs(env) == 1)
+
+    def rejected(status, code, count, runs):
+        assert call(url, cli, **query) == (status, {"error": code})
+        sql = ("SELECT COUNT(*) FROM rejected_request_observations WHERE ingress_protocol='cli' "
+               "AND code={0} AND status_code={0}").format("%s" if env["backend"] == "postgres" else "?")
+        if status == 503:
+            sql += " AND failure_json IS NOT NULL"
+        _wait_for(code, lambda: fetch_row(env, sql, (code, status))[0] == count)
+        assert window(env, enforce=True)["total"] == 9998 + runs
+        assert sum(env["attempts"].values()) == cli_runs(env) == runs
+
+    # 父轮仍可查，仅中断活跃路由列表读取，不能把故障当作关闭模态或项目撤权。
+    _run_sql(env, [("ALTER TABLE models RENAME COLUMN display_name TO offline_name", ())])
+    try:
+        rejected(503, "configuration_unavailable", 1, 1)
+    finally:
+        _run_sql(env, [("ALTER TABLE models RENAME COLUMN offline_name TO display_name", ())])
+    admin(env, "PUT", image, {"mode": "inherit"})
+    rejected(403, "authorization_failed", 1, 1)
+    admin(env, "PUT", image, enabled)
+    # 祖先的同一张图片会被去重；发送新图片，验证上游实际收到了本轮附件。
+    data = _png(150)
+    followup = {"path": report["path"], "body": {"question": "Compare", "attachments": [None]}}
+    pointer = {"pointer": "/body/attachments/0", "mime_type": "image/png", "size": len(data)}
+    response = send(url, cli, frame(followup, [pointer], data))
+    result = response.json()
+    assert response.status_code == 200 and not result["is_error"], result["structured_content"]
+    assert result["structured_content"]["path"] != report["path"]
+    assert result["files"][0]["path"] in result["structured_content"]["report"]["answer"]
+    _wait_for("two media Runs", lambda: cli_runs(env) == 2)
+    assert call(url, cli, **query)[0] == 429
+    admin(env, "PUT", image, {"mode": "inherit"})
+    rejected(403, "authorization_failed", 2, 2)
+    hidden = call(tools(env, "default"), cli, **query)
+    assert hidden[0] == 200 and hidden[1]["structured_content"]["error"]["message"] == "Turn unavailable"
+    # 同一轮次的查库故障不能伪装成无权或满额。只修改隔离库，退出时恢复原列名。
+    _run_sql(env, [("ALTER TABLE turn_nodes RENAME COLUMN kind TO offline_kind", ())])
+    try:
+        rejected(503, "turn_lookup_failed", 1, 2)
+    finally:
+        _run_sql(env, [("ALTER TABLE turn_nodes RENAME COLUMN offline_kind TO kind", ())])
+
+
+@pytest.mark.usefixtures("count_only_instance_window")
+def test_cli_media_report_cursor_uses_result_permissions(usage_env):
+    from tests.e2e.storage.test_instance_window import window
+
+    env = usage_env
+    project, image, _ = configure_media_task(env)
+    url, cli = tools(env, project), login(env)
+    env["upstream"].media_answer_prefix = "Pixel.\n" * 200 + "Last page. "
+    source, report = submit(url, cli, base64.b64decode(PNG), "image/png")
+    cursor = report["pagination"]["next_path"]
+    _wait_for("media charge", lambda: admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.03")
+    admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.03"})
+    assert call(url, cli, path=source)[0] == 429
+    assert "Last page." in call(url, cli, path=cursor)[1]["structured_content"]["content"]
+    admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
+    assert call(url, cli, path=source)[0] == 403
+    assert "Last page." in call(url, cli, path=cursor)[1]["structured_content"]["content"]
+    assert call(tools(env, "default"), cli, path=cursor)[1]["is_error"]
+    admin(env, "PUT", image, {"mode": "inherit"})
+    assert call(url, cli, path=cursor)[0] == 403
+    assert sum(env["attempts"].values()) == window(env, enforce=False)["total"] == 1
+    row, = stats(env, "sources", project_id=project)
+    assert row["request_count"] == 1
+    assert cli_runs(env) == 1
+
+
+@pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_env, stravia_binary):
-    project, image = configure_media_task(usage_env)
+    from tests.e2e.storage.test_instance_window import window
+
+    project, image, _ = configure_media_task(usage_env)
     stop_stravia_server(usage_env["process"], [])
     with restarted(usage_env, stravia_binary) as env:
         url, cli = tools(env, project), login(env)
@@ -68,6 +154,7 @@ def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_
             assert env["entered"].wait(10)
             assert call(url, cli, path=path)[1]["structured_content"]["status"] == "running"
             assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0"
+            assert window(env, enforce=False)["total"] == 1
         finally:
             env["release"].set()
         status, result = call(url, cli, path=path, body={"wait": 30})
@@ -75,11 +162,12 @@ def test_cli_media_task_charges_once_and_rechecks_its_own_read_permission(usage_
         completed = result["structured_content"]
         assert completed["status"] == "completed" and completed["path"] == path
         assert completed["result"]["report"]["artifacts"] == [{"path": source}]
+        assert window(env, enforce=False)["total"] == 1
         _wait_for("media charge", lambda: admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.03")
         owner = admin(env, "PUT", "user-quota/spend", {"spend_limit": "0.03"})["user_id"]
         assert call(url, cli, path=source)[0] == 429
         assert call(url, cli, path=path)[1] == result
-        admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=path)[1] == result
         assert call(url, cli, path=source)[0] == 403
         admin(env, "PUT", image, {"mode": "inherit"})
@@ -125,11 +213,9 @@ def pages(usage_env):
         thread.start()
         try:
             env = usage_env
-            status, saved = http_request("PUT", env["admin"] + "/api/v1/settings/outbound_proxy", {
-                "value": json.dumps({"proxies": [{"id": "fixture", "name": "Fixture",
-                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}),
-            }, env["auth"])
-            assert status == 200 and saved == {"ok": True}
+            status, saved = save_setting(env["admin"] + "/api/v1/settings/outbound_proxy", {"proxies": [{"id": "fixture", "name": "Fixture",
+                                                 "url": f"http://127.0.0.1:{proxy.server_port}"}]}, env["auth"])
+            assert status == 200 and saved["data"]["setting"]["key"] == "outbound_proxy"
             admin(env, "PUT", "web-access/settings", {
                 "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
             })
@@ -244,12 +330,12 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
 
         charge(env, key, route)
         wait_spent(env, key, "0.02")
-        for scope in ("user-quota/spend", "projects/" + project):
-            admin(env, "PUT", scope, {"spend_limit": "0.02"})
+        for method, scope in (("PUT", "user-quota/spend"), ("PATCH", "projects/" + project)):
+            admin(env, method, scope, {"spend_limit": "0.02"})
             assert call(url, cli, path=path)[1] == result
             assert call(url, cli, path=ORIGIN + "ok")[0] == 429
-            admin(env, "PUT", scope, {"spend_limit": None})
-        admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+            admin(env, method, scope, {"spend_limit": None})
+        admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
         assert call(url, cli, path=path)[1] == result
         assert call(url, cli, path=ORIGIN + "ok")[0] == 403
         assert requests == ["ok", "failure", "pending"]

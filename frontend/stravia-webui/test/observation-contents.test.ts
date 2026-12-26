@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { CONTENTS_REQUEST_LIMIT, ObservationContents, contentRefsKey } from '../src/lib/observation-contents'
+import {
+  CONTENTS_REQUEST_LIMIT,
+  ObservationContents,
+  contentRefsKey,
+  weakEtagsMatch,
+} from '../src/lib/observation-contents'
 import type { ObservationContent, ObservationContentsResponse } from '../src/lib/types/observation'
 
 function text(id: number, body: string): ObservationContent {
@@ -27,6 +32,48 @@ function server(bodies: Map<number, ObservationContent>) {
 const ref = (content_id: number) => ({ content_id, raw_len: 1 })
 
 describe('observation contents', () => {
+  test('a denial evicts previews, validators and concurrent late bodies', async () => {
+    const late = Promise.withResolvers<ObservationContentsResponse>()
+    const options = { separator: '', edge: 'head', limit: 10 } as const
+    let denied = false
+    const contents = new ObservationContents(async (ids, etag) => {
+      if (ids[0] === 2) return late.promise
+      if (denied) throw Object.assign(new Error('denied'), { status: 403 })
+      expect(etag).toBeNull()
+      return { status: 'modified', contents: [text(1, 'visible')], etag: 'v1' }
+    })
+    expect(await contents.preview([ref(1)], options)).toBe('visible')
+    const pending = contents.read([ref(2)], '')
+    await Promise.resolve()
+    denied = true
+    expect(await contents.load([1]).catch((error: unknown) => error)).toMatchObject({ status: 403 })
+    expect(contents.peekPreview([ref(1)], options)).toBeNull()
+    late.resolve({ status: 'modified', contents: [text(2, 'late')], etag: 'v2' })
+    expect(await pending.catch((error: unknown) => error)).toMatchObject({ message: 'Observation scope closed' })
+    denied = false
+    expect(await contents.preview([ref(1)], options)).toBe('visible')
+  })
+  test('clearing before the flush rejects only the old reader and releases the same id immediately', async () => {
+    const { calls, fetcher } = server(new Map([[1, text(1, 'fresh')]]))
+    const contents = new ObservationContents(fetcher)
+    const old = contents.load([1]).catch((error: unknown) => error)
+    contents.clear()
+    const fresh = contents.read([ref(1)], '')
+    expect(await old).toMatchObject({ message: 'Observation scope closed' })
+    expect(await fresh).toBe('fresh')
+    expect(calls).toEqual([{ ids: [1], etag: null }])
+  })
+
+  test('authentication before flush migrates and shares a pending request', async () => {
+    const { calls, fetcher } = server(new Map([[1, text(1, 'renewed')]]))
+    const contents = new ObservationContents(fetcher)
+    const first = contents.read([ref(1)], '')
+    contents.refreshAuthentication()
+    const second = contents.read([ref(1)], '')
+    expect(await Promise.all([first, second])).toEqual(['renewed', 'renewed'])
+    expect(calls).toEqual([{ ids: [1], etag: null }])
+  })
+
   test('batches concurrent reads into one sorted request', async () => {
     const { calls, fetcher } = server(new Map([1, 2, 3].map((id) => [id, text(id, `t${id}`)])))
     const contents = new ObservationContents(fetcher)
@@ -103,6 +150,32 @@ describe('observation contents', () => {
     expect(calls.map((call) => call.ids.length)).toEqual([CONTENTS_REQUEST_LIMIT, 5])
   })
 
+  test('a concurrent LRU eviction during validation fetches the missing body without a validator', async () => {
+    const validation = Promise.withResolvers<ObservationContentsResponse>()
+    const calls: Array<[number, string | null]> = []
+    const contents = new ObservationContents(([id], etag) => {
+      calls.push([id, etag])
+      if (etag) return validation.promise
+      return Promise.resolve({
+        status: 'modified',
+        etag: `v${id}`,
+        contents: [text(id, calls.length === 1 ? 'old' : 'fresh')],
+      })
+    }, 300)
+    await contents.load([1])
+    const pending = contents.read([ref(1)], '')
+    await Promise.resolve()
+    await contents.load([2])
+    validation.resolve({ status: 'not-modified' })
+    expect(await pending).toBe('fresh')
+    expect(calls).toEqual([
+      [1, null],
+      [1, 'v1'],
+      [2, null],
+      [1, null],
+    ])
+  })
+
   test('evicts the least recently used snapshot beyond the byte budget', async () => {
     // 每份正文 1000 字节、预算 3000：两份快照放得下，三份放不下（固定开销远小于 500 的余量）。
     const big = (id: number): ObservationContent => ({ ...text(id, 'abcd'), raw_len: 1000 })
@@ -132,6 +205,28 @@ describe('observation contents', () => {
     expect(await contents.read([ref(1)], '')).toBe('ok')
   })
 
+  test('weakEtagsMatch follows RFC 9110 weak comparison for strong and weak entity tags', () => {
+    expect(weakEtagsMatch('"etag-abc"', '"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('"etag-abc"', 'W/"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('W/"etag-abc"', '"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-abc"')).toBe(true)
+    expect(weakEtagsMatch('  W/"etag-abc"  ', ' "etag-abc" ')).toBe(true)
+    expect(weakEtagsMatch('""', 'W/""')).toBe(true)
+    expect(weakEtagsMatch('"etag-abc"', '"etag-def"')).toBe(false)
+    expect(weakEtagsMatch('W/"etag-abc"', 'W/"etag-def"')).toBe(false)
+    expect(weakEtagsMatch('w/"etag-abc"', '"etag-abc"')).toBe(false)
+    // RFC 9110 §8.8.3：W/ 与实体标签之间不允许有空白，标签内不允许引号、空格或控制字符。
+    expect(weakEtagsMatch('W/ "etag-abc"', '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('W/\t"etag-abc"', '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag"abc"', '"etag"abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag abc"', '"etag abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag\u0007abc"', '"etag\u0007abc"')).toBe(false)
+    expect(weakEtagsMatch(null, '"etag-abc"')).toBe(false)
+    expect(weakEtagsMatch('"etag-abc"', null)).toBe(false)
+    expect(weakEtagsMatch('', '')).toBe(false)
+    expect(weakEtagsMatch('etag-abc', 'etag-abc')).toBe(false)
+  })
+
   test('rejects a 304 that answers a request without a validator', async () => {
     const contents = new ObservationContents(() => Promise.resolve({ status: 'not-modified' }))
     const error = await contents.read([ref(1)], '').then(
@@ -159,6 +254,7 @@ describe('observation contents', () => {
     const contents = new ObservationContents(fetcher)
     const refs = Array.from({ length: 40 }, (_, index) => ref(index + 1))
     expect(await contents.preview(refs, { separator: '\n', edge: 'head', limit: 12 })).toBe('chunk-1\nchun')
+    // limit=12 时最大前跳为 3，而跳过 `-39\n` 需要 4 个码元，因此受上限保护回退字素边界保留 `-39\nchunk-40`。
     expect(await contents.preview(refs, { separator: '\n', edge: 'tail', limit: 12 })).toBe(
       'chunk-39\nchunk-40'.slice(-12),
     )

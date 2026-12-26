@@ -226,6 +226,44 @@ pub struct UpsertOAuthCredential {
 
 pub use stravia_observation::types::RoutePurpose;
 
+/// 只接受引擎、单一用途和形状均已确认的文本模型；空间身份由节点生成。
+pub fn worker_text_model(
+    engine_id: &str,
+    capabilities: &stravia_worker_contract::ModelCapabilityMetadata,
+) -> Option<(RoutePurpose, stravia_worker_contract::TextModelMetadata)> {
+    use stravia_worker_contract::{ENGINE_ID_LLAMA_CPP, ModelPurposeKind};
+
+    if engine_id != ENGINE_ID_LLAMA_CPP {
+        return None;
+    }
+    let purpose = match capabilities.supported_purposes.as_slice() {
+        [ModelPurposeKind::Embedding] => RoutePurpose::Embedding,
+        [ModelPurposeKind::Rerank] => RoutePurpose::Rerank,
+        _ => return None,
+    };
+    Some((purpose, capabilities.text()?))
+}
+
+/// 绑定和管理投影使用同一份可选用途，保持节点上报的音频用途顺序。
+pub fn worker_model_route_purposes<'a>(
+    engine_id: &'a str,
+    capabilities: &'a stravia_worker_contract::ModelCapabilityMetadata,
+) -> impl Iterator<Item = RoutePurpose> + 'a {
+    use stravia_worker_contract::ModelPurposeKind;
+
+    capabilities
+        .supported_purposes
+        .iter()
+        .filter_map(move |kind| match kind {
+            ModelPurposeKind::AudioSpeech => Some(RoutePurpose::AudioSpeech),
+            ModelPurposeKind::AudioTranscription => Some(RoutePurpose::AudioTranscription),
+            ModelPurposeKind::Embedding | ModelPurposeKind::Rerank => {
+                worker_text_model(engine_id, capabilities).map(|(purpose, _)| purpose)
+            }
+            _ => None,
+        })
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteConfig {
     pub id: super::identity::RouteKey,
@@ -244,6 +282,7 @@ pub struct RouteConfig {
     pub is_enabled: bool,
     pub created_at: String,
     pub supported_thinking_levels: Vec<ThinkingLevel>,
+    pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub supports_image_input: bool,
     /// 只读管理投影：全部配置的 Target 都声明并能选择原生压缩协议，不持久化。
@@ -328,6 +367,7 @@ pub struct RouteView<'a> {
     pub is_enabled: bool,
     pub created_at: &'a str,
     pub supported_thinking_levels: &'a [ThinkingLevel],
+    pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub supports_image_input: bool,
     pub supports_remote_compaction: bool,
@@ -361,6 +401,7 @@ impl<'a> From<&'a RouteConfig> for RouteView<'a> {
             is_enabled: route.is_enabled,
             created_at: &route.created_at,
             supported_thinking_levels: &route.supported_thinking_levels,
+            max_output_tokens: route.max_output_tokens,
             context_window: route.context_window,
             supports_image_input: route.supports_image_input,
             supports_remote_compaction: route.supports_remote_compaction,
@@ -797,6 +838,7 @@ pub struct ApiKeyWithBindings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateProvider {
     #[serde(default)]
     pub name: Option<String>,
@@ -811,6 +853,7 @@ pub struct CreateProvider {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProviderSourceInput {
     Catalog {
         provider_id: String,
@@ -834,6 +877,7 @@ pub enum ProviderSourceInput {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum ProviderCredentialInput {
     ApiKey {
         value: String,
@@ -845,7 +889,18 @@ pub enum ProviderCredentialInput {
         values: BTreeMap<String, serde_json::Value>,
     },
     #[default]
+    #[serde(deserialize_with = "deserialize_empty_credential")]
     None,
+}
+
+// serde 的内部标签单元变体忽略剩余字段；用空对象校验，保持调用侧的 None 单元值。
+fn deserialize_empty_credential<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+    Empty::deserialize(deserializer).map(|_| ())
 }
 
 #[derive(Debug, Clone)]
@@ -866,6 +921,7 @@ pub struct CreateProviderRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProvider {
     pub name: Option<String>,
     pub vendor: Option<String>,
@@ -1402,6 +1458,7 @@ impl PutRoute {
                 .map(|level| level.as_str().to_string()),
             billing,
             supported_thinking_levels: Vec::new(),
+            max_output_tokens: None,
             context_window: None,
             supports_image_input: false,
             supports_remote_compaction: false,
@@ -1556,6 +1613,7 @@ pub struct WebProvider {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateWebProvider {
     pub name: String,
     pub kind: String,
@@ -1583,6 +1641,7 @@ where
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateWebProvider {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -2165,6 +2224,7 @@ pub struct ModelCapabilities {
     pub provider: String,
     pub model_id: String,
     pub context_window: u64,
+    pub max_output_tokens: Option<u32>,
     pub embedding_length: Option<u64>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
@@ -2276,6 +2336,35 @@ mod vendor_options_json {
 }
 
 impl CreateProviderRecord {
+    pub fn into_provider(self, id: String) -> Provider {
+        let now = now_rfc3339();
+        Provider {
+            id,
+            name: self.name,
+            vendor: self.vendor,
+            protocol: self.protocol,
+            base_url: self.base_url,
+            preset_key: self.preset_key,
+            channel: self.channel,
+            models_source: self.models_source,
+            static_models: self.static_models,
+            api_key: self.api_key,
+            adapter_credentials: self.adapter_credentials,
+            vendor_options: self.vendor_options,
+            auth_mode: self.auth_mode,
+            proxy_mode: self.proxy_mode,
+            cost_basis: crate::pricing::CostBasis::Usage,
+            last_test_success: None,
+            last_test_at: None,
+            is_enabled: true,
+            credential_status: "ok".to_string(),
+            credential_invalid_at: None,
+            revision: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
     pub fn effective_models_source(&self) -> Option<&str> {
         self.models_source
             .as_deref()

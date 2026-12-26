@@ -27,15 +27,23 @@ pub fn generate() -> Result<(), Box<dyn Error>> {
 
 fn generate_at(manifest: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     let directory = manifest.join("messages");
-    println!("cargo:rerun-if-changed={}", directory.display());
-    let mut catalogs = BTreeMap::new();
+    println!("cargo:rerun-if-changed=messages");
+    let mut entries = Vec::new();
     for entry in fs::read_dir(&directory)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension() != Some(OsStr::new("json")) {
             continue;
         }
-        println!("cargo:rerun-if-changed={}", path.display());
+        entries.push((entry, path));
+    }
+    entries.sort_by(|a, b| a.1.file_name().cmp(&b.1.file_name()));
+
+    let mut catalogs = BTreeMap::new();
+    for (entry, path) in entries {
+        if let Some(file_name) = path.file_name().and_then(OsStr::to_str) {
+            println!("cargo:rerun-if-changed=messages/{file_name}");
+        }
         if !entry.file_type()?.is_file() {
             return Err(invalid(format!("{} is not a catalog file", path.display())));
         }

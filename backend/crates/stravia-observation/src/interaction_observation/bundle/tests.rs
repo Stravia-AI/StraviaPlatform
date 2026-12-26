@@ -76,6 +76,124 @@ async fn ticket(observation: &InteractionObservation) -> anyhow::Result<Download
         .await
 }
 
+async fn concurrent_clear_and_claim(
+    observation: InteractionObservation,
+    peer: InteractionObservation,
+) -> anyhow::Result<()> {
+    observation
+        .observe_ingress(IngressStart {
+            id: "claim-rejected".into(),
+            method: "POST".into(),
+            path: "/responses".into(),
+            protocol: "responses".into(),
+        })
+        .reject(RejectedOutcome {
+            stage: "auth".into(),
+            code: "denied".into(),
+            status_code: 403,
+            failure: None,
+        });
+    let run = admit(&observation, "claim", None);
+    finish(&run, "completed", Some("root-generation"));
+    let issued = ticket(&observation).await?;
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let claim = || {
+        let obs = observation.clone();
+        let token = issued.download_url.rsplit('/').next().unwrap().to_owned();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            obs.consume_bundle_ticket(&token).await
+        })
+    };
+    let (first, second) = tokio::join!(claim(), claim());
+    let (mut archive, denied) = match (first?, second?) {
+        (Ok(stream), Err(error)) | (Err(error), Ok(stream)) => (stream, error),
+        _ => panic!("exactly one concurrent claim must succeed"),
+    };
+    assert!(denied.is::<super::TicketUnavailable>());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = archive.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+    assert!(bytes.starts_with(b"PK\x03\x04"));
+    let (a, b, c, d) = tokio::try_join!(
+        observation.clear_history(),
+        peer.clear_history(),
+        observation.clear_debug(),
+        observation.clear_debug()
+    )?;
+    assert_eq!(a.deleted_interactions + b.deleted_interactions, 1);
+    assert_eq!(a.deleted_rejections + b.deleted_rejections, 1);
+    assert!(
+        peer.query_rejections(Default::default())
+            .await?
+            .items
+            .is_empty()
+    );
+    peer.shutdown().await;
+    assert_eq!((c.pinned_error_count, d.pinned_error_count), (0, 0));
+    assert!(
+        observation
+            .query_forest(ForestQuery::default())
+            .await?
+            .roots
+            .is_empty()
+    );
+    observation.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_concurrent_clear_and_claim() -> anyhow::Result<()> {
+    let (_dir, pool, observation) = fixture().await?;
+    let peer_dir = tempfile::tempdir()?;
+    let peer = InteractionObservation::new(
+        Some(pool),
+        None,
+        peer_dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    concurrent_clear_and_claim(observation, peer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
+async fn postgres_concurrent_clear_and_claim() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = crate::test_db::IsolatedPostgresSchema::connect_latest(
+        &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+        "bundle_claim",
+        3,
+    )
+    .await?;
+    let obs = InteractionObservation::new(
+        None,
+        Some(db.pool.clone()),
+        dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    let peer_dir = tempfile::tempdir()?;
+    let peer = InteractionObservation::new(
+        None,
+        Some(db.pool.clone()),
+        peer_dir.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    let result = concurrent_clear_and_claim(obs, peer).await;
+    db.close().await?;
+    result
+}
+
 #[tokio::test(start_paused = true)]
 async fn bundle_tickets_are_single_use_and_expire() -> anyhow::Result<()> {
     // Set up the SQLite fixture with its normal I/O timeouts.
@@ -218,6 +336,14 @@ async fn download(
     observation: &InteractionObservation,
     ticket: &DownloadTicket,
 ) -> anyhow::Result<(Value, Value)> {
+    download_summary(observation, ticket, "interaction.json").await
+}
+
+async fn download_summary(
+    observation: &InteractionObservation,
+    ticket: &DownloadTicket,
+    name: &str,
+) -> anyhow::Result<(Value, Value)> {
     let token = ticket
         .download_url
         .rsplit('/')
@@ -230,8 +356,152 @@ async fn download(
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     let manifest = serde_json::from_reader(archive.by_name("manifest.json")?)?;
-    let summary = serde_json::from_reader(archive.by_name("interaction.json")?)?;
+    let summary = serde_json::from_reader(archive.by_name(name)?)?;
     Ok((manifest, summary))
+}
+
+fn plugin_checkpoint() -> crate::flight_recorder::DecisionCheckpoint {
+    use crate::flight_recorder::{DecisionCheckpoint, RuntimeSnapshot};
+    DecisionCheckpoint::RuntimeSnapshot {
+        runtime_snapshot: Box::new(RuntimeSnapshot {
+            vendor_id: Some("profile".into()),
+            plugin_id: Some("package".into()),
+            plugin_version: Some("2.1.3".into()),
+            plugin_digest: Some("ab".repeat(32)),
+            ..RuntimeSnapshot::current()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn bundle_historical_watermark_excludes_later_fallback_plugin() -> anyhow::Result<()> {
+    use crate::flight_recorder::{DecisionCheckpoint, RuntimeSnapshot};
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "fallback-run", None);
+    observation.flush().await?;
+    run.record_checkpoint(plugin_checkpoint());
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    let id = forest.roots[0].interactions[0].id.clone();
+    let through_a = forest.snapshot_sequence;
+    run.record(RunEvent::ModelTurnStarted {
+        retention_detached: false,
+        model_turn_id: "fallback-turn".into(),
+        route_id: "route".into(),
+        route_purpose: None,
+        model_display_name: None,
+        estimated_input_tokens: None,
+    });
+    observation.flush().await?;
+    assert!(
+        observation
+            .query_forest(ForestQuery::default())
+            .await?
+            .snapshot_sequence
+            > through_a
+    );
+    run.record_checkpoint(DecisionCheckpoint::RuntimeSnapshot {
+        runtime_snapshot: Box::new(RuntimeSnapshot {
+            plugin_id: Some("fallback".into()),
+            plugin_version: Some("3.0.0".into()),
+            plugin_digest: Some("cd".repeat(32)),
+            ..RuntimeSnapshot::current()
+        }),
+    });
+    finish(&run, "failed", None);
+    drop(run);
+    observation.flush().await?;
+    for (through_sequence, expected, version) in [
+        (Some(through_a), "package", "2.1.3"),
+        (None, "fallback", "3.0.0"),
+    ] {
+        let issued = observation
+            .issue_bundle_ticket(BundleRequest {
+                kind: BundleResourceKind::Interaction,
+                resource_id: id.clone(),
+                through_sequence,
+            })
+            .await?;
+        let (manifest, summary, _, records) = download_bundle_parts(&observation, &issued).await?;
+        assert_eq!(manifest["runtime_snapshot"]["plugin_id"], expected);
+        assert_eq!(summary["runtime_snapshot"]["plugin_version"], version);
+        let last = records
+            .iter()
+            .rev()
+            .find_map(|record| record["payload"].get("runtime_snapshot"))
+            .unwrap();
+        assert_eq!(last, &summary["runtime_snapshot"]);
+    }
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_preserves_platform_plugin_and_rejection_without_plugin() -> anyhow::Result<()> {
+    use crate::flight_recorder::{OperationSink, PlatformOpHandle, RuntimeSnapshot};
+    let (_directory, pool, observation) = fixture().await?;
+    let op = PlatformOpHandle::start(
+        observation.flight_recorder().clone(),
+        "provider_model_sync",
+        Some("connection".into()),
+        None,
+        1,
+    );
+    op.record_checkpoint(None, None, plugin_checkpoint());
+    op.finish_error("failed", "operation failed", None, false)
+        .await;
+    let ticket = observation
+        .issue_bundle_ticket(BundleRequest {
+            kind: BundleResourceKind::PlatformOp,
+            resource_id: op.op_id().into(),
+            through_sequence: None,
+        })
+        .await?;
+    let (manifest, detail) = download_summary(&observation, &ticket, "platform-error.json").await?;
+    assert_eq!(manifest["runtime_snapshot"], detail["runtime_snapshot"]);
+    assert_eq!(detail["runtime_snapshot"]["plugin_version"], "2.1.3");
+    assert_eq!(detail["runtime_snapshot"]["plugin_digest"], "ab".repeat(32));
+    assert_eq!(detail["runtime_snapshot"]["provider_id"], "connection");
+    let mut legacy = detail["runtime_snapshot"].clone();
+    legacy.as_object_mut().unwrap().remove("plugin_version");
+    assert_eq!(
+        serde_json::from_value::<RuntimeSnapshot>(legacy)?.plugin_version,
+        None
+    );
+
+    observation
+        .observe_ingress(IngressStart {
+            id: "rejection".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        })
+        .reject(RejectedOutcome {
+            stage: "parse".into(),
+            code: "invalid_request".into(),
+            status_code: 400,
+            failure: None,
+        });
+    observation.flush().await?;
+    let ticket = observation
+        .issue_bundle_ticket(BundleRequest {
+            kind: BundleResourceKind::RejectedRequest,
+            resource_id: "rejection".into(),
+            through_sequence: None,
+        })
+        .await?;
+    let (manifest, summary) =
+        download_summary(&observation, &ticket, "rejected-request.json").await?;
+    assert_eq!(manifest["runtime_snapshot"], summary["runtime_snapshot"]);
+    assert_eq!(
+        summary["runtime_snapshot"]["stravia_version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(summary["runtime_snapshot"]["plugin_version"].is_null());
+    assert!(summary["runtime_snapshot"]["plugin_digest"].is_null());
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
 }
 
 #[tokio::test]
@@ -944,6 +1214,12 @@ async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_red
         &run,
         Some("turn-sink".into()),
         Some("att-sink".into()),
+        plugin_checkpoint(),
+    );
+    OperationSink::record_checkpoint(
+        &run,
+        Some("turn-sink".into()),
+        Some("att-sink".into()),
         DecisionCheckpoint::TimingAndHeaders {
             milestones: Vec::new(),
             troubleshooting_headers: vec![(
@@ -1012,8 +1288,24 @@ async fn bundle_exports_operation_sink_reconciliation_scoped_checkpoints_and_red
     drop(run);
 
     let issued = ticket(&observation).await?;
-    let (manifest, _summary, readme, records) =
-        download_bundle_parts(&observation, &issued).await?;
+    let (manifest, summary, readme, records) = download_bundle_parts(&observation, &issued).await?;
+    assert_eq!(manifest["stravia_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["runtime_snapshot"], summary["runtime_snapshot"]);
+    assert_eq!(
+        manifest["runs"][0]["runtime_snapshot"],
+        summary["runtime_snapshot"]
+    );
+    assert_eq!(summary["runtime_snapshot"]["plugin_version"], "2.1.3");
+    assert_eq!(
+        summary["runtime_snapshot"]["plugin_digest"],
+        "ab".repeat(32)
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["attempt_id"] == "att-sink"
+                && record["payload"]["runtime_snapshot"] == summary["runtime_snapshot"])
+    );
 
     assert_eq!(
         manifest["redaction"]["replacement"],
@@ -1286,6 +1578,109 @@ async fn interrupted_observer_dropped_with_aborted_attempt_is_not_promoted_as_re
         pinned_count, 0,
         "interrupted observer_dropped run must not be promoted as RecoveredRequest"
     );
+
+    observation.shutdown().await;
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bundle_exports_prefix_diagnostics_checkpoint_without_plaintext_leakage()
+-> anyhow::Result<()> {
+    use crate::flight_recorder::{DecisionCheckpoint, OperationSink};
+
+    let (_directory, pool, observation) = fixture().await?;
+    let run = admit(&observation, "prefix-diag-run", None);
+    let sentinel_prompt = "TOP_SECRET_USER_PROMPT_MUST_NOT_APPEAR_IN_PREFIX_DIAGNOSTICS";
+    OperationSink::record_checkpoint(
+        &run,
+        Some("turn-pd-1".into()),
+        Some("att-pd-1".into()),
+        DecisionCheckpoint::PrefixDiagnostics {
+            controls_hash_prefix: "a1b2c3d4e5f60708".into(),
+            total_items: 6,
+            matched_prefix_units: Some(8),
+            total_units: 10,
+            divergence_item_index: Some(4),
+            affinity_source: Some("prefix_cache".into()),
+            trajectory_epoch: 1,
+            provider_switched: true,
+            protected_reasoning_stripped_count: 2,
+            mid_conv_system_downgraded_count: Some(1),
+            configuration_updates_removed_count: 1,
+            inline_boundary_preserved: true,
+            continuation_trimmed_items: 0,
+        },
+    );
+    finish(&run, "completed", Some("prefix-diag-gen"));
+    drop(run);
+
+    let issued = ticket(&observation).await?;
+    let (manifest, _summary, _readme, records) =
+        download_bundle_parts(&observation, &issued).await?;
+    assert_eq!(manifest["schema_version"], 1);
+
+    let prefix_diag_records: Vec<&Value> = records
+        .iter()
+        .filter(|record| {
+            record["layer"] == "checkpoint"
+                && record["payload"]["checkpoint"] == "prefix_diagnostics"
+        })
+        .collect();
+    assert_eq!(
+        prefix_diag_records.len(),
+        1,
+        "bundle must export PrefixDiagnostics checkpoint in events.jsonl"
+    );
+    assert_eq!(prefix_diag_records[0]["model_turn_id"], "turn-pd-1");
+    assert_eq!(prefix_diag_records[0]["attempt_id"], "att-pd-1");
+    let cp = &prefix_diag_records[0]["payload"];
+    assert_eq!(cp["controls_hash_prefix"], "a1b2c3d4e5f60708");
+    assert_eq!(cp["total_items"], 6);
+    assert_eq!(cp["matched_prefix_units"], 8);
+    assert_eq!(cp["total_units"], 10);
+    assert_eq!(cp["divergence_item_index"], 4);
+    assert_eq!(cp["affinity_source"], "prefix_cache");
+    assert_eq!(cp["trajectory_epoch"], 1);
+    assert_eq!(cp["provider_switched"], true);
+    assert_eq!(cp["protected_reasoning_stripped_count"], 2);
+    assert_eq!(cp["mid_conv_system_downgraded_count"], 1);
+    assert_eq!(cp["configuration_updates_removed_count"], 1);
+    assert_eq!(cp["inline_boundary_preserved"], true);
+    assert_eq!(cp["continuation_trimmed_items"], 0);
+    assert!(
+        !cp.to_string().contains(sentinel_prompt),
+        "PrefixDiagnostics checkpoint must never leak prompt plaintext"
+    );
+
+    // 详情查询必须通过 RunDetail.prefix_diagnostics 真实投影 FlightRecorder 中的检查点。
+    let forest = observation.query_forest(ForestQuery::default()).await?;
+    let interaction_id = forest
+        .roots
+        .first()
+        .and_then(|root| root.interactions.first())
+        .expect("fixture interaction must exist")
+        .id
+        .clone();
+    let detail = observation
+        .get_interaction(&interaction_id, ForestQuery::default())
+        .await?
+        .expect("interaction detail must exist");
+    assert_eq!(detail.runs.len(), 1);
+    assert_eq!(detail.runs[0].prefix_diagnostics.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&detail.runs[0].prefix_diagnostics[0])?,
+        *cp
+    );
+
+    // 清理 FlightRecorder trace 后详情查询必须 fail-open 返回空列表而不报错。
+    observation.clear_debug().await?;
+    let after_clear = observation
+        .get_interaction(&interaction_id, ForestQuery::default())
+        .await?
+        .expect("interaction detail remains readable without trace");
+    assert_eq!(after_clear.runs.len(), 1);
+    assert!(after_clear.runs[0].prefix_diagnostics.is_empty());
 
     observation.shutdown().await;
     pool.close().await;

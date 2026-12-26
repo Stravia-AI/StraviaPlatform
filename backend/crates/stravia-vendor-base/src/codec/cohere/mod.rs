@@ -45,6 +45,7 @@ const CAPS: EndpointCapabilities = EndpointCapabilities {
         requires_stream_flag: true,
     },
     unknown_field_policy: stravia_protocol_contract::protocol::ids::VendorFieldPolicy::Drop,
+    mid_conversation_system: EndpointCapabilities::EMPTY.mid_conversation_system,
 };
 
 impl PrivateAdapter for CohereChatV2 {
@@ -306,11 +307,11 @@ impl PrivateAdapter for CohereChatV2 {
             let function = tool
                 .get("function")
                 .context("Cohere tool call is missing function")?;
-            response.push_tool_call(ToolCall {
-                id: (required_string(tool, "id")?).into(),
-                name: required_string(function, "name")?,
-                arguments: cohere_tool_arguments(function)?,
-            });
+            response.push_tool_call(ToolCall::json(
+                required_string(tool, "id")?,
+                required_string(function, "name")?,
+                cohere_tool_arguments(function)?,
+            ));
         }
         response.stop_reason = body
             .get("finish_reason")
@@ -364,11 +365,18 @@ impl PrivateAdapter for CohereChatV2 {
             "message": {
                 "role": "assistant",
                 "content": content,
-                "tool_calls": response.tool_calls().map(|call| json!({
-                    "id": call.id,
-                    "type": "function",
-                    "function": {"name": call.name, "arguments": call.arguments},
-                })).collect::<Vec<_>>(),
+                "tool_calls": response.tool_calls().map(|call| {
+                    let arguments = if call.format.is_plain_text() {
+                        json!({"input": call.arguments}).to_string()
+                    } else {
+                        call.arguments.clone()
+                    };
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": arguments},
+                    })
+                }).collect::<Vec<_>>(),
             },
             "finish_reason": response.stop_reason.as_deref().unwrap_or("COMPLETE"),
             "usage": {"tokens": {
@@ -469,23 +477,23 @@ impl CohereStreamParser {
                     .context("Cohere tool start is missing tool call")?;
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
-                let call = ToolCall {
-                    id: (required_string(tool, "id")?).into(),
-                    name: required_string(
+                let call = ToolCall::json(
+                    required_string(tool, "id")?,
+                    required_string(
                         tool.pointer("/function")
                             .context("Cohere tool start is missing function")?,
                         "name",
                     )?,
-                    arguments: tool
-                        .pointer("/function/arguments")
+                    tool.pointer("/function/arguments")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
-                        .into(),
-                };
+                        .to_owned(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 if !call.arguments.is_empty() {
                     deltas.push(AiStreamDelta::ToolCallDelta {
@@ -755,10 +763,15 @@ fn encode_tool_calls(item: &AiItem) -> Vec<Value> {
         .unwrap_or(&[])
         .iter()
         .map(|call| {
+            let arguments = if call.format.is_plain_text() {
+                json!({"input": call.arguments}).to_string()
+            } else {
+                call.arguments.clone()
+            };
             json!({
                 "id": call.id,
                 "type": "function",
-                "function": {"name": call.name, "arguments": call.arguments},
+                "function": {"name": call.name, "arguments": arguments},
             })
         })
         .collect()
@@ -891,11 +904,11 @@ fn decode_messages(body: &Value) -> anyhow::Result<Vec<AiItem>> {
                             let function = call
                                 .get("function")
                                 .context("Cohere tool call is missing function")?;
-                            Ok(ToolCall {
-                                id: (required_string(call, "id")?).into(),
-                                name: required_string(function, "name")?,
-                                arguments: cohere_tool_arguments(function)?,
-                            })
+                            Ok(ToolCall::json(
+                                required_string(call, "id")?,
+                                required_string(function, "name")?,
+                                cohere_tool_arguments(function)?,
+                            ))
                         })
                         .collect::<anyhow::Result<Vec<_>>>()
                 })

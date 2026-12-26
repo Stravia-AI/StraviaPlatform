@@ -17,8 +17,12 @@ struct GenerationCommitFenceOwner {
 struct PendingGenerationCommit {
     principal: Principal,
     node_id: String,
+    /// 历史图中的父节点。
+    parent_id: Option<String>,
     controls_fingerprint: String,
     client_items: Vec<FrozenItem>,
+    /// `client_items` 中输入与输出的分界。
+    input_end: usize,
     resolved: tokio::sync::watch::Sender<bool>,
 }
 
@@ -27,14 +31,17 @@ impl PendingGenerationCommits {
         &self,
         principal: Principal,
         node_id: String,
+        parent_id: Option<String>,
         projected: &ProjectedClientCommit,
     ) -> GenerationCommitFence {
         let (resolved, _) = tokio::sync::watch::channel(false);
         let pending = Arc::new(PendingGenerationCommit {
             principal,
             node_id,
+            parent_id,
             controls_fingerprint: projected.client_history.controls_fingerprint.clone(),
             client_items: projected.client_items.clone(),
+            input_end: projected.client_history_end,
             resolved,
         });
         let mut entries = self.entries.lock();
@@ -49,24 +56,51 @@ impl PendingGenerationCommits {
         }
     }
 
+    fn unresolved(&self, principal: &Principal) -> Vec<Arc<PendingGenerationCommit>> {
+        let mut entries = self.entries.lock();
+        let mut pending = Vec::new();
+        entries.retain(|entry| {
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
+            if *entry.resolved.borrow() {
+                return false;
+            }
+            if entry.principal == *principal {
+                pending.push(entry);
+            }
+            true
+        });
+        pending
+    }
+
+    /// 节点在交付之后才提交。严格父节点已经确定时，只等它的子节点里回答与 `delta` 有损一致的。
+    pub(super) async fn wait_for_replayed_child(
+        &self,
+        principal: &Principal,
+        parent_id: &str,
+        parent_items: &[FrozenItem],
+        controls_fingerprint: &str,
+        delta: &[AiItem],
+    ) {
+        for pending in self.unresolved(principal) {
+            if pending.parent_id.as_deref() == Some(parent_id)
+                && pending.controls_fingerprint == controls_fingerprint
+                && replay::replay_of(
+                    &pending.client_items,
+                    pending.input_end,
+                    parent_items,
+                    delta,
+                )
+                .is_some_and(|replay| replay.output_end.is_some())
+            {
+                pending.wait().await;
+            }
+        }
+    }
+
     pub(super) async fn wait_for_relevant(&self, principal: &Principal, request: &AiRequest) {
-        let pending = {
-            let mut entries = self.entries.lock();
-            let mut pending = Vec::new();
-            entries.retain(|entry| {
-                let Some(entry) = entry.upgrade() else {
-                    return false;
-                };
-                if *entry.resolved.borrow() {
-                    return false;
-                }
-                if entry.principal == *principal {
-                    pending.push(entry);
-                }
-                true
-            });
-            pending
-        };
+        let pending = self.unresolved(principal);
         if pending.is_empty() {
             return;
         }
@@ -130,5 +164,13 @@ impl GenerationCommitFence {
 impl Drop for GenerationCommitFenceOwner {
     fn drop(&mut self) {
         self.pending.resolve();
+    }
+}
+
+#[cfg(test)]
+impl GenerationCommitFence {
+    /// 正在等待这次提交的请求数。
+    pub(crate) fn waiters(&self) -> usize {
+        self.owner.pending.resolved.receiver_count()
     }
 }

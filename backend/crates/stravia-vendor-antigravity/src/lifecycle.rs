@@ -66,8 +66,12 @@ fn response_signed_turn_digests(
         if let Some(tool_calls) = &item.tool_calls {
             for call in tool_calls {
                 seen_call_ids.insert(call.id.as_str());
-                let args = serde_json::from_str::<Value>(&call.arguments)
-                    .unwrap_or_else(|_| serde_json::json!({}));
+                let args = if call.format.is_plain_text() {
+                    serde_json::json!({ "input": call.arguments })
+                } else {
+                    serde_json::from_str::<Value>(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}))
+                };
                 calls.push((call.name.clone(), args));
             }
         }
@@ -222,6 +226,8 @@ pub(crate) struct Input {
 }
 
 pub(crate) struct Labels {
+    // 只携带固定枚举文案；CAS 成功后才由调用方记录，避免冲突重试产生虚假轮换。
+    pub session_event: Option<&'static str>,
     pub request_id: String,
     pub cascade_id: String,
     pub fork: Option<Fork>,
@@ -399,6 +405,13 @@ impl State {
         if self.version != 1 || self.cascade_id != input.cascade {
             return Err(crate::wire::invalid("invalid Antigravity lifecycle state"));
         }
+        let mut session_event = if self.upstream_cascade_id.is_none() {
+            Some("event=upstream_session action=fallback reason=legacy_missing_id")
+        } else if self.current.is_none() {
+            Some("event=upstream_session action=create reason=first_session")
+        } else {
+            None
+        };
         let retry = self.current.as_ref().is_some_and(|g| g.id == input.turn);
         if retry
             && (self.logical_turn_id != input.logical
@@ -431,6 +444,8 @@ impl State {
         if !retry {
             if input.provider_changed == Some(true) && self.current.is_some() {
                 let (trajectory, cascade) = next_ids();
+                session_event =
+                    Some("event=upstream_session action=rotate reason=provider_changed");
                 let mut fresh = Self::new(input, trajectory, cascade);
                 // 同一连接的历史签名仍需验篡改和模型来源；不继承旧会话计数或工具。
                 fresh.signed_turns = std::mem::take(&mut self.signed_turns);
@@ -444,6 +459,7 @@ impl State {
                 .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
             if input.branched && !already_rotated && self.current.is_some() {
                 let (trajectory, cascade) = next_ids();
+                session_event = Some("event=upstream_session action=rotate reason=branched");
                 // Never substitute a client conversation ID for a missing legacy upstream ID.
                 self.fork = self.upstream_cascade_id.map(|source| Fork {
                     fork_source_cascade_id: source,
@@ -531,6 +547,7 @@ impl State {
         self.used_non_gemini_model |= !input.google || legacy_mixed;
         let generation = self.current.as_ref().expect("generation exists");
         Ok(Labels {
+            session_event,
             request_id: format!("{}-{}", self.trajectory_id, generation.ordinal),
             cascade_id: self.effective_upstream_cascade_id(),
             fork: self.fork.clone(),
@@ -723,11 +740,7 @@ mod tests {
     fn response(ids: &[&str]) -> AiResponse {
         let mut response = AiResponse::new("response", "model");
         for id in ids {
-            response.push_tool_call(ToolCall {
-                id: (*id).into(),
-                name: "tool".into(),
-                arguments: "{}".into(),
-            });
+            response.push_tool_call(ToolCall::json(*id, "tool", "{}"));
         }
         response
     }
@@ -1061,6 +1074,10 @@ mod tests {
         c.provider_changed = Some(true);
         c.result_counts.insert("old-tool".into(), 1);
         let changed = state.begin(&c).unwrap();
+        assert_eq!(
+            changed.session_event,
+            Some("event=upstream_session action=rotate reason=provider_changed")
+        );
         assert_ne!(changed.cascade_id, old.cascade_id);
         assert_ne!(changed.trajectory_id, old.trajectory_id);
         assert!(changed.last_execution_id.is_none() && changed.fork.is_none());
@@ -1157,11 +1174,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_session_diagnostic_contains_no_identifiers() {
+        let mut a = input("a", "first");
+        a.cascade = uuid::Uuid::new_v4().to_string();
+        let mut state = new_state(&a);
+        state.upstream_cascade_id = None;
+        let labels = state.begin(&a).unwrap();
+        assert_eq!(
+            labels.session_event,
+            Some("event=upstream_session action=fallback reason=legacy_missing_id")
+        );
+        assert_eq!(labels.cascade_id, a.cascade);
+    }
+
+    #[test]
     fn checkpoint_fork_rotates_trajectory_and_cascade_once_and_inherits_counters() {
         let a = input("a", "first");
         let mut state = new_state(&a);
         let first = state.begin(&a).unwrap();
         done(&mut state, &a, &[]);
+        assert_eq!(
+            first.session_event,
+            Some("event=upstream_session action=create reason=first_session")
+        );
         assert_eq!(first.trajectory_id, uuid::Uuid::nil());
         assert_eq!(first.request_id, format!("{}-0", uuid::Uuid::nil()));
 
@@ -1178,6 +1213,10 @@ mod tests {
             (rotated_1, rotated_2)
         };
         let branch_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
+        assert_eq!(
+            branch_labels.session_event,
+            Some("event=upstream_session action=rotate reason=branched")
+        );
         assert_ne!(branch_labels.cascade_id, first.cascade_id);
         assert_eq!(branch_labels.cascade_id, rotated_2.to_string());
         let fork = branch_labels.fork.unwrap();
@@ -1191,6 +1230,7 @@ mod tests {
         // Retry of the same branched model turn must keep the rotated trajectory_id.
         state.finish("b", &rewind.result_counts, None).unwrap();
         let retry_labels = state.begin_with_rotator(&rewind, &mut rotator).unwrap();
+        assert_eq!(retry_labels.session_event, None);
         assert_eq!(retry_labels.cascade_id, branch_labels.cascade_id);
         assert_eq!(retry_labels.trajectory_id, rotated_1);
         assert_eq!(retry_labels.request_id, format!("{rotated_1}-1"));

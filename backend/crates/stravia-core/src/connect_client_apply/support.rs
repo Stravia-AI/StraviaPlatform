@@ -489,11 +489,13 @@ pub(super) fn output_modalities(model: &ConnectClientModel) -> &'static [&'stati
         Some(RoutePurpose::Inference | RoutePurpose::AudioTranscription) => &["text"],
         Some(RoutePurpose::ImageGeneration) => &["image"],
         Some(RoutePurpose::AudioSpeech) => &["audio"],
-        Some(RoutePurpose::WebSearch) | None => &[],
+        Some(RoutePurpose::WebSearch | RoutePurpose::Embedding | RoutePurpose::Rerank) | None => {
+            &[]
+        }
     }
 }
 
-pub(super) fn input_modalities(
+pub(crate) fn input_modalities(
     model: &ConnectClientModel,
     transparent_image_input_enabled: bool,
 ) -> Vec<&'static str> {

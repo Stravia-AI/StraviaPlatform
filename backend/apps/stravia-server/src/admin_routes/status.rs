@@ -1,14 +1,5 @@
 use super::*;
 
-// ── Status ──
-
-pub(super) async fn get_status() -> impl IntoResponse {
-    Json(serde_json::json!({
-        "status": "running",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
 /// 统一把类型化 CatalogError 映射为带 code/params 的 HTTP 响应,
 /// 供 provider 创建、模型目录等管理面接口共用。
 pub(super) fn catalog_error_response(error: &CatalogError) -> axum::response::Response {
@@ -78,6 +69,9 @@ pub(super) fn resource_in_use_response(
 }
 
 pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Response {
+    if error.is::<stravia_admin::OperationCommitted>() || stravia_admin::is_storage_error(&error) {
+        return err(error);
+    }
     if let Some(in_use) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
@@ -95,14 +89,9 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<ProviderModelSyncFailure>())
         });
-    let details = failure.map(|failure| serde_json::json!({ "sync_summary": failure.summary }));
-    let structured_message = if details.is_some() {
-        error
-            .chain()
-            .find_map(|cause| serde_json::from_str::<serde_json::Value>(&cause.to_string()).ok())
-    } else {
-        serde_json::from_str::<serde_json::Value>(&message).ok()
-    };
+    let structured_message = error
+        .chain()
+        .find_map(|cause| serde_json::from_str::<serde_json::Value>(&cause.to_string()).ok());
     if let Some(value) = structured_message
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
@@ -111,21 +100,15 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
             "PROVIDER_MODEL_CONFLICT" | "PROVIDER_MODEL_SOURCE_UNAVAILABLE" => StatusCode::CONFLICT,
             _ => StatusCode::BAD_REQUEST,
         };
-        let mut body = serde_json::json!({
+        let body = serde_json::json!({
             "code": code,
             "error": value.get("message").and_then(serde_json::Value::as_str)
                 .unwrap_or("Provider Model request failed"),
             "params": value.get("params").cloned().unwrap_or(serde_json::Value::Null),
         });
-        if let Some(details) = details {
-            body["details"] = details;
-        }
         return (status, Json(body)).into_response();
     }
-    let mut body = serde_json::json!({ "error": message });
-    if let Some(details) = details {
-        body["details"] = details;
-    }
+    let body = serde_json::json!({ "error": message });
     let status = if failure.is_some_and(|failure| {
         failure.summary.error.as_deref().is_some_and(|message| {
             message.starts_with("Provider or model changed during discovery;")
@@ -139,6 +122,36 @@ pub(super) fn provider_model_err(error: anyhow::Error) -> axum::response::Respon
 }
 
 pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
+    let project = e.is::<stravia_admin::ProjectCommitted>();
+    if project || e.is::<stravia_admin::OperationCommitted>() {
+        tracing::warn!(project, "change committed before follow-up failure");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(stravia_api_contract::ErrorEnvelope {
+                code: if e.is::<stravia_admin::ProviderAllowanceRefreshFailed>() {
+                    "PROVIDER_ALLOWANCE_REFRESH_FAILED"
+                } else if e.is::<stravia_admin::BatchBindRefreshFailed>() {
+                    "BATCH_BIND_REFRESH_FAILED"
+                } else if project {
+                    "PROJECT_COMMITTED"
+                } else {
+                    "OPERATION_COMMITTED"
+                }
+                .into(),
+                message: if project {
+                    stravia_admin::ProjectCommitted.to_string()
+                } else {
+                    stravia_admin::OperationCommitted.to_string()
+                },
+                field: None,
+                params: None,
+                blockers: None,
+                commit_state: stravia_api_contract::CommitState::Committed,
+                retryable: false,
+            }),
+        )
+            .into_response();
+    }
     if let Some(denied) = e.downcast_ref::<stravia_admin::identity::AuthorizationDenied>() {
         return (
             StatusCode::FORBIDDEN,
@@ -155,21 +168,24 @@ pub(super) fn err(e: anyhow::Error) -> axum::response::Response {
     if let Some(catalog_error) = e.downcast_ref::<CatalogError>() {
         return catalog_error_response(catalog_error);
     }
-    let message = e.to_string();
-    // 存储错误的上下文也可能包含 not found / conflict，优先按类型判定。
-    if stravia_admin::is_storage_error(&e) {
+    // 存储错误的上下文可能含路径、连接信息或业务数据，不能向客户端转发。
+    if stravia_admin::is_storage_error(&e)
+        || matches!(
+            e.downcast_ref::<stravia_worker::WorkerDispatchError>(),
+            Some(stravia_worker::WorkerDispatchError::Storage(_))
+        )
+    {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": message })),
+            Json(serde_json::json!({ "code": "STORAGE_ERROR", "error": "Storage operation failed." })),
         )
             .into_response();
     }
+    let message = e.to_string();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&message)
         && let Some(code) = value.get("code").and_then(serde_json::Value::as_str)
     {
-        let status = if code == "BATCH_BIND_REFRESH_FAILED" {
-            StatusCode::INTERNAL_SERVER_ERROR
-        } else if code.ends_with("_NOT_FOUND") {
+        let status = if code.ends_with("_NOT_FOUND") {
             StatusCode::NOT_FOUND
         } else if code.ends_with("_CONFLICT")
             || code.ends_with("_BOUND")
@@ -213,6 +229,56 @@ mod tests {
     use axum::body::to_bytes;
 
     #[tokio::test]
+    async fn post_write_failures_never_invite_replay() -> anyhow::Result<()> {
+        for (error, code) in [
+            (
+                anyhow::anyhow!("private hook failure").context(stravia_admin::OperationCommitted),
+                "OPERATION_COMMITTED",
+            ),
+            (
+                anyhow::anyhow!("private follow-up failure")
+                    .context(stravia_admin::ProjectCommitted),
+                "PROJECT_COMMITTED",
+            ),
+        ] {
+            let response = err(error);
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(
+                body.get("code").and_then(serde_json::Value::as_str),
+                Some(code)
+            );
+            assert_eq!(
+                body.get("commit_state").and_then(serde_json::Value::as_str),
+                Some("committed")
+            );
+            assert_eq!(
+                body.get("retryable").and_then(serde_json::Value::as_bool),
+                Some(false)
+            );
+            assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provider_model_committed_wins_over_storage_and_domain_errors() -> anyhow::Result<()> {
+        for error in [
+            anyhow::Error::new(std::io::Error::other("storage")),
+            anyhow::anyhow!("cache"),
+        ] {
+            let response = provider_model_err(error.context(stravia_admin::OperationCommitted));
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
+            assert_eq!(body["commit_state"], "committed");
+            assert_eq!(body["retryable"], false);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn batch_bind_io_failure_takes_precedence_over_not_found_context() -> anyhow::Result<()> {
         let response = err(anyhow::Error::new(std::io::Error::other("offline"))
             .context("provider not found: failed read"));
@@ -220,6 +286,8 @@ mod tests {
         let bytes = to_bytes(response.into_body(), usize::MAX).await?;
         let body: serde_json::Value = serde_json::from_slice(&bytes)?;
         assert!(body["params"]["item_index"].is_null());
+        assert_eq!(body["code"], "STORAGE_ERROR");
+        assert_eq!(body["error"], "Storage operation failed.");
         Ok(())
     }
 

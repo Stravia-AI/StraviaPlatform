@@ -28,10 +28,76 @@ use stravia_runtime_contract::protocol::ir::{
     AiItem, AiResponse, AiStreamDelta, ContentBlock, LEGACY_HISTORY_MARKER_PREFIX, MessageContent,
     Role, STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_TAG_BADGE_END, STRAVIA_TAG_MD_END,
     STRAVIA_TEXT_MD_PREFIX, STRAVIA_THINKING_BADGE_PREFIX, STRAVIA_THINKING_MD_PREFIX,
-    encode_signature_marker,
+    ToolArgumentsFormat, encode_signature_marker,
 };
 
 const UPLOAD_PLACEHOLDER: &str = "<stravia-upload-key>";
+const UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS: [&str; 4] = [
+    "\\u003cstravia-upload-key\\u003e",
+    "\\u003Cstravia-upload-key\\u003E",
+    "\\u003cstravia-upload-key\\u003E",
+    "\\u003Cstravia-upload-key\\u003e",
+];
+const UPLOAD_PLACEHOLDER_JSON_NEEDLES: [&str; 5] = [
+    UPLOAD_PLACEHOLDER,
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[0],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[1],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[2],
+    UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS[3],
+];
+
+fn json_value_contains_upload_placeholder(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_value_contains_upload_placeholder(item, needle)),
+        serde_json::Value::Object(entries) => entries
+            .values()
+            .any(|entry| json_value_contains_upload_placeholder(entry, needle)),
+        _ => false,
+    }
+}
+
+fn replace_upload_placeholder_in_json_value(
+    value: &mut serde_json::Value,
+    replacement: &str,
+) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains(UPLOAD_PLACEHOLDER) {
+                *text = text.replace(UPLOAD_PLACEHOLDER, replacement);
+                true
+            } else {
+                false
+            }
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= replace_upload_placeholder_in_json_value(item, replacement);
+            }
+            changed
+        }
+        serde_json::Value::Object(entries) => {
+            let mut changed = false;
+            for entry in entries.values_mut() {
+                changed |= replace_upload_placeholder_in_json_value(entry, replacement);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn contains_upload_placeholder_candidate(text: &str, needle: &str) -> bool {
+    text.contains(needle)
+        || (needle == UPLOAD_PLACEHOLDER
+            && UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS
+                .iter()
+                .any(|variant| text.contains(variant)))
+        || (needle == "<" && text.contains('\\'))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum UploadCarrier {
@@ -52,6 +118,7 @@ struct UploadProjection {
     enabled: bool,
     grant: Option<crate::agent::upload_grant::UploadGrant>,
     pending: HashMap<UploadCarrier, PendingUploadPrefix>,
+    tool_formats: HashMap<usize, ToolArgumentsFormat>,
     queue: VecDeque<(u64, AiStreamDelta)>,
     next_slot: u64,
 }
@@ -67,14 +134,7 @@ impl UploadProjection {
         Ok(())
     }
 
-    fn replace(
-        &mut self,
-        text: &mut String,
-        principal: &Principal,
-    ) -> Result<(), HistoryMarkerError> {
-        if !self.enabled || !text.contains(UPLOAD_PLACEHOLDER) {
-            return Ok(());
-        }
+    fn issue_grant_key(&mut self, principal: &Principal) -> Result<&str, HistoryMarkerError> {
         let gateway = self
             .gateway
             .as_ref()
@@ -91,10 +151,65 @@ impl UploadProjection {
                     .map_err(|error| HistoryMarkerError::Storage(error.to_string()))?,
             );
         }
-        *text = text.replace(
-            UPLOAD_PLACEHOLDER,
-            &self.grant.as_ref().expect("issued upload grant").key,
-        );
+        Ok(&self.grant.as_ref().expect("issued upload grant").key)
+    }
+
+    fn replace(
+        &mut self,
+        text: &mut String,
+        principal: &Principal,
+    ) -> Result<(), HistoryMarkerError> {
+        if !self.enabled || !text.contains(UPLOAD_PLACEHOLDER) {
+            return Ok(());
+        }
+        let key = self.issue_grant_key(principal)?.to_owned();
+        *text = text.replace(UPLOAD_PLACEHOLDER, &key);
+        Ok(())
+    }
+
+    fn replace_tool_arguments(
+        &mut self,
+        arguments: &mut String,
+        format: ToolArgumentsFormat,
+        principal: &Principal,
+    ) -> Result<(), HistoryMarkerError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if format.is_plain_text() {
+            return self.replace(arguments, principal);
+        }
+        let has_literal = arguments.contains(UPLOAD_PLACEHOLDER);
+        let has_escaped = UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS
+            .iter()
+            .any(|variant| arguments.contains(variant));
+        if !has_literal && !has_escaped {
+            return Ok(());
+        }
+        let key = self.issue_grant_key(principal)?.to_owned();
+        if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(arguments) {
+            if replace_upload_placeholder_in_json_value(&mut parsed, &key)
+                && let Ok(serialized) = serde_json::to_string(&parsed)
+            {
+                *arguments = serialized;
+            }
+            return Ok(());
+        }
+        // Streaming or truncated JSON fragment: escape the replacement as JSON
+        // string content so quotes/backslashes/control chars cannot break JSON.
+        let escaped_key = serde_json::to_string(&key)
+            .map(|encoded| encoded[1..encoded.len() - 1].to_owned())
+            .unwrap_or(key);
+        if has_literal {
+            *arguments = arguments.replace(UPLOAD_PLACEHOLDER, &escaped_key);
+        }
+        if has_escaped {
+            for variant in UPLOAD_PLACEHOLDER_JSON_ESCAPED_VARIANTS {
+                if arguments.contains(variant) {
+                    *arguments = arguments.replace(variant, &escaped_key);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -112,40 +227,70 @@ impl UploadProjection {
             }
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
-                    if let ContentBlock::Text { text, .. } = block {
-                        self.replace(std::sync::Arc::make_mut(text), principal)?;
+                    match block {
+                        ContentBlock::Text { text, .. } => {
+                            self.replace(std::sync::Arc::make_mut(text), principal)?;
+                        }
+                        ContentBlock::ToolUse { input, .. }
+                            if self.enabled
+                                && json_value_contains_upload_placeholder(
+                                    input,
+                                    UPLOAD_PLACEHOLDER,
+                                ) =>
+                        {
+                            let key = self.issue_grant_key(principal)?.to_owned();
+                            replace_upload_placeholder_in_json_value(input, &key);
+                        }
+                        _ => {}
                     }
                 }
             }
         }
         if let Some(calls) = &mut item.tool_calls {
             for call in calls {
-                self.replace(&mut call.arguments, principal)?;
+                self.replace_tool_arguments(&mut call.arguments, call.format, principal)?;
             }
         }
         Ok(())
     }
 
     fn item_candidate(item: &AiItem, needle: &str) -> bool {
-        item.role == Role::Assistant && (match &item.content {
-            MessageContent::Text(text) => text.contains(needle),
-            MessageContent::Blocks(blocks) => blocks.iter().any(
-                |block| matches!(block, ContentBlock::Text { text, .. } if text.contains(needle)),
-            ),
-        } || item
-            .tool_calls
-            .as_ref()
-            .is_some_and(|calls| calls.iter().any(|call| call.arguments.contains(needle))))
+        item.role == Role::Assistant
+            && (match &item.content {
+                MessageContent::Text(text) => text.contains(needle),
+                MessageContent::Blocks(blocks) => blocks.iter().any(|block| match block {
+                    ContentBlock::Text { text, .. } => text.contains(needle),
+                    ContentBlock::ToolUse { input, .. } => {
+                        json_value_contains_upload_placeholder(input, needle)
+                    }
+                    _ => false,
+                }),
+            } || item.tool_calls.as_ref().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    if call.format.is_plain_text() {
+                        call.arguments.contains(needle)
+                    } else {
+                        contains_upload_placeholder_candidate(&call.arguments, needle)
+                    }
+                })
+            }))
     }
 
     fn candidate(delta: &AiStreamDelta) -> bool {
         match delta {
-            AiStreamDelta::TextDelta(text)
-            | AiStreamDelta::TextDeltaWithMetadata { text, .. }
-            | AiStreamDelta::ToolCallDelta {
+            AiStreamDelta::TextDelta(text) | AiStreamDelta::TextDeltaWithMetadata { text, .. } => {
+                text.contains('<')
+            }
+            AiStreamDelta::ToolCallDelta {
                 arguments: text, ..
-            } => text.contains('<'),
-            AiStreamDelta::ToolCallComplete { tool_call, .. } => tool_call.arguments.contains('<'),
+            } => contains_upload_placeholder_candidate(text, "<"),
+            AiStreamDelta::ToolCallComplete { tool_call, .. } => {
+                if tool_call.format.is_plain_text() {
+                    tool_call.arguments.contains('<')
+                } else {
+                    contains_upload_placeholder_candidate(&tool_call.arguments, "<")
+                }
+            }
             AiStreamDelta::ItemDone { item, .. } => Self::item_candidate(item, "<"),
             _ => false,
         }
@@ -194,12 +339,20 @@ impl UploadProjection {
             let mut delta = self.queue.pop_front().expect("queued upload delta").1;
             match &mut delta {
                 AiStreamDelta::TextDelta(text)
-                | AiStreamDelta::TextDeltaWithMetadata { text, .. }
-                | AiStreamDelta::ToolCallDelta {
-                    arguments: text, ..
-                } => self.replace(text, principal)?,
-                AiStreamDelta::ToolCallComplete { tool_call, .. } => {
-                    self.replace(&mut tool_call.arguments, principal)?
+                | AiStreamDelta::TextDeltaWithMetadata { text, .. } => {
+                    self.replace(text, principal)?
+                }
+                AiStreamDelta::ToolCallDelta { index, arguments } => {
+                    let format = self.tool_formats.get(index).copied().unwrap_or_default();
+                    self.replace_tool_arguments(arguments, format, principal)?;
+                }
+                AiStreamDelta::ToolCallComplete { index, tool_call } => {
+                    let format = if tool_call.format.is_plain_text() {
+                        ToolArgumentsFormat::PlainText
+                    } else {
+                        self.tool_formats.get(index).copied().unwrap_or_default()
+                    };
+                    self.replace_tool_arguments(&mut tool_call.arguments, format, principal)?;
                 }
                 AiStreamDelta::ItemDone { item, .. } => self.replace_item(item, principal)?,
                 _ => {}
@@ -219,6 +372,15 @@ impl UploadProjection {
         mut delta: AiStreamDelta,
         principal: &Principal,
     ) -> Result<Vec<AiStreamDelta>, HistoryMarkerError> {
+        if let AiStreamDelta::ToolCallStart { index, format, .. } = &delta {
+            self.tool_formats.insert(*index, *format);
+        } else if matches!(
+            &delta,
+            AiStreamDelta::Done { .. } | AiStreamDelta::ResponseTerminal { .. }
+        ) && self.queue.is_empty()
+        {
+            self.tool_formats.clear();
+        }
         if !self.enabled && self.pending.is_empty() && self.queue.is_empty() {
             return Ok(vec![delta]);
         }
@@ -229,10 +391,25 @@ impl UploadProjection {
                 self.next_slot += 1;
                 return self.drain_ready(principal);
             }
+            let needles: &[&str] = match carrier {
+                UploadCarrier::Tool(index)
+                    if !self
+                        .tool_formats
+                        .get(&index)
+                        .is_some_and(|format| format.is_plain_text()) =>
+                {
+                    &UPLOAD_PLACEHOLDER_JSON_NEEDLES
+                }
+                _ => &[UPLOAD_PLACEHOLDER],
+            };
             if let Some(mut prefix) = self.pending.remove(&carrier) {
-                let missing = &UPLOAD_PLACEHOLDER[prefix.text.len()..];
-                if text.starts_with(missing) {
-                    let replacement = UPLOAD_PLACEHOLDER.to_owned();
+                if let Some((matched_needle, missing_len)) = needles.iter().find_map(|needle| {
+                    needle
+                        .strip_prefix(&prefix.text)
+                        .filter(|missing| text.starts_with(missing))
+                        .map(|missing| (*needle, missing.len()))
+                }) {
+                    let replacement = matched_needle.to_owned();
                     for (slot, queued) in &mut self.queue {
                         if prefix.slots.contains(slot) {
                             *Self::text(queued) = if *slot == prefix.slots[0] {
@@ -242,8 +419,12 @@ impl UploadProjection {
                             };
                         }
                     }
-                    text.drain(..missing.len());
-                } else if missing.starts_with(text.as_str()) {
+                    text.drain(..missing_len);
+                } else if needles.iter().any(|needle| {
+                    needle
+                        .strip_prefix(&prefix.text)
+                        .is_some_and(|missing| missing.starts_with(text.as_str()))
+                }) {
                     prefix.text.push_str(text);
                     prefix.slots.push(self.next_slot);
                     self.pending.insert(carrier, prefix);
@@ -254,9 +435,14 @@ impl UploadProjection {
                 // A mismatch releases the original fragments verbatim.
             }
             let keep = if self.enabled {
-                (1..UPLOAD_PLACEHOLDER.len())
-                    .rev()
-                    .find(|&len| text.ends_with(&UPLOAD_PLACEHOLDER[..len]))
+                needles
+                    .iter()
+                    .filter_map(|needle| {
+                        (1..needle.len())
+                            .rev()
+                            .find(|&len| text.ends_with(&needle[..len]))
+                    })
+                    .max()
                     .unwrap_or(0)
             } else {
                 0
@@ -574,7 +760,7 @@ pub(super) struct ClientProjectionSession {
     principal: Principal,
     leg_started_post_text: bool,
     leg_started_native_thinking: bool,
-    thinking_source: Option<crate::history_marker::ThinkingSource>,
+    thinking_source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     early_thinking: BTreeMap<usize, VecDeque<ProjectedThinkingMarker>>,
     live_platform_carriers: HashMap<String, bool>,
     pending_prefix: Vec<AiStreamDelta>,
@@ -723,7 +909,7 @@ impl ClientProjectionSession {
         &mut self,
         carrier_facts: ThinkingCarrierFacts,
         exposed_tool_names: impl IntoIterator<Item = String>,
-        source: Option<crate::history_marker::ThinkingSource>,
+        source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     ) {
         let native_source = !self.state.openai_compatible
             && source
@@ -931,7 +1117,7 @@ impl ClientProjectionSession {
                 .persist_thinking_block(
                     block.clone(),
                     reserved.take(),
-                    crate::history_marker::ThinkingSource::from_item(item)
+                    stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(item)
                         .or_else(|| self.thinking_source.clone()),
                 )
                 .await?;
@@ -1473,7 +1659,6 @@ impl ClientProjectionSession {
                 output_index: None, ..
             } => Some(UnindexedItemKind::Thinking),
             AiStreamDelta::ToolCallNamespace { .. }
-            | AiStreamDelta::ToolCallCustom { .. }
             | AiStreamDelta::ToolCallStart { .. }
             | AiStreamDelta::ToolCallDelta { .. }
             | AiStreamDelta::ToolCallComplete { .. } => Some(UnindexedItemKind::Tool),
@@ -1565,11 +1750,18 @@ impl ClientProjectionSession {
         let mut visible = Vec::new();
         for delta in deltas {
             match &delta {
-                AiStreamDelta::ToolCallNamespace { index, .. }
-                | AiStreamDelta::ToolCallCustom { index } => {
+                AiStreamDelta::ToolCallNamespace { index, .. } => {
                     self.namespaced_tool_indices.insert(*index);
                 }
-                AiStreamDelta::ToolCallStart { index, name, .. } => {
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    name,
+                    format,
+                    ..
+                } => {
+                    if format.is_plain_text() {
+                        self.namespaced_tool_indices.insert(*index);
+                    }
                     if self.namespaced_tool_indices.contains(index) {
                         visible.push(delta);
                         continue;
@@ -1629,6 +1821,7 @@ impl ClientProjectionSession {
                 }
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
                     if !self.namespaced_tool_indices.contains(index)
+                        && !tool_call.format.is_plain_text()
                         && self.exposed_tool_names.contains(&tool_call.name)
                     {
                         self.pending_tool_deltas.remove(index);
@@ -1645,9 +1838,7 @@ impl ClientProjectionSession {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
                             .is_some()
-                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
-                            item,
-                        );
+                        || item.is_custom_tool_item();
                     let platform = !is_namespaced
                         && item
                             .function_call_ref()
@@ -1666,9 +1857,14 @@ impl ClientProjectionSession {
                 _ => {}
             }
             let hidden_platform_delta = match &delta {
-                AiStreamDelta::ToolCallStart { index, name, .. }
-                    if !self.namespaced_tool_indices.contains(index)
-                        && self.exposed_tool_names.contains(name) =>
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    name,
+                    format,
+                    ..
+                } if !self.namespaced_tool_indices.contains(index)
+                    && !format.is_plain_text()
+                    && self.exposed_tool_names.contains(name) =>
                 {
                     self.platform_tool_indices.insert(*index);
                     true
@@ -1679,6 +1875,7 @@ impl ClientProjectionSession {
                 AiStreamDelta::ToolCallComplete { index, tool_call } => {
                     let hidden = self.platform_tool_indices.contains(index)
                         || (!self.namespaced_tool_indices.contains(index)
+                            && !tool_call.format.is_plain_text()
                             && self.exposed_tool_names.contains(&tool_call.name));
                     if hidden {
                         self.platform_tool_indices.insert(*index);
@@ -1689,9 +1886,7 @@ impl ClientProjectionSession {
                     let is_namespaced = self.namespaced_tool_indices.contains(index)
                         || stravia_protocol_codec::codec::namespace_tools::item_namespace(item)
                             .is_some()
-                        || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(
-                            item,
-                        );
+                        || item.is_custom_tool_item();
                     let hidden = self.platform_tool_indices.contains(index)
                         || (!is_namespaced
                             && item
@@ -1874,8 +2069,9 @@ impl ClientProjectionSession {
                 .early_thinking
                 .remove(&output_index)
                 .unwrap_or_default();
-            let source = crate::history_marker::ThinkingSource::from_item(&item)
-                .or_else(|| self.thinking_source.clone());
+            let source =
+                stravia_runtime_contract::thinking_provenance::ThinkingSource::from_item(&item)
+                    .or_else(|| self.thinking_source.clone());
             let mut meta = item.meta.take();
             match std::mem::replace(
                 &mut item.content,
@@ -2081,7 +2277,7 @@ impl ClientProjectionSession {
         &self,
         block: ContentBlock,
         reserved: Option<&HistoryMarker>,
-        source: Option<crate::history_marker::ThinkingSource>,
+        source: Option<stravia_runtime_contract::thinking_provenance::ThinkingSource>,
     ) -> Result<HistoryMarker, HistoryMarkerError> {
         let input = ThinkingMarkerInput {
             block,
@@ -2778,11 +2974,11 @@ async fn projection_session_fixture(
 mod tests {
     use super::*;
     use crate::history_marker::HistoryMarkerKind;
-    use crate::history_marker::{ThinkingProvenance, ThinkingSource};
     use stravia_runtime_contract::protocol::ids::{
         ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
         OPEN_RESPONSES_2026_04_24,
     };
+    use stravia_runtime_contract::thinking_provenance::{ThinkingProvenance, ThinkingSource};
 
     fn replay_source(
         protocol: impl Into<stravia_runtime_contract::protocol::ids::ProtocolIdentity>,
@@ -2838,6 +3034,7 @@ mod tests {
             id: "call-read".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         };
         let mut formatter = ResponsesStreamFormatter::new();
         let mut events = formatter.format_deltas(&[AiStreamDelta::MessageStart {
@@ -2851,6 +3048,7 @@ mod tests {
                     index: 1,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: Default::default(),
                 },
                 AiStreamDelta::ToolCallComplete {
                     index: 1,
@@ -2905,9 +3103,9 @@ mod tests {
         let preview = output[0]["content"][0]["text"].as_str().unwrap();
         assert_eq!(preview, "Inspect the file.");
         assert!(
-            output[0]["encrypted_content"]
-                .as_str()
-                .is_some_and(crate::history_marker::is_history_marker_token),
+            output[0]["encrypted_content"].as_str().is_some_and(
+                stravia_runtime_contract::thinking_provenance::is_history_marker_token
+            ),
             "Responses reasoning carrier must carry the hidden marker token: {:?}",
             output[0]
         );
@@ -3032,9 +3230,9 @@ mod tests {
             assert_eq!(added["item"]["id"], done["item"]["id"]);
             assert_eq!(&done["item"], output);
             assert!(
-                output["encrypted_content"]
-                    .as_str()
-                    .is_some_and(crate::history_marker::is_history_marker_token),
+                output["encrypted_content"].as_str().is_some_and(
+                    stravia_runtime_contract::thinking_provenance::is_history_marker_token,
+                ),
                 "{output}"
             );
             assert!(!output.to_string().contains("cipher"), "{output}");
@@ -3693,6 +3891,7 @@ mod tests {
                 id: "call-add".into(),
                 name: "add_integers".into(),
                 arguments: "{\"a\":17,\"b\":25}".into(),
+                format: Default::default(),
             };
             let mut live = Vec::new();
             for deltas in [
@@ -3729,6 +3928,7 @@ mod tests {
                         index: 2,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 2,
@@ -4326,6 +4526,183 @@ mod tests {
         gateway.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn upload_projection_handles_json_escaped_and_plain_text_tool_calls() {
+        use crate::agent::upload_grant::{UPLOAD_PLACEHOLDER, UploadGrantIssuer};
+        use stravia_runtime_contract::protocol::ir::{ToolArgumentsFormat, ToolCall};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut gateway = crate::Gateway::new(crate::config::GatewayConfig {
+            data_dir: directory.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        gateway.upload_grants = Arc::new(UploadGrantIssuer::with_clock(
+            &[19; 32],
+            Arc::new(|| 1_800_000_000_000),
+        ));
+        let owner = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                name: "upload-tool-format".into(),
+                transparent_injection_enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let principal = Principal::new(owner.id.clone());
+        let grant = gateway.upload_grants.issue(&principal).unwrap();
+        let key = grant.key.clone();
+        let mut upload = UploadProjection {
+            gateway: Some(gateway.clone()),
+            enabled: true,
+            grant: Some(grant),
+            ..Default::default()
+        };
+
+        // 1. JSON tool call with `\u003cstravia-upload-key\u003e` replaces cleanly as valid JSON.
+        let mut json_item = AiItem::function_call(ToolCall {
+            id: "call_json".into(),
+            name: "upload".into(),
+            arguments: r#"{"token":"\u003cstravia-upload-key\u003e","path":"a\\b"}"#.into(),
+            format: ToolArgumentsFormat::Json,
+        });
+        assert!(UploadProjection::item_candidate(
+            &json_item,
+            UPLOAD_PLACEHOLDER
+        ));
+        upload.replace_item(&mut json_item, &principal).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_item.tool_calls.as_ref().unwrap()[0].arguments).unwrap();
+        assert_eq!(parsed["token"], key);
+        assert_eq!(parsed["path"], "a\\b");
+
+        // 2. PlainText custom tool call keeps raw bash text intact without JSON escaping.
+        let mut plain_item = AiItem::function_call(ToolCall::plain_text(
+            "call_plain",
+            "exec",
+            format!("curl -H \"X-Key: {UPLOAD_PLACEHOLDER}\" \"\\${{p}}view.cjs\""),
+        ));
+        upload.replace_item(&mut plain_item, &principal).unwrap();
+        assert_eq!(
+            plain_item.tool_calls.as_ref().unwrap()[0].arguments,
+            format!("curl -H \"X-Key: {key}\" \"\\${{p}}view.cjs\"")
+        );
+
+        // 3. ContentBlock::ToolUse inside item.content also gets replaced.
+        let mut tool_use_item = AiItem {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                id: "call_blk".into(),
+                name: "upload".into(),
+                input: serde_json::json!({ "token": UPLOAD_PLACEHOLDER }),
+                cache_control: None,
+            }]),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        };
+        assert!(UploadProjection::item_candidate(
+            &tool_use_item,
+            UPLOAD_PLACEHOLDER
+        ));
+        upload.replace_item(&mut tool_use_item, &principal).unwrap();
+        match &tool_use_item.content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolUse { input, .. } => assert_eq!(input["token"], key),
+                other => panic!("expected ToolUse, got {other:?}"),
+            },
+            other => panic!("expected Blocks, got {other:?}"),
+        }
+
+        // 4. Streaming JSON tool call replaces split `\u003c` / `\u003C` placeholders across fragments.
+        for (chunks, idx) in [
+            (
+                vec![r#"{"t":"\u00"#, r#"3cstravia-upload"#, r#"-key\u003e"}"#],
+                0usize,
+            ),
+            (
+                vec![r#"{"t":"\u003Cstravia-upload-key"#, r#"\u003E"}"#],
+                1usize,
+            ),
+        ] {
+            let mut out = String::new();
+            let _ = upload
+                .push(
+                    AiStreamDelta::ToolCallStart {
+                        index: idx,
+                        id: format!("c_stream_{idx}"),
+                        name: "upload".into(),
+                        format: ToolArgumentsFormat::Json,
+                    },
+                    &principal,
+                )
+                .unwrap();
+            for chunk in chunks {
+                for delta in upload
+                    .push(
+                        AiStreamDelta::ToolCallDelta {
+                            index: idx,
+                            arguments: chunk.into(),
+                        },
+                        &principal,
+                    )
+                    .unwrap()
+                {
+                    if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                        out.push_str(&arguments);
+                    }
+                }
+            }
+            for delta in upload.flush(&principal).unwrap() {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    out.push_str(&arguments);
+                }
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["t"], key);
+        }
+
+        // 5. Streaming PlainText tool call leaves literal `\u003cstravia-upload-key\u003e` untouched.
+        let mut plain_out = String::new();
+        let _ = upload
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 2,
+                    id: "c_plain_stream".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &principal,
+            )
+            .unwrap();
+        for chunk in [r#"echo \u003cstravia-upload"#, r#"-key\u003e"#] {
+            for delta in upload
+                .push(
+                    AiStreamDelta::ToolCallDelta {
+                        index: 2,
+                        arguments: chunk.into(),
+                    },
+                    &principal,
+                )
+                .unwrap()
+            {
+                if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                    plain_out.push_str(&arguments);
+                }
+            }
+        }
+        for delta in upload.flush(&principal).unwrap() {
+            if let AiStreamDelta::ToolCallDelta { arguments, .. } = delta {
+                plain_out.push_str(&arguments);
+            }
+        }
+        assert_eq!(plain_out, r#"echo \u003cstravia-upload-key\u003e"#);
+
+        gateway.shutdown().await;
+    }
+
     fn marker(reference: &str, kind: HistoryMarkerKind) -> HistoryMarker {
         HistoryMarker {
             reference: reference.into(),
@@ -4595,7 +4972,11 @@ mod tests {
                 AiStreamDelta::ItemDone { item, .. } => item
                     .reasoning_ref()
                     .and_then(|(_, _, token)| token)
-                    .filter(|token| crate::history_marker::is_history_marker_token(token))
+                    .filter(|token| {
+                        stravia_runtime_contract::thinking_provenance::is_history_marker_token(
+                            token,
+                        )
+                    })
                     .map(str::to_owned),
                 _ => None,
             })
@@ -4824,11 +5205,13 @@ mod tests {
                 index: 0,
                 id: "call-split".into(),
                 name: "stravia__ord".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallStart {
                 index: 0,
                 id: String::new(),
                 name: "ered_tool".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -4840,6 +5223,7 @@ mod tests {
                     id: "call-split".into(),
                     name: "stravia__ordered_tool".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             },
         ] {
@@ -4872,6 +5256,7 @@ mod tests {
                     index: 0,
                     id: "call-eval".into(),
                     name: "eval".into(),
+                    format: Default::default(),
                 }],
                 true,
             )
@@ -4927,6 +5312,7 @@ mod tests {
                         index: 0,
                         id: "call-read".into(),
                         name: "read".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 0,
@@ -4951,6 +5337,7 @@ mod tests {
                         index: 1,
                         id: "call-grep".into(),
                         name: "grep".into(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallDelta {
                         index: 1,
@@ -4974,6 +5361,7 @@ mod tests {
                         index: 2,
                         id: "call-platform".into(),
                         name: "StraviaRead".into(),
+                        format: Default::default(),
                     }],
                     true,
                 )
@@ -5048,6 +5436,7 @@ mod tests {
                         id: "call-platform".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(30),
@@ -5098,6 +5487,7 @@ mod tests {
                         id: "call-platform".into(),
                         name: "web_search".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     },
                     activity: "Searching".into(),
                     execution_limit: std::time::Duration::from_secs(30),
@@ -5181,6 +5571,7 @@ mod tests {
                 id: "call-platform".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let staged_batch = session
@@ -5526,12 +5917,14 @@ mod tests {
                 id: "call-before".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::output_text("C1"),
             AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
                 id: "call-after".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let _ = session
@@ -5798,6 +6191,7 @@ mod tests {
                 id: "call-1".into(),
                 name: "web_search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
         ];
         let _ = session

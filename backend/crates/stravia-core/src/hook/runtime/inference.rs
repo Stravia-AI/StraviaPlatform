@@ -84,6 +84,7 @@ impl HookRuntime {
             tools: self.tools.clone(),
             dynamic_tool_loaders: Arc::clone(&self.dynamic_tool_loaders),
             dynamic_tools_loaded: false,
+            resuming: false,
             exposed_tools: HashMap::new(),
             exposed_tool_specs: HashMap::new(),
             tool_feedback_alias: None,
@@ -130,6 +131,7 @@ pub(crate) struct InferenceRun {
     tools: PlatformToolRegistry,
     dynamic_tool_loaders: Arc<[Arc<dyn super::types::DynamicPlatformToolLoader>]>,
     dynamic_tools_loaded: bool,
+    resuming: bool,
     exposed_tools: HashMap<String, ToolId>,
     exposed_tool_specs: HashMap<String, ToolSpec>,
     tool_feedback_alias: Option<String>,
@@ -232,11 +234,15 @@ impl InferenceRun {
     }
 
     pub fn requires_terminal_buffering(&self) -> bool {
-        self.sessions.iter().any(|session| {
-            session.session.requires_terminal_buffering()
-                && (session.descriptor.accepts(EventKind::UpstreamResponse)
-                    || session.descriptor.accepts(EventKind::ClientOutput))
-        })
+        // 组合可能用一组原生客户端调用替换模型产生的父调用；确定终态前不能先发半组帧。
+        self.exposed_tools
+            .values()
+            .any(|id| self.tools.is_composite(id))
+            || self.sessions.iter().any(|session| {
+                session.session.requires_terminal_buffering()
+                    && (session.descriptor.accepts(EventKind::UpstreamResponse)
+                        || session.descriptor.accepts(EventKind::ClientOutput))
+            })
     }
 
     pub(crate) fn detached_platform_execution(
@@ -252,6 +258,7 @@ impl InferenceRun {
             ToolExecutionContext {
                 request_id: self.context.request_id.clone(),
                 run_id: self.context.run_id.clone(),
+                tool_call_id: None,
                 interaction_id: self.context.interaction_id.clone(),
                 principal: self.context.principal.clone(),
                 read_scope: self.read_scope,
@@ -275,7 +282,24 @@ impl InferenceRun {
         &mut self,
         request: &mut AiRequest,
     ) -> Result<RequestHookOutcome, HookError> {
-        if self.processed_input_items > request.items.len() {
+        self.on_request_inner(request).await
+    }
+
+    /// 按需写时复制版本：仅在动态组合工具改写 `request.tools` 或活跃 Request Hook
+    /// 返回非空动作时触发 `Arc::make_mut`，其余场景保持原 `Arc<AiRequest>` 指针不变，
+    /// 避免无谓深拷贝与上游 `CanonicalPrefixView` 失效。
+    pub(crate) async fn on_request_arc_with_provenance(
+        &mut self,
+        request: &mut Arc<AiRequest>,
+    ) -> Result<RequestHookOutcome, HookError> {
+        self.on_request_inner(request).await
+    }
+
+    async fn on_request_inner<R: MutableAiRequest>(
+        &mut self,
+        request: &mut R,
+    ) -> Result<RequestHookOutcome, HookError> {
+        if self.processed_input_items > request.as_request().items.len() {
             return Err(HookError::Runtime {
                 message: "processed input prefix was removed without a history rewrite".into(),
             });
@@ -283,8 +307,10 @@ impl InferenceRun {
         if self.round > 0
             && let Some(current) = &mut self.current
         {
-            Arc::make_mut(current)
-                .update_from_request(request, ContextCompleteness::from_request(request));
+            Arc::make_mut(current).update_from_request(
+                request.as_request(),
+                ContextCompleteness::from_request(request.as_request()),
+            );
         }
         if !self.dynamic_tools_loaded && !self.context.tools_fixed {
             self.dynamic_tools_loaded = true;
@@ -292,15 +318,85 @@ impl InferenceRun {
                 .context
                 .transparent_injections
                 .is_none_or(|snapshot| snapshot.enabled);
-            if allow_dynamic {
-                for loader in self.dynamic_tool_loaders.iter() {
-                    let extra_tools = loader
-                        .load(&self.context.principal, &self.context.project_id)
-                        .await;
-                    if let Err(error) = self.tools.extend(extra_tools) {
+            for loader in self.dynamic_tool_loaders.iter() {
+                let name = loader.composite_name();
+                let explicit = name.is_some_and(|name| {
+                    request
+                        .as_request()
+                        .tools
+                        .iter()
+                        .flatten()
+                        .any(|spec| spec.name == name)
+                });
+                if !(allow_dynamic || explicit) {
+                    continue;
+                }
+                let extra = loader
+                    .load(&self.context.principal, &self.context.project_id)
+                    .await;
+                let Some(name) = name else {
+                    if let Err(error) = self.tools.extend(extra) {
                         tracing::warn!(%error, "failed to register dynamic platform tools for inference run");
                     }
+                    continue;
+                };
+                let [tool] = extra.as_slice() else {
+                    if extra.is_empty() && (!explicit || self.resuming) {
+                        if explicit
+                            && request.as_request().tools.is_some()
+                            && let Some(specs) = request.make_request_mut().tools.as_mut()
+                        {
+                            specs.retain(|spec| spec.name != name);
+                        }
+                        continue;
+                    }
+                    return Ok(RequestHookOutcome {
+                        control: HookControl::Reject(
+                            stravia_runtime_contract::hook::HookRejection {
+                                status: 403,
+                                code: "tool_unavailable".into(),
+                                message: "Requested tool is unavailable".into(),
+                            },
+                        ),
+                        history_edits: Vec::new(),
+                        refresh_context: false,
+                    });
+                };
+                let id = tool.id();
+                if !tool.is_composite()
+                    || tool.external_name() != name
+                    || self.tools.external_name(&id).is_some()
+                {
+                    return Err(HookError::Runtime {
+                        message: "invalid composite tool registration".into(),
+                    });
                 }
+                self.tools
+                    .extend(extra)
+                    .map_err(|error| HookError::Runtime {
+                        message: error.to_string(),
+                    })?;
+                let specs = request
+                    .make_request_mut()
+                    .tools
+                    .get_or_insert_with(Vec::new);
+                specs.retain(|spec| spec.name != name);
+                let names = specs.iter().map(|spec| spec.name.clone()).collect();
+                let exposed =
+                    self.tools
+                        .expose(&id, &names, false)
+                        .map_err(|error| HookError::Runtime {
+                            message: error.to_string(),
+                        })?;
+                if exposed.provider_name != name {
+                    return Err(HookError::Runtime {
+                        message: "composite tool must preserve its external name".into(),
+                    });
+                }
+                self.exposed_tools.insert(exposed.provider_name.clone(), id);
+                self.exposed_tool_specs
+                    .insert(exposed.provider_name, exposed.spec.clone());
+                specs.push(exposed.spec);
             }
         }
         let mut history_edits = Vec::new();
@@ -318,7 +414,7 @@ impl InferenceRun {
                 continue;
             }
 
-            let hook_view = hook_request_view(request);
+            let hook_view = hook_request_view(request.as_request());
             let event = HookEvent::Request {
                 session: &self.context,
                 original: self
@@ -345,9 +441,12 @@ impl InferenceRun {
                 self.cancellation.clone(),
             )
             .await?;
+            if batch.actions.is_empty() {
+                continue;
+            }
             let outcome = apply_request_actions(
                 &runtime_session.descriptor.id,
-                request,
+                request.make_request_mut(),
                 self.current
                     .as_mut()
                     .expect("Request consumer has a snapshot"),
@@ -378,7 +477,7 @@ impl InferenceRun {
                 .completeness
                 .clone();
             if !matches!(outcome.control, HookControl::Continue) {
-                self.processed_input_items = request.items.len();
+                self.processed_input_items = request.as_request().items.len();
                 return Ok(RequestHookOutcome {
                     control: outcome.control,
                     history_edits,
@@ -386,7 +485,7 @@ impl InferenceRun {
                 });
             }
         }
-        self.processed_input_items = request.items.len();
+        self.processed_input_items = request.as_request().items.len();
         Ok(RequestHookOutcome {
             control: HookControl::Continue,
             history_edits,
@@ -621,6 +720,36 @@ impl InferenceRun {
         }
     }
 
+    pub(crate) fn resume_composition(&mut self) {
+        self.resuming = true;
+    }
+
+    pub(crate) fn composite_loader(
+        &self,
+        name: &str,
+    ) -> Option<Arc<dyn crate::hook::DynamicPlatformToolLoader>> {
+        self.dynamic_tool_loaders
+            .iter()
+            .find(|loader| loader.composite_name() == Some(name))
+            .cloned()
+    }
+
+    pub(crate) fn is_composite(&self, id: &ToolId) -> bool {
+        self.tools.is_composite(id)
+    }
+
+    pub(crate) fn child_plan(&self, request: &AiRequest) -> crate::tool_composition::Plan {
+        crate::tool_composition::Plan::new(
+            request,
+            &self.tools,
+            &self.exposed_tools,
+            self.negotiated_tool_feedback_alias(),
+            &self.context,
+            self.read_scope,
+            self.active_generate_scope,
+        )
+    }
+
     pub(crate) fn is_platform_tool(&self, name: &str) -> bool {
         self.negotiated_tool_feedback_alias() == Some(name) || self.exposed_tools.contains_key(name)
     }
@@ -676,10 +805,10 @@ impl InferenceRun {
         let mut classified = ClassifiedToolCalls::default();
         let feedback_alias = self.negotiated_tool_feedback_alias();
         for item in &response.items {
-            let is_client_only =
-                stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some()
-                    || stravia_protocol_codec::codec::namespace_tools::is_custom_tool_item(item);
+            let is_namespaced =
+                stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some();
             for call in item.tool_calls.as_deref().into_iter().flatten() {
+                let is_client_only = is_namespaced || call.format.is_plain_text();
                 if !is_client_only {
                     let tool_id = if feedback_alias == Some(call.name.as_str()) {
                         Some(ToolId::new(call.name.as_str()))
@@ -1162,5 +1291,34 @@ pub(super) fn semantic_variant(delta: &AiStreamDelta) -> Option<SemanticVariant>
         AiStreamDelta::ReasoningSummaryDelta { .. } => Some(SemanticVariant::ReasoningSummary),
         AiStreamDelta::ToolCallDelta { index, .. } => Some(SemanticVariant::ToolCall(*index)),
         _ => None,
+    }
+}
+
+trait MutableAiRequest {
+    fn as_request(&self) -> &AiRequest;
+    fn make_request_mut(&mut self) -> &mut AiRequest;
+}
+
+impl MutableAiRequest for AiRequest {
+    #[inline]
+    fn as_request(&self) -> &AiRequest {
+        self
+    }
+
+    #[inline]
+    fn make_request_mut(&mut self) -> &mut AiRequest {
+        self
+    }
+}
+
+impl MutableAiRequest for Arc<AiRequest> {
+    #[inline]
+    fn as_request(&self) -> &AiRequest {
+        self.as_ref()
+    }
+
+    #[inline]
+    fn make_request_mut(&mut self) -> &mut AiRequest {
+        Arc::make_mut(self)
     }
 }

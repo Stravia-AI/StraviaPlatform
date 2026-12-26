@@ -155,13 +155,17 @@ let
 
   # Wasm vendor 插件集合及其顺序；从 backend/vendor-plugins.toml 单一来源读取。
   vendorPluginsManifest = builtins.fromTOML (builtins.readFile (source + "/backend/vendor-plugins.toml"));
+  packageMetadata = path: (builtins.fromTOML (builtins.readFile (source + "/${path}/Cargo.toml"))).package;
   vendorComponents = map (p: {
     id = p.vendor_id;
     pkg = p.package;
+    version = if p.bundled or false then version else (packageMetadata "backend/crates/${p.package}").version;
     bundled = p.bundled or false;
   }) vendorPluginsManifest.plugins;
-  extraVendorPackages = map (c: c.pkg) (builtins.filter (c: !c.bundled) vendorComponents);
-  extraVendorArgs = lib.concatMapStringsSep " " (pkg: "-p ${pkg}") extraVendorPackages;
+  buildVendorComponents = lib.concatMapStringsSep "\n" (c: ''
+    env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+      cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p ${lib.escapeShellArg c.pkg}
+  '') vendorComponents;
 
   vendorCrateDirs = [
     "backend/crates/stravia-protocol-contract"
@@ -172,6 +176,7 @@ let
   coreCrateDirs = [
     "backend/crates/stravia-core"
     "backend/crates/stravia-admin"
+    "backend/crates/stravia-api-contract"
     "backend/crates/stravia-worker"
     "backend/crates/stravia-observation"
     "backend/crates/stravia-protocol-contract"
@@ -244,6 +249,13 @@ let
     || (inAnyTree coreCrateDirs path && !(isCrateTestDir path) && !(isVendorFixtureDir path))
   );
 
+  # backend/apps 顶层的共享输出/操作文件：server 与 CLI 均以 #[path] 引入，须随各自源码一并落入构建树。
+  sharedAppInput =
+    path:
+    lib.hasPrefix "backend/apps/" path
+    && !(lib.hasInfix "/" (lib.removePrefix "backend/apps/" path))
+    && lib.hasSuffix ".rs" path;
+
   serverAppSource = cleanSource (
     path:
     builtins.elem path [
@@ -251,6 +263,7 @@ let
       "backend/apps"
     ]
     || (inTree "backend/apps/stravia-server" path && !(isCrateTestDir path))
+    || sharedAppInput path
   );
 
   patchedDependencies = lib.mapAttrs (
@@ -322,9 +335,11 @@ let
       parts = lib.splitString "\n[[package]]\n" (builtins.readFile (source + "/Cargo.lock"));
       header = builtins.head parts;
       blocks = builtins.tail parts;
+      inherited = map (p: p.name) (builtins.filter (p: p.version.workspace or false)
+        (map packageMetadata workspace.workspace.members));
       normalizeBlock =
         block:
-        if lib.hasInfix "\nsource = " block then
+        if lib.hasInfix "\nsource = " block || !(builtins.elem (builtins.fromTOML block).name inherited) then
           block
         else
           builtins.replaceStrings [ "\nversion = \"${version}\"\n" ] [ "\nversion = \"${dummyVersion}\"\n" ]
@@ -489,6 +504,68 @@ let
     };
   };
 
+  # CLI 只共享离线依赖源和 workspace 补丁，不继承服务端特性图、WebUI 或 Wasm 产物。
+  # build.rs 另以 #[path] 复用凭证保护 crate 的规则身份与 Betterleaks 快照。
+  cliSource = cleanSource (
+    path:
+    builtins.elem path [
+      "Cargo.toml"
+      "Cargo.lock"
+      "LICENSE"
+      "backend"
+      "backend/apps"
+      "backend/crates"
+      "backend/crates/stravia-credential-protection"
+      "backend/crates/stravia-credential-protection/src"
+      "backend/crates/stravia-credential-protection/src/detection"
+      "backend/crates/stravia-credential-protection/src/detection/identity.rs"
+      "backend/crates/stravia-credential-protection/src/detection/betterleaks.toml"
+    ]
+    || inTree ".cargo" path
+    || (inTree "backend/apps/stravia-cli" path && !(isCrateTestDir path))
+    || sharedAppInput path
+  );
+  cli = rustStdenv.mkDerivation (
+    rustCommon
+    // {
+      pname = "stravia-cli";
+      version = (packageMetadata "backend/apps/stravia-cli").version;
+      unpackPhase = ''
+        runHook preUnpack
+        ${mkWorkspaceUnpack {
+          overlayCrates = [ "backend/apps/stravia-cli" ];
+          realSources = [ cliSource ];
+        }}
+        runHook postUnpack
+      '';
+      buildPhase = ''
+        export CARGO_HOME="$TMPDIR/cargo-home"
+        export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
+        mkdir -p "$CARGO_HOME" target
+        ln -s "${patchedCrates}" target/patch
+        runHook preBuild
+        cargo build --locked --offline ${cargoProfileFlag} -p stravia-cli --bin stravia
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 "target/${cargoProfileDir}/stravia" "$out/bin/stravia"
+        install -Dm644 LICENSE "$out/share/licenses/stravia-cli/LICENSE"
+        runHook postInstall
+      '';
+      meta = {
+        description = "Stravia native command-line client";
+        homepage = "https://github.com/Stravia-AI/StraviaPlatform";
+        license = lib.licenses.agpl3Only;
+        mainProgram = "stravia";
+        platforms = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+      };
+    }
+  );
+
   # 第 1a 层：wasm32-wasip2 三方依赖缓存（体积小，与主机依赖解耦并可并行构建）。
   vendorCargoArtifacts = rustStdenv.mkDerivation (
     rustCommon
@@ -511,11 +588,7 @@ let
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         mkdir -p "$CARGO_HOME"
         runHook preBuild
-        # 保持与 stravia-devtools/src/bin/build_vendors.rs 相同的两批构建与环境变量清理，避免 feature 合并漂移。
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
+        ${buildVendorComponents}
         runHook postBuild
       '';
       installPhase = ''
@@ -586,22 +659,17 @@ let
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         mkdir -p "$CARGO_HOME"
         runHook preBuild
-        # base 必须独立构建，避免与其余插件合并 Cargo feature 图导致摘要不一致。
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p stravia-vendor-base
-        env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-          cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 ${extraVendorArgs}
+        ${buildVendorComponents}
         runHook postBuild
       '';
       installPhase = ''
         runHook preInstall
         mkdir -p "$out"
-        python3 - "$out" "${version}" ${lib.escapeShellArg (builtins.toJSON vendorComponents)} <<'PY'
+        python3 - "$out" ${lib.escapeShellArg (builtins.toJSON vendorComponents)} <<'PY'
         import hashlib, json, pathlib, shutil, sys
 
         out_dir = pathlib.Path(sys.argv[1])
-        version = sys.argv[2]
-        components = json.loads(sys.argv[3])
+        components = json.loads(sys.argv[2])
         wasm_dir = pathlib.Path("target/wasm32-wasip2/wasm-release")
         records = []
         for entry in components:
@@ -613,7 +681,7 @@ let
             shutil.copyfile(src, out_dir / filename)
             records.append({
                 "vendor_id": vendor_id,
-                "version": version,
+                "version": entry["version"],
                 "file": filename,
                 "sha256": digest,
             })
@@ -741,6 +809,7 @@ rustStdenv.mkDerivation (
     passthru = {
       inherit
         bun2nix
+        cli
         patchCrate
         patchedCrates
         webui

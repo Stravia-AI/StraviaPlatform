@@ -17,7 +17,7 @@ use stravia_worker_contract::{
     OpenStream, PlatformProcessId, RECONNECT_GRACE_SECS, RuntimeId, RuntimeSnapshot,
     StorageGcRequest, StorageGcResponse, TaskCancelReason, TaskError, TaskErrorCode, TaskId,
     TaskOutcome, TaskProgress, TaskSubmit, TelemetrySnapshot, WorkerAdminState, WorkerCapability,
-    WorkerConnectionState, WorkerModelSnapshot,
+    WorkerConnectionState, WorkerEngineId, WorkerModelSnapshot,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -84,6 +84,7 @@ impl Default for WorkerControlPlaneConfig {
                 FEATURE_EXTENSION_CHANNEL.to_owned(),
                 FEATURE_MODEL_DOWNLOAD.to_owned(),
                 FEATURE_COMPONENT_LIFECYCLE.to_owned(),
+                stravia_worker_contract::FEATURE_TEXT_RETRIEVAL.to_owned(),
                 FEATURE_CREDENTIAL_ROTATION.to_owned(),
             ],
         }
@@ -191,8 +192,32 @@ impl ControlFrameSource for ChannelControlSource {
     }
 }
 
+// 克隆派发错误时共享原始错误链；不能把存储诊断串化到任务或 HTTP 消息里。
+#[derive(Debug, Clone)]
+pub struct WorkerStorageFailure(Arc<anyhow::Error>);
+impl std::fmt::Display for WorkerStorageFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("worker storage operation failed")
+    }
+}
+impl std::error::Error for WorkerStorageFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
+}
+impl PartialEq for WorkerStorageFailure {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for WorkerStorageFailure {}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WorkerDispatchError {
+    #[error(transparent)]
+    Storage(WorkerStorageFailure),
+    #[error("worker change committed but notification failed")]
+    NotificationAfterCommit,
     #[error("worker {worker_id} is offline")]
     WorkerOffline { worker_id: String },
     #[error("worker {worker_id} is in reconnect grace")]
@@ -226,6 +251,9 @@ pub enum WorkerDispatchError {
 }
 
 impl WorkerDispatchError {
+    pub fn storage(error: anyhow::Error) -> Self {
+        Self::Storage(WorkerStorageFailure(Arc::new(error)))
+    }
     pub fn to_task_error(&self) -> TaskError {
         match self {
             Self::WorkerOffline { .. } | Self::WorkerInReconnectGrace { .. } => {
@@ -248,6 +276,9 @@ impl WorkerDispatchError {
             Self::InvalidInput(msg) => TaskError::new(TaskErrorCode::InvalidInput, msg.clone()),
             Self::WorkerNotFound { .. } => {
                 TaskError::new(TaskErrorCode::ModelUnavailable, self.to_string())
+            }
+            Self::Storage(_) | Self::NotificationAfterCommit => {
+                TaskError::new(TaskErrorCode::InternalError, self.to_string())
             }
             Self::Internal(msg) => TaskError::new(TaskErrorCode::InternalError, msg.clone()),
         }
@@ -274,6 +305,8 @@ pub struct WorkerComponentJobHandle {
 pub struct WorkerRuntimeSnapshot {
     pub worker_id: String,
     pub connection_state: WorkerRuntimeConnectionState,
+    /// 已提交且尚未释放的宿主连接代次，含重连宽限；纯内存准入为 None。
+    pub connection_epoch: Option<u64>,
     pub runtime_id: Option<RuntimeId>,
     pub worker_software_version: Option<String>,
     pub negotiated_protocol: Option<NegotiatedProtocol>,
@@ -286,7 +319,11 @@ pub struct WorkerRuntimeSnapshot {
     pub available_capabilities: Vec<WorkerCapability>,
     pub telemetry: Option<TelemetrySnapshot>,
     pub active_task_ids: Vec<TaskId>,
+    /// 与 active_task_ids 同一批在途记录的引擎归属，不依赖节点额外上报。
+    pub active_engine_tasks: Vec<(WorkerEngineId, TaskId)>,
     pub active_component_job_ids: Vec<JobId>,
+    /// 组件操作与其所属组件，按作业 ID 排序。
+    pub active_component_jobs: Vec<(ComponentId, JobId)>,
     pub active_download_job_ids: Vec<JobId>,
     pub connected_at_ms: Option<i64>,
     pub disconnected_at_ms: Option<i64>,
@@ -352,6 +389,9 @@ pub enum WorkerEvent {
 /// `task_id`, `stream_token`) for seamless multi-instance routing later.
 #[async_trait]
 pub trait WorkerConnectionRegistry: Send + Sync {
+    /// Hello 读取管理态到发布连接、远端切换复核配额到断开旧代次必须互斥。
+    fn admission_lock(&self) -> &tokio::sync::Mutex<()>;
+
     fn platform_process_id(&self) -> &PlatformProcessId;
 
     fn instance_id(&self) -> &str;

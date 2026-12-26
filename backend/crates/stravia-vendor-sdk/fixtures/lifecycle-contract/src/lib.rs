@@ -56,6 +56,7 @@ impl VendorGuest for LifecycleContractVendor {
                 value => panic!("unknown fixture Vendor kind: {value}"),
             },
             supports_tool_feedback: false,
+            native_custom_tool: false,
             forwards_responses_image_generation: None,
             egress_shapes: Vec::new(),
             providers: vec![ProviderDescriptor {

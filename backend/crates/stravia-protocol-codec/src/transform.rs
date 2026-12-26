@@ -44,6 +44,23 @@ impl TransformDirection {
     }
 }
 
+/// 标记确定性协议违约（区别于无效 UTF-8、半截 JSON、EOF 截断等瞬时传输故障）。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct ProtocolViolation(#[source] pub(crate) anyhow::Error);
+
+fn is_protocol_violation(source: &anyhow::Error) -> bool {
+    source.chain().any(|cause| cause.is::<ProtocolViolation>())
+}
+
+pub(crate) fn protocol_violation(source: anyhow::Error) -> anyhow::Error {
+    if is_protocol_violation(&source) {
+        source
+    } else {
+        anyhow::Error::new(ProtocolViolation(source))
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransformError {
     #[error("protocol endpoint is not registered: {endpoint}")]
@@ -55,6 +72,13 @@ pub enum TransformError {
     },
     #[error("invalid {direction} payload for {endpoint}: {source}")]
     Wire {
+        endpoint: ProtocolEndpoint,
+        direction: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error("protocol violation in {direction} payload for {endpoint}: {source}")]
+    Protocol {
         endpoint: ProtocolEndpoint,
         direction: &'static str,
         #[source]
@@ -148,7 +172,7 @@ impl ProtocolTransform {
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
         let endpoint = adapter.id();
-        reject_anthropic_request(endpoint, &canonical)?;
+        prepare_request_before_pruning(endpoint, &mut canonical)?;
         Self::prune_request_for(endpoint, adapter.capabilities(), &mut canonical);
         let path = adapter.request_path(&canonical.model, canonical.stream.enabled);
         let (body, headers) =
@@ -200,14 +224,9 @@ impl ProtocolTransform {
         body: Value,
     ) -> Result<AiResponse, TransformError> {
         let endpoint = adapter.id();
-        let mut response =
-            adapter
-                .decode_response(body)
-                .map_err(|source| TransformError::Wire {
-                    endpoint,
-                    direction: TransformDirection::UpstreamResponse.as_str(),
-                    source,
-                })?;
+        let mut response = adapter.decode_response(body).map_err(|source| {
+            upstream_decode_error(endpoint, TransformDirection::UpstreamResponse, source)
+        })?;
         crate::codec::reasoning::normalize_response_reasoning(&mut response);
         Ok(response)
     }
@@ -297,7 +316,7 @@ impl ProtocolPair {
         self,
         mut canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
-        reject_anthropic_request(self.egress, &canonical)?;
+        prepare_request_before_pruning(self.egress, &mut canonical)?;
         let target = adapter(self.egress)?;
         if self.egress.protocol != Protocol::OpenResponses && target.capabilities().function_calling
         {
@@ -345,10 +364,8 @@ impl ProtocolPair {
     pub fn decode_response(self, body: Value) -> Result<AiResponse, TransformError> {
         let mut response = adapter(self.egress)?
             .decode_response(body)
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.egress,
-                direction: TransformDirection::UpstreamResponse.as_str(),
-                source,
+            .map_err(|source| {
+                upstream_decode_error(self.egress, TransformDirection::UpstreamResponse, source)
             })?;
         crate::codec::reasoning::normalize_response_reasoning(&mut response);
         Ok(response)
@@ -441,10 +458,8 @@ impl StreamDecodeStage {
         }
         self.decoder
             .parse_chunk(raw, &mut self.pending_utf8)
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.pair.egress,
-                direction: TransformDirection::UpstreamStream.as_str(),
-                source,
+            .map_err(|source| {
+                upstream_decode_error(self.pair.egress, TransformDirection::UpstreamStream, source)
             })
     }
 
@@ -463,13 +478,9 @@ impl StreamDecodeStage {
                 source: source.into(),
             });
         }
-        self.decoder
-            .finish()
-            .map_err(|source| TransformError::Wire {
-                endpoint: self.pair.egress,
-                direction: TransformDirection::UpstreamStream.as_str(),
-                source,
-            })
+        self.decoder.finish().map_err(|source| {
+            upstream_decode_error(self.pair.egress, TransformDirection::UpstreamStream, source)
+        })
     }
 }
 
@@ -479,7 +490,15 @@ pub struct StreamEncodeStage {
     closed: bool,
     // Cross-protocol Anthropic inputs must be complete objects before opening a
     // tool block. Keep identities separate while upstream fragments interleave.
-    anthropic_tools: std::collections::BTreeMap<usize, (String, String, String)>,
+    anthropic_tools: std::collections::BTreeMap<
+        usize,
+        (
+            String,
+            String,
+            String,
+            stravia_runtime_contract::protocol::ir::ToolArgumentsFormat,
+        ),
+    >,
 }
 
 impl StreamEncodeStage {
@@ -518,12 +537,17 @@ impl StreamEncodeStage {
             let mut events = Vec::new();
             for delta in deltas {
                 match delta {
-                    AiStreamDelta::ToolCallStart { index, id, name } => {
+                    AiStreamDelta::ToolCallStart {
+                        index,
+                        id,
+                        name,
+                        format,
+                    } => {
                         self.anthropic_tools
-                            .insert(*index, (id.clone(), name.clone(), String::new()));
+                            .insert(*index, (id.clone(), name.clone(), String::new(), *format));
                     }
                     AiStreamDelta::ToolCallDelta { index, arguments } => {
-                        if let Some((_, _, buffered)) = self.anthropic_tools.get_mut(index) {
+                        if let Some((_, _, buffered, _)) = self.anthropic_tools.get_mut(index) {
                             buffered.push_str(arguments);
                         }
                     }
@@ -534,14 +558,22 @@ impl StreamEncodeStage {
                             &tool_call.id,
                             &tool_call.name,
                             &tool_call.arguments,
+                            tool_call.format,
                             &mut events,
                         );
                     }
                     AiStreamDelta::Done { .. } => {
-                        for (index, (id, name, arguments)) in
+                        for (index, (id, name, arguments, format)) in
                             std::mem::take(&mut self.anthropic_tools)
                         {
-                            self.emit_anthropic_tool(index, &id, &name, &arguments, &mut events);
+                            self.emit_anthropic_tool(
+                                index,
+                                &id,
+                                &name,
+                                &arguments,
+                                format,
+                                &mut events,
+                            );
                         }
                         events.extend(self.encoder.format_deltas(std::slice::from_ref(delta)));
                     }
@@ -596,25 +628,32 @@ impl StreamEncodeStage {
         id: &str,
         name: &str,
         arguments: &str,
+        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat,
         events: &mut Vec<SseEvent>,
     ) {
-        // partial_json is a string carrier, but its final value must be an
-        // object. Preserve valid raw JSON rather than synthesizing empty input.
-        if !matches!(
-            serde_json::from_str::<Value>(arguments),
-            Ok(Value::Object(_))
-        ) {
-            return;
-        }
+        let wire_arguments = if format.is_plain_text() {
+            crate::codec::namespace_tools::wrap_custom_tool_input(arguments)
+        } else {
+            // partial_json is a string carrier, but its final value must be an
+            // object. Preserve valid raw JSON rather than synthesizing empty input.
+            if !matches!(
+                serde_json::from_str::<Value>(arguments),
+                Ok(Value::Object(_))
+            ) {
+                return;
+            }
+            arguments.to_owned()
+        };
         events.extend(self.encoder.format_deltas(&[
             AiStreamDelta::ToolCallStart {
                 index,
                 id: id.into(),
                 name: name.into(),
+                format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
             },
             AiStreamDelta::ToolCallDelta {
                 index,
-                arguments: arguments.into(),
+                arguments: wire_arguments,
             },
         ]));
     }
@@ -807,6 +846,26 @@ fn adapter(endpoint: ProtocolEndpoint) -> Result<&'static dyn ProtocolAdapter, T
         .ok_or(TransformError::Unsupported { endpoint })
 }
 
+fn upstream_decode_error(
+    endpoint: ProtocolEndpoint,
+    direction: TransformDirection,
+    source: anyhow::Error,
+) -> TransformError {
+    if is_protocol_violation(&source) {
+        TransformError::Protocol {
+            endpoint,
+            direction: direction.as_str(),
+            source,
+        }
+    } else {
+        TransformError::Wire {
+            endpoint,
+            direction: direction.as_str(),
+            source,
+        }
+    }
+}
+
 fn stream_closed(endpoint: ProtocolEndpoint, direction: TransformDirection) -> TransformError {
     TransformError::StreamClosed {
         endpoint,
@@ -830,9 +889,9 @@ fn anthropic_compaction_error(
     }
 }
 
-fn reject_anthropic_request(
+fn prepare_request_before_pruning(
     endpoint: ProtocolEndpoint,
-    request: &AiRequest,
+    request: &mut AiRequest,
 ) -> Result<(), TransformError> {
     if endpoint.protocol == Protocol::AnthropicMessages
         && (request.parameters.compaction.is_some() || request.items.iter().any(has_compaction))
@@ -841,6 +900,51 @@ fn reject_anthropic_request(
             endpoint,
             TransformDirection::ClientRequest,
         ));
+    }
+    // 裁剪可能丢弃受保护块、非法参数的调用及其结果，不能据此把非法指令变成合法文本。
+    if matches!(
+        endpoint.protocol,
+        Protocol::AnthropicMessages | Protocol::GoogleGemini
+    ) {
+        use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
+        let (leading, projected) = project_instructions(&request.items);
+        let mut reminders = Vec::new();
+        let mut first_inline = None;
+        for (index, item) in projected.enumerate() {
+            let index = leading.len() + index;
+            let source = &request.items[index];
+            // configuration_update 借用 System 角色承载控制项，随后折叠，不是消息。
+            if source.is_configuration_update() {
+                continue;
+            }
+            let item = item.map_err(|error| TransformError::Wire {
+                endpoint,
+                direction: TransformDirection::ClientRequest.as_str(),
+                source: anyhow::Error::msg(error),
+            })?;
+            // Gemini 裁掉空消息后不能再靠角色判断原始前导边界。先将内联指令落为用户消息。
+            if item.role != source.role {
+                if endpoint.protocol == Protocol::GoogleGemini {
+                    reminders.push((index, item.role, item.content.into_owned()));
+                } else {
+                    first_inline.get_or_insert(index);
+                }
+            }
+        }
+        if let Some(index) = first_inline {
+            stravia_runtime_contract::protocol::ir::instructions::preserve_inline_boundary(
+                &mut request.items[index..],
+            )
+            .map_err(|error| TransformError::Wire {
+                endpoint,
+                direction: TransformDirection::ClientRequest.as_str(),
+                source: anyhow::Error::msg(error),
+            })?;
+        }
+        for (index, role, content) in reminders {
+            request.items[index].role = role;
+            request.items[index].content = content;
+        }
     }
     Ok(())
 }
@@ -1086,9 +1190,12 @@ fn prune_item(
         {
             return;
         }
+        if !output && let Some(meta) = item.meta.as_mut() {
+            meta.strip_foreign_protocol_native(target);
+        }
         if let Some(calls) = &mut item.tool_calls {
             calls.retain(|call| {
-                let keep = tool_call_representable(target, &call.arguments, tools_supported);
+                let keep = tool_call_representable(target, call, tools_supported);
                 if !keep {
                     dropped_calls.insert(call.id.clone());
                 }
@@ -1194,9 +1301,19 @@ fn retain_pruned_item(
     true
 }
 
-fn tool_call_representable(target: Protocol, arguments: &str, tools_supported: bool) -> bool {
+fn tool_call_representable(
+    target: Protocol,
+    call: &stravia_runtime_contract::protocol::ir::ToolCall,
+    tools_supported: bool,
+) -> bool {
     if !tools_supported {
         return false;
+    }
+    // PlainText tool calls (e.g. Open Responses custom_tool_call / Devin custom tools)
+    // are wrapped into `{"input": raw}` on object-valued carriers and carried verbatim
+    // on native custom-tool carriers.
+    if call.format.is_plain_text() {
+        return true;
     }
     let object_arguments = matches!(
         target,
@@ -1205,7 +1322,7 @@ fn tool_call_representable(target: Protocol, arguments: &str, tools_supported: b
     // Only object-valued wire carriers (or the JSON-valued gateway carrier)
     // require parsing; string-valued carriers preserve the original arguments.
     !object_arguments && target != Protocol::GatewayLanguageModel
-        || serde_json::from_str::<Value>(arguments)
+        || serde_json::from_str::<Value>(&call.arguments)
             .is_ok_and(|args| !object_arguments || args.is_object())
 }
 
@@ -1355,6 +1472,14 @@ fn item_needs_pruning(
             || item.is_configuration_update()
             || item.unknown_ref().is_some()
             || item.function_call_output_ref().is_some());
+    if !output
+        && item
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.has_foreign_protocol_native(target))
+    {
+        return true;
+    }
     if item.tool_call_id.is_some() && !tools_supported {
         return true;
     }
@@ -1363,7 +1488,7 @@ fn item_needs_pruning(
             calls.is_empty()
                 || calls
                     .iter()
-                    .any(|call| !tool_call_representable(target, &call.arguments, tools_supported))
+                    .any(|call| !tool_call_representable(target, call, tools_supported))
         })
     {
         return true;
@@ -1464,6 +1589,7 @@ fn request_block_representable(
             matches!(
                 block,
                 ContentBlock::Text { .. }
+                    | ContentBlock::Refusal { .. }
                     | ContentBlock::ToolUse { .. }
                     | ContentBlock::ToolResult { .. }
             ) || attachment_block_supported(target, block)

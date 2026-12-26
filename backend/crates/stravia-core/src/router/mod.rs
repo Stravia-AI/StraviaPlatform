@@ -15,6 +15,7 @@ pub(crate) use continuation::{
 };
 pub use matcher::RouteCache;
 pub(crate) use selection::RouteSelector;
+pub use selection::worker_model_ready;
 #[cfg(any(test, feature = "test-support"))]
 pub use selector::target_key;
 pub use selector::{

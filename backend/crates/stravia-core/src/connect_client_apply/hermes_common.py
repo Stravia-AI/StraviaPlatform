@@ -84,8 +84,20 @@ def _request(path: str, timeout: float, limit: int, **kwargs: Any) -> Any:
         raise RuntimeError(f"Stravia {path}: invalid JSON response") from None
 
 
-def _catalog(timeout: float = 15.0) -> dict[str, Any]:
-    result = _request("omp/models", timeout, 4 * _MIB)
-    if not isinstance(result, dict) or not isinstance(result.get("models"), list):
+def _catalog(purpose: str, timeout: float = 15.0) -> list[tuple[str, str, dict[str, Any]]]:
+    result = _request("v1/models", timeout, 4 * _MIB)
+    if not isinstance(result, dict) or not isinstance(result.get("data"), list):
         raise RuntimeError("Missing Stravia model catalog")
-    return result
+    models = []
+    for item in result["data"]:
+        meta = item.get("stravia") if isinstance(item, dict) else None
+        if not isinstance(meta, dict):
+            raise RuntimeError("Missing Stravia model metadata")
+        if meta.get("purpose") != purpose:
+            continue
+        model_id = item.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise RuntimeError("Invalid Stravia model")
+        name = item.get("display_name")
+        models.append((model_id, name if isinstance(name, str) and name.strip() else model_id, meta))
+    return models

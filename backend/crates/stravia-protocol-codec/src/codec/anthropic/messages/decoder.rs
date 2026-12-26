@@ -132,6 +132,10 @@ impl AnthropicDecoder {
             "Anthropic compaction blocks are unsupported"
         );
         let req: AnthropicRequest = serde_json::from_value(body)?;
+        anyhow::ensure!(
+            !req.messages.first().is_some_and(|m| m.role == "system"),
+            "Anthropic messages[0] cannot be a system message"
+        );
 
         // ── Cache-control / exotic-block detection (for raw preservation) ──────
         let has_synthetic_stravia_server_block = req.messages.iter().any(|m| {
@@ -170,16 +174,8 @@ impl AnthropicDecoder {
         };
 
         // Snapshot raw wire values before consuming req.
-        // Inline "system" role messages are filtered out of the snapshot so that
-        // the Anthropic encoder's raw-passthrough path (used when cache_control is
-        // present) never forwards non-standard roles to strict downstream endpoints.
         let raw_messages: Option<Value> = if needs_raw_msgs {
-            let wire_msgs: Vec<&AnthropicMessage> = req
-                .messages
-                .iter()
-                .filter(|m| matches!(m.role.as_str(), "user" | "assistant"))
-                .collect();
-            serde_json::to_value(wire_msgs).ok()
+            Some(serde_json::to_value(&req.messages)?)
         } else {
             None
         };
@@ -417,6 +413,24 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
         other => anyhow::bail!("unknown Anthropic role: {other}"),
     };
 
+    anyhow::ensure!(
+        msg.clear_at.is_none()
+            || (role == Role::System
+                && matches!(msg.clear_at.as_deref(), Some("never" | "next_user_message"))),
+        "Invalid Anthropic system message clear_at"
+    );
+    anyhow::ensure!(
+        msg.clear_at.as_deref() != Some("next_user_message")
+            || !matches!(&msg.content, AnthropicContent::Blocks(blocks)
+                if blocks.iter().any(|block| block.cache_control().is_some())),
+        "Turn-scoped Anthropic system messages cannot carry cache_control"
+    );
+    let clear_meta = msg.clear_at.map(|clear_at| {
+        stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(
+            serde_json::json!({"__stravia_anthropic_clear_at": clear_at}),
+        )
+    });
+
     if role == Role::User
         && let AnthropicContent::Blocks(blocks) = msg.content
     {
@@ -487,11 +501,7 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
                         cache_control,
                         ..
                     } => {
-                        tcs.push(ToolCall {
-                            id: (id.clone()).into(),
-                            name: name.clone(),
-                            arguments: input.to_string(),
-                        });
+                        tcs.push(ToolCall::json(id.clone(), name.clone(), input.to_string()));
                         content_blocks.push(ContentBlock::ToolUse {
                             id: id.into(),
                             name,
@@ -556,9 +566,10 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
 
             let tool_calls_opt = if tcs.is_empty() { None } else { Some(tcs) };
 
-            let meta = build_reasoning_meta(&thinking_texts);
+            let meta = clear_meta.or_else(|| build_reasoning_meta(&thinking_texts));
 
-            if content_blocks.len() == 1
+            if role != Role::System
+                && content_blocks.len() == 1
                 && let ContentBlock::Text {
                     text,
                     cache_control: None,
@@ -588,7 +599,7 @@ fn decode_message(msg: AnthropicMessage) -> Result<Vec<AiItem>> {
         content,
         tool_calls,
         tool_call_id,
-        meta: None,
+        meta: clear_meta,
     }])
 }
 
@@ -625,6 +636,7 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
                 cache_control,
                 ..
             } => {
+                flush_user_blocks(&mut messages, std::mem::take(&mut user_blocks));
                 let content = content.unwrap_or_else(|| Value::String(String::new()));
                 let content_kind = if content.is_array() {
                     "content_blocks"
@@ -739,6 +751,11 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
         }
     }
 
+    flush_user_blocks(&mut messages, user_blocks);
+    Ok(messages)
+}
+
+fn flush_user_blocks(messages: &mut Vec<AiItem>, user_blocks: Vec<ContentBlock>) {
     if !user_blocks.is_empty() {
         let content = if user_blocks.len() == 1
             && let ContentBlock::Text {
@@ -750,19 +767,14 @@ fn decode_user_blocks(blocks: Vec<AnthropicContentBlock>) -> Result<Vec<AiItem>>
         } else {
             MessageContent::Blocks(user_blocks)
         };
-        messages.insert(
-            0,
-            AiItem {
-                role: Role::User,
-                content,
-                tool_calls: None,
-                tool_call_id: None,
-                meta: None,
-            },
-        );
+        messages.push(AiItem {
+            role: Role::User,
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        });
     }
-
-    Ok(messages)
 }
 
 fn decode_server_tool_block(block: AnthropicContentBlock) -> ContentBlock {

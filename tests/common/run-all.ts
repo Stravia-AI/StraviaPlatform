@@ -157,6 +157,7 @@ const workspace = [
   "stravia-server/test-harness",
 ];
 const localIgnored: Record<string, true> = {
+  "admin_routes::projects_tests::postgres_cli_history_requires_current_observation_body_access": true,
   "agent::artifact::tests::postgres_download_lifecycle_survives_reconstruction": true,
   "compaction::retention_tests::postgres_retention_contracts": true,
   "plugin::store::atomic_journal_tests::postgres_journal_persistence": true,

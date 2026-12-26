@@ -219,7 +219,7 @@ fn map_model_turn_error(error: ModelTurnError) -> PlatformLlmError {
         "model_not_found" => "platform_llm_route_unavailable",
         _ => "platform_llm_execution_failed",
     };
-    PlatformLlmError::new(code, error.message)
+    PlatformLlmError::new(code, "Platform model request failed.")
 }
 
 /// Execute a platform-internal text task using the configured platform model.
@@ -291,7 +291,13 @@ async fn execute_text_task_with_authorization(
         let Some(event) = next_event else {
             break;
         };
-        match event.map_err(map_model_turn_error)? {
+        // 流已派发，不能再按认证失败重试，且不能携带原始上游诊断。
+        match event.map_err(|_| {
+            PlatformLlmError::new(
+                "platform_llm_execution_failed",
+                "Platform model stream failed.",
+            )
+        })? {
             CanonicalEvent::Delta(_) => {}
             CanonicalEvent::Compacted(_) => {
                 return Err(PlatformLlmError::new(
@@ -336,7 +342,6 @@ pub async fn generate_conversation_title(
         .inspect_err(|error| {
             tracing::warn!(
                 code = error.code,
-                error = %error.message,
                 "platform LLM conversation title generation failed"
             );
         })?;
@@ -731,7 +736,7 @@ pub async fn generate_provider_config_group(
             },
             thinking_level: input.thinking_level,
         };
-        let spec = task.to_spec()?;
+        let spec = task.to_spec().map_err(|e| attempt_error(attempt, e))?;
         let raw = match execute_text_task_with_authorization(
             gateway,
             Principal::new("platform-admin"),
@@ -746,7 +751,6 @@ pub async fn generate_provider_config_group(
                     vendor_id,
                     group_id,
                     attempt,
-                    error = %error.message,
                     "platform LLM provider config group generation attempt failed"
                 );
                 last_error = Some(error);
@@ -757,10 +761,9 @@ pub async fn generate_provider_config_group(
                     vendor_id,
                     group_id,
                     code = error.code,
-                    error = %error.message,
                     "platform LLM provider config group generation failed"
                 );
-                return Err(error);
+                return Err(attempt_error(attempt, error));
             }
         };
 
@@ -772,7 +775,6 @@ pub async fn generate_provider_config_group(
                         vendor_id,
                         group_id,
                         attempt,
-                        error = %error.message,
                         "platform LLM provider config group output rejected by schema validator"
                     );
                     last_error = Some(error);
@@ -825,7 +827,6 @@ pub async fn generate_provider_config_group(
                             vendor_id,
                             group_id,
                             attempt,
-                            reason = %reason,
                             "platform LLM provider config group output rejected by vendor plugin validator"
                         );
                         last_error = Some(PlatformLlmError::new(
@@ -840,7 +841,6 @@ pub async fn generate_provider_config_group(
                         vendor_id,
                         group_id,
                         attempt,
-                        error = %error,
                         "vendor plugin config group validator failed"
                     );
                     last_error = Some(PlatformLlmError::new(
@@ -914,6 +914,34 @@ pub async fn generate_provider_config_group(
     }))
 }
 
+// 第二次尝试之前已有计费风险；后续路由或鉴权失败也不能声称未派发。
+fn attempt_error(attempt: usize, error: PlatformLlmError) -> PlatformLlmError {
+    if attempt == 1 {
+        error
+    } else {
+        PlatformLlmError::new(
+            "platform_llm_execution_failed",
+            "A previous attempt may have used the model.",
+        )
+    }
+}
+#[test]
+fn platform_llm_retry_never_reports_an_unsubmitted_request() {
+    for code in [
+        "platform_llm_route_unavailable",
+        "platform_llm_not_configured",
+        "platform_llm_unauthorized",
+    ] {
+        assert_eq!(
+            attempt_error(1, PlatformLlmError::new(code, "before")).code,
+            code
+        );
+        assert_eq!(
+            attempt_error(2, PlatformLlmError::new(code, "after")).code,
+            "platform_llm_execution_failed"
+        );
+    }
+}
 fn pick_style_hint<'a>(hints: &'a [String], previous: Option<&str>) -> Option<&'a str> {
     if hints.is_empty() {
         return None;

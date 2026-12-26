@@ -35,10 +35,13 @@ const showMatches = $derived(
 )
 const canReveal = $derived(plaintext || (detail.state === 'available' && detail.matches.length > 0))
 
-// 列表里最后点选的一行；绑定到当时的 detail，切换命中、显示或隐藏明文后响应换了，选择随之失效。
-// raw：detail 是缓存里的普通对象，放进 $state 会被代理而无法按引用比较。
-let selection = $state.raw<{ detail: CredentialHitDetail; index: number } | null>(null)
-const selectedIndex = $derived(selection?.detail === detail ? selection.index : null)
+// 仅保存序号，切换时清空；保留按钮节点，键盘焦点仍归侧栏。
+let selectedIndex = $state<number | null>(null)
+function togglePlaintext(): void {
+  selectedIndex = null
+  if (plaintext) onhide()
+  else onreveal()
+}
 // 被合并进同一令牌或与前一条重叠的匹配没有自己的片段，高亮落在实际渲染它的那一块上。
 const activeSegment = $derived(
   detail.state === 'available' && selectedIndex !== null ? segmentOwner(segments, detail.matches, selectedIndex) : null,
@@ -66,7 +69,7 @@ $effect(() => {
 // nearest 在已可见时不滚动，不会像打开时那样顶掉标题。
 function selectMatch(index: number): void {
   if (detail.state !== 'available') return
-  selection = { detail, index }
+  selectedIndex = index
   const target = scrollToMatch(index)
   if (!target) return
   target.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -131,12 +134,7 @@ function selectMatch(index: number): void {
     {/if}
     {#if canReveal}
       <div class="flex flex-wrap items-center gap-2">
-        <Button
-          variant="outline"
-          size="sm"
-          aria-pressed={plaintext}
-          disabled={revealPending}
-          onclick={plaintext ? onhide : onreveal}>
+        <Button variant="outline" size="sm" aria-pressed={plaintext} disabled={revealPending} onclick={togglePlaintext}>
           {#if revealPending}
             <Spinner data-icon="inline-start" aria-label={m.common_loading()} />
           {:else if plaintext}

@@ -127,8 +127,7 @@ pub fn prepare_thinking_replay_with_removals(
             && !protected_retained
             && let Some(meta) = item.meta.as_mut()
         {
-            meta.remove_extension(NATIVE_ITEM_FIELDS)
-                .expect("native item fields key is not reserved");
+            meta.remove_open_responses_item_fields();
         }
         changed = true;
         let keep = !(assistant && blocks.is_empty() && thinking_only);
@@ -155,8 +154,6 @@ pub fn prepare_thinking_replay_with_removals(
     }
     changed
 }
-
-const NATIVE_ITEM_FIELDS: &str = "__open_responses_item_fields";
 
 fn is_thinking(block: &ContentBlock) -> bool {
     matches!(

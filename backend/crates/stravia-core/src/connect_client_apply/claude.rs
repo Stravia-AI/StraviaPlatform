@@ -10,6 +10,7 @@ const CUSTOM_HEADERS_ENV: &str = "ANTHROPIC_CUSTOM_HEADERS";
 const SKIP_INJECTION_HEADER: &str = "X-Stravia-Skip-Injection";
 const DEFAULT_SKIP_INJECTION_LINE: &str = "X-Stravia-Skip-Injection: web_search.query";
 
+// CLAUDE_CODE_MAX_OUTPUT_TOKENS 是进程级配置，不能用于逐模型上限。
 pub(super) fn plan(
     input: &ConnectClientApplyInput,
     paths: &ConfigPaths<'_>,

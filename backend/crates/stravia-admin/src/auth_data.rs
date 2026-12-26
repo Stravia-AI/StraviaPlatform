@@ -8,29 +8,6 @@ pub(super) fn parse_auth_session_bundle(session: &AuthSession) -> anyhow::Result
     serde_json::from_str(raw).context("parse auth session credential bundle")
 }
 
-pub(super) fn stored_credential_from_oauth(
-    oauth: &OAuthCredential,
-    driver_key: &str,
-) -> StoredCredential {
-    let scopes: Vec<String> = serde_json::from_str(&oauth.scopes).unwrap_or_default();
-    let meta: Value = serde_json::from_str(&oauth.meta).unwrap_or(Value::Null);
-    StoredCredential {
-        driver_key: driver_key.to_string(),
-        scheme: if oauth.scheme.is_empty() {
-            AuthScheme::OAuthAuthCodePkce.as_str().to_string()
-        } else {
-            oauth.scheme.clone()
-        },
-        access_token: normalized_optional(Some(&oauth.access_token)),
-        refresh_token: normalized_optional(oauth.refresh_token.as_deref()),
-        expires_at: normalized_optional(oauth.expires_at.as_deref()),
-        resource_url: normalized_optional(oauth.resource_url.as_deref()),
-        subject_id: normalized_optional(oauth.subject_id.as_deref()),
-        scopes,
-        meta,
-    }
-}
-
 pub(super) fn upsert_credential_from_bundle(
     driver_key: &str,
     scheme: &str,
@@ -48,20 +25,6 @@ pub(super) fn upsert_credential_from_bundle(
         subject_id: bundle.subject_id.clone(),
         scopes: Some(scopes_json),
         meta: Some(meta_json),
-    }
-}
-
-pub(super) fn upsert_credential_from_oauth(oauth: &OAuthCredential) -> UpsertOAuthCredential {
-    UpsertOAuthCredential {
-        driver_key: oauth.driver_key.clone(),
-        scheme: oauth.scheme.clone(),
-        access_token: oauth.access_token.clone(),
-        refresh_token: oauth.refresh_token.clone(),
-        expires_at: oauth.expires_at.clone(),
-        resource_url: oauth.resource_url.clone(),
-        subject_id: oauth.subject_id.clone(),
-        scopes: Some(oauth.scopes.clone()),
-        meta: Some(oauth.meta.clone()),
     }
 }
 

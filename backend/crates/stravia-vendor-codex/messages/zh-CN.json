@@ -1,4 +1,7 @@
 {
+  "channel_siwc": "SIWC",
+  "siwc_description": "使用 ChatGPT 登录，直连 OpenAI 官方 Responses API，可自动获取可用模型。退出只会清除本地凭据。",
+  "siwc_config": "请使用 https://api.openai.com/v1。请移除 Fast 模式和 WebSocket 地址字段，仅关闭开关或清空地址仍会保留字段。若无法移除，请放弃草稿并新建连接。",
   "channel_codex": "Codex",
   "channel_description": "使用 ChatGPT 账号登录，支持对话、联网搜索和图片生成。",
   "callback_url": "回调 URL",

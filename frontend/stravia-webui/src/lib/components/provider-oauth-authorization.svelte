@@ -79,7 +79,7 @@ let reportedReady = false
 
 const oauthStatusQuery = createQuery(() => ({
   queryKey: ['oauth-session', oauthSession?.session_id],
-  queryFn: () => admin.oauth.status(oauthSession!.session_id),
+  queryFn: ({ signal }) => admin.oauth.status(oauthSession!.session_id, signal),
   enabled: Boolean(oauthSession),
   refetchInterval: (query) => {
     const status = query.state.data?.status

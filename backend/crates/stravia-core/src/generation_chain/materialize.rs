@@ -137,7 +137,7 @@ async fn replay_legacy_boundary_source(
             .ok()?;
     }
     stravia_protocol_codec::transform::prepare_thinking_replay(&mut replay, |_, block| {
-        crate::history_marker::protected_payload_digest(block)
+        stravia_runtime_contract::thinking_provenance::protected_payload_digest(block)
             .is_some_and(|digest| preserved.contains(&digest))
     });
     Some(Arc::unwrap_or_clone(
@@ -262,7 +262,9 @@ impl GenerationChain {
                         MessageContent::Blocks(blocks) => blocks.as_slice(),
                         _ => &[],
                     })
-                    .filter_map(crate::history_marker::protected_payload_digest)
+                    .filter_map(
+                        stravia_runtime_contract::thinking_provenance::protected_payload_digest,
+                    )
                     .collect::<std::collections::HashSet<_>>();
                 let replay =
                     replay_legacy_boundary_source(self, principal, &original, &preserved).await?;
@@ -1157,13 +1159,22 @@ fn metadata_retained_bytes(meta: &stravia_runtime_contract::protocol::ir::AiItem
     let Some(extensions) = meta.object_extensions() else {
         return fixed.saturating_add(meta.opaque_value().map_or(0, json_retained_bytes));
     };
-    let bytes = fixed
+    let mut bytes = fixed
         .saturating_add(meta.id().map_or(0, |id| id.as_str().len()))
         .saturating_add(
             meta.reference()
                 .map_or(0, |reference| reference.as_str().len()),
-        );
-    bytes.saturating_add(crate::memory::json_object_heap_bytes(extensions.iter()))
+        )
+        .saturating_add(crate::memory::json_object_heap_bytes(extensions.iter()));
+    for (key, value) in meta.internal().iter_values() {
+        bytes = bytes
+            .saturating_add(key.len())
+            .saturating_add(json_retained_bytes(value));
+    }
+    if let Some(native) = meta.protocol_native() {
+        bytes = bytes.saturating_add(crate::memory::json_object_heap_bytes(native.fields.iter()));
+    }
+    bytes
 }
 
 fn content_retained_bytes(content: &MessageContent) -> usize {

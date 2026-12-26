@@ -62,9 +62,11 @@ let deletingId = $state<string | null>(null)
 // IP probe results are kept in component memory only and never persisted.
 let probes = $state<Record<string, ProbeState>>({})
 const probeGenerations: Record<string, number> = {}
+const probesController = new AbortController()
 let disposed = false
 
 onDestroy(() => {
+  probesController.abort()
   disposed = true
 })
 
@@ -82,15 +84,23 @@ const saveProxyList = createSettingWrite<ProxyChange, ProxySettings>(queryKey, a
   const list = current.proxies
   if (!('add' in change) && !list.some((item) => item.id === change.id)) throw new Error(m.common_unavailable())
   const settings = {
+    revision: current.revision,
     proxies:
       'add' in change
         ? [...list, change.add]
         : change.update
-          ? list.map((item) => (item.id === change.id ? { ...item, ...change.update } : item))
+          ? list.map((item) =>
+              item.id === change.id
+                ? {
+                    ...item,
+                    ...change.update,
+                    has_credentials: item.has_credentials && item.url === change.update?.url,
+                  }
+                : item,
+            )
           : list.filter((item) => item.id !== change.id),
   }
-  await admin.settings.saveProxy(settings)
-  return settings
+  return admin.settings.saveProxy(settings)
 })
 
 function clearProbe(key: string): void {
@@ -106,7 +116,7 @@ async function probeTarget(proxyMode: string): Promise<void> {
   probeGenerations[proxyMode] = generation
   probes = { ...probes, [proxyMode]: { loading: true } }
   try {
-    const result = await admin.settings.probeProxy({ proxy_mode: proxyMode })
+    const result = await admin.settings.probeProxy({ proxy_mode: proxyMode }, probesController.signal)
     if (disposed || probeGenerations[proxyMode] !== generation) return
     probes = { ...probes, [proxyMode]: { loading: false, result } }
   } catch (cause) {

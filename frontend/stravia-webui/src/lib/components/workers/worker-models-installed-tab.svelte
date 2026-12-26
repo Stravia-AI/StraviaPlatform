@@ -15,7 +15,13 @@ import { toast } from 'svelte-sonner'
 import { onDestroy } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 
-import { admin, isResourceConflictError } from '#lib/admin-client.js'
+import {
+  admin,
+  isResourceConflictError,
+  workerWriteGuard,
+  workerNeedsVerification,
+  runWorkerWrite,
+} from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
 import type { Route } from '#lib/types/route.js'
@@ -27,6 +33,13 @@ import type {
   WorkerModelSourceKind,
 } from '#lib/types/worker.js'
 import { licenseClassPresentation, type ModelCardTarget } from '#lib/worker-models-workspace.js'
+import {
+  TEXT_ENGINE,
+  isTextPurpose,
+  textCapabilityLabels,
+  textModelMetadata,
+  workerBindingBlocker,
+} from '#lib/worker-text.js'
 import WorkerModelConfigSheet from './worker-model-config-sheet.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
@@ -76,6 +89,8 @@ let {
 }: Props = $props()
 
 const queryClient = useQueryClient()
+const modelLocked = workerWriteGuard(queryClient, 'worker-models')
+const verifying = $derived(modelLocked(worker.id))
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 
 const boundRoutesByModelKey = $derived.by(() => {
@@ -133,7 +148,7 @@ const filteredModels = $derived.by(() => {
 const totalDiskBytes = $derived(models.reduce((acc, item) => acc + Math.max(0, item.disk_bytes || 0), 0))
 
 // Config Sheet
-let configModel = $state<WorkerModelInventoryItem | null>(null)
+let configModel = $state.raw<WorkerModelInventoryItem | null>(null)
 let configOpen = $state(false)
 
 function openConfig(item: WorkerModelInventoryItem): void {
@@ -197,38 +212,47 @@ let conflictTarget = $state<WorkerModelInventoryItem | null>(null)
 let conflictBlockers = $state<ResourceBlocker[]>([])
 let conflictRetrying = $state(false)
 
+function closeDelete() {
+  deleteConfirmOpen = false
+  deleteTarget = null
+}
+function closeConflict() {
+  conflictOpen = false
+  conflictTarget = null
+  conflictBlockers = []
+}
 function askDelete(item: WorkerModelInventoryItem): void {
+  if (verifying || deleting || conflictRetrying) return
+  closeConflict()
   deleteTarget = item
   deleteRunGc = true
   deleteConfirmOpen = true
 }
-
-async function executeDelete(item: WorkerModelInventoryItem, fromConflict = false): Promise<void> {
-  if (deleting || conflictRetrying) return
+async function executeDelete(item: WorkerModelInventoryItem, fromConflict = false) {
+  if (verifying || deleting || conflictRetrying) return
   if (fromConflict) conflictRetrying = true
   else deleting = true
-
   try {
-    await admin.workers.models.delete(worker.id, item.engine_id, item.model_id, { run_gc: deleteRunGc })
-    toast.success(m.workers_models_delete_success({ name: item.display_name || item.model_id }))
-    deleteConfirmOpen = false
-    conflictOpen = false
-    deleteTarget = null
-    conflictTarget = null
-    conflictBlockers = []
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-    ])
+    await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
+      await admin.workers.models.delete(worker.id, item.engine_id, item.model_id, { run_gc: deleteRunGc })
+      closeDelete()
+      closeConflict()
+      void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
+      if (!disposed) toast.success(m.workers_models_delete_success({ name: item.display_name || item.model_id }))
+    })
   } catch (err) {
-    if (isResourceConflictError(err)) {
-      deleteConfirmOpen = false
+    if (disposed) return
+    if (workerNeedsVerification(err)) {
+      closeDelete()
+      closeConflict()
+    } else if (isResourceConflictError(err)) {
+      closeDelete()
       conflictTarget = item
       conflictBlockers = err.blockers
       conflictOpen = true
-    } else {
-      toast.error(localizeBackendErrorMessage(err))
+      return
     }
+    toast.error(localizeBackendErrorMessage(err))
   } finally {
     deleting = false
     conflictRetrying = false
@@ -269,28 +293,31 @@ async function openGcDialog(): Promise<void> {
 }
 
 async function runStorageGc(): Promise<void> {
-  if (gcRunning || gcLoading || !gcPreview) return
+  if (verifying || gcRunning || gcLoading || !gcPreview) return
   gcRunning = true
   gcError = ''
   try {
-    const res = await admin.workers.storageGc(worker.id, { dry_run: false, prune_stale_staging: true })
-    if (res.error) {
-      gcError = res.error.message
-      return
-    }
-    toast.success(
-      m.workers_models_gc_success({
-        bytes: formatBytes(res.reclaimed_bytes),
-        blobs: res.removed_blob_count + res.removed_staging_dirs,
-      }),
-    )
-    gcDialogOpen = false
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-    ])
+    await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
+      const res = await admin.workers.storageGc(worker.id, { dry_run: false, prune_stale_staging: true })
+      if (res.error) {
+        gcError = res.error.message
+        return
+      }
+      toast.success(
+        m.workers_models_gc_success({
+          bytes: formatBytes(res.reclaimed_bytes),
+          blobs: res.removed_blob_count + res.removed_staging_dirs,
+        }),
+      )
+      gcDialogOpen = false
+      void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
+    })
   } catch (err) {
-    gcError = localizeBackendErrorMessage(err)
+    if (workerNeedsVerification(err)) {
+      gcPreview = null
+      gcDialogOpen = false
+      toast.error(localizeBackendErrorMessage(err))
+    } else gcError = localizeBackendErrorMessage(err)
   } finally {
     gcRunning = false
   }
@@ -363,10 +390,15 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
     </div>
 
     <div class="flex flex-wrap items-center gap-2">
-      <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={onOpenImportLocal}>
+      <Button type="button" variant="outline" size="sm" disabled={verifying || !isOnline} onclick={onOpenImportLocal}>
         <FolderInputIcon data-icon="inline-start" />{m.workers_models_import_local_action()}
       </Button>
-      <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={() => void openGcDialog()}>
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={verifying || !isOnline}
+        onclick={() => void openGcDialog()}>
         <HardDriveIcon data-icon="inline-start" />{m.workers_models_gc_action()}
       </Button>
       <Button type="button" variant="outline" size="sm" disabled={isFetching} onclick={() => void onRefetch()}>
@@ -405,7 +437,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
       <p class="text-xs text-muted-foreground">{m.workers_models_empty_desc()}</p>
       <div class="flex flex-wrap items-center gap-2">
         <Button type="button" size="sm" onclick={onGoToDiscover}>{m.workers_models_go_discover_action()}</Button>
-        <Button type="button" variant="outline" size="sm" disabled={!isOnline} onclick={onOpenImportLocal}>
+        <Button type="button" variant="outline" size="sm" disabled={verifying || !isOnline} onclick={onOpenImportLocal}>
           <FolderInputIcon data-icon="inline-start" />{m.workers_models_import_local_action()}
         </Button>
       </div>
@@ -428,6 +460,8 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
         {@const licClass = item.license_badge?.license_class ?? item.source?.license_class ?? null}
         {@const licMeta = licClass ? licenseClassPresentation(licClass) : null}
         {@const policyDisabled = item.selection_policy === 'force_disabled'}
+        {@const blocker = workerBindingBlocker(worker, item)}
+        {@const text = item.engine_id === TEXT_ENGINE ? textModelMetadata(item.capabilities) : null}
 
         <article class="flex flex-col gap-3 py-4" data-installed-model-id={item.model_id}>
           <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -442,8 +476,10 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                 {/if}
                 <StatusIndicator
                   compact
-                  tone={policyDisabled ? 'warning' : 'healthy'}
-                  label={policyDisabled ? m.workers_models_policy_force_disabled() : m.workers_models_policy_auto()} />
+                  tone={blocker ? 'warning' : 'healthy'}
+                  label={policyDisabled
+                    ? m.workers_models_policy_force_disabled()
+                    : (blocker ?? m.workers_models_policy_auto())} />
                 {#if licId}
                   <Badge
                     size="compact"
@@ -465,8 +501,18 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
               <!-- Capabilities + bound routes row -->
               <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs">
                 {#each item.capabilities.supported_purposes as purpose (purpose)}
-                  <Badge variant="outline" size="compact" class="font-technical">{purposeBadgeLabel(purpose)}</Badge>
+                  {#if !isTextPurpose(purpose)}
+                    <Badge variant="outline" size="compact" class="font-technical">{purposeBadgeLabel(purpose)}</Badge>
+                  {/if}
                 {/each}
+                {#if text}
+                  {#each textCapabilityLabels(item.capabilities) as label (label)}
+                    <Badge variant="outline" size="compact">{label}</Badge>
+                  {/each}
+                  <span class="text-muted-foreground wrap-anywhere">
+                    {m.workers_text_model_space({ space: text.space_id })}
+                  </span>
+                {/if}
                 {#if item.capabilities.supports_streaming}
                   <Badge variant="secondary" size="compact">{m.workers_discover_streaming_badge()}</Badge>
                 {/if}
@@ -500,10 +546,15 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 
             <!-- Action cluster -->
             <div class="flex flex-wrap items-center gap-1.5">
-              <Button type="button" variant="outline" size="xs" onclick={() => openConfig(item)}>
+              <Button type="button" variant="outline" size="xs" disabled={verifying} onclick={() => openConfig(item)}>
                 <SlidersHorizontalIcon data-icon="inline-start" />{m.workers_models_action_config()}
               </Button>
-              <Button type="button" variant="outline" size="xs" onclick={() => onOpenBindRoute(item)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                disabled={!!blocker}
+                onclick={() => onOpenBindRoute(item)}>
                 <Link2Icon data-icon="inline-start" />{m.workers_models_action_bind()}
               </Button>
               {#if sourceRepo}
@@ -516,7 +567,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                       hub: item.source?.source_kind === 'modelscope' ? 'modelscope' : 'huggingface',
                       repo_id: sourceRepo,
                       revision: sourceRev,
-                      engine_family: item.engine_id,
+                      engine_id: item.engine_id,
                       display_name: item.display_name || item.model_id,
                     })}>
                   <BookOpenIcon data-icon="inline-start" />{m.workers_models_action_card()}
@@ -540,7 +591,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                 variant="ghost"
                 size="xs"
                 class="text-destructive hover:text-destructive"
-                disabled={!isOnline || deleting}
+                disabled={verifying || !isOnline || deleting || conflictRetrying}
                 onclick={() => askDelete(item)}>
                 <Trash2Icon data-icon="inline-start" />{m.workers_models_action_uninstall()}
               </Button>
@@ -585,10 +636,17 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 </div>
 
 <!-- Per-model Configuration Sheet (display_name, auto|force_disabled, TTS defaults_json) -->
-<WorkerModelConfigSheet bind:open={configOpen} {worker} model={configModel} />
+<WorkerModelConfigSheet bind:open={configOpen} {worker} bind:model={configModel} />
 
 <!-- Uninstall Model Confirmation AlertDialog -->
-<AlertDialog.Root bind:open={deleteConfirmOpen} pending={deleting}>
+<AlertDialog.Root
+  bind:open={
+    () => deleteConfirmOpen,
+    (value) => {
+      if (!value) closeDelete()
+    }
+  }
+  pending={deleting}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -608,7 +666,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={!deleteTarget}
+        disabled={verifying || !deleteTarget}
         onclick={() => deleteTarget && void executeDelete(deleteTarget)}>
         {m.workers_models_action_uninstall()}
       </AlertDialog.Action>
@@ -618,7 +676,12 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
 
 <!-- Shared ResourceConflictDialog on 409 resource_in_use -->
 <ResourceConflictDialog
-  bind:open={conflictOpen}
+  bind:open={
+    () => conflictOpen,
+    (value) => {
+      if (!value) closeConflict()
+    }
+  }
   title={m.workers_models_delete_conflict_title({
     name: conflictTarget?.display_name || conflictTarget?.model_id || '',
   })}
@@ -628,7 +691,18 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
   onRetry={conflictTarget ? () => executeDelete(conflictTarget!, true) : undefined} />
 
 <!-- Storage GC Preview & Run Dialog -->
-<AlertDialog.Root bind:open={gcDialogOpen} pending={gcRunning}>
+<AlertDialog.Root
+  bind:open={
+    () => gcDialogOpen,
+    (value) => {
+      gcDialogOpen = value
+      if (!value) {
+        gcGeneration++
+        gcPreview = null
+      }
+    }
+  }
+  pending={gcRunning}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>{m.workers_models_gc_dialog_title()}</AlertDialog.Title>
@@ -665,7 +739,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
     {/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action disabled={gcLoading || !gcPreview} onclick={() => void runStorageGc()}>
+      <AlertDialog.Action disabled={verifying || gcLoading || !gcPreview} onclick={() => void runStorageGc()}>
         {m.workers_models_gc_confirm_action()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

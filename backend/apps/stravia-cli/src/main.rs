@@ -10,6 +10,7 @@ mod api;
 mod browser;
 mod catalog;
 mod credentials;
+mod login_ui;
 mod project;
 mod tools;
 
@@ -35,6 +36,9 @@ struct Options {
     /// Write human-readable text (default on a terminal).
     #[arg(long, global = true)]
     text: bool,
+    /// Block management writes and tool calls locally.
+    #[arg(long, global = true)]
+    read_only: bool,
     /// Override the current project for this invocation only (project-scoped commands).
     #[arg(long, global = true, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     project: Option<String>,
@@ -54,6 +58,11 @@ enum Command {
     Project(ProjectCommand),
     /// Discover commands from the signed-in instance and the selected project.
     Commands,
+    /// Print a management operation and its schemas.
+    Describe {
+        #[arg(required = true)]
+        command: Vec<String>,
+    },
     /// Revoke this login on the instance and delete its local credentials.
     Logout,
 }
@@ -71,7 +80,7 @@ enum ProjectCommand {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Error {
     Usage(&'static str),
     LoginRequired,
@@ -79,6 +88,7 @@ enum Error {
     ProjectDenied,
     ToolDisabled,
     ToolFailed(String),
+    Management(u8, String),
     Failed(&'static str),
 }
 
@@ -120,6 +130,7 @@ struct Status<'a> {
     default_project_id: &'a str,
     project: &'a Project,
     project_source: &'static str,
+    projects: &'a [Project],
 }
 
 // 仓库中的文件由不受信任的目录提供。打开时不跟随链接，也不阻塞在命名管道上。
@@ -162,26 +173,34 @@ fn print_json(value: &impl Serialize) -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     let Options {
-        json,
+        json: explicit_json,
         text,
         project,
         scope,
+        read_only: _,
     } = cli.options;
     if scope.is_some() && !matches!(cli.command, Command::Commands) {
         return Err(Error::Usage("--scope requires a tool command or commands."));
     }
-    if project.is_some() && !matches!(cli.command, Command::Status | Command::Commands) {
+    if project.is_some()
+        && !matches!(
+            cli.command,
+            Command::Status | Command::Commands | Command::Describe { .. }
+        )
+    {
         return Err(Error::Usage("--project requires a project-scoped command."));
     }
-    let json = json || (!text && !io::stdout().is_terminal());
+    let json = explicit_json || (!text && !io::stdout().is_terminal());
     if let Command::Login(login) = &cli.command {
+        let ui = login_ui::LoginUi::new(explicit_json);
         let api = api::Api::new(&login.instance)?;
         let pending = credentials::PendingLogin::begin()?;
-        let credentials = api.login(login).await?;
+        let credentials = api.login(login, ui).await?;
         let me = api.identity(&credentials.access_token).await?;
         let (project, source) = project::DirectoryConfig::default().select(&me, None)?;
         pending.finish(&api, &credentials).await?;
-        return print_status(&credentials.instance, &me, project, source, json);
+        ui.success(&credentials.instance, json);
+        return print_status(&credentials.instance, &me, project, source, json, true);
     }
     if matches!(cli.command, Command::Logout) {
         let instance = credentials::Credentials::logout().await?;
@@ -199,6 +218,9 @@ async fn run(cli: Cli) -> Result<()> {
             (project, "directory")
         }
         Command::Status => project::DirectoryConfig::nearest()?.select(&me, project.as_deref())?,
+        Command::Describe { command } => {
+            return catalog::describe(&api, &credentials, &me, project.as_deref(), &command).await;
+        }
         Command::Commands => {
             return catalog::list(
                 &api,
@@ -212,7 +234,14 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Login(_) | Command::Logout => unreachable!("handled above"),
     };
-    print_status(&credentials.instance, &me, project, project_source, json)
+    print_status(
+        &credentials.instance,
+        &me,
+        project,
+        project_source,
+        json,
+        false,
+    )
 }
 
 fn print_status(
@@ -221,6 +250,7 @@ fn print_status(
     project: &Project,
     project_source: &'static str,
     json: bool,
+    login: bool,
 ) -> Result<()> {
     let status = Status {
         instance,
@@ -228,20 +258,50 @@ fn print_status(
         default_project_id: &me.default_project_id,
         project,
         project_source,
+        projects: &me.projects,
     };
     if json {
         return print_json(&status);
     }
+    if !login {
+        for accessible in &me.projects {
+            writeln!(
+                io::stdout(),
+                "Accessible: {} ({})",
+                accessible.name.escape_debug(),
+                accessible.id.escape_debug()
+            )
+            .map_err(|_| Error::Failed("Cannot write command output."))?;
+        }
+    }
+    let (indent, width) = if login { ("  ", 9) } else { ("", 0) };
     writeln!(
         io::stdout(),
-        "Instance: {}\nUser: {}\nProject: {} ({})\nSource: {}",
-        status.instance.escape_debug(),
-        status.user,
-        status.project.name.escape_debug(),
-        status.project.id.escape_debug(),
-        status.project_source
+        "{indent}{:<width$} {}\n{indent}{:<width$} {}\n{indent}{:<width$} {} ({})\n{indent}{:<width$} {}",
+        "Instance:", status.instance.escape_debug(),
+        "User:", status.user,
+        "Project:", status.project.name.escape_debug(), status.project.id.escape_debug(),
+        "Source:", status.project_source
     )
     .map_err(|_| Error::Failed("Cannot write command output."))
+}
+
+async fn login_cancelled() -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        // 在登录 future 首次轮询前接管退出信号，让隐藏输入守卫有机会清理终端。
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+            _ = hangup.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -249,10 +309,13 @@ async fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
     let remote = catalog::business_root(&args);
     let cli = remote.is_none().then(|| Cli::parse_from(&args));
-    let login = matches!(cli.as_ref().map(|c| &c.command), Some(Command::Login(_)));
+    let login = cli
+        .as_ref()
+        .filter(|cli| matches!(cli.command, Command::Login(_)))
+        .map(|cli| cli.options.json);
     let result = tokio::select! {
         biased;
-        signal = tokio::signal::ctrl_c(), if login => match signal {
+        signal = login_cancelled(), if login.is_some() => match signal {
             Ok(()) => Err(Error::Failed("Login cancelled.")),
             Err(_) => Err(Error::Failed("Cannot listen for login cancellation.")),
         },
@@ -274,10 +337,15 @@ async fn main() -> ExitCode {
                 Error::Denied => (4, "Access denied."),
                 Error::ProjectDenied => (4, "Project not found or access denied."),
                 Error::ToolDisabled => (4, "Tool disabled locally. Check [tools] preferences."),
+                Error::Management(code, message) => (*code, message.as_str()),
                 Error::ToolFailed(message) => (1, message.as_str()),
                 Error::Failed(message) => (1, *message),
             };
-            eprintln!("error: {message}");
+            if let Some(explicit_json) = login {
+                login_ui::LoginUi::new(explicit_json).error(message);
+            } else {
+                eprintln!("error: {message}");
+            }
             ExitCode::from(code)
         }
     }

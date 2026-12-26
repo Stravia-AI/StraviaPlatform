@@ -44,21 +44,30 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 ### 本机命令契约
 
 - 在工作区执行 `task prepare:crates`、`cargo build --locked -p stravia-cli` 可构建独立客户端 `target/debug/stravia`（Windows 为 `stravia.exe`）。不需要先创建模型路由或 API Key。
-- `stravia login` 默认连接 `http://127.0.0.1:23471`；自托管地址用 `stravia login --instance https://stravia.example` 指定，只接受 HTTP(S) 源。Server 默认尝试打开本机浏览器；`--no-browser` 只在标准错误显示链接，由用户在**同一台机器**上打开。`--timeout <秒数>` 控制等待时间，默认 300 秒，不延长实例的授权期限。拒绝、Ctrl+C 取消、超时或兑换失败不会覆盖原有登录。
+- `stravia login` 默认连接 `http://127.0.0.1:23471`；自托管地址用 `stravia login --instance https://stravia.example` 指定，只接受 HTTP(S) 源。Server 默认尝试打开本机浏览器。指定 `--no-browser` 或浏览器启动失败时，在浏览器中打开标准错误显示的链接。若在另一台机器上批准后浏览器无法连接回环地址，请将地址栏中的完整回调 URL 粘贴到发起登录的交互式终端并按回车。回调 URL 含一次性授权码，请勿分享。CLI 同时等待本机回跳，以先收到的有效回调为准。
+- `--timeout <秒数>` 控制等待时间，默认 300 秒，不延长实例的授权期限。拒绝、Ctrl+C 取消、超时或兑换失败不会覆盖原有登录。
 - 无头终端使用 `stravia login --device --instance https://stravia.example`，在另一台设备打开标准错误中显示的地址，输入短码，核对身份并选择默认项目。`--device` 与 `--no-browser` 互斥。
 - Desktop 使用 `stravia login`，端口不同时用 `--instance` 指定应用的实际地址。核对终端与应用中的八位核对码后，在应用内选择默认项目并批准，不需要浏览器。未设用户名时 JSON 中 `user.username` 为 `null`，文本显示用户 ID。退出应用后 CLI 报告不可达；在原地址重启后可直接执行 `stravia status`，无需重新批准仍有效的登录。
-- `stravia status` 在线查询身份。登录和状态的 JSON 输出包括 `instance`、`user`、`default_project_id`、`project` 和 `project_source`（登录默认项目为 `login`）。后续成功登录替换用户主目录下的 `.stravia-cli/credentials.json`，不保留其他实例的凭据。要在切换前撤销旧实例上的授权，先执行 `stravia logout`；撤销成功时删除本机凭据。
-- `stravia --version` 和 `stravia --help` 可离线使用。登录、退出、状态和 `project bind` 的语法与帮助由本地提供，联网验证身份或执行这些操作不依赖业务目录。终端默认文本，管道默认 JSON；`--json` 和 `--text` 互斥。退出状态：`0` 成功，`1` 执行失败（含等待超时），`2` 命令行参数错误，`3` 未登录或登录已失效，`4` 授权或访问被拒绝。警告和错误写到标准错误。
+- `stravia status` 在线查询身份。登录和状态的 JSON 输出包括 `instance`、`user`、`default_project_id`、可访问项目 `projects`、`project` 和 `project_source`（登录默认项目为 `login`）。后续成功登录替换用户主目录下的 `.stravia-cli/credentials.json`，不保留其他实例的凭据。要在切换前撤销旧实例上的授权，先执行 `stravia logout`；撤销成功时删除本机凭据。
+- `stravia --version` 和 `stravia --help` 可离线使用。登录、退出、状态和 `project bind` 的语法与帮助由本地提供，联网验证身份或执行这些操作不依赖业务目录。终端默认文本，管道默认 JSON；`--json` 和 `--text` 互斥。退出状态：`0` 成功，`1` 执行失败（含等待超时），`2` 命令行参数错误，`3` 未登录或登录已失效，`4` 授权或访问被拒绝。管理写入结果未知、已提交但后续失败、部分提交分别退出 `5`、`6`、`7`，请先核对实际状态，不要直接重试。警告和错误写到标准错误。
 
 ### 在线发现业务命令
 
 登录后执行 `stravia commands` 列出实例的管理命令和当前项目的工具命令，管道输出包含 `instance`、`project_id` 和 `commands`（命令路径数组）。用 `stravia project --help`、`stravia tools call --help` 或 `stravia read --help` 查看当前用法。业务帮助和调用都需要连接实例；命令、参数或权限变化在下次请求时生效。不缓存旧目录，不用旧语法兜底。发现和帮助不执行操作，也不提交文件、路径或调用正文。
 
-Server 与 Desktop 共用两个只接受 CLI OAuth 的只读入口。`GET /api/v1/cli/commands` 提供管理命令，不选择项目；`GET /api/v1/cli/projects/{project_id}/commands` 提供该项目的工具命令，按工具发现相同的权限和能力偏好裁剪。所有实际操作仍在对应的 CLI 管理或工具入口重新鉴权，命令存在不代表有权限执行。
+管理目录与项目工具目录分开获取。`GET /api/v1/cli/projects/{project_id}/commands` 只返回该项目可见的工具命令；没有工具权限时仍可发现和执行管理命令。两个目录均使用版本 2，不协商旧协议。目录只提供声明，不能指定本地文件或替代权限校验。
 
-响应为 `{version: 1, commands: [...]}`，项目目录还须带匹配的 `project_id`。每项包含空格分级的 `path`、`about`、`action` 和可选 `args`。管理操作限定 `kind: admin`、白名单相对路径模板 `route`、HTTP `method` 和 `scope`（`global`、项目路径 `project`、项目查询 `query` 或显式支持 `--global` 的 `report`）。工具仅支持 `list`、`describe` 和 `call`；快捷调用指定 `tool`，通用调用由用户输入名称。参数声明说明名称、输入类型、帮助、必填性和目标字段，不包含可执行代码或本地路径。客户端限制响应为 4 MiB、每份目录最多 512 项、每项最多四级和 64 个参数；未知版本、冲突路径和非法选项拒绝执行。文件路径、确认和密钥显示必须由用户显式指定。
+### 管理目录 v2 与单次审批
 
-管理写入的目标由路径模板和作用域共同限定。集合创建使用单段 `POST`，对已有资源的写入必须在集合名后使用必填的 `{id}`，不能内嵌其他目标。当前用户单例可用单段 `PUT` 或 `user-<组>/<设置>`（子动作再加一段）；选定项目的设置使用 `PUT projects/{id}/<设置>` 或 `PUT projects/{id}/<组>/{选项}`。目录不能省略写入确认，也不能用项目选择代替删除、轮换所需的显式 ID。
+`GET /api/v1/cli/v2/catalog` 使用 CLI OAuth，按登录默认项目或显式 `project_id` 返回静态管理命令、任务和解析 schema 引用所需的 `components`。动态工具仍从项目工具目录发现。目录只用于发现，不授予执行权限。使用 `stravia describe project update --json` 查看完整操作定义。路径参数按顺序传入，项目范围由 `--project` 或当前项目确定；查询参数用连字符选项，例如 `--model-id`。
+
+`cli_auth_supported` 表示该静态 HTTP 路径是否接受 CLI OAuth，不代表旧版桥接命令的可用性。`request_body_required` 区分可省略正文与必填正文；`error_codes` 列出已声明的错误码。`shared_key_allowed` 为 `false` 时，个人密钥操作仍可用，但不能操作共享密钥。实际执行仍会检查目标资源和当前权限。
+
+读取现有 API 密钥明文时，CLI OAuth 不能自行批准。仅在你发起请求且密钥、项目和请求者均符合预期时批准。批准后，发起请求的 CLI 可以获取一次完整密钥。
+
+1. 以 CLI OAuth 向 `POST /api/v1/cli/v2/approvals` 提交 `operation_id: api_key_reveal`、`target_key`（密钥 ID）和可选 `project_id`。只在内存中保留返回的 `credential`，不要把它放入 URL、日志或命令历史。
+2. 在同一实例打开返回的相对地址 `verification_uri`，或使用桌面应用中的确认框。如果提交决定时登录失效，恢复会话后请重新核对并再次点击批准或拒绝，页面不会自动重发决定。请求者可用 `GET /api/v1/cli/v2/approvals/{id}/status` 查询 `pending`、`approved`、`denied` 或 `consumed`。请求五分钟内有效，实例重启即失效；多实例部署须将审批和执行发往同一实例。容量不足时，已拒绝或已消费的记录可能提前结束查询，不影响待处理或已批准的申请。
+3. 仅在批准后，用同一 CLI 授权调用 `POST /api/v1/api-keys/{api_key_id}/reveal`，在 `X-Stravia-Approval` 头中携带 `credential`。保持 `project_id` 的值或省略状态不变，不发送正文。消费后即使响应丢失也不能重放。缺少审批返回 `STEP_UP_REQUIRED`，不匹配或已失效返回 `STEP_UP_DENIED`。
 
 ### Desktop 本机授权契约
 
@@ -200,6 +209,7 @@ stravia read "$transcript_path"
 - 搜索：`{"path":"stravia://search","body":{"question":"查询文本","allowed_domains":["example.org"]}}`。域名限制可省略。项目须启用联网搜索并绑定有效搜索路由。成功后读取 `structured_content.report` 中的 `answer`、`sources` 和 `limitations`。长报告用 `structured_content.pagination.next_path` 续读，无需重新搜索。
 - 核对来源：将 `sources` 条目的 `path` 作为新一次读取的 `path`，可附行范围；返回的网页可用 `next_path` 继续。来源仅限原用户、原项目，须同时具备搜索和网页权限。项目单独开启网页读取时，即使停用搜索仍可直接读公开 URL。
 - [历史回看](history-recall.md)：`{"path":"stravia://history/"}` 列出当前项目的对话链，加 `body.question` 可按词检索。仅有项目观测目录和正文读取权限的用户可用。目录路径末尾保留 `/`，跟随返回路径读取正文；翻页只传 `next_path`，不要重复检索词。切换项目或失去权限后不能凭旧路径回看。
+- 历史翻页：目录、检索和正文返回的 `next_path` 绑定原用户、原项目、原查询和原位置，只在首次读取时的历史保留期内有效；续页不延长该期限，每次仍按当前读取权限和保留设置校验。旧链接、无效、已过期或归属不匹配时统一返回 `history_unavailable` 工具错误（HTTP 200，`is_error` 为真；CLI 在标准错误显示 `error: history_unavailable: …` 并退出 `1`），不会自动重查或扣次。要继续浏览，重新读取原路径，或发起新的检索，新检索另计次。生成的下一页链接按完整游标计超过 8192 字符（不含路径前缀）时不截断，同样返回工具错误，翻页到此为止。
 
 ### 后台任务的交付与查询
 
@@ -240,7 +250,7 @@ stravia tools call extension.count --scope group/reports --args '{"text":"notes.
 - 只在项目公开了对应 Agent 时，`stravia commands` 才会列出 `agent <名称>`。快捷名称去掉 `agent_` 并把下划线换成连字符；无法写成命令段的名称使用 `tools call`。位置参数是提示文本，`--file` 可重复指定，`--file -` 读取管道文本作为附件。`--previous-path` 使用上一轮返回的 `structured_content.path`（后台完成时为 `structured_content.result.path`），不是任务引用。已有附件引用用通用调用传入。只有当前目录允许查询任务时，才能加 `--wait`。
 - 宿主扩展通过 `tools` 使用原名，示例中的 `notes.txt` 是字符串，不读取文件。全局和最近目录的 `[tools]` 均按**原工具名**控制，例如 `agent_report_writer = false` 或 `"extension.count" = false`；对同名工具的各作用域和通用调用同样生效。
 - `--scope` 仅影响本次工具命令或 `commands` 的工具部分，不可用于管理操作。省略时不发送 `scope`。选择后，项目命令目录、工具列表、说明和调用使用同一个作用域；无权或未知不会改用默认作用域。若所选作用域没有 `StraviaRead`，拿到任务引用后可在原项目用默认作用域执行 `stravia tasks "$task_path"`，仍须通过原工具和原作用域的权限检查。
-- 支持作用域选择的客户端请求全局 `GET /api/v1/cli/commands` 时发送 `X-Stravia-CLI-Features: tool-scope`。实例在该响应中用 `tool_scope_help` 声明支持并提供帮助，未声明时客户端拒绝显式选择。未发送该请求头的客户端收到原 v1 目录，仍可发现新增的公开 Agent 和默认作用域工具。具体作用域值只传给项目工具入口，不能附在管理目录或管理操作上。
+- 工具发现和调用支持 `--scope`，未指定时使用统一目录。
 
 - 目录根路径、说明和调用均可用查询参数 `scope` 选择宿主提供的作用域（缺省 `unified`）。例如 `?scope=group%2Freports`，名称和作用域均按本次请求重新授权；未知或无权访问的作用域返回 403，不回退。社区版默认只提供 `unified`。宿主可在运行中增删、重命名工具或修改参数；调用前重新取得说明，失效的名称、权限或参数不会沿用。普通字符串不会被当成本机路径读取。
 - `agent_<slug>` 仅在宿主注册了公开定义、启用并绑定了当前项目有权使用的模型时可用。向 `POST /agent_<slug>` 发送 `{"arguments":{"prompt":"Summarize the report","artifacts":[]}}`；`prompt` 必须是非空文本，无附件也须提供空数组。已有附件用 `{"path":"stravia://artifacts/<id>"}`；新文件用下节协议，`artifacts` 中预留 `{"path":null}`，文件指针为 `/artifacts/0/path` 等。实际可用类型、大小和数量还受该 Agent 限制。
@@ -301,19 +311,23 @@ stravia tools call StraviaGenerate --args '{"type":"speech","model":"Voice.1","i
 
 ```sh
 stravia provider create --input /private/provider.json
-stravia provider add-model "$PROVIDER_ID" --input upstream-model.json
-stravia provider models "$PROVIDER_ID"
+stravia provider model-create "$PROVIDER_ID" --input upstream-model.json
+stravia provider model-list "$PROVIDER_ID"
 stravia route create --input route.json
 stravia route target-statuses "$MODEL_ID"
 stravia route update "$MODEL_ID" --input route-changes.json
 ```
 
-`capability get` 显示当前项目的继承、覆写和生效值，`capability models` 列出项目可用路由。`capability set <能力>` 每次只修改一项：`web-fetch`、`web-search`、`media-understanding/image`、`media-understanding/audio`、`media-generation/image`、`media-generation/speech` 或 `reversible-redaction`。例如，只授权普通网页读取，不要求模型，也不打开搜索或媒体能力：
+`provider model-list` 的 `specification.limit.output` 和 `provider model-get` 的 `metadata.limit.output` 表示已知的最大输出 Token 数。创建模型时在 `metadata.limit` 中填写 `output` 正整数。对同步导入的模型，用 `provider model-update` 提交 `model_id`、当前 `revision` 和 `"changes":{"limit.output":32000}` 即可固定上限。将值设为 `null` 会固定为未知；要重新跟随来源，用 `provider model-restore-sync` 提交 `model_id`、最新 `revision` 和 `"fields":["limit.output"]`。
+
+`project models` 的 `max_output_tokens` 是启用目标中已知上限的最大值。[客户端模型目录](open-responses.md#客户端模型目录) `GET /v1/models` 通过 `data[].stravia.max_output_tokens` 返回同一值，全部未知时省略。实际请求仍受本次选中目标的上限约束。
+
+`project capabilities get` 显示当前项目的继承、覆写和生效值，`project models` 列出项目可用路由。`project capabilities set-<能力>` 每次只修改一项：`web-fetch`、`web-search`、`media-understanding/image`、`media-understanding/audio`、`media-generation/image`、`media-generation/speech` 或 `reversible-redaction`。例如，只授权普通网页读取，不要求模型，也不打开搜索或媒体能力：
 
 ```sh
-printf '%s' '{"mode":"override","config":{"enabled":true}}' | stravia capability set web-fetch --project "$PROJECT_ID" --input - --yes
-stravia capability get --project "$PROJECT_ID"
-printf '%s' '{"mode":"inherit"}' | stravia capability set web-fetch --project "$PROJECT_ID" --input - --yes
+printf '%s' '{"mode":"override","config":{"enabled":true}}' | stravia project capabilities set-web-fetch --project "$PROJECT_ID" --input - --yes
+stravia project capabilities get --project "$PROJECT_ID"
+printf '%s' '{"mode":"inherit"}' | stravia project capabilities set-web-fetch --project "$PROJECT_ID" --input - --yes
 ```
 
 ## 日常管理与用量
@@ -335,37 +349,40 @@ printf '%s' '{"is_enabled":true}' | stravia project update "$PROJECT_ID" --input
 stravia project reset-spend "$PROJECT_ID" --yes
 ```
 
-`stravia key list`、`key get <ID>`、`key create`、`key update <ID>`、`key rotate <ID>`、`key reset-spend <ID>`、`key delete <ID>` 都针对当前项目，可用 `--project <ID>` 指定。创建默认归登录用户，只有显式 `--shared` 且具备权限才能创建项目共享密钥。输入不得指定归属或项目；普通编辑不能更换密钥值。停用用 `update` 提交 `{"is_enabled":false}`，轮换用 `rotate` 只提交含 `key` 字符串的对象。默认不输出密钥明文；仅创建时显式传 `--show-key` 才将新值写入标准输出，注意不要将其记录在日志中。
+`stravia api-key list`、`get`、`create`、`update`、`rotate`、`reset-spend`、`reveal` 和 `delete` 针对当前项目。创建默认归登录用户，受权用户可在正文中显式指定 `"ownership":"shared"`。全局 `rebind` 在正文中指定目标 `project_id`，同时校验原项目与目标项目。跨项目改绑撤销历史回看权限。
+
+返回明文的操作只向终端或 `--to-file` 指定的新文件输出。文件包含 JSON 结果，Unix 权限为 0600。请存放在私有目录，避免录屏、日志和版本控制。读取已有密钥仍要在控制台或桌面应用中批准。
 
 ```sh
-stravia key create --input personal.json
-stravia key create --shared --input team.json
-stravia key rotate "$KEY_ID" --input - --yes < private-rotation.json
-stravia key rebind "$KEY_ID" --to-project "$DESTINATION_ID"
+stravia api-key create --input personal.json --to-file /private/issued.json
+stravia api-key reveal "$KEY_ID" --to-file /private/revealed.json
+stravia api-key rotate "$KEY_ID" --input - --yes --to-file /private/rotation.json < private-rotation.json
+stravia api-key rebind "$KEY_ID" --input destination.json
 ```
-
-`key rebind` 是全局操作，不读取目录项目。需要原项目和目标项目的相应权限；改绑不改变密钥类型和个人所有者，历史消费保留在原项目，跨项目改绑撤销原历史回看权限。
 
 ### 从终端核对运行状态、日志与用量
 
-`stravia runtime` 查询全局运行状态和版本；`status` 则核对登录身份和当前项目。`logs`、`usage` 默认只查当前项目，也可用 `--project <ID>` 选择项目。显式加 `--global` 才跨项目查询，不读取目录配置，不能与 `--project` 同用。返回的 `project_id` 在全局范围为 `null`。
+`stravia system status` 查询全局运行状态和版本；`status` 则核对登录身份和当前项目。`logs` 和支持项目筛选的 `stats` 视图默认只查当前项目，也可用 `--project <ID>` 选择项目。显式加 `--global` 才跨项目查询，不读取目录配置，不能与 `--project` 同用。返回的 `project_id` 在全局范围为 `null`。
 
 ```sh
-stravia runtime
+stravia system status
+stravia system capabilities
+stravia system instance-window
+stravia stats runtime-resources --range hour
 stravia logs interactions --limit 20
 stravia logs interaction "$INTERACTION_ID"
 stravia logs events "$INTERACTION_ID" --before-sequence "$CURSOR" --through-sequence "$SNAPSHOT"
 stravia logs client-errors --global
 stravia logs client-error "$KIND" "$ID" --global
-stravia usage --project "$PROJECT_ID"
-stravia usage sources --global
-stravia usage api-keys --project "$PROJECT_ID"
-stravia usage projects --global
+stravia stats overview --project "$PROJECT_ID"
+stravia stats sources --global
+stravia stats api-keys --project "$PROJECT_ID"
+stravia stats projects --global
 ```
 
 日志列表还有 `rejections`、`upstream-errors`；用 `--cursor` 传回 `next_cursor` 并保持原筛选条件。`rejection <ID>` 和 `upstream-error <ID>` 查看详情，`contents <ID,ID,...>` 读取有权查看的正文引用。日志可能包含会话内容，请勿直接转发。
 
-`usage` 默认查看 `overview`，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。与控制台核对时，用相同项目和时间范围：日志列表及用量查询接受成对的 `--start-at` 和 `--end-at`（Unix 毫秒，含起点不含终点）；统计边界须对齐到 15 分钟。
+`stats overview` 查看用量汇总，总计费金额以 `billing` 为准。`sources` 按来源和用户展示，`api-keys` 只展示密钥；这些是同一笔消费的不同视图，**不要相加**。还可查看 `series`、`models`；`projects`、`providers`、`workers` 仅支持 `--global`。`stats runtime-resources` 显示实例资源，支持 `hour`、`day`、`month` 三种范围。`system instance-window` 仅实例管理员可用。与控制台核对时，用相同项目和时间范围：日志列表及用量查询接受成对的 `--start-at` 和 `--end-at`（Unix 毫秒，含起点不含终点）；统计边界须对齐到 15 分钟。
 
 ### 从终端管理本人跨项目额度
 
@@ -383,21 +400,15 @@ stravia quota reset-spend
 
 ### 日常管理 HTTP 契约
 
-Server 和 Desktop 均使用 `/api/v1/cli/admin` 前缀和 `Authorization: Bearer <access_token>`。下表只列允许的相对路径。请求体、分页、计费、资源冲突和错误沿用对应控制台接口；成功响应禁止缓存。Cookie、原生管理会话和 API Key 不授权这些请求，CLI 凭据也不能访问普通管理接口。失效凭据返回 `401`，授权不足返回 `403`；范围外的密钥或日志详情按不存在处理。
+静态管理命令使用目录声明的路径（相对于 `/api/v1`）和 CLI OAuth，列表按 `data.items` 读取，局部编辑使用 `PATCH`。`--dry-run` 只在本地预览，不发送操作；`--read-only` 或 `STRAVIA_CLI_READ_ONLY=1` 阻止管理写入和工具调用。事件流使用 `--wait` 等待结果。失败时检查 `code`、`message`、`field`、`blockers`、`commit_state` 和 `retryable`。
 
-| 范围 | 路径及方法 |
-| --- | --- |
-| 全局项目管理 | `GET/POST /projects`，`PUT/DELETE /projects/{id}`，`POST /projects/{id}/spend/reset`。指定项目的变更还需该项目权限 |
-| 用户额度 | `GET/PUT /user-quota/spend`、`POST /user-quota/spend/reset`、`GET/PUT /user-quota/rpm`。仅查询本人额度，消费额度返回 `can_manage`，`rpm_limit` 为正整数，设为 `null` 表示不限。修改或重置需全局 `ManageSecurity`，不接受项目筛选 |
-| 项目配置 | `GET /projects/{id}`、`/projects/{id}/models`、`/projects/{id}/effective-config`；`PUT /projects/{id}/features/` 下的 `web-search`、`web-fetch`、`media-understanding/image`、`media-understanding/audio`、`media-generation/image`、`media-generation/speech`、`reversible-redaction` |
-| 项目密钥 | `GET/POST /api-keys`，`GET/PUT/DELETE /api-keys/{id}`，`POST /api-keys/{id}/spend/reset`，均须传 `?project_id={id}`。仅创建响应返回 `key`，轮换通过 `PUT` 指定新值；全局改绑使用 `PUT /global/api-keys/{id}`，请求体传目标 `project_id`，同时检查来源与目标权限 |
-| 全局资源 | `GET/POST /providers`、`/providers/{id}/models`、`/models`；`GET/PUT/DELETE /providers/{id}`、`/models/{model_id}`；`GET /models/{model_id}/target-statuses`、`/status`。路由路径使用对外的 `model_id`，项目 `model_ids` 绑定使用路由记录 `id` |
-| 日志 | 只读 `GET /observations/` 下的 `interactions`、`interactions/{id}`、`interactions/{id}/events`、`contents`、`rejections`、`rejections/{id}`、`client-errors`、`client-errors/{kind}/{id}`、`upstream-errors`、`upstream-errors/{id}`。不含原始调试包、明文揭示或历史清理 |
-| 用量 | 只读 `GET /stats/` 下的 `overview`、`series`、`models`、`api-keys`、`sources`；另有仅全局的 `GET /global/stats/projects`、`/global/stats/providers`、`/global/stats/workers` |
+用户额度使用静态 OpenAPI 路径 `GET/PUT /api/v1/user-quota/spend`、`POST /api/v1/user-quota/spend/reset` 和 `GET/PUT /api/v1/user-quota/rpm`。只能查询本人额度，不接受项目筛选。消费额度返回 `can_manage`；修改或重置需要全局 `ManageSecurity`。
+
+运行状态、日志和用量分别使用 `/api/v1/status`、`/api/v1/observations/` 和 `/api/v1/stats/` 下的静态接口。具体路径、方法和可用参数见 `GET /api/v1/cli/v2/catalog` 返回的 `commands`。
 
 `GET /stats/sources` 按 `usage_source`（`cli`、`personal_key`、`shared_key`）和 `owner_user_id` 分组，交互日志也标明来源。共享密钥不归入个人；CLI 不出现在密钥用量中。CLI 请求次数按新执行计算，内部轮次按实际收费尝试累计费用，发现工具和取回已交付结果不增加执行次数。
 
-日志和用量必须选择一个项目（`?project_id={id}`）或显式全局范围（路径前加 `/global`，如 `/global/stats/overview`）。不接受 `project`、`project_ids`、重复或逗号分隔的项目，也不能给全局请求或已有项目路径再传项目筛选。每次请求重新核对用户、原管理路径、动作和资源范围；不会从登录默认项目推导授权。用户额度操作须逐项接入并校验全局 `ManageSecurity`，不接受任意管理路径。
+使用 CLI OAuth 时，项目参数可选的观测日志和用量统计 GET 请求用 `?project_id={id}` 查询单个项目，省略项目筛选则查询全局范围。例如，`stravia stats overview --global` 请求 `GET /api/v1/stats/overview`。客户端错误分组 `GET /api/v1/observations/client-error-groups` 必须指定项目，否则返回 `400`。观测日志 GET 请求接受 `project` 作为 `project_id` 的别名，用量统计不接受该别名。两者均不接受 `project_ids`、重复或逗号分隔的项目。每次请求重新核对用户、动作和资源范围，不从登录默认项目推导授权。
 
 ## 切换与升级影响
 

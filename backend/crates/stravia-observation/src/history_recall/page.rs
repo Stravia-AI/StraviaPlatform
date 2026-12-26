@@ -12,36 +12,68 @@ use stravia_web_access_contract::read_path::LineSelection;
 use crate::interaction_observation::RecallInteraction;
 use crate::seam::{PAGE_BYTES, PAGE_LINES};
 
-const CURSOR_LIMIT: usize = 8192;
+use super::CURSOR_LIMIT;
 const RANGE_LIMIT: usize = 16;
 /// 区间上界取此值表示到文件末尾。
 const TO_END: u64 = u64::MAX;
 
-pub(super) fn invalid_cursor() -> PlatformToolError {
-    PlatformToolError::new("Invalid history cursor")
+// 保留失效原因到入口投影，避免把条目缺失、存储错误等一概归为翻页失败。
+#[derive(Debug)]
+pub(super) enum PageError {
+    Invalid,
+    Stale,
+    TooLong,
+    Other(PlatformToolError),
 }
 
-pub(super) fn stale_cursor() -> PlatformToolError {
-    PlatformToolError::new("History cursor no longer matches this entry; read the path again")
+impl From<PlatformToolError> for PageError {
+    fn from(error: PlatformToolError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl PageError {
+    pub(super) fn into_tool_error(self, cli: bool) -> PlatformToolError {
+        PlatformToolError::new(match self {
+            Self::Other(error) => return error,
+            Self::Invalid | Self::Stale if cli => super::CLI_INVALID_PAGE,
+            Self::TooLong if cli => super::CLI_PAGE_TOO_LONG,
+            Self::Invalid => "Invalid history cursor",
+            Self::Stale => "History cursor no longer matches this entry; read the path again",
+            Self::TooLong => "Generated history cursor exceeds its size limit",
+        })
+    }
+}
+
+pub(super) fn invalid_cursor() -> PageError {
+    PageError::Invalid
+}
+
+pub(super) fn stale_cursor() -> PageError {
+    PageError::Stale
 }
 
 pub(super) fn outside() -> PlatformToolError {
     PlatformToolError::new("Line selection is outside the history file")
 }
 
-pub(super) fn encode<T: Serialize>(cursor: &T) -> Result<String, PlatformToolError> {
-    let bytes =
+pub(super) fn encode<T: Serialize>(
+    address: &str,
+    seal: Option<&super::Seal<'_>>,
+    cursor: &T,
+) -> Result<String, PageError> {
+    let mut bytes =
         serde_json::to_vec(cursor).map_err(|error| PlatformToolError::new(error.to_string()))?;
-    let encoded = URL_SAFE_NO_PAD.encode(bytes);
-    if encoded.len() > CURSOR_LIMIT {
-        return Err(PlatformToolError::new(
-            "Generated history cursor exceeds its size limit",
-        ));
+    if let Some(seal) = seal {
+        seal(address, &mut bytes)?;
     }
-    Ok(encoded)
+    if bytes.len() > CURSOR_LIMIT / 4 * 3 {
+        return Err(PageError::TooLong);
+    }
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-pub(super) fn decode<T: DeserializeOwned>(encoded: &str) -> Result<T, PlatformToolError> {
+pub(super) fn decode<T: DeserializeOwned>(encoded: &str) -> Result<T, PageError> {
     if encoded.len() > CURSOR_LIMIT {
         return Err(invalid_cursor());
     }
@@ -135,7 +167,7 @@ impl Position {
     }
 
     /// 游标是不可信输入：区间必须升序不相交，且续读行落在当前区间内。
-    pub(super) fn validate(&self) -> Result<(), PlatformToolError> {
+    pub(super) fn validate(&self) -> Result<(), PageError> {
         if self.ranges.is_empty()
             || self.ranges.len() > RANGE_LIMIT
             || self.range_index >= self.ranges.len()
@@ -187,7 +219,7 @@ impl ChunkMark {
         &self,
         interaction: &RecallInteraction<'_>,
         line: u64,
-    ) -> Result<(), PlatformToolError> {
+    ) -> Result<(), PageError> {
         if self.line == 0 || self.line > line || (self.event.is_none() && *self != Self::header()) {
             return Err(invalid_cursor());
         }
@@ -255,7 +287,7 @@ impl Page {
         number: u64,
         line: &str,
         from: usize,
-    ) -> Result<Offer, PlatformToolError> {
+    ) -> Result<Offer, PageError> {
         if self.finished {
             return Ok(Offer::Finished);
         }

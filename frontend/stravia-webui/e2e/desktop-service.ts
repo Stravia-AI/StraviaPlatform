@@ -8,8 +8,12 @@ import TauriWorkerService, { launcher as TauriLauncher } from '@wdio/tauri-servi
 
 export default TauriWorkerService
 
+const MAX_STARTUP_STDERR_BYTES = 4096
+let startupStderr = ''
+
 // 内嵌驱动由 WDIO launcher 启动，重启用例在另一个 worker 中运行。
 // 只传递本次实际启动的 Desktop PID，不依赖 WDIO 私有进程表或按进程名查找。
+// 同时缓存启动期 stderr 尾部，仅在 onPrepare 启动崩溃时输出，便于 CI 定位 code=101 等 panic。
 function trackDesktop(message: unknown) {
   if (!message || typeof message !== 'object' || !('process' in message)) return
   const child = message.process
@@ -17,6 +21,11 @@ function trackDesktop(message: unknown) {
   child.once('spawn', () => {
     if (child.spawnfile === process.env.STRAVIA_DESKTOP_E2E_BINARY && child.pid) {
       process.env.STRAVIA_DESKTOP_E2E_PID = String(child.pid)
+      startupStderr = ''
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+        startupStderr = (startupStderr + text).slice(-MAX_STARTUP_STDERR_BYTES)
+      })
     }
   })
 }
@@ -25,8 +34,17 @@ function trackDesktop(message: unknown) {
 // belongs here, after the service has deleted sessions and stopped its drivers.
 export class launcher extends TauriLauncher {
   override async onPrepare(...args: Parameters<TauriLauncher['onPrepare']>) {
+    startupStderr = ''
     subscribe('child_process', trackDesktop)
-    await super.onPrepare(...args)
+    try {
+      await super.onPrepare(...args)
+    } catch (error) {
+      const output = startupStderr.trim()
+      if (output) {
+        process.stderr.write(`[desktop-service] stravia-desktop stderr tail:\n${output}\n`)
+      }
+      throw error
+    }
   }
 
   override async onComplete(...args: Parameters<TauriLauncher['onComplete']>) {

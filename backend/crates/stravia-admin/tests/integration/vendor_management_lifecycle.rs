@@ -2153,6 +2153,113 @@ async fn allowance_guard_validation_rejects_model_keys_whitespace_and_unsupporte
 }
 
 #[tokio::test]
+async fn committed_binding_does_not_restore_session_after_allowance_read_failure()
+-> anyhow::Result<()> {
+    binding_with_failed_allowance(false).await
+}
+
+#[tokio::test]
+async fn combined_save_binds_before_refreshing_invalid_account_allowance() -> anyhow::Result<()> {
+    binding_with_failed_allowance(true).await
+}
+
+async fn binding_with_failed_allowance(combined: bool) -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = new_gateway(directory.path().to_owned()).await?;
+    install(&gateway, "management-v2.wasm", false).await?;
+    let mut upstream = TestUpstream::start().await;
+    let provider = create_oauth_provider(
+        &gateway,
+        &mut upstream,
+        MANAGEMENT_VENDOR,
+        "Account replacement",
+        "old-account-token",
+    )
+    .await?;
+    if combined {
+        mark_credential_invalid(&gateway, &provider.id).await?;
+    }
+    let started = begin_oauth(
+        &gateway,
+        MANAGEMENT_VENDOR,
+        Some(provider.id.clone()),
+        &upstream.base_url,
+    )
+    .await?;
+    let gw = gateway.clone();
+    let id = started.session_id.clone();
+    let input = completion(&started);
+    let exchange = tokio::spawn(async move { gw.admin().complete_oauth_session(&id, input).await });
+    let request = upstream.next().await;
+    assert_eq!(request.operation(), "oauth_exchange");
+    request.reply(UpstreamReply::token(
+        "new-account-token",
+        "new-account-refresh",
+    ));
+    assert!(matches!(
+        exchange.await??,
+        AuthSessionStatusData::Ready { .. }
+    ));
+    let gw = gateway.clone();
+    let id = provider.id.clone();
+    let session_id = started.session_id.clone();
+    let bind = tokio::spawn(async move {
+        if combined {
+            gw.admin()
+                .update_provider_with_oauth_session(
+                    &id,
+                    UpdateProvider {
+                        name: Some("Reauthorized".into()),
+                        vendor_options: Some(options().into_iter().collect()),
+                        ..Default::default()
+                    },
+                    &session_id,
+                )
+                .await
+                .map(|_| ())
+        } else {
+            gw.admin()
+                .bind_provider_with_oauth_session(&id, &session_id)
+                .await
+                .map(|_| ())
+        }
+    });
+    let request = tokio::time::timeout(std::time::Duration::from_secs(10), upstream.next()).await?;
+    assert_eq!(request.operation(), "allowance");
+    assert_eq!(
+        request.header("authorization"),
+        Some("Bearer new-account-token")
+    );
+    request.reply(UpstreamReply {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        body: b"unavailable".to_vec(),
+    });
+    let error = bind.await?.unwrap_err();
+    assert!(error.is::<stravia_admin::OperationCommitted>());
+    assert!(error.is::<stravia_admin::ProviderAllowanceRefreshFailed>());
+    assert!(
+        gateway
+            .admin()
+            .get_oauth_session_status(&started.session_id)
+            .await
+            .is_err()
+    );
+    let saved = gateway
+        .storage
+        .oauth_credentials()
+        .get(&provider.id)
+        .await?
+        .unwrap();
+    if combined {
+        let current = gateway.admin().get_provider(&provider.id).await?;
+        assert_eq!(current.name, "Reauthorized");
+        assert!(!current.credential_invalid());
+    }
+    assert_eq!(saved.access_token, "new-account-token");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rebinding_an_oauth_account_holds_suspension_until_new_account_allowance_arrives()
 -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2171,6 +2278,7 @@ async fn rebinding_an_oauth_account_holds_suspension_until_new_account_allowance
     let route = create_route(&gateway, &provider.id, "guard-account-rebind").await?;
     let token = api_key(&gateway, &route.id).await?;
     let router = create_router(gateway.clone());
+    vendor_management_reset::suspend_model(&gateway, &provider.id).await?;
     set_guards(
         &gateway,
         &mut upstream,
@@ -2233,6 +2341,11 @@ async fn rebinding_an_oauth_account_holds_suspension_until_new_account_allowance
             .suspension
             .is_none()
     );
+    assert!(vendor_management_reset::model_suspended(&gateway, &provider.id).await?);
+    gateway
+        .admin()
+        .clear_provider_model_allowance_suspensions(&provider.id, None)
+        .await?;
     assert!(gateway.admin().get_model(&route.model_id).await?.targets[0].enabled);
     let work = tokio::spawn(invoke(router, token, route.model_id.into()));
     let request = upstream.next().await;

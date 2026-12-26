@@ -12,6 +12,7 @@ import { toast } from 'svelte-sonner'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { admin } from '#lib/admin-client.js'
+import { recoverCommittedProject, refreshProject } from '#lib/project-commit.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId, sortLogicalModels } from '#lib/logical-model.js'
 import { formatAmount } from '#lib/money.js'
@@ -29,13 +30,15 @@ import * as Popover from '#lib/components/ui/popover/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { untrack } from 'svelte'
-import { getProjectWorkspace } from '#lib/project-workspace.js'
+import { getProjectStale, getProjectWorkspace } from '#lib/project-workspace.js'
 import EditorActions from '#lib/components/editor-actions.svelte'
 import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 
 const current = getProjectWorkspace()
+const isStale = getProjectStale()
+const stale = $derived(isStale())
 const project = $derived(current())
 const modelsQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list, staleTime: 0 }))
 const models = $derived(modelsQuery.data ?? [])
@@ -102,7 +105,7 @@ function reset(project: Project) {
 
 $effect(() => {
   const latest = project
-  if (untrack(() => !baseline.dirty)) reset(latest)
+  if (!stale && untrack(() => !baseline.dirty)) reset(latest)
 })
 
 function setModelChecked(modelId: string, checked: boolean): void {
@@ -143,7 +146,7 @@ function projectChanges(): UpdateProject {
 
 async function saveProject(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (guard.busy || !baseline.dirty) return
+  if (stale || guard.busy || !baseline.dirty) return
   if (!formName.trim()) {
     toast.error(m.projects_name_required())
     return
@@ -152,37 +155,47 @@ async function saveProject(event: SubmitEvent): Promise<void> {
     toast.error(spendLimitIssue)
     return
   }
+  const changes = projectChanges()
+  if (!Object.keys(changes).length) return
   saveError = ''
   saving = true
+  const id = project.id
   try {
-    const updated = await admin.projects.update(project.id, projectChanges())
+    const updated = await admin.projects.update(id, changes)
     reset(updated)
     queryClient.setQueryData(['project', updated.id], updated)
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['project-models', updated.id] }),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-    ])
+    if ((await refreshProject(queryClient, { action: 'update', id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_saved())
   } catch (error) {
-    saveError = localizeBackendErrorMessage(error)
+    const result = await recoverCommittedProject(error, queryClient, { action: 'update', id }, () => {
+      baseline.reset()
+      toast.warning(m.projects_committed_read_failed())
+    })
+    if (result === 'uncommitted') saveError = localizeBackendErrorMessage(error)
+    else if (result === 'stale') toast.warning(m.projects_refresh_failed())
   } finally {
     saving = false
   }
 }
 
 async function resetSpent(): Promise<void> {
-  if (guard.busy) return
+  if (stale || guard.busy) return
   resettingSpend = true
+  const id = project.id
   try {
-    await admin.projects.resetSpend(project.id)
+    await admin.projects.resetSpend(id)
     resetConfirmOpen = false
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['project', project.id] }),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-    ])
+    if ((await refreshProject(queryClient, { action: 'reset', id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_budget_reset_done())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    const result = await recoverCommittedProject(error, queryClient, { action: 'reset', id }, () => {
+      resetConfirmOpen = false
+      toast.warning(m.projects_reset_committed_read_failed())
+    })
+    if (result === 'uncommitted') toast.error(localizeBackendErrorMessage(error))
+    else if (result === 'stale') toast.warning(m.projects_refresh_failed())
   } finally {
     resettingSpend = false
   }
@@ -195,7 +208,7 @@ async function resetSpent(): Promise<void> {
   <PageHeader title={m.projects_edit()} />
   <form class="flex flex-1 flex-col gap-6" onsubmit={saveProject}>
     <fieldset
-      disabled={guard.busy}
+      disabled={stale || guard.busy}
       class="grid min-w-0 grid-cols-1 items-start gap-6 @min-[64rem]/route-page:grid-cols-[minmax(0,1fr)_minmax(0,44%)] @min-[64rem]/route-page:gap-x-8">
       <div class="flex min-w-0 flex-col gap-6">
         <section class="route-section" aria-labelledby="project-basics">
@@ -350,8 +363,8 @@ async function resetSpent(): Promise<void> {
         </SettingRow>
       </section>
     </fieldset>
-    {#if saveError}<Alert.Root variant="destructive" role="alert">
-        <Alert.Description>{saveError}</Alert.Description>
+    {#if stale || saveError}<Alert.Root variant="destructive" role="alert">
+        <Alert.Description>{stale ? m.projects_snapshot_stale() : saveError}</Alert.Description>
       </Alert.Root>{/if}
     <EditorActions>
       <Button
@@ -361,7 +374,7 @@ async function resetSpent(): Promise<void> {
         onclick={() => guard.request(() => reset(project))}>
         {m.common_cancel()}
       </Button>
-      <Button type="submit" disabled={!baseline.dirty || guard.busy || !!spendLimitIssue}>
+      <Button type="submit" disabled={stale || !baseline.dirty || guard.busy || !!spendLimitIssue}>
         {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save()}
       </Button>
     </EditorActions>

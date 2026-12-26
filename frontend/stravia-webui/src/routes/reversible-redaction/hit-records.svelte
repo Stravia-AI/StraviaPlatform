@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { onMount, untrack } from 'svelte'
+import { onDestroy, onMount, untrack } from 'svelte'
 import { createVirtualizer } from '@tanstack/svelte-virtual'
 import { admin } from '#lib/admin-client.js'
 import {
@@ -60,11 +60,18 @@ let scroller = $state<HTMLDivElement | null>(null)
 let scrollbarWidth = $state(0)
 // 重置列表后丢弃仍在途中的旧请求结果。
 let generation = 0
+let requests = new AbortController()
+onDestroy(() => {
+  generation++
+  requests.abort()
+})
 
 let detailOpen = $state(false)
+$effect.pre(() => {
+  if (!active) detailOpen = false
+})
 let selectedRecord = $state.raw<CredentialDiscoveryRecord | null>(null)
 let selectedHitIndex = $state(0)
-
 const autoRefresh = $derived(
   active && range.live && pageVisible && atTop && headLoaded && !refreshing && failure !== 'head',
 )
@@ -122,11 +129,10 @@ $effect(() => {
 })
 
 function fetchPage(cursor?: string) {
-  return admin.credentialProtection.discoveries({
-    limit: HIT_RECORDS_PAGE_SIZE,
-    cursor,
-    ...hitWindowQuery(range, Date.now()),
-  })
+  return admin.credentialProtection.discoveries(
+    { limit: HIT_RECORDS_PAGE_SIZE, cursor, ...hitWindowQuery(range, Date.now()) },
+    requests.signal,
+  )
 }
 
 /** 由页面的刷新按钮调用：丢弃已加载的行，按当前窗口重新取第一页。 */
@@ -135,6 +141,8 @@ export function reload(): void {
 }
 
 async function reset(): Promise<void> {
+  requests.abort()
+  requests = new AbortController()
   const current = ++generation
   items = []
   nextCursor = null

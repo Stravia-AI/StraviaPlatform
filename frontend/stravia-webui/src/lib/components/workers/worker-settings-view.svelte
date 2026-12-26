@@ -9,7 +9,7 @@ import { untrack } from 'svelte'
 import type { Snippet } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, workerSwitchPending, verifyWorkerFailure, refreshRotatedCredential } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import { formatLogTime } from '#lib/format.js'
@@ -30,6 +30,7 @@ import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import WorkerEnrollmentCommand from './worker-enrollment-command.svelte'
+import WorkerSwitchVerification from './worker-switch-verification.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'
@@ -62,7 +63,7 @@ const isRevoked = $derived(worker.admin_state === 'revoked')
 
 const enrollmentTokensQuery = createQuery(() => ({
   queryKey: ['worker-enrollment-tokens', worker.id],
-  queryFn: () => admin.workers.enrollmentTokens.list(worker.id),
+  queryFn: ({ signal }) => admin.workers.enrollmentTokens.list(worker.id, signal),
   enabled: isRemote,
 }))
 
@@ -118,14 +119,16 @@ function handleIssueDialogOpenChange(nextOpen: boolean): void {
 }
 
 async function handleIssueToken(): Promise<void> {
-  if (issuingToken) return
+  if (issuingToken || workerSwitchPending(queryClient, worker.id)) return
   issuingToken = true
   issueError = ''
+  const targetId = worker.id
   try {
-    issuedToken = await admin.workers.enrollmentTokens.create(worker.id, { revoke_existing: revokeExistingTokens })
-    await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', worker.id] })
+    issuedToken = await admin.workers.enrollmentTokens.create(targetId, { revoke_existing: revokeExistingTokens })
+    await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', targetId] })
     toast.success(m.workers_enrollment_token_issued())
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
     issueError = localizeBackendErrorMessage(error)
   } finally {
     issuingToken = false
@@ -140,15 +143,17 @@ function askRevokeToken(token: WorkerEnrollmentTokenView): void {
 
 async function handleRevokeToken(): Promise<void> {
   const target = revokeTokenTarget
-  if (!target || revokingTokenId) return
+  if (!target || revokingTokenId || workerSwitchPending(queryClient, worker.id)) return
   revokingTokenId = target.id
+  const targetId = worker.id
   try {
-    await admin.workers.enrollmentTokens.revoke(worker.id, target.id)
-    await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', worker.id] })
+    await admin.workers.enrollmentTokens.revoke(targetId, target.id)
+    await queryClient.invalidateQueries({ queryKey: ['worker-enrollment-tokens', targetId] })
     revokeTokenConfirmOpen = false
     revokeTokenTarget = null
     toast.success(m.workers_enrollment_token_revoked())
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     revokingTokenId = undefined
@@ -185,25 +190,28 @@ $effect(() => {
 })
 
 async function handleRotateCredentials(): Promise<void> {
-  if (!isRemote || rotatingCredentials) return
+  if (!isRemote || rotatingCredentials || workerSwitchPending(queryClient, worker.id)) return
+  const targetId = worker.id
   rotatingCredentials = true
   try {
-    await admin.workers.rotateCredentials(worker.id)
-    const fresh = await admin.workers.get(worker.id)
-    queryClient.setQueryData(['worker', worker.id], fresh)
-    onUpdated?.(fresh)
-    rotateConfirmOpen = false
-    toast.success(m.workers_credentials_rotated())
+    await admin.workers.rotateCredentials(targetId)
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId, 'rotation')
     toast.error(localizeBackendErrorMessage(error))
+    return
   } finally {
     rotatingCredentials = false
+  }
+  rotateConfirmOpen = false
+  toast.success(m.workers_credentials_rotated())
+  if (!(await refreshRotatedCredential(queryClient, targetId))) {
+    toast.warning(m.workers_credentials_rotation_refresh_failed())
   }
 }
 
 // ── General Identity & `node_policy` Settings Form ──
 
-type ProxyOverrideMode = 'inherit' | 'none' | 'system' | 'explicit'
+type ProxyOverrideMode = 'keep' | 'inherit' | 'none' | 'system' | 'explicit'
 
 interface WorkerSettingsForm {
   name: string
@@ -224,14 +232,12 @@ function settingsFormFromWorker(source: WorkerDetailView): WorkerSettingsForm {
   const policy = source.node_policy ?? {}
   const proxy = policy.proxy_override
   let proxyMode: ProxyOverrideMode = 'inherit'
-  let proxyUrl = ''
   let proxyNoProxy = ''
   if (proxy) {
     if (proxy.mode === 'none') proxyMode = 'none'
     else if (proxy.mode === 'system') proxyMode = 'system'
     else if (proxy.mode === 'explicit') {
-      proxyMode = 'explicit'
-      proxyUrl = proxy.url ?? ''
+      proxyMode = 'keep'
       proxyNoProxy = (proxy.no_proxy ?? []).join(', ')
     }
   }
@@ -246,7 +252,7 @@ function settingsFormFromWorker(source: WorkerDetailView): WorkerSettingsForm {
     keepWarm: Boolean(policy.keep_warm),
     maxDownloadMib: bytesPerSecToMibInput(policy.max_download_bytes_per_sec),
     proxyMode,
-    proxyUrl,
+    proxyUrl: '',
     proxyNoProxy,
   }
 }
@@ -277,6 +283,9 @@ $effect(() => {
 })
 
 const proxyOptions: SegmentedControlOption<ProxyOverrideMode>[] = $derived([
+  ...(worker.node_policy?.proxy_override?.mode === 'explicit'
+    ? [{ value: 'keep' as const, label: m.workers_policy_proxy_keep() }]
+    : []),
   { value: 'inherit', label: m.workers_policy_proxy_inherit() },
   { value: 'none', label: m.workers_policy_proxy_none() },
   { value: 'system', label: m.workers_policy_proxy_system() },
@@ -318,10 +327,11 @@ function resetSettingsForm(): void {
 
 async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (savingSettings || !baseline.dirty || validationIssue) return
+  if (savingSettings || !baseline.dirty || validationIssue || workerSwitchPending(queryClient, worker.id)) return
 
   savingSettings = true
   settingsError = ''
+  const targetId = worker.id
   try {
     const tags = form.tagsText
       .split(',')
@@ -353,21 +363,23 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
       proxy_override: proxyOverride,
     }
 
-    const updated = await admin.workers.update(worker.id, {
+    const updated = await admin.workers.update(targetId, {
       name: form.name.trim(),
       notes: form.notes.trim(),
       tags,
+      clear_proxy_override: form.proxyMode === 'inherit',
       node_policy: nextPolicy,
     })
 
     syncedWorkerUpdatedAt = updated.updated_at
     form = settingsFormFromWorker(updated)
     baseline.reset()
-    queryClient.setQueryData(['worker', worker.id], updated)
+    queryClient.setQueryData(['worker', targetId], updated)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     onUpdated?.(updated)
     toast.success(m.workers_settings_saved())
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, targetId)
     settingsError = localizeBackendErrorMessage(error)
   } finally {
     savingSettings = false
@@ -383,7 +395,12 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
   {#if isRemote}
     <SettingsSection id="worker-enrollment-tokens" title={m.workers_enrollment_tokens_section()}>
       {#snippet action()}
-        <Button type="button" variant="outline" size="sm" disabled={isRevoked} onclick={openIssueDialog}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={isRevoked || workerSwitchPending(queryClient, worker.id)}
+          onclick={openIssueDialog}>
           <PlusIcon data-icon="inline-start" />{m.workers_issue_enrollment_token()}
         </Button>
       {/snippet}
@@ -422,7 +439,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
                   variant="ghost"
                   size="sm"
                   class="text-destructive hover:text-destructive"
-                  disabled={revokingTokenId === token.id}
+                  disabled={revokingTokenId === token.id || workerSwitchPending(queryClient, worker.id)}
                   onclick={() => askRevokeToken(token)}>
                   {#if revokingTokenId === token.id}
                     <Spinner data-icon="inline-start" />
@@ -445,7 +462,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           type="button"
           variant="outline"
           size="sm"
-          disabled={!isOnline || isRevoked || rotatingCredentials}
+          disabled={!isOnline || isRevoked || rotatingCredentials || workerSwitchPending(queryClient, worker.id)}
           onclick={() => (rotateConfirmOpen = true)}>
           {#if rotatingCredentials}
             <Spinner data-icon="inline-start" />
@@ -710,7 +727,12 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
           onclick={() => guard.request(resetSettingsForm)}>
           {m.common_cancel()}
         </Button>
-        <Button type="submit" disabled={savingSettings || !baseline.dirty || Boolean(validationIssue)}>
+        <Button
+          type="submit"
+          disabled={savingSettings ||
+            !baseline.dirty ||
+            Boolean(validationIssue) ||
+            workerSwitchPending(queryClient, worker.id)}>
           {#if savingSettings}<Spinner data-icon="inline-start" />{/if}
           {m.workers_save_settings()}
         </Button>
@@ -745,6 +767,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
             <Checkbox bind:checked={revokeExistingTokens} disabled={issuingToken} class="mt-0.5" />
             <span class="leading-snug">{m.workers_issue_revoke_existing()}</span>
           </label>
+          <WorkerSwitchVerification workerIds={[worker.id]} />
           {#if issueError}
             <p class="text-sm text-destructive" role="alert">{issueError}</p>
           {/if}
@@ -757,7 +780,10 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
             onclick={() => handleIssueDialogOpenChange(false)}>
             {m.common_cancel()}
           </Button>
-          <Button type="button" disabled={issuingToken} onclick={() => void handleIssueToken()}>
+          <Button
+            type="button"
+            disabled={issuingToken || workerSwitchPending(queryClient, worker.id)}
+            onclick={() => void handleIssueToken()}>
             {#if issuingToken}
               <Spinner data-icon="inline-start" />
             {:else}
@@ -791,7 +817,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
         <AlertDialog.Cancel disabled={Boolean(revokingTokenId)}>{m.common_cancel()}</AlertDialog.Cancel>
         <AlertDialog.Action
           variant="destructive"
-          disabled={!revokeTokenTarget}
+          disabled={!revokeTokenTarget || workerSwitchPending(queryClient, worker.id)}
           onclick={() => void handleRevokeToken()}>
           {m.workers_token_revoke()}
         </AlertDialog.Action>

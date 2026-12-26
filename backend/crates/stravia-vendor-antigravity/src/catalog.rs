@@ -177,6 +177,13 @@ fn parse(payload: &Value) -> Option<DiscoverResponse> {
         } else {
             metadata.remove("limit");
         }
+        if let Some(output) = variants
+            .iter()
+            .filter_map(|v| stravia_vendor_sdk::discovered_output(&v.metadata))
+            .min()
+        {
+            metadata.entry("limit".to_owned()).or_insert(Value::Null)["output"] = output.into();
+        }
         let input: Vec<&str> = ["text", "image", "video", "pdf"]
             .into_iter()
             .filter(|modality| {
@@ -646,16 +653,14 @@ fn model_metadata(
         "modalities".into(),
         json!({"input": input, "output": ["text"]}),
     );
-    let mut max_output_tokens = None;
-    if let Some(value) = details.get("maxOutputTokens") {
-        let number = value.as_i64().and_then(|value| i32::try_from(value).ok())?;
-        if number < 0 {
-            return None;
-        }
-        if number > 0 {
-            max_output_tokens = Some(i64::from(number));
-            metadata.insert("maxOutputTokens".into(), json!(number));
-        }
+    let max_output_tokens = details
+        .get("maxOutputTokens")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .map(i64::from);
+    if let Some(number) = max_output_tokens {
+        metadata.insert("maxOutputTokens".into(), json!(number));
     }
     if let Some(value) = details.get("maxTokens") {
         let number = value.as_i64()?;
@@ -672,6 +677,9 @@ fn model_metadata(
             );
             metadata.insert("limit".into(), json!({"context": compaction_context}));
         }
+    }
+    if let Some(output) = max_output_tokens {
+        metadata.entry("limit".to_owned()).or_insert(Value::Null)["output"] = output.into();
     }
     // 标量预算不能证明 low/medium/high 等离散 effort，保持上游声明而不编造范围。
     if let Some(thinking) = details.get("supportsThinking") {

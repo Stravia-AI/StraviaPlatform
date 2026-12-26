@@ -7,8 +7,7 @@ use stravia_core::platform_llm::{
 
 impl AdminService {
     pub async fn get_platform_llm_config(&self) -> Result<PlatformLlmConfigView, PlatformLlmError> {
-        let config = platform_llm::config::load(&self.gw).await?;
-        platform_llm::config::view(&self.gw, config).await
+        platform_llm::config::admin_view(&self.gw).await
     }
 
     pub async fn update_platform_llm_config(

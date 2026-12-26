@@ -92,13 +92,23 @@ function thinkingControlKindLabel(kind: string, locale: Locale): string {
   }
 }
 
-function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPayload | null } {
+function resolveErrorPayload(error: unknown): { raw: string; payload: ErrorPayload | null; trustedDetail: boolean } {
   const raw = extractRawErrorMessage(error)
   const direct =
     error && typeof error === 'object' && typeof (error as ErrorPayload).code === 'string'
       ? (error as ErrorPayload)
       : null
-  return { raw, payload: direct ?? parseErrorPayload(raw) }
+  if (direct) return { raw, payload: direct, trustedDetail: true }
+  const parsed = parseErrorPayload(raw)
+  if (error instanceof Error && 'status' in error) {
+    // HTTP 错误正文中的 JSON 只提取静态错误码，不信任其中的自由文本或参数，防止内部诊断透传到 UI。
+    return {
+      raw,
+      payload: typeof parsed?.code === 'string' && parsed.code.length > 0 ? { code: parsed.code } : null,
+      trustedDetail: false,
+    }
+  }
+  return { raw, payload: parsed, trustedDetail: true }
 }
 
 /** 从批量绑定错误中读取提交数组的零基位置；不把整批或无效错误归到某一行。 */
@@ -201,12 +211,19 @@ function localizeArtifactValidationError(raw: string, options: { locale: Locale 
   }
 }
 
-export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
-  const { raw, payload } = resolveErrorPayload(error)
+export function localizeAccountError(error: unknown, locale: Locale = getLocale()): string {
+  return error instanceof Error && error.message === 'invalid spend reset IANA timezone'
+    ? m.spend_local_time_invalid({}, { locale })
+    : m.account_request_failed({}, { locale })
+}
+
+function localizeKnownBackendError(error: unknown, locale: Locale = getLocale()): string | null {
+  const { raw, payload, trustedDetail } = resolveErrorPayload(error)
+
   const options = { locale }
   if (raw === 'invalid spend reset IANA timezone') return m.spend_local_time_invalid({}, options)
-  if (!payload?.code) {
-    return localizeArtifactValidationError(raw, options) ?? m.backend_error_unknown({ message: raw }, options)
+  if (!payload?.code || /^HTTP_\d{3}$/.test(payload.code)) {
+    return localizeArtifactValidationError(raw, options)
   }
 
   const name = extractName(payload.params) || m.backend_error_unnamed({}, options)
@@ -222,8 +239,8 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'auth_unavailable':
       return m.admin_auth_service_unavailable({}, options)
     case 'invalid_input': {
-      const detail = (payload.message ?? payload.error ?? '').trim()
-      if (detail && detail !== 'invalid_input' && !/^HTTP \d+$/.test(detail)) {
+      const detail = trustedDetail ? (payload.message ?? payload.error ?? '').trim() : ''
+      if (detail && detail !== 'invalid_input' && !/^HTTP[ _]\d+$/.test(detail)) {
         return m.backend_error_unknown({ message: detail }, options)
       }
       return m.admin_auth_invalid_input({}, options)
@@ -251,7 +268,9 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'credential_rules_unavailable':
       return m.credential_protection_catalog_failed({}, options)
     case 'credential_rule_unknown':
-      return m.credential_protection_rule_unknown({ rule_id: extractString(payload.params, 'rule_id') }, options)
+      return m.credential_protection_rule_unknown({}, options)
+    case 'custom_credential_rule_conflict':
+      return m.credential_custom_conflict({}, options)
     case 'credential_disabled_rules_unavailable':
       return m.credential_protection_rules_save_failed({}, options)
     case 'credential_test_failed':
@@ -263,7 +282,7 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'custom_credential_rule_unavailable':
       return m.credential_custom_error_unavailable({}, options)
     case 'WEB_PROVIDER_UNAVAILABLE': {
-      const detail = (payload.message ?? (raw.startsWith('{') ? '' : raw)).trim()
+      const detail = trustedDetail ? (payload.message ?? (raw.startsWith('{') ? '' : raw)).trim() : ''
       return detail && !/^HTTP \d+$/.test(detail)
         ? m.backend_error_web_provider_unavailable_reason({ reason: detail }, options)
         : m.backend_error_web_provider_unavailable({}, options)
@@ -287,7 +306,9 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'PROVIDER_MODEL_UNAVAILABLE':
       return m.backend_error_provider_model_unavailable({}, options)
     case 'PROVIDER_MODEL_INVALID_CHANGES': {
+      if (!trustedDetail) return m.observation_request_failed({}, options)
       const detail = extractString(payload.params, 'error')
+
       return m.backend_error_unknown({ message: detail || payload.message || raw }, options)
     }
     case 'PROVIDER_NAME_CONFLICT':
@@ -348,6 +369,17 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
         ? m.backend_error_worker_not_found({ worker_id }, options)
         : m.backend_error_worker_not_found_generic({}, options)
     }
+    case 'ROUTE_SPACE_MISMATCH':
+      return m.route_purpose_text_worker_only({}, options)
+    case 'worker_feature_unavailable':
+      return m.workers_text_unsupported({}, options)
+    case 'model_variant_unavailable':
+      return m.workers_text_select_one({}, options)
+    case 'model_engine_mismatch':
+    case 'model_import_mismatch':
+      return m.route_purpose_mismatch({}, options)
+    case 'component_preflight_failed':
+      return m.workers_comp_preflight_check_llama_fix({}, options)
     case 'worker_offline':
       return m.workers_error_offline({}, options)
     case 'worker_in_reconnect_grace':
@@ -356,6 +388,12 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.workers_error_not_active({}, options)
     case 'worker_revoked':
       return m.workers_error_revoked({}, options)
+    case 'worker_delete_disconnect_failed':
+      return m.workers_delete_disconnect_failed({}, options)
+    case 'worker_switch_not_ready':
+      return m.workers_quota_switch_not_ready({}, options)
+    case 'worker_switch_stale':
+      return m.workers_quota_switch_stale({}, options)
     case 'worker_quota_exceeded':
       return m.workers_error_quota_exceeded({}, options)
     case 'enrollment_token_not_found':
@@ -548,8 +586,13 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
       return m.backend_error_media_understanding_mode_unsupported({}, options)
     case 'MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE':
       return m.backend_error_media_understanding_config_unavailable({}, options)
+    case 'CONFIG_CONFLICT':
+      return m.market_error_version_conflict({}, options)
+    case 'OPERATION_COMMITTED':
+      return m.operation_committed({}, options)
     case 'platform_llm_not_configured':
       return m.platform_llm_error_not_configured({}, options)
+    case 'platform_llm_route_invalid':
     case 'platform_llm_route_unavailable':
       return m.platform_llm_error_route_unavailable({}, options)
     case 'platform_llm_input_invalid':
@@ -559,6 +602,45 @@ export function localizeBackendErrorMessage(error: unknown, locale: Locale = get
     case 'platform_error_not_found':
       return m.observation_platform_error_not_found({}, options)
     default:
-      return m.backend_error_unknown({ message: payload.message || raw }, options)
+      return null
   }
+}
+
+export function localizeBackendErrorMessage(error: unknown, locale: Locale = getLocale()): string {
+  return localizeKnownBackendError(error, locale) ?? m.observation_request_failed({}, { locale })
+}
+
+function isSafeInferenceStreamMessage(message: string): boolean {
+  const trimmed = message.trim()
+  if (!trimmed || /^HTTP[ _]\d+$/.test(trimmed)) return false
+  if (/^\s*</.test(trimmed) || /<(!doctype|html|head|body|script)\b/i.test(trimmed)) return false
+  if (/\n\s+at\s+/.test(trimmed)) return false
+  if (/(?:\b(?:authorization\s*:|bearer\s+\S+)|-----BEGIN [A-Z ]*PRIVATE KEY-----)/i.test(trimmed)) return false
+  return true
+}
+
+export function localizeConsoleStreamError(
+  error: { message?: string; code?: string; params?: Record<string, unknown>; source?: 'stream' } | null | undefined,
+  locale: Locale = getLocale(),
+): string {
+  if (!error) return m.console_chat_request_failed({}, { locale })
+  const known = localizeKnownBackendError(error, locale)
+  if (known) return known
+  if (error.source === 'stream' && typeof error.message === 'string' && isSafeInferenceStreamMessage(error.message)) {
+    return error.message.trim()
+  }
+  return m.observation_request_failed({}, { locale })
+}
+
+export function redactionError(error: unknown, locale: Locale = getLocale()): string {
+  const code = extractBackendErrorCode(error)
+  if (
+    code?.startsWith('credential_') ||
+    code?.startsWith('custom_credential_') ||
+    code === 'csrf_required' ||
+    code === 'origin_mismatch' ||
+    code === 'origin_required'
+  )
+    return localizeBackendErrorMessage({ code }, locale)
+  return m.console_chat_request_failed({}, { locale })
 }

@@ -72,6 +72,7 @@ pub fn create_router(gateway: Gateway) -> Router {
         )
         .route("/v1/models", get(handler::models_list))
         .route("/codex/models", get(handler::codex_models_list))
+        // 旧桌面扩展和 Nix 安装保留一个发版兼容窗；新插件统一读取 /v1/models。
         .route("/omp/models", get(handler::omp_models_list))
         .route("/antigravity/models", get(handler::antigravity_models_list))
         .with_state(gateway)

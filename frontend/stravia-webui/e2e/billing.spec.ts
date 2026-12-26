@@ -5,8 +5,86 @@ import { prepareApp } from './prepare-app'
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+    route.fulfill({
+      json: { data: { items: [{ id: 'default', name: 'Default project', is_default: true }], total: 1 } },
+    }),
   )
+})
+
+test('a stale quota GET cannot restore a removed limit', async ({ page }) => {
+  await page.clock.install()
+  let reads = 0
+  const delayed = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const delivered = Promise.withResolvers<void>()
+  await page.route('**/api/v1/user-quota/rpm', async (route) => {
+    const write = route.request().method() === 'PUT'
+    const old = !write && ++reads === 2
+    if (old) {
+      delayed.resolve()
+      await release.promise
+    }
+    await route.fulfill({ json: { data: { rpm_limit: write ? null : 27 } } })
+    if (old) delivered.resolve()
+  })
+  await page.goto('/settings?view=general')
+  const section = page.locator('#user-limits')
+  await expect(section).toContainText('27 RPM')
+  await page.clock.fastForward(20000)
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await delayed.promise
+  try {
+    await section.getByRole('button', { name: 'Remove personal RPM limit' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Remove limit' }).click()
+    await expect(section).toBeHidden()
+  } finally {
+    release.resolve()
+  }
+  await delivered.promise
+  await page.clock.runFor(100)
+  await expect(section).toBeHidden()
+})
+test('currency verification allows closing while a conflict read is pending', async ({ page }) => {
+  const pending = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let wrote = false
+  await page.route('**/api/v1/currency', async (route) => {
+    if (route.request().method() === 'PUT') {
+      wrote = true
+      return route.fulfill({ status: 409, json: { commit_state: 'none', message: 'private', code: 'HTTP_409' } })
+    }
+    if (wrote) {
+      pending.resolve()
+      await release.promise
+    }
+    await route.fulfill({
+      json: {
+        data: {
+          custom: { symbol: 'Y', usd_rate: wrote ? '9' : '7', first_rate: '7', configured_at: '2026-01-01T00:00:00Z' },
+        },
+      },
+    })
+  })
+  await page.goto('/settings?view=general')
+  await page.getByRole('button', { name: 'Edit Display currency' }).click()
+  const sheet = page.locator('[data-slot="sheet-content"]')
+  await sheet.getByLabel('1 USD equals').fill('8')
+  await sheet.getByRole('button', { name: 'Save currency' }).click()
+  await pending.promise
+  try {
+    await expect(sheet.getByRole('button', { name: 'Save currency' })).toBeDisabled()
+    await expect(sheet).not.toContainText('private')
+    await sheet.getByRole('button', { name: 'Cancel' }).click()
+    await page.getByRole('button', { name: 'Discard changes' }).click()
+    await expect(sheet).toBeHidden()
+    await expect(page.getByRole('button', { name: 'Edit Display currency' })).toBeHidden()
+  } finally {
+    release.resolve()
+  }
+  await expect(page.locator('#currency')).toContainText('1 USD = 9.00')
 })
 
 test('custom currency requires first-save confirmation and shows the frozen summary', async ({ page }) => {
@@ -49,7 +127,9 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
     name: 'Billing client',
     rpm_limit: null,
     spend_limit: '36' as string | null,
-    spend: { spent: '12.5', reset_at: null as string | null },
+    spend: { spent: '12.5', reset_at: null as string | null, next_reset_at: null },
+    spend_available: '23.5',
+    spend_reset_policy: null,
     is_enabled: true,
     project_id: 'default',
     transparent_injection_enabled: false,
@@ -67,18 +147,22 @@ test('API Key spend limit, spent amount, and reset use the display currency', as
     })
   })
   await page.route('**/api/v1/api-keys/key-billing/spend/reset', async (route) => {
-    apiKey = { ...apiKey, spend: { spent: '0', reset_at: '2026-10-28T09:00:00Z' } }
+    apiKey = {
+      ...apiKey,
+      spend: { spent: '0', reset_at: '2026-10-28T09:00:00Z', next_reset_at: null },
+      spend_available: apiKey.spend_limit ?? '0',
+    }
     await route.fulfill({ json: { data: apiKey.spend } })
   })
   await page.route('**/api/v1/api-keys/key-billing', async (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       savedInput = route.request().postDataJSON() as Record<string, unknown>
       apiKey = { ...apiKey, spend_limit: savedInput.spend_limit as string | null }
     }
     await route.fulfill({ json: { data: apiKey } })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: [apiKey] } })
+    await route.fulfill({ json: { data: { items: [apiKey], total: 1 } } })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })
@@ -121,7 +205,8 @@ test('API Key list shows the available balance in the display currency and Unlim
       key: 'sk-capped',
       name: 'Capped client',
       spend_limit: '36',
-      spend: { spent: '12.499', reset_at: null },
+      spend: { spent: '12.499', reset_at: null, next_reset_at: null },
+      spend_reset_policy: null,
       spend_available: '23.501',
     },
     {
@@ -130,7 +215,8 @@ test('API Key list shows the available balance in the display currency and Unlim
       key: 'sk-exhausted',
       name: 'Exhausted client',
       spend_limit: '10',
-      spend: { spent: '12', reset_at: null },
+      spend: { spent: '12', reset_at: null, next_reset_at: null },
+      spend_reset_policy: null,
       spend_available: '0',
     },
     {
@@ -139,7 +225,8 @@ test('API Key list shows the available balance in the display currency and Unlim
       key: 'sk-unlimited',
       name: 'Unlimited client',
       spend_limit: null,
-      spend: { spent: '3', reset_at: null },
+      spend: { spent: '3', reset_at: null, next_reset_at: null },
+      spend_reset_policy: null,
       spend_available: null,
     },
   ]
@@ -152,7 +239,7 @@ test('API Key list shows the available balance in the display currency and Unlim
     })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
-    await route.fulfill({ json: { data: apiKeys } })
+    await route.fulfill({ json: { data: { items: apiKeys, total: apiKeys.length } } })
   })
 
   await page.setViewportSize({ width: 1279, height: 900 })

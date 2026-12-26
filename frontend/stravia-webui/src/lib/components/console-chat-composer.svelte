@@ -7,7 +7,6 @@ import StopIcon from '@lucide/svelte/icons/square'
 import { getAbortSignal } from 'svelte'
 import { getConsoleChat } from '#lib/console-chat.svelte.js'
 import type { ConsoleImageAttachment } from '#lib/console-chat-types.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { createUuid } from '#lib/uuid.js'
 import * as m from '#lib/paraglide/messages.js'
 import ConsoleModelPicker from '#lib/components/console-model-picker.svelte'
@@ -47,19 +46,21 @@ const attachments = $derived.by(() => {
   void draftId
   return new AttachmentDraft()
 })
+class LocalAttachmentError extends Error {}
+
 function readImage(file: File, signal: AbortSignal): Promise<ConsoleImageAttachment> {
   if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type))
-    throw new Error(m.console_chat_image_attachment_invalid())
+    throw new LocalAttachmentError(m.console_chat_image_attachment_invalid())
   return new Promise((resolve, reject) => {
     const reader = new FileReader()
     const abort = () => reader.abort()
     signal.addEventListener('abort', abort, { once: true })
     reader.onloadend = () => signal.removeEventListener('abort', abort)
-    reader.onerror = () => reject(reader.error ?? new Error(m.console_chat_image_read_error()))
-    reader.onabort = () => reject(new Error(m.console_chat_image_read_error()))
+    reader.onerror = () => reject(new LocalAttachmentError(m.console_chat_image_read_error()))
+    reader.onabort = () => reject(new LocalAttachmentError(m.console_chat_image_read_error()))
     reader.onload = () => {
       if (typeof reader.result !== 'string') {
-        reject(new Error(m.console_chat_image_read_error()))
+        reject(new LocalAttachmentError(m.console_chat_image_read_error()))
         return
       }
       resolve({
@@ -82,7 +83,8 @@ async function addFiles(files: File[]) {
     const added = await Promise.all(files.map((file) => readImage(file, draft.signal)))
     if (!draft.signal.aborted) images = [...images, ...added]
   } catch (cause) {
-    if (!draft.signal.aborted) draft.error = localizeBackendErrorMessage(cause)
+    if (!draft.signal.aborted)
+      draft.error = cause instanceof LocalAttachmentError ? cause.message : m.console_chat_image_read_error()
   } finally {
     draft.reading = false
   }

@@ -13,7 +13,8 @@ import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions } from '#lib/admin-client.js'
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import { createObservationSession, type ObservationViewportHandle } from '#lib/observation-session.svelte.js'
 import type { ObservationFilters as AppliedFilters } from '#lib/observation-workspace.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -64,6 +65,7 @@ import * as Tabs from '#lib/components/ui/tabs/index.js'
 // all requests, including deep links without forest filters and later event pages.
 let { projectId: routeProject }: { projectId?: string } = $props()
 const projectId = untrack(() => routeProject)
+const capabilities = createQuery(() => ({ ...capabilitiesQueryOptions(), enabled: !projectId }))
 const queryClient = useQueryClient()
 let rangeOpen = $state(false)
 let draftStart = $state('')
@@ -681,6 +683,9 @@ async function refreshWindowAnchor(): Promise<void> {
 
 {#snippet filterActions()}
   <div class="filter-actions ms-auto flex flex-wrap items-center gap-2">
+    {#if !projectId}
+      <ExtensionSlot slot="request-history:actions" capabilities={capabilities.data?.capabilities ?? []} />
+    {/if}
     <Button bind:ref={filterTrigger} variant="outline" onclick={() => filters?.show()}>
       <SlidersHorizontalIcon data-icon="inline-start" />{m.observation_filters()}{#if filterCount}<span>
           · {filterCount}
@@ -887,7 +892,6 @@ async function refreshWindowAnchor(): Promise<void> {
 :global(html[data-background]:not([data-background='none']))
   .observation-workspace:not(.workspace-fullscreen, :fullscreen) {
   background: color-mix(in oklab, var(--background) 24%, transparent);
-  --xy-background-color: transparent;
   @supports (backdrop-filter: blur(12px)) {
     --observation-header-opacity: 78%;
     --observation-header-filter: blur(12px);

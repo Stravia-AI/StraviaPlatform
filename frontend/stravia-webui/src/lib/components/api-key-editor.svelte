@@ -1,4 +1,5 @@
 <script lang="ts">
+import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
 import DateTimePicker from '#lib/components/date-time-picker.svelte'
 import { localDateTime } from '#lib/local-date-time.js'
 import SpendFields from '#lib/components/spend-fields.svelte'
@@ -56,6 +57,7 @@ interface KeyForm {
 interface Props {
   open?: boolean
   apiKey?: ApiKey
+  stale?: boolean
   refreshedKey?: ApiKey
   project?: Project
   initialProjectId?: string
@@ -67,6 +69,7 @@ interface Props {
 let {
   open = $bindable(false),
   apiKey,
+  stale = false,
   refreshedKey,
   project,
   initialProjectId,
@@ -80,8 +83,8 @@ const projectsQuery = createQuery(() => ({ queryKey: ['projects'], queryFn: admi
 const projects = $derived(projectsQuery.data ?? [])
 const capabilitiesQuery = createQuery(() => capabilitiesQueryOptions())
 const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
-// Edits compare against the opened snapshot, never a later query refresh.
-const initial = untrack(() => apiKey)
+// 仅推进已确认写入的基线，后台刷新不能覆盖剩余草稿。
+let initial = $state.raw(untrack(() => apiKey))
 let createdSecret = $state<string>()
 let form = $state(keyForm())
 const live = $derived(refreshedKey ?? apiKey)
@@ -115,8 +118,8 @@ const spendLimitIssue = $derived(spend.issue)
 
 function keyForm(source: ApiKey | undefined = initial): KeyForm {
   return {
-    key: source?.key ?? '',
-    customKey: source != null,
+    key: '',
+    customKey: false,
     shared: source?.ownership === 'shared',
     name: source?.name ?? '',
     projectId: project?.id ?? source?.project_id ?? initialProjectId ?? DEFAULT_PROJECT_ID,
@@ -152,15 +155,18 @@ async function copySecret(secret: string, trigger: HTMLElement): Promise<void> {
 }
 
 async function resetSpent(): Promise<void> {
-  if (!apiKey || resettingSpend) return
+  if (stale || saving || !apiKey || resettingSpend) return
   resettingSpend = true
   try {
     counter = await admin.apiKeys.resetSpend(apiKey.id, project?.id)
     resetConfirmOpen = false
-    await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
-    toast.success(m.spend_reset_done())
+    if ((await refreshSnapshots(queryClient, [['api-keys']])) === 'stale') toast.warning(m.operation_refresh_failed())
+    else toast.success(m.spend_reset_done())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    if (!isCommitted(error)) return void toast.error(localizeBackendErrorMessage(error))
+    resetConfirmOpen = false
+    const result = await refreshSnapshots(queryClient, [['api-keys']])
+    toast.warning(result === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
   } finally {
     resettingSpend = false
   }
@@ -172,13 +178,13 @@ const spentLabel = $derived(
 const lastResetLabel = $derived(counter?.reset_at ? resetTime(counter.reset_at) : m.spend_never_reset())
 
 async function saveKey(moveConfirmed = false): Promise<void> {
-  if (saving) return
+  if (stale || resettingSpend || saving) return
   saveError = ''
   if (!form.name.trim()) {
     toast.error(m.api_key_editor_api_key_name_required())
     return
   }
-  if ((apiKey || form.customKey) && !form.key.trim()) {
+  if (form.customKey && !form.key.trim()) {
     toast.error(m.api_key_editor_api_key_required())
     return
   }
@@ -194,9 +200,12 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 
   saving = true
   let savedExisting = false
+  let partial = false
+  let committed = false
+  const refresh = () => refreshSnapshots(queryClient, [['api-keys'], ['projects'], ['project']])
   try {
     const input = {
-      key: apiKey || form.customKey ? form.key.trim() : undefined,
+      key: initial || form.customKey ? form.key.trim() || undefined : undefined,
       name: form.name.trim(),
       project_id: project?.id ?? form.projectId,
       rpm_limit: form.rpmLimit === '' || form.rpmLimit == null ? null : Number(form.rpmLimit),
@@ -207,10 +216,10 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     }
     if (initial) {
       const apiKey = initial
-      const changes: UpdateApiKey = { ...input, is_enabled: form.enabled }
+      const { key, project_id, ...settings } = input
+      const changes: UpdateApiKey = { ...settings, is_enabled: form.enabled }
       // Never replay an old binding or grant when editing unrelated fields.
-      if (!changingProject) delete changes.project_id
-      if (input.key === apiKey.key) delete changes.key
+      if (changingProject) delete changes.history_recall_enabled
       if (input.name === apiKey.name) delete changes.name
       if (input.rpm_limit === apiKey.rpm_limit) delete changes.rpm_limit
       if (form.enabled === apiKey.is_enabled) delete changes.is_enabled
@@ -219,26 +228,55 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       if (historyRecallEnabled === apiKey.history_recall_enabled) delete changes.history_recall_enabled
       if (form.expiresAt === localDateTime(apiKey.expires_at)) delete changes.expires_at
       else changes.expires_at = input.expires_at ?? null
-      await admin.apiKeys.update(apiKey.id, changes, project?.id)
+      if (Object.keys(changes).length) {
+        initial = await admin.apiKeys.update(apiKey.id, changes, project?.id)
+        partial = true
+      }
+      if (changingProject) {
+        initial = await admin.apiKeys.rebind(apiKey.id, project_id)
+        form.historyRecallEnabled = initial.history_recall_enabled
+        partial = true
+      }
       moveConfirmOpen = false
+      if (key) await admin.apiKeys.rotate(apiKey.id, key, project?.id)
+      form.key = ''
       baseline.reset()
       if (presentation === 'sheet') open = false
-      toast.success(m.api_key_editor_api_key_saved())
+      savedExisting = true
     } else {
       const created = await admin.apiKeys.create(form.shared ? { ...input, ownership: 'shared' } : input, project?.id)
       createdSecret = created.key
       baseline.reset()
-      toast.success(m.api_key_editor_api_key_created_copy_now_not_shown_again())
     }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-      queryClient.invalidateQueries({ queryKey: ['project'] }),
-    ])
-    savedExisting = apiKey != null
   } catch (error) {
-    saveError = localizeBackendErrorMessage(error)
+    if (isCommitted(error)) {
+      moveConfirmOpen = false
+      committed = true
+      form.key = ''
+      baseline.reset()
+      open = false
+      savedExisting = !!apiKey
+    } else {
+      saveError = localizeBackendErrorMessage(error)
+      if (partial) {
+        moveConfirmOpen = false
+        saveError = m.operation_partial() + ' ' + saveError
+        if ((await refresh()) === 'stale') toast.warning(m.operation_refresh_failed())
+      }
+      return
+    }
   } finally {
+    if (committed || savedExisting || createdSecret) {
+      const result = await refresh()
+      if (result === 'stale') toast.warning(m.operation_refresh_failed())
+      else if (committed) toast.warning(m.operation_committed())
+      else
+        toast.success(
+          savedExisting
+            ? m.api_key_editor_api_key_saved()
+            : m.api_key_editor_api_key_created_copy_now_not_shown_again(),
+        )
+    }
     saving = false
   }
   // 解除保存锁之后再离开：保存中守卫会拦截路由跳转；基线已重置，此时跳转不再算作丢弃草稿。
@@ -328,7 +366,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
                 showLabel={m.api_key_editor_show_api_key()}
                 hideLabel={m.api_key_editor_hide_api_key()}
                 autocomplete="off"
-                required>
+                required={!apiKey}>
                 {#snippet actions()}
                   <InputGroup.Button type="button" onclick={copyFormKey} disabled={!form.key}>
                     <CopyIcon data-icon="inline-start" />{m.common_copy()}
@@ -418,7 +456,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
                 variant="outline"
                 size="sm"
                 aria-describedby={titleId}
-                disabled={resettingSpend}
+                disabled={stale || resettingSpend}
                 onclick={() => (resetConfirmOpen = true)}>
                 {#if resettingSpend}<Spinner data-icon="inline-start" />{/if}{m.spend_reset()}
               </Button>
@@ -442,9 +480,9 @@ async function saveKey(moveConfirmed = false): Promise<void> {
 {/snippet}
 
 {#snippet saveFailure()}
-  {#if saveError}
+  {#if stale || saveError}
     <Alert.Root variant="destructive" role="alert">
-      <Alert.Description>{saveError}</Alert.Description>
+      <Alert.Description>{stale ? m.operation_snapshot_stale() : saveError}</Alert.Description>
     </Alert.Root>
   {/if}
 {/snippet}
@@ -466,7 +504,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       <EditorActions>
         <Button href={resolve('admin/api-keys')} variant="outline" disabled={saving}>{m.common_cancel()}</Button>
 
-        <Button type="submit" disabled={saving || !!spendLimitIssue}>
+        <Button type="submit" disabled={stale || resettingSpend || saving || !!spendLimitIssue}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
         </Button>
       </EditorActions>
@@ -481,7 +519,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       <Sheet.Footer>
         <Button type="button" variant="outline" disabled={saving} onclick={() => guard.request(() => setOpen(false))}>
           {m.common_cancel()}
-        </Button><Button type="submit" disabled={saving || !!spendLimitIssue}>
+        </Button><Button type="submit" disabled={stale || resettingSpend || saving || !!spendLimitIssue}>
           {#if saving}<Spinner data-icon="inline-start" />{/if}{m.api_key_editor_save_api_key()}
         </Button>
       </Sheet.Footer>
@@ -561,7 +599,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     {@render saveFailure()}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action onclick={() => void saveKey(true)}>
+      <AlertDialog.Action disabled={stale} onclick={() => void saveKey(true)}>
         {m.api_key_editor_move()}
       </AlertDialog.Action>
     </AlertDialog.Footer>
@@ -578,7 +616,7 @@ async function saveKey(moveConfirmed = false): Promise<void> {
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel onclick={() => (resetConfirmOpen = false)}>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action disabled={resettingSpend} onclick={() => void resetSpent()}>
+      <AlertDialog.Action disabled={stale || resettingSpend} onclick={() => void resetSpent()}>
         {m.spend_reset()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

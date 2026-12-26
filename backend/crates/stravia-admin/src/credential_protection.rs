@@ -4,7 +4,7 @@ use super::{
     CredentialDiscoveryPage, CredentialDiscoveryQuery, CredentialDiscoveryReuseQuery,
     CredentialDiscoveryReuses, CredentialVisibility,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use stravia_core::interaction_observation::CredentialDiscoveryBody;
 use stravia_credential_protection::policy::{self, DISABLED_RULES_KEY};
 use stravia_credential_protection::{
@@ -72,6 +72,18 @@ impl AdminService {
         self.gw.observation.credential_discoveries(query).await
     }
 
+    /// 对象授权和实际读取共用同一套规范数字格式，拒绝同一存储键的别名。
+    pub fn validate_discovery_reference(
+        id: &str,
+        index: Option<&str>,
+    ) -> Result<(), CredentialDiscoveryError> {
+        parse_discovery_id(id)?;
+        if let Some(index) = index {
+            parse_hit_index(index)?;
+        }
+        Ok(())
+    }
+
     /// 读取命中字段的正文与匹配；正文只存在于响应，不写入日志。
     /// 默认把匹配区间替换为定长占位符并重算位置，只有 `Revealed` 返回明文与原始偏移。
     pub async fn credential_protection_discovery_hit(
@@ -93,6 +105,16 @@ impl AdminService {
             .get(hit_index)
             .cloned()
             .ok_or(CredentialDiscoveryError::NotFound)?;
+        if visibility == CredentialVisibility::Metadata {
+            return Ok(CredentialDiscoveryHitDetail::Unavailable {
+                field: CredentialDiscoveryField {
+                    source_type: hit.source_type,
+                    tool_id: hit.tool_id,
+                    tool_name: None,
+                },
+                reason: "restricted".into(),
+            });
+        }
         let context = self
             .gw
             .observation
@@ -119,29 +141,78 @@ impl AdminService {
             CredentialDiscoveryBody::Retained(value) => value,
         };
         let text = discovery_text(&value);
-        let secret = match record
+        let unavailable = || CredentialDiscoveryHitDetail::Unavailable {
+            field: field.clone(),
+            reason: "missing".into(),
+        };
+        let Some(coverage) = self
+            .gw
+            .observation
+            .credential_field_coverage(&record, &hit)
+            .await?
+        else {
+            return Ok(unavailable());
+        };
+        let disabled = self.disabled_credential_rules().await?;
+        let mut versions: HashMap<&str, i64> = HashMap::new();
+        let mut expected: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut secrets = HashMap::new();
+        for (marker, rule, at) in &coverage {
+            if disabled.contains(rule) {
+                return Ok(unavailable());
+            }
+            if rule.starts_with(stravia_credential_protection::CUSTOM_RULE_ID_PREFIX) {
+                versions
+                    .entry(rule)
+                    .and_modify(|v| *v = (*v).min(*at))
+                    .or_insert(*at);
+            }
+            let value = match secrets.entry(marker.as_str()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(value) = self.gw.redaction.mappings.plaintext(marker).await? else {
+                        return Ok(unavailable());
+                    };
+                    e.insert(value)
+                }
+            };
+            expected
+                .entry(rule.clone())
+                .or_default()
+                .insert(value.clone());
+        }
+        let Some(secret) = record
             .discovery
             .marker
             .as_deref()
-            .filter(|marker| !marker.is_empty())
-        {
-            Some(marker) => self.gw.redaction.mappings.plaintext(marker).await?,
-            None => None,
+            .and_then(|marker| secrets.get(marker))
+        else {
+            return Ok(unavailable());
         };
-        let hit_basis = if secret.is_some() { "secret" } else { "rule" };
-        let mut matches = self
+        let matches = self
             .gw
             .redaction
-            .locate_text(text.clone(), secret.as_deref())
+            .locate_text(text.clone(), Some(secret))
             .await?;
-        if secret.is_none() {
-            for found in &mut matches {
-                found.hit = found.rule_id == hit.rule_id;
-            }
+        if !matches.iter().any(|m| m.hit && m.rule_id == hit.rule_id)
+            || !super::credential_masking::covers_field(
+                &text,
+                &matches,
+                &mut expected,
+                secrets.values(),
+            )
+            || !self
+                .gw
+                .redaction
+                .custom_rules
+                .unchanged_enabled(&versions)
+                .await?
+        {
+            return Ok(unavailable());
         }
         let (text, matches, masked) = match visibility {
             CredentialVisibility::Revealed => (text, matches, false),
-            CredentialVisibility::Masked => {
+            CredentialVisibility::Masked | CredentialVisibility::Metadata => {
                 let (masked_text, masked_matches) = mask_matches(&text, matches);
                 (masked_text, masked_matches, true)
             }
@@ -149,7 +220,7 @@ impl AdminService {
         Ok(CredentialDiscoveryHitDetail::Available {
             field,
             text,
-            hit_basis: hit_basis.into(),
+            hit_basis: "secret".into(),
             masked,
             matches,
         })
@@ -181,6 +252,10 @@ impl AdminService {
             .await
     }
 
+    pub async fn credential_custom_rule_ids(&self) -> Result<Vec<String>, CustomRuleError> {
+        self.gw.redaction.custom_rules.global_ids().await
+    }
+
     pub async fn credential_custom_rules(&self) -> Result<Vec<CustomRule>, CustomRuleError> {
         self.gw.redaction.custom_rules.list().await
     }
@@ -201,6 +276,22 @@ impl AdminService {
         self.gw.redaction.custom_rules.update(id, input).await
     }
 
+    /// 省略定义只更新元数据；保留定义由同一条 UPDATE 完成，避免读改写竞争。
+    pub async fn edit_credential_custom_rule(
+        &self,
+        id: &str,
+        name: String,
+        description: String,
+        enabled: bool,
+        spec: Option<stravia_credential_protection::CustomRuleSpec>,
+    ) -> Result<CustomRule, CustomRuleError> {
+        self.gw
+            .redaction
+            .custom_rules
+            .edit(id, name, description, enabled, spec)
+            .await
+    }
+
     /// 删除规则不清除已生成的映射：占位符仍可还原直到映射过期。
     /// 但只由该规则检出的映射不再参与出站替换，与停用规则一致。
     pub async fn delete_credential_custom_rule(&self, id: &str) -> Result<(), CustomRuleError> {
@@ -208,16 +299,17 @@ impl AdminService {
     }
 }
 
+fn canonical_number(value: &str) -> bool {
+    !value.is_empty()
+        && (value.len() == 1 || !value.starts_with('0'))
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn parse_discovery_id(id: &str) -> Result<(i64, usize), CredentialDiscoveryError> {
     let (sequence, index) = id
         .split_once('.')
         .ok_or(CredentialDiscoveryError::InvalidReference)?;
-    if id.len() > 64
-        || sequence.is_empty()
-        || index.is_empty()
-        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
-        || !index.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    if id.len() > 64 || !canonical_number(sequence) || !canonical_number(index) {
         return Err(CredentialDiscoveryError::InvalidReference);
     }
     Ok((
@@ -231,7 +323,7 @@ fn parse_discovery_id(id: &str) -> Result<(i64, usize), CredentialDiscoveryError
 }
 
 fn parse_hit_index(index: &str) -> Result<usize, CredentialDiscoveryError> {
-    if index.is_empty() || index.len() > 20 || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+    if index.len() > 20 || !canonical_number(index) {
         return Err(CredentialDiscoveryError::InvalidReference);
     }
     index
@@ -274,7 +366,7 @@ mod discovery_hit_tests {
     use stravia_core::interaction_observation::CredentialDiscoveryHitDetail;
 
     #[tokio::test]
-    async fn credential_hit_detail_prefers_mapping_secret_then_falls_back_to_rule() {
+    async fn credential_hit_detail_requires_original_mapping_even_when_rule_still_matches() {
         let secret = "ghp_9Er8nQ3wM0tY5bS7uL4oG6xI2kC1dZaVfJpH";
         let directory = tempfile::tempdir().unwrap();
         let gateway = Gateway::new(GatewayConfig {
@@ -350,8 +442,21 @@ mod discovery_hit_tests {
             .execute(&mut *connection)
             .await
             .unwrap();
+        sqlx::query("UPDATE inference_run_observations SET finished_at=? WHERE id='hit-run'")
+            .bind(now)
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,attrs) VALUES (3,?1,'hit-interaction','hit-run','run_finished',NULL),(4,?1,'hit-interaction','hit-run','credential_publication_finished',?2)")
+            .bind(now).bind(attrs(serde_json::json!({"credential_events":1}))).execute(&mut *connection).await.unwrap();
         connection.commit().await.unwrap();
 
+        let meta = gateway
+            .admin()
+            .credential_protection_discovery_hit("2.0", "0", CredentialVisibility::Metadata)
+            .await
+            .unwrap();
+        assert!(serde_json::to_value(meta).unwrap().get("text").is_none());
         let detail = gateway
             .admin()
             .credential_protection_discovery_hit("2.0", "0", CredentialVisibility::Revealed)
@@ -409,6 +514,31 @@ mod discovery_hit_tests {
         }
 
         let mut connection = pool.begin_write().await.unwrap();
+        sqlx::query(
+            "UPDATE interaction_observations SET observation_gap=1 WHERE id='hit-interaction'",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
+        connection.commit().await.unwrap();
+        for visibility in [CredentialVisibility::Masked, CredentialVisibility::Revealed] {
+            let detail = gateway
+                .admin()
+                .credential_protection_discovery_hit("2.0", "0", visibility)
+                .await
+                .unwrap();
+            assert!(matches!(
+                detail,
+                CredentialDiscoveryHitDetail::Unavailable { .. }
+            ));
+        }
+        let mut connection = pool.begin_write().await.unwrap();
+        sqlx::query(
+            "UPDATE interaction_observations SET observation_gap=0 WHERE id='hit-interaction'",
+        )
+        .execute(&mut *connection)
+        .await
+        .unwrap();
         sqlx::query("DELETE FROM reversible_redaction_mappings WHERE reference='m-secret'")
             .execute(&mut *connection)
             .await
@@ -419,18 +549,9 @@ mod discovery_hit_tests {
             .credential_protection_discovery_hit("2.0", "0", CredentialVisibility::Revealed)
             .await
             .unwrap();
-        match detail {
-            CredentialDiscoveryHitDetail::Available {
-                hit_basis, matches, ..
-            } => {
-                assert_eq!(hit_basis, "rule");
-                assert!(
-                    matches
-                        .iter()
-                        .any(|item| item.hit && item.rule_id == "github-pat")
-                );
-            }
-            CredentialDiscoveryHitDetail::Unavailable { .. } => panic!("body should be retained"),
-        }
+        assert!(matches!(
+            detail,
+            CredentialDiscoveryHitDetail::Unavailable { .. }
+        ));
     }
 }

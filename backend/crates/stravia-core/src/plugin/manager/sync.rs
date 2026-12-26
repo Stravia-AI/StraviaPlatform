@@ -255,7 +255,7 @@ impl VendorPlugins {
                     },
                 );
             }
-            Err(error) => {
+            Err(_) => {
                 let source_id = record
                     .origin
                     .as_deref()
@@ -269,7 +269,7 @@ impl VendorPlugins {
                         failed_at: Instant::now(),
                     },
                 );
-                tracing::warn!(vendor_id = %record.vendor_id, revision = record.revision, %error,
+                tracing::warn!(vendor_id = %record.vendor_id, revision = record.revision,
                     "committed vendor plugin is unavailable on this instance");
             }
         }
@@ -288,23 +288,23 @@ impl VendorPlugins {
             return AdmittedPlugin::new(bundle.loaded.clone(), &self.shapes);
         }
         let bytes = match &self.artifacts {
-            Some(artifacts) => {
-                match artifacts.read(&record.digest).await {
-                    Ok(bytes) => bytes,
-                    Err(error) if record.source == PluginSource::Marketplace.as_str() => {
-                        tracing::debug!(vendor_id = %record.vendor_id, %error, "recovering exact installed market artifact");
-                        let gw = gw.ok_or_else(|| {
-                            anyhow::anyhow!("fallback market packages are not supported")
-                        })?;
-                        let bytes = gw.marketplace.recover_component(gw, record).await.map_err(
-                            |error| anyhow::anyhow!("installed plugin recovery failed: {error:?}"),
-                        )?;
-                        artifacts.store(&record.digest, bytes.clone()).await?;
-                        bytes
-                    }
-                    Err(error) => return Err(error),
+            Some(artifacts) => match artifacts.read(&record.digest).await {
+                Ok(bytes) => bytes,
+                Err(_) if record.source == PluginSource::Marketplace.as_str() => {
+                    tracing::debug!(vendor_id = %record.vendor_id, "recovering exact installed market artifact");
+                    let gw = gw.ok_or_else(|| {
+                        anyhow::anyhow!("fallback market packages are not supported")
+                    })?;
+                    let bytes = gw
+                        .marketplace
+                        .recover_component(gw, record)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("installed plugin recovery failed"))?;
+                    artifacts.store(&record.digest, bytes.clone()).await?;
+                    bytes
                 }
-            }
+                Err(error) => return Err(error),
+            },
             None => record.component.clone(),
         };
         anyhow::ensure!(

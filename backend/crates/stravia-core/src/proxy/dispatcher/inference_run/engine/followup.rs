@@ -4,6 +4,7 @@ pub(super) enum FollowupModelTurn {
     Turn(Box<crate::agent::ModelTurn>),
     HookResponse(Box<HookResponsePlan>),
     StreamError(stravia_runtime_contract::protocol::ir::AiError),
+    ModelTurnFailed(stravia_runtime_contract::model_turn::ModelTurnError),
 }
 
 /// Delivery plan for a Hook-produced response: prepared through
@@ -181,9 +182,7 @@ pub(super) async fn acquire_followup_model_turn(
         history_boundary_gap,
         generation.compaction_source_generation_id.clone(),
     );
-    let hook_outcome = inference_run
-        .on_request_with_provenance(std::sync::Arc::make_mut(request))
-        .await;
+    let hook_outcome = inference_run.on_request_arc_with_provenance(request).await;
     let hook_outcome = hook_outcome.map(|outcome| {
         lineage.after_hook(request, &outcome, &mut generation.marker_projection);
         outcome.control
@@ -239,7 +238,7 @@ pub(super) async fn acquire_followup_model_turn(
         ));
     }
     enter_phase(phase, Phase::Selecting).map_err(|response| buffered_response(*response))?;
-    let turn = acquire_turn(AcquireTurnInput {
+    let turn = match acquire_turn_raw(AcquireTurnInput {
         executor,
         headers,
         request,
@@ -249,7 +248,24 @@ pub(super) async fn acquire_followup_model_turn(
         lineage,
         run: inference_run,
     })
-    .await?;
+    .await
+    {
+        Ok(turn) => turn,
+        Err(error) => {
+            if request_context
+                .extensions
+                .get::<Arc<InferenceAdmission>>()
+                .and_then(|admission| admission.rejection())
+                .is_some()
+            {
+                return Err(buffered_response(model_turn_execute_failure(
+                    request_context,
+                    error,
+                )));
+            }
+            return Ok(FollowupModelTurn::ModelTurnFailed(error));
+        }
+    };
     inference_run.set_route(turn.route.clone());
     enter_phase(phase, Phase::Calling).map_err(|response| buffered_response(*response))?;
     Ok(FollowupModelTurn::Turn(Box::new(turn)))

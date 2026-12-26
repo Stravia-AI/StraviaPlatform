@@ -5,10 +5,11 @@ import { useQueryClient } from '@tanstack/svelte-query'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, workerSlotPending, verifyWorkerFailure } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { CreateWorkerResponse, WorkerDetailView, WorkerQuotaWarning } from '#lib/types/worker.js'
 import WorkerEnrollmentCommand from './worker-enrollment-command.svelte'
+import WorkerSwitchVerification from './worker-switch-verification.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -66,7 +67,7 @@ function parseTags(raw: string): string[] {
 
 async function handleSubmit(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (submitting) return
+  if (submitting || workerSlotPending(queryClient)) return
   const trimmedName = name.trim()
   if (!trimmedName) {
     errorMessage = m.workers_create_name_required()
@@ -87,6 +88,7 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
     toast.success(m.workers_create_success({ name: response.worker.name }))
     onCreated?.(response)
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error)
     errorMessage = localizeBackendErrorMessage(error)
   } finally {
     submitting = false
@@ -105,12 +107,14 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
       {/if}
     </Dialog.Header>
 
+    <WorkerSwitchVerification />
     {#if created}
       {@const createdWorker = created.worker}
+
       <div class="min-w-0 py-1">
         <WorkerEnrollmentCommand
           token={created.enrollment_token}
-          quotaWarning={quotaWarningCleared ? null : created.quota_warning}
+          quotaWarning={quotaWarningCleared || workerSlotPending(queryClient) ? null : created.quota_warning}
           {quotaSwitchActionLabel}
           onRequestQuotaSwitch={onRequestQuotaSwitch
             ? (warning: WorkerQuotaWarning) => onRequestQuotaSwitch(warning, createdWorker)
@@ -168,7 +172,7 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
           <Button type="button" variant="outline" disabled={submitting} onclick={() => handleOpenChange(false)}>
             {m.common_cancel()}
           </Button>
-          <Button type="submit" disabled={submitting}>
+          <Button type="submit" disabled={submitting || workerSlotPending(queryClient)}>
             {#if submitting}<Spinner data-icon="inline-start" />{/if}
             {m.workers_create_submit()}
           </Button>

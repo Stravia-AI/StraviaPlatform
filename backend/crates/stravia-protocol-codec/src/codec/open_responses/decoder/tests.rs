@@ -871,8 +871,6 @@ fn input_image_detail_original_is_accepted_and_preserved() {
 
 #[test]
 fn paired_custom_tool_call_and_output_decode_with_custom_marker() {
-    use crate::codec::namespace_tools::is_custom_tool_item;
-
     let patch = "*** Begin Patch\n*** Update File: lib.rs\n@@\n-old\n+new\n*** End Patch";
     let req = ResponsesDecoder
         .decode_request(serde_json::json!({
@@ -894,7 +892,7 @@ fn paired_custom_tool_call_and_output_decode_with_custom_marker() {
         .expect("paired custom_tool_call and custom_tool_call_output should decode");
 
     assert_eq!(req.items.len(), 2);
-    assert!(is_custom_tool_item(&req.items[0]));
+    assert!(req.items[0].is_custom_tool_item());
     let call = req.items[0]
         .function_call_ref()
         .expect("custom_tool_call decoded as function_call item");
@@ -902,7 +900,7 @@ fn paired_custom_tool_call_and_output_decode_with_custom_marker() {
     assert_eq!(call.name, "apply_patch");
     assert_eq!(call.arguments, patch);
 
-    assert!(is_custom_tool_item(&req.items[1]));
+    assert!(req.items[1].is_custom_tool_item());
     assert_eq!(req.items[1].role, Role::Tool);
     assert_eq!(req.items[1].tool_call_id.as_deref(), Some("call_patch_42"));
     assert_eq!(req.items[1].content.to_text(), "Success. Updated 1 file.");

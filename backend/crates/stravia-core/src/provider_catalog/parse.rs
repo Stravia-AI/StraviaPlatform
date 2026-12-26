@@ -177,8 +177,12 @@ pub(super) fn parse_scope(
                 format!("Provider Catalog Entry {provider_id}/{id} canonical_id")
             })?;
         }
-        let metadata = ProviderModelMetadata::from_source_value(&id, metadata.clone())
-            .with_context(|| format!("invalid Provider Catalog Entry {provider_id}/{id}"))?;
+        let metadata = ProviderModelMetadata::from_scoped_source_value(
+            Some(provider_id),
+            &id,
+            metadata.clone(),
+        )
+        .with_context(|| format!("invalid Provider Catalog Entry {provider_id}/{id}"))?;
         models.push(CatalogModelSource {
             provider_id: provider_id.to_string(),
             metadata: metadata.to_value()?,
@@ -232,6 +236,11 @@ pub(super) fn parse_catalog_model(
             output_modalities,
         }),
         limits: Some(CatalogLimits {
+            output: limit
+                .and_then(|item| item.get("output"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|v| *v > 0),
             context: optional_u64(limit.and_then(|item| item.get("context")))?
                 .filter(|context| *context > 0),
         }),
@@ -241,7 +250,7 @@ pub(super) fn parse_catalog_model(
             cache_read: optional_decimal(cost.and_then(|item| item.get("cache_read")))?,
             cache_write: optional_decimal(cost.and_then(|item| item.get("cache_write")))?,
         }),
-        reasoning_efforts: source_reasoning_efforts(object)?,
+        reasoning_efforts: scoped_reasoning_efforts(Some(provider_id), object)?,
     })
 }
 
@@ -386,21 +395,20 @@ pub(super) fn string_array(value: Option<&Value>) -> anyhow::Result<Vec<String>>
 pub fn source_reasoning_efforts(
     object: &Map<String, Value>,
 ) -> anyhow::Result<Option<Vec<String>>> {
+    scoped_reasoning_efforts(None, object)
+}
+
+pub(crate) fn scoped_reasoning_efforts(
+    catalog_provider: Option<&str>,
+    object: &Map<String, Value>,
+) -> anyhow::Result<Option<Vec<String>>> {
     let explicit = object
         .get("reasoning_efforts")
         .filter(|value| !value.is_null());
-    let legacy_options = object.get("reasoning_options");
-    let legacy_effort = legacy_options.and_then(|options| match options {
-        Value::Array(options) => options
-            .iter()
-            .find(|option| option.get("type").and_then(Value::as_str) == Some("effort")),
-        Value::Object(_) if options.get("type").and_then(Value::as_str) == Some("effort") => {
-            Some(options)
-        }
-        _ => None,
-    });
-    let legacy = legacy_effort.and_then(|option| option.get("values"));
-    let Some(value) = explicit.or(legacy) else {
+    let Some(value) = explicit
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| stravia_vendor_sdk::guest::legacy_reasoning_efforts(catalog_provider, object))
+    else {
         return Ok(None);
     };
     let values = value

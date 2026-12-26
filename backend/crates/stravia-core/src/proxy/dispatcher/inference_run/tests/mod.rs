@@ -2329,6 +2329,7 @@ async fn mixed_tool_continuation_replays_impl() {
             id: "client-call".into(),
             name: "client_tool".into(),
             arguments: r#"{"query":"one"}"#.into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -4241,6 +4242,8 @@ mod admission;
 mod anthropic_web_search;
 #[cfg(test)]
 mod auth_hook;
+#[cfg(test)]
+mod composition;
 #[cfg(test)]
 mod continuation;
 #[cfg(test)]

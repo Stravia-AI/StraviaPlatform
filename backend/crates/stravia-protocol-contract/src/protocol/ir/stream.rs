@@ -1,7 +1,7 @@
 //! Stream deltas for `AiResponse`.
 
 use crate::protocol::ir::error::AiError;
-use crate::protocol::ir::request::ToolCall;
+use crate::protocol::ir::request::{ToolArgumentsFormat, ToolCall};
 use crate::protocol::ir::usage::Usage;
 use serde::{Deserialize, Serialize};
 
@@ -64,14 +64,14 @@ pub enum StreamDelta {
     ThinkingSignature(String),
     /// Namespace of an upcoming or active tool call (`function_call.namespace`).
     ToolCallNamespace { index: usize, namespace: String },
-    /// Marks an upcoming or active tool call as an Open Responses `custom_tool_call`
-    /// whose incremental payload is raw freeform `input` text rather than JSON `arguments`.
-    ToolCallCustom { index: usize },
     /// A tool call is starting.
     ToolCallStart {
         index: usize,
         id: String,
         name: String,
+        /// Format of the tool call's incremental/complete arguments payload.
+        #[serde(default, skip_serializing_if = "ToolArgumentsFormat::is_json")]
+        format: ToolArgumentsFormat,
     },
     /// Incremental tool call argument JSON fragment.
     ToolCallDelta { index: usize, arguments: String },
@@ -157,7 +157,6 @@ impl StreamDelta {
             Self::ReasoningSummaryDelta { .. } => "reasoning_summary_delta",
             Self::ThinkingSignature(_) => "thinking_signature",
             Self::ToolCallNamespace { .. } => "tool_call_namespace",
-            Self::ToolCallCustom { .. } => "tool_call_custom",
             Self::ToolCallStart { .. } => "tool_call_start",
             Self::ToolCallDelta { .. } => "tool_call_delta",
             Self::ToolCallComplete { .. } => "tool_call_complete",
@@ -191,11 +190,17 @@ mod tests {
                 index: 0,
                 namespace: "multi_agent_v1".into(),
             },
-            StreamDelta::ToolCallCustom { index: 0 },
             StreamDelta::ToolCallStart {
                 index: 0,
                 id: "c".into(),
                 name: "f".into(),
+                format: ToolArgumentsFormat::Json,
+            },
+            StreamDelta::ToolCallStart {
+                index: 1,
+                id: "c2".into(),
+                name: "exec".into(),
+                format: ToolArgumentsFormat::PlainText,
             },
             StreamDelta::ToolCallDelta {
                 index: 0,

@@ -501,11 +501,11 @@ fn decode_content(
                     .unwrap_or_else(|| {
                         next_synthetic_tool_call_id(generated_tool_id_seq, supplied_tool_ids)
                     });
-                tool_calls.push(ToolCall {
-                    id: (id.clone()).into(),
-                    name: function_call.name.clone(),
-                    arguments: function_call.args.to_string(),
-                });
+                tool_calls.push(ToolCall::json(
+                    id.clone(),
+                    function_call.name.clone(),
+                    function_call.args.to_string(),
+                ));
                 blocks.push(ContentBlock::ToolUse {
                     id: id.into(),
                     name: function_call.name,
@@ -523,13 +523,19 @@ fn decode_content(
                 }
                 let tool_use_id = function_response.id.unwrap_or(function_response.name);
                 let mut result = Vec::with_capacity(1 + function_response.parts.len());
+                // FunctionResponse.response 使用原生 error 字段表达失败，不能根据正文猜测。
+                let is_error = function_response
+                    .response
+                    .get("error")
+                    .is_some_and(|error| !error.is_null())
+                    .then_some(true);
                 result.push(ContentBlock::ToolResult {
                     tool_use_id: tool_use_id.clone().into(),
                     content: function_response.response,
                     content_kind: Some(
                         stravia_runtime_contract::protocol::ir::ToolResultContentKind::Json,
                     ),
-                    is_error: None,
+                    is_error,
                     cache_control: None,
                 });
                 result.extend(

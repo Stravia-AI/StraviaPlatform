@@ -104,10 +104,7 @@ impl RouteModule<'_> {
             }
             let model = target.model.clone();
             let provider_model = self
-                .gw
-                .storage
-                .provider_models()
-                .find(target.provider_id.trim(), model.trim())
+                .target_model(target.provider_id.trim(), model.trim())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
             let provider = self.get_provider(target.provider_id.trim()).await?;
@@ -354,10 +351,7 @@ impl RouteModule<'_> {
             let model = target.model.as_str();
             let provider = self.get_provider(target.provider_id.trim()).await?;
             let provider_model = self
-                .gw
-                .storage
-                .provider_models()
-                .find(target.provider_id.trim(), model.trim())
+                .target_model(target.provider_id.trim(), model.trim())
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
             ensure_thinking_map_representable(

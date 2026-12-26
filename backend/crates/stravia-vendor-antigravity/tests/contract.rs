@@ -2952,7 +2952,7 @@ async fn oauth_and_inference_enforce_native_wire_at_real_http_boundary() {
         assert_eq!(body["model"], "account-model");
         assert_eq!(
             body["request"]["generationConfig"]["maxOutputTokens"],
-            65536
+            64000
         );
         let request_id = body["requestId"].as_str().unwrap();
         let labels = &body["request"]["labels"];
@@ -3786,11 +3786,13 @@ async fn multiturn_assistant_contents_and_thought_signatures_match_official_cli(
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: r#"{"key":"A"}"#.into(),
+                format: Default::default(),
             }),
             AiItem::function_call(ToolCall {
                 id: "call_2".into(),
                 name: "lookup".into(),
                 arguments: r#"{"key":"B"}"#.into(),
+                format: Default::default(),
             }),
             AiItem {
                 role: Role::Tool,
@@ -4621,11 +4623,13 @@ async fn cli_1_5_21_alignment_covers_thinking_roles_keys_cross_model_and_account
                         id: "call_ok".into(),
                         name: "lookup".into(),
                         arguments: r#"{"path":"a.rs"}"#.into(),
+                        format: Default::default(),
                     },
                     ToolCall {
                         id: "call_err".into(),
                         name: "lookup".into(),
                         arguments: r#"{"path":"missing.rs"}"#.into(),
+                        format: Default::default(),
                     },
                 ]),
                 tool_call_id: None,
@@ -5935,6 +5939,7 @@ async fn claude_multi_thought_with_narration_collapses_to_single_signed_thinking
                 id: "toolu_1".into(),
                 name: "exec_command".into(),
                 arguments: r#"{"cmd":"ls"}"#.into(),
+                format: Default::default(),
             }),
             AiItem {
                 role: Role::Tool,
@@ -6269,6 +6274,7 @@ async fn aicode_classifies_protected_reasoning_rejection_and_hidden_summary_inje
                 id: "0_tool_unsigned".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"x.rs"}"#.into(),
+                format: Default::default(),
             }),
             AiItem {
                 role: Role::Tool,

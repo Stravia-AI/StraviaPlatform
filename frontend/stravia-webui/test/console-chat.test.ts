@@ -137,6 +137,7 @@ function key(id = 'key-a', overrides: Partial<ConsoleApiKey> = {}): ConsoleApiKe
     project_id: 'default',
     ownership: 'personal',
     owner_user_id: 'chat-owner',
+    key_preview: '••••••••',
     is_enabled: true,
     expires_at: null,
     rpm_limit: null,
@@ -407,6 +408,20 @@ describe('selection and onboarding', () => {
 })
 
 describe('request and presentation', () => {
+  test.each([
+    [96_000, 200_000, 96_000],
+    [393_216, 272_000, 272_000],
+    [262_144, 262_000, 262_000],
+    [null, 8192, 8192],
+    [0, 128_000, 64_000],
+    [null, null, 64_000],
+  ] as const)('output %s with window %s resolves to %s', async (output, context, expected) => {
+    const h = harness({ models: [model('route-a', { max_output_tokens: output, context_window: context })] })
+    await h.controller.start()
+    await h.controller.send('Question')
+    await h.controller.regenerate()
+    expect(h.requests.map(({ request }) => request.max_output_tokens)).toEqual([expected, expected])
+  })
   test('original image inputs survive refresh, full replay and regeneration under the same Key', async () => {
     const images = [
       { id: 'png', name: 'screen.png', mediaType: 'image/png' as const, dataUrl: 'data:image/png;base64,aGVsbG8=' },
@@ -523,6 +538,7 @@ describe('request and presentation', () => {
       await h.controller.send('hello')
       expect(h.requests[0].request).toEqual({
         model: 'model-a',
+        max_output_tokens: 64_000,
         stream: true,
         input: [{ role: 'user', content: 'hello' }],
         reasoning,
@@ -1536,6 +1552,7 @@ describe('failures, authorization and local history', () => {
     await retry.controller.regenerate()
     expect(retry.requests[1].request).toEqual({
       model: 'model-b',
+      max_output_tokens: 64_000,
       stream: true,
       input: [{ role: 'user', content: 'question' }],
       reasoning: { summary: 'auto', effort: 'low' },

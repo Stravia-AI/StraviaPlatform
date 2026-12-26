@@ -15,7 +15,16 @@ function piLiteralConfigValue(value) {
   return value.replace(/\$/g, () => '$$').replace(/^!/, () => '$!');
 }
 
+function piThinkingLevelMap({ reasoning, thinkingLevels }) {
+  if (!reasoning || !Array.isArray(thinkingLevels) || !thinkingLevels.some(level => level !== 'off')) return;
+  // Pi hides null levels; xhigh and max require explicit opt-in. Responses sends off as none.
+  return Object.fromEntries(STRAVIA_THINKING_LEVELS.map(level => [
+    level, thinkingLevels.includes(level) ? (level === 'off' ? 'none' : level) : null,
+  ]));
+}
+
 function toPiModel(model) {
+  const thinkingLevelMap = piThinkingLevelMap(model);
   const contextWindow = typeof model.contextWindow === 'number' && model.contextWindow > 0
     ? model.contextWindow
     : 128000;
@@ -24,10 +33,11 @@ function toPiModel(model) {
     id: model.id,
     name: model.name,
     reasoning: Boolean(model.reasoning),
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: model.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
-    maxTokens: Math.min(16384, contextWindow),
+    maxTokens: resolveDefaultMaxOutputTokens(model.maxOutputTokens, contextWindow),
     compat: { supportsStrictMode: true },
   };
 }
@@ -78,7 +88,7 @@ function piStraviaStream(pi, baseUrl, search, image) {
   };
 }
 
-/** User extension for pi (@earendil-works/pi-coding-agent 1.10.0). Model selection and tool activation stay with pi. */
+/** User extension for pi (@earendil-works/pi-coding-agent 1.10.0 / 1.11.0). Model selection and tool activation stay with pi. */
 export default async function stravia(pi) {
   const config = await readStraviaConfig(piConfigPath());
   const search = registerStraviaWebSearch(pi, config);
@@ -102,7 +112,7 @@ export default async function stravia(pi) {
     apiKey: piLiteralConfigValue(config.apiKey),
     authHeader: true,
     headers: { 'X-Stravia-Client': 'pi' },
-    refreshModels: async () => (await fetchStraviaCatalog(config)).models.map(toPiModel),
+    refreshModels: async context => (await fetchStraviaCatalog(config, context?.signal)).models.map(toPiModel),
     streamSimple: search || image ? piStraviaStream(pi, baseUrl, search, image) : undefined,
     models: catalog.models.map(toPiModel),
   });

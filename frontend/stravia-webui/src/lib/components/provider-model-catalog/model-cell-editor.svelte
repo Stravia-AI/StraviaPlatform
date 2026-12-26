@@ -5,11 +5,13 @@ import { useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 import PencilIcon from '@lucide/svelte/icons/pencil'
 import * as m from '#lib/paraglide/messages.js'
-import { admin } from '#lib/admin-client.js'
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { localeState } from '#lib/localization.svelte.js'
 import ModalitySelect from '#lib/components/modality-select.svelte'
 import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelte'
+import { validOutputLimit } from '#lib/provider-model-editing.js'
 import { providerModelSelectionPolicyLabel } from '#lib/provider-model-labels.js'
 import { inputValue } from '#lib/utils.js'
 import type { ProviderModelDetail, ProviderModelSelectionPolicy, ProviderModelSummary } from '#lib/types.js'
@@ -23,14 +25,15 @@ import * as Popover from '#lib/components/ui/popover/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 
 interface Props {
+  paused: boolean
   providerId: string
   model: ProviderModelSummary
-  field: 'context' | 'modalities' | 'efforts' | 'availability'
+  field: 'context' | 'output' | 'modalities' | 'efforts' | 'availability'
   /** 窄屏紧凑行：触发器更矮，并显示编辑图标让入口可见。 */
   compact?: boolean
   children: Snippet
 }
-let { providerId, model, field, compact = false, children }: Props = $props()
+let { providerId, model, field, paused, compact = false, children }: Props = $props()
 const queryClient = useQueryClient()
 const uid = $props.id()
 const targets = ['input', 'output'] as const
@@ -39,21 +42,29 @@ let loading = $state(false)
 let saving = $state(false)
 let detail = $state.raw<ProviderModelDetail>()
 let error = $state('')
-let context = $state('')
+let limit = $state('')
 let input = $state<string[]>([])
 let output = $state<string[]>([])
 let efforts = $state<string[]>([])
 let policy = $state<ProviderModelSelectionPolicy>('auto')
 let generation = 0
+const pending = pendingProviderWrites(queryClient, 'provider-models')
+const locked = $derived.by(() => {
+  const verifying = pending.has(providerId)
+  return paused || verifying
+})
+let read: AbortController | undefined
 const identity = $derived(JSON.stringify([providerId, model.id, field]))
 let label = $derived(
   field === 'context'
     ? m.provider_model_editor_context()
-    : field === 'modalities'
-      ? m.provider_model_editor_modalities()
-      : field === 'efforts'
-        ? m.provider_model_editor_reasoning_efforts()
-        : m.common_availability_adding_models(),
+    : field === 'output'
+      ? m.provider_model_editor_output()
+      : field === 'modalities'
+        ? m.provider_model_editor_modalities()
+        : field === 'efforts'
+          ? m.provider_model_editor_reasoning_efforts()
+          : m.common_availability_adding_models(),
 )
 let registeredModalities = $derived([
   ...(detail?.metadata.modalities?.input ?? []),
@@ -73,6 +84,7 @@ $effect(() => {
     if (isOpen) void load(providerId, model.id, field)
   })
   return () => {
+    read?.abort()
     generation++
   }
 })
@@ -83,10 +95,14 @@ async function load(id = providerId, modelId = model.id, currentField = field): 
   error = ''
   detail = undefined
   try {
-    const result = await admin.providers.model(id, modelId)
+    read?.abort()
+    read = new AbortController()
+    const result = await admin.providers.model(id, modelId, read.signal)
     if (!isCurrent(request, id, modelId, currentField)) return
     detail = result
-    context = result.metadata.limit?.context == null ? '' : String(result.metadata.limit.context)
+    if (currentField === 'context' || currentField === 'output') {
+      limit = String(result.metadata.limit?.[currentField] ?? '')
+    }
     input = [...(result.metadata.modalities?.input ?? [])]
     output = [...(result.metadata.modalities?.output ?? [])]
     efforts = normalizeProviderModelEfforts(result.metadata.reasoning_efforts ?? [])
@@ -105,7 +121,7 @@ function isCurrent(request: number, id: string, modelId: string, currentField: P
 }
 
 async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
-  if (!detail || loading || saving) return
+  if (!detail || loading || saving || locked) return
   const snapshot = detail
   const id = providerId
   const modelId = model.id
@@ -120,9 +136,13 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
     } else {
       // 单元格保存只提交实际变化的字段；出现的字段由服务端固定。
       const changes: Record<string, unknown> = {}
-      if (currentField === 'context') {
-        const next = context === '' ? null : Number(context)
-        if (next !== (snapshot.metadata.limit?.context ?? null)) changes['limit.context'] = next
+      if (currentField === 'context' || currentField === 'output') {
+        const next = limit === '' ? null : Number(limit)
+        if (currentField === 'output' && !validOutputLimit(next)) {
+          error = m.provider_model_editor_invalid_output()
+          return
+        }
+        if (next !== (snapshot.metadata.limit?.[currentField] ?? null)) changes[`limit.${currentField}`] = next
       } else if (currentField === 'modalities') {
         if (JSON.stringify(input) !== JSON.stringify(snapshot.metadata.modalities?.input ?? [])) {
           changes['modalities.input'] = [...input]
@@ -145,14 +165,24 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       }
       await admin.providers.updateModel(id, snapshot.id, changes, snapshot.revision)
     }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['provider-models', id] }),
-      queryClient.invalidateQueries({ queryKey: ['models'] }),
-      queryClient.invalidateQueries({ queryKey: ['providers'] }),
-    ])
-    toast.success(m.provider_model_catalog_model_details_saved())
+    const result = await verifyProviderSnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
+    if (result === 'stale') toast.warning(m.operation_refresh_failed())
+    else toast.success(m.provider_model_catalog_model_details_saved())
     if (isCurrent(request, id, modelId, currentField)) open = false
   } catch (cause) {
+    const outcome = providerWriteOutcome(cause)
+    if (outcome !== 'none') {
+      const result = await verifyProviderSnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
+      toast.warning(
+        outcome === 'unknown'
+          ? m.providers_write_unknown()
+          : result === 'stale'
+            ? m.operation_refresh_failed()
+            : m.operation_committed(),
+      )
+      if (isCurrent(request, id, modelId, currentField)) open = false
+      return
+    }
     const message = localizeBackendErrorMessage(cause)
     if (isCurrent(request, id, modelId, currentField)) error = message
     else toast.error(message)
@@ -209,20 +239,20 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
           void save(field === 'availability' ? policy : undefined)
         }}>
         <Field.Group class="min-h-0 overflow-y-auto p-4">
-          {#if field === 'context'}
+          {#if field === 'context' || field === 'output'}
             <Field.Field>
-              <Field.Label for={`${uid}-context`}>{label}</Field.Label>
+              <Field.Label for={`${uid}-${field}`}>{label}</Field.Label>
               <Input
-                id={`${uid}-context`}
+                id={`${uid}-${field}`}
                 type="number"
-                min="0"
+                min={field === 'output' ? 1 : 0}
                 step="1"
                 class="font-technical"
-                value={context}
+                value={limit}
                 oninput={(event: Event) => {
-                  context = inputValue(event)
+                  limit = inputValue(event)
                 }}
-                disabled={saving}
+                disabled={saving || locked}
                 placeholder={m.model_specification_not_registered()} />
             </Field.Field>
           {:else if field === 'modalities'}
@@ -238,14 +268,14 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
                     id={`${uid}-${target}`}
                     {target}
                     registered={registeredModalities}
-                    disabled={saving}
+                    disabled={saving || locked}
                     bind:value={input} />
                 {:else}
                   <ModalitySelect
                     id={`${uid}-${target}`}
                     {target}
                     registered={registeredModalities}
-                    disabled={saving}
+                    disabled={saving || locked}
                     bind:value={output} />
                 {/if}
               </Field.Field>
@@ -255,7 +285,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
               <Field.Label for={`${uid}-efforts`} hint={m.provider_model_editor_effort_help()}>{label}</Field.Label>
               <ReasoningEffortSelect
                 id={`${uid}-efforts`}
-                disabled={saving}
+                disabled={saving || locked}
                 registered={detail?.metadata.reasoning_efforts}
                 bind:value={efforts} />
             </Field.Field>
@@ -267,7 +297,7 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
               <Select.Root
                 type="single"
                 value={policy}
-                disabled={saving}
+                disabled={saving || locked}
                 onValueChange={(value: string) => {
                   if (value) {
                     policy = value as ProviderModelSelectionPolicy
@@ -292,14 +322,14 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
           <Button
             type="button"
             variant="outline"
-            disabled={saving}
+            disabled={saving || locked}
             onclick={() => {
               open = false
             }}>
             {m.common_cancel()}
           </Button>
           {#if field !== 'availability' || error}
-            <Button type="submit" disabled={saving}>
+            <Button type="submit" disabled={saving || locked}>
               {#if saving}<Spinner data-icon="inline-start" />{/if}{m.common_save()}
             </Button>
           {:else if saving}<Spinner />{/if}

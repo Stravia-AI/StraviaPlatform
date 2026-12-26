@@ -257,17 +257,11 @@ impl ObservationStore {
         name = "observation.manifest.mark_clear_tombstones",
         skip_all
     )]
-    pub async fn mark_clear_tombstones(&self) -> anyhow::Result<ClearHistoryResult> {
+    pub async fn mark_clear_tombstones(&self) -> anyhow::Result<()> {
         match self {
             Self::Sqlite(p, _) => {
                 // SQL 仅冻结 owner 快照；文件 tombstone 不占用数据库写锁或协调器。
                 let mut tx = p.begin().await?;
-                let skipped:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
-                let interactions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
-                let rejected: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations")
-                        .fetch_one(&mut *tx)
-                        .await?;
                 let interactions_to_delete: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
                 let rejections: Vec<String> =
                     sqlx::query_scalar("SELECT id FROM rejected_request_observations")
@@ -280,20 +274,10 @@ impl ObservationStore {
                         rejections.into_iter().collect(),
                     )
                     .await?;
-                Ok(ClearHistoryResult {
-                    deleted_interactions: interactions.max(0) as u64,
-                    deleted_rejections: rejected.max(0) as u64,
-                    skipped_active: skipped.max(0) as u64,
-                })
+                Ok(())
             }
             Self::Postgres(p, _) => {
                 let mut tx = p.begin().await?;
-                let skipped:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
-                let interactions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
-                let rejected: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM rejected_request_observations")
-                        .fetch_one(&mut *tx)
-                        .await?;
                 let interactions_to_delete: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client')").fetch_all(&mut *tx).await?;
                 let rejections: Vec<String> =
                     sqlx::query_scalar("SELECT id FROM rejected_request_observations")
@@ -306,11 +290,7 @@ impl ObservationStore {
                         rejections.into_iter().collect(),
                     )
                     .await?;
-                Ok(ClearHistoryResult {
-                    deleted_interactions: interactions.max(0) as u64,
-                    deleted_rejections: rejected.max(0) as u64,
-                    skipped_active: skipped.max(0) as u64,
-                })
+                Ok(())
             }
         }
     }
@@ -319,43 +299,41 @@ impl ObservationStore {
         name = "observation.maintenance.purge_clear",
         skip_all
     )]
-    pub async fn purge_clear_rows(&self) -> anyhow::Result<Vec<String>> {
-        match self {
+    pub async fn purge_clear_rows(&self) -> anyhow::Result<(Vec<String>, ClearHistoryResult)> {
+        // 文件标记只冻结 owner，删除回执必须来自实际提交的事务，不能重复认领其他实例已删除的行。
+        let (deleted, deleted_rejections, skipped_active): (Vec<String>, u64, i64) = match self {
             Self::Sqlite(p, _) => {
-                let deleted = {
-                    let mut tx = p.begin_write().await?;
-                    sqlx::query("DELETE FROM rejected_request_observations")
+                let mut tx = p.begin_write().await?;
+                let rejected = sqlx::query("DELETE FROM rejected_request_observations")
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
+                let content_ids: Vec<i64> = sqlx::query_scalar(CLEARED_CONTENT_IDS)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                // 叶子显式清理；外键级联只是兜底，不能让登记行先于父行留下孤儿。
+                sqlx::query("DELETE FROM history_search_segments WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
                         .execute(&mut *tx)
                         .await?;
-                    // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
-                    let content_ids: Vec<i64> = sqlx::query_scalar(CLEARED_CONTENT_IDS)
-                        .fetch_all(&mut *tx)
-                        .await?;
-                    // 叶子显式清理；外键级联只是兜底，不能让登记行先于父行留下孤儿。
-                    sqlx::query("DELETE FROM history_search_segments WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
+                sqlx::query("DELETE FROM history_search_progress WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
                         .execute(&mut *tx)
                         .await?;
-                    sqlx::query("DELETE FROM history_search_progress WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
+                sqlx::query("DELETE FROM credential_mapping_reuses WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
                         .execute(&mut *tx)
                         .await?;
-                    sqlx::query("DELETE FROM credential_mapping_reuses WHERE interaction_id IN (SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client'))")
-                        .execute(&mut *tx)
-                        .await?;
-                    let deleted = sqlx::query_scalar("DELETE FROM interaction_observations WHERE status NOT IN ('running','waiting_client') RETURNING id").fetch_all(&mut *tx).await?;
-                    crate::content_store::sqlite::enqueue_unreferenced(&mut tx, &content_ids)
-                        .await?;
-                    tx.commit().await?;
-                    deleted
-                };
-
-                self.remove_orphan_manifests().await?;
-                Ok(deleted)
+                let deleted = sqlx::query_scalar("DELETE FROM interaction_observations WHERE status NOT IN ('running','waiting_client') RETURNING id").fetch_all(&mut *tx).await?;
+                crate::content_store::sqlite::enqueue_unreferenced(&mut tx, &content_ids).await?;
+                let skipped:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
+                tx.commit().await?;
+                (deleted, rejected, skipped)
             }
             Self::Postgres(p, _) => {
                 let mut tx = p.begin().await?;
-                sqlx::query("DELETE FROM rejected_request_observations")
+                let rejected = sqlx::query("DELETE FROM rejected_request_observations")
                     .execute(&mut *tx)
-                    .await?;
+                    .await?
+                    .rows_affected();
                 // Match the indexer's interaction-before-progress lock order.
                 let interaction_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client') ORDER BY id FOR UPDATE")
                     .fetch_all(&mut *tx)
@@ -385,12 +363,18 @@ impl ObservationStore {
                 .fetch_all(&mut *tx)
                 .await?;
                 crate::content_store::postgres::enqueue_unreferenced(&mut tx, &content_ids).await?;
+                let skipped:i64=sqlx::query_scalar("SELECT COUNT(*) FROM interaction_observations WHERE status IN ('running','waiting_client')").fetch_one(&mut *tx).await?;
                 tx.commit().await?;
-
-                self.remove_orphan_manifests().await?;
-                Ok(deleted)
+                (deleted, rejected, skipped)
             }
-        }
+        };
+        self.remove_orphan_manifests().await?;
+        let counts = ClearHistoryResult {
+            deleted_interactions: deleted.len() as u64,
+            deleted_rejections,
+            skipped_active: skipped_active as u64,
+        };
+        Ok((deleted, counts))
     }
     /// 多实例孤儿对账：仅对本地已固化的 DB 归属 ID 批量查库，清理已被其他实例删除的固化文件与无引用 CAS 块。
     pub(super) async fn remove_orphan_manifests(&self) -> anyhow::Result<()> {

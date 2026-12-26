@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -6,9 +7,10 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { admin, commitRoute } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
+import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
+import { textModelMetadata, textCapabilityLabels, workerBindingBlocker } from '#lib/worker-text.js'
 import type { SearchComboboxOption } from '#lib/search-combobox-option.js'
 import type { WorkerDetailView, WorkerModelInventoryItem } from '#lib/types/worker.js'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
@@ -36,11 +38,12 @@ let { open = $bindable(false), worker, preselectedModel = null, lockModel = fals
 const queryClient = useQueryClient()
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list, enabled: open }))
+const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClient, ['models'], routesQuery))
 
 const workerModelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],
-  queryFn: () => admin.workers.listModels(worker.id),
-  enabled: open && !lockModel,
+  queryFn: () => admin.workers.models.list(worker.id),
+  enabled: open,
 }))
 
 let selectedModelKey = $state('')
@@ -51,7 +54,11 @@ let binding = $state(false)
 let bindError = $state('')
 
 const installedModels = $derived<WorkerModelInventoryItem[]>(
-  preselectedModel && lockModel ? [preselectedModel] : (workerModelsQuery.data ?? []),
+  (workerModelsQuery.data ?? []).filter(
+    (item) =>
+      !workerBindingBlocker(worker, item) &&
+      (!lockModel || (item.engine_id === preselectedModel?.engine_id && item.model_id === preselectedModel.model_id)),
+  ),
 )
 
 const installedModelOptions = $derived<SearchComboboxOption[]>(
@@ -64,7 +71,6 @@ const installedModelOptions = $derived<SearchComboboxOption[]>(
 )
 
 const activeModel = $derived.by(() => {
-  if (lockModel && preselectedModel) return preselectedModel
   const sep = selectedModelKey.indexOf('::')
   if (sep < 1) return null
   const eng = selectedModelKey.slice(0, sep)
@@ -72,17 +78,16 @@ const activeModel = $derived.by(() => {
   return installedModels.find((item) => item.engine_id === eng && item.model_id === mod) ?? null
 })
 
+const text = $derived(activeModel && textModelMetadata(activeModel.capabilities))
+
 const existingRouteOptions = $derived.by<SearchComboboxOption[]>(() => {
   const routes = routesQuery.data ?? []
   const supportedPurposes = activeModel?.capabilities.supported_purposes ?? []
-  const filtered =
-    supportedPurposes.length > 0
-      ? routes.filter((route) => !route.purpose || supportedPurposes.includes(route.purpose))
-      : routes
+  const filtered = routes.filter((route) => route.purpose && supportedPurposes.includes(route.purpose))
   return filtered.map((route) => ({
     value: route.model_id,
     label: effectiveModelDisplayName(route),
-    detail: logicalModelSecondaryId(route) ?? route.purpose ?? undefined,
+    detail: logicalModelSecondaryId(route) ?? (route.purpose ? routePurposeLabels[route.purpose]() : undefined),
     keywords: [route.model_id, route.display_name ?? '', route.purpose ?? ''],
   }))
 })
@@ -122,14 +127,11 @@ function handleOpenChange(nextOpen: boolean): void {
 
 async function submitBind(event: SubmitEvent): Promise<void> {
   event.preventDefault()
-  if (binding) return
-  const separator = selectedModelKey.indexOf('::')
-  if (separator < 1) {
+  if (stale || binding) return
+  if (!activeModel || (selectedRouteId && !existingRouteOptions.some((option) => option.value === selectedRouteId))) {
     bindError = m.workers_routes_bind_select_model_required()
     return
   }
-  const engineId = selectedModelKey.slice(0, separator)
-  const modelId = selectedModelKey.slice(separator + 2)
   const priorityNum = Number(bindPriority.trim() || '1')
   if (!Number.isInteger(priorityNum) || priorityNum < 1) {
     bindError = m.workers_policy_positive_int_error()
@@ -148,23 +150,26 @@ async function submitBind(event: SubmitEvent): Promise<void> {
   binding = true
   bindError = ''
   try {
-    const bound = await admin.models.bind({
-      backend_kind: 'worker',
-      ...(selectedRouteId.trim() ? { route_id: selectedRouteId.trim() } : {}),
-      worker_id: worker.id,
-      engine_id: engineId,
-      model: modelId,
-      priority: priorityNum,
-      ...(maxQueueWaitMs !== null ? { max_queue_wait_ms: maxQueueWaitMs } : {}),
-    })
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['workers'] }),
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-    ])
-    toast.success(m.workers_routes_bind_success({ route: bound.model_id }))
+    const model = activeModel
+    const { warning, value: bound } = await commitRoute(
+      queryClient,
+      () =>
+        admin.models.bind({
+          backend_kind: 'worker',
+          ...(selectedRouteId.trim() ? { route_id: selectedRouteId.trim() } : {}),
+          worker_id: worker.id,
+          engine_id: model.engine_id,
+          model: model.model_id,
+          purpose: text?.purpose,
+          priority: priorityNum,
+          ...(maxQueueWaitMs !== null ? { max_queue_wait_ms: maxQueueWaitMs } : {}),
+        }),
+      [['worker', worker.id], ['workers'], ['worker-models', worker.id]],
+    )
     open = false
+    if (warning || !bound)
+      return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    toast.success(m.workers_routes_bind_success({ route: bound.model_id }))
     onBound?.(bound.model_id)
   } catch (error) {
     bindError = localizeBackendErrorMessage(error)
@@ -184,7 +189,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
       <Dialog.Description>{m.workers_routes_bind_dialog_description()}</Dialog.Description>
     </Dialog.Header>
 
-    {#if !lockModel && workerModelsQuery.isPending}
+    {#if workerModelsQuery.isPending}
       <div class="grid min-h-24 place-items-center"><Spinner /></div>
     {:else if installedModelOptions.length === 0}
       <div class="flex flex-col gap-3 py-2 text-sm text-muted-foreground">
@@ -217,10 +222,23 @@ async function submitBind(event: SubmitEvent): Promise<void> {
                 emptyText={m.model_editor_no_worker_models()}
                 onValueChange={(value: string) => {
                   selectedModelKey = value
+                  selectedRouteId = ''
+                  bindError = ''
                 }} />
             </Field.Field>
           {/if}
 
+          {#if text && activeModel}
+            <div class="flex flex-wrap gap-1.5">
+              {#each textCapabilityLabels(activeModel.capabilities) as label (label)}
+                <Badge size="compact" variant="outline">{label}</Badge>
+              {/each}
+              <p class="text-xs text-muted-foreground wrap-anywhere">
+                {m.workers_text_model_space({ space: text.space_id })}
+              </p>
+            </div>
+            <p class="text-xs text-muted-foreground">{m.route_purpose_text_worker_only()}</p>
+          {/if}
           <Field.Field>
             <div class="flex flex-wrap items-center justify-between gap-2">
               <Field.Label for="worker-bind-route" hint={m.workers_routes_bind_route_hint()}>
@@ -283,7 +301,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
           <Button type="button" variant="outline" disabled={binding} onclick={() => handleOpenChange(false)}>
             {m.common_cancel()}
           </Button>
-          <Button type="submit" disabled={binding || !selectedModelKey}>
+          <Button type="submit" disabled={stale || binding || !activeModel}>
             {#if binding}<Spinner data-icon="inline-start" />{/if}
             {m.workers_routes_bind_submit()}
           </Button>

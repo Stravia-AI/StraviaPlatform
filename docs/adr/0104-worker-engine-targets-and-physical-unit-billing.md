@@ -22,9 +22,10 @@ status: accepted
   - **有备即快切、无备才排队**：高优先级 Worker 满槽而同 Route 存在其他空闲合格 Target 时默认直接快切备用 Target；仅当整条 Route 无任何空闲合格 Target 或管理员为目标显式配置 `max_queue_wait_ms > 0` 时，请求才进入 **Platform 统一持有的有界等待队列**（Worker 引擎侧保持非阻塞，满槽即返 `slot_busy`），由 Platform 监听 `CapacityUpdate` 唤醒并重选任一可用目标，防止请求死锁在单台慢节点上。
   - 容量/状态拒绝（`slot_busy` / `queue_timeout` / `worker_draining` / `model_unavailable`）触发快切且**绝不计入重试预算或故障冷却**；引擎崩溃、OOM 等执行故障才计入冷却。同泳道均空闲平手时软偏好已将该模型常驻显存（`loaded_models`）的节点，但绝不压过显式优先级或阻断满槽快切。
   - 非推理用途的流量均衡改按近 1 小时成功请求数（音频用途可按时长加权）、延迟偏好改按成功率与端到端/首块延迟；流式音频写出首个分块或 SSE 事件即触发 `Client Output Commit`，此后禁止切目标。`Destination RPM` 扩展至 Worker 维度，默认不设 RPM 上限而主由物理能力槽位约束。
-- **五类互斥单一 `RoutePurpose` 与列表可见性**：
-  - `RoutePurpose` 扩展为 `inference`、`image_generation`、`web_search`、`audio_speech`、`audio_transcription` 五种互斥单一用途，杜绝转写模型被误判为对话推理模型。
-  - `GET /v1/models` 暴露面向公开 API 的已授权路由（首期包含 `inference`、`audio_speech`、`audio_transcription`，继续排除内部 `web_search` 亦暂不暴露无公开网关入口的 `image_generation`）；编程客户端专用模型列表严格只返回 `inference`。
+- **互斥单一 `RoutePurpose` 与列表可见性**：
+  - 在 `inference`、`image_generation`、`web_search`、`audio_speech`、`audio_transcription` 之外增加 `embedding` 与 `rerank`。`GET /v1/models` 展示获授权的公开路由及用途，排除内部 `web_search`；编程客户端专用模型列表严格只返回 `inference`。
+  - 文本检索只允许显式的 Worker 引擎目标。首次绑定冻结权重、分词、输入处理、池化、维度及归一化或打分语义；模型更新后不兼容的副本不得继续派发。更换向量空间时新建路由并重建索引，不以维度相同为依据快切。
+  - `POST /v1/embeddings` 接受单条或成批原文，查询指令由调用者显式提供；每条返回原始索引及原生维度的 L2 归一化浮点向量。`POST /v1/rerank` 返回候选原始索引、相关性分数及分数类型（`logit` 为原始分数，`yes_probability` 为正类概率），先按分数降序、同分按索引升序，再截取 `top_n`。两种请求都不静默截断或返回部分成功，计量按实际输入词元而非向量元素或候选数。
 - **一等后端载体区分、物理单位计量与统一 Route 计费**：
   - 观测尝试表与事件一等区分 `backend_kind ('provider' | 'worker')`（拒绝用 `provider_id` 伪装 Worker），统计桶新增与 `provider` 并列的 `scope = 'worker'`。
   - 增量扩展可选整数物理计量 `image_count`、`input_characters` 与 `audio_duration_ms`（云端或 Worker 缺失时由 Platform 按确定性规则补齐）；同时收紧 `avg_output_tps` 仅统计 `inference` 文本输出尝试，防止非推理流量污染吞吐率指标。

@@ -20,11 +20,13 @@ fn input_gaps_preserve_repeated_items_pruning_and_tool_expansion() {
                 id: "call_a".into(),
                 name: "read".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
             ToolCall {
                 id: "call_b".into(),
                 name: "glob".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         ]),
         tool_call_id: None,
@@ -1208,6 +1210,7 @@ fn mixed_assistant_item_splits_native_reasoning_in_order() {
         id: "call_1".into(),
         name: "lookup".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     let request = AiRequest::new("gpt", vec![item]);
 
@@ -1445,6 +1448,7 @@ fn mixed_reasoning_tool_use_split_does_not_reuse_item_identity() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{\"q\":\"x\"}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -1571,6 +1575,7 @@ fn mixed_assistant_media_omission_preserves_text_and_calls() {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]);
         let (body, _) = ResponsesEncoder
             .encode_request(AiRequest::new("gpt", vec![item]))

@@ -551,7 +551,152 @@ pub struct ProviderSnapshot {
     pub operation_metadata: BTreeMap<String, Value>,
 }
 
+/// 目录和上游发现共用同一份旧格式转换。调用方优先读取显式 reasoning_efforts。
+/// 供应商必须来自已验证的目录作用域，不能信任行内自报的 provider_id。
+pub fn legacy_reasoning_efforts<'a>(
+    catalog_provider: Option<&str>,
+    object: &'a serde_json::Map<String, Value>,
+) -> Option<std::borrow::Cow<'a, Value>> {
+    use std::borrow::Cow;
+    use stravia_protocol_contract::thinking::effort_is_off;
+
+    let options = object.get("reasoning_options")?;
+    let options = options
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(options));
+    let values = options
+        .iter()
+        .find(|option| option["type"] == "effort")?
+        .get("values")?;
+    // toggle 和 effort 是独立声明；只合并已核实支持关闭的型号，不能把所有开关当作 none。
+    let verified = matches!(
+        (catalog_provider, object.get("id").and_then(Value::as_str)),
+        (
+            Some("deepseek"),
+            Some(
+                "deepseek-flash"
+                    | "deepseek-v4-flash"
+                    | "deepseek-v4-flash-vision-exp"
+                    | "deepseek-v4-pro"
+            )
+        ) | (Some("ollama-cloud"), Some("minimax-m3"))
+            | (
+                Some("amazon-bedrock"),
+                Some(
+                    "amazon.nova-2-lite-v1:0"
+                        | "us.amazon.nova-2-lite-v1:0"
+                        | "eu.amazon.nova-2-lite-v1:0"
+                        | "global.amazon.nova-2-lite-v1:0"
+                        | "jp.amazon.nova-2-lite-v1:0"
+                )
+            )
+    );
+    if verified
+        && object.get("reasoning").and_then(Value::as_bool) != Some(false)
+        && options.iter().any(|option| option["type"] == "toggle")
+        && let Some(levels) = values.as_array()
+        && levels.iter().filter_map(Value::as_str).any(|level| {
+            stravia_protocol_contract::thinking::ThinkingLevel::from_wire(level).is_ok()
+        })
+        && !levels.iter().filter_map(Value::as_str).any(effort_is_off)
+    {
+        let mut levels = levels.clone();
+        levels.insert(0, "none".into());
+        return Some(Cow::Owned(Value::Array(levels)));
+    }
+    Some(Cow::Borrowed(values))
+}
+
+fn positive_output(value: &Value) -> Option<u32> {
+    u32::try_from(value.as_u64()?).ok().filter(|n| *n > 0)
+}
+
+/// 仅在发现阶段解析厂商别名。已保存的模型只读取 limit.output。
+pub fn discovered_output(metadata: &BTreeMap<String, Value>) -> Option<u32> {
+    discovered_output_fields(metadata)
+        .find_map(positive_output)
+        .or_else(|| metadata.get("max_tokens").and_then(positive_output))
+}
+
+/// 旧快照的 max_tokens 仅在可信来源且没有更明确的输出声明时才是型号上限。
+pub fn legacy_discovered_output(
+    metadata: &BTreeMap<String, Value>,
+    trusted_max_tokens: bool,
+) -> Option<u32> {
+    let mut fields = discovered_output_fields(metadata).peekable();
+    if fields.peek().is_some() {
+        return fields.find_map(positive_output);
+    }
+    trusted_max_tokens
+        .then(|| metadata.get("max_tokens").and_then(positive_output))
+        .flatten()
+}
+
+/// 区分仅发现 ID 与原生输出已明确变为未知（例如 0）。
+pub fn declares_output(metadata: &BTreeMap<String, Value>) -> bool {
+    metadata.contains_key("max_tokens") || discovered_output_fields(metadata).next().is_some()
+}
+
+fn discovered_output_fields(metadata: &BTreeMap<String, Value>) -> impl Iterator<Item = &Value> {
+    [
+        metadata.get("limit").and_then(|v| v.get("output")),
+        metadata.get("outputTokenLimit"),
+        metadata.get("maxOutputTokens"),
+        metadata
+            .get("top_provider")
+            .and_then(|v| v.get("max_completion_tokens")),
+        metadata.get("max_output_tokens"),
+        metadata.get("max_completion_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 impl ProviderSnapshot {
+    fn model_limit(&self) -> Option<&Value> {
+        self.model_metadata.as_ref()?.extensions.get("limit")
+    }
+
+    fn model_context_limit(&self) -> Option<u64> {
+        self.model_limit()?
+            .get("context")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+    }
+
+    /// 只读本次 Target 的有效规格；原生字段可能已被手动覆盖或清空，且不超过已知上下文窗口。
+    pub fn model_output_limit(&self) -> Option<u32> {
+        let output = positive_output(self.model_limit()?.get("output")?);
+        stravia_protocol_contract::protocol::ir::clamp_max_output_tokens(
+            output,
+            self.model_context_limit(),
+        )
+    }
+
+    /// 返回本次 Target 的硬输出上限：优先使用已按上下文钳制的有效 `limit.output`；
+    /// 未登记 `limit.output` 时回退到已知 `limit.context`（超出 `u32::MAX` 时饱和到 `u32::MAX`）。
+    pub fn hard_output_limit(&self) -> Option<u32> {
+        self.model_output_limit().or_else(|| {
+            self.model_context_limit()
+                .map(|context| u32::try_from(context).unwrap_or(u32::MAX))
+        })
+    }
+
+    pub fn output_budget(&self, explicit: Option<u32>) -> u32 {
+        let output = self.model_output_limit();
+        let context = self.model_context_limit();
+        if let Some(value) = explicit {
+            let capped = stravia_protocol_contract::protocol::ir::clamp_max_output_tokens(
+                Some(value),
+                context,
+            )
+            .unwrap_or(value);
+            return output.map_or(capped, |limit| capped.min(limit));
+        }
+        stravia_protocol_contract::protocol::ir::default_max_output_tokens(output, context)
+    }
+
     pub fn transport_preference(&self) -> TransportPreference {
         match self
             .operation_metadata
@@ -1770,6 +1915,7 @@ mod profile_admission_tests {
                 canonical_format_version: CANONICAL_FORMAT_VERSION,
                 kind: VendorKind::Fallback,
                 supports_tool_feedback: false,
+                native_custom_tool: false,
                 forwards_responses_image_generation: None,
                 egress_shapes: Vec::new(),
                 providers: vec![
@@ -1957,5 +2103,59 @@ mod profile_admission_tests {
             None,
         );
         assert!(!normal_invalid.is_vendor_invalid_request());
+    }
+
+    #[test]
+    fn provider_snapshot_clamps_output_limit_and_budget_to_context_window() {
+        let with_limit = |limit: Value| {
+            let mut provider = snapshot("alpha");
+            provider.model_metadata = Some(ModelMetadata {
+                extensions: BTreeMap::from([("limit".into(), limit)]),
+                ..Default::default()
+            });
+            provider
+        };
+
+        // 单目标自身 output > context（复现 kimi-k2.7-code 262000 / 262144）
+        let oversized = with_limit(serde_json::json!({"context": 262_000, "output": 262_144}));
+        assert_eq!(oversized.model_output_limit(), Some(262_000));
+        assert_eq!(oversized.hard_output_limit(), Some(262_000));
+        assert_eq!(oversized.output_budget(Some(262_144)), 262_000);
+        assert_eq!(oversized.output_budget(Some(100_000)), 100_000);
+        assert_eq!(oversized.output_budget(None), 262_000);
+
+        // 仅登记 context 而未登记 output 时，显式与默认预算以及硬上限均不超过 context
+        let context_only = with_limit(serde_json::json!({"context": 8_192}));
+        assert_eq!(context_only.model_output_limit(), None);
+        assert_eq!(context_only.hard_output_limit(), Some(8_192));
+        assert_eq!(context_only.output_budget(Some(64_000)), 8_192);
+        assert_eq!(context_only.output_budget(Some(4_096)), 4_096);
+        assert_eq!(context_only.output_budget(None), 8_192);
+
+        // 缺 context 时保留已知 output
+        let output_only = with_limit(serde_json::json!({"output": 128_000}));
+        assert_eq!(output_only.model_output_limit(), Some(128_000));
+        assert_eq!(output_only.hard_output_limit(), Some(128_000));
+        assert_eq!(output_only.output_budget(Some(200_000)), 128_000);
+        assert_eq!(output_only.output_budget(None), 128_000);
+
+        // context > u32::MAX 时不截断或溢出；无 output 时 hard_output_limit 饱和到 u32::MAX
+        let huge_ctx = with_limit(serde_json::json!({
+            "context": u64::from(u32::MAX) + 1024,
+            "output": 262_144
+        }));
+        assert_eq!(huge_ctx.model_output_limit(), Some(262_144));
+        assert_eq!(huge_ctx.hard_output_limit(), Some(262_144));
+        assert_eq!(huge_ctx.output_budget(Some(300_000)), 262_144);
+
+        let huge_ctx_only = with_limit(serde_json::json!({
+            "context": u64::from(u32::MAX) + 1024
+        }));
+        assert_eq!(huge_ctx_only.model_output_limit(), None);
+        assert_eq!(huge_ctx_only.hard_output_limit(), Some(u32::MAX));
+
+        // 均未登记时无硬上限
+        let empty = with_limit(serde_json::json!({}));
+        assert_eq!(empty.hard_output_limit(), None);
     }
 }

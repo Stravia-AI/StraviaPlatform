@@ -64,7 +64,7 @@ def test_cli_text_file_ranges_cursors_and_download_without_keys(usage_env):
     assert download(url, cli, source) == text
     assert download(url, cli, page["read_path"]) == text
     assert call(url, cli, path=source + ":-2")[1]["structured_content"]["content"] == "".join(lines[-2:])
-    assert admin(env, "GET", "api-keys") == [] and not env["attempts"]
+    assert admin(env, "GET", "api-keys")["items"] == [] and not env["attempts"]
     status, info = http_request("GET", url + "/StraviaRead", headers=cli)
     assert status == 200 and ":download" in info["tool"]["description"]
     assert "HTTP(S)" not in info["tool"]["description"]
@@ -109,7 +109,7 @@ def test_cli_file_rpm_and_disabled_project_distinguish_results_from_uploads(usag
     env = usage_env
     project = create_scoped_project(env["admin"], env["auth"], [])
     url, cli = tools(env, project), login(env)
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 1})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 1})
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
     data = b"first\nsecond\n"
     source, page = submit(url, cli, data, "text/plain")
@@ -119,7 +119,7 @@ def test_cli_file_rpm_and_disabled_project_distinguish_results_from_uploads(usag
     upload = frame({"path": None}, [{"pointer": "/path", "mime_type": "text/plain", "size": len(data)}], data)
     for status in (429, 403):
         if status == 403:
-            admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+            admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert send(url, cli, upload).status_code == status
         assert download(url, cli, source) == data
         for path in (page["read_path"], source):
@@ -194,7 +194,7 @@ def test_cli_understands_project_media_and_only_charges_new_calls(usage_env):
                                  billing={"mode": "per_call", "amount": "0.03", "currency": "usd"})
     project = key["project_id"]
     admin(env, "DELETE", f"api-keys/{key['id']}")
-    assert admin(env, "GET", "api-keys") == []
+    assert admin(env, "GET", "api-keys")["items"] == []
     cli, url = login(env), tools(env, project)
     doc = document()
     ref, page = submit(url, cli, doc, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")

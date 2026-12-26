@@ -87,16 +87,19 @@ fn synthetic_tool_ids_are_request_local_distinct_and_skip_supplied_ids() {
                     id: "".into(),
                     name: "first".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
                 stravia_runtime_contract::protocol::ir::ToolCall {
                     id: "tc_1".into(),
                     name: "external".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
                 stravia_runtime_contract::protocol::ir::ToolCall {
                     id: "".into(),
                     name: "second".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             ]),
             tool_call_id: None,
@@ -1064,6 +1067,27 @@ fn manual_only_claude_model_translates_effort_into_static_budget_and_output_limi
     assert_eq!(body["max_tokens"], 20384);
     assert!(body.get("output_config").is_none());
 
+    for limit in [32_000, 1024] {
+        let mut capped = parameter_request();
+        capped.model = "claude-sonnet-4-5".into();
+        capped.generation.max_tokens = Some(limit);
+        capped.meta.vendor.egress.insert(
+            crate::codec::thinking::ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY.into(),
+            limit.into(),
+        );
+        capped.reasoning.target_control = Some(TargetThinkingControl::Effort {
+            value: "max".into(),
+        });
+        let encoded = AnthropicEncoder.encode_request(capped);
+        if limit == 1024 {
+            assert!(encoded.is_err());
+        } else {
+            let (body, _) = encoded.unwrap();
+            assert_eq!(body["max_tokens"], 32_000);
+            assert_eq!(body["thinking"]["budget_tokens"], 28_000);
+        }
+    }
+
     // Auto-filled max_tokens stays capped while budget fits below limit - buffer.
     let mut auto = parameter_request();
     auto.model = "claude-sonnet-4-5".into();
@@ -1305,6 +1329,7 @@ fn blocks_item_with_tool_calls_keeps_calls_and_degrades_unsigned_thinking() {
         id: "call_1".into(),
         name: "glob".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
 
     let (body, _) = AnthropicEncoder.encode_request(request).expect("encode");
@@ -1461,6 +1486,7 @@ fn consuming_instruction_blocks_still_reserves_their_supplied_tool_ids() {
         id: "".into(),
         name: "actual".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     });
     let request = AiRequest::new("model", vec![instruction, call]);
 

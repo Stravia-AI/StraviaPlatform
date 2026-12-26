@@ -78,6 +78,10 @@ impl PlatformToolRegistry {
         Ok(())
     }
 
+    pub(crate) fn is_composite(&self, id: &ToolId) -> bool {
+        self.tools.get(id).is_some_and(|tool| tool.is_composite())
+    }
+
     pub fn parallel_safe(&self, id: &ToolId) -> bool {
         self.tools.get(id).is_some_and(|tool| tool.parallel_safe())
     }
@@ -173,7 +177,7 @@ impl PlatformToolRegistry {
         id: &ToolId,
         call_id: String,
         arguments: Value,
-        context: ToolExecutionContext,
+        mut context: ToolExecutionContext,
         source: crate::tool_execution::ExecutionSource,
     ) -> crate::tool_execution::ToolDelivery {
         let Some(tool) = self.tools.get(id) else {
@@ -190,6 +194,8 @@ impl PlatformToolRegistry {
                 },
             };
         };
+        // 推理和组合子调用共用结果的调用 ID，在同步执行或后台交接之前绑定。
+        context.tool_call_id = Some(call_id.clone());
         let mut arguments = arguments;
         crate::hook::activity::strip_activity_title(&mut arguments);
         let mut system_cancelled = false;
@@ -416,6 +422,7 @@ mod tests {
                 ToolExecutionContext {
                     request_id: "request".into(),
                     run_id: "run".into(),
+                    tool_call_id: None,
                     interaction_id: None,
                     principal: Principal::new("test-key"),
                     read_scope: ReadExposureScope::NONE,

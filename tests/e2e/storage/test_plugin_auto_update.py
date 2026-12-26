@@ -269,8 +269,8 @@ def test_source_switch_defaults_off_validates_persists_and_scopes_to_its_source(
     # The removed instance-wide setting neither reports nor grants anything.
     status, _ = session.request("GET", "/api/v1/settings/vendor_plugin_auto_update")
     assert status == 400
-    status, _ = session.request("PUT", "/api/v1/settings/vendor_plugin_auto_update", {"value": "all"})
-    assert status == 400
+    status, body = session.request("PUT", "/api/v1/settings/vendor_plugin_auto_update", {"value": "all"})
+    assert status == 422 and body["code"] == "HTTP_422" and body["commit_state"] == "none", body
     assert _installed(session) == original
     assert env.upstream.request_count() == downloads
     _auto_update(session, source_id, True)
@@ -624,7 +624,7 @@ def test_postgres_configuration_change_before_install_commit_invalidates_prepara
                         Event().wait(0.01)
                     else:
                         raise AssertionError("automatic installation did not reach its commit transaction")
-                    _data(second.session, "PUT", f"/api/v1/providers/{connection['provider_id']}", {
+                    _data(second.session, "PATCH", f"/api/v1/providers/{connection['provider_id']}", {
                         "name": "changed by the other instance before commit",
                         "vendor_options": {"targetUrl": "https://newly-authorized.example"},
                     })
@@ -641,7 +641,7 @@ def test_postgres_configuration_change_before_install_commit_invalidates_prepara
     state = _auto_status(_refresh(first.session, source_id), source_id)
     assert state["state"] == "manual_required" and state["reason"]["code"] == "network_permission_expansion"
     assert _installed(first.session) == original
-    _data(second.session, "PUT", f"/api/v1/providers/{connection['provider_id']}", {"vendor_options": {}})
+    _data(second.session, "PATCH", f"/api/v1/providers/{connection['provider_id']}", {"vendor_options": {}})
     _refresh(first.session, source_id)
     assert _installed(first.session)["version"] == "2.0.0"
     _call(first.session, lifecycle_upstream, connection, key, "2.0.0", 1)

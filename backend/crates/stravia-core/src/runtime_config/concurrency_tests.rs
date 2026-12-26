@@ -36,6 +36,19 @@ impl ControlledStorage {
 
 #[async_trait]
 impl SettingsStore for ControlledStorage {
+    async fn publish_revision(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<bool> {
+        self.source
+            .settings()
+            .publish_revision(key, expected, value, changes)
+            .await
+    }
+
     async fn compare_and_set(
         &self,
         key: &str,

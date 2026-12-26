@@ -23,11 +23,14 @@ test('project governance distinguishes spend from quota and explains blockers wi
   await page.route('**/api/v1/projects', (route) =>
     route.fulfill({
       json: {
-        data: [
-          { ...project, id: 'default', name: 'Protected', is_default: true },
-          { ...project, id: 'keys', name: 'Assigned', api_key_count: 2 },
-          project,
-        ],
+        data: {
+          items: [
+            { ...project, id: 'default', name: 'Protected', is_default: true },
+            { ...project, id: 'keys', name: 'Assigned', api_key_count: 2 },
+            project,
+          ],
+          total: 3,
+        },
       },
     }),
   )

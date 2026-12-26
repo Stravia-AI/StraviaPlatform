@@ -1,3 +1,4 @@
+import { observationData } from '../src/lib/observation-snapshot'
 import { describe, expect, test } from 'bun:test'
 import {
   ObservationWorkspaceController,
@@ -10,6 +11,7 @@ import type {
   ClientErrorDetail,
   ClientErrorPage,
   ClientErrorSummary,
+  UpstreamErrorPage,
   ForestPage,
   ForestRoot,
   InteractionDetail,
@@ -198,6 +200,8 @@ function deferred<T>() {
 }
 
 interface Harness {
+  cached: Set<string>
+  disconnect(): void
   controller: ObservationWorkspaceController
   snap(): ObservationWorkspaceSnapshot
   emit(update: ObservationStreamUpdate | ObservationLiveUpdate): Promise<void>
@@ -208,7 +212,7 @@ interface Harness {
   errors: unknown[]
   focusLatestCalls: number[]
   focusNodeCalls: string[]
-  subscription: { setCursorCalls: number[]; closed: boolean }
+  subscription: { starts: number[]; setCursorCalls: number[]; closed: boolean }
   setNow(value: number): void
   now(): number
 }
@@ -218,10 +222,12 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
   const errors: unknown[] = []
   const focusLatestCalls: number[] = []
   const focusNodeCalls: string[] = []
-  const subscription = { setCursorCalls: [] as number[], closed: false }
+  const subscription = { starts: [] as number[], setCursorCalls: [] as number[], closed: false }
   let onUpdate: ((update: ObservationStreamUpdate) => void | Promise<void>) | undefined
   let now = 1_000_000
   const scopes: Harness['scopes'] = []
+  const cached = new Set<string>()
+  let liveConnection: ((connected: boolean) => void) | undefined
   const liveCallbacks: ((update: ObservationLiveUpdate) => void)[] = []
   let snap: ObservationWorkspaceSnapshot | undefined
 
@@ -283,7 +289,8 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
     },
   }
 
-  const subscribe: ObservationWorkspaceSubscribe = (_sequence, update) => {
+  const subscribe: ObservationWorkspaceSubscribe = (sequence, update) => {
+    subscription.starts.push(sequence)
     onUpdate = update
     return {
       close: () => {
@@ -298,7 +305,8 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
   const controller = new ObservationWorkspaceController({
     api,
     subscribe,
-    subscribeLive: (id, update) => {
+    subscribeLive: (id, update, connected) => {
+      liveConnection = connected
       const scope = { id, closed: false }
       scopes.push(scope)
       liveCallbacks.push(update)
@@ -310,6 +318,7 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
       }
     },
     hooks: {
+      clearContents: () => cached.clear(),
       focusLatest: () => {
         focusLatestCalls.push(1)
       },
@@ -327,6 +336,8 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
 
   return {
     controller,
+    cached,
+    disconnect: () => liveConnection?.(false),
     now: () => now,
     snap: () => {
       if (!snap) throw new Error('no snapshot published yet')
@@ -354,6 +365,410 @@ function harness(apiOverrides: Partial<ObservationWorkspaceApi> = {}): Harness {
     },
   }
 }
+
+describe('observation boundaries', () => {
+  test('incomplete interaction and invalid service members cannot become snapshots', () => {
+    const item = summary('i1')
+    const forest = (member: InteractionSummary) => ({ data: forestPage([root('root1', [member])]) })
+    expect(observationData(forest(item), 'forest')).toEqual(forest(item).data)
+    for (const field of [
+      'failed_request',
+      'client_output_delivered',
+      'last_event_sequence',
+      'first_route_id',
+      'usage',
+      'debug_status',
+      'observation_gap',
+    ])
+      expect(() => observationData(forest({ ...item, [field]: undefined }), 'forest')).toThrow()
+    const request = clientErrorSummary('f1')
+    const data = { items: [request], total: 1, snapshot_sequence: 1, next_cursor: null }
+    expect(observationData({ data }, 'clientErrors')).toBe(data)
+    for (const services of [[null], [{}], [{ id: 's', name: 1 }]]) {
+      const bad = { ...request, services }
+      expect(() => observationData({ data: { ...data, items: [bad] } }, 'clientErrors')).toThrow()
+      expect(() =>
+        observationData({ data: { ...clientErrorDetail('f1'), request: bad } }, 'clientError', 'f1', 'run'),
+      ).toThrow()
+    }
+  })
+  test('details require complete trace manifests and upstream attempt diagnostics', () => {
+    const trace = {
+      trace_id: 't',
+      status: 'partial',
+      enabled: true,
+      bytes_written: 20,
+      event_count: 1,
+      reasons: ['interrupted'],
+    }
+    const attempt = {
+      id: 'a',
+      started_at: 5,
+      duration_ms: null,
+      status: 'failed',
+      backend_kind: 'provider',
+      provider_id: null,
+      provider_name: null,
+      upstream_model: null,
+      status_code: 502,
+      error_code: null,
+      error_source: 'upstream',
+    }
+    const upstream = {
+      error: { ...clientErrorSummary('f'), ...attempt, outcome: 'caused_failure' },
+      events: [],
+      snapshot_sequence: 1,
+      trace,
+      attempts: [attempt],
+    }
+    const detail = { ...detailFor('i'), runs: [{ ...eventRun([]), trace }] }
+    expect(observationData({ data: upstream }, 'upstreamError', 'a')).toBe(upstream)
+    expect(observationData({ data: detail }, 'interaction', 'i')).toBe(detail)
+    for (const invalid of [
+      { status: 'partial' },
+      { ...trace, reasons: null },
+      { ...trace, reasons: [null] },
+      ...[-1, 0.5].flatMap((value) => [
+        { ...trace, bytes_written: value },
+        { ...trace, event_count: value },
+      ]),
+    ]) {
+      expect(() => observationData({ data: { ...upstream, trace: invalid } }, 'upstreamError', 'a')).toThrow()
+      expect(() =>
+        observationData({ data: { ...clientErrorDetail('f'), trace: invalid } }, 'clientError', 'f', 'run'),
+      ).toThrow()
+      expect(() =>
+        observationData({ data: { ...detail, runs: [{ ...eventRun([]), trace: invalid }] } }, 'interaction', 'i'),
+      ).toThrow()
+    }
+    for (const invalid of [{ id: 'a' }, { ...attempt, backend_kind: undefined }, { ...attempt, duration_ms: 'bad' }])
+      expect(() => observationData({ data: { ...upstream, attempts: [invalid] } }, 'upstreamError', 'a')).toThrow()
+  })
+
+  test('project changes retire old references until the restored forest arrives', async () => {
+    const beta = deferred<ForestPage>()
+    const alpha = forestPage([root('alpha', [summary('a', { input: content('Alpha input') })])])
+    const h = harness({ forest: ({ project_id }) => (project_id === 'alpha' ? Promise.resolve(alpha) : beta.promise) })
+    h.controller.restoreState({ projectFilter: 'alpha' })
+    await h.controller.start()
+    expect(h.snap().latestInteraction?.id).toBe('a')
+    const pending = h.controller.applyFilters({ projectFilter: 'beta' })
+    expect(h.snap().canvasRoots).toEqual([])
+    expect(h.snap().latestInteraction).toBeUndefined()
+    h.controller.restoreState({ projectFilter: 'alpha' })
+    await h.controller.applyFilters()
+    beta.resolve(forestPage([root('beta', [summary('b')])]))
+    await pending
+    expect(h.snap().canvasRoots).toEqual(alpha.roots)
+    expect(h.snap().latestInteraction?.id).toBe('a')
+    h.controller.dispose()
+  })
+
+  test('filter replacement cannot append through the prior cursor', async () => {
+    const replacement = deferred<ForestPage>()
+    let count = 0
+    const h = harness({
+      forest: () => (++count === 1 ? Promise.resolve(forestPage([], { next_cursor: 'old' })) : replacement.promise),
+    })
+    await h.controller.start()
+    const pending = h.controller.applyFilters({ modelFilter: 'new' })
+    const append = h.controller.loadNextRootBatch()
+    replacement.resolve(forestPage([root('new', [summary('new')])]))
+    await Promise.all([pending, append])
+    expect(count).toBe(2)
+    expect(h.snap().canvasRoots[0]?.id).toBe('new')
+  })
+  for (const first of ['forest', 'detail'])
+    test(`authentication replays terminal event 11 between detail 10 and forest 12 (${first} first)`, async () => {
+      const forest = deferred<ForestPage>()
+      const detail = deferred<InteractionDetail>()
+      const running = { ...detailFor('i1', 10), runs: [{ ...eventRun([10]), status: 'running', finished_at: null }] }
+      let restoring = false
+      const h = harness({
+        forest: () => (restoring ? forest.promise : Promise.resolve(forestPage([], { snapshot_sequence: 9 }))),
+        interaction: () => (restoring ? detail.promise : Promise.resolve(running)),
+        interactionEvents: () => Promise.resolve({ runs: [eventRun([11])], snapshot_sequence: 11, next_cursor: null }),
+      })
+      await h.controller.start()
+      await h.controller.selectInteraction(summary('i1'))
+      restoring = true
+      const recovery = h.controller.refreshAuthentication(Promise.resolve(true))
+      const latest = forestPage([root('root1', [summary('i1', { last_event_sequence: 11 })])], {
+        snapshot_sequence: 12,
+      })
+      if (first === 'forest') forest.resolve(latest)
+      else detail.resolve(running)
+      await h.advance(0)
+      expect(h.subscription.starts).toEqual([9])
+      if (first === 'forest') detail.resolve(running)
+      else forest.resolve(latest)
+      await recovery
+      expect(h.subscription.starts).toEqual([9, 10])
+      await h.emit(streamEvent(11, 'i1', 999_500))
+      expect(h.snap().interactionDetail?.runs[0].status).toBe('completed')
+      expect(h.snap().interactionDetail?.snapshot_sequence).toBe(11)
+      h.controller.dispose()
+    })
+
+  test('reset replays from the oldest active snapshot', async () => {
+    const h = harness({
+      forest: () => Promise.resolve(forestPage([], { snapshot_sequence: 12 })),
+      interaction: () => Promise.resolve(detailFor('i1', 11)),
+      clientErrors: () => Promise.resolve({ items: [], total: 0, next_cursor: null, snapshot_sequence: 9 }),
+    })
+    await h.controller.start()
+    await h.controller.selectInteraction(summary('i1'))
+    await h.emit({ type: 'reset_required', snapshot_sequence: 8 })
+    expect(h.subscription.setCursorCalls.at(-1)).toBe(11)
+    await h.controller.tabChanged('client-errors')
+    await h.emit({ type: 'reset_required', snapshot_sequence: 8 })
+    expect(h.subscription.setCursorCalls.at(-1)).toBe(9)
+  })
+  test('only a current denial can clear a workspace', async () => {
+    const old = deferred<InteractionDetail>()
+    const denied = Object.assign(new Error('denied'), { status: 403 })
+    const h = harness({
+      interaction: (id) =>
+        id === 'old' ? old.promise : id === 'new' ? Promise.resolve(detailFor(id)) : Promise.reject(denied),
+    })
+    await h.controller.start()
+    const pending = h.controller.selectInteraction(summary('old'))
+    await h.controller.selectInteraction(summary('new'))
+    old.reject(denied)
+    await pending
+    expect(h.snap().interactionDetail?.interaction.id).toBe('new')
+    await h.controller.selectInteraction(summary('forbidden'))
+    expect(h.snap().interactionDetail).toBeUndefined()
+    expect(h.snap().canvasRoots).toEqual([])
+    expect(h.subscription.closed).toBe(true)
+  })
+  test('authentication clears displayed details and stops old live deliveries', async () => {
+    const h = harness()
+    await h.controller.start()
+    await h.controller.selectInteraction(summary('i1'))
+    expect(h.snap().interactionDetail?.interaction.id).toBe('i1')
+    await h.emit({ type: 'live_content', block: block('before', 'i1') })
+    await h.controller.refreshAuthentication(Promise.resolve(false))
+    expect(h.scopes[0]?.closed).toBe(true)
+    h.emitLive(0, { type: 'live_content', block: block('after', 'i1') })
+    expect(h.snap().interactionDetail).toBeUndefined()
+    expect(h.snap().selectedLiveBlocks).toEqual([])
+  })
+
+  test('authentication separates old and new client and upstream queries, including queued appends', async () => {
+    const oldClient = deferred<ClientErrorPage>()
+    const oldUpstream = deferred<UpstreamErrorPage>()
+    const renewal = deferred<boolean>()
+    let clientCalls = 0
+    let upstreamCalls = 0
+    const clientPage = (id: string) => ({
+      items: [clientErrorSummary(id)],
+      total: 1,
+      next_cursor: id,
+      snapshot_sequence: 10,
+    })
+    const upstreamPage = (id: string) => ({
+      items: [
+        {
+          ...clientErrorSummary(id),
+          run_id: 'run',
+          provider_id: null,
+          provider_name: null,
+          upstream_model: null,
+          outcome: 'recovered' as const,
+        },
+      ],
+      total: 1,
+      next_cursor: id,
+      snapshot_sequence: 10,
+    })
+    const h = harness({
+      clientErrors: () => (++clientCalls === 1 ? oldClient.promise : Promise.resolve(clientPage('new-client'))),
+      upstreamErrors: () =>
+        ++upstreamCalls === 1 ? oldUpstream.promise : Promise.resolve(upstreamPage('new-upstream')),
+    })
+    await h.controller.start()
+    const pending = [
+      h.controller.loadClientErrors(),
+      h.controller.loadClientErrors(false),
+      h.controller.loadUpstreamErrors(),
+    ]
+    const recovery = h.controller.refreshAuthentication(renewal.promise)
+    renewal.resolve(true)
+    await recovery
+    const fresh = [h.controller.loadClientErrors(), h.controller.loadUpstreamErrors()]
+    expect([clientCalls, upstreamCalls]).toEqual([2, 2])
+    await Promise.all(fresh)
+    oldClient.resolve(clientPage('old-client'))
+    oldUpstream.resolve(upstreamPage('old-upstream'))
+    await Promise.all(pending)
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['new-client'])
+    expect(h.snap().upstreamErrors.map((item) => item.id)).toEqual(['new-upstream'])
+    expect(h.snap().clientErrorCursor).toBe('new-client')
+    expect(h.snap().upstreamErrorCursor).toBe('new-upstream')
+    expect([clientCalls, upstreamCalls]).toEqual([2, 2])
+    h.controller.dispose()
+  })
+
+  test('authentication removes visible errors and discards a delayed background replacement', async () => {
+    const old = deferred<ClientErrorPage>()
+    let calls = 0
+    const h = harness({
+      clientErrors: () =>
+        ++calls === 2
+          ? old.promise
+          : Promise.resolve({
+              items: [clientErrorSummary(calls === 1 ? 'previous' : 'authorized')],
+              total: 1,
+              next_cursor: null,
+              snapshot_sequence: 10,
+            }),
+    })
+    h.controller.restoreState({ activeTab: 'client-errors' })
+    await h.controller.start()
+    await h.emit(streamEvent(11, 'i1', 999_500))
+    expect(calls).toBe(2)
+    const recovery = h.controller.refreshAuthentication(Promise.resolve(true))
+    expect(h.snap().clientErrors).toEqual([])
+    await recovery
+    old.resolve({ items: [clientErrorSummary('late')], total: 1, next_cursor: 'stale', snapshot_sequence: 99 })
+    await h.advance(0)
+    expect(h.snap().clientErrors.map((item) => item.id)).toEqual(['authorized'])
+    expect(h.snap().clientErrorCursor).toBeNull()
+    h.controller.dispose()
+  })
+
+  test('a delayed forest and append cannot replace or join the new identity page', async () => {
+    const old = deferred<ForestPage>()
+    const oldAppend = deferred<ForestPage>()
+    let calls = 0
+    const h = harness({
+      forest: (query) => {
+        if (query.cursor === 'old') return oldAppend.promise
+        if (query.cursor === 'fresh') return Promise.resolve(forestPage([root('more', [summary('more')])]))
+        if (++calls === 2) return old.promise
+        const id = calls === 1 ? 'old' : 'fresh'
+        return Promise.resolve(forestPage([root(id, [summary(id)])], { next_cursor: id }))
+      },
+    })
+    await h.controller.start()
+    const append = h.controller.loadNextRootBatch()
+    const replace = h.controller.reloadForest()
+    const renewal = deferred<boolean>()
+    const recovery = h.controller.refreshAuthentication(renewal.promise)
+    old.resolve(forestPage([root('stale', [summary('stale')])], { snapshot_sequence: 99 }))
+    await replace
+    expect(h.snap().canvasRoots).toEqual([])
+    renewal.resolve(true)
+    await recovery
+    const fresh = h.controller.loadNextRootBatch()
+    expect(fresh).not.toBe(append)
+    oldAppend.resolve(forestPage([root('stale-more', [summary('stale-more')])]))
+    await Promise.all([fresh, append])
+    expect(h.snap().canvasRoots.map((item) => item.id)).toEqual(['fresh', 'more'])
+    h.controller.dispose()
+  })
+
+  test('a second 401 takes over while the first authorized detail is pending', async () => {
+    const first = deferred<InteractionDetail>()
+    const started = deferred<void>()
+    let calls = 0
+    const h = harness({
+      interaction: () => {
+        if (++calls === 2) {
+          started.resolve()
+          return first.promise
+        }
+        return Promise.resolve({ ...detailFor('i1'), output_text: calls === 1 ? 'original' : 'latest' })
+      },
+    })
+    await h.controller.start()
+    await h.controller.selectInteraction(summary('i1'))
+    const recovery = h.controller.refreshAuthentication(Promise.resolve(true))
+    await started.promise
+    await h.controller.refreshAuthentication(Promise.resolve(true))
+    expect(h.snap().interactionDetail?.output_text).toBe('latest')
+    first.resolve({ ...detailFor('i1', 90), output_text: 'stale' })
+    await recovery
+    expect(h.snap().interactionDetail?.output_text).toBe('latest')
+    expect(h.scopes).toEqual([
+      { id: 'i1', closed: true },
+      { id: 'i1', closed: false },
+    ])
+    await h.emit({ type: 'live_content', block: block('latest', 'i1') })
+    expect(h.snap().selectedLiveBlocks[0]?.block_id).toBe('latest')
+    h.controller.dispose()
+  })
+
+  test('a pre-refresh detail cannot reopen live or replace the authorized snapshot', async () => {
+    const old = deferred<InteractionDetail>()
+    const renewal = deferred<boolean>()
+    let calls = 0
+    const h = harness({
+      interaction: () => (++calls === 1 ? old.promise : Promise.resolve({ ...detailFor('i1'), output_text: 'fresh' })),
+    })
+    await h.controller.start()
+    const pending = h.controller.selectInteraction(summary('i1'))
+    const recovery = h.controller.refreshAuthentication(renewal.promise)
+    old.resolve({ ...detailFor('i1', 90), output_text: 'stale' })
+    await pending
+    expect(h.snap().interactionDetail).toBeUndefined()
+    expect(h.scopes).toEqual([{ id: 'i1', closed: true }])
+    renewal.resolve(true)
+    await recovery
+    expect(h.snap().interactionDetail?.output_text).toBe('fresh')
+    expect(h.scopes.at(-1)?.closed).toBe(false)
+    h.controller.dispose()
+  })
+
+  for (const mode of ['older', 'incremental'])
+    test(`401 during ${mode} events restores the selected detail and live from a clean snapshot`, async () => {
+      const page = deferred<InteractionEventsPage>()
+      let calls = 0
+      const h = harness({
+        interaction: () =>
+          Promise.resolve({
+            ...detailFor('i1', ++calls === 1 ? 10 : 12),
+            older_events_cursor: 9,
+            runs: [eventRun([calls === 1 ? 10 : 12])],
+          }),
+        interactionEvents: () => page.promise,
+      })
+      await h.controller.start()
+      await h.controller.selectInteraction(summary('i1'))
+      const pending = mode === 'older' ? h.controller.loadOlderEvents() : h.emit(streamEvent(11, 'i1', 999_500))
+      await h.advance(0)
+      expect(h.calls.some((c) => c.method === 'interactionEvents')).toBe(true)
+      await h.controller.refreshAuthentication(Promise.resolve(true))
+      page.resolve({ runs: [eventRun([3])], snapshot_sequence: 11, next_cursor: null })
+      await pending
+      await h.advance(0)
+      expect(h.snap().interactionDetail?.runs[0].events.map((e) => e.sequence)).toEqual([12])
+      expect(h.scopes).toEqual([
+        { id: 'i1', closed: true },
+        { id: 'i1', closed: false },
+      ])
+      await h.emit({ type: 'live_content', block: block('fresh', 'i1') })
+      expect(h.snap().selectedLiveBlocks[0]?.block_id).toBe('fresh')
+      h.controller.dispose()
+    })
+
+  test('selection change and disconnection evict cached text and live revisions', async () => {
+    const h = harness()
+    await h.controller.start()
+    await h.controller.selectInteraction(summary('i1'))
+    h.cached.add('preview')
+    await h.emit({ type: 'live_content', block: block('old', 'i1') })
+    h.disconnect()
+    expect(h.cached.size).toBe(0)
+    expect(h.snap().selectedLiveBlocks).toEqual([])
+    h.cached.add('preview')
+    await h.emit({ type: 'live_content', block: block('new', 'i1') })
+    await h.controller.selectInteraction(summary('i2'))
+    expect(h.cached.size).toBe(0)
+    expect(h.snap().selectedLiveBlocks).toEqual([])
+  })
+})
 
 describe('start and forest paging', () => {
   test('start loads the forest, opens the stream at the page snapshot, and publishes roots', async () => {
@@ -539,6 +954,19 @@ describe('stream updates', () => {
 })
 
 describe('selection races', () => {
+  test('clearing a hidden workspace invalidates detail and stream ownership', async () => {
+    const detail = deferred<InteractionDetail>()
+    const h = harness({ interaction: () => detail.promise })
+    await h.controller.start()
+    const pending = h.controller.selectInteraction(summary('i1'))
+    h.controller.clearSensitive()
+    detail.resolve(detailFor('i1'))
+    await pending
+    expect(h.snap().interactionDetail).toBeUndefined()
+    expect(h.snap().canvasRoots).toEqual([])
+    expect(h.subscription.closed).toBe(true)
+    expect(h.scopes[0].closed).toBe(true)
+  })
   test('scope snapshots sync directly and closed or superseded scopes cannot supply body', async () => {
     const h = harness()
     await h.controller.start()
@@ -896,7 +1324,7 @@ describe('bounded refresh orchestration', () => {
     expect(h.snap().loadError).toBeUndefined()
     expect(h.snap().interactionDetail?.snapshot_sequence).toBe(0)
     expect(h.scopes.map((scope) => scope.closed)).toEqual([true, false])
-    expect(h.subscription.setCursorCalls).toEqual([10])
+    expect(h.subscription.setCursorCalls).toEqual([0])
     h.controller.dispose()
   })
 
@@ -919,7 +1347,7 @@ describe('bounded refresh orchestration', () => {
     expect(h.snap().clientErrorDetailError).toBeUndefined()
     expect(h.snap().loadError).toBeUndefined()
     expect(h.snap().clientErrorDetail?.request.id).toBe('f1')
-    expect(h.subscription.setCursorCalls).toEqual([10])
+    expect(h.subscription.setCursorCalls).toEqual([0])
     h.controller.dispose()
   })
 

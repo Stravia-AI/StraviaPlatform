@@ -1,3 +1,6 @@
+import type { Readings, StatsSeries } from '../src/lib/types'
+import { emptyStats } from './stats-fixtures'
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -17,6 +20,7 @@ test('resource history keeps live readings separate, including missing values an
     const range = new URL(route.request().url()).searchParams.get('range')
     if (range === 'hour' && ++live > 1) return route.fulfill({ status: 503, json: { error: 'offline' } })
     const avg = {
+      ...emptyStats.readings,
       host_cpu_percent: range === 'hour' ? 25 : 10,
       service_cpu_percent: null,
       service_memory_bytes: 512 * 1024 ** 2,
@@ -30,7 +34,15 @@ test('resource history keeps live readings separate, including missing values an
     return route.fulfill({
       json: {
         data: {
-          info: { hostname: 'edge', logical_cpus: 8, container: true, uptime_secs: 1000 },
+          info: {
+            os: null,
+            memory_total_bytes: null,
+            data_disk_available_bytes: null,
+            hostname: 'edge',
+            logical_cpus: 8,
+            container: true,
+            uptime_secs: 1000,
+          },
           version: '1.0',
           current: avg,
           interval_ms,
@@ -64,10 +76,11 @@ test('global cost, activity and project ranking cover every project independentl
   page,
 }) => {
   await page.addInitScript(() => localStorage.setItem('stravia-experimental-features', 'true'))
-  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
   const currency = { kind: 'usd', symbol: '$' }
   const money = (amount: string) => ({ amount, known_count: 1, unknown_count: 0 })
   const projects = Array.from({ length: 9 }, (_, index) => ({
+    ...emptyStats.project,
     project_id: 'p' + (index + 1),
     project_name: 'Team ' + (index + 1),
     request_count: index + 1,
@@ -84,6 +97,7 @@ test('global cost, activity and project ranking cover every project independentl
       : url.pathname.endsWith('/series')
         ? [
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')),
               bucket_ms: 900000,
               total_input_tokens: 123,
@@ -93,6 +107,7 @@ test('global cost, activity and project ranking cover every project independentl
               request_count: 45,
             },
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')) + 900000,
               bucket_ms: 900000,
               total_input_tokens: null,
@@ -102,6 +117,7 @@ test('global cost, activity and project ranking cover every project independentl
           ]
         : url.pathname.endsWith('/overview')
           ? {
+              ...emptyStats.overview,
               total_requests: 45,
               failed_request_count: 3,
               total_input_tokens: 123,
@@ -150,7 +166,14 @@ test('subscription-only buckets do not count as request activity', async ({ page
   await page.route('**/api/v1/stats/series?**', (route) => {
     const start = Number(new URL(route.request().url()).searchParams.get('start_at'))
     const data = [
-      { bucket_start: start, bucket_ms: 900000, request_count: 0, total_input_tokens: null, total_output_tokens: null },
+      {
+        ...emptyStats.series,
+        bucket_start: start,
+        bucket_ms: 900000,
+        request_count: 0,
+        total_input_tokens: null,
+        total_output_tokens: null,
+      },
     ]
     return route.fulfill({ json: { data } })
   })
@@ -169,7 +192,7 @@ test('a repeated connection issue keeps each affected provider reachable without
     is_enabled: true,
     credential_status: name === 'North' ? 'valid' : 'invalid',
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const issues = page.getByRole('region', { name: 'Provider status' })
@@ -204,7 +227,7 @@ test('the allowance preview links to all providers even when more than five need
       ],
     },
   }))
-  await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/provider-allowances', (route) => route.fulfill({ json: { data: routePage(data) } }))
   await page.setViewportSize({ width: 320, height: 700 })
   await page.goto('/admin')
   const preview = page.getByRole('region', { name: 'Allowance overview' })
@@ -247,11 +270,13 @@ test('resource errors stay independent, recover on retry, and open the affected 
   })
   await page.route('**/api/v1/workers', (route) =>
     route.fulfill({
-      json: { data: [{ id: 'edge', name: 'Edge', admin_state: 'active', connection_state: 'offline' }] },
+      json: { data: routePage([{ id: 'edge', name: 'Edge', admin_state: 'active', connection_state: 'offline' }]) },
     }),
   )
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: [{ id: 'bad', name: 'Echo', is_enabled: true, credential_status: 'invalid' }] } }),
+    route.fulfill({
+      json: { data: routePage([{ id: 'bad', name: 'Echo', is_enabled: true, credential_status: 'invalid' }]) },
+    }),
   )
   let unavailable = true
   await page.route('**/api/v1/provider-allowances', (route) =>
@@ -259,7 +284,7 @@ test('resource errors stay independent, recover on retry, and open the affected 
       ? route.fulfill({ status: 503 })
       : route.fulfill({
           json: {
-            data: [
+            data: routePage([
               {
                 provider_id: 'low',
                 provider_name: 'Alpha',
@@ -283,14 +308,16 @@ test('resource errors stay independent, recover on retry, and open the affected 
                 provider_name: 'Bravo',
                 snapshot: { status: 'stale', allowances: [{ condition: 'normal' }], models: [] },
               },
-            ],
+            ]),
           },
         }),
   )
   let range: URLSearchParams
   await page.route('**/api/v1/stats/overview**', (route) => {
     range = new URL(route.request().url()).searchParams
-    return route.fulfill({ json: { data: { total_requests: 9, failed_request_count: 3, upstream_error_count: 5 } } })
+    return route.fulfill({
+      json: { data: { ...emptyStats.overview, total_requests: 9, failed_request_count: 3, upstream_error_count: 5 } },
+    })
   })
   await page.route('**/api/v1/observations/client-errors**', (route) =>
     route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } }),
@@ -324,4 +351,162 @@ test('resource errors stay independent, recover on retry, and open the affected 
   expect(query.get('type')).toBe('failed')
   expect(query.get('start_at')).toBe(range!.get('start_at'))
   expect(query.get('end_at')).toBe(range!.get('end_at'))
+})
+
+test('invalid project and resource responses stay isolated and do not expose diagnostics', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.route('**/api/v1/stats/projects**', (route) => route.fulfill({ json: { data: { request_count: 3 } } }))
+  await page.route('**/api/v1/stats/runtime-resources**', (route) =>
+    route.fulfill({ contentType: 'application/json', body: 'private-diagnostic' }),
+  )
+  await page.goto('/admin')
+  await expect(page.getByRole('region', { name: 'Projects by requests' })).toContainText('Request failed')
+  await expect(page.getByRole('region', { name: 'Runtime resources' }).getByRole('alert')).toContainText(
+    'Request failed',
+  )
+  await expect(page.locator('body')).not.toContainText('private-diagnostic')
+  expect(errors).toEqual([])
+})
+
+test('resource detail sheet adapts Y-axis left padding for wide memory, rate and Chinese token labels without clipping', async ({
+  page,
+}) => {
+  const preferences = new Map([
+    [
+      'playwright-admin',
+      {
+        theme: null,
+        palette: null,
+        locale: 'zh-CN',
+        number_scale: 'chinese',
+        experimental: null,
+        background: null,
+        custom: null,
+        image: null,
+      },
+    ],
+  ])
+  await prepareApp(page, { preferences })
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  const at = Date.now()
+  const avg = {
+    ...emptyStats.readings,
+    host_cpu_percent: 45,
+    service_cpu_percent: 22,
+    host_memory_bytes: 12.5 * 1024 ** 3,
+    service_memory_bytes: 4.5 * 1024 ** 3,
+    host_read_bps: 102.4 * 1000 ** 2,
+    host_write_bps: 48 * 1000 ** 2,
+    service_read_bps: 32 * 1000 ** 2,
+    service_write_bps: 18 * 1000 ** 2,
+    host_rx_bps: 99.9 * 1000 ** 2,
+    host_tx_bps: 32 * 1000 ** 2,
+  } satisfies Readings
+  const interval_ms = 5000
+  const points = [2, 1, 0].map((i) => ({ at: at - interval_ms * i, avg, peak: null }))
+  await page.route('**/api/v1/stats/runtime-resources?**', (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          info: {
+            os: 'Linux',
+            memory_total_bytes: 32 * 1024 ** 3,
+            data_disk_available_bytes: 100 * 1024 ** 3,
+            hostname: 'edge',
+            logical_cpus: 8,
+            container: true,
+            uptime_secs: 1000,
+          },
+          version: '1.0',
+          current: avg,
+          interval_ms,
+          sampled_at: at,
+          points,
+        },
+      },
+    }),
+  )
+  await page.route('**/api/v1/stats/series?**', (route) => {
+    const url = new URL(route.request().url())
+    const start = Number(url.searchParams.get('start_at'))
+    const bucketMs = Number(url.searchParams.get('bucket')) * 1000
+    const row = {
+      ...emptyStats.series,
+      bucket_start: start,
+      bucket_ms: bucketMs,
+      request_count: 10,
+      total_input_tokens: 4_500_000_000_000_000,
+      total_output_tokens: 0,
+      avg_duration_ms: 1800,
+      avg_first_token_ms: 1200,
+      avg_output_tps: 42,
+    } satisfies StatsSeries
+    return route.fulfill({ json: { data: [row] } })
+  })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/admin')
+  const resources = page.getByRole('region', { name: '运行资源' })
+  await resources.getByRole('button', { name: '资源详情' }).click()
+  const sheet = page.getByRole('dialog')
+  await expect(sheet).toBeVisible()
+
+  // Section 2（CPU/内存/磁盘读取/磁盘写入/网络 I/O）与 Section 3（请求量/Token/首字延迟）共 8 张趋势图，
+  // 显式等齐全部 8 张图及延迟/中文宽刻度就绪后再测几何，避免抢在 Section 3 离开 Skeleton 前读取。
+  const expectedChartLabels = [
+    'CPU',
+    '内存',
+    '磁盘读取',
+    '磁盘写入',
+    '网络 I/O',
+    '请求量',
+    'Token',
+    '首字延迟',
+  ] as const
+  const sliders = sheet.locator('[role="slider"]')
+  await expect(sliders).toHaveCount(expectedChartLabels.length)
+  for (const chartLabel of expectedChartLabels) {
+    await expect(
+      sheet.getByRole('slider', { name: chartLabel, exact: true }).locator('svg text[text-anchor="end"]').first(),
+    ).toBeVisible()
+  }
+  await page.evaluate(() => document.fonts.ready)
+
+  const charts = await sheet.evaluate((dialogEl) => {
+    const dialogRect = dialogEl.getBoundingClientRect()
+    return Array.from(dialogEl.querySelectorAll<HTMLElement>('[role="slider"]')).map((slider) => {
+      const svg = slider.querySelector<SVGSVGElement>('svg')!
+      const svgRect = svg.getBoundingClientRect()
+      const yTicks = Array.from(svg.querySelectorAll<SVGTextElement>('text[text-anchor="end"]'))
+        // 排除 X 轴最右侧（y 靠近 svg 底部）的刻度标签，仅保留 Y 轴刻度。
+        .filter((node) => Number(node.getAttribute('y')) < Number(svg.getAttribute('height')) - 14)
+        .map((node) => {
+          const box = node.getBoundingClientRect()
+          return { text: node.textContent?.trim() ?? '', left: box.left, right: box.right }
+        })
+      return {
+        label: slider.getAttribute('aria-label') ?? '',
+        dialogLeft: dialogRect.left,
+        svgLeft: svgRect.left,
+        yTicks,
+      }
+    })
+  })
+
+  expect(charts.map((chart) => chart.label)).toEqual([...expectedChartLabels])
+  const ticksByLabel = new Map(charts.map((chart) => [chart.label, chart.yTicks.map((tick) => tick.text)]))
+  expect(ticksByLabel.get('内存')?.some((label) => /GiB$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('磁盘读取')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('磁盘写入')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('网络 I/O')?.some((label) => /MB\/s$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('Token')?.some((label) => /万亿$/.test(label))).toBe(true)
+  expect(ticksByLabel.get('首字延迟')?.some((label) => /ms$|s$/.test(label))).toBe(true)
+
+  for (const chart of charts) {
+    expect(chart.yTicks.length, chart.label).toBeGreaterThanOrEqual(2)
+    for (const tick of chart.yTicks) {
+      expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.svgLeft - 0.5)
+      expect(tick.left, `${chart.label}: ${tick.text}`).toBeGreaterThanOrEqual(chart.dialogLeft - 0.5)
+    }
+  }
 })

@@ -907,8 +907,8 @@ fn experience_metadata(exp: &serde_json::Map<String, Value>) -> BTreeMap<String,
     );
     let output_limit = model
         .and_then(|m| m.get("outputTokenLimit"))
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
         .filter(|&n| n > 0);
     if let Some(output_limit) = output_limit {
         metadata.insert("maxOutputTokens".into(), json!(output_limit));
@@ -931,6 +931,9 @@ fn experience_metadata(exp: &serde_json::Map<String, Value>) -> BTreeMap<String,
             &experiments,
         );
         metadata.insert("limit".into(), json!({"context": compaction_context}));
+    }
+    if let Some(output) = output_limit {
+        metadata.entry("limit".to_owned()).or_insert(Value::Null)["output"] = output.into();
     }
     if let Some(supports) = model
         .and_then(|m| m.get("supportsThinking"))
@@ -1083,7 +1086,10 @@ mod tests {
             json!(["medium", "high"])
         );
         // 1_048_576 - max(65_536, 40_000) = 983_040 → capped at agy's 256_000 compaction threshold.
-        assert_eq!(model.metadata["limit"], json!({"context": 256_000}));
+        assert_eq!(
+            model.metadata["limit"],
+            json!({"context": 256_000, "output":65_536})
+        );
     }
 
     #[test]
@@ -1320,12 +1326,18 @@ mod tests {
             .iter()
             .find(|m| m.id == "claude-opus-5-5")
             .unwrap();
-        assert_eq!(opus.metadata["limit"], json!({"context": 840_000}));
+        assert_eq!(
+            opus.metadata["limit"],
+            json!({"context": 840_000, "output":128_000})
+        );
         let flash = discovered
             .models
             .iter()
             .find(|m| m.id == "gemini-3-flash")
             .unwrap();
-        assert_eq!(flash.metadata["limit"], json!({"context": 128_000}));
+        assert_eq!(
+            flash.metadata["limit"],
+            json!({"context": 128_000, "output":65_536})
+        );
     }
 }

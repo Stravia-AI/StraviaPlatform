@@ -489,6 +489,50 @@ struct RejectionRow {
 }
 
 impl super::InteractionObservation {
+    /// 按 (id, kind) 稳定翻页，只向授权层交付候选，不作为读取凭据。
+    pub async fn target_ids(
+        &self,
+        target: ObservationTarget,
+        project: Option<&str>,
+        after: Option<(&str, &str)>,
+    ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+        let source = match target {
+            ObservationTarget::Interaction => {
+                "SELECT id, '' AS kind, project_id FROM interaction_observations".to_owned()
+            }
+            ObservationTarget::Rejection => {
+                "SELECT id, '' AS kind, project_id FROM rejected_request_observations".to_owned()
+            }
+            ObservationTarget::ClientError => client_errors::client_error_select(),
+            ObservationTarget::UpstreamError => format!(
+                "SELECT id, '' AS kind, project_id FROM ({}) AS attempts",
+                upstream::upstream_error_select()
+            ),
+        };
+        macro_rules! page {
+            ($pool:expr,$db:ty) => {{
+                let mut sql = QueryBuilder::<$db>::new("SELECT id, kind, project_id FROM (");
+                sql.push(&source).push(") AS targets WHERE 1=1");
+                if let Some(project) = project {
+                    sql.push(" AND project_id=").push_bind(project);
+                }
+                if let Some((id, kind)) = after {
+                    sql.push(" AND (id,kind) > (")
+                        .push_bind(id)
+                        .push(",")
+                        .push_bind(kind)
+                        .push(")");
+                }
+                sql.push(" ORDER BY id, kind LIMIT 256");
+                sql.build_query_as().fetch_all($pool).await?
+            }};
+        }
+        Ok(match &self.inner.store {
+            ObservationStore::Sqlite(pool, _) => page!(pool, sqlx::Sqlite),
+            ObservationStore::Postgres(pool, _) => page!(pool, sqlx::Postgres),
+        })
+    }
+
     /// 内容端点：只返回被可见 Observation 引用的正文。
     ///
     /// `ids` 必须是 1 至 [`MAX_OBSERVATION_CONTENT_IDS`] 个正整数，否则返回
@@ -511,8 +555,9 @@ impl super::InteractionObservation {
     pub async fn content_interactions(
         &self,
         ids: &[i64],
+        project: Option<&str>,
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        self.inner.store.content_interactions(ids).await
+        self.inner.store.content_interactions(ids, project).await
     }
 
     /// 读取已落库的命中记录；排队中的命中可能暂不可见，不等待无关观测写入或 Debug 刷盘。
@@ -532,6 +577,77 @@ impl super::InteractionObservation {
             .store
             .credential_discovery_record(sequence, index)
             .await
+    }
+
+    /// 同一来源字段可能同时命中新建与复用映射。缺少位置或事件被截断时不可证明覆盖完整。
+    pub async fn credential_field_coverage(
+        &self,
+        record: &CredentialDiscoveryRecord,
+        hit: &CredentialDiscoveryHit,
+    ) -> anyhow::Result<Option<Vec<(String, String, i64)>>> {
+        let Some(run) = &record.run_id else {
+            return Ok(None);
+        };
+        // 同一快照核对最后一个发布句柄释放后的收据、事件总数和缺口。
+        const SQL:&str="SELECT e.occurred_at,e.attrs,f.attrs FROM observation_events e
+            JOIN interaction_observations i ON i.id=e.interaction_id
+            JOIN inference_run_observations r ON r.id=e.run_id AND r.interaction_id=i.id
+            JOIN observation_events f ON f.run_id=r.id AND f.interaction_id=i.id AND f.kind='credential_publication_finished' AND f.sequence>e.sequence
+            WHERE e.interaction_id=$1 AND e.run_id=$2 AND NOT i.observation_gap
+            AND EXISTS (SELECT 1 FROM observation_events t WHERE t.run_id=r.id AND t.kind='run_finished' AND t.sequence<f.sequence)
+            AND r.status IN ('completed','waiting_client','superseded') AND r.finished_at IS NOT NULL AND NOT r.user_interrupted AND r.background_active=0
+            AND NOT EXISTS (SELECT 1 FROM observation_events g WHERE g.interaction_id=i.id AND g.kind='observation_gap')
+            AND e.kind IN ('credential_mappings_created','credential_mappings_reused')";
+        type CredentialCoverageRow = (i64, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<CredentialCoverageRow> = match &self.inner.store {
+            ObservationStore::Sqlite(pool, _) => {
+                sqlx::query_as(SQL)
+                    .bind(&record.interaction_id)
+                    .bind(run)
+                    .fetch_all(pool)
+                    .await?
+            }
+            ObservationStore::Postgres(pool, _) => {
+                sqlx::query_as(SQL)
+                    .bind(&record.interaction_id)
+                    .bind(run)
+                    .fetch_all(pool)
+                    .await?
+            }
+        };
+        let Some((_, _, Some(receipt))) = rows.first() else {
+            return Ok(None);
+        };
+        if decode_event_attrs(Some(receipt))?["credential_events"].as_u64()
+            != Some(rows.len() as u64)
+        {
+            return Ok(None);
+        }
+        let mut coverage = Vec::new();
+        for (at, attrs, _) in rows {
+            let payload = decode_discovery_payload(attrs.as_deref())?;
+            if payload.omitted_discoveries != 0 || payload.discoveries.is_empty() {
+                return Ok(None);
+            }
+            for discovery in payload.discoveries {
+                if discovery.omitted_locators != 0 || discovery.locators.is_empty() {
+                    return Ok(None);
+                }
+                for location in discovery.locators {
+                    if location.source_type == hit.source_type
+                        && location.tool_id == hit.tool_id
+                        && location.latest_input == hit.latest_input
+                    {
+                        let Some(marker) = discovery.marker.as_ref().filter(|v| !v.is_empty())
+                        else {
+                            return Ok(None);
+                        };
+                        coverage.push((marker.clone(), location.rule_id, at));
+                    }
+                }
+            }
+        }
+        Ok(Some(coverage))
     }
 
     pub async fn credential_discovery_hit_context(
@@ -570,6 +686,8 @@ struct DiscoveryEventRow {
 
 #[derive(serde::Deserialize)]
 struct DiscoveryPayload {
+    #[serde(default)]
+    omitted_discoveries: usize,
     discoveries: Vec<CredentialDiscovery>,
 }
 
@@ -664,6 +782,7 @@ fn push_reuse_cursor_postgres(
 fn decode_discovery_payload(attrs: Option<&[u8]>) -> anyhow::Result<DiscoveryPayload> {
     let Some(attrs) = attrs else {
         return Ok(DiscoveryPayload {
+            omitted_discoveries: 0,
             discoveries: Vec::new(),
         });
     };
@@ -1474,7 +1593,16 @@ impl ObservationStore {
                         let status = debug.remove(&row.id).unwrap_or(RunDebugStatus::None);
                         let input = summaries.input(&row.id);
                         let output = summaries.output(&row.id);
-                        let mut interaction = summary(row, is_matched, input, output);
+                        let tool_call_count = summaries.tool_call_count(&row.id);
+                        let thinking_count = summaries.thinking_count(&row.id);
+                        let mut interaction = summary(
+                            row,
+                            is_matched,
+                            input,
+                            output,
+                            tool_call_count,
+                            thinking_count,
+                        );
                         interaction.context_events = events;
                         interaction.debug_status = status.as_str().into();
                         change.interactions.push(interaction);
@@ -1528,7 +1656,9 @@ impl ObservationStore {
                         let hit = matched.contains(&row.id);
                         let input = summaries.input(&row.id);
                         let output = summaries.output(&row.id);
-                        summary(row, hit, input, output)
+                        let tool_call_count = summaries.tool_call_count(&row.id);
+                        let thinking_count = summaries.thinking_count(&row.id);
+                        summary(row, hit, input, output, tool_call_count, thinking_count)
                     })
                     .collect();
                 interactions.sort_by(|a, b| {
@@ -1612,6 +1742,8 @@ impl ObservationStore {
             matched.contains(id),
             selected_input,
             selected_output,
+            summaries.tool_call_count(id),
+            summaries.thinking_count(id),
         );
         let mut root_interactions: Vec<_> = root_rows
             .into_iter()
@@ -1619,7 +1751,9 @@ impl ObservationStore {
                 let hit = matched.contains(&row.id);
                 let input = summaries.input(&row.id);
                 let output = summaries.output(&row.id);
-                summary(row, hit, input, output)
+                let tool_call_count = summaries.tool_call_count(&row.id);
+                let thinking_count = summaries.thinking_count(&row.id);
+                summary(row, hit, input, output, tool_call_count, thinking_count)
             })
             .collect();
         let snapshot_sequence = read.sequence;
@@ -1719,6 +1853,13 @@ impl ObservationStore {
         for run in runs {
             let trace = self.manifest_for_run(&run.id).await?;
             let linked_ops = self.flight_recorder().linked_ops_for_run(&run.id);
+            let prefix_diagnostics = if trace.is_some() {
+                self.flight_recorder()
+                    .prefix_diagnostics_for_run(&run.id)
+                    .await
+            } else {
+                Vec::new()
+            };
             let run_events = by_run.remove(&run.id).unwrap_or_default();
             details.push(RunDetail {
                 id: run.id,
@@ -1750,6 +1891,7 @@ impl ObservationStore {
                 events: run_events,
                 trace,
                 linked_ops,
+                prefix_diagnostics,
             });
         }
         Ok(details)
@@ -1850,11 +1992,11 @@ impl ObservationStore {
         use tracing::Instrument as _;
         let limit = query.limit.unwrap_or(200) as usize;
         let forward = query.after_sequence.is_some();
+        // 发布收据仅用于正文完整性校验，不占用时间线页大小或游标。
+        const TIMELINE: &str = "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE kind<>'credential_publication_finished' AND interaction_id=";
         let mut events = match self {
             Self::Sqlite(pool, _) => {
-                let mut sql = QueryBuilder::<sqlx::Sqlite>::new(
-                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=",
-                );
+                let mut sql = QueryBuilder::<sqlx::Sqlite>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
                     sql.push(" AND sequence>").push_bind(after);
@@ -1875,9 +2017,7 @@ impl ObservationStore {
                 map_sqlite_events(rows?)?
             }
             Self::Postgres(pool, _) => {
-                let mut sql = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=",
-                );
+                let mut sql = QueryBuilder::<sqlx::Postgres>::new(TIMELINE);
                 sql.push_bind(id).push(" AND sequence<=").push_bind(through);
                 if let Some(after) = query.after_sequence {
                     sql.push(" AND sequence>").push_bind(after);
@@ -2659,11 +2799,13 @@ async fn rejection_postgres(p: &sqlx::PgPool, id: &str) -> anyhow::Result<Option
     Ok(b.build_query_as().fetch_optional(p).await?)
 }
 
-/// 一页 Interaction 的输入/输出引用摘要；正文按需经内容端点读取。
+/// 一页 Interaction 的输入/输出引用摘要与活动计数；正文按需经内容端点读取。
 #[derive(Default)]
 struct ContentSummaries {
     input: std::collections::HashMap<String, ContentSummary>,
     output: std::collections::HashMap<String, ContentSummary>,
+    tool_calls: std::collections::HashMap<String, u64>,
+    thinking: std::collections::HashMap<String, u64>,
 }
 
 impl ContentSummaries {
@@ -2673,6 +2815,14 @@ impl ContentSummaries {
 
     fn output(&self, id: &str) -> ContentSummary {
         self.output.get(id).cloned().unwrap_or_default()
+    }
+
+    fn tool_call_count(&self, id: &str) -> u64 {
+        self.tool_calls.get(id).copied().unwrap_or(0)
+    }
+
+    fn thinking_count(&self, id: &str) -> u64 {
+        self.thinking.get(id).copied().unwrap_or(0)
     }
 }
 
@@ -2704,8 +2854,23 @@ impl ObservationStore {
         if interactions.is_empty() {
             return Ok(summaries);
         }
+        #[derive(Hash, PartialEq, Eq)]
+        enum ToolKey {
+            Id(String),
+            Seq(i64),
+        }
+        struct ThinkingEventRow {
+            sequence: i64,
+            run_id: String,
+            attempt_id: Option<String>,
+            item_ordinal: Option<i64>,
+        }
         let mut inputs: Vec<(String, i64)> = Vec::new();
         let mut outputs: std::collections::HashMap<String, Vec<i64>> =
+            std::collections::HashMap::new();
+        let mut tool_keys: std::collections::HashMap<String, HashSet<(String, String, ToolKey)>> =
+            std::collections::HashMap::new();
+        let mut thinking_events: std::collections::HashMap<String, Vec<ThinkingEventRow>> =
             std::collections::HashMap::new();
         for chunk in interactions.chunks(IN_LIST_BATCH) {
             match self {
@@ -2721,20 +2886,70 @@ impl ObservationStore {
                     for row in query.build().fetch_all(pool).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
+                    // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
                     let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
+                    separated.push_unseparated(
+                        ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+                    );
                     for row in query.build().fetch_all(pool).await? {
-                        let id: String = row.try_get("interaction_id")?;
                         outputs
-                            .entry(id)
+                            .entry(row.try_get("interaction_id")?)
                             .or_default()
                             .push(row.try_get("sequence")?);
+                    }
+                    // 独立查询工具调用与规范思考块事件，精准命中部分索引 `observation_events_activity_counts_idx`。
+                    // 已知边界：此处为避免回表解压或解析 `attrs` 影响批量摘要性能，未按 `attrs.model_turn_id` 细拆；
+                    // 同一 Run 内不同模型轮次若复用相同上游 `tool_id`（如 `call_0`），卡片计数可能比详情页少 1。
+                    let mut query = QueryBuilder::<sqlx::Sqlite>::new(
+                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
+                    );
+                    let mut separated = query.separated(",");
+                    for id in chunk {
+                        separated.push_bind(id);
+                    }
+                    separated.push_unseparated(
+                        ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
+                    );
+                    for row in query.build().fetch_all(pool).await? {
+                        let id: String = row.try_get("interaction_id")?;
+                        let sequence: i64 = row.try_get("sequence")?;
+                        let run_id: String = row
+                            .try_get::<Option<String>, _>("run_id")?
+                            .unwrap_or_default();
+                        let kind: String = row.try_get("kind")?;
+                        match kind.as_str() {
+                            "client_tool_handoff" | "platform_tool_started" => {
+                                // `tool_id` 缺失时用 `ToolKey::Seq(sequence)` 隔离，避免不同匿名调用误合并或与字面量碰撞。
+                                let tool_key = row
+                                    .try_get::<Option<String>, _>("tool_id")?
+                                    .filter(|v| !v.is_empty())
+                                    .map_or(ToolKey::Seq(sequence), ToolKey::Id);
+                                tool_keys
+                                    .entry(id)
+                                    .or_default()
+                                    .insert((run_id, kind, tool_key));
+                            }
+                            "model_thinking" => {
+                                let attempt_id: Option<String> = row.try_get("attempt_id")?;
+                                let item_ordinal: Option<i64> = row.try_get("item_ordinal")?;
+                                thinking_events
+                                    .entry(id)
+                                    .or_default()
+                                    .push(ThinkingEventRow {
+                                        sequence,
+                                        run_id,
+                                        attempt_id,
+                                        item_ordinal,
+                                    });
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Self::Postgres(pool, _) => {
@@ -2749,31 +2964,82 @@ impl ObservationStore {
                     for row in query.build().fetch_all(pool).await? {
                         inputs.push((row.try_get("id")?, row.try_get("input_sequence")?));
                     }
+                    // 独立查询可见文本事件，精准命中部分索引 `observation_events_visible_idx`。
                     let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT interaction_id,sequence FROM observation_events WHERE kind='client_visible_content' AND item_ordinal IS NOT NULL AND interaction_id IN (",
+                        "SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN (",
                     );
                     let mut separated = query.separated(",");
                     for id in chunk {
                         separated.push_bind(id);
                     }
-                    separated.push_unseparated(") ORDER BY interaction_id,sequence");
+                    separated.push_unseparated(
+                        ") AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+                    );
                     for row in query.build().fetch_all(pool).await? {
-                        let id: String = row.try_get("interaction_id")?;
                         outputs
-                            .entry(id)
+                            .entry(row.try_get("interaction_id")?)
                             .or_default()
                             .push(row.try_get("sequence")?);
+                    }
+                    // 独立查询工具调用与规范思考块事件，精准命中部分索引 `observation_events_activity_counts_idx`。
+                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
+                        "SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN (",
+                    );
+                    let mut separated = query.separated(",");
+                    for id in chunk {
+                        separated.push_bind(id);
+                    }
+                    separated.push_unseparated(
+                        ") AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
+                    );
+                    for row in query.build().fetch_all(pool).await? {
+                        let id: String = row.try_get("interaction_id")?;
+                        let sequence: i64 = row.try_get("sequence")?;
+                        let run_id: String = row
+                            .try_get::<Option<String>, _>("run_id")?
+                            .unwrap_or_default();
+                        let kind: String = row.try_get("kind")?;
+                        match kind.as_str() {
+                            "client_tool_handoff" | "platform_tool_started" => {
+                                let tool_key = row
+                                    .try_get::<Option<String>, _>("tool_id")?
+                                    .filter(|v| !v.is_empty())
+                                    .map_or(ToolKey::Seq(sequence), ToolKey::Id);
+                                tool_keys
+                                    .entry(id)
+                                    .or_default()
+                                    .insert((run_id, kind, tool_key));
+                            }
+                            "model_thinking" => {
+                                let attempt_id: Option<String> = row.try_get("attempt_id")?;
+                                let item_ordinal: Option<i64> = row.try_get("item_ordinal")?;
+                                thinking_events
+                                    .entry(id)
+                                    .or_default()
+                                    .push(ThinkingEventRow {
+                                        sequence,
+                                        run_id,
+                                        attempt_id,
+                                        item_ordinal,
+                                    });
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
         }
-        if inputs.is_empty() && outputs.is_empty() {
+        for (id, keys) in tool_keys {
+            summaries.tool_calls.insert(id, keys.len() as u64);
+        }
+        if inputs.is_empty() && outputs.is_empty() && thinking_events.is_empty() {
             return Ok(summaries);
         }
         let sequences: Vec<i64> = inputs
             .iter()
             .map(|(_, sequence)| *sequence)
             .chain(outputs.values().flatten().copied())
+            .chain(thinking_events.values().flatten().map(|row| row.sequence))
             .collect();
         let refs = self.event_refs(&sequences).await?;
         let content_ids: Vec<i64> = refs.values().flatten().copied().collect();
@@ -2793,6 +3059,25 @@ impl ObservationStore {
                 .flatten();
             let summary = refs_summary(block_refs, &lengths, true)?;
             summaries.output.insert(id, summary);
+        }
+        for (id, events) in thinking_events {
+            let mut blocks: HashSet<(String, String, i64)> = HashSet::new();
+            for row in events {
+                // 仅统计引用了非空正文的逻辑思考块，避免空块或仅签名占位误计，且不解压正文内容。
+                let has_non_empty_content = refs.get(&row.sequence).is_some_and(|ids| {
+                    ids.iter()
+                        .any(|content_id| lengths.get(content_id).copied().unwrap_or(0) > 0)
+                });
+                if !has_non_empty_content {
+                    continue;
+                }
+                let scope = row.attempt_id.unwrap_or_else(|| row.run_id.clone());
+                let ordinal = row.item_ordinal.unwrap_or(row.sequence);
+                blocks.insert((row.run_id, scope, ordinal));
+            }
+            if !blocks.is_empty() {
+                summaries.thinking.insert(id, blocks.len() as u64);
+            }
         }
         Ok(summaries)
     }
@@ -3044,39 +3329,31 @@ impl ObservationStore {
     pub(super) async fn content_interactions(
         &self,
         ids: &[i64],
+        project: Option<&str>,
     ) -> anyhow::Result<std::collections::HashMap<i64, Vec<String>>> {
-        let mut owners: std::collections::HashMap<i64, Vec<String>> =
-            std::collections::HashMap::new();
+        let mut owners = std::collections::HashMap::<i64, Vec<String>>::new();
         for chunk in ids.chunks(IN_LIST_BATCH) {
+            macro_rules! select {
+                ($db:ty, $pool:expr) => {{
+                    let mut query = QueryBuilder::<$db>::new(
+                        "SELECT DISTINCT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence ",
+                    );
+                    if let Some(project) = project {
+                        query.push("JOIN interaction_observations i ON i.id=e.interaction_id AND i.project_id=").push_bind(project);
+                    }
+                    query.push(" WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (");
+                    let mut separated = query.separated(",");
+                    for id in chunk { separated.push_bind(*id); }
+                    separated.push_unseparated(")");
+                    query.build_query_as().fetch_all($pool).await?
+                }};
+            }
             let rows: Vec<(i64, String)> = match self {
-                Self::Sqlite(pool, _) => {
-                    let mut query = QueryBuilder::<sqlx::Sqlite>::new(
-                        "SELECT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    query.build_query_as().fetch_all(pool).await?
-                }
-                Self::Postgres(pool, _) => {
-                    let mut query = QueryBuilder::<sqlx::Postgres>::new(
-                        "SELECT ec.content_id,e.interaction_id FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE e.interaction_id IS NOT NULL AND ec.content_id IN (",
-                    );
-                    let mut separated = query.separated(",");
-                    for id in chunk {
-                        separated.push_bind(*id);
-                    }
-                    separated.push_unseparated(")");
-                    query.build_query_as().fetch_all(pool).await?
-                }
+                Self::Sqlite(pool, _) => select!(sqlx::Sqlite, pool),
+                Self::Postgres(pool, _) => select!(sqlx::Postgres, pool),
             };
-            for (content_id, interaction_id) in rows {
-                let owners = owners.entry(content_id).or_default();
-                if !owners.contains(&interaction_id) {
-                    owners.push(interaction_id);
-                }
+            for (id, owner) in rows {
+                owners.entry(id).or_default().push(owner);
             }
         }
         Ok(owners)
@@ -3172,6 +3449,8 @@ fn summary(
     matched: bool,
     input: ContentSummary,
     output: ContentSummary,
+    tool_call_count: u64,
+    thinking_count: u64,
 ) -> InteractionSummary {
     let parent_link_kind = r.parent_interaction_id.as_ref().map(|_| {
         if r.root_grouping_reason.as_deref() == Some("retained_tail_linked") {
@@ -3206,6 +3485,8 @@ fn summary(
         output,
         failed_request: r.failed_request != 0,
         client_output_delivered: r.client_output_delivered != 0,
+        tool_call_count,
+        thinking_count,
         usage: ConfirmedUsage {
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
@@ -3573,6 +3854,287 @@ mod tests {
                 "{id}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interaction_summary_counts_deduped_tool_calls_and_thinking_blocks()
+    -> anyhow::Result<()> {
+        use crate::interaction_observation::store::Admission;
+
+        let pool = crate::test_db::migrated_sqlite_pool_unleased().await?;
+        let store = ObservationStore::Sqlite(
+            pool.clone(),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        let at = 2_000i64;
+        for (id, run_id) in [("i-mixed", "r-mixed"), ("i-empty", "r-empty")] {
+            let start = RunStart {
+                id: run_id.into(),
+                principal: "owner".into(),
+                api_key_id: None,
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "openai".into(),
+            };
+            store
+                .admit(Admission {
+                    start: &start,
+                    metadata: None,
+                    interaction_id: id,
+                    generation_root_id: None,
+                    generation_parent_id: None,
+                    has_new_user: true,
+                    ingress_received_at: at,
+                    parent_run_id: None,
+                    parent_interaction_id: None,
+                    debug_enabled: false,
+                    inferred_retry: false,
+                    grouping_reason: "new_root",
+                    diagnostic_source_run_id: None,
+                    interrupt_parent: false,
+                    follow_ups: &[],
+                    now: at,
+                })
+                .await?;
+        }
+
+        // 1) 工具调用 + 思考块 + 流式 delta + 平台工具结束 + 空思考块 + 重复记录去重
+        store
+            .persist_ordered_run_events(
+                "i-mixed",
+                "r-mixed",
+                &[
+                    (
+                        RunEvent::ModelThinkingDelta {
+                            item_ordinal: 0,
+                            part_index: Default::default(),
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "delta-1".into(),
+                        },
+                        None,
+                        at + 1,
+                    ),
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "first reasoning".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:0".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 2,
+                    ),
+                    // 同一 (attempt_id, item_ordinal) 重复写入应去重为 1 个逻辑思考块
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "first reasoning revised".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:0".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 3,
+                    ),
+                    // 第二个独立思考块
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: "second reasoning".into(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:1".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 4,
+                    ),
+                    // 空思考块（0 字节正文）不计入
+                    (
+                        RunEvent::ModelThinking {
+                            model_turn_id: "turn-1".into(),
+                            attempt_id: "attempt-1".into(),
+                            text: String::new(),
+                            parts: vec![],
+                            block_id: "attempt-1:item:2".into(),
+                            item: serde_json::Value::Null,
+                            complete: true,
+                        },
+                        None,
+                        at + 5,
+                    ),
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-1".into(),
+                            name: "read_file".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 6,
+                    ),
+                    // 同一 run 内相同 kind + tool_id 重复写入去重
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-1".into(),
+                            name: "read_file".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 7,
+                    ),
+                    (
+                        RunEvent::PlatformToolStarted {
+                            model_turn_id: "turn-1".into(),
+                            tool_id: "pt-1".into(),
+                            name: "web_search".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 8,
+                    ),
+                    // finished / result 不重复计入工具调用
+                    (
+                        RunEvent::PlatformToolFinished {
+                            model_turn_id: "turn-1".into(),
+                            tool_id: "pt-1".into(),
+                            status: "completed".into(),
+                            duration_ms: 5,
+                            content: None,
+                            diagnostics: None,
+                        },
+                        None,
+                        at + 9,
+                    ),
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: "call-2".into(),
+                            name: "grep".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 10,
+                    ),
+                    // 空 tool_id 与形如 `seq:<sequence>` 的真实 tool_id 不应发生去重碰撞
+                    (
+                        RunEvent::ClientToolHandoff {
+                            tool_id: String::new(),
+                            name: "anon_tool".into(),
+                            input: None,
+                        },
+                        None,
+                        at + 11,
+                    ),
+                ],
+                &[],
+            )
+            .await?;
+
+        // 取出刚插入的匿名工具调用 sequence，并再插入一条字面量 `tool_id = "seq:<sequence>"`，
+        // 验证 `ToolKey::Id` 与 `ToolKey::Seq` 不会碰撞合并。
+        let anon_seq: i64 = sqlx::query_scalar(
+            "SELECT sequence FROM observation_events WHERE interaction_id = 'i-mixed' AND kind = 'client_tool_handoff' AND (tool_id IS NULL OR tool_id = '') ORDER BY sequence DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+        .await?;
+        store
+            .persist_ordered_run_events(
+                "i-mixed",
+                "r-mixed",
+                &[(
+                    RunEvent::ClientToolHandoff {
+                        tool_id: format!("seq:{anon_seq}"),
+                        name: "literal_seq_tool".into(),
+                        input: None,
+                    },
+                    None,
+                    at + 12,
+                )],
+                &[],
+            )
+            .await?;
+
+        // 2) 无工具也无思考的交互计数为 0
+        let mixed = store
+            .get_interaction_summary("i-mixed", ForestQuery::default())
+            .await?
+            .expect("i-mixed summary");
+        assert_eq!(mixed.interaction.tool_call_count, 5);
+        assert_eq!(mixed.interaction.thinking_count, 2);
+
+        let empty = store
+            .get_interaction_summary("i-empty", ForestQuery::default())
+            .await?
+            .expect("i-empty summary");
+        assert_eq!(empty.interaction.tool_call_count, 0);
+        assert_eq!(empty.interaction.thinking_count, 0);
+
+        // forest 列表查询也返回一致计数（指定覆盖测试时间戳的时间窗）
+        let forest = store
+            .query_forest(ForestQuery {
+                start_at: Some(at - 1_000),
+                end_at: Some(at + 10_000),
+                ..ForestQuery::default()
+            })
+            .await?;
+        let by_id: std::collections::HashMap<String, &InteractionSummary> = forest
+            .roots
+            .iter()
+            .flat_map(|root| root.interactions.iter())
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        assert_eq!(by_id["i-mixed"].tool_call_count, 5);
+        assert_eq!(by_id["i-mixed"].thinking_count, 2);
+        assert_eq!(by_id["i-empty"].tool_call_count, 0);
+        assert_eq!(by_id["i-empty"].thinking_count, 0);
+
+        // 验证 SQLite 查询计划：可见正文与活动计数两条批量查询分别命中对应部分索引，
+        // 不退化为 `observation_events_interaction_idx`。
+        let visible_plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT interaction_id,sequence FROM observation_events WHERE interaction_id IN ('i-mixed','i-empty') AND kind='client_visible_content' AND item_ordinal IS NOT NULL ORDER BY interaction_id,sequence",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let visible_plan_joined = visible_plan_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail"))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            visible_plan_joined.contains("observation_events_visible_idx"),
+            "visible query should use observation_events_visible_idx, got: {visible_plan_joined}"
+        );
+        assert!(
+            !visible_plan_joined.contains("observation_events_interaction_idx"),
+            "visible query must not fall back to observation_events_interaction_idx, got: {visible_plan_joined}"
+        );
+
+        let activity_plan_rows = sqlx::query(
+            "EXPLAIN QUERY PLAN SELECT interaction_id,sequence,run_id,kind,tool_id,attempt_id,item_ordinal FROM observation_events WHERE interaction_id IN ('i-mixed','i-empty') AND kind IN ('client_tool_handoff','platform_tool_started','model_thinking') ORDER BY interaction_id,sequence",
+        )
+        .fetch_all(&pool)
+        .await?;
+        let activity_plan_joined = activity_plan_rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("detail"))
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n");
+        assert!(
+            activity_plan_joined.contains("observation_events_activity_counts_idx"),
+            "activity query should use observation_events_activity_counts_idx, got: {activity_plan_joined}"
+        );
+        assert!(
+            !activity_plan_joined.contains("observation_events_interaction_idx"),
+            "activity query must not fall back to observation_events_interaction_idx, got: {activity_plan_joined}"
+        );
         Ok(())
     }
 

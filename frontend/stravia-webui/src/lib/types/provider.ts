@@ -49,16 +49,6 @@ export interface ProviderModelInventory {
   last_check: { checked_at: string; outcome: ModelChangeOutcome } | null
 }
 
-export interface ImageCapabilityDrift {
-  id: string
-  provider_id: string
-  upstream_model: string
-  fingerprint: string
-  safe_message: string
-  suppressed_until: number
-  created_at: number
-}
-
 export interface TestResult {
   success: boolean
   latency_ms: number
@@ -143,6 +133,7 @@ export interface ProviderModelModalities {
 }
 
 export interface ProviderModelLimit {
+  output?: number | null
   context?: number | null
 }
 

@@ -6,6 +6,7 @@ use serde_json::json;
 use super::support::{ConfigPaths, parse_yaml, upsert_json_path, xdg_config_root, yaml_plan};
 use super::{ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan};
 
+// TRAE 只接入 Provider 端点，不生成模型条目或输出上限。
 pub(super) fn plan(
     input: &ConnectClientApplyInput,
     paths: &ConfigPaths<'_>,

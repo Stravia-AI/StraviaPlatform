@@ -11,6 +11,25 @@ pub(super) struct PostgresProjectStore {
     pub(super) pool: Pool<Postgres>,
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn project_readback_failure_rolls_back_write() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("DB_URL") else {
+        eprintln!("skip PostgreSQL project readback: DB_URL is not set");
+        return Ok(());
+    };
+    let isolated =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "project_readback", 2)
+            .await?;
+    let result = async {
+        sqlx::query("CREATE FUNCTION remove_written_project() RETURNS trigger AS $$ BEGIN UPDATE projects SET description = 'uncommitted' WHERE is_default; DELETE FROM projects WHERE id = NEW.id; RETURN NULL; END; $$ LANGUAGE plpgsql").execute(&isolated.pool).await?;
+        sqlx::query("CREATE TRIGGER remove_after_write AFTER INSERT OR UPDATE ON projects FOR EACH ROW WHEN (NEW.name = 'reject-readback') EXECUTE FUNCTION remove_written_project()").execute(&isolated.pool).await?;
+        crate::storage::assert_project_readback_rollback(&PostgresProjectStore { pool: isolated.pool.clone() }).await
+    }.await;
+    isolated.close().await?;
+    result
+}
+
 const PROJECT_WITH_SPEND: &str =
     "SELECT p.id, p.name, p.description, p.icon, p.is_default, p.is_enabled,
     p.rpm_limit, p.spend_limit_nanos, p.allow_all_models, p.feature_overrides_json,
@@ -52,28 +71,8 @@ impl ProjectStore for PostgresProjectStore {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>> {
-        let row = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
-            "{PROJECT_WITH_SPEND} WHERE p.id = $1"
-        )))
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(spend::ProjectRow {
-            project: row,
-            mut spend,
-        }) = row
-        else {
-            return Ok(None);
-        };
-        spend.advance(chrono::Utc::now().timestamp())?;
-        let model_ids = list_project_model_ids(&self.pool, id).await?;
-        let api_key_count = count_project_api_keys(&self.pool, id).await?;
-        Ok(Some(project_with_bindings(
-            row,
-            model_ids,
-            spend,
-            api_key_count,
-        )))
+        let mut connection = self.pool.acquire().await?;
+        read_project(&mut connection, id).await
     }
 
     async fn get_default(&self) -> anyhow::Result<Option<ProjectWithBindings>> {
@@ -116,8 +115,11 @@ impl ProjectStore for PostgresProjectStore {
         if let Some(change) = spend_change {
             spends::change(&mut tx, Owner::Project, &id, change).await?;
         }
+        let project = read_project(&mut tx, &id)
+            .await?
+            .context("project missing after create")?;
         tx.commit().await?;
-        self.get(&id).await?.context("project missing after create")
+        Ok(project)
     }
 
     async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings> {
@@ -153,8 +155,11 @@ impl ProjectStore for PostgresProjectStore {
         if let Some(model_ids) = merged.model_ids.as_deref() {
             replace_project_models_tx(&mut tx, id, model_ids).await?;
         }
+        let project = read_project(&mut tx, id)
+            .await?
+            .context("project missing after update")?;
         tx.commit().await?;
-        self.get(id).await?.context("project missing after update")
+        Ok(project)
     }
 
     async fn update_feature_overrides(
@@ -177,8 +182,11 @@ impl ProjectStore for PostgresProjectStore {
         if affected == 0 {
             anyhow::bail!("project not found for update");
         }
+        let project = read_project(&mut tx, id)
+            .await?
+            .context("project missing after update")?;
         tx.commit().await?;
-        self.get(id).await?.context("project missing after update")
+        Ok(project)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -222,6 +230,34 @@ impl ProjectStore for PostgresProjectStore {
     }
 }
 
+async fn read_project(
+    connection: &mut sqlx::PgConnection<'_>,
+    id: &str,
+) -> anyhow::Result<Option<ProjectWithBindings>> {
+    let row = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
+        "{PROJECT_WITH_SPEND} WHERE p.id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(spend::ProjectRow {
+        project: row,
+        mut spend,
+    }) = row
+    else {
+        return Ok(None);
+    };
+    spend.advance(chrono::Utc::now().timestamp())?;
+    let model_ids = list_project_model_ids(connection, id).await?;
+    let api_key_count = count_project_api_keys(connection, id).await?;
+    Ok(Some(project_with_bindings(
+        row,
+        model_ids,
+        spend,
+        api_key_count,
+    )))
+}
+
 fn project_with_bindings(
     row: Project,
     model_ids: Vec<String>,
@@ -248,7 +284,7 @@ fn project_with_bindings(
 }
 
 async fn list_project_model_ids(
-    pool: &Pool<Postgres>,
+    pool: &mut sqlx::PgConnection<'_>,
     project_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar::<_, String>(
@@ -298,7 +334,10 @@ async fn replace_project_models_tx(
     Ok(())
 }
 
-async fn count_project_api_keys(pool: &Pool<Postgres>, project_id: &str) -> anyhow::Result<i64> {
+async fn count_project_api_keys(
+    pool: &mut sqlx::PgConnection<'_>,
+    project_id: &str,
+) -> anyhow::Result<i64> {
     Ok(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_keys WHERE project_id = $1")
             .bind(project_id)

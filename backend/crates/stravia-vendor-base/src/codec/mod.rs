@@ -21,6 +21,13 @@ pub(crate) trait PrivateAdapter: Sync {
     fn id(&self) -> ProtocolEndpoint;
     fn capabilities(&self) -> &'static EndpointCapabilities;
     fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, Vec<(String, String)>)>;
+    fn encode_request_with_metadata(
+        &self,
+        request: AiRequest,
+        _metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
+    ) -> anyhow::Result<(Value, Vec<(String, String)>)> {
+        self.encode_request(request)
+    }
     fn request_path(&self, model: &str, stream: bool) -> String;
     fn decode_response(&self, body: Value) -> anyhow::Result<AiResponse>;
     fn open_stream_decoder(&self) -> Result<PrivateStreamDecoder, PluginError>;

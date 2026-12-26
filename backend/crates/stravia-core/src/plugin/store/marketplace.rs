@@ -22,6 +22,69 @@ fn ensure_current(source: &PluginSourceSummary, revision: i64) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Automatic evaluation commit was not acknowledged")]
+pub(in crate::plugin) struct EvaluationCommitUnknown;
+
+// 授权开关影响所有自动更新安装；目录刷新只影响目标来源。门锁内复查开关，
+// 不能根据请求开始时的来源快照给已关闭的安装分派新批次。
+const ENQUEUE_SQLITE: &str = "INSERT INTO settings(name,value)
+    SELECT $1 || p.vendor_id, $2 FROM vendor_plugins p
+    JOIN vendor_plugin_sources s ON s.id=json_extract(p.origin,'$.source_id')
+    WHERE p.source='marketplace' AND json_extract(s.source_json,'$.auto_update')=1
+    AND ($3 IS NULL OR s.id IN (SELECT value FROM json_each($3))) ORDER BY p.vendor_id
+    ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP
+    WHERE $3 IS NOT NULL OR settings.value NOT LIKE 'refresh:%'";
+const ENQUEUE_POSTGRES: &str = "INSERT INTO settings(name,value)
+    SELECT $1 || p.vendor_id, $2 FROM vendor_plugins p
+    JOIN vendor_plugin_sources s ON s.id=(p.origin::jsonb->>'source_id')
+    WHERE p.source='marketplace' AND s.source_json::jsonb->'auto_update'='true'::jsonb
+    AND ($3::text IS NULL OR s.id IN (SELECT jsonb_array_elements_text($3::text::jsonb))) ORDER BY p.vendor_id
+    ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP
+    WHERE $3 IS NOT NULL OR settings.value NOT LIKE 'refresh:%'";
+
+fn enqueue_memory(
+    data: &super::MemoryPluginData,
+    settings: &mut Vec<(String, String)>,
+    batch: &str,
+    targets: Option<&[&str]>,
+    patch: Option<&PluginSourceSummary>,
+) -> Result<()> {
+    let mut keys = BTreeMap::new();
+    for plugin in data
+        .installed
+        .values()
+        .filter(|p| p.source == "marketplace")
+    {
+        let Some(origin) = super::parse_install_origin(plugin)? else {
+            continue;
+        };
+        if targets.is_some_and(|ids| !ids.contains(&origin.source_id.as_str())) {
+            continue;
+        }
+        let source = patch
+            .filter(|s| s.id == origin.source_id)
+            .or_else(|| data.marketplace.sources.get(&origin.source_id));
+        keys.insert(
+            super::batch_key(&plugin.vendor_id),
+            source.is_some_and(|s| s.auto_update),
+        );
+    }
+    // 全局重评不能跳过其他来源的刷新；复合 PATCH 由目标来源接替自己的旧刷新。
+    settings.retain(|(key, value)| {
+        if keys.get(key) == Some(&true) && targets.is_none() && value.starts_with("refresh:") {
+            keys.remove(key);
+        }
+        !keys.contains_key(key)
+    });
+    settings.extend(
+        keys.into_iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(key, _)| (key, batch.to_owned())),
+    );
+    Ok(())
+}
+
 impl PluginStore {
     pub async fn list_sources(&self) -> Result<Vec<PluginSourceSummary>> {
         macro_rules! load {
@@ -73,6 +136,51 @@ impl PluginStore {
         }
     }
 
+    pub(in crate::plugin) async fn enqueue_evaluation(
+        &self,
+        batch: &str,
+        targets: &[&str],
+    ) -> Result<()> {
+        macro_rules! enqueue {
+            ($pool:expr, $gate:literal, $sql:expr) => {{
+                let mut tx = $pool.begin_write().await?;
+                sqlx::query($gate).execute(&mut *tx).await?;
+                sqlx::query($sql)
+                    .bind(super::automatic::BATCH_PREFIX)
+                    .bind(batch)
+                    .bind(serde_json::to_string(targets)?)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await.context(EvaluationCommitUnknown)?;
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Memory(store) => {
+                let data = store.data.read().await;
+                enqueue_memory(
+                    &data,
+                    &mut *store.settings.write().await,
+                    batch,
+                    Some(targets),
+                    None,
+                )?;
+            }
+            PluginStoreBackend::Sqlite(pool) => enqueue!(
+                pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                ENQUEUE_SQLITE
+            ),
+            PluginStoreBackend::Postgres(pool) => {
+                enqueue!(
+                    pool,
+                    "SELECT pg_advisory_xact_lock(7342179085017261)",
+                    ENQUEUE_POSTGRES
+                )
+            }
+        }
+        Ok(())
+    }
+
     /// 在最新刷新结果上修改来源开关；来源身份、信任或开关已变则拒绝整笔写入。
     /// 显式保存自动更新时，即使值不变也推进授权代际。返回写入后的来源和代际是否已持久化；
     /// 内存后端的代际由调用方在管理器锁内推进。
@@ -82,6 +190,7 @@ impl PluginStore {
         enabled: Option<bool>,
         include_prerelease: Option<bool>,
         auto_update: Option<bool>,
+        batch: Option<&str>,
     ) -> Result<(PluginSourceSummary, bool)> {
         fn key_change(source: &PluginSourceSummary) -> Option<&str> {
             source
@@ -116,11 +225,17 @@ impl PluginStore {
             current.auto_update = auto_update.unwrap_or(current.auto_update);
             Ok(())
         };
-        macro_rules! patch { ($pool:expr, $gate:literal, $revision:literal, $lock:literal) => {{
+        let ids = [expected.id.as_str()];
+        let targets = auto_update.is_none().then_some(ids.as_slice());
+        let supersede =
+            auto_update == Some(true) && batch.is_some_and(|b| b.starts_with("refresh:"));
+        macro_rules! patch { ($pool:expr, $enqueue:expr, $clear:literal, $gate:literal, $revision:literal, $lock:literal) => {{
             let mut tx = $pool.begin_write().await?;
-            if auto_update.is_some() {
+            if batch.is_some() || auto_update.is_some() {
                 // 与安装事务同序：门锁 → 授权代际 → 来源行；条件写入失败时整笔回滚。
                 sqlx::query($gate).execute(&mut *tx).await?;
+            }
+            if auto_update.is_some() {
                 sqlx::query($revision).execute(&mut *tx).await?;
             }
             let row: Option<String> = sqlx::query_scalar($lock).bind(&expected.id).fetch_optional(&mut *tx).await?;
@@ -128,28 +243,50 @@ impl PluginStore {
             apply(&mut source)?;
             sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, enabled=$3 WHERE id=$1")
                 .bind(&source.id).bind(serde_json::to_string(&source)?).bind(source.enabled).execute(&mut *tx).await?;
-            tx.commit().await?;
+            if auto_update == Some(false) || supersede {
+                sqlx::query($clear).bind(super::automatic::BATCH_PREFIX).bind(&source.id).execute(&mut *tx).await?;
+            }
+            if let Some(batch) = batch {
+                sqlx::query($enqueue).bind(super::automatic::BATCH_PREFIX).bind(batch)
+                    .bind(targets.map(serde_json::to_string).transpose()?).execute(&mut *tx).await?;
+            }
+            tx.commit().await.context(EvaluationCommitUnknown)?;
             Ok((source, auto_update.is_some()))
         }} }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
-                let source = data
+                let mut source = data
                     .marketplace
                     .sources
-                    .get_mut(&expected.id)
-                    .ok_or(PluginStorageError::Changed)?;
-                apply(source)?;
-                Ok((source.clone(), false))
+                    .get(&expected.id)
+                    .ok_or(PluginStorageError::Changed)?
+                    .clone();
+                apply(&mut source)?;
+                let mut settings = store.settings.write().await;
+                if let Some(batch) = batch {
+                    enqueue_memory(&data, &mut settings, batch, targets, Some(&source))?;
+                    if supersede {
+                        enqueue_memory(&data, &mut settings, batch, Some(&ids), Some(&source))?;
+                    }
+                }
+                data.marketplace
+                    .sources
+                    .insert(source.id.clone(), source.clone());
+                Ok((source, false))
             }
             PluginStoreBackend::Sqlite(pool) => patch!(
                 pool,
+                ENQUEUE_SQLITE,
+                "DELETE FROM settings WHERE name IN (SELECT $1 || vendor_id FROM vendor_plugins WHERE source='marketplace' AND json_extract(origin,'$.source_id')=$2)",
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                 "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',datetime('now')) ON CONFLICT(name) DO UPDATE SET value=CAST(COALESCE(CAST(settings.value AS INTEGER),0)+1 AS TEXT),updated_at=excluded.updated_at",
                 "SELECT source_json FROM vendor_plugin_sources WHERE id=$1"
             ),
             PluginStoreBackend::Postgres(pool) => patch!(
                 pool,
+                ENQUEUE_POSTGRES,
+                "DELETE FROM settings WHERE name IN (SELECT $1 || vendor_id FROM vendor_plugins WHERE source='marketplace' AND origin::jsonb->>'source_id'=$2)",
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
                 "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=(CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 0 END+1)::text,updated_at=EXCLUDED.updated_at",
                 "SELECT source_json FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
@@ -225,7 +362,7 @@ impl PluginStore {
                 sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8")
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).bind(old).execute(&mut *tx).await?
             } else {
-                sqlx::query("INSERT INTO vendor_plugin_sources (id,source_json,repository_id,repository,fingerprint,trust_revision,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO NOTHING")
+                sqlx::query("INSERT INTO vendor_plugin_sources (id,source_json,repository_id,repository,fingerprint,trust_revision,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).execute(&mut *tx).await?
             };
             anyhow::ensure!(result.rows_affected() == 1, PluginStorageError::Changed);
@@ -253,7 +390,7 @@ impl PluginStore {
                         .values()
                         .any(|other| other.id != source.id
                             && other.repository_id == source.repository_id),
-                    "repository already exists"
+                    PluginStorageError::Changed
                 );
                 if invalidate {
                     data.marketplace.catalogs.remove(&source.id);
@@ -334,6 +471,41 @@ impl PluginStore {
     }
 
     pub async fn begin_source_check(&self, expected: &PluginSourceSummary) -> Result<i64> {
+        self.begin_refresh_check(expected, None, None).await
+    }
+
+    /// 周期任务在安装门锁内复查来源及每个成员的租约，整源认领后才推进检查代次。
+    pub(in crate::plugin) async fn begin_refresh_check(
+        &self,
+        expected: &PluginSourceSummary,
+        batch: Option<&str>,
+        periodic: Option<&mut crate::plugin::marketplace::PeriodicClaim>,
+    ) -> Result<i64> {
+        let guarded = batch.is_some() || periodic.is_some();
+        let claim =
+            |source: &PluginSourceSummary, leases: &[Option<String>]| -> Result<Option<&str>> {
+                check(source, expected)?;
+                if let Some(periodic) = periodic {
+                    anyhow::ensure!(
+                        crate::plugin::marketplace::source_is_due(source, periodic.scanned_at)
+                            && source.auto_update == expected.auto_update,
+                        PluginStorageError::Changed
+                    );
+                    if source.auto_update && !leases.is_empty() {
+                        periodic.acquire(leases)?;
+                        return Ok(periodic.batch.as_deref());
+                    }
+                } else if let Some(batch) = batch
+                    && source.auto_update
+                    && leases.iter().any(Option::is_some)
+                {
+                    anyhow::ensure!(
+                        leases.iter().any(|value| value.as_deref() == Some(batch)),
+                        PluginStorageError::Changed
+                    );
+                }
+                Ok(None)
+            };
         fn check(source: &PluginSourceSummary, expected: &PluginSourceSummary) -> Result<()> {
             ensure_current(source, expected.trust_revision)?;
             anyhow::ensure!(
@@ -343,11 +515,18 @@ impl PluginStore {
             );
             Ok(())
         }
-        macro_rules! begin { ($pool:expr, $lock:literal) => {{
+        macro_rules! begin { ($pool:expr, $gate:literal, $leases:literal, $enqueue:expr, $lock:literal) => {{
             let mut tx = $pool.begin_write().await?;
+            if guarded { sqlx::query($gate).execute(&mut *tx).await?; }
             let row: Option<String> = sqlx::query_scalar($lock).bind(&expected.id).fetch_optional(&mut *tx).await?;
             let source: PluginSourceSummary = serde_json::from_str(&row.ok_or(PluginStorageError::Changed)?)?;
-            check(&source, expected)?;
+            let leases: Vec<Option<String>> = if source.auto_update && guarded {
+                sqlx::query_scalar($leases).bind(super::automatic::BATCH_PREFIX).bind(&source.id).fetch_all(&mut *tx).await?
+            } else { Vec::new() };
+            if let Some(batch) = claim(&source, &leases)? {
+                sqlx::query($enqueue).bind(super::automatic::BATCH_PREFIX).bind(batch)
+                    .bind(serde_json::to_string(&[&source.id])?).execute(&mut *tx).await?;
+            }
             let generation: i64 = sqlx::query_scalar("UPDATE vendor_plugin_check_sequence SET generation=generation+1 WHERE id=1 RETURNING generation").fetch_one(&mut *tx).await?;
             sqlx::query("UPDATE vendor_plugin_sources SET check_generation=$2 WHERE id=$1").bind(&expected.id).bind(generation).execute(&mut *tx).await?;
             tx.commit().await?; Ok(generation)
@@ -355,14 +534,36 @@ impl PluginStore {
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
+                let source = data
+                    .marketplace
+                    .sources
+                    .get(&expected.id)
+                    .ok_or(PluginStorageError::Changed)?;
+                let mut settings = store.settings.write().await;
+                let mut leases = Vec::new();
+                if source.auto_update && guarded {
+                    for plugin in data
+                        .installed
+                        .values()
+                        .filter(|p| p.source == "marketplace")
+                    {
+                        if super::parse_install_origin(plugin)?
+                            .is_some_and(|origin| origin.source_id == source.id)
+                        {
+                            let key = super::batch_key(&plugin.vendor_id);
+                            leases.push(
+                                settings
+                                    .iter()
+                                    .find(|(k, _)| k == &key)
+                                    .map(|(_, v)| v.clone()),
+                            );
+                        }
+                    }
+                }
+                if let Some(batch) = claim(source, &leases)? {
+                    enqueue_memory(&data, &mut settings, batch, Some(&[&source.id]), None)?;
+                }
                 let market = &mut data.marketplace;
-                check(
-                    market
-                        .sources
-                        .get(&expected.id)
-                        .ok_or(PluginStorageError::Changed)?,
-                    expected,
-                )?;
                 market.next_generation = market
                     .next_generation
                     .checked_add(1)
@@ -373,10 +574,16 @@ impl PluginStore {
             }
             PluginStoreBackend::Sqlite(pool) => begin!(
                 pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                "SELECT b.value FROM vendor_plugins p LEFT JOIN settings b ON b.name=($1 || p.vendor_id) WHERE p.source='marketplace' AND json_extract(p.origin,'$.source_id')=$2",
+                ENQUEUE_SQLITE,
                 "SELECT source_json, check_generation FROM vendor_plugin_sources WHERE id=$1"
             ),
             PluginStoreBackend::Postgres(pool) => begin!(
                 pool,
+                "SELECT pg_advisory_xact_lock(7342179085017261)",
+                "SELECT b.value FROM vendor_plugins p LEFT JOIN settings b ON b.name=($1 || p.vendor_id) WHERE p.source='marketplace' AND p.origin::jsonb->>'source_id'=$2",
+                ENQUEUE_POSTGRES,
                 "SELECT source_json, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
@@ -803,6 +1010,12 @@ mod tests {
         store.put_source(&old, None).await?;
         let mut other = old.clone();
         other.id = "other".into();
+        let duplicate = store.put_source(&other, None).await.unwrap_err();
+        assert!(matches!(
+            duplicate.downcast_ref::<PluginStorageError>(),
+            Some(PluginStorageError::Changed)
+        ));
+        assert!(store.get_source("other").await?.is_none());
         other.repository_id = 43;
         store.put_source(&other, None).await?;
         store
@@ -827,13 +1040,13 @@ mod tests {
             .record_source_check("other", 1, check, 7, Some(true), None)
             .await?;
         let (updated, _) = store
-            .patch_source_settings(&other, None, None, Some(true))
+            .patch_source_settings(&other, None, None, Some(true), None)
             .await?;
         assert!(updated.auto_update);
         assert_eq!(updated.succeeded_at, Some(7));
         let revision = store.get_automatic_revision().await?;
         let stale = store
-            .patch_source_settings(&other, None, None, Some(false))
+            .patch_source_settings(&other, None, None, Some(false), None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -846,7 +1059,7 @@ mod tests {
         assert_eq!(saved.mirrored, Some(true));
         assert_eq!(saved.checked_at, Some(7));
         let (other, _) = store
-            .patch_source_settings(&saved, None, Some(true), None)
+            .patch_source_settings(&saved, None, Some(true), None, None)
             .await?;
         assert!(other.include_prerelease);
         assert_eq!(other.succeeded_at, None);
@@ -1003,7 +1216,7 @@ mod tests {
             Err(PluginStorageError::KeyChanged)
         ));
         let stale = store
-            .patch_source_settings(&renamed, None, None, Some(true))
+            .patch_source_settings(&renamed, None, None, Some(true), None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1063,6 +1276,7 @@ mod tests {
                 credentials: RwLock::new(HashMap::new()),
             }),
             Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            Default::default(),
         );
         cache_and_ledger_regressions(&store).await
     }
@@ -1084,6 +1298,7 @@ mod tests {
                 credentials: RwLock::new(HashMap::new()),
             }),
             Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            Default::default(),
         );
         transactional_trust_regressions(store).await
     }

@@ -47,8 +47,8 @@ impl PluginStore {
                 let lock = admissions
                     .memory_history_lock()
                     .ok_or_else(|| anyhow::anyhow!("memory admission history lock unavailable"))?;
-                let _guard = lock.write().await;
-                admissions.clear().await?;
+                let guard = lock.write().await;
+                admissions.clear_memory_locked(&guard).await?;
                 let mut data = store.data.write().await;
                 data.atomic_leases.clear();
                 let pool = store

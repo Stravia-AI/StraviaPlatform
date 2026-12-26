@@ -1,4 +1,6 @@
 <script lang="ts">
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
 import * as m from '#lib/paraglide/messages.js'
 import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -15,12 +17,12 @@ import { SvelteMap } from 'svelte/reactivity'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
-import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { admin, commitRoute } from '#lib/admin-client.js'
 import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
 import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
 import type { ProviderModelEditingOperation } from '#lib/provider-model-editing.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -76,6 +78,7 @@ import TechnicalValue from '#lib/components/technical-value.svelte'
 import { allCatalogFilterValue, catalogFilterOptions } from './provider-model-catalog/filter-options'
 import {
   findCompatibleMatchingRoute,
+  modelResolver,
   needsBindConfirmation,
   unusedPurposesForProviderModel,
   type BindDestinationMode,
@@ -110,6 +113,7 @@ const CATALOG_FILTER_COLUMN_IDS = ['availability', 'source_kind', 'usage', 'spec
 const CATALOG_SORTING_COLUMN_IDS = [
   'model',
   'specification',
+  'output',
   'modalities',
   'efforts',
   'availability',
@@ -299,7 +303,7 @@ const currencyQuery = createQuery(() => ({ queryKey: ['currency'], queryFn: () =
 const customCurrency = $derived(currencyQuery.data ? { symbol: currencyQuery.data.symbol } : null)
 const canonicalModelsQuery = createQuery(() => ({
   queryKey: ['catalog', 'canonical-models'],
-  queryFn: () => admin.catalog.canonicalModels(),
+  queryFn: ({ signal }) => admin.catalog.canonicalModels(signal),
 }))
 const canonicalModels = $derived(canonicalModelsQuery.data?.models ?? [])
 const editing = new ProviderModelEditing({
@@ -316,14 +320,36 @@ const editing = new ProviderModelEditing({
     else if (operation === 'delete') toast.success(m.provider_model_catalog_manually_added_model_removed())
   },
   onError: (error: unknown, phase: string) => {
-    if (phase !== 'refresh') toast.error(localizeBackendErrorMessage(error))
+    if (phase !== 'refresh')
+      toast.error(
+        phase === 'write' && providerWriteOutcome(error) === 'unknown'
+          ? m.providers_write_unknown()
+          : localizeBackendErrorMessage(error),
+      )
   },
 })
 
 const modelEditing = $derived(editing.state)
+const modelWriteError = $derived.by(() => {
+  const error = modelEditing.writeError
+  if (!error) return ''
+  if (error === 'creation-not-saved') return m.provider_model_creation_not_saved()
+  return localizeBackendErrorMessage(error)
+})
+const pendingModels = pendingProviderWrites(queryClient, 'provider-models')
+const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
+const modelLocked = $derived.by(() => {
+  const pending = pendingModels.has(providerId)
+  const paused = modelsQuery.isPaused
+  const failed = Boolean(modelEditing.refreshError)
+  const waiting = pendingSync.has(providerId)
+  const syncPaused = syncStateQuery.isPaused
+  return pending || paused || failed || waiting || syncPaused
+})
 const detailBusy = $derived(modelEditing.busy || rpmSaving)
 const displayedSyncSummary = $derived(syncStateQuery.data?.last_check)
 const models = $derived(modelsQuery.data?.models ?? [])
+const resolveModel = $derived(modelResolver(models))
 const requestedModelId = $derived(page.url.searchParams.get('model') ?? '')
 const availabilityFilter = $derived(catalogFilterValue<AvailabilityFilter>('availability', 'all'))
 const sourceFilter = $derived(catalogFilterValue<SourceFilter>('source_kind', 'all'))
@@ -385,6 +411,13 @@ const providerModelColumns = $derived(
         filter: { variant: 'custom', content: providerModelSpecificationFilter },
       },
       size: 150,
+    }),
+    providerModelColumnHelper.display({
+      id: 'output',
+      header: () => m.provider_model_editor_output(),
+      cell: (context) => renderSnippet(providerModelOutputCell, context),
+      meta: { label: () => m.provider_model_editor_output(), exportable: false },
+      size: 160,
     }),
     providerModelColumnHelper.display({
       id: 'modalities',
@@ -490,9 +523,11 @@ const referencesByModel = $derived.by(() => {
   for (const route of routes) {
     for (const target of route.targets) {
       if (target.backend_kind !== 'provider' || target.provider_id !== providerId) continue
-      const entries = index.get(target.model)
+      const id = resolveModel(target.model)
+      if (!id) continue
+      const entries = index.get(id)
       if (entries) entries.push({ route, target })
-      else index.set(target.model, [{ route, target }])
+      else index.set(id, [{ route, target }])
     }
   }
   return index
@@ -572,20 +607,8 @@ const batchMutation = createMutation(() => ({
   mutationKey: batchKey,
   networkMode: 'always' as const,
   mutationFn: async (inputs: BindRouteInput[]) => {
-    let refreshFailed = false
-    try {
-      await admin.models.bindBatch(inputs)
-    } catch (error) {
-      if (extractBackendErrorCode(error) !== 'BATCH_BIND_REFRESH_FAILED') throw error
-      refreshFailed = true
-    }
-    // 此时写入已经提交，读取失败不能退回可重试的编辑态。
-    try {
-      await invalidateRouteCatalogs(queryClient, { throwOnError: true })
-    } catch {
-      refreshFailed = true
-    }
-    if (refreshFailed) toast.error(m.provider_batch_refresh_failed())
+    const { warning } = await commitRoute(queryClient, () => admin.models.bindBatch(inputs))
+    if (warning) toast.error(m.provider_batch_refresh_failed())
   },
 }))
 
@@ -599,13 +622,15 @@ async function addModelToRoute(model: ProviderModelSummary): Promise<void> {
   addingRouteModelId = model.id
   try {
     const existingRoute = routeForModel(model)
-    await admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id })
+    const { warning } = await commitRoute(queryClient, () =>
+      admin.models.bind({ backend_kind: 'provider', provider_id: providerId, model: model.id }),
+    )
+    if (warning) return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
     if (existingRoute) {
       toast.success(m.provider_model_catalog_model_target_added({ id: model.id }))
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: model.id }))
     }
-    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
   } finally {
@@ -617,20 +642,21 @@ async function confirmAddModelToRoute(
   input: BindRouteInput,
   meta: { mode: BindDestinationMode; routeId: string },
 ): Promise<void> {
-  if (!confirmBindModel || addingRouteModelId) return
+  if (!routeReferencesReady || !confirmBindModel || addingRouteModelId) return
   addingRouteModelId = confirmBindModel.id
   confirmBindError = ''
   try {
-    const bound = await admin.models.bind(input)
+    const { value: bound, warning } = await commitRoute(queryClient, () => admin.models.bind(input))
+    confirmBindModel = null
+    confirmBindPreferredPurpose = undefined
+    if (warning || !bound)
+      return void toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
     const displayId = bound.model_id || meta.routeId
     if (meta.mode === 'existing') {
       toast.success(m.provider_model_catalog_model_target_added({ id: displayId }))
     } else {
       toast.success(m.provider_model_catalog_model_route_created({ id: displayId }))
     }
-    confirmBindModel = null
-    confirmBindPreferredPurpose = undefined
-    await invalidateRouteCatalogs(queryClient)
   } catch (error) {
     confirmBindError = localizeBackendErrorMessage(error)
   } finally {
@@ -657,26 +683,22 @@ async function updateModelQuery(modelId?: string): Promise<void> {
 }
 
 async function refreshModelData(operation: ProviderModelEditingOperation): Promise<void> {
-  const requests: Array<Promise<unknown>> = [
-    modelsQuery.refetch({ throwOnError: true }),
-    queryClient.invalidateQueries({ queryKey: ['models'] }, { throwOnError: true }),
-  ]
-  if (operation === 'save') {
-    requests.push(queryClient.invalidateQueries({ queryKey: ['providers'] }, { throwOnError: true }))
-  }
-  // 等所有关联读取收口再解锁，首个失败不能留下未观察的刷新任务。
-  const results = await Promise.allSettled(requests)
-  const failure = results.find((result) => result.status === 'rejected')
-  if (failure?.status === 'rejected') throw failure.reason
+  const result = await verifyProviderSnapshot(queryClient, 'provider-models', initialProviderId, [
+    ['models'],
+    ...(operation === 'selection' ? [] : [['providers']]),
+  ])
+  if (result === 'stale') throw new Error(m.operation_refresh_failed())
 }
 
 function requestSync(): void {
+  if (modelLocked) return
   editing.requestLeave(async () => {
     await onSync(initialProviderId)
   })
 }
 
 async function prepareManualModel(): Promise<void> {
+  if (modelLocked) return
   const templateId = manualTemplateId.trim()
   if (!templateId) return
   if (
@@ -697,6 +719,7 @@ function selectManualTemplate(templateId: string): void {
 
 function saveModelDetail(): void {
   if (detailBusy) return
+  if (modelLocked) return
   if (modelEditing.specificationDirty) editor?.submit()
   if (modelEditing.rpmDirty) void rpmForm?.save()
 }
@@ -724,13 +747,17 @@ function clearManualTemplate(): void {
 {/snippet}
 
 {#snippet providerModelSpecificationCell(context: DataTableCellContext<ProviderModelSummary>)}
-  {@render modelContext(context.row.original)}
+  {@render modelLimit(context.row.original, 'context')}
 {/snippet}
 
-{#snippet modelContext(model: ProviderModelSummary, compact = false)}
-  {@const value = model.specification.limit?.context}
+{#snippet providerModelOutputCell(context: DataTableCellContext<ProviderModelSummary>)}
+  {@render modelLimit(context.row.original, 'output')}
+{/snippet}
 
-  <ModelCellEditor {providerId} {model} field="context" {compact}>
+{#snippet modelLimit(model: ProviderModelSummary, field: 'context' | 'output', compact = false)}
+  {@const value = model.specification.limit?.[field]}
+
+  <ModelCellEditor paused={modelLocked} {providerId} {model} {field} {compact}>
     <span class="font-technical text-sm">
       {value == null ? m.model_specification_not_registered() : formatSpecificationTokens(value)}
     </span>
@@ -744,7 +771,7 @@ function clearManualTemplate(): void {
 {#snippet modelModalities(model: ProviderModelSummary, compact = false)}
   {@const modalities = model.specification.modalities}
 
-  <ModelCellEditor {providerId} {model} field="modalities" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} field="modalities" {compact}>
     <span class={['flex gap-0.5 text-xs', compact ? 'flex-wrap gap-x-3' : 'flex-col']}>
       <span role="group" aria-label={m.model_specification_input()} class="flex items-center gap-1.5">
         <span class="text-muted-foreground">{m.model_specification_input()}</span>
@@ -765,7 +792,7 @@ function clearManualTemplate(): void {
 {#snippet modelEfforts(model: ProviderModelSummary, compact = false)}
   {@const efforts = model.specification.reasoning_efforts}
 
-  <ModelCellEditor {providerId} {model} field="efforts" {compact}>
+  <ModelCellEditor paused={modelLocked} {providerId} {model} field="efforts" {compact}>
     <span class="break-words font-technical text-xs">
       {efforts?.length ? efforts.join(', ') : m.model_specification_not_registered()}
     </span>
@@ -780,7 +807,7 @@ function clearManualTemplate(): void {
   {@const reason = availabilityReason(model)}
   {@const until = inventory.allowanceUntil(model.id)}
   <div class="flex flex-col items-start gap-1.5">
-    <ModelCellEditor {providerId} {model} field="availability" {compact}>
+    <ModelCellEditor paused={modelLocked} {providerId} {model} field="availability" {compact}>
       {#if until !== undefined && model.available}
         <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
       {:else}
@@ -801,7 +828,7 @@ function clearManualTemplate(): void {
         <Button
           variant="outline"
           size="xs"
-          disabled={inventory.resumingModelId !== null}
+          disabled={modelLocked || inventory.resumingModelId !== null}
           aria-busy={inventory.resumingModelId === model.id}
           onclick={() => void inventory.resumeModel(model.id)}>
           {#if inventory.resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
@@ -834,7 +861,7 @@ function clearManualTemplate(): void {
   {@const model = context.row.original}
   {@const references = modelReferences(model.id)}
   {@const matchingRoute = routeForModel(model)}
-  {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
+  {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId, resolveModel)}
   {#if references.length > 0}
     <div class="inline-flex items-center gap-1">
       <a
@@ -890,10 +917,10 @@ function clearManualTemplate(): void {
       </Empty.Header>
       <Empty.Content>
         {#if models.length === 0}
-          <Button variant="outline" onclick={() => (manualOpen = true)}>
+          <Button variant="outline" disabled={modelLocked} onclick={() => (manualOpen = true)}>
             {m.provider_model_catalog_add_model_manually()}
           </Button>
-          <Button variant="outline" onclick={requestSync} disabled={syncing}>
+          <Button variant="outline" onclick={requestSync} disabled={syncing || modelLocked}>
             {m.provider_model_catalog_sync_models()}
           </Button>
         {:else if hasActiveFilters}
@@ -956,7 +983,7 @@ function clearManualTemplate(): void {
                 {...props}
                 variant="ghost"
                 size="icon"
-                disabled={detailBusy}
+                disabled={detailBusy || modelLocked}
                 aria-label={m.provider_model_catalog_model_actions()}>
                 <MoreHorizontalIcon />
               </Button>
@@ -976,7 +1003,10 @@ function clearManualTemplate(): void {
 
               {#if modelEditing.detail.source_kind === 'manual'}
                 <DropdownMenu.Separator />
-                <DropdownMenu.Item variant="destructive" onSelect={() => editing.requestDelete()}>
+                <DropdownMenu.Item
+                  variant="destructive"
+                  disabled={modelLocked}
+                  onSelect={() => editing.requestDelete()}>
                   {m.provider_model_catalog_remove_manually_added_model()}
                 </DropdownMenu.Item>
               {/if}
@@ -988,12 +1018,12 @@ function clearManualTemplate(): void {
         bind:this={editor}
         detail={modelEditing.detail}
         draft={modelEditing.draft}
-        disabled={detailBusy}
+        disabled={detailBusy || modelLocked}
         {customCurrency}
         onSave={(submission: ProviderModelSubmission) => void editing.save(submission)}
         onSelectionChange={(policy: ProviderModelSelectionPolicy) => void editing.changeSelection(policy)}
         onRestore={(fields: string[]) => editing.restore(fields)}
-        saveError={modelEditing.writeError ? localizeBackendErrorMessage(modelEditing.writeError) : ''}
+        saveError={modelWriteError}
         onDirtyChange={editing.markDirty}>
         {#snippet rpm()}
           {#key rpmSession}
@@ -1016,7 +1046,7 @@ function clearManualTemplate(): void {
           <Button variant="outline" onclick={() => editing.close()} disabled={detailBusy}>
             {m.common_cancel()}
           </Button>
-          <Button onclick={saveModelDetail} disabled={detailBusy} aria-busy={detailBusy}>
+          <Button onclick={saveModelDetail} disabled={detailBusy || modelLocked} aria-busy={detailBusy}>
             {#if detailBusy}<Spinner data-icon="inline-start" />{/if}{m.common_save_model()}
           </Button>
         </div>
@@ -1055,12 +1085,12 @@ function clearManualTemplate(): void {
             {m.model_changes_title()}
           </Button>
 
-          <Button variant="outline" onclick={() => (manualOpen = true)}>
+          <Button variant="outline" disabled={modelLocked} onclick={() => (manualOpen = true)}>
             <PlusIcon data-icon="inline-start" />
             {m.provider_model_catalog_add_model_manually()}
           </Button>
 
-          <Button variant="outline" onclick={requestSync} disabled={syncing}>
+          <Button variant="outline" onclick={requestSync} disabled={syncing || modelLocked}>
             {#if syncing}
               <Spinner data-icon="inline-start" />
             {:else}
@@ -1163,7 +1193,7 @@ function clearManualTemplate(): void {
         {#each filteredModels as model (model.id)}
           {@const references = modelReferences(model.id)}
           {@const matchingRoute = routeForModel(model)}
-          {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId)}
+          {@const unusedPurposes = unusedPurposesForProviderModel(model, routes, providerId, resolveModel)}
           <!-- 紧凑行：身份与「添加／使用」动作成组靠前，其余规格用带标签的 dl，每项保留可见的编辑入口。 -->
           <article
             data-resource-row
@@ -1211,7 +1241,7 @@ function clearManualTemplate(): void {
             <dl class="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1 text-sm">
               <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.model_specification_context()}</dt>
-                <dd class="min-w-0 flex-1">{@render modelContext(model, true)}</dd>
+                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'context', true)}</dd>
               </div>
               <div class="flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.rpm_column()}</dt>
@@ -1224,6 +1254,10 @@ function clearManualTemplate(): void {
                     limit={inventory.rpmLimit(model.id)}
                     compact />
                 </dd>
+              </div>
+              <div class="col-span-2 flex min-w-0 items-center gap-1.5">
+                <dt class="shrink-0 text-xs text-muted-foreground">{m.provider_model_editor_output()}</dt>
+                <dd class="min-w-0 flex-1">{@render modelLimit(model, 'output', true)}</dd>
               </div>
               <div class="col-span-2 flex min-w-0 items-center gap-1.5">
                 <dt class="shrink-0 text-xs text-muted-foreground">{m.model_specification_modalities()}</dt>
@@ -1282,6 +1316,7 @@ function clearManualTemplate(): void {
 <AddModelDialog
   open={Boolean(confirmBindModel)}
   model={confirmBindModel}
+  {resolveModel}
   {providerId}
   {routes}
   preferredPurpose={confirmBindPreferredPurpose}
@@ -1318,7 +1353,7 @@ function clearManualTemplate(): void {
   onSelectionChange={(policy: ProviderModelSelectionPolicy) => void editing.changeSelection(policy)}
   onRestore={(fields: string[]) => editing.restore(fields)}
   onDirtyChange={(value: boolean) => editing.markDirty(value)}
-  saveError={modelEditing.writeError ? localizeBackendErrorMessage(modelEditing.writeError) : ''} />
+  saveError={modelWriteError} />
 
 <CatalogConfirmations
   discardOpen={modelEditing.discardOpen}

@@ -106,6 +106,8 @@ pub struct NormalizeAnthropicThinkingInput {
     pub capabilities_override: Option<AnthropicThinkingCapabilities>,
     #[serde(default)]
     pub auto_output_limit: bool,
+    #[serde(default)]
+    pub hard_output_limit: Option<u32>,
     #[serde(default = "default_true")]
     pub allow_default_effort: bool,
     #[serde(default)]

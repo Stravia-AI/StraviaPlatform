@@ -247,8 +247,13 @@ impl AiResponse {
                     blocks.push(crate::protocol::ir::ContentBlock::ToolUse {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        input: serde_json::from_str(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
+                        input: if call.format.is_plain_text() {
+                            serde_json::Value::String(call.arguments.clone())
+                        } else {
+                            serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
+                                serde_json::Value::String(call.arguments.clone())
+                            })
+                        },
                         cache_control: None,
                     });
                 }
@@ -301,6 +306,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: serde_json::json!({"query": "weather"}).to_string(),
+            format: Default::default(),
         }));
 
         let item = response.to_assistant_item();
@@ -333,6 +339,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]);
         item.meta = Some(crate::protocol::ir::AiItemMetadata::boxed(
             serde_json::json!({

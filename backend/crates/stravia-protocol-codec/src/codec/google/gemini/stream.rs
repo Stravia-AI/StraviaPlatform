@@ -9,7 +9,7 @@ use stravia_runtime_contract::protocol::ir::AiItem;
 use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 use stravia_runtime_contract::protocol::ir::PlatformToolActivity;
-use stravia_runtime_contract::protocol::ir::request::ToolCall;
+use stravia_runtime_contract::protocol::ir::request::{ToolArgumentsFormat, ToolCall};
 use stravia_runtime_contract::protocol::ir::usage::Usage;
 
 // ── Non-streaming response parser ──
@@ -78,11 +78,11 @@ impl GoogleResponseParser {
                         .map(str::to_owned)
                         .unwrap_or_else(stravia_runtime_contract::identifier::new_id);
                     has_tool_calls = true;
-                    items.push(AiItem::function_call(ToolCall {
-                        id: (call_id).into(),
+                    items.push(AiItem::function_call(ToolCall::json(
+                        call_id,
                         name,
-                        arguments: args.to_string(),
-                    }));
+                        args.to_string(),
+                    )));
                     continue;
                 }
 
@@ -363,15 +363,17 @@ fn parse_gemini_chunk(
     cursor: &mut NativeStreamCursor,
 ) -> Result<()> {
     if let Some(error) = raw_chunk.get("error").filter(|error| !error.is_null()) {
+        let mut stream_error = stravia_runtime_contract::protocol::ir::AiError::new(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream stream error"),
+        )
+        .with_raw(raw_chunk.clone());
+        stravia_runtime_contract::redaction::strip_platform_redaction_marker(&mut stream_error);
         deltas.push(AiStreamDelta::StreamError {
-            error: stravia_runtime_contract::protocol::ir::AiError::new(
-                stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
-                error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream stream error"),
-            )
-            .with_raw(raw_chunk.clone()),
+            error: stream_error,
         });
         return Ok(());
     }
@@ -502,6 +504,7 @@ fn parse_gemini_chunk(
                         index,
                         id: id.clone(),
                         name: function_call.name.clone(),
+                        format: ToolArgumentsFormat::Json,
                     });
                     let arguments = function_call.args.to_string();
                     deltas.push(AiStreamDelta::ToolCallDelta {
@@ -510,11 +513,11 @@ fn parse_gemini_chunk(
                     });
                     deltas.push(AiStreamDelta::ItemDone {
                         index,
-                        item: AiItem::function_call(ToolCall {
-                            id: id.into(),
-                            name: function_call.name.clone(),
+                        item: AiItem::function_call(ToolCall::json(
+                            id,
+                            function_call.name.clone(),
                             arguments,
-                        }),
+                        )),
                     });
                     cursor.kind = None;
                 }
@@ -627,6 +630,7 @@ struct StreamToolCall {
     name: String,
     id: String,
     arguments: String,
+    format: ToolArgumentsFormat,
     signature: Option<String>,
 }
 
@@ -853,12 +857,14 @@ impl GoogleStreamFormatter {
                 }
                 AiStreamDelta::ItemDone { index, item } => {
                     if let Some(call) = item.function_call_ref() {
-                        let tool = self.tools.remove(index).unwrap_or_else(|| StreamToolCall {
+                        let mut tool = self.tools.remove(index).unwrap_or_else(|| StreamToolCall {
                             name: call.name.clone(),
                             id: call.id.as_str().to_owned(),
                             arguments: String::new(),
+                            format: call.format,
                             signature: None,
                         });
+                        tool.format = call.format;
                         self.emit_tool_call(tool, &call.arguments, &mut events);
                     }
                     if let Some((text, signature)) = item.thinking_ref() {
@@ -901,13 +907,19 @@ impl GoogleStreamFormatter {
                 | AiStreamDelta::RefusalDeltaWithIndex { text, .. } => {
                     self.emit_part(&mut events, serde_json::json!({"text":text}), true);
                 }
-                AiStreamDelta::ToolCallStart { index, id, name } => {
+                AiStreamDelta::ToolCallStart {
+                    index,
+                    id,
+                    name,
+                    format,
+                } => {
                     self.tools.insert(
                         *index,
                         StreamToolCall {
                             name: name.clone(),
                             id: id.clone(),
                             arguments: String::new(),
+                            format: *format,
                             signature: self.pending_signature.take(),
                         },
                     );
@@ -953,14 +965,27 @@ impl GoogleStreamFormatter {
                     self.emit_part(&mut events, value, true);
                 }
                 AiStreamDelta::StreamError { error } => {
-                    let error = serde_json::json!({
-                        "error": {
-                            "code": error.status_code.unwrap_or(500),
-                            "message": error.message,
-                            "status": error.kind.to_string(),
-                        }
-                    });
-                    events.push(SseEvent::new(None, error.to_string()));
+                    let payload = if let Some((code, message)) =
+                        stravia_runtime_contract::redaction::platform_redaction_stream_error(error)
+                    {
+                        serde_json::json!({
+                            "error": {
+                                "code": error.status_code.unwrap_or(500),
+                                "message": message,
+                                "status": code,
+                                "retryable": false,
+                            }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "error": {
+                                "code": error.status_code.unwrap_or(500),
+                                "message": error.message,
+                                "status": error.kind.to_string(),
+                            }
+                        })
+                    };
+                    events.push(SseEvent::new(None, payload.to_string()));
                 }
                 AiStreamDelta::Done { stop_reason } => {
                     self.flush_tool_calls(&mut events);
@@ -1015,7 +1040,11 @@ impl GoogleStreamFormatter {
         arguments: &str,
         events: &mut Vec<SseEvent>,
     ) {
-        let Ok(args @ Value::Object(_)) = serde_json::from_str::<Value>(arguments) else {
+        let args = if tool.format.is_plain_text() {
+            serde_json::json!({ "input": arguments })
+        } else if let Ok(args @ Value::Object(_)) = serde_json::from_str::<Value>(arguments) {
+            args
+        } else {
             return;
         };
         let args = normalize_tool_args(&tool.name, args);
@@ -1072,7 +1101,11 @@ fn google_parts_from_response(resp: &AiResponse) -> Vec<Value> {
         {
             parts.push(serde_json::json!({"text": text}));
         } else if let Some(call) = item.function_call_ref() {
-            let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
+            let args = if call.format.is_plain_text() {
+                serde_json::json!({ "input": call.arguments })
+            } else if let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) {
+                args
+            } else {
                 continue;
             };
             parts.push(serde_json::json!({

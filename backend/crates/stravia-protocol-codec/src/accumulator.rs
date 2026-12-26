@@ -66,7 +66,6 @@ pub struct StreamResponseAccumulator {
     items: Vec<AccumulatedItem>,
     tool_calls: Vec<Option<ToolCall>>,
     tool_call_namespaces: BTreeMap<usize, String>,
-    custom_tool_calls: std::collections::BTreeSet<usize>,
     completed_items: BTreeMap<usize, AiItem>,
     item_closed: bool,
     indexed_text: BTreeMap<(usize, usize), String>,
@@ -361,21 +360,30 @@ impl StreamResponseAccumulator {
             AiStreamDelta::ToolCallNamespace { index, namespace } => {
                 self.tool_call_namespaces.insert(*index, namespace.clone());
             }
-            AiStreamDelta::ToolCallCustom { index } => {
-                self.custom_tool_calls.insert(*index);
-            }
-            AiStreamDelta::ToolCallStart { index, id, name } => {
+            AiStreamDelta::ToolCallStart {
+                index,
+                id,
+                name,
+                format,
+            } => {
                 ensure_tool_index(&mut self.tool_calls, *index);
                 if let Some(call) = self.tool_calls[*index].as_mut() {
                     if call.id.is_empty() && !id.is_empty() {
                         call.id = id.clone().into();
                     }
-                    call.name.push_str(name);
+                    if !name.is_empty() && !(!id.is_empty() && call.id == *id && call.name == *name)
+                    {
+                        call.name.push_str(name);
+                    }
+                    if format.is_plain_text() {
+                        call.format = *format;
+                    }
                 } else {
                     self.tool_calls[*index] = Some(ToolCall {
                         id: (id.clone()).into(),
                         name: name.clone(),
                         arguments: String::new(),
+                        format: *format,
                     });
                 }
                 if !self.items.iter().any(
@@ -389,11 +397,11 @@ impl StreamResponseAccumulator {
                 if let Some(tc) = self.tool_calls[*index].as_mut() {
                     tc.arguments.push_str(arguments);
                 } else {
-                    self.tool_calls[*index] = Some(ToolCall {
-                        id: (stravia_runtime_contract::identifier::new_id()).into(),
-                        name: String::new(),
-                        arguments: arguments.clone(),
-                    });
+                    self.tool_calls[*index] = Some(ToolCall::json(
+                        stravia_runtime_contract::identifier::new_id(),
+                        String::new(),
+                        arguments.clone(),
+                    ));
                 }
                 if !self.items.iter().any(
                     |item| matches!(item, AccumulatedItem::ToolCall(current) if current == index),
@@ -654,7 +662,6 @@ impl StreamResponseAccumulator {
             items,
             tool_calls,
             tool_call_namespaces,
-            custom_tool_calls,
             completed_items,
             item_closed: _,
             indexed_text,
@@ -692,9 +699,6 @@ impl StreamResponseAccumulator {
                         if let Some(namespace) = tool_call_namespaces.get(&index) {
                             crate::codec::namespace_tools::set_item_namespace(&mut item, namespace);
                         }
-                        if custom_tool_calls.contains(&index) {
-                            crate::codec::namespace_tools::set_item_custom_tool(&mut item, true);
-                        }
                         indexed_tools.insert(index, item);
                         if collect_ordinals {
                             tool_ordinals.insert(index, derived_ordinals[&source_index]);
@@ -702,12 +706,9 @@ impl StreamResponseAccumulator {
                     }
                 }
                 item => {
-                    if let Some(item) = accumulated_item_to_ai(
-                        item,
-                        &tool_calls,
-                        &tool_call_namespaces,
-                        &custom_tool_calls,
-                    ) {
+                    if let Some(item) =
+                        accumulated_item_to_ai(item, &tool_calls, &tool_call_namespaces)
+                    {
                         derived.push(item);
                         if collect_ordinals {
                             derived_ids.push(derived_ordinals[&source_index]);
@@ -1033,7 +1034,6 @@ fn accumulated_item_to_ai(
     item: AccumulatedItem,
     tool_calls: &[Option<ToolCall>],
     tool_call_namespaces: &BTreeMap<usize, String>,
-    custom_tool_calls: &std::collections::BTreeSet<usize>,
 ) -> Option<AiItem> {
     match item {
         AccumulatedItem::Text(text) if !text.is_empty() => Some(AiItem::output_text(text)),
@@ -1072,9 +1072,6 @@ fn accumulated_item_to_ai(
                 let mut item = AiItem::function_call(call);
                 if let Some(namespace) = tool_call_namespaces.get(&index) {
                     crate::codec::namespace_tools::set_item_namespace(&mut item, namespace);
-                }
-                if custom_tool_calls.contains(&index) {
-                    crate::codec::namespace_tools::set_item_custom_tool(&mut item, true);
                 }
                 item
             }),
@@ -1388,6 +1385,7 @@ mod tests {
                 index: 0,
                 id: "call_1".into(),
                 name: "lookup".into(),
+                format: Default::default(),
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -1939,11 +1937,13 @@ mod tests {
             id: "call_b".into(),
             name: "second".into(),
             arguments: r#"{"b":2}"#.into(),
+            format: Default::default(),
         };
         let call_a = ToolCall {
             id: "call_a".into(),
             name: "first".into(),
             arguments: r#"{"a":1}"#.into(),
+            format: Default::default(),
         };
         accumulator.apply_all(&[
             AiStreamDelta::ToolCallComplete {

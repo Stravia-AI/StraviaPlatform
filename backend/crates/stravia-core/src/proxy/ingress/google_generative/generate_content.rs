@@ -118,9 +118,9 @@ pub async fn handler(
     if is_image_route {
         let cancellation = CancellationToken::new();
         let mut cancel_guard = CancelOnDrop::new(cancellation.clone());
-        let response = gw
-            .image_generation()
-            .execute_gemini_http(
+        let response = Box::pin(crate::instance_window::deliver_http(
+            crate::instance_window::HttpSurface::Gemini,
+            Box::pin(gw.image_generation().execute_gemini_http(
                 ctx.request_id.clone(),
                 observer,
                 &auth_headers,
@@ -128,8 +128,9 @@ pub async fn handler(
                 is_stream,
                 body,
                 cancellation,
-            )
-            .await;
+            )),
+        ))
+        .await;
         cancel_guard.disarm();
         return response;
     }
@@ -147,7 +148,7 @@ pub async fn handler(
             );
         }
     };
-    dispatch_pipeline(
+    Box::pin(dispatch_pipeline(
         gw,
         observer,
         auth_headers,
@@ -155,7 +156,7 @@ pub async fn handler(
         request,
         GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
         ctx.0,
-    )
+    ))
     .await
 }
 

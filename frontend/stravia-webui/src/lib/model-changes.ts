@@ -7,7 +7,7 @@ import type {
   ProviderModelSelectionPolicy,
 } from '#lib/types.js'
 import { toast } from 'svelte-sonner'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 
 export interface ModelChanges {
@@ -51,7 +51,7 @@ export function modelChangeReason(reason: string): string {
       return label() + (historyFailed ? ` · ${m.model_sync_error_history()}` : suffix)
     }
   }
-  return localizeBackendErrorMessage(reason)
+  return extractBackendErrorCode(reason) ? localizeBackendErrorMessage(reason) : reason
 }
 export function changeLabel(type: ModelChangeType): string {
   return {
@@ -142,17 +142,10 @@ export function syncToast(summary: ProviderModelSyncSummary, reveal: (id: string
   else if (summary.outcome === 'partial_success') toast.warning(m.model_changes_partial(), options)
   else toast.success(description ? m.model_changes_saved() : m.model_changes_no_change(), options)
 }
-export function syncErrorToast(error: unknown, reveal: (id: string) => void, retry: () => void): void {
-  const details = error && typeof error === 'object' && 'details' in error ? error.details : undefined
-  const candidate =
-    details && typeof details === 'object' && 'sync_summary' in details ? details.sync_summary : undefined
-  // decodeAdmin attaches the server's typed saved-result DTO to Error.details.
-  const summary = candidate as ProviderModelSyncSummary | undefined
-  if (summary) syncToast(summary, reveal, retry)
-  else
-    toast.error(m.model_changes_failed(), {
-      ...INTERACTIVE_TOAST_OPTIONS,
-      description: modelChangeReason(localizeBackendErrorMessage(error)),
-      action: { label: m.common_retry(), onClick: retry },
-    })
+export function syncErrorToast(error: unknown, retry: () => void): void {
+  toast.error(m.model_changes_failed(), {
+    ...INTERACTIVE_TOAST_OPTIONS,
+    description: modelChangeReason(localizeBackendErrorMessage(error)),
+    action: { label: m.common_retry(), onClick: retry },
+  })
 }

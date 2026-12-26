@@ -30,6 +30,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import WebSession, create_scoped_project, http_request
 from tests.e2e.storage.test_vendor_plugins import _install_plugin
 
@@ -102,12 +103,7 @@ def _admin(env: dict[str, Any], method: str, path: str, payload: Any = None) -> 
 
 
 def _set_display_mode(env: dict[str, Any], mode: str) -> None:
-    status, body = http_request(
-        "PUT",
-        f"{env['admin']}/api/v1/settings/platform_tool_display",
-        payload={"value": mode},
-        headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/platform_tool_display", mode, env["auth"])
     assert status == 200, (status, body)
 
 
@@ -1436,6 +1432,7 @@ def multiturn_env(admin_env: dict[str, Any], repo_root: Path):
             "PUT",
             "media-generation/config",
             {
+                "revision": _admin(admin_env, "GET", "media-generation/config")["revision"],
                 "image": {"enabled": True},
                 "speech": {"enabled": False},
             },

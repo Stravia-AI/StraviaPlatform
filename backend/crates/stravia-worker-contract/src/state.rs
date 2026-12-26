@@ -135,6 +135,8 @@ define_open_string_enum! {
     pub enum WorkerCapability {
         Tts => "tts",
         Stt => "stt",
+        Embedding => "embedding",
+        Rerank => "rerank",
         MediaPreprocess => "media_preprocess",
         ImageGeneration => "image_generation",
     }

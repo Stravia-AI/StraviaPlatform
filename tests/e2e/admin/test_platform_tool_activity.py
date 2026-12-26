@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_observations import _create_route
 
@@ -42,12 +43,7 @@ def _sse_request(
 
 
 def _set_display_mode(admin_env: dict[str, Any], mode: str) -> tuple[int, Any]:
-    return http_request(
-        "PUT",
-        f"{admin_env['admin']}/api/v1/settings/platform_tool_display",
-        payload={"value": mode},
-        headers=admin_env["auth"],
-    )
+    return save_setting(f"{admin_env['admin']}/api/v1/settings/platform_tool_display", mode, admin_env["auth"])
 
 
 @pytest.fixture(scope="module")
@@ -176,7 +172,7 @@ def test_platform_tool_display_setting_validation(activity_env: dict[str, Any]) 
             f"{admin_env['admin']}/api/v1/settings/platform_tool_display",
             headers=admin_env["auth"],
         )
-        assert status == 200 and body["data"] == "auto", body
+        assert status == 200 and body["data"]["setting"]["value"] == "auto", body
 
         status, body = _set_display_mode(admin_env, "off")
         assert status == 200, body
@@ -185,10 +181,10 @@ def test_platform_tool_display_setting_validation(activity_env: dict[str, Any]) 
             f"{admin_env['admin']}/api/v1/settings/platform_tool_display",
             headers=admin_env["auth"],
         )
-        assert status == 200 and body["data"] == "off", body
+        assert status == 200 and body["data"]["setting"]["value"] == "off", body
 
         status, body = _set_display_mode(admin_env, "bogus")
-        assert status == 400, body
+        assert status == 422, body
     finally:
         _set_display_mode(admin_env, "auto")
 

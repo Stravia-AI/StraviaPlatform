@@ -30,6 +30,7 @@ async fn sqlite_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axu
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))
@@ -93,6 +94,10 @@ async fn runtime_resources_observe_the_running_instance_without_performance_reco
         }
     })
     .await?;
+    let doc = serde_json::to_value(&crate::operations::documents(None)?[0].1)?;
+    let required = doc["components"]["schemas"]["Readings"]["required"]
+        .as_array()
+        .unwrap();
     for (range, interval) in [("hour", 5_000), ("day", 60_000), ("month", 900_000)] {
         let (status, body) = send_json(
             &app,
@@ -105,6 +110,13 @@ async fn runtime_resources_observe_the_running_instance_without_performance_reco
         assert_eq!(status, StatusCode::OK);
         let data = &body["data"];
         assert_eq!(data["interval_ms"], interval);
+        let current = data["current"].as_object().unwrap();
+        assert_eq!(required.len(), current.len());
+        assert!(
+            required
+                .iter()
+                .all(|key| current.contains_key(key.as_str().unwrap()))
+        );
         assert!(data["info"]["logical_cpus"].as_u64().is_some_and(|n| n > 0));
         assert!(
             data["current"]["service_memory_bytes"]
@@ -269,8 +281,8 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
     let (status, updated_key) = send_json(
         &app,
         &token,
-        Method::PUT,
-        &format!("/api/v1/api-keys/{}", key.id),
+        Method::POST,
+        &format!("/api/v1/api-keys/{}/rebind", key.id),
         Some(json!({ "project_id": proj_b_id })),
     )
     .await?;
@@ -415,7 +427,7 @@ async fn project_observability_and_stats_preserve_historical_attribution_after_k
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
-        let rows = keys["data"].as_array().unwrap();
+        let rows = keys.get("data").and_then(Value::as_array).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["api_key_id"], key.id);
         assert_eq!(rows[0]["request_count"], 1);
@@ -620,6 +632,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
 
@@ -633,7 +646,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let proj_arr = projects["data"].as_array().unwrap();
+    let proj_arr = projects["data"]["items"].as_array().unwrap();
     assert!(proj_arr.iter().any(|p| p["id"] == json!("default")));
     assert!(proj_arr.iter().any(|p| p["name"] == json!("Legacy App")));
 
@@ -647,7 +660,7 @@ async fn stage_a_upgraded_sqlite_database_boots_full_http_app_and_rejects_legacy
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let key_obj = keys["data"]
+    let key_obj = keys["data"]["items"]
         .as_array()
         .unwrap()
         .iter()

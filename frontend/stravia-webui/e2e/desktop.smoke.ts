@@ -441,7 +441,7 @@ describe('Stravia desktop smoke', () => {
           expect(rejected.status).toBeLessThan(500)
         }
       }
-      const routesAfterRejection = (await adminRequest(port, '/models')) as { model_id: string }[]
+      const { items: routesAfterRejection } = (await adminRequest(port, '/models')) as { items: { model_id: string }[] }
       expect(routesAfterRejection.some((route) => route.model_id === modelId)).toBe(false)
       const editorUrl = new URL('/admin/models/new', await browser.getUrl())
       editorUrl.searchParams.set('provider', provider.id)
@@ -576,7 +576,7 @@ describe('Stravia desktop smoke', () => {
           metadata: { name: 'Native observation model', modalities: { input: ['text'], output: ['text'] } },
         }),
       })
-      const route = createdResource(
+      const route = createdRoute(
         await adminRequest(port, '/models', {
           method: 'POST',
           body: JSON.stringify({
@@ -586,9 +586,8 @@ describe('Stravia desktop smoke', () => {
             targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
           }),
         }),
-        'Model',
       )
-      modelId = route.id
+      modelId = route.model_id
       const project = createdResource(
         await adminRequest(port, '/projects', {
           method: 'POST',
@@ -960,7 +959,7 @@ describe('Stravia desktop smoke', () => {
           }),
         }),
       )
-      routeId = route.id
+      routeId = route.model_id
       const project = createdResource(
         await adminRequest(port, '/projects', {
           method: 'POST',
@@ -1175,10 +1174,11 @@ describe('Stravia desktop smoke', () => {
       await closeSources.click()
       await sources.waitForExist({ reverse: true })
       await $('button=Check updates').click()
-      const row = await $('//li[.//*[normalize-space()="fixture/desktop-market"]]')
+      const row = await $('//li[@data-resource-row and contains(., "fixture/desktop-market")]')
       await row.waitForExist()
-      await expect(row).toHaveText(expect.stringContaining('Will replace Local'))
-      await row.$('button=Replace source').click()
+      await expect(row).toHaveText(expect.stringContaining('Will replace Local import'))
+      await row.$('button[aria-haspopup="menu"]').click()
+      await $('//*[@role="menuitem" and .//*[normalize-space()="Change installation source"]]').click()
       const preview = await $('[role="dialog"]')
       await preview.waitForExist({ timeout: 60_000 })
       await expect(preview).toHaveText(expect.stringContaining('fixture/desktop-market'))
@@ -1231,8 +1231,13 @@ describe('Stravia desktop smoke', () => {
       localStorage.setItem('stravia-sidebar-state', 'expanded')
     })
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
-    const original = (await adminRequest(port, '/settings/artifact_settings')) as string
-    const configuration = JSON.parse(original) as { client_base_url: string }
+    const readArtifact = async () =>
+      (await adminRequest(port, '/settings/artifact_settings')) as {
+        revision: number
+        setting: { key: string; value: { client_base_url: string } }
+      }
+    const original = await readArtifact()
+    const configuration = original.setting.value
     expect(configuration.client_base_url).toBe(`http://127.0.0.1:${port}`)
     expect((await fetch(`http://127.0.0.1:${port}/api/v1/settings/artifact_settings`)).status).toBe(401)
     try {
@@ -1248,12 +1253,12 @@ describe('Stravia desktop smoke', () => {
       await expect(artifacts.$('button=Save')).not.toExist()
       await refreshDesktop()
       await expect($('#artifact-client-base-url')).toHaveValue('https://desktop.example:9443/client/prefix')
-      const persisted = JSON.parse((await adminRequest(port, '/settings/artifact_settings')) as string)
+      const persisted = (await readArtifact()).setting.value
       expect(persisted.client_base_url).toBe('https://desktop.example:9443/client/prefix')
     } finally {
       await adminRequest(port, '/settings/artifact_settings', {
         method: 'PUT',
-        body: JSON.stringify({ value: original }),
+        body: JSON.stringify({ ...original, revision: (await readArtifact()).revision }),
       })
     }
   })
@@ -1265,7 +1270,11 @@ describe('Stravia desktop smoke', () => {
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
     await adminRequest(port, '/settings/reversible_redaction_enabled', {
       method: 'PUT',
-      body: JSON.stringify({ value: 'false' }),
+      body: JSON.stringify({
+        revision: ((await adminRequest(port, '/settings/reversible_redaction_enabled')) as { revision: number })
+          .revision,
+        setting: { key: 'reversible_redaction_enabled', value: false },
+      }),
     })
     const before = await adminRequest(port, '/reversible-redaction/discoveries')
     await refreshDesktop()
@@ -1293,7 +1302,9 @@ describe('Stravia desktop smoke', () => {
         return input.value.slice(input.selectionStart, input.selectionEnd)
       }),
     ).toBe(sample)
-    expect(await adminRequest(port, '/settings/reversible_redaction_enabled')).toBe('false')
+    expect(await adminRequest(port, '/settings/reversible_redaction_enabled')).toMatchObject({
+      setting: { value: false },
+    })
     expect(await adminRequest(port, '/reversible-redaction/discoveries')).toEqual(before)
     await $('button=Clear input and results').click()
     await expect($('#credential-test-input')).toHaveValue('')
@@ -1496,7 +1507,7 @@ describe('Stravia desktop smoke', () => {
         }),
       })
       route = createdRoute(
-        await adminRequest(serverPort, '/models/bind', {
+        await adminRequest(serverPort, '/models/actions/bind', {
           method: 'POST',
           body: JSON.stringify({ backend_kind: 'provider', provider_id: provider.id, model: modelId }),
         }),
@@ -1795,7 +1806,9 @@ describe('Stravia desktop smoke', () => {
       await expect(toggle()).toHaveAttribute('aria-checked', value)
       await expect(toggle()).toBeEnabled()
       await expect(toggle()).toHaveAttribute('aria-busy', 'false')
-      expect(await adminRequest(serverPort, '/settings/reversible_redaction_enabled')).toBe(value)
+      expect(await adminRequest(serverPort, '/settings/reversible_redaction_enabled')).toMatchObject({
+        setting: { value: value === 'true' },
+      })
     }
     await toggle().waitForEnabled()
     const original = await toggle().getAttribute('aria-checked')
@@ -1897,7 +1910,7 @@ describe('Stravia desktop smoke', () => {
         'Tray provider',
       )
       const path = `/providers/${provider.id}/models`
-      await api(`${path}/sync-state`, 'PUT', { automatic_sync: false })
+      await api(`${path}/sync-state`, 'PATCH', { automatic_sync: false })
       const completing = api(`${path}/sync`, 'POST', {})
       await deadline(discoveryEntered, 'live model discovery never entered the local fixture')
       await browser.tauri.execute(({ core }) => core.invoke('plugin:window|close', { label: 'main' }))
@@ -1923,8 +1936,16 @@ describe('Stravia desktop smoke', () => {
       }).then(
         async (response) => {
           expect(response.status).toBeGreaterThanOrEqual(400)
-          const result = (await response.json()) as { error?: string }
-          expect(result.error).toBeTruthy()
+          const result = (await response.json()) as {
+            code: string
+            message: string
+            commit_state: string
+            retryable: boolean
+          }
+          expect(result.code).toBeTruthy()
+          expect(result.message).toBeTruthy()
+          expect(['none', 'unknown', 'committed']).toContain(result.commit_state)
+          expect(result.retryable).toBe(false)
           return { completed: false }
         },
         (error: unknown) => {

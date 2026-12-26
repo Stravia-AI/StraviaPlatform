@@ -4,6 +4,7 @@
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
+    "generate:sdk": "bun --bun run openapi-ts -i ../../target/openapi/openapi.admin.json -o src/lib/generated/admin && bun -e \"await Bun.write('src/lib/generated/admin/LICENSE.md', Bun.file('node_modules/@hey-api/openapi-ts/LICENSE.md'))\"",
     "i18n:compile": "bun ./scripts/compile-i18n.ts",
     "i18n:check": "bun ./scripts/check-i18n-catalogs.ts",
     "dev": "bun run i18n:compile && bun --bun run vite",
@@ -44,6 +45,7 @@
     "@eslint/js": "^10.0.1",
     "@fontsource/ibm-plex-mono": "^5.3.1",
     "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@hey-api/openapi-ts": "0.99.0",
     "@inlang/paraglide-js": "3.5.1",
     "@inlang/plugin-message-format": "4.6.4",
     "@internationalized/date": "^3.12.4",

@@ -74,7 +74,7 @@ const unmatchedIssues = $derived(
 const groups = $derived(buildProviderConfigFieldGroups(visibleFields, configGroups, vendorId))
 const hasAnyGenerator = $derived(groups.some((group) => group.generator !== null))
 const platformLlmQuery = createQuery(() => ({ ...platformLlmQueryOptions(), enabled: hasAnyGenerator, retry: false }))
-const platformLlmStatus = $derived(platformLlmQuery.data?.status)
+const platformLlmStatus = $derived(platformLlmQuery.isSuccess ? platformLlmQuery.data.status : undefined)
 const platformLlmBlocked = $derived(isPlatformLlmBlocked(platformLlmStatus))
 
 let generatorSnapshot = $state.raw<ProviderConfigGroupGeneratorSnapshot>({ generatingGroups: new Set(), errors: {} })

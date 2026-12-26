@@ -1,3 +1,4 @@
+import { validOutputLimit } from '#lib/provider-model-editing.js'
 import * as m from '#lib/paraglide/messages.js'
 import type {
   PeakPricing,
@@ -375,6 +376,7 @@ export function buildProviderModelChanges(
   touched: ReadonlySet<string>,
 ): { changes: Record<string, unknown>; errors: string[] } {
   const errors = validatePriceForm(cost)
+  if (!validOutputLimit(metadata.limit?.output)) errors.push(m.provider_model_editor_invalid_output())
   if (errors.length > 0) return { changes: {}, errors }
 
   const changes: Record<string, unknown> = {}
@@ -387,6 +389,7 @@ export function buildProviderModelChanges(
   include('name', metadata.name ?? null, confirmed.name ?? null)
   include('description', metadata.description ?? null, confirmed.description ?? null)
   include('limit.context', metadata.limit?.context ?? null, confirmed.limit?.context ?? null)
+  include('limit.output', metadata.limit?.output ?? null, confirmed.limit?.output ?? null)
   include('modalities.input', modalities(metadata, 'input'), modalities(confirmed, 'input'))
   include('modalities.output', modalities(metadata, 'output'), modalities(confirmed, 'output'))
   include('reasoning_efforts', normalizedEfforts(metadata), normalizedEfforts(confirmed))

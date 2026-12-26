@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 interface GroupedConfig {
   image: { enabled: boolean }
@@ -21,7 +21,7 @@ test('available models are read-only and concurrent enabled changes preserve bot
   let rejectNext = false
   await page.route('**/api/v1/media-generation/config', async (route) => {
     if (route.request().method() === 'PUT') {
-      const next = route.request().postDataJSON() as GroupedConfig
+      const next = route.request().postDataJSON() as GroupedConfig & { revision: number }
       writes.push(next)
       if (writes.length === 1) await firstWriteReady
       if (rejectNext) {
@@ -29,9 +29,11 @@ test('available models are read-only and concurrent enabled changes preserve bot
         await route.fulfill({ status: 503, json: { code: 'media_generation_config_unavailable' } })
         return
       }
-      config = next
+      config = { image: next.image, speech: next.speech }
     }
-    await route.fulfill({ json: { data: { config, validation: { image: validValidation, speech: validValidation } } } })
+    await route.fulfill({
+      json: { data: { revision: 1, config, validation: { image: validValidation, speech: validValidation } } },
+    })
   })
   await page.route('**/api/v1/media-generation/eligible-routes*', (route) => {
     const kind = new URL(route.request().url()).searchParams.get('kind')
@@ -73,8 +75,8 @@ test('available models are read-only and concurrent enabled changes preserve bot
   await expect
     .poll(() => writes)
     .toEqual([
-      { image: { enabled: true }, speech: { enabled: false } },
-      { image: { enabled: true }, speech: { enabled: true } },
+      { revision: 1, image: { enabled: true }, speech: { enabled: false } },
+      { revision: 1, image: { enabled: true }, speech: { enabled: true } },
     ])
 
   rejectNext = true
@@ -124,7 +126,7 @@ test('enabling an eligible model refreshes the cached media validation when retu
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'image-provider',
             name: 'Image provider',
@@ -132,21 +134,22 @@ test('enabling an eligible model refreshes the cached media validation when retu
             protocol: 'openai-compatible',
             is_enabled: true,
           },
-        ],
+        ]),
       },
     }),
   )
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: [{ ...model, is_enabled: modelEnabled }] } }),
+    route.fulfill({ json: { data: routePage([{ ...model, is_enabled: modelEnabled }]) } }),
   )
   await page.route('**/api/v1/models/restored-image-route', async (route) => {
-    if (route.request().method() === 'PUT') modelEnabled = route.request().postDataJSON().is_enabled
+    if (route.request().method() === 'PATCH') modelEnabled = route.request().postDataJSON().is_enabled
     await route.fulfill({ json: { data: { ...model, is_enabled: modelEnabled } } })
   })
   await page.route('**/api/v1/media-generation/config', (route) =>
     route.fulfill({
       json: {
         data: {
+          revision: 1,
           config: { image: { enabled: false }, speech: { enabled: false } },
           validation: { image: modelEnabled ? validValidation : missingValidation, speech: missingValidation },
         },
@@ -186,6 +189,22 @@ test('enabling an eligible model refreshes the cached media validation when retu
   await expect(imageSwitch).toHaveAccessibleDescription('')
 })
 
+test('configuration and candidate failures do not expose upstream diagnostics', async ({ page }) => {
+  await page.route('**/api/v1/media-generation/config', (route) =>
+    route.fulfill({ status: 400, json: { code: 'invalid_input', message: 'private configuration detail' } }),
+  )
+  await page.goto('/media-generation')
+  await expect(page.getByRole('alert')).toContainText('The request failed.')
+  await expect(page.locator('body')).not.toContainText('private configuration detail')
+  await page.unroute('**/api/v1/media-generation/config')
+  await page.route('**/api/v1/media-generation/eligible-routes*', (route) =>
+    route.fulfill({ status: 400, json: { code: 'WEB_PROVIDER_UNAVAILABLE', message: 'private provider detail' } }),
+  )
+  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await expect(page.locator('#media-generation-image')).toContainText('The request failed.')
+  await expect(page.locator('body')).not.toContainText('private provider detail')
+})
+
 test('loading and failed candidates stay unavailable until a successful retry', async ({ page }) => {
   const { promise: candidatesReady, resolve: releaseCandidates } = Promise.withResolvers<void>()
   let fail = true
@@ -193,6 +212,7 @@ test('loading and failed candidates stay unavailable until a successful retry', 
     route.fulfill({
       json: {
         data: {
+          revision: 1,
           config: { image: { enabled: false }, speech: { enabled: true } },
           validation: { image: validValidation, speech: missingValidation },
         },
@@ -241,6 +261,7 @@ test('empty media generation configuration stays usable in Chinese dark mode at 
     route.fulfill({
       json: {
         data: {
+          revision: 1,
           config: { image: { enabled: false }, speech: { enabled: false } },
           validation: { image: missingValidation, speech: missingValidation },
         },
@@ -271,6 +292,7 @@ for (const width of [2560, 390]) {
       route.fulfill({
         json: {
           data: {
+            revision: 1,
             config: { image: { enabled: false }, speech: { enabled: false } },
             validation: { image: validValidation, speech: validValidation },
           },

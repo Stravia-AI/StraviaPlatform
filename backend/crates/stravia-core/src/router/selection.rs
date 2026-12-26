@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use rust_decimal::prelude::ToPrimitive;
 use stravia_runtime_contract::model_turn::ModelTurnError;
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::request::MediaRoutingPlan;
+use stravia_runtime_contract::protocol::ir::{AiRequest, CanonicalPrefixView};
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_worker_contract::{
     ModelInstallState, ModelPurposeKind, NodePolicy, WorkerAdminState, WorkerCapability,
@@ -24,6 +24,7 @@ use crate::db::identity::TargetDestination;
 use crate::db::models::{RouteConfig, RoutePurpose, TargetConfig};
 use crate::interaction_observation::{RunEvent, RunObserver};
 use crate::plugin::manager::VendorPlugins;
+use crate::rpm::runtime::WaitVersion;
 use crate::rpm::{AdmissionError, RootRequest, TargetAdmission};
 use crate::storage::DynStorage;
 use stravia_worker::{
@@ -31,7 +32,7 @@ use stravia_worker::{
     WorkerRuntimeConnectionState, WorkerRuntimeSnapshot,
 };
 
-use super::cache_affinity::CacheAffinity;
+use super::cache_affinity::RouteAffinityStore;
 use super::continuation::ContinuationLookup;
 use super::selector::{
     ConversationIdentity, CooldownAttempts, PricingProbe, RouteAttemptContext, RouteAttemptPolicy,
@@ -125,7 +126,7 @@ struct ImageRouteRequirements {
 #[derive(Clone)]
 pub(crate) struct RouteSelector {
     storage: DynStorage,
-    cache_affinity: CacheAffinity,
+    cache_affinity: RouteAffinityStore,
     continuation: Arc<dyn ContinuationLookup>,
     policy_state: RoutePolicyState,
     /// Live currency snapshot shared with the Gateway; custom-currency price
@@ -145,7 +146,7 @@ struct TargetEligibility {
 impl RouteSelector {
     pub(crate) fn new(
         storage: DynStorage,
-        cache_affinity: CacheAffinity,
+        cache_affinity: RouteAffinityStore,
         continuation: Arc<dyn ContinuationLookup>,
         policy_state: RoutePolicyState,
         custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
@@ -218,7 +219,7 @@ impl RouteSelector {
         &self,
         principal: &Principal,
         route: &RouteConfig,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         media_plan: Option<&MediaRoutingPlan>,
         observer: Option<&RunObserver>,
         estimated_input_tokens: u64,
@@ -229,6 +230,7 @@ impl RouteSelector {
             return Err(SelectionError::NoEligibleTarget);
         }
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
+        let request = prefix.request();
         let TargetEligibility {
             eligible,
             worker_targets,
@@ -237,25 +239,42 @@ impl RouteSelector {
         let conversation = (purpose == RoutePurpose::Inference)
             .then(|| conversation_identity(request))
             .flatten();
-        let conversation_affinity_target = match (&conversation, parent_target) {
-            (
-                Some(ConversationIdentity::GenerationParent(_)),
-                crate::router::GenerationParentTarget::Unresolved,
-            ) => self.continuation.preferred_target(principal, request).await,
-            (
-                Some(ConversationIdentity::GenerationParent(id)),
-                resolved @ crate::router::GenerationParentTarget::Resolved(_),
-            ) => resolved.preferred_target(principal, id),
-            _ => None,
-        };
-        let cache_affinity_target = if purpose == RoutePurpose::Inference && conversation.is_none()
-        {
+        let (conversation_affinity_target, conversation_affinity_from_continuation) =
+            if let Some(identity) = &conversation {
+                match self
+                    .policy_state
+                    .conversation_target(&principal.continuation_key(), &route.id, identity)
+                    .await
+                {
+                    Some(target) => (Some(target), false),
+                    None => match (identity, parent_target) {
+                        (
+                            ConversationIdentity::GenerationParent(_),
+                            crate::router::GenerationParentTarget::Unresolved,
+                        ) => (
+                            self.continuation.preferred_target(principal, request).await,
+                            true,
+                        ),
+                        (
+                            ConversationIdentity::GenerationParent(id),
+                            resolved @ crate::router::GenerationParentTarget::Resolved(_),
+                        ) => (resolved.preferred_target(principal, id), true),
+                        _ => (None, false),
+                    },
+                }
+            } else {
+                (None, false)
+            };
+        let cache_affinity_match = if purpose == RoutePurpose::Inference && conversation.is_none() {
             self.cache_affinity
-                .preferred_target(principal, &route.id, request)
+                .preferred_target_match(principal, &route.id, prefix)
                 .await
         } else {
             None
         };
+        let cache_affinity_target = cache_affinity_match
+            .as_ref()
+            .map(|matched| matched.target_key.clone());
         let mut snapshot = self
             .scheduling_snapshot(&route.targets, observer)
             .await
@@ -269,7 +288,9 @@ impl RouteSelector {
             purpose,
             conversation,
             conversation_affinity_target,
+            conversation_affinity_from_continuation,
             cache_affinity_target,
+            cache_affinity_match,
             estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
                 estimated_input_tokens
             } else {
@@ -299,7 +320,7 @@ impl RouteSelector {
         }
         let rejected_vendors = match self
             .policy_state
-            .request_rejection(principal, &route.id, request)
+            .request_rejection(principal, &route.id, prefix)
             .await
         {
             Some(super::vendor_rejection::RejectionScope::ContentFiltered) => {
@@ -487,7 +508,9 @@ impl RouteSelector {
             purpose,
             conversation: None,
             conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
             cache_affinity_target: None,
+            cache_affinity_match: None,
             estimated_uncached_input_tokens: if purpose == RoutePurpose::Inference {
                 estimated_input_tokens
             } else {
@@ -531,7 +554,7 @@ impl RouteSelector {
         root: &RootRequest,
         principal: &Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         media_plan: Option<&MediaRoutingPlan>,
         observer: Option<&RunObserver>,
         estimated_input_tokens: u64,
@@ -576,7 +599,7 @@ impl RouteSelector {
                 .select(
                     principal,
                     &route,
-                    request,
+                    prefix,
                     media_plan,
                     observer,
                     estimated_input_tokens,
@@ -607,9 +630,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    pref_rpm_at,
+                    true,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -682,9 +712,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    rpm_at,
+                    false,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -772,9 +809,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, pref_rpm_at, true, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    pref_rpm_at,
+                    true,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -801,11 +845,21 @@ impl RouteSelector {
                         continue;
                     }
                 }
+                #[cfg(feature = "test-support")]
+                if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+                    rpm.pause_text_at(crate::rpm::runtime::TextAdmissionPoint::Recheck)
+                        .await;
+                }
                 policy.retain_dispatchable_targets(|target| {
                     rpm.is_target_rpm_blocked(target, now).is_some()
                 });
                 if !policy.is_empty() {
                     return Ok(policy);
+                }
+                // 文本目标从可派发变成全不可用：旧快照不含刚耗尽的 RPM 或槽位。
+                // 用当前资格重新分类并走原等待预算，不能按旧快照推断无模型。
+                if route.purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+                    continue;
                 }
             }
 
@@ -847,9 +901,16 @@ impl RouteSelector {
                 if let Some(observer) = observer {
                     observer.commit_turn_start();
                 }
-                rpm.wait(root, rpm_at, false, cancellation, deadline, rpm_version)
-                    .await
-                    .map_err(|error| error.model_error())?;
+                rpm.wait(
+                    root,
+                    rpm_at,
+                    false,
+                    cancellation,
+                    deadline,
+                    WaitVersion::for_route(rpm_version, &route),
+                )
+                .await
+                .map_err(|error| error.model_error())?;
                 continue;
             }
 
@@ -952,6 +1013,18 @@ impl RouteSelector {
         let purpose = route.purpose.ok_or(SelectionError::UnconfiguredRoute)?;
         let mut eligibility = TargetEligibility::default();
         let mut provider_state_by_id: HashMap<&str, (bool, Option<String>)> = HashMap::new();
+        let space_id = if purpose.is_text_retrieval() {
+            Some(
+                self.storage
+                    .routes()
+                    .text_space_id(route.id.as_str())
+                    .await
+                    .map_err(SelectionError::SchedulingEvidence)?
+                    .ok_or(SelectionError::NoEligibleTarget)?,
+            )
+        } else {
+            None
+        };
         let mut max_supported = 0;
         let mut any_transparent_supported = false;
         let mut worker_models_cache: HashMap<String, Vec<WorkerModelRecord>> = HashMap::new();
@@ -967,6 +1040,9 @@ impl RouteSelector {
                     provider_id,
                     model_id,
                 } => {
+                    if purpose.is_text_retrieval() {
+                        continue;
+                    }
                     let model = self
                         .storage
                         .provider_models()
@@ -1070,6 +1146,7 @@ impl RouteSelector {
                     let state = self
                         .evaluate_worker_target(
                             purpose,
+                            space_id.as_deref(),
                             worker_id.as_str(),
                             engine_id.as_str(),
                             model_id.as_str(),
@@ -1104,6 +1181,7 @@ impl RouteSelector {
     async fn evaluate_worker_target(
         &self,
         purpose: RoutePurpose,
+        space_id: Option<&str>,
         worker_id: &str,
         engine_id: &str,
         model_id: &str,
@@ -1111,8 +1189,7 @@ impl RouteSelector {
         worker_models_cache: &mut HashMap<String, Vec<WorkerModelRecord>>,
         worker_runtime_cache: &mut HashMap<String, Option<WorkerRuntimeSnapshot>>,
     ) -> anyhow::Result<WorkerTargetSchedulingState> {
-        let Some((required_capability, required_purpose)) = worker_phase1_capability(purpose)
-        else {
+        let Some((required_capability, _)) = worker_phase1_capability(purpose) else {
             return Ok(WorkerTargetSchedulingState::default());
         };
         let Some(registry) = &self.worker_registry else {
@@ -1167,37 +1244,8 @@ impl RouteSelector {
         else {
             return Ok(WorkerTargetSchedulingState::default());
         };
-        if db_model.install_state != ModelInstallState::Ready
-            || db_model.selection_policy == WorkerModelSelectionPolicy::ForceDisabled
-        {
+        if !worker_model_ready(Some(purpose), space_id, db_model, Some(runtime)) {
             return Ok(WorkerTargetSchedulingState::default());
-        }
-        if !db_model
-            .capabilities
-            .supported_purposes
-            .contains(&required_purpose)
-        {
-            return Ok(WorkerTargetSchedulingState::default());
-        }
-
-        if !runtime.models.is_empty() {
-            let Some(live_model) = runtime
-                .models
-                .iter()
-                .find(|m| m.engine_id.as_str() == engine_id && m.model_id.as_str() == model_id)
-            else {
-                return Ok(WorkerTargetSchedulingState::default());
-            };
-            if live_model.install_state != ModelInstallState::Ready {
-                return Ok(WorkerTargetSchedulingState::default());
-            }
-            if !live_model
-                .capabilities
-                .supported_purposes
-                .contains(&required_purpose)
-            {
-                return Ok(WorkerTargetSchedulingState::default());
-            }
         }
 
         let matching_slot = runtime
@@ -1211,16 +1259,22 @@ impl RouteSelector {
                         .is_some_and(|id| id.as_str() == engine_id)
             })
             .or_else(|| {
+                if purpose.is_text_retrieval() {
+                    return None;
+                }
                 runtime
                     .capability_slots
                     .iter()
                     .find(|slot| slot.capability == required_capability && slot.engine_id.is_none())
             });
-
-        let capability_advertised = runtime
+        let advertised = runtime
             .available_capabilities
-            .contains(&required_capability)
-            || matching_slot.is_some();
+            .contains(&required_capability);
+        let capability_advertised = if purpose.is_text_retrieval() {
+            advertised && matching_slot.is_some()
+        } else {
+            advertised || matching_slot.is_some()
+        };
         if !capability_advertised {
             return Ok(WorkerTargetSchedulingState::default());
         }
@@ -1458,12 +1512,77 @@ pub(crate) fn estimate_uncached_input_tokens(request: &AiRequest) -> u64 {
     count.0.div_ceil(4)
 }
 
+/// 管理状态与调度共用的模型就绪判定，不包含槽位占用、冷却或排队。
+/// 文本模型必须同时有冻结空间、协商成功的在线连接和与库存一致的实时快照。
+pub fn worker_model_ready(
+    purpose: Option<RoutePurpose>,
+    space_id: Option<&str>,
+    model: &WorkerModelRecord,
+    runtime: Option<&WorkerRuntimeSnapshot>,
+) -> bool {
+    if model.install_state != ModelInstallState::Ready
+        || model.selection_policy == WorkerModelSelectionPolicy::ForceDisabled
+    {
+        return false;
+    }
+    let online = runtime.filter(|snapshot| snapshot.connection_state.is_online());
+    let live = online.and_then(|snapshot| {
+        snapshot.models.iter().find(|m| {
+            m.engine_id.as_str() == model.engine_id && m.model_id.as_str() == model.model_id
+        })
+    });
+    if purpose.is_some_and(RoutePurpose::is_text_retrieval) {
+        let Some(runtime) = online else {
+            return false;
+        };
+        let Some(live) = live else {
+            return false;
+        };
+        if !runtime
+            .negotiated_protocol
+            .as_ref()
+            .is_some_and(|protocol| {
+                protocol
+                    .enabled_features
+                    .iter()
+                    .any(|feature| feature == stravia_worker_contract::FEATURE_TEXT_RETRIEVAL)
+            })
+            || live.install_state != ModelInstallState::Ready
+        {
+            return false;
+        }
+        let Some((actual, metadata)) =
+            crate::db::models::worker_text_model(&model.engine_id, &model.capabilities)
+        else {
+            return false;
+        };
+        return Some(actual) == purpose
+            && space_id == Some(metadata.space_id.as_str())
+            && live.capabilities.text().as_ref() == Some(&metadata);
+    }
+    let required = purpose
+        .and_then(worker_phase1_capability)
+        .map(|(_, kind)| kind);
+    let supports = |caps: &stravia_worker_contract::ModelCapabilityMetadata| {
+        required
+            .as_ref()
+            .is_none_or(|kind| caps.supported_purposes.contains(kind))
+    };
+    supports(&model.capabilities)
+        && (online.is_none_or(|snapshot| snapshot.models.is_empty())
+            || live.is_some_and(|m| {
+                m.install_state == ModelInstallState::Ready && supports(&m.capabilities)
+            }))
+}
+
 fn worker_phase1_capability(purpose: RoutePurpose) -> Option<(WorkerCapability, ModelPurposeKind)> {
     match purpose {
         RoutePurpose::AudioSpeech => Some((WorkerCapability::Tts, ModelPurposeKind::AudioSpeech)),
         RoutePurpose::AudioTranscription => {
             Some((WorkerCapability::Stt, ModelPurposeKind::AudioTranscription))
         }
+        RoutePurpose::Embedding => Some((WorkerCapability::Embedding, ModelPurposeKind::Embedding)),
+        RoutePurpose::Rerank => Some((WorkerCapability::Rerank, ModelPurposeKind::Rerank)),
         RoutePurpose::Inference | RoutePurpose::ImageGeneration | RoutePurpose::WebSearch => None,
     }
 }
@@ -1542,6 +1661,7 @@ mod tests {
             is_enabled: true,
             created_at: String::new(),
             supported_thinking_levels: Vec::new(),
+            max_output_tokens: None,
             context_window: None,
             supports_image_input: false,
             supports_remote_compaction: false,
@@ -1594,17 +1714,21 @@ mod tests {
         }
     }
 
+    fn prefix(request: &AiRequest) -> CanonicalPrefixView {
+        CanonicalPrefixView::from_request(request.clone())
+    }
+
     struct Fixture {
         storage: DynStorage,
         selector: RouteSelector,
         policy_state: RoutePolicyState,
-        cache_affinity: CacheAffinity,
+        cache_affinity: RouteAffinityStore,
     }
 
     fn fixture(storage: DynStorage, continuation: Arc<dyn ContinuationLookup>) -> Fixture {
         let runtime_cache = crate::runtime_cache::RuntimeCache::tinyufo(1024 * 1024);
-        let cache_affinity = CacheAffinity::new(runtime_cache.clone());
         let policy_state = RoutePolicyState::new(runtime_cache);
+        let cache_affinity = policy_state.affinity().clone();
         Fixture {
             storage: storage.clone(),
             selector: RouteSelector::new(
@@ -2041,7 +2165,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2070,7 +2194,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2104,7 +2228,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2123,22 +2247,27 @@ mod tests {
         let fixture = fixture(memory(), no_continuation());
         let mut request = request();
         request.parameters.cache.key = Some("chat-a".into());
-        fixture.policy_state.record_success(
-            &RouteAttemptContext {
-                cooldown: CooldownAttempts::default(),
-                principal: principal().continuation_key(),
-                route_id: "route-id".into(),
-                purpose: RoutePurpose::Inference,
-                conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
-                conversation_affinity_target: None,
-                cache_affinity_target: None,
-                estimated_uncached_input_tokens: 0,
-                now_ms: 0,
-                worker_reservation: WorkerReservationSlot::default(),
-            },
-            "affinity:model",
-            0,
-        );
+        fixture
+            .policy_state
+            .record_success(
+                &RouteAttemptContext {
+                    cooldown: CooldownAttempts::default(),
+                    principal: principal().continuation_key(),
+                    route_id: "route-id".into(),
+                    purpose: RoutePurpose::Inference,
+                    conversation: Some(ConversationIdentity::PromptCacheKey("chat-a".into())),
+                    conversation_affinity_target: None,
+                    conversation_affinity_from_continuation: false,
+                    cache_affinity_target: None,
+                    cache_affinity_match: None,
+                    estimated_uncached_input_tokens: 0,
+                    now_ms: 0,
+                    worker_reservation: WorkerReservationSlot::default(),
+                },
+                "affinity:model",
+                0,
+            )
+            .await;
         let route = route(vec![target("primary", 10), target("affinity", 0)]);
 
         let mut policy = {
@@ -2148,7 +2277,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2168,9 +2297,10 @@ mod tests {
         seeded
             .items
             .extend([AiItem::output_text("reply"), user_item("more")]);
+        let seeded_prefix = prefix(&seeded);
         fixture
             .cache_affinity
-            .record_success(&principal(), "route-id", &seeded, "affinity:model")
+            .record_success(&principal(), "route-id", &seeded_prefix, "affinity:model")
             .await;
         let route = route(vec![target("primary", 10), target("affinity", 0)]);
 
@@ -2181,7 +2311,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &seeded,
+                    &seeded_prefix,
                     None,
                     None,
                     estimate_uncached_input_tokens(&seeded),
@@ -2197,10 +2327,11 @@ mod tests {
         // A generation parent suppresses the hint even with identical cache controls.
         let mut identified = seeded;
         crate::router::stamp_previous_response_id(&mut identified, "parent");
+        let identified_prefix = prefix(&identified);
         assert!(
             fixture
                 .cache_affinity
-                .preferred_target(&principal(), "route-id", &identified)
+                .preferred_target(&principal(), "route-id", &identified_prefix)
                 .await
                 .is_some()
         );
@@ -2211,7 +2342,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &identified,
+                    &identified_prefix,
                     None,
                     None,
                     estimate_uncached_input_tokens(&identified),
@@ -2243,7 +2374,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2293,16 +2424,18 @@ mod tests {
     }
 
     fn source(provider: &str) -> crate::generation_chain::GenerationSource {
-        crate::generation_chain::GenerationSource::Target(crate::history_marker::ThinkingSource {
-            namespace: format!("{provider}:model"),
-            protocol: Some(
-                stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.into(),
-            ),
-            actual_model: "model".into(),
-            target_id: format!("{provider}:model"),
-            authority: None,
-            issued: Vec::new(),
-        })
+        crate::generation_chain::GenerationSource::Target(
+            stravia_runtime_contract::thinking_provenance::ThinkingSource {
+                namespace: format!("{provider}:model"),
+                protocol: Some(
+                    stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.into(),
+                ),
+                actual_model: "model".into(),
+                target_id: format!("{provider}:model"),
+                authority: None,
+                issued: Vec::new(),
+            },
+        )
     }
 
     #[tokio::test]
@@ -2360,7 +2493,7 @@ mod tests {
                     .select(
                         &owner,
                         &route,
-                        child.request(),
+                        &prefix(child.request()),
                         None,
                         None,
                         estimate_uncached_input_tokens(child.request()),
@@ -2403,7 +2536,7 @@ mod tests {
                 .select(
                     &Principal::new("another-owner"),
                     &route,
-                    foreign.request(),
+                    &prefix(foreign.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(foreign.request()),
@@ -2489,7 +2622,7 @@ mod tests {
                 .select(
                     &owner,
                     &route,
-                    child.request(),
+                    &prefix(child.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(child.request()),
@@ -2543,7 +2676,7 @@ mod tests {
                 .select(
                     &owner,
                     &route,
-                    child.request(),
+                    &prefix(child.request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(child.request()),
@@ -2605,7 +2738,7 @@ mod tests {
                     .select(
                         &principal(),
                         &route,
-                        &request,
+                        &prefix(&request),
                         None,
                         None,
                         estimate_uncached_input_tokens(&request),
@@ -2636,7 +2769,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request,
+                    &prefix(&request),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request),
@@ -2666,7 +2799,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     Some(&plan),
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2691,7 +2824,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     Some(&empty_plan),
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2721,6 +2854,7 @@ mod tests {
         register_targets(&fixture.storage, &route).await;
         let principal = principal();
         let request = request();
+        let request_prefix = prefix(&request);
         let estimate = estimate_uncached_input_tokens(&request);
         let parent = crate::router::GenerationParentTarget::Unresolved;
 
@@ -2729,7 +2863,7 @@ mod tests {
             .select(
                 &principal,
                 &route,
-                &request,
+                &request_prefix,
                 Some(&plan),
                 None,
                 estimate,
@@ -2762,7 +2896,7 @@ mod tests {
             .select(
                 &principal,
                 &route,
-                &request,
+                &request_prefix,
                 Some(&plan),
                 None,
                 estimate,
@@ -2789,7 +2923,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2816,7 +2950,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2850,7 +2984,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -2934,7 +3068,7 @@ mod tests {
                 .select(
                     &principal(),
                     &route,
-                    &request(),
+                    &prefix(&request()),
                     None,
                     None,
                     estimate_uncached_input_tokens(&request()),
@@ -3084,7 +3218,7 @@ mod tests {
             .expect("provider");
         let selector = RouteSelector::new(
             gateway.storage.clone(),
-            CacheAffinity::default(),
+            RouteAffinityStore::default(),
             no_continuation(),
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
@@ -3174,6 +3308,7 @@ mod tests {
     }
 
     struct MockWorkerRegistry {
+        admission_lock: tokio::sync::Mutex<()>,
         process_id: stravia_worker_contract::PlatformProcessId,
         config: stravia_worker::WorkerControlPlaneConfig,
         snapshots: parking_lot::RwLock<HashMap<String, WorkerRuntimeSnapshot>>,
@@ -3186,6 +3321,7 @@ mod tests {
             let (events_tx, _) = tokio::sync::broadcast::channel(64);
             let (capacity_tx, _) = tokio::sync::broadcast::channel(64);
             Self {
+                admission_lock: tokio::sync::Mutex::new(()),
                 process_id: stravia_worker_contract::PlatformProcessId::new("test-proc"),
                 config: stravia_worker::WorkerControlPlaneConfig::default(),
                 snapshots: parking_lot::RwLock::new(HashMap::new()),
@@ -3239,6 +3375,10 @@ mod tests {
 
     #[async_trait]
     impl WorkerConnectionRegistry for MockWorkerRegistry {
+        fn admission_lock(&self) -> &tokio::sync::Mutex<()> {
+            &self.admission_lock
+        }
+
         fn platform_process_id(&self) -> &stravia_worker_contract::PlatformProcessId {
             &self.process_id
         }
@@ -3543,6 +3683,7 @@ mod tests {
         WorkerRuntimeSnapshot {
             worker_id: worker_id.to_owned(),
             connection_state: WorkerRuntimeConnectionState::Online,
+            connection_epoch: None,
             runtime_id: None,
             worker_software_version: Some("1.0.0".to_owned()),
             negotiated_protocol: None,
@@ -3577,7 +3718,9 @@ mod tests {
             available_capabilities: vec![capability],
             telemetry: None,
             active_task_ids: Vec::new(),
+            active_engine_tasks: Vec::new(),
             active_component_job_ids: Vec::new(),
+            active_component_jobs: Vec::new(),
             active_download_job_ids: Vec::new(),
             connected_at_ms: Some(1_000),
             disconnected_at_ms: None,
@@ -3875,7 +4018,7 @@ mod tests {
             .select(
                 &principal(),
                 &route_inf,
-                &request(),
+                &prefix(&request()),
                 None,
                 None,
                 0,
@@ -4444,14 +4587,20 @@ mod tests {
 
         let selector = RouteSelector::new(
             gateway.storage.clone(),
-            CacheAffinity::default(),
+            RouteAffinityStore::default(),
             no_continuation(),
             gateway.route_policy_state.clone(),
             gateway.custom_currency.clone(),
         );
         let owner = principal();
-        let bad_req = AiRequest::new("route", vec![user_item("rejected payload")]);
-        let other_req = AiRequest::new("route", vec![user_item("different payload")]);
+        let bad_req = prefix(&AiRequest::new(
+            "route",
+            vec![user_item("rejected payload")],
+        ));
+        let other_req = prefix(&AiRequest::new(
+            "route",
+            vec![user_item("different payload")],
+        ));
 
         let mixed_route = route(vec![
             target(&provider_ids[0], 10),
@@ -4592,7 +4741,7 @@ mod tests {
             .select(
                 &principal(),
                 &search_route,
-                &request(),
+                &prefix(&request()),
                 None,
                 None,
                 100,

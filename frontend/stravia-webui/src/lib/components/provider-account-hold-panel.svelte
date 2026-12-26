@@ -5,7 +5,8 @@ import BanIcon from '@lucide/svelte/icons/ban'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
-import { admin } from '#lib/admin-client.js'
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
@@ -58,6 +59,35 @@ let {
 }: Props = $props()
 
 const queryClient = useQueryClient()
+const verifying = pendingProviderWrites(queryClient)
+async function resume(id: string, force: boolean) {
+  if (verifying.has(id)) return null
+  let result
+  try {
+    result = await admin.providers.resumeAccountHold(id, force)
+  } catch (error) {
+    const outcome = providerWriteOutcome(error)
+    if (outcome === 'none') throw error
+    const status = await verifyProviderSnapshot(queryClient, 'providers', id, [
+      ['provider', id],
+      ['provider-allowances'],
+      ['provider-allowance', id],
+    ])
+    toast.warning(
+      outcome === 'unknown'
+        ? m.providers_write_unknown()
+        : status === 'stale'
+          ? m.operation_refresh_failed()
+          : m.operation_committed(),
+    )
+    return null
+  }
+  if ((await syncAccountHoldResolution(queryClient, id, result)) === 'stale') {
+    toast.warning(m.operation_refresh_failed())
+    return null
+  }
+  return result
+}
 const cancelResetId = $props.id()
 let resetting = $state(false)
 let manualResetOpen = $state(false)
@@ -105,8 +135,8 @@ async function requestHoldLinks() {
 
 async function refreshHold() {
   const id = providerId
-  const result = await admin.providers.resumeAccountHold(id, false)
-  await syncAccountHoldResolution(queryClient, id, result)
+  const result = await resume(id, false)
+  if (!result) return null
   if (providerId !== id) return null
   onResult?.(result)
   if (result.status === 'still_held') {
@@ -118,12 +148,16 @@ async function refreshHold() {
 }
 
 async function confirmManualReset(): Promise<void> {
-  if (resetting) return
+  if (resetting || verifying.has(providerId)) return
   resetting = true
   resetDialogError = ''
   try {
-    const result = await admin.providers.resumeAccountHold(providerId, true)
-    await syncAccountHoldResolution(queryClient, providerId, result)
+    const id = providerId
+    const result = await resume(id, true)
+    if (!result || providerId !== id) {
+      manualResetOpen = false
+      return
+    }
     onResult?.(result)
     manualResetOpen = false
     if (result.status === 'not_held') {
@@ -206,7 +240,7 @@ async function confirmManualReset(): Promise<void> {
         stillHeldMessage={copy.stillHeldMessage}
         canOpen={!isSuspended || Boolean(hold?.action_url)}
         showLearnMore={!isSuspended || Boolean(hold?.learn_more_url)}
-        disabled={resetting || disabled}
+        disabled={resetting || disabled || verifying.has(providerId)}
         {challengeKey}
         storedLinks={storedAppealLinks(hold)}
         requestLinks={requestHoldLinks}

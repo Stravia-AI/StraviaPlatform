@@ -15,7 +15,8 @@ import { toast } from 'svelte-sonner'
 
 import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import { copyText } from '#lib/clipboard.js'
-import { openExternalUrl } from '#lib/open-external.js'
+import { openExternalUrl, websiteUrl } from '#lib/open-external.js'
+import EditionInfo from '#lib/components/edition-info.svelte'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -28,7 +29,6 @@ import wechatOfficialQr from '../../../assets/media/wechat-official-qr.jpg'
 type BrandIconName = 'github' | 'wechat' | 'bilibili'
 type CopyTarget = 'qq' | 'wechat'
 
-const websiteUrl = 'https://www.stravia.cn/'
 const docsUrl = 'https://docs.stravia.cn/'
 const githubUrl = 'https://github.com/Stravia-AI/StraviaPlatform'
 const bilibiliUrl = 'https://space.bilibili.com/3747568584494602'
@@ -161,6 +161,7 @@ const handleCopyWechatName: MouseEventHandler<HTMLElement> = ({ currentTarget })
           {:else}
             <Badge variant="secondary" class="h-auto max-w-full whitespace-normal">{editionLabel}</Badge>
           {/if}
+          <EditionInfo {capabilities} />
           {#if licenseNotice}
             <StatusIndicator compact label={licenseNotice.label} tone={licenseNotice.tone} />
           {/if}

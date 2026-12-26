@@ -134,12 +134,14 @@ pub struct AuthSessionCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthCompletionInput {
     pub input: AuthCompletionValue,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
 pub enum AuthCompletionValue {
     CallbackUrl { value: String },
     Manual { value: String },

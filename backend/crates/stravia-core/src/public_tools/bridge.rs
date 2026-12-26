@@ -41,6 +41,28 @@ pub(crate) async fn call_platform_tool<T: PlatformTool + Clone>(
     default_deadline: Duration,
     failure_code: &'static str,
 ) -> Result<ToolOutput, ToolError> {
+    context
+        .run_cli_execution(arguments, |arguments| {
+            dispatch_platform_tool(
+                gateway,
+                tool,
+                arguments,
+                context,
+                default_deadline,
+                failure_code,
+            )
+        })
+        .await
+}
+
+async fn dispatch_platform_tool<T: PlatformTool + Clone>(
+    gateway: &Gateway,
+    tool: &T,
+    arguments: Value,
+    context: &ToolContext,
+    default_deadline: Duration,
+    failure_code: &'static str,
+) -> Result<ToolOutput, ToolError> {
     match gateway
         .dispatch_public_platform_tool(Arc::new(tool.clone()), arguments, context, default_deadline)
         .await

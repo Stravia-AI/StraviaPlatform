@@ -709,6 +709,8 @@ async fn inbound_responses_websocket_runs_standalone_compaction_without_generati
             "delivered native state must resolve for later replay"
         );
 
+        assert_eq!(harness.gateway.instance_window_status().await.unwrap().total, 1);
+
         // The connection stays usable for an ordinary inference after compaction.
         stage.set("ordinary inference dispatch");
         socket
@@ -750,6 +752,8 @@ async fn inbound_responses_websocket_runs_standalone_compaction_without_generati
             }
         };
         assert_eq!(terminal["response"]["status"], "completed", "{terminal}");
+
+        assert_eq!(harness.gateway.instance_window_status().await.unwrap().total, 2);
 
         // The ordinary request is admitted only after the compaction run's delivery
         // bookkeeping finishes, so its publication receipt is observable here.

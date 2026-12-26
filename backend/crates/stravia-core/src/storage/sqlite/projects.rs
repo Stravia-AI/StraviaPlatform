@@ -11,6 +11,18 @@ pub(super) struct SqliteProjectStore {
     pub(super) pool: SqlitePool,
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn project_readback_failure_rolls_back_write() -> anyhow::Result<()> {
+    let pool = crate::test_support::migrated_sqlite_pool_unleased().await?;
+    let mut tx = pool.begin_write().await?;
+    for action in ["INSERT", "UPDATE"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE TRIGGER remove_after_{action} AFTER {action} ON projects WHEN NEW.name = 'reject-readback' BEGIN UPDATE projects SET description = 'uncommitted' WHERE is_default = 1; DELETE FROM projects WHERE id = NEW.id; END"))).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    crate::storage::assert_project_readback_rollback(&SqliteProjectStore { pool }).await
+}
+
 const PROJECT_WITH_SPEND: &str =
     "SELECT p.id, p.name, p.description, p.icon, p.is_default, p.is_enabled,
     p.rpm_limit, p.spend_limit_nanos, p.allow_all_models, p.feature_overrides_json,
@@ -52,28 +64,8 @@ impl ProjectStore for SqliteProjectStore {
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ProjectWithBindings>> {
-        let row = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
-            "{PROJECT_WITH_SPEND} WHERE p.id = ?"
-        )))
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(spend::ProjectRow {
-            project: row,
-            mut spend,
-        }) = row
-        else {
-            return Ok(None);
-        };
-        spend.advance(chrono::Utc::now().timestamp())?;
-        let model_ids = list_project_model_ids(&self.pool, id).await?;
-        let api_key_count = count_project_api_keys(&self.pool, id).await?;
-        Ok(Some(project_with_bindings(
-            row,
-            model_ids,
-            spend,
-            api_key_count,
-        )))
+        let mut connection = self.pool.acquire().await?;
+        read_project(&mut connection, id).await
     }
 
     async fn get_default(&self) -> anyhow::Result<Option<ProjectWithBindings>> {
@@ -115,8 +107,11 @@ impl ProjectStore for SqliteProjectStore {
         if let Some(change) = spend_change {
             spends::change(&mut connection, Owner::Project, &id, change).await?;
         }
+        let project = read_project(&mut connection, &id)
+            .await?
+            .context("project missing after create")?;
         connection.commit().await?;
-        self.get(&id).await?.context("project missing after create")
+        Ok(project)
     }
 
     async fn update(&self, id: &str, input: UpdateProject) -> anyhow::Result<ProjectWithBindings> {
@@ -150,9 +145,11 @@ impl ProjectStore for SqliteProjectStore {
         if let Some(model_ids) = merged.model_ids.as_deref() {
             replace_project_models_tx(&mut connection, id, model_ids).await?;
         }
+        let project = read_project(&mut connection, id)
+            .await?
+            .context("project missing after update")?;
         connection.commit().await?;
-
-        self.get(id).await?.context("project missing after update")
+        Ok(project)
     }
 
     async fn update_feature_overrides(
@@ -176,8 +173,11 @@ impl ProjectStore for SqliteProjectStore {
         if affected == 0 {
             anyhow::bail!("project not found for update");
         }
+        let project = read_project(&mut connection, id)
+            .await?
+            .context("project missing after update")?;
         connection.commit().await?;
-        self.get(id).await?.context("project missing after update")
+        Ok(project)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -223,6 +223,34 @@ impl ProjectStore for SqliteProjectStore {
     }
 }
 
+async fn read_project(
+    connection: &mut sqlx::SqliteConnection<'_>,
+    id: &str,
+) -> anyhow::Result<Option<ProjectWithBindings>> {
+    let row = sqlx::query_as::<_, spend::ProjectRow>(sqlx::AssertSqlSafe(format!(
+        "{PROJECT_WITH_SPEND} WHERE p.id = ?"
+    )))
+    .bind(id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let Some(spend::ProjectRow {
+        project: row,
+        mut spend,
+    }) = row
+    else {
+        return Ok(None);
+    };
+    spend.advance(chrono::Utc::now().timestamp())?;
+    let model_ids = list_project_model_ids(connection, id).await?;
+    let api_key_count = count_project_api_keys(connection, id).await?;
+    Ok(Some(project_with_bindings(
+        row,
+        model_ids,
+        spend,
+        api_key_count,
+    )))
+}
+
 fn project_with_bindings(
     row: Project,
     model_ids: Vec<String>,
@@ -249,7 +277,7 @@ fn project_with_bindings(
 }
 
 async fn list_project_model_ids(
-    pool: &SqlitePool,
+    pool: &mut sqlx::SqliteConnection<'_>,
     project_id: &str,
 ) -> anyhow::Result<Vec<String>> {
     Ok(sqlx::query_scalar::<_, String>(
@@ -297,7 +325,10 @@ async fn replace_project_models_tx(
     Ok(())
 }
 
-async fn count_project_api_keys(pool: &SqlitePool, project_id: &str) -> anyhow::Result<i64> {
+async fn count_project_api_keys(
+    pool: &mut sqlx::SqliteConnection<'_>,
+    project_id: &str,
+) -> anyhow::Result<i64> {
     Ok(
         sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_keys WHERE project_id = ?")
             .bind(project_id)

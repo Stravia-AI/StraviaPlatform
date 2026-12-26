@@ -234,7 +234,8 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
         database = {"backend": "sqlite"}
         status, body = operator.request("POST", "/api/v1/setup/test", {"database": database})
         assert status == 204, body
-        assert (data_dir / "db" / "gateway.db").is_file()
+        assert (data_dir / "db").is_dir()
+        assert not (data_dir / "db" / "gateway.db").exists()
         assert not (tmp_path / "db" / "gateway.db").exists()
         status, body = operator.request(
             "POST", "/api/v1/setup/complete",
@@ -246,6 +247,8 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
             timeout=SERVER_STARTUP_TIMEOUT,
         )
         assert status == 200, body
+        assert (data_dir / "db" / "gateway.db").is_file()
+        assert not (tmp_path / "db" / "gateway.db").exists()
     finally:
         stop_stravia_server(proc, logs)
 
@@ -848,7 +851,7 @@ def test_api_key_ownership_survives_rename_and_login(stravia_binary: Path) -> No
         assert detail["data"]["ownership"] == "personal"
         status, listing = current.request("GET", path)
         assert status == 200
-        assert {(row["ownership"], row["owner_user_id"]) for row in listing["data"]} == {
+        assert {(row["ownership"], row["owner_user_id"]) for row in listing["data"]["items"]} == {
             ("personal", key["owner_user_id"]),
         }
 
@@ -1067,7 +1070,7 @@ def test_interactive_recovery_preserves_data_and_revokes_all_sessions(
             assert session.request("GET", "/api/v1/cli/devices") == (200, [])
             status, body = session.request("GET", "/api/v1/providers")
             assert status == 200, body
-            assert provider_id in {provider["id"] for provider in body["data"]}
+            assert provider_id in {provider["id"] for provider in body["data"]["items"]}
         finally:
             stop_stravia_server(recovered, recovered_logs)
 

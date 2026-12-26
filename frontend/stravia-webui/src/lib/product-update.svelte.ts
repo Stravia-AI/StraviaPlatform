@@ -61,8 +61,8 @@ export class ProductUpdateCoordinator {
     })
   }
 
-  load(): Promise<void> {
-    return this.#controller.load()
+  load(signal?: AbortSignal): Promise<void> {
+    return this.#controller.load(signal)
   }
 
   automaticCheck(): Promise<void> {

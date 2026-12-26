@@ -1,5 +1,15 @@
 use super::*;
 
+/// 资源已持久化，后续刷新或生命周期通知失败；调用方不得重放写入。
+#[derive(Debug)]
+pub struct ProjectCommitted;
+
+impl std::fmt::Display for ProjectCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Project saved, but follow-up processing failed. Reload the project before making changes.")
+    }
+}
+
 /// Allowlisted client capabilities and user billing only. Never serialize a RouteConfig here.
 #[derive(Serialize)]
 pub struct ProjectModel {
@@ -11,6 +21,7 @@ pub struct ProjectModel {
     pub(super) billing: Option<stravia_core::pricing::BillingConfig>,
     pub(super) modalities: Option<stravia_core::provider_models::ModelModalities>,
     pub(super) context_window: Option<u64>,
+    pub(super) max_output_tokens: Option<u32>,
     pub(super) supports_image_input: bool,
     pub(super) supports_remote_compaction: bool,
     pub(super) default_thinking_level: Option<String>,
@@ -60,7 +71,9 @@ impl AdminService {
             })
             .await?;
         self.gw.project_admission.set_limit(&result.id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(result)
     }
 
@@ -113,7 +126,9 @@ impl AdminService {
             )
             .await?;
         self.gw.project_admission.set_limit(id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(result)
     }
 
@@ -164,8 +179,12 @@ impl AdminService {
 
         self.projects_store()?.delete(id).await?;
         self.gw.project_admission.remove_project(id);
-        hook.on_project_deleted(id).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        hook.on_project_deleted(id)
+            .await
+            .context(ProjectCommitted)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
         Ok(())
     }
 
@@ -198,6 +217,18 @@ impl AdminService {
             .await
     }
 
+    async fn finish_override(
+        &self,
+        project_id: &str,
+    ) -> anyhow::Result<stravia_core::EffectiveProjectConfigView> {
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(ProjectCommitted)?;
+        self.get_project_effective_config(project_id)
+            .await
+            .context(ProjectCommitted)
+    }
+
     /// 单独保存 CLI 内置网页读取权限，继承时跟随项目联网搜索。项目或存储不可用时返回错误。
     pub async fn update_project_web_fetch_override(
         &self,
@@ -212,8 +243,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_web_search_override(
@@ -257,8 +287,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_media_understanding_image_override(
@@ -298,8 +327,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_media_understanding_audio_override(
@@ -366,8 +394,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_media_generation_image_override(
@@ -386,8 +413,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_media_generation_speech_override(
@@ -406,8 +432,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn update_project_reversible_redaction_override(
@@ -474,8 +499,7 @@ impl AdminService {
         self.projects_store()?
             .update_feature_overrides(project_id, overrides.to_json()?)
             .await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        self.get_project_effective_config(project_id).await
+        self.finish_override(project_id).await
     }
 
     pub async fn project_credential_custom_rules(

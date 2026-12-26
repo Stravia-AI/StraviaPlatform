@@ -9,7 +9,15 @@ description = "Stravia Agent infra — Desktop Application"
 [lints]
 workspace = true
 
+[[bin]]
+name = "stravia-desktop"
+path = "src/main.rs"
+required-features = ["ce-app"]
+
 [features]
+# 自定义宿主禁用默认特性，使用自身的 Tauri Context 和前端资源。
+default = ["ce-app"]
+ce-app = []
 desktop-e2e = ["stravia-server/test-harness", "dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 
 [dependencies]

@@ -80,7 +80,7 @@ pub use guest::{
     MediaReference, ModelAllowance, ModelErrorKind, ModelMetadata, Operation, OperationInput,
     OperationOutput, PluginError, ProviderSnapshot, SearchRequest, SearchResponse, SearchSource,
     TRANSPORT_PREFERENCE_METADATA_KEY, TransportFailure, TransportPreference, UpstreamFailure,
-    ValidationIssue, VendorGuest,
+    ValidationIssue, VendorGuest, declares_output, discovered_output, legacy_discovered_output,
 };
 pub use host_api::{GuestHost, read_http_body};
 pub use net::{

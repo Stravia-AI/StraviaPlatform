@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::{
-    EndpointCapabilities, OPEN_RESPONSES_2026_04_24, StreamCaps, VendorFieldPolicy,
+    EndpointCapabilities, MidConversationSystem, OPEN_RESPONSES_2026_04_24, StreamCaps,
+    VendorFieldPolicy,
 };
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
@@ -232,6 +233,8 @@ pub struct EndpointCapabilitiesSpec {
     pub requires_stream_flag: bool,
     #[serde(default)]
     pub unknown_field_policy: String,
+    #[serde(default)]
+    pub mid_conversation_system: MidConversationSystem,
 }
 
 impl From<&EndpointCapabilities> for EndpointCapabilitiesSpec {
@@ -256,6 +259,7 @@ impl From<&EndpointCapabilities> for EndpointCapabilitiesSpec {
             usage_in_stream: caps.stream.usage_in_stream,
             requires_stream_flag: caps.stream.requires_stream_flag,
             unknown_field_policy: policy.into(),
+            mid_conversation_system: caps.mid_conversation_system,
         }
     }
 }
@@ -285,6 +289,7 @@ impl EndpointCapabilitiesSpec {
                 requires_stream_flag: self.requires_stream_flag,
             },
             unknown_field_policy,
+            mid_conversation_system: self.mid_conversation_system,
         }
     }
 }
@@ -736,10 +741,20 @@ pub fn encode_request(
     encode_request_with_options(egress_protocol, request, None)
 }
 
+pub fn encode_with_instruction_capability(
+    protocol: &str,
+    request: &AiRequest,
+    capability: MidConversationSystem,
+) -> Result<EncodedRequest, CodecError> {
+    let options = json!({ "mid_conversation_system": capability });
+    encode_request_with_options(protocol, request, Some(&options))
+}
+
 pub fn encode_open_responses_with_gaps(
     request: &AiRequest,
+    capability: MidConversationSystem,
 ) -> Result<(EncodedRequest, Vec<usize>), CodecError> {
-    let options = json!({ "include_input_gaps": true });
+    let options = json!({ "include_input_gaps": true, "mid_conversation_system": capability });
     let encoded = encode_request_with_options(
         &OPEN_RESPONSES_2026_04_24.to_string(),
         request,
@@ -766,4 +781,36 @@ pub fn decode_response(
     let bytes = decode_response_raw(egress_protocol, body, options)?;
     serde_json::from_slice(&bytes)
         .map_err(|e| CodecError::invalid(format!("invalid decoded AiResponse JSON: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_codec_error_distinguishes_protocol_violation_from_retryable_server_error() {
+        let protocol_err = CodecError {
+            code: "model-error".into(),
+            message: "protocol violation".into(),
+            model_error_kind: Some("unknown".into()),
+            raw_error: None,
+        }
+        .into_response_plugin_error();
+        assert_eq!(
+            protocol_err.kind.model_error_kind(),
+            Some(AiErrorKind::Unknown)
+        );
+
+        let server_err = CodecError {
+            code: "server-error".into(),
+            message: "invalid UTF-8".into(),
+            model_error_kind: None,
+            raw_error: None,
+        }
+        .into_response_plugin_error();
+        assert_eq!(
+            server_err.kind.model_error_kind(),
+            Some(AiErrorKind::ServerError)
+        );
+    }
 }

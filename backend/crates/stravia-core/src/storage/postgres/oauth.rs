@@ -5,15 +5,49 @@ pub(super) struct PostgresOAuthCredentialStore {
     pub(super) pool: Pool<Postgres>,
 }
 
-#[async_trait]
-impl OAuthCredentialStore for PostgresOAuthCredentialStore {
-    async fn get(&self, provider_id: &str) -> anyhow::Result<Option<OAuthCredential>> {
-        Ok(sqlx::query_as::<_, OAuthCredential>(
+pub(super) async fn write_oauth(
+    connection: &mut sqlx::PgConnection<'_>,
+    provider_id: &str,
+    input: UpsertOAuthCredential,
+) -> anyhow::Result<()> {
+    let connection_id = stravia_runtime_contract::identifier::new_type_id(
+        stravia_runtime_contract::identifier::prefix::OAU,
+    );
+    sqlx::query(
+    "INSERT INTO provider_oauth_credentials (provider_id, connection_id, driver_key, scheme, access_token, refresh_token, expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::timestamptz, $8, $9, $10, $11, 'connected', 0, NULL) ON CONFLICT(provider_id) DO UPDATE SET connection_id=EXCLUDED.connection_id, driver_key=EXCLUDED.driver_key, scheme=EXCLUDED.scheme, access_token=EXCLUDED.access_token, refresh_token=EXCLUDED.refresh_token, expires_at=EXCLUDED.expires_at, resource_url=EXCLUDED.resource_url, subject_id=EXCLUDED.subject_id, scopes=EXCLUDED.scopes, meta=EXCLUDED.meta, status='connected', status_version=provider_oauth_credentials.status_version+1, last_error=NULL, updated_at=CURRENT_TIMESTAMP",
+            )
+            .bind(provider_id)
+            .bind(&connection_id)
+            .bind(&input.driver_key)
+            .bind(&input.scheme)
+            .bind(&input.access_token)
+            .bind(&input.refresh_token)
+            .bind(bindable_timestamptz(input.expires_at.as_deref()))
+            .bind(&input.resource_url)
+            .bind(&input.subject_id)
+            .bind(input.scopes.as_deref().unwrap_or("[]"))
+            .bind(input.meta.as_deref().unwrap_or("{}"))
+            .execute(&mut *connection)
+            .await?;
+    Ok(())
+}
+
+async fn read_credential(
+    connection: &mut sqlx::PgConnection<'_>,
+    provider_id: &str,
+) -> anyhow::Result<Option<OAuthCredential>> {
+    Ok(sqlx::query_as::<_, OAuthCredential>(
     "SELECT provider_id, connection_id, driver_key, scheme, access_token, refresh_token, to_char(expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error, to_char(last_refresh_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_refresh_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM provider_oauth_credentials WHERE provider_id = $1",
             )
             .bind(provider_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(connection)
             .await?)
+}
+
+#[async_trait]
+impl OAuthCredentialStore for PostgresOAuthCredentialStore {
+    async fn get(&self, provider_id: &str) -> anyhow::Result<Option<OAuthCredential>> {
+        read_credential(&mut *self.pool.acquire().await?, provider_id).await
     }
 
     async fn list_for_providers(
@@ -55,28 +89,13 @@ impl OAuthCredentialStore for PostgresOAuthCredentialStore {
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let connection_id = stravia_runtime_contract::identifier::new_type_id(
-            stravia_runtime_contract::identifier::prefix::OAU,
-        );
-        sqlx::query(
-    "INSERT INTO provider_oauth_credentials (provider_id, connection_id, driver_key, scheme, access_token, refresh_token, expires_at, resource_url, subject_id, scopes, meta, status, status_version, last_error) VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::timestamptz, $8, $9, $10, $11, 'connected', 0, NULL) ON CONFLICT(provider_id) DO UPDATE SET connection_id=EXCLUDED.connection_id, driver_key=EXCLUDED.driver_key, scheme=EXCLUDED.scheme, access_token=EXCLUDED.access_token, refresh_token=EXCLUDED.refresh_token, expires_at=EXCLUDED.expires_at, resource_url=EXCLUDED.resource_url, subject_id=EXCLUDED.subject_id, scopes=EXCLUDED.scopes, meta=EXCLUDED.meta, status='connected', status_version=provider_oauth_credentials.status_version+1, last_error=NULL, updated_at=CURRENT_TIMESTAMP",
-            )
-            .bind(provider_id)
-            .bind(&connection_id)
-            .bind(&input.driver_key)
-            .bind(&input.scheme)
-            .bind(&input.access_token)
-            .bind(&input.refresh_token)
-            .bind(bindable_timestamptz(input.expires_at.as_deref()))
-            .bind(&input.resource_url)
-            .bind(&input.subject_id)
-            .bind(input.scopes.as_deref().unwrap_or("[]"))
-            .bind(input.meta.as_deref().unwrap_or("{}"))
-            .execute(&self.pool)
-            .await?;
-        self.get(provider_id)
+        let mut connection = self.pool.begin().await?;
+        write_oauth(&mut connection, provider_id, input).await?;
+        let saved = read_credential(&mut connection, provider_id)
             .await?
-            .context("credential not found after upsert")
+            .context("credential not found after upsert")?;
+        connection.commit().await?;
+        Ok(saved)
     }
 
     async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
@@ -127,6 +146,7 @@ impl OAuthCredentialStore for PostgresOAuthCredentialStore {
         expected_version: i32,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
+        let mut connection = self.pool.begin().await?;
         let result = sqlx::query(
     "UPDATE provider_oauth_credentials SET driver_key=$1, scheme=$2, access_token=$3, refresh_token=$4, expires_at=NULLIF($5, '')::timestamptz, resource_url=$6, subject_id=$7, scopes=$8, meta=$9, status='connected', status_version=status_version+1, last_error=NULL, last_refresh_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE provider_id=$10 AND status='refreshing' AND status_version=$11",
             )
@@ -141,15 +161,17 @@ impl OAuthCredentialStore for PostgresOAuthCredentialStore {
             .bind(input.meta.as_deref().unwrap_or("{}"))
             .bind(provider_id)
             .bind(expected_version)
-            .execute(&self.pool)
+            .execute(&mut *connection)
             .await?;
         anyhow::ensure!(
             result.rows_affected() == 1,
             "credential refresh lease is no longer current"
         );
-        self.get(provider_id)
+        let saved = read_credential(&mut connection, provider_id)
             .await?
-            .context("credential not found after complete_refresh")
+            .context("credential not found after complete_refresh")?;
+        connection.commit().await?;
+        Ok(saved)
     }
 
     async fn fail_refresh(

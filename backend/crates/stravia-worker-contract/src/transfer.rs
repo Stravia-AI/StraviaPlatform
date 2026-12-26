@@ -468,10 +468,13 @@ fn push_redacted_worker_path(path: &str, out: &mut String) {
 
     while cursor < path.len() {
         let rest = &path[cursor..];
-        let next_match = PREFIXES
-            .iter()
-            .filter_map(|&prefix| rest.find(prefix).map(|offset| (offset, prefix)))
-            .min_by_key(|&(offset, _)| offset);
+        // 每个斜杠只检查一次，避免为缺席的另一种前缀反复搜索整个剩余路径。
+        let next_match = rest.match_indices('/').find_map(|(offset, _)| {
+            PREFIXES
+                .into_iter()
+                .find(|&prefix| rest[offset..].starts_with(prefix))
+                .map(|prefix| (offset, prefix))
+        });
 
         let Some((offset, prefix)) = next_match else {
             out.push_str(rest);
@@ -589,6 +592,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn redact_url_masks_repeated_single_prefix_and_trailing_other_kind() {
+        for (prefix, last) in [
+            (WORKER_TRANSFERS_PATH_PREFIX, WORKER_STREAMS_PATH_PREFIX),
+            (WORKER_STREAMS_PATH_PREFIX, WORKER_TRANSFERS_PATH_PREFIX),
+        ] {
+            let mut path = format!("{prefix}private").repeat(20_000);
+            path.push_str(last);
+            path.push_str("/private/end");
+            assert_eq!(
+                redact_url(&path),
+                path.replace("private", REDACTED_PLACEHOLDER)
+            );
+        }
+    }
     #[test]
     fn transfer_grant_json_roundtrip_and_forward_compat() {
         let grant = TransferGrant {

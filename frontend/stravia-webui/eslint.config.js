@@ -39,7 +39,7 @@ function serializeSvelteConfig(config) {
 const svelteConfig = serializeSvelteConfig((await loadConfig('./', { traverse: false }))?.config)
 
 export default defineConfig([
-  globalIgnores(['.svelte-kit', 'build', 'dist', 'dist-desktop-e2e', 'src/lib/paraglide']),
+  globalIgnores(['.svelte-kit', 'build', 'dist', 'dist-desktop-e2e', 'src/lib/paraglide', 'src/lib/generated/admin']),
   {
     files: ['**/*.{js,ts}'],
     extends: [js.configs.recommended],

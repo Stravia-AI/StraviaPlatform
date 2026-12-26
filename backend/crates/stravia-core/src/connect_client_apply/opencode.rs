@@ -108,7 +108,21 @@ fn migrate(
         _ => unreachable!("open_responses_models returns an object"),
     };
     for (id, model) in models {
-        if authorized.remove(id).as_ref() != Some(model) {
+        let mut expected = authorized.remove(id).ok_or_else(|| conflict(path))?;
+        // 仅识别旧生成器曾写入的 limit，不接受任意用户修改。
+        if let Some(source) = input.models.iter().find(|item| item.model_id == *id) {
+            match source.context_window {
+                Some(context) if model["limit"]["output"] == 0 => {
+                    expected["limit"] = json!({"context": context, "output": 0});
+                }
+                None if model.get("limit").is_some() => {
+                    let output = source.output_limit();
+                    expected["limit"] = json!({"context": output, "output": output});
+                }
+                _ => {}
+            }
+        }
+        if expected != *model {
             return Err(conflict(path));
         }
     }
@@ -208,12 +222,11 @@ fn open_responses_models(input: &ConnectClientApplyInput) -> JsonValue {
                 json!({ "reasoningEffort": default_level }),
             );
         }
-        if let Some(context) = model.context_window {
-            // OpenCode `ProviderConfig.models.*.limit` schema 要求同时提供 `context` 与 `output`；
-            // `output: 0` 表示不人为截断，由 OpenCode 按默认上限处理。
+        // OpenCode 的 limit 必须成对给出，不能把输出预算当作未知的上下文窗口。
+        if let Some(context) = model.context_window.filter(|n| *n > 0) {
             value.insert(
-                "limit".to_owned(),
-                json!({ "context": context, "output": 0 }),
+                "limit".into(),
+                json!({"context": context, "output": model.output_limit()}),
             );
         }
         (model.model_id.clone(), JsonValue::Object(value))
@@ -267,7 +280,7 @@ mod tests {
             }
             assert_eq!(
                 model["limit"],
-                serde_json::json!({ "context": 200_000, "output": 0 }),
+                serde_json::json!({ "context": 200_000, "output": 64_000 }),
             );
             assert_eq!(
                 model["variants"],

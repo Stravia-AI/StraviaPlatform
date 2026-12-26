@@ -1,7 +1,8 @@
 <script lang="ts">
 import MarkdownContent from '#lib/components/markdown-content.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
-import { tick, untrack } from 'svelte'
+import { onMount, tick, untrack } from 'svelte'
+import { authenticationRefresh } from '#lib/auth.js'
 import type { HTMLButtonAttributes } from 'svelte/elements'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
@@ -54,8 +55,11 @@ let previewText = $state<string | null>(null)
 let previewError = $state<string | null>(null)
 let fullText = $state<{ key: string; text: string } | null>(null)
 let fullError = $state<string | null>(null)
-// 重试计数：读取失败后由用户触发，使两个读取副作用重新运行。
-let attempt = $state(0)
+const attempts = $state({ preview: 0, full: 0 })
+function retryBoth() {
+  attempts.preview++
+  attempts.full++
+}
 // 流式进行中的 Tooltip 沿用实时尾窗：摘要引用尚不含未提交正文。
 const liveTooltip = $derived(active && liveText !== undefined)
 const cardText = $derived(liveText ?? (empty ? '' : previewText))
@@ -68,10 +72,51 @@ let open = $state(false)
 let pinned = $state(false)
 let trigger = $state<HTMLButtonElement | null>(null)
 let content = $state<HTMLDivElement | null>(null)
+let tailOverflowTop = $state(false)
 const contentId = $props.id()
 const canvasState = getInteractionCanvasState()
 let pointerOrigin: { id: number; x: number; y: number } | null = null
+onMount(() => {
+  function resetText() {
+    previewText = fullText = null
+    previewError = fullError = null
+    retryBoth()
+  }
+  authenticationRefresh.addEventListener('start', resetText)
+  return () => authenticationRefresh.removeEventListener('start', resetText)
+})
+
 let suppressClick = false
+
+// 切换详情或断流会撤销整批读取，但相同引用的卡片可能一直挂载。
+// 只重启未完成的读取；真实请求失败仍由用户手动重试。
+function watchRead(
+  kind: keyof typeof attempts,
+  read: Promise<string>,
+  success: (text: string) => void,
+  failure: (message: string) => void,
+) {
+  const scope = observationContents.scope
+  const requestAttempt = attempts[kind]
+  const restart = () => attempts[kind]++
+  let current = true
+  function stop() {
+    current = false
+    scope.removeEventListener('abort', restart)
+  }
+  scope.addEventListener('abort', restart)
+  void read.then(
+    (text) => {
+      if (current && requestAttempt === attempts[kind]) success(text)
+      stop()
+    },
+    (error: unknown) => {
+      if (current && requestAttempt === attempts[kind]) failure(localizeBackendErrorMessage(error))
+      stop()
+    },
+  )
+  return stop
+}
 
 $effect(() => {
   if (canvasState?.suppressPreviewHover && !pinned) open = false
@@ -79,7 +124,7 @@ $effect(() => {
 
 $effect(() => {
   void refsKey
-  void attempt
+  void attempts.preview
   if (liveText !== undefined || empty) return
   return untrack(() => {
     const refs = summary.refs
@@ -90,41 +135,28 @@ $effect(() => {
     }
     const cached = observationContents.peekPreview(refs, options)
     if (cached !== null && previewText !== cached) previewText = cached
-    let current = true
     previewError = null
-    observationContents
-      .preview(refs, options)
-      .then((text) => {
-        if (current && previewText !== text) previewText = text
-      })
-      .catch((error: unknown) => {
-        if (current) previewError = localizeBackendErrorMessage(error)
-      })
-    return () => {
-      current = false
-    }
+    return watchRead(
+      'preview',
+      observationContents.preview(refs, options),
+      (text) => (previewText = text),
+      (message) => (previewError = message),
+    )
   })
 })
 
 $effect(() => {
   if (!open || liveTooltip || empty) return
   const key = refsKey
-  void attempt
+  void attempts.full
   return untrack(() => {
-    const refs = summary.refs
-    let current = true
     fullError = null
-    observationContents
-      .read(refs, separator)
-      .then((text) => {
-        if (current) fullText = { key, text }
-      })
-      .catch((error: unknown) => {
-        if (current) fullError = localizeBackendErrorMessage(error)
-      })
-    return () => {
-      current = false
-    }
+    return watchRead(
+      'full',
+      observationContents.read(summary.refs, separator),
+      (text) => (fullText = { key, text }),
+      (message) => (fullError = message),
+    )
   })
 })
 
@@ -138,6 +170,29 @@ const failure = $derived(tooltipStatus === 'failed' ? fullError : cardStatus ===
 function close() {
   pinned = false
   open = false
+}
+
+/** 仅在尾部预览正文实际高于 3 行视口时启用顶部淡出，短文本保持完整清晰。 */
+function trackTailOverflow(viewport: HTMLDivElement) {
+  if (!tail) {
+    tailOverflowTop = false
+    return
+  }
+  const measure = () => {
+    const inner = viewport.firstElementChild as HTMLElement | null
+    tailOverflowTop = inner !== null && inner.scrollHeight > viewport.clientHeight + 1
+  }
+  const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+  const mutationObserver = typeof MutationObserver === 'undefined' ? null : new MutationObserver(measure)
+  resizeObserver?.observe(viewport)
+  if (viewport.firstElementChild) resizeObserver?.observe(viewport.firstElementChild)
+  mutationObserver?.observe(viewport, { childList: true, subtree: true, characterData: true })
+  measure()
+  return () => {
+    resizeObserver?.disconnect()
+    mutationObserver?.disconnect()
+    tailOverflowTop = false
+  }
 }
 
 function dismissPinnedOnOutside(element: HTMLDivElement) {
@@ -197,7 +252,7 @@ async function handleKeydown(event: KeyboardEvent) {
   reason: string | null,
   renderFragments: boolean,
 )}
-  <div class="preview-markdown" style:--markdown-first-margin={contextLabel ? '0.35rem' : '0'}>
+  <div class="preview-markdown" style:--markdown-first-margin={contextLabel && renderFragments ? '0.35rem' : '0'}>
     {#if contextLabel}<strong>{contextLabel}</strong>{/if}
     {#if status === 'failed'}
       <span class="preview-error">
@@ -261,9 +316,11 @@ async function handleKeydown(event: KeyboardEvent) {
         }}
         aria-describedby={open ? contentId : undefined}>
         <div
+          {@attach trackTailOverflow}
           class={[
             'preview-viewport',
             tail ? 'tail-preview' : 'input-preview',
+            tail && tailOverflowTop && 'tail-preview-overflow',
             cardStatus === 'failed'
               ? 'text-destructive'
               : (cardStatus === 'loading' || !hasVisibleText) && 'text-muted-foreground',
@@ -306,7 +363,7 @@ async function handleKeydown(event: KeyboardEvent) {
       <p class="preview-label">{label}</p>
       {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError, true)}
       {#if failure !== null}
-        <Button class="preview-retry" variant="outline" size="sm" onclick={() => (attempt += 1)}>
+        <Button class="preview-retry" variant="outline" size="sm" onclick={retryBoth}>
           {m.common_retry()}
         </Button>
       {/if}
@@ -337,7 +394,8 @@ async function handleKeydown(event: KeyboardEvent) {
   overflow: hidden;
   font-size: 0.75rem;
   line-height: 1rem;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 .input-preview {
   height: 2rem;
@@ -345,6 +403,10 @@ async function handleKeydown(event: KeyboardEvent) {
 .tail-preview {
   height: 3rem;
   justify-content: flex-end;
+}
+.tail-preview-overflow {
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
 }
 .expanded-preview {
   width: min(29rem, calc(100vw - 4rem));
@@ -379,5 +441,14 @@ async function handleKeydown(event: KeyboardEvent) {
   flex: none;
   min-width: 0;
   --markdown-border: var(--border);
+}
+/* 固定宽度卡片预览区覆盖 MarkdownContent 默认的 overflow-wrap: anywhere，优先按词换行同时对超长无空格 token 折行，防止撑宽卡片。 */
+.preview-viewport :global(.markdown-content) {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+/* 卡片缩略视口按 1rem 整行高裁切（2 行/3 行），清除块间非整行外边距，避免首行或末行被纵向半切。 */
+.preview-viewport :global(.markdown-content :is(p, pre, blockquote, ul, ol, table, h1, h2, h3, h4, h5, h6)) {
+  margin-block: 0;
 }
 </style>

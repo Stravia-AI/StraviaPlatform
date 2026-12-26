@@ -123,6 +123,14 @@ const visibleStorageTiers = $derived.by((): StorageTierItem[] => {
       bytes: Math.max(0, usage?.engine_audio ?? 0),
     },
   ]
+  if (usage?.engine_llama != null) {
+    items.push({
+      scope: 'engine_llama',
+      label: m.settings_worker_runtime_tier_engine_llama_label(),
+      description: m.settings_worker_runtime_tier_engine_llama_desc(),
+      bytes: Math.max(0, usage.engine_llama),
+    })
+  }
   if (showIrisTier) {
     items.push({
       scope: 'iris_bundle',

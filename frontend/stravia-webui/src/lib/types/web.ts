@@ -110,7 +110,10 @@ export interface MediaUnderstandingKindConfig {
   eligible_text_models?: EligibleMediaModel[]
 }
 
-export type MediaUnderstandingConfigView = Record<MediaUnderstandingKind, MediaUnderstandingKindConfig>
+export type MediaUnderstandingConfigView = Record<
+  MediaUnderstandingKind,
+  MediaUnderstandingKindConfig & { revision: number }
+>
 
 export interface UpdateMediaUnderstandingConfig {
   enabled: boolean

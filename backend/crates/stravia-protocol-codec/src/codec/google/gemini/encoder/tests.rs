@@ -81,6 +81,7 @@ fn nested_tool_results_project_supported_parts_without_reinterpreting_business_j
                         id: "call_lookup".into(),
                         name: "lookup".into(),
                         arguments: "{}".into(),
+                        format: Default::default(),
                     }]),
                     tool_call_id: None,
                     meta: None,
@@ -167,11 +168,13 @@ fn request_encoder_drops_invalid_tool_arguments_in_all_call_carriers() {
                             id: "bad".into(),
                             name: "lookup".into(),
                             arguments: arguments.into(),
+                            format: Default::default(),
                         },
                         ToolCall {
                             id: "good".into(),
                             name: "lookup".into(),
                             arguments: "{}".into(),
+                            format: Default::default(),
                         },
                     ]),
                     tool_call_id: None,
@@ -399,6 +402,15 @@ fn gemini_egress_applies_generation_specific_level_and_budget_rules() {
     use stravia_runtime_contract::thinking::TargetThinkingControl;
 
     let cases = [
+        ("gemini-helium", "minimal", Some("MINIMAL"), None, true),
+        ("gemini-helium", "low", Some("LOW"), None, true),
+        ("gemini-helium", "medium", Some("MEDIUM"), None, true),
+        ("gemini-helium", "high", Some("HIGH"), None, true),
+        ("gemini-helium", "xhigh", Some("XHIGH"), None, true),
+        ("gemini-4-hydrogen", "xhigh", Some("XHIGH"), None, true),
+        ("gemini-4-neon", "xhigh", Some("XHIGH"), None, true),
+        ("custom", "max", Some("HIGH"), None, true),
+        ("gemini-3-flash", "off", None, Some(0), false),
         ("gemini-3-flash", "high", Some("HIGH"), None, true),
         ("gemini-3-flash", "none", None, Some(0), false),
         ("gemini-3-pro", "high", Some("HIGH"), None, true),
@@ -1036,11 +1048,13 @@ fn consecutive_assistant_items_merge_and_pair_empty_thought_signature_carriers()
                 id: "c1".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"a"}"#.into(),
+                format: Default::default(),
             }),
             AiItem::function_call(ToolCall {
                 id: "c2".into(),
                 name: "read".into(),
                 arguments: r#"{"path":"b"}"#.into(),
+                format: Default::default(),
             }),
             AiItem {
                 role: Role::Tool,

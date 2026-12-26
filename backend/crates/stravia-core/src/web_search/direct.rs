@@ -244,6 +244,11 @@ pub(crate) async fn search(
             generation_parent_id: None,
         },
     );
+    let root = crate::rpm::RootRequest::default();
+    root.bind_key_project(
+        auth.principal.api_key_id().expect("authenticated API key"),
+        &auth.project_id,
+    );
     let host = SearchHost(gateway);
     let work = execute_public_search(
         &host,
@@ -252,7 +257,7 @@ pub(crate) async fn search(
         ctx.cancellation.clone(),
         None,
     );
-    let work = crate::rpm::scope_root_request(crate::rpm::RootRequest::default(), work);
+    let work = crate::rpm::scope_root_request(root, work);
     let work = crate::interaction_observation::scope::scope(Some(observer.clone()), work);
     let result = match tokio::time::timeout(ctx.deadline.remaining(), work).await {
         Ok(result) => result.map_err(search_error),

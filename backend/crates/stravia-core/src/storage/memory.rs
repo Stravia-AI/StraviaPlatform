@@ -105,11 +105,13 @@ impl MemoryStorage {
             credentials: RwLock::new(std::collections::HashMap::new()),
         });
         let fallback_history_epoch = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let settings = Arc::new(RwLock::new(settings));
         let plugin_store = PluginStore::memory(
             providers.clone(),
             provider_models.clone(),
             oauth_credentials.clone(),
             fallback_history_epoch.clone(),
+            settings.clone(),
         );
         Self {
             memory_history_lock: Arc::new(RwLock::new(())),
@@ -117,7 +119,7 @@ impl MemoryStorage {
             prompt_admissions: Arc::new(RwLock::new(MemoryAdmissions::default())),
             providers,
             models: Arc::new(RwLock::new(models)),
-            settings: Arc::new(RwLock::new(settings)),
+            settings,
             provider_models,
             model_sync_states: Arc::new(RwLock::new(model_sync_states)),
             model_changes: Arc::new(RwLock::new(Vec::new())),
@@ -295,6 +297,8 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn prune_before(&self, cutoff_ms: i64) -> anyhow::Result<u64> {
+        // 内存准入先登记子请求计数、再写准入记录；父记录不能在两步之间被清理。
+        let _history = self.memory_history_lock.write().await;
         let mut ledger = self.prompt_admissions.write().await;
         let records = &mut ledger.records;
         let mut keep: std::collections::HashSet<String> = records
@@ -320,6 +324,7 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {
+        let _history = self.memory_history_lock.write().await;
         let mut ledger = self.prompt_admissions.write().await;
         let before = ledger.records.len();
         ledger
@@ -331,6 +336,14 @@ impl super::traits::PromptAdmissionStore for MemoryStorage {
     }
 
     async fn clear(&self) -> anyhow::Result<u64> {
+        let history = self.memory_history_lock.write().await;
+        self.clear_memory_locked(&history).await
+    }
+
+    async fn clear_memory_locked(
+        &self,
+        _history: &tokio::sync::RwLockWriteGuard<'_, ()>,
+    ) -> anyhow::Result<u64> {
         let mut ledger = self.prompt_admissions.write().await;
         if !self.plugin_store.has_history_pool() {
             self.fallback_history_epoch
@@ -563,6 +576,39 @@ impl super::traits::ProjectStore for MemoryStorage {
     }
 }
 
+fn ensure_unique_name(
+    providers: &[Provider],
+    name: &str,
+    exclude: Option<&str>,
+) -> anyhow::Result<()> {
+    let normalized = name.trim().to_lowercase();
+    anyhow::ensure!(
+        !providers
+            .iter()
+            .any(|p| Some(p.id.as_str()) != exclude && p.name.trim().to_lowercase() == normalized),
+        "Provider name already exists"
+    );
+    Ok(())
+}
+
+fn allowance_credentials_match(
+    providers: &[Provider],
+    credential: Option<&crate::db::models::OAuthCredential>,
+    provider_id: &str,
+    expected: ProviderCredentialVersion,
+    connection_id: Option<&str>,
+) -> bool {
+    providers.iter().any(|p| {
+        p.id == provider_id
+            && p.revision == expected.provider_revision
+            && p.is_enabled
+            && p.credential_status == "ok"
+            && (p.auth_mode == "oauth") == credential.is_some()
+    }) && credential.map(|c| c.status_version) == expected.oauth_status_version
+        && credential.map(|c| c.connection_id.as_str()) == connection_id
+        && credential.is_none_or(|c| c.status == "connected")
+}
+
 #[async_trait]
 impl ProviderStore for MemoryStorage {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -588,35 +634,11 @@ impl ProviderStore for MemoryStorage {
     }
 
     async fn create(&self, input: CreateProviderRecord) -> anyhow::Result<Provider> {
-        let now = now_rfc3339();
-        let provider = Provider {
-            id: stravia_runtime_contract::identifier::new_type_id(
-                stravia_runtime_contract::identifier::prefix::PRV,
-            ),
-            name: input.name,
-            vendor: input.vendor,
-            protocol: input.protocol,
-            base_url: input.base_url,
-            preset_key: input.preset_key,
-            channel: input.channel,
-            models_source: input.models_source,
-            static_models: input.static_models,
-            api_key: input.api_key,
-            adapter_credentials: input.adapter_credentials,
-            vendor_options: input.vendor_options,
-            auth_mode: input.auth_mode,
-            proxy_mode: input.proxy_mode,
-            cost_basis: CostBasis::Usage,
-            last_test_success: None,
-            last_test_at: None,
-            is_enabled: true,
-            credential_status: "ok".to_string(),
-            credential_invalid_at: None,
-            revision: 0,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        self.providers.write().await.push(provider.clone());
+        let provider = input
+            .into_provider(stravia_runtime_contract::identifier::ProviderId::new().into_string());
+        let mut providers = self.providers.write().await;
+        ensure_unique_name(&providers, &provider.name, None)?;
+        providers.push(provider.clone());
         Ok(provider)
     }
 
@@ -625,6 +647,9 @@ impl ProviderStore for MemoryStorage {
         let reset_credential_status =
             !input.preserve_credential_status && input.resets_credential_status();
         let mut providers = self.providers.write().await;
+        if let Some(name) = input.name.as_deref() {
+            ensure_unique_name(&providers, name, Some(id))?;
+        }
         let provider = providers
             .iter_mut()
             .find(|provider| provider.id == id)
@@ -692,6 +717,36 @@ impl ProviderStore for MemoryStorage {
         }
         provider.revision += 1;
         provider.updated_at = now_rfc3339();
+        Ok(provider.clone())
+    }
+
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mut providers = self.providers.write().await;
+        let provider = providers
+            .iter_mut()
+            .find(|p| p.id == id && p.revision == expected_revision)
+            .context("provider changed while binding authentication credentials")?;
+        let mut credentials = self.oauth_credentials.credentials.write().await;
+        let mut holds = self.account_holds.write().await;
+        // 先拿齐锁，写入开始后不再有取消点。重新授权会生成新的 connection_id。
+        write_oauth(&mut credentials, id, input);
+        provider.auth_mode = "oauth".into();
+        provider.api_key.clear();
+        provider.adapter_credentials = "{}".into();
+        provider.credential_status = "ok".into();
+        provider.credential_invalid_at = None;
+        provider.revision += 1;
+        provider.updated_at = now_rfc3339();
+        if let Some(hold) = holds.get_mut(id)
+            && hold.held
+        {
+            hold.clear(chrono::Utc::now().timestamp_micros(), now_rfc3339());
+        }
         Ok(provider.clone())
     }
 
@@ -772,9 +827,7 @@ impl ProviderStore for MemoryStorage {
 
     async fn exists_by_name(&self, name: &str, exclude_id: Option<&str>) -> anyhow::Result<bool> {
         let providers = self.providers.read().await;
-        Ok(providers
-            .iter()
-            .any(|p| p.name == name && exclude_id.is_none_or(|eid| p.id != eid)))
+        Ok(ensure_unique_name(&providers, name, exclude_id).is_err())
     }
 
     async fn record_test_result(
@@ -1042,6 +1095,54 @@ impl ProviderStore for MemoryStorage {
         Ok(())
     }
 
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        let oauth = self.oauth_credentials.credentials.read().await;
+        Ok(allowance_credentials_match(
+            &providers,
+            oauth.get(provider_id),
+            provider_id,
+            expected,
+            connection_id,
+        ))
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let providers = self.providers.read().await;
+        let oauth = self.oauth_credentials.credentials.read().await;
+        if !allowance_credentials_match(
+            &providers,
+            oauth.get(provider_id),
+            provider_id,
+            expected,
+            connection_id,
+        ) {
+            return Ok(false);
+        }
+        let mut states = self.model_allowance_suspensions.write().await;
+        let Some(models) = states.get_mut(provider_id) else {
+            return Ok(false);
+        };
+        let before = models.len();
+        models.retain(|_, (observed, _)| *observed > observed_through_micros);
+        let changed = models.len() != before;
+        if models.is_empty() {
+            states.remove(provider_id);
+        }
+        Ok(changed)
+    }
+
     async fn clear_model_allowance_suspensions(
         &self,
         provider_id: &str,
@@ -1238,10 +1339,23 @@ impl RouteStore for MemoryStorage {
             .cloned())
     }
 
+    async fn text_space_id(&self, route_key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .worker_state
+            .read()
+            .await
+            .text_route_spaces
+            .get(route_key)
+            .cloned())
+    }
+
     async fn put(&self, input: PutRoute) -> anyhow::Result<RouteConfig> {
+        let providers = self.providers.read().await;
         let mut routes = self.models.write().await;
-        let workers = self.worker_state.read().await;
-        let (index, route) = prepare_route(&routes, input, |id| workers.workers.contains_key(id))?;
+        let mut workers = self.worker_state.write().await;
+        let (index, route) = prepare_route(&routes, input, &mut workers, |id| {
+            providers.iter().any(|p| p.id == id)
+        })?;
         if let Some(index) = index {
             routes[index] = route.clone();
         } else {
@@ -1250,19 +1364,112 @@ impl RouteStore for MemoryStorage {
         Ok(route)
     }
 
-    async fn put_batch(&self, inputs: Vec<PutRoute>) -> anyhow::Result<()> {
+    async fn put_batch(
+        &self,
+        mut inputs: Vec<PutRoute>,
+        changes: crate::storage::traits::BindingChanges,
+    ) -> anyhow::Result<()> {
+        let crate::storage::traits::BindingChanges {
+            models,
+            model_changes,
+            connection,
+            append_to,
+            publication,
+        } = changes;
+        let mut providers = self.providers.write().await;
+        if let Some((new, _)) = &connection {
+            ensure_unique_name(&providers, &new.name, None)?;
+            anyhow::ensure!(
+                !providers.iter().any(|p| p.id == new.id),
+                "Provider already exists"
+            );
+        }
         let mut routes = self.models.write().await;
-        let workers = self.worker_state.read().await;
-        // 持锁期间无挂起点；只保留被替换的旧值，失败时逆序恢复并截掉新增行。
+        if let Some(destination) = append_to {
+            for route in &mut inputs {
+                let current = routes
+                    .iter()
+                    .find(|r| r.model_id == route.model_id)
+                    .context("Route removed during copy")?;
+                super::traits::append_targets(route, current, &destination)?;
+            }
+        }
+        let known_provider = |id: &str| {
+            providers.iter().any(|p| p.id == id)
+                || connection.as_ref().is_some_and(|(p, _)| p.id == id)
+        };
+        let mut inventory = if models.is_empty() {
+            None
+        } else {
+            let items = self.provider_models.write().await;
+            let mut keys = std::collections::HashSet::new();
+            for model in &models {
+                anyhow::ensure!(known_provider(&model.provider_id), "Provider not found");
+                anyhow::ensure!(
+                    keys.insert((&model.provider_id, &model.model_id))
+                        && !items
+                            .iter()
+                            .any(|item| item.provider_id == model.provider_id
+                                && item.model_id == model.model_id),
+                    "Provider Model already exists"
+                );
+            }
+            Some(items)
+        };
+        let mut history = if model_changes.is_empty() {
+            None
+        } else {
+            let history = self.model_changes.write().await;
+            let mut ids = std::collections::HashSet::new();
+            anyhow::ensure!(
+                model_changes
+                    .iter()
+                    .all(|c| ids.insert(&c.id) && !history.iter().any(|old| old.id == c.id)),
+                "duplicate model change record"
+            );
+            Some(history)
+        };
+        let mut credentials = self.oauth_credentials.credentials.write().await;
+        let mut workers = self.worker_state.write().await;
+        let mut settings = self.settings.write().await;
+        let current_epoch: i64 = settings
+            .iter()
+            .find(|(key, _)| key == super::CONFIG_EPOCH_KEY)
+            .and_then(|(_, value)| value.parse().ok())
+            .unwrap_or(0);
+        let next_epoch = current_epoch
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("config epoch overflow"))?
+            .to_string();
+
+        if let Some(fence) = publication {
+            fence.ensure_current()?;
+        }
+        // 持锁期间无挂起点；失败时逆序恢复旧值、截掉新增行并撤销本批首次冻结的空间。
+        let mut frozen = Vec::new();
         let original_len = routes.len();
         let mut undo = Vec::new();
         for input in inputs {
-            match prepare_route(&routes, input, |id| workers.workers.contains_key(id)) {
-                Ok((Some(index), route)) => {
-                    undo.push((index, std::mem::replace(&mut routes[index], route)));
+            let first_freeze = input.purpose.is_some_and(|p| p.is_text_retrieval())
+                && input
+                    .id
+                    .as_ref()
+                    .is_none_or(|id| !workers.text_route_spaces.contains_key(id.as_str()));
+            match prepare_route(&routes, input, &mut workers, known_provider) {
+                Ok((index, route)) => {
+                    if first_freeze {
+                        frozen.push(route.id.clone());
+                    }
+                    if let Some(index) = index {
+                        undo.push((index, std::mem::replace(&mut routes[index], route)));
+                    } else {
+                        routes.push(route);
+                    }
                 }
-                Ok((None, route)) => routes.push(route),
                 Err(error) => {
+                    for id in frozen {
+                        workers.text_route_spaces.remove(id.as_str());
+                    }
                     for (index, previous) in undo.into_iter().rev() {
                         routes[index] = previous;
                     }
@@ -1271,14 +1478,41 @@ impl RouteStore for MemoryStorage {
                 }
             }
         }
+        if let Some((provider, credential)) = connection {
+            if let Some(input) = credential {
+                write_oauth(&mut credentials, &provider.id, input);
+            }
+            providers.push(provider);
+        }
+        if let Some(entry) = settings
+            .iter_mut()
+            .find(|(key, _)| key == super::CONFIG_EPOCH_KEY)
+        {
+            entry.1 = next_epoch;
+        } else {
+            settings.push((super::CONFIG_EPOCH_KEY.to_string(), next_epoch));
+        }
+
+        if let Some(history) = &mut history {
+            history.extend(model_changes);
+        }
+        if let Some(items) = &mut inventory {
+            items.extend(
+                models
+                    .into_iter()
+                    .map(|model| model.into_record(now_rfc3339())),
+            );
+        }
         Ok(())
     }
 
     async fn delete(&self, route_id: &str) -> anyhow::Result<()> {
-        self.models
-            .write()
-            .await
-            .retain(|route| route.model_id != route_id);
+        let mut routes = self.models.write().await;
+        if let Some(index) = routes.iter().position(|route| route.model_id == route_id) {
+            let mut workers = self.worker_state.write().await;
+            workers.text_route_spaces.remove(routes[index].id.as_str());
+            routes.remove(index);
+        }
         Ok(())
     }
 }
@@ -1286,7 +1520,8 @@ impl RouteStore for MemoryStorage {
 fn prepare_route(
     routes: &[RouteConfig],
     input: PutRoute,
-    worker_exists: impl Fn(&str) -> bool,
+    workers: &mut super::memory_workers::MemoryWorkerState,
+    known_provider: impl Fn(&str) -> bool,
 ) -> anyhow::Result<(Option<usize>, RouteConfig)> {
     let index = input
         .id
@@ -1307,34 +1542,47 @@ fn prepare_route(
     );
     let replacing = input.targets.is_some();
     let route = input.materialize(index.map(|i| &routes[i]))?;
+    for id in route
+        .targets
+        .iter()
+        .filter_map(|target| target.provider_id())
+    {
+        anyhow::ensure!(known_provider(id.as_str()), "Provider not found");
+    }
     if replacing {
         for target in &route.targets {
             if let Some(worker_id) = target.destination.worker_id() {
                 anyhow::ensure!(
-                    worker_exists(worker_id.as_str()),
+                    workers.workers.contains_key(worker_id.as_str()),
                     "worker not found: {worker_id}"
                 );
             }
         }
     }
+    if replacing
+        || route.is_enabled
+        || index.is_none_or(|i| routes[i].purpose != route.purpose)
+        || !workers.text_route_spaces.contains_key(route.id.as_str())
+    {
+        workers.freeze_text_space(route.id.as_str(), route.purpose, &route.targets)?;
+    }
     Ok((index, route))
 }
 
-#[async_trait]
-impl SettingsStore for MemoryStorage {
-    async fn compare_and_set(
+impl MemoryStorage {
+    async fn replace_batch(
         &self,
         key: &str,
         expected: Option<&str>,
         value: &str,
-        companion: Option<(&str, Option<&str>)>,
+        companions: &[(&str, Option<&str>)],
     ) -> anyhow::Result<bool> {
         let mut settings = self.settings.write().await;
         let current = settings.iter().find(|(k, _)| k == key);
         if current.map(|(_, v)| v.as_str()) != expected {
             return Ok(false);
         }
-        for (name, next) in std::iter::once((key, Some(value))).chain(companion) {
+        for (name, next) in std::iter::once((key, Some(value))).chain(companions.iter().copied()) {
             let index = settings.iter().position(|(k, _)| k == name);
             match (index, next) {
                 (Some(i), Some(v)) => settings[i].1 = v.to_owned(),
@@ -1347,7 +1595,30 @@ impl SettingsStore for MemoryStorage {
         }
         Ok(true)
     }
+}
 
+#[async_trait]
+impl SettingsStore for MemoryStorage {
+    async fn compare_and_set(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        companion: Option<(&str, Option<&str>)>,
+    ) -> anyhow::Result<bool> {
+        self.replace_batch(key, expected, value, companion.as_slice())
+            .await
+    }
+    async fn publish_revision(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<bool> {
+        let companions: Vec<_> = changes.iter().map(|&(k, v)| (k, Some(v))).collect();
+        self.replace_batch(key, expected, value, &companions).await
+    }
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String> {
         let mut settings = self.settings.write().await;
         if let Some((_, existing)) = settings.iter().find(|(name, _)| name == key) {
@@ -1677,7 +1948,7 @@ impl ProviderModelStore for MemoryStorage {
             }
         }
         for input in reconciliation.inserts {
-            items.push(memory_provider_model(input, now.clone()));
+            items.push(input.into_record(now.clone()));
         }
         if let Some(summary) = reconciliation.sync_summary {
             let state = states.entry(provider_id.to_owned()).or_default();
@@ -1710,7 +1981,7 @@ impl ProviderModelStore for MemoryStorage {
                 "duplicate model change record"
             );
         }
-        let record = memory_provider_model(input, now_rfc3339());
+        let record = input.into_record(now_rfc3339());
         items.push(record.clone());
         if let Some(change) = change_record {
             changes.push(change);
@@ -2015,23 +2286,42 @@ impl ProviderModelStore for MemoryStorage {
     }
 }
 
-fn memory_provider_model(input: NewProviderModelRecord, now: String) -> ProviderModelRecord {
-    let cost_rules = input.metadata.cost_rules();
-    ProviderModelRecord {
-        provider_id: input.provider_id,
-        model_id: input.model_id,
-        source_kind: input.source_kind,
-        snapshot_state: input.snapshot_state,
-        source_metadata: input.source_metadata,
-        metadata_source_provider_id: input.metadata_source_provider_id,
-        presence: input.presence,
-        selection_policy: input.selection_policy,
-        metadata: input.metadata,
-        revision: 1,
-        created_at: now.clone(),
+fn write_oauth(
+    map: &mut HashMap<String, OAuthCredential>,
+    provider_id: &str,
+    input: UpsertOAuthCredential,
+) -> OAuthCredential {
+    let now = now_rfc3339();
+    let version = map
+        .get(provider_id)
+        .map(|c| c.status_version + 1)
+        .unwrap_or(0);
+    let cred = OAuthCredential {
+        provider_id: provider_id.to_string(),
+        connection_id: stravia_runtime_contract::identifier::new_type_id(
+            stravia_runtime_contract::identifier::prefix::OAU,
+        ),
+        driver_key: input.driver_key,
+        scheme: input.scheme,
+        access_token: input.access_token,
+        refresh_token: input.refresh_token,
+        expires_at: input.expires_at,
+        resource_url: input.resource_url,
+        subject_id: input.subject_id,
+        scopes: input.scopes.unwrap_or_else(|| "[]".to_string()),
+        meta: input.meta.unwrap_or_else(|| "{}".to_string()),
+        status: "connected".to_string(),
+        status_version: version,
+        last_error: None,
+        last_refresh_at: map.get(provider_id).and_then(|c| c.last_refresh_at.clone()),
+        created_at: map
+            .get(provider_id)
+            .map(|c| c.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
         updated_at: now,
-        cost_rules,
-    }
+    };
+    map.insert(provider_id.to_string(), cred.clone());
+    cred
 }
 
 #[async_trait]
@@ -2045,38 +2335,8 @@ impl OAuthCredentialStore for MemoryOAuthCredentialStore {
         provider_id: &str,
         input: UpsertOAuthCredential,
     ) -> anyhow::Result<OAuthCredential> {
-        let now = now_rfc3339();
         let mut map = self.credentials.write().await;
-        let version = map
-            .get(provider_id)
-            .map(|c| c.status_version + 1)
-            .unwrap_or(0);
-        let cred = OAuthCredential {
-            provider_id: provider_id.to_string(),
-            connection_id: stravia_runtime_contract::identifier::new_type_id(
-                stravia_runtime_contract::identifier::prefix::OAU,
-            ),
-            driver_key: input.driver_key,
-            scheme: input.scheme,
-            access_token: input.access_token,
-            refresh_token: input.refresh_token,
-            expires_at: input.expires_at,
-            resource_url: input.resource_url,
-            subject_id: input.subject_id,
-            scopes: input.scopes.unwrap_or_else(|| "[]".to_string()),
-            meta: input.meta.unwrap_or_else(|| "{}".to_string()),
-            status: "connected".to_string(),
-            status_version: version,
-            last_error: None,
-            last_refresh_at: map.get(provider_id).and_then(|c| c.last_refresh_at.clone()),
-            created_at: map
-                .get(provider_id)
-                .map(|c| c.created_at.clone())
-                .unwrap_or_else(|| now.clone()),
-            updated_at: now,
-        };
-        map.insert(provider_id.to_string(), cred.clone());
-        Ok(cred)
+        Ok(write_oauth(&mut map, provider_id, input))
     }
 
     async fn delete(&self, provider_id: &str) -> anyhow::Result<()> {
@@ -2230,8 +2490,15 @@ impl MoneyStore for MemoryStorage {
         &self,
         symbol: &str,
         usd_rate: rust_decimal::Decimal,
+        expected: Option<&CustomCurrency>,
     ) -> anyhow::Result<CustomCurrency> {
-        let currency = match self.custom_currency().await? {
+        let raw = SettingsStore::get(self, money::CUSTOM_CURRENCY_SETTING_KEY).await?;
+        let current = raw
+            .as_deref()
+            .map(money::parse_custom_currency)
+            .transpose()?;
+        anyhow::ensure!(current.as_ref() == expected, "currency write conflict");
+        let currency = match current {
             Some(mut currency) => {
                 currency.symbol = symbol.trim().to_string();
                 currency.usd_rate = usd_rate;
@@ -2249,11 +2516,16 @@ impl MoneyStore for MemoryStorage {
                 currency
             }
         };
-        self.set(
-            money::CUSTOM_CURRENCY_SETTING_KEY,
-            &money::encode_custom_currency(&currency)?,
-        )
-        .await?;
+        anyhow::ensure!(
+            self.compare_and_set(
+                money::CUSTOM_CURRENCY_SETTING_KEY,
+                raw.as_deref(),
+                &money::encode_custom_currency(&currency)?,
+                None
+            )
+            .await?,
+            "currency write conflict"
+        );
         Ok(currency)
     }
 
@@ -2361,10 +2633,11 @@ impl MoneyStore for MemoryStorage {
         &self,
         user_id: &str,
         change: UserSpendChange,
+        expected: &UserSpend,
     ) -> anyhow::Result<UserSpend> {
         let mut rows = self.user_spends.write().await;
         let mut row = rows.get(user_id).cloned().unwrap_or_default();
-        row.apply(change, chrono::Utc::now().timestamp())?;
+        row.apply_checked(change, expected)?;
         rows.insert(user_id.to_owned(), row.clone());
         Ok(row)
     }
@@ -2489,7 +2762,8 @@ mod tests {
 
     #[tokio::test]
     async fn route_put_is_an_exact_aggregate_contract() {
-        let storage = MemoryStorage::new(Vec::new(), Vec::new(), Vec::new());
+        let storage =
+            MemoryStorage::new(vec![provider("p1"), provider("p2")], Vec::new(), Vec::new());
         let route = storage
             .put(PutRoute {
                 purpose: Some(crate::db::models::RoutePurpose::Inference),
@@ -2620,6 +2894,17 @@ mod tests {
                 .expect("get")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn oauth_binding_generation() -> anyhow::Result<()> {
+        let storage = MemoryStorage::new(vec![provider("oauth-binding")], vec![], vec![]);
+        crate::storage::traits::verify_oauth_binding_generation(
+            &storage,
+            storage.oauth_credentials(),
+            "oauth-binding",
+        )
+        .await
     }
 
     #[tokio::test]
@@ -2871,13 +3156,23 @@ mod tests {
     async fn provider_model_find_matches_inventory_by_segment_and_case() {
         let storage = MemoryStorage::new(vec![], vec![], vec![]);
         let store = storage.provider_models();
-        for model_id in ["zhipuai/GLM-4.6", "gpt-4o-mini"] {
+        for model_id in ["zhipuai/GLM-4.6", "gpt-4o-mini", "a/", "b/"] {
             store
                 .create(new_provider_model_record(model_id), None)
                 .await
                 .expect("insert fixture model");
         }
 
+        assert_eq!(
+            store
+                .find("provider", " A/ ")
+                .await
+                .unwrap()
+                .unwrap()
+                .model_id,
+            "a/"
+        );
+        assert!(store.find("provider", "other/").await.unwrap().is_none());
         // 精确命中优先
         assert_eq!(
             store
@@ -2888,8 +3183,14 @@ mod tests {
                 .model_id,
             "zhipuai/GLM-4.6"
         );
-        // 最右段 + 忽略大小写：命名空间与大小写差异都能命中
-        for query in ["GLM-4.6", "glm-4.6", "vendor/GLM-4.6", "GPT-4O-MINI"] {
+        assert!(
+            store
+                .find("provider", "vendor/GLM-4.6")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for query in ["GLM-4.6", "glm-4.6", "ZHIPUAI/glm-4.6", "GPT-4O-MINI"] {
             assert!(
                 store.find("provider", query).await.expect("find").is_some(),
                 "query `{query}` should match the inventory"

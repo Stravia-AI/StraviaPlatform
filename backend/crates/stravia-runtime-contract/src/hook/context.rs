@@ -293,12 +293,12 @@ fn normalized_context_items(messages: &[AiItem]) -> Vec<ContextItem> {
                             Some(ContextItem::ToolCall {
                                 id: ContextItemId::new(),
                                 role: message.role,
-                                call: ToolCall {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    arguments: serde_json::to_string(input)
+                                call: ToolCall::json(
+                                    id.clone(),
+                                    name.clone(),
+                                    serde_json::to_string(input)
                                         .expect("JSON value serialization is infallible"),
-                                },
+                                ),
                                 cache_control: cache_control.clone(),
                                 meta: None,
                             })
@@ -514,8 +514,13 @@ impl ContextSnapshot {
                     content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
                         id: call.id.clone(),
                         name: call.name.clone(),
-                        input: serde_json::from_str(&call.arguments)
-                            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone())),
+                        input: if call.format.is_plain_text() {
+                            serde_json::Value::String(call.arguments.clone())
+                        } else {
+                            serde_json::from_str(&call.arguments).unwrap_or_else(|_| {
+                                serde_json::Value::String(call.arguments.clone())
+                            })
+                        },
                         cache_control: cache_control.clone(),
                     }]),
                     tool_calls: Some(vec![call.clone()]),
@@ -880,6 +885,7 @@ mod tests {
             id: "call-1".into(),
             name: "lookup".into(),
             arguments: r#"{"q":"rust"}"#.into(),
+            format: Default::default(),
         };
         let assistant = AiItem {
             role: Role::Assistant,

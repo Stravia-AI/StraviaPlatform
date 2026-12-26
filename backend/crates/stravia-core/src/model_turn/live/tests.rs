@@ -2,7 +2,6 @@ use super::{
     AttemptDeadlineGuard, UPSTREAM_FINISHED, UPSTREAM_NOT_STARTED, UPSTREAM_STARTED,
     UpstreamLocalWork, VendorDriverHandle, prepare_protected_reasoning, thinking_authority,
 };
-use crate::history_marker::{ThinkingProvenance, ThinkingSource};
 use crate::router::{RoutePolicyState, TargetRuntimeState};
 use std::sync::{Arc, atomic::AtomicU8};
 use std::time::{Duration, Instant};
@@ -11,6 +10,7 @@ use stravia_runtime_contract::protocol::ids::{
     ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, OPEN_RESPONSES_2026_04_24,
 };
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest};
+use stravia_runtime_contract::thinking_provenance::{ThinkingProvenance, ThinkingSource};
 
 #[test]
 fn generation_session_affinity_isolates_principal_target_and_root() {
@@ -240,6 +240,247 @@ fn thinking_provenance_trusts_signing_scope_not_target_wiring() {
 }
 
 #[test]
+fn protected_reasoning_preserves_native_responses_developer_media() {
+    use serde_json::json;
+    use stravia_protocol_codec::transform::ProtocolTransform;
+
+    let endpoint = OPEN_RESPONSES_2026_04_24;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    let mut request = pair.decode_request(json!({"model":"model","input":[
+        {"role":"user","content":"start"},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"review"}],"encrypted_content":"foreign"},
+        {"role":"developer","content":[
+            {"type":"input_image","image_url":"https://example.test/chart.png"},
+            {"type":"input_file","file_url":"https://example.test/chart.pdf"}
+        ]}
+    ]})).unwrap();
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+    let body = pair.encode_request(request).unwrap().body;
+    let input = &body["input"];
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[1]["content"][0]["text"], "review");
+    assert!(input[1].get("encrypted_content").is_none());
+    assert_eq!(input[2]["role"], "developer");
+    assert_eq!(
+        input[2]["content"][0]["image_url"],
+        "https://example.test/chart.png"
+    );
+    assert_eq!(
+        input[2]["content"][1]["file_url"],
+        "https://example.test/chart.pdf"
+    );
+}
+
+#[test]
+fn protected_reasoning_preserves_antigravity_step_roles_before_gemini_encoding() {
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
+
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    for role in [Role::System, Role::Developer] {
+        for hidden in [false, true] {
+            let mut user = AiItem::output_text("start");
+            user.role = Role::User;
+            let mut assistant = AiItem::output_text("reply");
+            let mut blocks = vec![ContentBlock::Text {
+                text: "reply".to_owned().into(),
+                cache_control: None,
+            }];
+            if hidden {
+                blocks.push(ContentBlock::RedactedThinking {
+                    data: "opaque".into(),
+                });
+            }
+            assistant.content = MessageContent::Blocks(blocks);
+            let mut hook = AiItem::output_text("hook");
+            hook.role = role;
+            let mut next = AiItem::output_text("next");
+            next.role = Role::User;
+            let mut request = AiRequest::new("model", vec![user, assistant, hook, next]);
+            assert_eq!(
+                prepare_protected_reasoning(&mut request, &source, None),
+                Ok(hidden)
+            );
+            assert!(request.items.iter().map(|item| item.role).eq([
+                Role::User,
+                Role::Assistant,
+                role,
+                Role::User
+            ]));
+            assert!(request.meta.vendor.egress.is_empty());
+        }
+    }
+}
+
+#[test]
+fn protected_reasoning_keeps_inline_instruction_after_removing_first_item() {
+    use stravia_runtime_contract::protocol::ir::{
+        Role, instructions::materialize_inline_instructions,
+    };
+    let endpoint = OPEN_RESPONSES_2026_04_24;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = stravia_protocol_codec::transform::ProtocolTransform::global()
+        .bind(endpoint, endpoint)
+        .unwrap();
+    let mut request = pair
+        .decode_request(serde_json::json!({"model":"model","input":[
+            {"type":"reasoning","summary":[],"encrypted_content":"foreign"},
+            {"role":"developer","content":"hook"},
+            {"role":"user","content":"next"}
+        ]}))
+        .unwrap();
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+    assert_eq!(request.items[0].role, Role::Developer);
+    let mut outgoing: AiRequest =
+        serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+    materialize_inline_instructions(&mut outgoing.items).unwrap();
+    let body = pair.encode_request(outgoing).unwrap().body;
+    assert_eq!(body["input"][0]["role"], "user");
+    assert!(
+        body["input"][0]
+            .to_string()
+            .contains("<system-reminder>hook</system-reminder>")
+    );
+    assert!(!body.to_string().contains("__stravia_inline_instruction"));
+}
+
+#[test]
+fn protected_reasoning_keeps_gemini_hook_inline_after_removing_first_item() {
+    use serde_json::json;
+    use stravia_protocol_codec::transform::ProtocolTransform;
+
+    let endpoint = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(endpoint.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    let pair = ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, endpoint)
+        .unwrap();
+    for raw in [
+        None,
+        Some(json!({"parts":[{"text":"first"},{"text":"second"}]})),
+    ] {
+        let mut request = pair
+            .decode_request(json!({"model":"model","input":[
+                {"type":"reasoning","summary":[],"encrypted_content":"foreign"},
+                {"role":"developer","content":"hook"},
+                {"role":"user","content":"next"}
+            ]}))
+            .unwrap();
+        if let Some(system) = &raw {
+            request
+                .meta
+                .vendor
+                .ingress
+                .insert("__google_raw_system_instruction".into(), system.clone());
+        }
+        assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(
+            request.items[0].role,
+            stravia_runtime_contract::protocol::ir::Role::Developer
+        );
+        let body = pair.encode_request(request).unwrap().body;
+        assert!(!body.to_string().contains("__stravia_inline_instruction"));
+        assert_eq!(body.get("systemInstruction"), raw.as_ref());
+        assert_eq!(
+            body["contents"],
+            json!([
+                {"role":"user","parts":[{"text":"<system-reminder>hook</system-reminder>"}]},
+                {"role":"user","parts":[{"text":"next"}]}
+            ])
+        );
+    }
+}
+
+#[test]
+fn protected_reasoning_rejects_mixed_inline_instructions_before_lossy_replay() {
+    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
+
+    let source = ThinkingSource {
+        namespace: "target".into(),
+        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+        actual_model: "model".into(),
+        target_id: "target".into(),
+        authority: None,
+        issued: Vec::new(),
+    };
+    for role in [Role::System, Role::Developer] {
+        let mut hook = AiItem::output_text("hook");
+        hook.role = role;
+        let mut user = AiItem::output_text("start");
+        user.role = Role::User;
+        let mut request = AiRequest::new(
+            "model",
+            vec![user, hook, AiItem::thinking("", Some("foreign".into()))],
+        );
+        for hidden in [
+            ContentBlock::Thinking {
+                thinking: "private".into(),
+                signature: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: "opaque".into(),
+            },
+        ] {
+            let mut mixed = request.clone();
+            mixed.items[1].content = MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: "hook".to_owned().into(),
+                    cache_control: None,
+                },
+                hidden,
+            ]);
+            for endpoint in [
+                OPEN_RESPONSES_2026_04_24,
+                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            ] {
+                let target = ThinkingSource {
+                    protocol: Some(endpoint.into()),
+                    ..source.clone()
+                };
+                assert_eq!(
+                    prepare_protected_reasoning(&mut mixed, &target, None),
+                    Err("Inline instructions require plain text")
+                );
+            }
+        }
+        assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
+        assert_eq!(request.items.len(), 2);
+        assert_eq!(request.items[1].role, role);
+    }
+}
+
+#[test]
 fn protected_reasoning_filters_before_dispatch_and_is_idempotent() {
     let source = ThinkingSource {
         namespace: "target-namespace".into(),
@@ -263,12 +504,12 @@ fn protected_reasoning_filters_before_dispatch_and_is_idempotent() {
             .collect::<Vec<_>>()
     };
     let mut request = AiRequest::new("model", vec![verified.clone(), unknown]);
-    assert!(prepare_protected_reasoning(&mut request, &source, None));
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
-    assert!(!prepare_protected_reasoning(&mut request, &source, None));
+    assert!(!prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
     let mut request = AiRequest::new("model", vec![verified]);
-    assert!(!prepare_protected_reasoning(&mut request, &source, None));
+    assert!(!prepare_protected_reasoning(&mut request, &source, None).unwrap());
     assert_eq!(signatures(&request), vec!["own-signature"]);
 }
 
@@ -291,11 +532,7 @@ fn reasoning_removal_projects_duplicate_boundary_gaps_without_collapsing_ids() {
         "end",
         &[("before", 1), ("after", 2), ("end", 3)],
     );
-    assert!(prepare_protected_reasoning(
-        &mut request,
-        &source,
-        Some(&mut boundaries)
-    ));
+    assert!(prepare_protected_reasoning(&mut request, &source, Some(&mut boundaries)).unwrap());
     assert_eq!(request.items.len(), 2);
     assert_eq!(
         boundaries.active_entries(),
@@ -364,7 +601,7 @@ fn protected_reasoning_requires_per_payload_proof_even_for_legacy_items() {
         ThinkingProvenance::Unknown
     );
     let mut request = AiRequest::new("model", vec![item, external]);
-    assert!(prepare_protected_reasoning(&mut request, &source, None));
+    assert!(prepare_protected_reasoning(&mut request, &source, None).unwrap());
     let MessageContent::Blocks(blocks) = &request.items[0].content else {
         panic!("blocks");
     };
@@ -420,7 +657,7 @@ async fn gemini_client_prefix_does_not_authorize_imported_thoughts_or_change_str
         assert!(
             matches!(&blocks[4], ContentBlock::Thinking { thinking, signature: Some(sig) } if thinking.is_empty() && sig == "unverified")
         );
-        assert!(prepare_protected_reasoning(&mut outbound, &source, None));
+        assert!(prepare_protected_reasoning(&mut outbound, &source, None).unwrap());
         assert_eq!(
             outbound.meta.vendor.egress[STRIPPED_THINKING_ORDINALS],
             json!([1])
@@ -503,8 +740,8 @@ fn protected_reasoning_separates_chat_plaintext_from_restored_native_thinking() 
             foreign.stamp_item(&mut replay.items[0]);
             replay.meta.source_protocol = Some(gemini);
         }
-        assert!(prepare_protected_reasoning(&mut replay, &source, None));
-        assert!(!prepare_protected_reasoning(&mut replay, &source, None));
+        assert!(prepare_protected_reasoning(&mut replay, &source, None).unwrap());
+        assert!(!prepare_protected_reasoning(&mut replay, &source, None).unwrap());
         let (summary, content, cipher) = replay.items[0].reasoning_ref().unwrap();
         assert!(summary.is_empty() && cipher.is_none());
         assert_eq!(content, ["imported"]);
@@ -866,4 +1103,520 @@ fn vendor_invalid_request_preserves_upstream_200_prohibited_content_diagnostic_a
     assert_eq!(failure.error.upstream_status, Some(400));
     assert_eq!(failure.diagnostic.status_code, Some(200));
     assert_eq!(failure.diagnostic.message.as_deref(), Some(message));
+}
+
+#[tokio::test]
+async fn prefix_diagnostics_seed_and_emitter_record_real_metrics_and_respect_absent_baselines() {
+    use crate::flight_recorder::{DecisionCheckpoint, OperationSink, OperationWireEvent};
+    use crate::model_turn::preparer::{
+        AttemptPreparationInput, AttemptRequestPreparer, PreparationMetrics,
+    };
+    use crate::plugin::execution::host_services::PrefixDiagnosticsEmitter;
+    use crate::router::cache_affinity::CacheAffinityMatch;
+    use std::sync::Mutex;
+    use stravia_runtime_contract::Principal;
+    use stravia_runtime_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, OPEN_RESPONSES_2026_04_24, ProtocolIdentity,
+    };
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, CanonicalPrefixView, ContentBlock, MessageContent, Role,
+    };
+    use stravia_runtime_contract::thinking_provenance::ThinkingSource;
+    use stravia_vendor_sdk::TransportPreference;
+
+    type CapturedCheckpoint = (Option<String>, Option<String>, DecisionCheckpoint);
+
+    #[derive(Default)]
+    struct CapturingSink {
+        checkpoints: Mutex<Vec<CapturedCheckpoint>>,
+    }
+
+    impl OperationSink for CapturingSink {
+        fn record_wire(&self, _event: OperationWireEvent) {}
+
+        fn record_checkpoint(
+            &self,
+            model_turn_id: Option<String>,
+            attempt_id: Option<String>,
+            checkpoint: DecisionCheckpoint,
+        ) {
+            self.checkpoints
+                .lock()
+                .unwrap()
+                .push((model_turn_id, attempt_id, checkpoint));
+        }
+
+        fn record_error_cause(&self, _cause: crate::flight_recorder::ErrorCause) {}
+    }
+
+    struct NoopContinuation;
+    #[async_trait::async_trait]
+    impl crate::router::ContinuationLookup for NoopContinuation {
+        async fn preferred_target(
+            &self,
+            _principal: &Principal,
+            _request: &AiRequest,
+        ) -> Option<String> {
+            None
+        }
+
+        async fn prepare(
+            &self,
+            _principal: &Principal,
+            _target: crate::router::ContinuationTarget<'_>,
+            _parent_target: &crate::router::GenerationParentTarget,
+            _request: &mut Arc<AiRequest>,
+            _fallback: &mut Option<Arc<AiRequest>>,
+        ) -> Option<String> {
+            None
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .expect("gateway");
+    let principal = Principal::new("prefix-diag-owner");
+
+    let foreign_source = ThinkingSource {
+        namespace: "other:claude".into(),
+        protocol: Some(ANTHROPIC_MESSAGES_2023_06_01.into()),
+        actual_model: "claude".into(),
+        target_id: "other:claude".into(),
+        authority: Some("authority-claude".into()),
+        issued: Vec::new(),
+    };
+    let target_source = ThinkingSource {
+        namespace: "openai:gpt-5".into(),
+        protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
+        actual_model: "gpt-5".into(),
+        target_id: "openai:gpt-5".into(),
+        authority: Some("authority-openai".into()),
+        issued: Vec::new(),
+    };
+    let mut signed_foreign = AiItem {
+        role: Role::Assistant,
+        content: MessageContent::Blocks(vec![ContentBlock::Thinking {
+            thinking: "SECRET_FOREIGN_THOUGHT_PLAINTEXT".into(),
+            signature: Some("sig-foreign".into()),
+        }]),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    };
+    foreign_source.stamp_item(&mut signed_foreign);
+    let mut canonical = Arc::new(AiRequest::new(
+        "gpt-5",
+        vec![
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(Arc::new("SECRET_PROMPT_TURN_1".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            signed_foreign,
+            AiItem {
+                role: Role::System,
+                content: MessageContent::Text(Arc::new("SECRET_INLINE_RULE".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+            AiItem {
+                role: Role::User,
+                content: MessageContent::Text(Arc::new("SECRET_PROMPT_TURN_2".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            },
+        ],
+    ));
+    let prefix_view = CanonicalPrefixView::new(Arc::clone(&canonical));
+    let (lineage, ()) =
+        crate::generation_chain::TurnLineage::for_generation(&principal, None, None, Vec::new())
+            .seal_before_redaction(
+                &mut canonical,
+                &gateway.compaction,
+                &principal,
+                async |_| Ok::<(), crate::model_turn::ModelTurnError>(()),
+            )
+            .await
+            .expect("seal lineage");
+    let protocol_identity: ProtocolIdentity = OPEN_RESPONSES_2026_04_24.into();
+    let metadata_model = crate::provider_models::ProviderModelMetadata::default();
+    let prepared = AttemptRequestPreparer::new(AttemptPreparationInput {
+        gateway: &gateway,
+        continuation: &NoopContinuation,
+        principal: &principal,
+        canonical_request: &canonical,
+        provider_request: Arc::clone(&canonical),
+        lineage: &lineage,
+        model_turn_id: "turn-e2e-pd",
+        target_key: "openai:gpt-5",
+        target_provider_id: "openai",
+        supplier_id: "openai",
+        actual_model: "gpt-5",
+        target_namespace: "openai:gpt-5",
+        thinking_source: &target_source,
+        thinking_level_map: &[],
+        canonical_model_metadata: &metadata_model,
+        requested_thinking_level: None,
+        has_configuration_updates: false,
+        ingress: Some(OPEN_RESPONSES_2026_04_24),
+        egress: Some(OPEN_RESPONSES_2026_04_24),
+        protocol_identity: Some(&protocol_identity),
+        protocol_hint: OPEN_RESPONSES_2026_04_24.protocol.as_str(),
+        egress_base_url: "https://api.openai.com/v1",
+        compact: false,
+        use_previous_response_id: false,
+        allow_responses_websocket: false,
+        transport_preference: TransportPreference::HttpOnly,
+        supports_tool_feedback: false,
+        tool_feedback_alias: None,
+    })
+    .prepare()
+    .await
+    .expect("prepare succeeds");
+
+    // 1. 有可比缓存基线 + 宿主编码降级统计 + 轨迹切换：端到端进入 OperationSink 且幂等只发一次。
+    let policy_with_baseline = super::AttemptRoutePolicy {
+        state: crate::router::RoutePolicyState::default(),
+        context: crate::router::RouteAttemptContext::for_test(),
+        epoch: 1,
+        probe: false,
+        prefix_affinity_source: Some("prefix_cache"),
+        cache_affinity_match: Some(CacheAffinityMatch {
+            target_key: "openai:gpt-5".into(),
+            matched_prefix_units: 2,
+            divergence_item_index: Some(2),
+        }),
+    };
+    let seed = super::lifecycle::build_prefix_diagnostics_seed(
+        &prefix_view,
+        &policy_with_baseline,
+        &prepared.metrics,
+        crate::plugin::execution::ContinuationFallbackPolicy::default(),
+    );
+    let sink = Arc::new(CapturingSink::default());
+    let emitter = PrefixDiagnosticsEmitter::new(
+        sink.clone(),
+        Some("turn-e2e-pd".into()),
+        Some("att-e2e-pd".into()),
+        seed,
+        3,
+        true,
+    );
+    // 模拟先 prune_request 降级 1 条、随后 encode_request 返回 0 条：不得覆盖为 Some(0)。
+    emitter.record_mid_conv_system_downgraded(1);
+    emitter.record_mid_conv_system_downgraded(0);
+    emitter.on_transport_started();
+    drop(emitter); // Drop 兜底不得重复发射。
+
+    {
+        let captured = sink.checkpoints.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].0.as_deref(), Some("turn-e2e-pd"));
+        assert_eq!(captured[0].1.as_deref(), Some("att-e2e-pd"));
+        let serialized = serde_json::to_string(&captured[0].2).expect("serialize");
+        assert!(!serialized.contains("SECRET_"));
+        match &captured[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                controls_hash_prefix,
+                total_items,
+                matched_prefix_units,
+                total_units,
+                divergence_item_index,
+                affinity_source,
+                trajectory_epoch,
+                provider_switched,
+                protected_reasoning_stripped_count,
+                mid_conv_system_downgraded_count,
+                configuration_updates_removed_count,
+                inline_boundary_preserved,
+                continuation_trimmed_items,
+            } => {
+                assert_eq!(controls_hash_prefix.len(), 16);
+                assert!(controls_hash_prefix.chars().all(|c| c.is_ascii_hexdigit()));
+                assert_eq!(*total_items, 4);
+                assert_eq!(*matched_prefix_units, Some(2));
+                assert_eq!(*total_units, 4);
+                assert_eq!(*divergence_item_index, Some(2));
+                assert_eq!(affinity_source.as_deref(), Some("prefix_cache"));
+                assert_eq!(*trajectory_epoch, 3);
+                assert!(*provider_switched);
+                assert_eq!(*protected_reasoning_stripped_count, 1);
+                assert_eq!(*mid_conv_system_downgraded_count, Some(1));
+                assert_eq!(*configuration_updates_removed_count, 0);
+                assert!(*inline_boundary_preserved);
+                assert_eq!(*continuation_trimmed_items, 0);
+            }
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+        }
+    }
+
+    // 2. 无可比基线、未走宿主降级统计：matched_prefix_units / divergence_item_index / mid_conv_system_downgraded_count 均保持 None。
+    let policy_no_baseline = super::AttemptRoutePolicy {
+        state: crate::router::RoutePolicyState::default(),
+        context: crate::router::RouteAttemptContext::for_test(),
+        epoch: 1,
+        probe: false,
+        prefix_affinity_source: None,
+        cache_affinity_match: None,
+    };
+    let seed_no_baseline = super::lifecycle::build_prefix_diagnostics_seed(
+        &prefix_view,
+        &policy_no_baseline,
+        &PreparationMetrics::default(),
+        crate::plugin::execution::ContinuationFallbackPolicy::default(),
+    );
+    let sink_no_baseline = Arc::new(CapturingSink::default());
+    {
+        // 不显式调用 emit_once，验证 Drop 兜底发射（例如请求在网络发包前中止）。
+        let _emitter = PrefixDiagnosticsEmitter::new(
+            sink_no_baseline.clone(),
+            Some("turn-drop".into()),
+            Some("att-drop".into()),
+            seed_no_baseline,
+            0,
+            false,
+        );
+    }
+    {
+        let captured_no_baseline = sink_no_baseline.checkpoints.lock().unwrap();
+        assert_eq!(captured_no_baseline.len(), 1);
+        match &captured_no_baseline[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                total_items,
+                matched_prefix_units,
+                divergence_item_index,
+                affinity_source,
+                mid_conv_system_downgraded_count,
+                ..
+            } => {
+                assert_eq!(*total_items, 4);
+                assert_eq!(*matched_prefix_units, None);
+                assert_eq!(*divergence_item_index, None);
+                assert_eq!(*affinity_source, None);
+                assert_eq!(*mid_conv_system_downgraded_count, None);
+            }
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+        }
+    }
+
+    // 3. 续接回退复用同一 attempt_id（共享 ContinuationFallbackPolicy 单一事实源）：
+    //    - 路径 A（未发包预检 ContinuationUnavailable，has_fallback = true）：disarm 后 Drop 不得发旧记录，回退重放只发 1 条 continuation_trimmed_items = 0。
+    //    - 路径 B（已发包后上游返回 ContinuationNotFound，has_fallback = true）：延迟守卫阻止传输开始时抢发，disarm 后回退重放只发 1 条。
+    let continuation_metrics = PreparationMetrics {
+        continuation_used: true,
+        continuation_trimmed_items: 3,
+        ..PreparationMetrics::default()
+    };
+    let with_local_fallback =
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, true);
+    for simulated_sent in [false, true] {
+        let sink_fallback = Arc::new(CapturingSink::default());
+        {
+            let deferred_seed = super::lifecycle::build_prefix_diagnostics_seed(
+                &prefix_view,
+                &policy_with_baseline,
+                &continuation_metrics,
+                with_local_fallback,
+            );
+            let first = PrefixDiagnosticsEmitter::new(
+                sink_fallback.clone(),
+                Some("turn-cont-fallback".into()),
+                Some("att-shared".into()),
+                deferred_seed,
+                1,
+                false,
+            );
+            if simulated_sent {
+                // 即使传输已建立，延迟守卫必须阻止在续接确认生效前抢先发射。
+                first.on_transport_started();
+                assert!(
+                    sink_fallback.checkpoints.lock().unwrap().is_empty(),
+                    "deferred continuation attempt must not emit prematurely on transport start"
+                );
+                first.disarm_if_continuation_retry_eligible(
+                    &stravia_vendor_sdk::ErrorKind::ContinuationNotFound,
+                );
+            } else {
+                first.disarm_if_continuation_retry_eligible(
+                    &stravia_vendor_sdk::ErrorKind::ContinuationUnavailable,
+                );
+            }
+        }
+        assert!(
+            sink_fallback.checkpoints.lock().unwrap().is_empty(),
+            "disarmed continuation attempt must not emit stale record on drop"
+        );
+
+        // 同一 attempt_id 回退全量重放：continuation_trimmed_items 归零，不再具备回退资格。
+        let replay_seed = super::lifecycle::build_prefix_diagnostics_seed(
+            &prefix_view,
+            &policy_with_baseline,
+            &PreparationMetrics::default(),
+            crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, false),
+        );
+        let replay = PrefixDiagnosticsEmitter::new(
+            sink_fallback.clone(),
+            Some("turn-cont-fallback".into()),
+            Some("att-shared".into()),
+            replay_seed,
+            1,
+            false,
+        );
+        replay.on_transport_started();
+        drop(replay);
+
+        let emitted = sink_fallback.checkpoints.lock().unwrap();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].1.as_deref(), Some("att-shared"));
+        match &emitted[0].2 {
+            DecisionCheckpoint::PrefixDiagnostics {
+                continuation_trimmed_items,
+                ..
+            } => assert_eq!(*continuation_trimmed_items, 0),
+            other => panic!("expected PrefixDiagnostics checkpoint, got {other:?}"),
+        }
+    }
+
+    // 4. 无本地 fallback（含客户端显式 continuation 与插件内部自管理线程续接，如 Claude Code）：
+    //    - ContinuationUnavailable 为终态失败（与 live.rs 一致不回退），绝不 disarm，Drop 必须准确发出 1 条诊断；
+    //    - ContinuationNotFound 仍具备同 attempt_id 重放资格，且 compact / 已重放后均禁止再次回退。
+    let continuation_without_fallback =
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, false, false);
+    assert!(continuation_without_fallback.may_retry_same_attempt());
+    assert!(
+        !continuation_without_fallback.retry_eligible_for_code("continuation_unavailable"),
+        "live.rs must treat ContinuationUnavailable without local fallback as terminal"
+    );
+    assert!(
+        !continuation_without_fallback
+            .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationUnavailable)
+    );
+    assert!(continuation_without_fallback.retry_eligible_for_code("continuation_not_found"));
+    assert!(
+        continuation_without_fallback
+            .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationNotFound)
+    );
+    for disabled in [
+        crate::plugin::execution::ContinuationFallbackPolicy::new(true, false, true),
+        crate::plugin::execution::ContinuationFallbackPolicy::new(false, true, true),
+    ] {
+        assert!(!disabled.may_retry_same_attempt());
+        assert!(!disabled.retry_eligible_for_code("continuation_unavailable"));
+        assert!(!disabled.retry_eligible_for_code("continuation_not_found"));
+        assert!(
+            !disabled
+                .retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationUnavailable)
+        );
+        assert!(
+            !disabled.retry_eligible_for_kind(&stravia_vendor_sdk::ErrorKind::ContinuationNotFound)
+        );
+    }
+    let sink_terminal = Arc::new(CapturingSink::default());
+    {
+        let seed_terminal = super::lifecycle::build_prefix_diagnostics_seed(
+            &prefix_view,
+            &policy_with_baseline,
+            &PreparationMetrics::default(),
+            continuation_without_fallback,
+        );
+        let emitter = PrefixDiagnosticsEmitter::new(
+            sink_terminal.clone(),
+            Some("turn-terminal-unavail".into()),
+            Some("att-terminal-unavail".into()),
+            seed_terminal,
+            1,
+            false,
+        );
+        emitter.on_transport_started();
+        emitter.disarm_if_continuation_retry_eligible(
+            &stravia_vendor_sdk::ErrorKind::ContinuationUnavailable,
+        );
+    }
+    assert_eq!(
+        sink_terminal.checkpoints.lock().unwrap().len(),
+        1,
+        "terminal ContinuationUnavailable without local fallback must still emit 1 PrefixDiagnostics on drop"
+    );
+
+    gateway.shutdown().await;
+}
+
+#[test]
+fn protocol_violation_fails_fast_without_same_target_retry_while_wire_faults_retry() {
+    use stravia_runtime_contract::protocol::ir::AiErrorKind;
+    use stravia_vendor_runtime::RuntimeError;
+    use stravia_vendor_sdk::codec::CodecError;
+
+    // 1. 确定性协议违约（宿主返回 model-error(unknown)）：SDK -> RuntimeError -> live 分类为不可重试，
+    //    保留上游诊断消息与 502 Bad Gateway 语义，不进入 RetrySame。
+    let protocol_codec_err = CodecError {
+        code: "model-error".into(),
+        message: "protocol violation: Open Responses SSE event name does not match body type"
+            .into(),
+        model_error_kind: Some("unknown".into()),
+        raw_error: None,
+    };
+    let plugin_err = protocol_codec_err.into_response_plugin_error();
+    let runtime_err = RuntimeError::from_guest(
+        plugin_err.kind,
+        plugin_err.message,
+        plugin_err.upstream_status,
+    );
+    let protocol_failure = super::classify_vendor_error(runtime_err.into());
+    assert!(protocol_failure.is_upstream());
+    assert_eq!(protocol_failure.error.code, "upstream_error");
+    assert_eq!(
+        protocol_failure.error.upstream_error_kind,
+        Some(AiErrorKind::Unknown)
+    );
+    assert_eq!(
+        super::failure_kind(&protocol_failure),
+        Some(AiErrorKind::Unknown)
+    );
+    assert!(
+        protocol_failure
+            .diagnostic
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("does not match")),
+        "protocol violation must preserve diagnostic message: {:?}",
+        protocol_failure.diagnostic.message
+    );
+    assert!(
+        !super::attempt_failure_retryable(&protocol_failure),
+        "deterministic protocol violation must not be retryable"
+    );
+
+    // 2. 瞬时传输故障（宿主返回 server-error）：保持可重试 ServerError。
+    let wire_codec_err = CodecError {
+        code: "server-error".into(),
+        message:
+            "invalid upstream_stream payload: Open Responses SSE ended without a terminal event"
+                .into(),
+        model_error_kind: None,
+        raw_error: None,
+    };
+    let wire_plugin_err = wire_codec_err.into_response_plugin_error();
+    let wire_runtime_err = RuntimeError::from_guest(
+        wire_plugin_err.kind,
+        wire_plugin_err.message,
+        wire_plugin_err.upstream_status,
+    );
+    let wire_failure = super::classify_vendor_error(wire_runtime_err.into());
+    assert_eq!(
+        wire_failure.error.upstream_error_kind,
+        Some(AiErrorKind::ServerError)
+    );
+    assert!(
+        super::attempt_failure_retryable(&wire_failure),
+        "transient EOF wire error must remain retryable"
+    );
 }

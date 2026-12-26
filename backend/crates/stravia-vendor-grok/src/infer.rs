@@ -335,7 +335,7 @@ enum RunOnceError {
 pub(crate) fn execute(
     host: &GuestHost,
     provider: &ProviderSnapshot,
-    request: AiRequest,
+    mut request: AiRequest,
 ) -> Result<OperationOutput, PluginError> {
     let model = provider
         .model
@@ -350,6 +350,14 @@ pub(crate) fn execute(
     let client_key = cursor_client_key(provider);
     let conversation = run_conversation(provider);
     let base = api_base_url(provider);
+    use stravia_protocol_contract::protocol::{ids::MidConversationSystem, ir::instructions};
+    let capability = if base == crate::DEFAULT_CURSOR_BASE_URL {
+        MidConversationSystem::Native
+    } else {
+        MidConversationSystem::UserReminder
+    };
+    instructions::apply_instruction_capability(&mut request.items, capability)
+        .map_err(|error| common::plugin_error(ErrorKind::Invalid, error))?;
 
     let resolved_model = resolve_requested_model(&request, provider.model_metadata.as_ref())?;
     let stream_request_bytes = encode_inference_stream_request(&request)?;
@@ -677,20 +685,39 @@ fn run_conversation(provider: &ProviderSnapshot) -> proto::RunConversation {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    // transport_affinity 可被独立会话复用，只在宿主确认的会话内区分分支。
-    // 父标签只产生同一命名空间下的缓存提示，不用于恢复历史。
-    let root = label("client_conversation_id")
+    let parse_or_v5 = |raw: &str| {
+        uuid::Uuid::parse_str(raw.trim())
+            .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, raw.as_bytes()))
+    };
+    let epoch = common::trajectory_epoch(provider);
+    let provider_changed = common::model_turn_provider_changed(provider);
+    // epoch == 0 严格维持原 client_conversation_id / session_affinity 派生结果（零回归）；
+    // epoch >= 1 以 execution_session_id（或 epoch）经 Uuid::new_v5 派生轮换后的 root，
+    // 绝不直出宿主裸 UUIDv4；且跨世代切换屏蔽旧 fork_source 防止生成幽灵父 UUID。
+    let base_root = label("client_conversation_id")
         .or_else(|| common::session_affinity(provider))
-        .map(|raw| {
-            uuid::Uuid::parse_str(raw.trim())
-                .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, raw.as_bytes()))
-        });
+        .map(parse_or_v5);
+    let root = if epoch == 0 {
+        base_root.or_else(|| {
+            common::execution_session_id(provider)
+                .map(|seed| uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, seed.as_bytes()))
+        })
+    } else if let Some(seed) = common::execution_session_id(provider) {
+        let namespace = base_root.unwrap_or(uuid::Uuid::NAMESPACE_OID);
+        Some(uuid::Uuid::new_v5(&namespace, seed.as_bytes()))
+    } else {
+        base_root.map(|base| uuid::Uuid::new_v5(&base, &epoch.to_be_bytes()))
+    };
     let (id, fork_source) = match (root, label("transport_affinity")) {
         (Some(root), Some(current)) => {
             let branch = |key: &str| uuid::Uuid::new_v5(&root, key.as_bytes());
-            let source = label("forked_from_thread_transport_affinity")
-                .filter(|&parent| parent != current)
-                .map(|parent| branch(parent).to_string());
+            let source = if epoch >= 1 || provider_changed {
+                None
+            } else {
+                label("forked_from_thread_transport_affinity")
+                    .filter(|&parent| parent != current)
+                    .map(|parent| branch(parent).to_string())
+            };
             (branch(current), source)
         }
         (Some(root), None) => (root, None),
@@ -964,8 +991,11 @@ fn encode_item_message(item: &AiItem) -> Result<Vec<u8>, PluginError> {
     }
     if let Some(calls) = &item.tool_calls {
         for call in calls {
-            let args: Value =
-                serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()));
+            let args: Value = if call.format.is_plain_text() {
+                serde_json::json!({ "input": call.arguments })
+            } else {
+                serde_json::from_str(&call.arguments).unwrap_or_else(|_| Value::Object(Map::new()))
+            };
             tool_calls_encoded.push(encode_tool_call(call.id.as_str(), &call.name, &args));
         }
     }
@@ -1202,6 +1232,7 @@ impl RunInferenceStream {
                     index,
                     id,
                     name: tc.tool_name.clone(),
+                    format: stravia_protocol_contract::protocol::ir::ToolArgumentsFormat::Json,
                 })?;
                 index
             };
@@ -1234,15 +1265,15 @@ impl RunInferenceStream {
                     let tool = &self.tools[idx];
                     emit(AiStreamDelta::ToolCallComplete {
                         index: tool.index,
-                        tool_call: ToolCall {
-                            id: ToolCallId::from(tool.id.clone()),
-                            name: tool.name.clone(),
-                            arguments: if tool.arguments.is_empty() {
+                        tool_call: ToolCall::json(
+                            tool.id.clone(),
+                            tool.name.clone(),
+                            if tool.arguments.is_empty() {
                                 "{}".into()
                             } else {
                                 tool.arguments.clone()
                             },
-                        },
+                        ),
                     })?;
                 }
             } else if let Some(delta) = tc.args_delta
@@ -1330,15 +1361,15 @@ impl RunInferenceStream {
                 tool.completed = true;
                 emit(AiStreamDelta::ToolCallComplete {
                     index: tool.index,
-                    tool_call: ToolCall {
-                        id: ToolCallId::from(tool.id.clone()),
-                        name: tool.name.clone(),
-                        arguments: if tool.arguments.is_empty() {
+                    tool_call: ToolCall::json(
+                        tool.id.clone(),
+                        tool.name.clone(),
+                        if tool.arguments.is_empty() {
                             "{}".into()
                         } else {
                             tool.arguments.clone()
                         },
-                    },
+                    ),
                 })?;
             }
         }
@@ -1606,5 +1637,167 @@ fn http_status_error(endpoint: &str, status: u16, body: &[u8]) -> PluginError {
         kind,
         message,
         upstream_status: Some(status),
+    }
+}
+
+#[cfg(test)]
+mod trajectory_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn snapshot(metadata: BTreeMap<String, Value>) -> ProviderSnapshot {
+        ProviderSnapshot {
+            provider_id: "grok".into(),
+            channel: "default".into(),
+            base_url: "https://api2.cursor.sh".into(),
+            protocol: "cursor/connect/v1".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("grok-code".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: metadata,
+        }
+    }
+
+    #[test]
+    fn run_conversation_rotates_on_execution_session_id_and_falls_back_for_legacy_host() {
+        let conv = "00000000-0000-7000-8000-000000000061";
+        let conv_uuid = uuid::Uuid::parse_str(conv).unwrap();
+        let legacy = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("transport_affinity".into(), Value::String("trans-a".into())),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                Value::String("trans-parent".into()),
+            ),
+        ])));
+        // 首次 A (epoch == 0) 且同时携带 execution_session_id：字节级维持原 UUIDv5 与 fork_source。
+        let seed_epoch0 = "0195c8a0-0000-4000-8000-000000000060";
+        let first_a = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(0)),
+            (
+                "execution_session_id".into(),
+                Value::String(seed_epoch0.into()),
+            ),
+            ("transport_affinity".into(), Value::String("trans-a".into())),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                Value::String("trans-parent".into()),
+            ),
+        ])));
+        assert_eq!(first_a.id, legacy.id);
+        assert_eq!(
+            first_a.id,
+            uuid::Uuid::new_v5(&conv_uuid, b"trans-a").to_string()
+        );
+        assert_eq!(
+            first_a.fork_source,
+            Some(uuid::Uuid::new_v5(&conv_uuid, b"trans-parent").to_string())
+        );
+        assert_eq!(
+            uuid::Uuid::parse_str(&first_a.id)
+                .unwrap()
+                .get_version_num(),
+            5
+        );
+
+        // A -> B -> A 切回 (epoch == 2)：轮换 root 并保持 UUIDv5，且跨世代置 fork_source = None（防幽灵 UUID）。
+        let seed_epoch2 = "0195c8a0-0000-4000-8000-000000000062";
+        let return_a = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(2)),
+            (
+                "execution_session_id".into(),
+                Value::String(seed_epoch2.into()),
+            ),
+            (
+                "transport_affinity".into(),
+                Value::String("trans-a-epoch-2".into()),
+            ),
+            (
+                "forked_from_thread_transport_affinity".into(),
+                Value::String("trans-parent".into()),
+            ),
+        ])));
+        let expected_root2 = uuid::Uuid::new_v5(&conv_uuid, seed_epoch2.as_bytes());
+        assert_eq!(
+            return_a.id,
+            uuid::Uuid::new_v5(&expected_root2, b"trans-a-epoch-2").to_string()
+        );
+        assert_ne!(return_a.id, first_a.id);
+        assert_ne!(return_a.id, seed_epoch2);
+        assert_eq!(return_a.fork_source, None);
+        assert_eq!(
+            uuid::Uuid::parse_str(&return_a.id)
+                .unwrap()
+                .get_version_num(),
+            5
+        );
+
+        // 兜底无 transport_affinity 时：epoch == 0 维持原 conv，epoch == 2 经 Uuid::new_v5 轮换，绝不直出裸 UUIDv4。
+        let no_transport_0 = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(0)),
+            (
+                "execution_session_id".into(),
+                Value::String(seed_epoch0.into()),
+            ),
+        ])));
+        let no_transport_2 = run_conversation(&snapshot(BTreeMap::from([
+            ("client_conversation_id".into(), Value::String(conv.into())),
+            ("trajectory_epoch".into(), Value::from(2)),
+            (
+                "execution_session_id".into(),
+                Value::String(seed_epoch2.into()),
+            ),
+        ])));
+        assert_eq!(no_transport_0.id, conv);
+        assert_eq!(no_transport_2.id, expected_root2.to_string());
+        assert_ne!(no_transport_2.id, seed_epoch2);
+        assert_eq!(
+            uuid::Uuid::parse_str(&no_transport_2.id)
+                .unwrap()
+                .get_version_num(),
+            5
+        );
+    }
+}
+
+#[cfg(test)]
+mod plain_text_and_meta_tests {
+    use super::*;
+    use stravia_protocol_contract::protocol::ir::AiItemMetadata;
+
+    #[test]
+    fn grok_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+        let mut item = AiItem::function_call(ToolCall::plain_text(
+            "call_grok_1",
+            "exec",
+            "node \"\\${p}view.cjs\" --tok <!--sr:synthetic-->",
+        ));
+        let mut meta = AiItemMetadata::default();
+        meta.insert_extension("__stravia_verified_history_replay", serde_json::json!(true))
+            .unwrap();
+        meta.insert_extension(
+            "__stravia_thinking_source",
+            serde_json::json!({"protocol": "open_responses"}),
+        )
+        .unwrap();
+        meta.insert_extension(
+            "__open_responses_item_fields",
+            serde_json::json!({"note": "private"}),
+        )
+        .unwrap();
+        item.meta = Some(Box::new(meta));
+
+        let bytes = encode_item_message(&item).expect("encode grok item");
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("view.cjs"), "PlainText input preserved");
+        assert!(
+            !lossy.contains("__stravia_") && !lossy.contains("__open_responses_"),
+            "I3-NoPrivateMetaLeak violated in Grok protobuf egress"
+        );
     }
 }

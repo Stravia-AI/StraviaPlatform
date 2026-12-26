@@ -187,6 +187,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: false,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
@@ -386,8 +387,7 @@ fn infer(
 ) -> Result<OperationOutput, PluginError> {
     request.model = required_model(provider)?.to_owned();
     // `max_tokens` 是 Anthropic Messages 的必填线上字段。先归一化参数，区分客户端
-    // 显式给出的上限与发现数据/编码器回退补出的上限：前者沿用既有抬高规则，
-    // 后者不得被思考预算突破型号上限。
+    // 显式给出的上限与自动补出的上限；只有前者可为思考留出更多空间，且不得突破型号上限。
     request.normalize_parameters();
     let auto_output_limit = request.generation.max_tokens.is_none();
     let allow_default_effort = !matches!(
@@ -410,7 +410,27 @@ fn infer(
         .summary
         .as_ref()
         .map(thinking::summary_display);
-    let mut encoded = common::encode_inference_request(&protocol, request)?;
+    use stravia_protocol_contract::protocol::ids::MidConversationSystem;
+    let mut caps = capabilities::ModelCapabilities::from_snapshot(provider);
+    if !matches!(
+        provider.base_url.trim_end_matches('/'),
+        DEFAULT_BASE_URL | "https://api.anthropic.com/v1"
+    ) {
+        caps.mid_conversation_system = Some(false);
+    }
+    let capability = if caps.mid_conversation_system == Some(false) {
+        MidConversationSystem::UserReminder
+    } else if thinking::ModelProfile::new(&request.model, &caps)
+        .is_some_and(|profile| profile.mid_conversation_system())
+    {
+        MidConversationSystem::NativeWithClearAt
+    } else {
+        MidConversationSystem::Native
+    };
+    let mut encoded = stravia_vendor_sdk::codec::encode_with_instruction_capability(
+        &protocol, &request, capability,
+    )
+    .map_err(|err| err.into_request_plugin_error())?;
     // 通用 Anthropic 编码器不输出 `thinking.display`（部分兼容上游不认该字段）；
     // 本插件的上游是 Anthropic 本身，将统一的摘要意图映射为官方展示控制。
     if let Some(display) = display
@@ -426,7 +446,10 @@ fn infer(
         thinking.insert("display".into(), Value::String(display.to_owned()));
     }
     let client_version = client_version(provider);
-    let parent_session_id = parent_session_id(provider);
+    let provider_changed = common::model_turn_provider_changed(provider);
+    // 跨轨迹切换（provider_changed 或 trajectory_epoch >= 1）后旧轨迹的 parent_transport_affinity
+    // 与已轮换的 transport_affinity 不再同源，必须屏蔽旧父会话 ID 避免跨轨迹粘连。
+    let parent_session_id = effective_parent_session_id(provider);
     let installation_id = provider
         .operation_metadata
         .get("client_installation_id")
@@ -443,7 +466,6 @@ fn infer(
         device_id: Some(&device_id),
         parent_session_id: parent_session_id.as_deref(),
     };
-    let caps = capabilities::ModelCapabilities::from_snapshot(provider);
     if !explicit_off {
         thinking::preserve_implicit_summary_intent(&mut encoded.body, &caps, display);
     }
@@ -452,6 +474,7 @@ fn infer(
         &caps,
         thinking::NormalizeOptions {
             auto_output_limit,
+            hard_output_limit: provider.hard_output_limit(),
             allow_default_effort,
             explicit_off,
         },
@@ -459,9 +482,9 @@ fn infer(
     .map_err(invalid)?;
     let session_id = fallback_session_id(provider);
     let scope = diagnostics_scope(provider, &session_id);
-    let fork_parent_scope = fork_parent_session_id(provider)
-        .filter(|parent_sid| *parent_sid != session_id)
-        .map(|parent_sid| (diagnostics_scope(provider, &parent_sid), parent_sid));
+    // 跨厂商或跨账号切换（含 A -> B -> A 切回）时按“带历史首次启动”重置执行轨迹，
+    // 不继承旧会话或父检查点的诊断/请求链锚点（cc_prev_req / previous_message_id）。
+    let fork_parent_scope = effective_fork_parent_scope(provider, &session_id);
     let cell = stravia_vendor_sdk::state::open(
         stravia_vendor_sdk::state::Scope::Conversation,
         "claude-session-v1",
@@ -473,7 +496,8 @@ fn infer(
         .operation_metadata
         .get("transport_affinity")
         .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty());
+        .is_some_and(|value| !value.is_empty())
+        || common::execution_session_id(provider).is_some();
     let continuation_replay = provider
         .operation_metadata
         .get("continuation_replay")
@@ -506,10 +530,7 @@ fn infer(
             allow_threads,
         )
         .map_err(invalid)?;
-    if continuation_replay {
-        plan.context.previous_message_id = None;
-        plan.context.previous_request_id = None;
-    }
+    apply_plan_resets(&mut plan, continuation_replay, provider_changed);
     let position = |key: &str| -> Result<Option<usize>, PluginError> {
         provider
             .operation_metadata
@@ -773,12 +794,46 @@ fn hash_hex(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// 统一处理续接重放与跨连接切换后的会话计划重置，供 `infer()` 与单元测试共用。
+fn apply_plan_resets(plan: &mut session::Plan, continuation_replay: bool, provider_changed: bool) {
+    if continuation_replay || provider_changed {
+        plan.context.previous_message_id = None;
+        plan.context.previous_request_id = None;
+        if provider_changed && matches!(plan.mode, session::ThreadMode::Continue { .. }) {
+            plan.mode = session::ThreadMode::Create;
+        }
+    }
+}
+
+fn effective_parent_session_id(provider: &ProviderSnapshot) -> Option<String> {
+    if common::model_turn_provider_changed(provider) || common::trajectory_epoch(provider) >= 1 {
+        return None;
+    }
+    parent_session_id(provider)
+}
+
+fn effective_fork_parent_scope(
+    provider: &ProviderSnapshot,
+    session_id: &str,
+) -> Option<(String, String)> {
+    if common::model_turn_provider_changed(provider) || common::trajectory_epoch(provider) >= 1 {
+        return None;
+    }
+    fork_parent_session_id(provider)
+        .filter(|parent_sid| parent_sid != session_id)
+        .map(|parent_sid| (diagnostics_scope(provider, &parent_sid), parent_sid))
+}
+
 fn fallback_session_id(provider: &ProviderSnapshot) -> String {
+    // 优先消费宿主 transport_affinity 并经 native_session_id 映射：
+    // 宿主保证 epoch == 0 不变、epoch >= 1 自动混入世代轮换，同时与 parent_session_id / fork_parent_session_id 同源一致；
+    // 仅当 transport_affinity 缺省时回退 execution_session_id 并同样喂入 native_session_id。
     let Some(affinity) = provider
         .operation_metadata
         .get("transport_affinity")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
+        .or_else(|| common::execution_session_id(provider))
     else {
         return uuid::Uuid::new_v4().to_string();
     };
@@ -1140,6 +1195,282 @@ mod tests {
         assert_ne!(
             native_session_id(&format!("{prefix}a")),
             native_session_id(&format!("{prefix}b"))
+        );
+    }
+
+    #[test]
+    fn provider_switch_and_execution_session_id_reset_diagnostics_and_thread_state() {
+        let mut provider = ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL.into(),
+            base_url: "https://api.anthropic.com".into(),
+            protocol: "anthropic-messages".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "affinity-epoch-0".into());
+        // 兼容旧宿主：无 execution_session_id 时按 transport_affinity 派生。
+        let legacy_session = fallback_session_id(&provider);
+        assert_eq!(legacy_session, native_session_id("affinity-epoch-0"));
+
+        // 首次 A（epoch 0）：即使宿主同时注入 execution_session_id，也优先消费 transport_affinity
+        // 经 native_session_id 映射，与原实现及父/分支会话 ID 100% 字节级一致。
+        let epoch0_seed = "0195c8a0-0000-4000-8000-000000000020";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 0.into());
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), epoch0_seed.into());
+        let first_session = fallback_session_id(&provider);
+        assert_eq!(first_session, legacy_session);
+        assert_eq!(first_session, native_session_id("affinity-epoch-0"));
+        assert_ne!(first_session, epoch0_seed);
+        let first_scope = diagnostics_scope(&provider, &first_session);
+        let turn1_body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let mut store = SessionStore::from_bytes(None).unwrap();
+        let plan1 = store
+            .plan(
+                &first_scope,
+                first_session.clone(),
+                None,
+                &turn1_body,
+                1_000,
+                true,
+            )
+            .unwrap();
+        store
+            .commit(
+                &plan1,
+                &[serde_json::json!({"role": "assistant", "content": "hi"})],
+                "msg_epoch0",
+                Some("req_epoch0"),
+                1_500,
+            )
+            .unwrap();
+
+        // A -> B -> A 切回（epoch 2）：宿主轮换 transport_affinity / execution_session_id 并标记 model_turn_provider_changed=true。
+        let epoch2_seed = "0195c8a0-0000-4000-8000-000000000022";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 2.into());
+        provider.operation_metadata.insert(
+            "transport_affinity".into(),
+            "rotated-epoch-2-affinity".into(),
+        );
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), epoch2_seed.into());
+        provider
+            .operation_metadata
+            .insert("model_turn_provider_changed".into(), true.into());
+        let return_session = fallback_session_id(&provider);
+        assert_eq!(
+            return_session,
+            native_session_id("rotated-epoch-2-affinity")
+        );
+        assert_ne!(return_session, epoch2_seed);
+        assert_ne!(return_session, first_session);
+        let return_scope = diagnostics_scope(&provider, &return_session);
+        assert_ne!(return_scope, first_scope);
+
+        let turn2_body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "back to A"}
+            ]
+        });
+        let mut return_plan = store
+            .plan(
+                &return_scope,
+                return_session,
+                effective_fork_parent_scope(&provider, &first_session)
+                    .as_ref()
+                    .map(|(p_scope, p_sid)| (p_scope.as_str(), p_sid.as_str())),
+                &turn2_body,
+                2_000,
+                true,
+            )
+            .unwrap();
+        apply_plan_resets(
+            &mut return_plan,
+            false,
+            common::model_turn_provider_changed(&provider),
+        );
+        assert_eq!(return_plan.mode, session::ThreadMode::Create);
+        assert!(return_plan.context.previous_request_id.is_none());
+        assert!(return_plan.context.previous_message_id.is_none());
+
+        // 即使旧宿主未轮换 transport_affinity、仅注入 model_turn_provider_changed=true，
+        // 生产函数 apply_plan_resets 也必须清空 last_request_id / previous_message_id 并重置为 Create。
+        let mut legacy_switch_plan = store
+            .plan(&first_scope, first_session, None, &turn2_body, 2_000, true)
+            .unwrap();
+        assert_eq!(
+            legacy_switch_plan.context.previous_request_id.as_deref(),
+            Some("req_epoch0")
+        );
+        assert_eq!(
+            legacy_switch_plan.context.previous_message_id.as_deref(),
+            Some("msg_epoch0")
+        );
+        assert!(matches!(
+            legacy_switch_plan.mode,
+            session::ThreadMode::Continue { .. }
+        ));
+        apply_plan_resets(
+            &mut legacy_switch_plan,
+            false,
+            common::model_turn_provider_changed(&provider),
+        );
+        assert_eq!(legacy_switch_plan.mode, session::ThreadMode::Create);
+        assert!(legacy_switch_plan.context.previous_request_id.is_none());
+        assert!(legacy_switch_plan.context.previous_message_id.is_none());
+
+        // 兜底路径：transport_affinity 缺省时回退 execution_session_id，也必须经 native_session_id 映射，绝不直出裸 UUIDv4。
+        provider.operation_metadata.remove("transport_affinity");
+        let fallback = fallback_session_id(&provider);
+        assert_eq!(fallback, native_session_id(epoch2_seed));
+        assert_ne!(fallback, epoch2_seed);
+    }
+
+    #[test]
+    fn epoch_zero_preserves_subagent_parent_and_fork_inheritance_while_epoch_switch_clears_them() {
+        let mut provider = ProviderSnapshot {
+            provider_id: "claude-a".into(),
+            channel: "oauth".into(),
+            base_url: "https://api.anthropic.com".into(),
+            protocol: "anthropic/messages/v1".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 0.into());
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "child-thread-affinity".into());
+        provider.operation_metadata.insert(
+            "parent_transport_affinity".into(),
+            "parent-thread-affinity".into(),
+        );
+        provider.operation_metadata.insert(
+            "forked_from_thread_transport_affinity".into(),
+            "fork-parent-affinity".into(),
+        );
+        provider.operation_metadata.insert(
+            "execution_session_id".into(),
+            "0195c8a0-0000-4000-8000-000000000029".into(),
+        );
+
+        let child_sid = fallback_session_id(&provider);
+        assert_eq!(child_sid, native_session_id("child-thread-affinity"));
+        assert_eq!(
+            effective_parent_session_id(&provider),
+            Some(native_session_id("parent-thread-affinity"))
+        );
+        let expected_fork_parent = native_session_id("fork-parent-affinity");
+        assert_eq!(
+            effective_fork_parent_scope(&provider, &child_sid),
+            Some((
+                diagnostics_scope(&provider, &expected_fork_parent),
+                expected_fork_parent,
+            ))
+        );
+
+        // 切入新轨迹世代（epoch >= 1，即使后续同世代未再标记 provider_changed）也屏蔽旧轨迹 parent / fork 锚点。
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 1.into());
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "child-thread-epoch-1".into());
+        let epoch1_sid = fallback_session_id(&provider);
+        assert_eq!(effective_parent_session_id(&provider), None);
+        assert_eq!(effective_fork_parent_scope(&provider, &epoch1_sid), None);
+
+        // 即使旧宿主仅发 model_turn_provider_changed=true 且 epoch==0，也屏蔽旧 parent / fork 锚点。
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), 0.into());
+        provider
+            .operation_metadata
+            .insert("model_turn_provider_changed".into(), true.into());
+        assert_eq!(effective_parent_session_id(&provider), None);
+        assert_eq!(effective_fork_parent_scope(&provider, &child_sid), None);
+    }
+
+    #[test]
+    fn context_only_model_caps_manual_thinking_max_tokens_via_hard_output_limit() {
+        let provider = ProviderSnapshot {
+            provider_id: VENDOR_ID.into(),
+            channel: CHANNEL.into(),
+            base_url: DEFAULT_BASE_URL.into(),
+            protocol: "anthropic-messages".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: Some("claude-sonnet-4-5".into()),
+            model_metadata: Some(stravia_vendor_sdk::ModelMetadata {
+                extensions: std::collections::BTreeMap::from([(
+                    "limit".into(),
+                    serde_json::json!({ "context": 8_192 }),
+                )]),
+                ..Default::default()
+            }),
+            client_headers: vec![],
+            operation_metadata: Default::default(),
+        };
+        assert_eq!(provider.model_output_limit(), None);
+        assert_eq!(provider.hard_output_limit(), Some(8_192));
+
+        let mut body = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 4_096,
+            "thinking": { "type": "enabled", "budget_tokens": 16_384 },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let caps = capabilities::ModelCapabilities {
+            thinking: Some(true),
+            adaptive: Some(false),
+            enabled: Some(true),
+            ..Default::default()
+        };
+        let prepared = request::prepare(
+            body.take(),
+            &caps,
+            thinking::NormalizeOptions {
+                auto_output_limit: false,
+                hard_output_limit: provider.hard_output_limit(),
+                allow_default_effort: false,
+                explicit_off: false,
+            },
+        )
+        .expect("prepare");
+        assert!(
+            prepared["max_tokens"].as_u64().unwrap() <= 8_192,
+            "manual thinking must not exceed context_window: {prepared}"
+        );
+        assert_eq!(prepared["max_tokens"], 8_192);
+        assert!(
+            prepared["thinking"]["budget_tokens"].as_u64().unwrap()
+                < prepared["max_tokens"].as_u64().unwrap()
         );
     }
 }

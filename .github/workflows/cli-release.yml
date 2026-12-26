@@ -1,0 +1,220 @@
+name: CLI release
+
+on:
+  push:
+    tags:
+      - "cli-v*"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cli-release
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.100.1"
+  BUN_VERSION: "1.4.5"
+  TASK_VERSION: "3.55.0"
+  PATCH_CRATE_VERSION: "0.1.13"
+  SCCACHE_VERSION: "0.10.0"
+  CARGO_XWIN_VERSION: "0.23.1"
+  APPLE_CODESIGN_VERSION: "0.29.0"
+  XWIN_VERSION: "16"
+  # Fallback cap for local disk sccache archives when no remote sccache backend is configured.
+  SCCACHE_CACHE_SIZE: "5G"
+  # Match ci.yml so rustc `--color=always` produces identical sccache keys across CI & release.
+  CARGO_TERM_COLOR: always
+  GITHUB_RELEASE_REPOSITORY: ${{ vars.RELEASE_GITHUB_REPOSITORY || 'Stravia-AI/StraviaPlatform' }}
+  GITHUB_RELEASE_SERVER_URL: https://github.com
+  GITHUB_RELEASE_API_URL: https://api.github.com
+
+jobs:
+  prepare:
+    if: github.server_url != 'https://github.com'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Require tag on main
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD origin/main
+
+      - name: Match tag to CLI package
+        id: validate
+        run: |
+          PYTHONPATH=.github/scripts python3 - <<'PY'
+          import os, tomllib
+          from pathlib import Path
+          from generate_updater_manifest import SEMVER
+          version = tomllib.loads(Path("backend/apps/stravia-cli/Cargo.toml").read_text())["package"]["version"]
+          if not SEMVER.fullmatch(version) or os.environ["GITHUB_REF_NAME"] != "cli-v" + version:
+              raise SystemExit("Expected cli-v" + version)
+          # A prerelease is always below its stable core version.
+          if tuple(map(int, version.partition("-")[0].split("."))) <= (0, 8, 4):
+              raise SystemExit("CLI version must be greater than 0.8.4")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("version=" + version, file=output)
+          PY
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suffix: linux-x86_64-gnu, target: x86_64-unknown-linux-gnu, image: x64 }
+          - { suffix: linux-aarch64-gnu, target: aarch64-unknown-linux-gnu, image: x64 }
+          - { suffix: windows-x86_64, target: x86_64-pc-windows-msvc, image: x64 }
+          - { suffix: windows-aarch64, target: aarch64-pc-windows-msvc, image: x64 }
+          - { suffix: darwin-x86_64, target: x86_64-apple-darwin, image: macos-cross, cmake: macos-x86_64.cmake }
+          - { suffix: darwin-aarch64, target: aarch64-apple-darwin, image: macos-cross, cmake: macos-aarch64.cmake }
+    container:
+      image: git.stravia.cn/stravia/stravia-ci:${{ matrix.image }}
+      credentials:
+        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
+        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Bootstrap target toolchain
+        env:
+          NEED_BUN: "0"
+          NEED_LINUX_ARM64: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && '1' || '0' }}
+          NEED_XWIN: ${{ startsWith(matrix.suffix, 'windows-') && '1' || '0' }}
+          NEED_MACOS_CROSS: ${{ startsWith(matrix.suffix, 'darwin-') && '1' || '0' }}
+          RUST_TARGETS: "${{ matrix.target }}"
+          MACOS_SDK_URL: ${{ vars.MACOS_SDK_URL || 'https://github.com/joseluisq/macosx-sdks/releases/download/15.5/MacOSX15.5.sdk.tar.xz' }}
+          MACOS_SDK_SHA256: ${{ vars.MACOS_SDK_SHA256 || 'c15cf0f3f17d714d1aa5a642da8e118db53d79429eb015771ba816aa7c6c1cbd' }}
+        run: bash .github/scripts/bootstrap_toolchain.sh
+      - name: Prepare patched crates
+        run: task prepare:crates
+
+      - name: Build and package CLI
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CMAKE_FILE: ${{ matrix.cmake }}
+        run: |
+          set -euo pipefail
+          if [[ "${TARGET_TRIPLE}" == "aarch64-pc-windows-msvc" ]]; then
+            shim_dir="$(mktemp -d)"
+            trap 'rm -rf "${shim_dir}"' EXIT
+            export STRAVIA_REAL_CLANG="$(command -v clang)"
+            cp .github/scripts/xwin_clang_wrapper.sh "${shim_dir}/clang"
+            chmod +x "${shim_dir}/clang"
+            export PATH="${shim_dir}:${PATH}"
+          fi
+
+          if [[ "$TARGET_TRIPLE" == *-windows-msvc ]]; then
+            # 独立 CLI 不经 NSIS 安装，不能依赖用户已安装 Visual C++ Redistributable。
+            RUSTFLAGS="-C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C target-feature=+crt-static" \
+              cargo xwin build --locked -p stravia-cli --release --target "${TARGET_TRIPLE}"
+            imports="$(llvm-readobj --coff-imports "target/${TARGET_TRIPLE}/release/stravia.exe")"
+            if grep -Eiq 'Name: (vcruntime|msvcp)[0-9]' <<<"${imports}"; then
+              echo "Unexpected Visual C++ runtime dependency in ${TARGET_TRIPLE} CLI" >&2
+              exit 1
+            fi
+          else
+            if [[ "$TARGET_TRIPLE" == aarch64-unknown-linux-gnu ]]; then
+              export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+              export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+              export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+              export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+            elif [[ "$TARGET_TRIPLE" == *-apple-darwin ]]; then
+              export CMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/.github/cmake/$CMAKE_FILE"
+            fi
+            cargo build --locked -p stravia-cli --release --target "$TARGET_TRIPLE"
+          fi
+          python3 .github/scripts/package_cli.py pack --target "$TARGET_TRIPLE" --version "$VERSION"
+          if [[ "$TARGET_TRIPLE" == x86_64-unknown-linux-gnu ]]; then
+            python3 .github/scripts/package_cli.py smoke --target "$TARGET_TRIPLE" --version "$VERSION"
+          fi
+
+      - name: Upload CLI asset
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cli-${{ matrix.suffix }}
+          path: target/cli-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Download CLI linux-x86_64-gnu
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-linux-x86_64-gnu
+          path: release-assets
+
+      - name: Download CLI linux-aarch64-gnu
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-linux-aarch64-gnu
+          path: release-assets
+
+      - name: Download CLI windows-x86_64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-windows-x86_64
+          path: release-assets
+
+      - name: Download CLI windows-aarch64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-windows-aarch64
+          path: release-assets
+
+      - name: Download CLI darwin-x86_64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-darwin-x86_64
+          path: release-assets
+
+      - name: Download CLI darwin-aarch64
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cli-darwin-aarch64
+          path: release-assets
+
+      - name: Check all six CLI archives before checksumming
+        run: python3 .github/scripts/package_cli.py check --version "${{ needs.prepare.outputs.version }}" --output-dir release-assets
+
+      - name: Prepare CLI notes
+        run: echo "Stravia CLI ${{ needs.prepare.outputs.version }} (Linux, macOS, Windows · x86_64, ARM64)" > component-notes.txt
+
+      - name: Wait for CI workflow to succeed on commit SHA
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 .github/scripts/wait_for_ci.py \
+            --api-url "${GITHUB_API_URL}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --commit-sha "${GITHUB_SHA}" \
+            --workflow-file "ci.yml" \
+            --timeout-seconds 7200
+
+      - name: Publish component from draft
+        env:
+          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
+          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: bash .github/scripts/publish_component.sh

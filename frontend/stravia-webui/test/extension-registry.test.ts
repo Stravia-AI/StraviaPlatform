@@ -36,6 +36,16 @@ describe('WebUiExtensionRegistry', () => {
     )
   })
 
+  test('desktop startup can resolve a gate before capabilities are available', () => {
+    const registry = new WebUiExtensionRegistry()
+    registry.register({ id: 'other' })
+    expect(registry.desktopFirstRunGate).toBeUndefined()
+    registry.register({ id: 'desktop', desktopFirstRunGate: dummyComponent })
+    expect(registry.desktopFirstRunGate).toBe(dummyComponent)
+    registry.unregister('desktop')
+    expect(registry.desktopFirstRunGate).toBeUndefined()
+  })
+
   test('CE build entry registers zero modules', () => {
     const registry = ensureBuildExtensionsRegistered()
     expect(registry.listModuleIds()).toEqual([])

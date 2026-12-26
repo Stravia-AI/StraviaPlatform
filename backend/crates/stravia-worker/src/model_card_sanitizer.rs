@@ -53,12 +53,39 @@ pub fn sanitize_model_card_markdown(raw: &str) -> SanitizedModelCard {
         let segment = lines.join("\n");
         lines.clear();
         let segment_no_html = strip_raw_html_tags(&segment, stripped_html_tags);
-        for line in segment_no_html.split('\n') {
-            if let Some(sanitized_ref) = sanitize_reference_definition(line) {
-                out.push(sanitized_ref);
+        let mut lines = segment_no_html.split('\n').peekable();
+        while let Some(line) = lines.next() {
+            let Some(target) = reference_target(line) else {
+                out.push(sanitize_markdown_inline(line, blocked_external_images));
                 continue;
+            };
+            // 标签与次行目标必须一起保留或一起移除，避免下游将地址当作普通正文。
+            let continuation = if target.is_empty() {
+                lines.next_if(|next| is_reference_continuation(next))
+            } else {
+                None
+            };
+            let destination = continuation.map(str::trim_start).unwrap_or(target);
+            let (raw_url, rest) = destination.split_at(
+                destination
+                    .find(char::is_whitespace)
+                    .unwrap_or(destination.len()),
+            );
+            if is_safe_markdown_link_url(raw_url.trim_matches(['<', '>'])) {
+                if continuation.is_some() {
+                    out.push(line.to_owned());
+                }
+                // 原样保留前缀和目标（含尖括号），只解析余文，避免将查询串中的图片语法
+                // 改写成含空格的占位文本，导致下游提前结束地址脱敏。
+                let source = continuation.unwrap_or(line);
+                out.push(sanitize_markdown_inline_from(
+                    source,
+                    source.len() - rest.len(),
+                    blocked_external_images,
+                ));
+            } else {
+                out.push(String::new());
             }
-            out.push(sanitize_markdown_inline(line, blocked_external_images));
         }
     };
 
@@ -229,8 +256,33 @@ fn strip_raw_html_tags(input: &str, stripped_count: &mut usize) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
+    let mut angle_target = None;
 
     while i < bytes.len() {
+        // 在通用 HTML 剥离前定位引用的尖括号目标；不豁免标签、标题中的 HTML。
+        if (i == 0 || bytes[i - 1] == b'\n')
+            && let Some(offset) = reference_angle_offset(&input[i..])
+        {
+            angle_target = Some(i + offset);
+        }
+        if angle_target == Some(i) {
+            let token = input[i..].split_whitespace().next().unwrap();
+            if let Some(url) = token.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+                && !url.contains(['<', '>'])
+            {
+                // 与 HTML 标签形状冲突的目标只保留地址，不重新引入裸标签。
+                let name = url.trim_start_matches('/');
+                let suffix =
+                    name.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '-');
+                if suffix.is_empty() || suffix.starts_with(['/', '=', '!']) {
+                    out.push_str(url);
+                } else {
+                    out.push_str(token);
+                }
+                i += token.len();
+                continue;
+            }
+        }
         if bytes[i] == b'`' {
             if let Some(span_end) = find_inline_code_span_end(input, i) {
                 out.push_str(&input[i..span_end]);
@@ -276,33 +328,80 @@ fn find_tag_close(s: &str) -> Option<usize> {
     None
 }
 
-fn sanitize_reference_definition(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('[') {
+fn reference_target(line: &str) -> Option<&str> {
+    let (label, target) = line.trim_start().strip_prefix('[')?.split_once("]:")?;
+    if label.is_empty() || label.contains(['[', ']']) {
         return None;
     }
-    let close_bracket = trimmed.find("]:")?;
-    let label = &trimmed[1..close_bracket];
-    if label.is_empty() || label.contains('[') || label.contains(']') {
-        return None;
+    Some(target.trim_start())
+}
+
+fn reference_angle_offset(input: &str) -> Option<usize> {
+    let mut lines = input.split('\n');
+    let line = lines.next()?;
+    let target = reference_target(line)?;
+    if target.is_empty() {
+        let next = lines.next()?;
+        let value = next.trim_start();
+        return value
+            .starts_with('<')
+            .then_some(line.len() + 1 + next.len() - value.len());
     }
-    let target = trimmed[close_bracket + 2..].trim();
-    let url = target
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .trim_matches(|c| c == '<' || c == '>');
-    if is_safe_markdown_link_url(url) {
-        Some(line.to_owned())
-    } else {
-        Some(String::new())
+    target.starts_with('<').then_some(line.len() - target.len())
+}
+
+fn is_reference_continuation(line: &str) -> bool {
+    let line = line.trim();
+    // 不跨段、另一个定义或行内代码。围栏由外层分段，绝不跨越。
+    if line.is_empty() || line.starts_with(['[', '`', '"', '\'']) || line.starts_with("![") {
+        return false;
     }
+    let (url, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    // ATX 标题以及 Note: "why?" 一类无地址的正文仍走行内清洗。
+    if url.bytes().all(|b| b == b'#')
+        || url
+            .strip_suffix(':')
+            .is_some_and(|word| word.chars().all(char::is_alphabetic))
+    {
+        return false;
+    }
+    // 开头的括号也可能属于文件名；转义的括号不参与配对。
+    if url.starts_with('(') {
+        let mut depth = 0usize;
+        let mut chars = url.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '(' => depth += 1,
+                ')' if depth == 0 => return false,
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return false;
+        }
+    }
+    // 地址在首个空白处已结束。可选标题可另起一行或跨行，不能以本行是否
+    // 闭合来决定是否保留地址的标签。后续行仍逐行清洗，不预读或吞掉正文。
+    rest.is_empty() || rest.trim_start().starts_with(['"', '\'', '('])
 }
 
 fn sanitize_markdown_inline(line: &str, blocked_external_images: &mut usize) -> String {
+    sanitize_markdown_inline_from(line, 0, blocked_external_images)
+}
+
+fn sanitize_markdown_inline_from(
+    line: &str,
+    start: usize,
+    blocked_external_images: &mut usize,
+) -> String {
     let mut out = String::with_capacity(line.len());
+    out.push_str(&line[..start]);
     let bytes = line.as_bytes();
-    let mut i = 0usize;
+    let mut i = start;
 
     while i < bytes.len() {
         if bytes[i] == b'`' {
@@ -463,7 +562,7 @@ fn decode_html_entities(input: &str) -> String {
                     }
                     continue;
                 }
-            } else if let Some(semi) = rest.find(';') {
+            } else if let Some(semi) = rest.bytes().take(8).position(|b| b == b';') {
                 let name = &rest[..semi];
                 let decoded = match name.to_ascii_lowercase().as_str() {
                     "colon" => Some(':'),
@@ -527,6 +626,117 @@ pub fn is_safe_markdown_link_url(raw_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_continuations_keep_the_label_and_apply_the_same_url_policy() {
+        for gap in [" ", "\n  ", " \t\r\n\t"] {
+            for (left, right) in [("", ""), ("<", "> \"title\"")] {
+                let input = format!("[下载]:{gap}{left}weights.gguf?token=PRIVATE{right}");
+                assert_eq!(
+                    sanitize_model_card_markdown(&input).markdown,
+                    input.replace("\r\n", "\n")
+                );
+                for target in [
+                    "javascript:alert(1)",
+                    "weights.gguf&#63;token=PRIVATE",
+                    "//blocked.invalid/x",
+                ] {
+                    let input = format!("[x]:{gap}{left}{target}{right}\nNote: why?");
+                    assert_eq!(sanitize_model_card_markdown(&input).markdown, "Note: why?");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn continuation_destination_is_independent_of_title_line_breaks() {
+        for target in [
+            "(fp16)weights.gguf?token=PRIVATE",
+            r"(a\(b)模型.gguf?token=PRIVATE",
+            "weights.gguf?token=PRIVATE",
+        ] {
+            for title in [
+                "",
+                " \"first\nsecond\"",
+                " 'first\nsecond'",
+                " (first\nsecond)",
+                "\n  \"next line\"",
+                "\n  (first\nsecond)",
+            ] {
+                let input = format!("[download]:\n  {target}{title}\nNote: why?");
+                assert_eq!(sanitize_model_card_markdown(&input).markdown, input);
+            }
+        }
+        let unsafe_target = "[bad]:\n  javascript:alert(1) \"first\nsecond\"\nNote: why?";
+        let result = sanitize_model_card_markdown(unsafe_target);
+        assert!(!result.markdown.contains("javascript:"));
+        assert!(result.markdown.ends_with("Note: why?"));
+    }
+
+    #[test]
+    fn reference_query_is_not_inline_markdown() {
+        let url = "https://repo.invalid/file?preview=![p](thumb)&token=PRIVATE";
+        for gap in [" ", "\n  "] {
+            for target in [url.to_owned(), format!("<{url}>")] {
+                let prefix = format!("[下载]:{gap}{target}");
+                let result = sanitize_model_card_markdown(&prefix);
+                assert_eq!(result.markdown, prefix);
+                assert_eq!(result.blocked_external_images, 0);
+                let result = sanitize_model_card_markdown(&format!("{prefix} \"![cover](thumb)\""));
+                assert_eq!(
+                    result.markdown,
+                    format!("{prefix} \"[External image blocked: cover]\"")
+                );
+                assert_eq!(result.blocked_external_images, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn reference_titles_and_trailing_prose_share_inline_safety_and_image_counts() {
+        for prefix in [
+            "[empty]:\nSee",
+            "[same]: weights.gguf",
+            "[download]:\n  weights.gguf?token=PRIVATE",
+        ] {
+            for suffix in ["\" for details.", " first\nsecond\""] {
+                let input = format!(
+                    "{prefix} \"[bad](javascript:alert(1)) ![pixel](https://repo.invalid/p){suffix}"
+                );
+                let result = sanitize_model_card_markdown(&input);
+                assert_eq!(
+                    result.markdown,
+                    format!("{prefix} \"bad [External image blocked: pixel]{suffix}")
+                );
+                assert_eq!(result.blocked_external_images, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_reference_cannot_consume_a_new_block_or_bypass_inline_sanitizing() {
+        for body in [
+            "\nNext paragraph",
+            "# Heading",
+            "\"title\"",
+            "Note: why?",
+            "Note: \"why?\"",
+            "Reminder: (more details)",
+            "(ordinary multiword paragraph)",
+            "```md\nNote: why?\n```",
+            "[next]: file.txt",
+            "ordinary multiword paragraph",
+        ] {
+            let input = format!("[empty]:\n{body}");
+            assert_eq!(sanitize_model_card_markdown(&input).markdown, body.trim());
+        }
+        let input = "[empty]:\n[bad](javascript:alert(1))\n[x]:\n<img src=x onerror=alert(1)>\n[end]: <br>\n[img]:\n![pixel](https://example.invalid/pixel)";
+        let result = sanitize_model_card_markdown(input);
+        assert_eq!(result.blocked_external_images, 1);
+        assert!(result.markdown.contains("[External image blocked: pixel]"));
+        assert!(result.markdown.contains("bad"));
+        assert!(!result.markdown.contains("alert") && !result.markdown.contains('<'));
+    }
 
     #[test]
     fn strips_scripts_iframes_raw_html_and_event_handlers() {

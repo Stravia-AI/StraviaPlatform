@@ -32,8 +32,12 @@ function toOpencodeModel(model) {
   if (typeof defaultLevel === 'string' && defaultLevel && defaultLevel !== 'off') {
     entry.options = { reasoningEffort: defaultLevel };
   }
-  if (typeof model.contextWindow === 'number' && Number.isFinite(model.contextWindow) && model.contextWindow > 0) {
-    entry.limit = { context: model.contextWindow, output: 0 };
+  // OpenCode requires both context and output when limit is present.
+  if (Number.isInteger(model.contextWindow) && model.contextWindow > 0) {
+    entry.limit = {
+      context: model.contextWindow,
+      output: resolveDefaultMaxOutputTokens(model.maxOutputTokens, model.contextWindow),
+    };
   }
   return entry;
 }

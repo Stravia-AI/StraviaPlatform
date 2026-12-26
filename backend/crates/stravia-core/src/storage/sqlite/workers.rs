@@ -374,6 +374,28 @@ macro_rules! download_job_columns {
     };
 }
 
+async fn ensure_download_slot(
+    conn: &mut sqlx::SqliteConnection<'_>,
+    worker_id: &str,
+    engine_id: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    if let Some((id, status)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, status FROM worker_model_download_jobs \
+         WHERE worker_id = ? AND engine_id = ? AND worker_model_id = ? \
+           AND status IN ('queued', 'running', 'paused')",
+    )
+    .bind(worker_id)
+    .bind(engine_id)
+    .bind(model)
+    .fetch_optional(conn)
+    .await?
+    {
+        return Err(crate::storage::active_download_conflict(model, id, status).into());
+    }
+    Ok(())
+}
+
 async fn collect_sqlite_worker_blockers(
     conn: &mut sqlx::SqliteConnection<'_>,
     worker_id: &str,
@@ -530,10 +552,62 @@ impl WorkerStore for SqliteStorage {
         rows.into_iter().map(WorkerRow::try_into_record).collect()
     }
 
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>> {
+        if current_id == target_id {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin_write().await?;
+        let now = now_ms();
+        let credential = sqlx::query(
+            "SELECT 1 FROM worker_credentials WHERE worker_id = ? AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > ?) LIMIT 1",
+        )
+        .bind(target_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if credential.is_none() {
+            return Ok(None);
+        }
+        let Some(target) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'active', updated_at = ? \
+             WHERE id = ? AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining', 'disabled') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(current) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'disabled', updated_at = ? \
+             WHERE id = ? AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(current_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let pair = (current.try_into_record()?, target.try_into_record()?);
+        tx.commit().await?;
+        Ok(Some(pair))
+    }
+
     async fn update_worker(
         &self,
         worker_id: &str,
-        input: UpdateWorker,
+        mut input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>> {
         if let Some(name) = input.name.as_deref() {
             normalize_non_empty(name, "worker name")?;
@@ -554,6 +628,7 @@ impl WorkerStore for SqliteStorage {
             return Ok(None);
         };
         let mut current = current.try_into_record()?;
+        input.apply_policy(&mut current.node_policy);
         if let Some(name) = input.name {
             current.name = normalize_non_empty(&name, "worker name")?;
         }
@@ -565,9 +640,6 @@ impl WorkerStore for SqliteStorage {
         }
         if let Some(admin_state) = input.admin_state {
             current.admin_state = admin_state;
-        }
-        if let Some(node_policy) = input.node_policy {
-            current.node_policy = node_policy;
         }
         if let Some(cost_config_json) = input.cost_config_json {
             current.cost_config_json = cost_config_json;
@@ -599,6 +671,33 @@ impl WorkerStore for SqliteStorage {
         .await?;
         tx.commit().await?;
         Ok(Some(updated.try_into_record()?))
+    }
+
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut tx = self.pool.begin_write().await?;
+        // 引用完整键名，命名空间内的点号不构成 JSON 路径分隔符。
+        let updated = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET node_policy = json_set(node_policy, \
+                '$.extension_policies.' || json_quote(?1), json(?2)), updated_at = ?3 \
+             WHERE id = ?4 RETURNING ",
+            worker_columns!()
+        ))
+        .bind(namespace)
+        .bind(Json(policy))
+        .bind(now_ms())
+        .bind(worker_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(WorkerRow::try_into_record)
+        .transpose()?;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn update_worker_snapshots(
@@ -705,6 +804,11 @@ impl WorkerStore for SqliteStorage {
                 created_at: now,
             },
         })
+    }
+
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT t.worker_id, t.token_hash FROM worker_enrollment_tokens t JOIN workers w ON w.id = t.worker_id")
+            .fetch_all(&self.pool).await?)
     }
 
     async fn list_enrollment_tokens(
@@ -1762,29 +1866,7 @@ impl WorkerStore for SqliteStorage {
                 .await?;
         anyhow::ensure!(worker_exists.is_some(), "worker not found: {worker_id}");
 
-        if let Some((existing_id, existing_status)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, status FROM worker_model_download_jobs \
-             WHERE worker_id = ? AND engine_id = ? AND worker_model_id = ? \
-               AND status IN ('queued', 'running', 'paused') \
-             LIMIT 1",
-        )
-        .bind(&worker_id)
-        .bind(&engine_id)
-        .bind(&worker_model_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            return Err(ResourceInUseError::new(
-                "download job already active for model",
-                vec![ResourceBlocker {
-                    kind: "model_download_job".to_owned(),
-                    id: existing_id,
-                    label: worker_model_id,
-                    detail: Some(existing_status),
-                }],
-            )
-            .into());
-        }
+        ensure_download_slot(&mut tx, &worker_id, &engine_id, &worker_model_id).await?;
 
         let id = new_uuid_v7();
         sqlx::query(
@@ -1970,6 +2052,11 @@ impl WorkerStore for SqliteStorage {
             return Ok(None);
         };
         let current = row.try_into_record()?;
+        if transition.expected_statuses == [WorkerDownloadJobStatus::Failed]
+            && current.status != WorkerDownloadJobStatus::Failed
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(
             transition.expected_statuses.contains(&current.status),
             "unexpected download job status {}; expected one of {:?}",
@@ -1977,6 +2064,15 @@ impl WorkerStore for SqliteStorage {
             transition.expected_statuses
         );
         TransitionDownloadJob::validate_transition(current.status, transition.next_status)?;
+        if current.status == WorkerDownloadJobStatus::Failed {
+            ensure_download_slot(
+                &mut tx,
+                &current.worker_id,
+                &current.engine_id,
+                &current.worker_model_id,
+            )
+            .await?;
+        }
 
         let next_stage = transition.stage.unwrap_or(current.stage);
         let next_downloaded = downloaded_patch.unwrap_or(current.downloaded_bytes as i64);

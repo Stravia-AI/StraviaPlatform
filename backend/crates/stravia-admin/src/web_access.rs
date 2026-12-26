@@ -1,10 +1,41 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use stravia_web_access::WebProviderKindDescriptor;
 
 use super::*;
 use stravia_core::storage::traits::{ProviderTestResult, WebProviderStore};
+
+#[derive(Debug, thiserror::Error)]
+#[error("Web provider write outcome unknown")]
+pub struct WebWriteUnknown;
+
+#[derive(Debug, thiserror::Error)]
+pub enum WebProviderError {
+    #[error("WEB_PROVIDER_UNAVAILABLE")]
+    Unavailable,
+    #[error("WEB_PROVIDER_DELETE_FORBIDDEN")]
+    DeleteForbidden,
+    #[error("Web Provider not found")]
+    NotFound,
+    #[error("Web Provider storage is unavailable")]
+    Storage,
+}
+fn write_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<stravia_core::storage::traits::WebProviderConflict>()
+        || error.is::<crate::OperationCommitted>()
+    {
+        return error;
+    }
+    if error
+        .downcast_ref::<sqlx::Error>()
+        .and_then(sqlx::Error::as_database_error)
+        .is_some_and(|db| db.is_unique_violation())
+    {
+        return stravia_core::storage::traits::WebProviderConflict::Name.into();
+    }
+    error.context(WebWriteUnknown)
+}
 
 impl AdminService {
     /// 返回当前构建中通过 `GatewayBuilder::web_provider_factory` 注册的全部 Web Provider 类型描述。
@@ -29,7 +60,7 @@ impl AdminService {
         self.web_provider_store()?
             .get(id)
             .await?
-            .context("Web Provider not found")
+            .context(WebProviderError::NotFound)
     }
 
     pub async fn get_web_provider_view(&self, id: &str) -> anyhow::Result<WebProviderView> {
@@ -50,7 +81,7 @@ impl AdminService {
                 let unavailable_reason = if available {
                     None
                 } else {
-                    Some(factory.unavailable_reason().1)
+                    Some("Web provider is unavailable.".into())
                 };
                 let config = factory.public_config_view(provider.config_json.as_deref());
                 (
@@ -65,10 +96,7 @@ impl AdminService {
                 (
                     false,
                     false,
-                    Some(format!(
-                        "Web Provider kind '{}' is not registered in this build",
-                        provider.kind
-                    )),
+                    Some("Web provider kind is not registered in this build.".into()),
                     None,
                     true,
                     None,
@@ -107,23 +135,7 @@ impl AdminService {
             .with_context(|| format!("unsupported Web Provider kind: {}", input.kind))?;
         let descriptor = factory.descriptor();
         input.api_key = normalize_optional_text(input.api_key);
-        if descriptor.singleton
-            && self
-                .web_provider_store()?
-                .list()
-                .await?
-                .iter()
-                .any(|provider| provider.kind == input.kind)
-        {
-            return Err(coded_error(
-                "WEB_PROVIDER_SINGLETON_CONFLICT",
-                &format!("Web Provider of kind '{}' already exists", input.kind),
-                serde_json::json!({ "kind": input.kind }),
-            ));
-        }
         let config_supplied = input.config.is_some();
-        self.ensure_web_provider_name_unique(None, &input.name)
-            .await?;
         if input.config.is_none() {
             input.config = factory.default_config();
         }
@@ -149,8 +161,14 @@ impl AdminService {
             );
         }
         input.proxy_mode = selection.as_str().to_owned();
-        let provider = self.web_provider_store()?.create(input).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        let provider = self
+            .web_provider_store()?
+            .create_with_policy(input, descriptor.singleton)
+            .await
+            .map_err(write_error)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(provider)
     }
 
@@ -172,8 +190,7 @@ impl AdminService {
             "Web Provider name",
         )?;
         input.api_key = input.api_key.map(normalize_optional_text);
-        self.ensure_web_provider_name_unique(Some(id), &name)
-            .await?;
+
         let api_key = match input.api_key.as_ref() {
             Some(value) => value.as_deref(),
             None => current.api_key.as_deref(),
@@ -212,8 +229,14 @@ impl AdminService {
         }
         input.name = Some(name);
         input.config = config_supplied.then_some(merged_config);
-        let provider = self.web_provider_store()?.update(id, input).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        let provider = self
+            .web_provider_store()?
+            .update(id, input)
+            .await
+            .map_err(write_error)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(provider)
     }
 
@@ -222,17 +245,15 @@ impl AdminService {
         if let Some(factory) = self.gw.web_provider_registry().get(&provider.kind)
             && !factory.descriptor().allow_delete
         {
-            return Err(coded_error(
-                "WEB_PROVIDER_DELETE_FORBIDDEN",
-                &format!(
-                    "Remove '{}' from the Search or Fetch list instead of deleting it",
-                    provider.name
-                ),
-                serde_json::json!({ "id": id, "kind": provider.kind }),
-            ));
+            return Err(WebProviderError::DeleteForbidden.into());
         }
-        self.web_provider_store()?.delete(id).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        self.web_provider_store()?
+            .delete(id)
+            .await
+            .map_err(write_error)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(())
     }
 
@@ -240,8 +261,9 @@ impl AdminService {
         let provider = self.get_web_provider(id).await?;
         let tested_at = Utc::now().to_rfc3339();
         let started = std::time::Instant::now();
+        let store = self.web_provider_store()?;
         let outcome = self.gw.web_access().test_provider(provider).await;
-        self.web_provider_store()?
+        store
             .record_test_result(
                 id,
                 ProviderTestResult {
@@ -249,7 +271,8 @@ impl AdminService {
                     tested_at,
                 },
             )
-            .await?;
+            .await
+            .context(WebWriteUnknown)?;
         let latency_ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(()) => Ok(TestResult {
@@ -258,11 +281,11 @@ impl AdminService {
                 model: None,
                 error: None,
             }),
-            Err(error) => Ok(TestResult {
+            Err(_) => Ok(TestResult {
                 success: false,
                 latency_ms,
                 model: None,
-                error: Some(error.to_string()),
+                error: Some("Web provider connectivity test failed.".into()),
             }),
         }
     }
@@ -293,6 +316,10 @@ impl AdminService {
         let store = self.web_provider_store()?;
         let current = store.load_settings().await?;
         let providers = store.list().await?;
+        let providers: HashMap<_, _> = providers
+            .iter()
+            .map(|provider| (provider.id.as_str(), provider))
+            .collect();
         self.validate_selected_providers(
             &providers,
             &settings.search_provider_ids,
@@ -307,23 +334,31 @@ impl AdminService {
             false,
         )
         .await?;
-        store.save_settings(&settings).await?;
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        store
+            .save_settings(&settings)
+            .await
+            .context(WebWriteUnknown)?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(settings)
     }
 
     async fn validate_selected_providers(
         &self,
-        providers: &[WebProvider],
+        providers: &HashMap<&str, &WebProvider>,
         next_ids: &[String],
         current_ids: &[String],
         search: bool,
     ) -> anyhow::Result<()> {
+        if next_ids.is_empty() {
+            return Ok(());
+        }
         let registry = self.gw.web_provider_registry();
+        let current_ids: HashSet<_> = current_ids.iter().collect();
         for id in next_ids {
             let provider = providers
-                .iter()
-                .find(|provider| provider.id == *id)
+                .get(id.as_str())
                 .with_context(|| format!("Web Provider not found: {id}"))?;
             let factory = registry
                 .get(&provider.kind)
@@ -337,12 +372,7 @@ impl AdminService {
                 );
             }
             if !current_ids.contains(id) && !factory.is_available().await {
-                let (code, reason) = factory.unavailable_reason();
-                return Err(coded_error(
-                    code,
-                    &reason,
-                    serde_json::json!({ "id": provider.id, "kind": provider.kind }),
-                ));
+                return Err(WebProviderError::Unavailable.into());
             }
         }
         Ok(())
@@ -352,26 +382,7 @@ impl AdminService {
         self.gw
             .storage
             .web_providers()
-            .context("Web Provider storage is unavailable")
-    }
-
-    async fn ensure_web_provider_name_unique(
-        &self,
-        exclude_id: Option<&str>,
-        name: &str,
-    ) -> anyhow::Result<()> {
-        if self
-            .web_provider_store()?
-            .exists_by_name(name, exclude_id)
-            .await?
-        {
-            return Err(coded_error(
-                "WEB_PROVIDER_NAME_CONFLICT",
-                &format!("Web Provider name already exists: {name}"),
-                serde_json::json!({ "name": name }),
-            ));
-        }
-        Ok(())
+            .context(WebProviderError::Storage)
     }
 }
 

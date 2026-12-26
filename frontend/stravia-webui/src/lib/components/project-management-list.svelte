@@ -4,7 +4,7 @@ import type { Snippet } from 'svelte'
 import ProjectIdentity from '#lib/components/project-identity.svelte'
 import { createQuery } from '@tanstack/svelte-query'
 import { renderSnippet } from '@tanstack/svelte-table'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeAccountError } from '#lib/backend-error.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { currencyQueryOptions } from '#lib/admin-client.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -162,7 +162,7 @@ const columns = column.columns([
 {#if currency.error}
   <RequestFailure
     title={m.currency_not_loaded()}
-    message={localizeBackendErrorMessage(currency.error)}
+    message={localizeAccountError(currency.error)}
     retry={() => currency.refetch()}
     retrying={currency.isFetching} />
 {/if}

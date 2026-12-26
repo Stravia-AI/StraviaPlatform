@@ -1070,6 +1070,20 @@ impl AudioSpeechService {
             return Err(err);
         }
 
+        if let Err(error) = self.gateway.instance_window.admit_http().await {
+            ingress_observer.reject_pending(RejectedOutcome {
+                stage: "admission".into(),
+                code: error.code().into(),
+                status_code: error.status(),
+                failure: None,
+            });
+            return Err(if error.status() == 429 {
+                AudioSpeechError::rate_limited(error.code(), error.to_string())
+            } else {
+                AudioSpeechError::service_unavailable(error.code(), error.to_string())
+            });
+        }
+
         // 5. Admit lightweight single-shot RunObserver (no GenerationChain / InferenceRun).
         let run_observer = ingress_observer.admit(
             RunStart {
@@ -1308,7 +1322,7 @@ impl AudioSpeechService {
                         };
                         attempt.confirm_confirmed_usage(confirmed);
                         attempt.finish("completed", Some(200), None, None, None);
-                        record_worker_success(&mut policy, &selected);
+                        record_worker_success(&mut policy, &selected).await;
                         turn_obs.finish("completed");
                         return Ok(SpeechArtifactResult {
                             artifact_id,
@@ -1622,7 +1636,7 @@ impl AudioSpeechService {
                             };
                             attempt.confirm_confirmed_usage(confirmed);
                             attempt.finish("completed", Some(200), None, first_byte_ms, None);
-                            record_worker_success(&mut policy, &selected);
+                            record_worker_success(&mut policy, &selected).await;
                             turn_obs.finish("completed");
                             if let Some(mut fin) = run_finalizer.take() {
                                 fin.finish("completed", true, None);
@@ -2443,7 +2457,7 @@ async fn drive_committed_tts_stream(
     };
     attempt.confirm_confirmed_usage(confirmed);
     attempt.finish("completed", Some(200), None, first_chunk_ms, None);
-    record_worker_success(&mut policy, &selected);
+    record_worker_success(&mut policy, &selected).await;
     turn_obs.finish("completed");
     if let Some(mut fin) = run_finalizer.take() {
         fin.finish("completed", true, None);
@@ -2508,11 +2522,12 @@ async fn wait_retry_delay(
     }
 }
 
-fn record_worker_success(policy: &mut RouteAttemptPolicy, selected: &SelectedTarget) {
+async fn record_worker_success(policy: &mut RouteAttemptPolicy, selected: &SelectedTarget) {
     let target_key = selected_target_key(selected);
     policy
         .state()
-        .record_success(policy.context(), &target_key, policy.current_epoch());
+        .record_success(policy.context(), &target_key, policy.current_epoch())
+        .await;
     policy.accept_current();
 }
 

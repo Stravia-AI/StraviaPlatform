@@ -4,8 +4,15 @@ import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 import { createSettingWrite } from './setting-write.js'
 
-import { admin, currencyQueryKey, currencyQueryOptions } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { validRate } from '#lib/account-response.js'
+import {
+  admin,
+  currencyQueryKey,
+  currencyQueryOptions,
+  pendingProviderWrites,
+  verifyProviderSnapshot,
+  accountNeedsVerification,
+} from '#lib/admin-client.js'
 import { formatAmountNumber } from '#lib/money.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -24,10 +31,22 @@ const currency = $derived(currencyQuery.data ?? null)
 let editorOpen = $state(false)
 let symbolDraft = $state('')
 let rateDraft = $state('')
-let saving = $state(false)
+const writing = pendingProviderWrites(queryClient, 'currency-writing')
+const verifying = pendingProviderWrites(queryClient, 'currency')
+const saving = $derived(writing.has('custom'))
+const blocked = $derived(verifying.has('custom'))
+const verify = () =>
+  verifyProviderSnapshot(queryClient, 'currency', 'custom', [
+    ['api-keys'],
+    ['user-spend'],
+    ['stats-overview'],
+    ['stats-series'],
+    ['stats-providers'],
+    ['stats-models'],
+    ['stats-api-keys'],
+  ])
 let error = $state('')
 let confirmOpen = $state(false)
-const ratePattern = /^(?:0|[1-9]\d*)(?:\.\d+)?$/
 
 const symbolIssue = $derived.by(() => {
   const length = symbolDraft.trim().length
@@ -35,7 +54,7 @@ const symbolIssue = $derived.by(() => {
 })
 const rateIssue = $derived.by(() => {
   const value = rateDraft.trim()
-  return !ratePattern.test(value) || Number(value) <= 0 ? m.currency_rate_invalid() : ''
+  return !validRate(value) ? m.currency_rate_invalid() : ''
 })
 const canSave = $derived(!symbolIssue && !rateIssue)
 
@@ -47,7 +66,7 @@ function openEditor(): void {
 }
 
 function requestSave(): void {
-  if (saving || !canSave) return
+  if (saving || blocked || !canSave) return
   if (!currency) {
     confirmOpen = true
     return
@@ -56,38 +75,35 @@ function requestSave(): void {
 }
 
 async function save(): Promise<void> {
-  if (saving || !canSave) return
-  saving = true
+  if (saving || blocked || !canSave) return
+  writing.add('custom')
   error = ''
   try {
     await saveCurrency({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() })
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['api-keys'] }),
-      queryClient.invalidateQueries({ queryKey: ['user-spend'] }),
-      queryClient.invalidateQueries({ queryKey: ['stats-overview'] }),
-      queryClient.invalidateQueries({ queryKey: ['stats-series'] }),
-      queryClient.invalidateQueries({ queryKey: ['stats-providers'] }),
-      queryClient.invalidateQueries({ queryKey: ['stats-models'] }),
-      queryClient.invalidateQueries({ queryKey: ['stats-api-keys'] }),
-    ])
-    confirmOpen = false
-    editorOpen = false
-    toast.success(m.currency_saved())
   } catch (cause) {
-    error = localizeBackendErrorMessage(cause)
+    error = m.account_request_failed()
+    if (accountNeedsVerification(cause)) void verify()
+    return
   } finally {
-    saving = false
+    confirmOpen = false
+    writing.delete('custom')
   }
+  if ((await verify()) === 'stale') {
+    if (editorOpen) error = m.account_request_failed()
+    return
+  }
+  editorOpen = false
+  toast.success(m.currency_saved())
 }
 </script>
 
 <SettingsSection id="currency" title={m.currency_custom_currency()}>
-  {#if currencyQuery.error}
+  {#if currencyQuery.error || blocked}
     <div class="p-4">
       <RequestFailure
         title={m.currency_not_loaded()}
-        message={localizeBackendErrorMessage(currencyQuery.error)}
-        retry={() => void currencyQuery.refetch()}
+        message={m.account_request_failed()}
+        retry={() => void verify()}
         retrying={currencyQuery.isFetching} />
     </div>
   {:else if currencyQuery.isPending}
@@ -108,12 +124,17 @@ async function save(): Promise<void> {
   title={currency ? m.currency_edit() : m.currency_set()}
   draft={() => ({ symbol: symbolDraft, rate: rateDraft })}
   submitLabel={m.currency_save()}
-  submitDisabled={!canSave}
+  submitDisabled={!canSave || blocked}
   {saving}
   {error}
   footerNote={currency ? m.currency_rate_change_help() : undefined}
   onsubmit={requestSave}
   onclose={() => (error = '')}>
+  {#if blocked}<RequestFailure
+      title={m.currency_not_loaded()}
+      message={m.account_request_failed()}
+      retry={() => void verify()}
+      retrying={currencyQuery.isFetching} />{/if}
   <Field.Field data-invalid={symbolIssue ? true : undefined}>
     <Field.FieldLabel for="currency-symbol">{m.currency_symbol()}</Field.FieldLabel>
     <Input
@@ -124,7 +145,7 @@ async function save(): Promise<void> {
         ? 'currency-symbol-help currency-symbol-error'
         : 'currency-symbol-help'}
       maxlength={8}
-      disabled={saving}
+      disabled={saving || blocked}
       placeholder="¥"
       autocomplete="off" />
     <Field.FieldDescription id="currency-symbol-help">{m.currency_symbol_help()}</Field.FieldDescription>
@@ -140,7 +161,7 @@ async function save(): Promise<void> {
       aria-invalid={!!rateIssue}
       aria-describedby={rateIssue && rateDraft ? 'currency-rate-help currency-rate-error' : 'currency-rate-help'}
       inputmode="decimal"
-      disabled={saving}
+      disabled={saving || blocked}
       class="font-technical"
       placeholder="7.2"
       autocomplete="off" />

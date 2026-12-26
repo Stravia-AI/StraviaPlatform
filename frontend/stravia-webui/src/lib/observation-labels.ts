@@ -125,3 +125,23 @@ export function observationContextStatusLabel(kind: string, payload: unknown): s
   }
   return ''
 }
+
+/**
+ * 卡片输出区在无可见正文时的空态文案：
+ * 未交付输出保持原提示；已交付但无可见文本时，按去重后的工具调用数与思考块数给出简洁摘要。
+ */
+export function observationEmptyOutputLabel(interaction: {
+  client_output_delivered: boolean
+  tool_call_count?: number
+  thinking_count?: number
+}): string {
+  if (!interaction.client_output_delivered) return m.observation_no_visible_output()
+  const toolCalls = Math.max(0, Math.trunc(interaction.tool_call_count ?? 0))
+  const thinking = Math.max(0, Math.trunc(interaction.thinking_count ?? 0))
+  if (toolCalls > 0 && thinking > 0) {
+    return m.observation_output_delivered_tool_calls_and_thinking({ toolCalls, thinking })
+  }
+  if (toolCalls > 0) return m.observation_output_delivered_tool_calls({ count: toolCalls })
+  if (thinking > 0) return m.observation_output_delivered_thinking({ count: thinking })
+  return m.observation_output_delivered_no_text()
+}

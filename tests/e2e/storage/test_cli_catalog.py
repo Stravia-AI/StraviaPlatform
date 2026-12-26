@@ -58,7 +58,7 @@ def test_cli_extension_refresh_scope_and_admission(usage_env, stravia_binary):
         return {tool["name"] for tool in body["tools"]}
 
     publish()
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 4})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 4})
     with catalog_host(env, stravia_binary, "--test-cli-catalog", str(catalog)):
         assert "extension.count" not in names()
         publish(entry)
@@ -170,9 +170,9 @@ def test_agent_handoff_rechecks_route_without_new_usage(usage_env, stravia_binar
         assert original["output"] == "ok" and original["path"].startswith("stravia://turns/")
         assert call(tools(host, "default"), cli, path=task)[1]["is_error"]
         _wait_for("one Agent charge", lambda: admin(host, "GET", "user-quota/spend")["spend"]["spent"] == "0.03")
-        admin(host, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(host, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=task) == (200, result)
-        admin(host, "PUT", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
+        admin(host, "PATCH", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
         assert call(url, cli, path=task)[0] == 403
         assert admin(host, "GET", f"projects/{project}")["spend"]["spent"] == "0.03"
         assert sum(host["attempts"].values()) == 1

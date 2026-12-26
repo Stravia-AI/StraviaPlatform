@@ -19,6 +19,29 @@ use stravia_runtime_contract::protocol::ir::ContentBlock;
 use stravia_runtime_contract::protocol::ir::DocumentSource;
 use stravia_runtime_contract::protocol::ir::MediaSource;
 
+/// 编码器消费原有条目；只暂存需要降级的正文，避免克隆整段历史。
+/// 返回前导指令数；保留原角色供出口区分普通用户消息和降级指令。
+fn project_inline_text(
+    items: &mut [stravia_runtime_contract::protocol::ir::AiItem],
+    native_system: bool,
+) -> anyhow::Result<usize> {
+    use stravia_runtime_contract::protocol::ir::{Role, instructions::project_instructions};
+
+    let (leading, projected) = project_instructions(items);
+    let count = leading.len();
+    let mut replacements = Vec::new();
+    for (index, projected) in projected.enumerate() {
+        let item = projected.map_err(anyhow::Error::msg)?;
+        if item.role != item.source.role && !(native_system && item.source.role == Role::System) {
+            replacements.push((count + index, item.content.into_owned()));
+        }
+    }
+    for (index, content) in replacements {
+        items[index].content = content;
+    }
+    Ok(count)
+}
+
 pub(crate) fn document_media_source(source: DocumentSource) -> Option<MediaSource> {
     match source {
         DocumentSource::Base64Pdf { data } => Some(MediaSource::Base64 {

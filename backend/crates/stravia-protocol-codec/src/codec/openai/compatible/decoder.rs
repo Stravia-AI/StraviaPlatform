@@ -273,23 +273,39 @@ fn decode_message(msg: OpenAIMessage) -> Result<AiItem> {
 
     let tool_calls = msg.tool_calls.map(|tcs| {
         tcs.into_iter()
-            .map(|tc| ToolCall {
-                id: (tc.id).into(),
-                name: tc.function.name,
-                arguments: tc.function.arguments,
-            })
+            .map(|tc| ToolCall::json(tc.id, tc.function.name, tc.function.arguments))
             .collect()
     });
 
-    // Put any per-message extra fields + refusal into meta.
+    // Put only untrusted external per-message extra fields into Zone 3 meta;
+    // drop reserved graph fields and all `__`-prefixed internal/protocol keys.
     let mut meta_obj = serde_json::Map::new();
     for (k, v) in msg.extra {
-        if k != stravia_runtime_contract::protocol::ir::TOOL_RESULT_CONTENT_KIND_META {
+        if !k.starts_with("__")
+            && !stravia_runtime_contract::protocol::ir::AiItemMetadata::is_reserved_graph_field(&k)
+        {
             meta_obj.insert(k, v);
         }
     }
-    if let Some(ref r) = msg.refusal {
-        meta_obj.insert("refusal".to_string(), Value::String(r.clone()));
+    if let Some(refusal) = msg.refusal
+        && !refusal.is_empty()
+    {
+        content = match content {
+            MessageContent::Text(text) if text.is_empty() => {
+                MessageContent::Blocks(vec![ContentBlock::Refusal { refusal }])
+            }
+            MessageContent::Text(text) => MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text,
+                    cache_control: None,
+                },
+                ContentBlock::Refusal { refusal },
+            ]),
+            MessageContent::Blocks(mut blocks) => {
+                blocks.push(ContentBlock::Refusal { refusal });
+                MessageContent::Blocks(blocks)
+            }
+        };
     }
     if role == Role::Assistant
         && let Some(reasoning) =
@@ -316,10 +332,12 @@ fn decode_message(msg: OpenAIMessage) -> Result<AiItem> {
         }
         content = MessageContent::Blocks(blocks);
     }
-    let meta = if meta_obj.is_empty() {
-        None
-    } else {
-        Some(stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(Value::Object(meta_obj)))
+    let meta = {
+        let external =
+            stravia_runtime_contract::protocol::ir::AiItemMetadata::from_external_extensions(
+                meta_obj,
+            );
+        (!external.is_empty()).then(|| Box::new(external))
     };
 
     Ok(AiItem {

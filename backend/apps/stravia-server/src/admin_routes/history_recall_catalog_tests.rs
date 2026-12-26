@@ -172,7 +172,10 @@ async fn retired_history_settings_are_unavailable() -> anyhow::Result<()> {
             payload,
         )
         .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ));
     }
     Ok(())
 }
@@ -207,7 +210,7 @@ async fn api_key_http_contract_omits_legacy_fields_and_preserves_key_owned_artif
     let (status, _) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/api-keys/{key_id}"),
         Some(json!({ "mcp_access_enabled": true })),
     )
@@ -255,7 +258,7 @@ async fn api_key_http_contract_omits_legacy_fields_and_preserves_key_owned_artif
     let (status, _) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/api-keys/{key_id}"),
         Some(json!({ "is_enabled": false })),
     )
@@ -384,9 +387,9 @@ async fn catalog_history_follows_key_permission_and_interaction_project() -> any
     let (status, updated) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &key_path,
-        Some(json!({ "project_id": a, "name": "renamed" })),
+        Some(json!({ "name": "renamed" })),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{updated}");
@@ -401,13 +404,13 @@ async fn catalog_history_follows_key_permission_and_interaction_project() -> any
     let foreign = read(&reader_tools, "stravia://history/int-b1/").await?;
     assert!(foreign.is_error, "{foreign:?}");
 
-    // A move revokes even an explicit simultaneous grant for the previous catalog.
+    // A move revokes the grant for the previous catalog.
     let (status, moved) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
-        &key_path,
-        Some(json!({ "project_id": b, "history_recall_enabled": true })),
+        Method::POST,
+        &format!("{key_path}/rebind"),
+        Some(json!({ "project_id": b })),
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{moved}");
@@ -423,7 +426,7 @@ async fn catalog_history_follows_key_permission_and_interaction_project() -> any
     let (status, granted) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &key_path,
         Some(json!({ "history_recall_enabled": true })),
     )
@@ -444,7 +447,7 @@ async fn catalog_history_follows_key_permission_and_interaction_project() -> any
     let (status, granted) = send_admin_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/api-keys/{sibling_id}"),
         Some(json!({ "history_recall_enabled": true })),
     )

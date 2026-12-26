@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy, untrack } from 'svelte'
@@ -17,6 +18,7 @@ import {
   providerConnectionCheckSuccessMessage,
   providerConnectionCheckUnsupportedMessage,
 } from '#lib/provider-connection-check.js'
+import { retainProviderInputs, savedProviderOptions } from '#lib/provider-connection-draft.js'
 import { ProviderConnectionDraft, type ProviderConnectionSubmission } from '#lib/provider-connection-draft.svelte.js'
 import type { Provider, ProviderValidationIssue, UpdateProvider } from '#lib/types.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
@@ -35,10 +37,11 @@ import SettingRow from '#lib/components/setting-row.svelte'
 
 interface Props {
   provider: Provider
-  onSaved?: (provider: Provider) => void
+  staleProviders: boolean
+  verifyProviderWrite: (id: string, saved?: Provider, partial?: boolean) => Promise<'refreshed' | 'stale'>
 }
 
-let { provider, onSaved }: Props = $props()
+let { provider, staleProviders, verifyProviderWrite }: Props = $props()
 const initialProvider = untrack(() => provider)
 const queryClient = useQueryClient()
 let testing = $state(false)
@@ -46,6 +49,7 @@ let connectionError = $state('')
 let connectionNotice = $state('')
 let testIssues = $state<ProviderValidationIssue[]>([])
 let testGeneration = 0
+let testRequest: AbortController | undefined
 
 let oauthAuthorization = $state<{
   cancel: () => Promise<void>
@@ -62,12 +66,13 @@ const vendorId = $derived(provider.vendor ?? '')
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === vendorId))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider.channel))
 const configFields = $derived(descriptor?.config_fields ?? [])
+const savedOptions = $derived(savedProviderOptions(provider, configFields))
 const configuredSecretFields = $derived(provider.configured_credential_fields ?? [])
 const oauthProvider = $derived(Boolean(channel?.auth))
 const supportsDiscovery = $derived(channel?.capabilities.includes('model_discovery') ?? false)
 const supportsConfigValidation = $derived(channel?.capabilities.includes('config_validation') ?? false)
 
-function updateProvider(submission: ProviderConnectionSubmission): Promise<Provider> {
+async function updateProvider(submission: ProviderConnectionSubmission) {
   const input: UpdateProvider = {
     name: submission.name,
     base_url: submission.baseUrl,
@@ -76,7 +81,9 @@ function updateProvider(submission: ProviderConnectionSubmission): Promise<Provi
     ...(Object.keys(submission.credentials).length > 0 ? { adapter_credentials: submission.credentials } : {}),
   }
 
-  return admin.providers.update(provider.id, input)
+  return submission.sessionId
+    ? admin.providers.updateOAuth(provider.id, input, submission.sessionId)
+    : admin.providers.update(provider.id, input)
 }
 
 const draft = new ProviderConnectionDraft({
@@ -85,12 +92,12 @@ const draft = new ProviderConnectionDraft({
     baseUrl: initialProvider.base_url,
     protocol: initialProvider.protocol,
     proxyMode: initialProvider.proxy_mode,
-    values: { ...(initialProvider.vendor_options ?? {}) },
+    values: {},
   },
 
   target: () => (descriptor && channel ? { kind: 'edit', provider, descriptor, channel } : undefined),
   api: admin.providers,
-  writer: { write: updateProvider, bind: (saved, sessionId) => admin.providers.bindOAuth(saved.id, sessionId) },
+  writer: { write: updateProvider },
   oauth: {
     cancel: () => oauthAuthorization?.cancel() ?? Promise.resolve(),
     consume: () => oauthAuthorization?.consume(),
@@ -100,21 +107,19 @@ const draft = new ProviderConnectionDraft({
     onSaved: async (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
-      onSaved?.(saved)
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['providers'] }),
-        queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
-      ])
+      if ((await verifyProviderWrite(initialProvider.id, saved)) === 'stale')
+        throw new Error(m.provider_reload_before_write())
       toast.success(m.provider_connection_view_connection_settings_saved())
     },
-    onPartialSave: (saved) => {
+    onPartialSave: async (saved) => {
       baseline.reset()
       invalidateConnectionCheck()
-      onSaved?.(saved)
-      void Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['providers'] }),
-        queryClient.invalidateQueries({ queryKey: ['provider-models', provider.id] }),
-      ]).catch((error) => toast.error(localizeBackendErrorMessage(error)))
+      await verifyProviderWrite(initialProvider.id, saved, true)
+    },
+    onWriteUncertain: async (outcome) => {
+      invalidateConnectionCheck()
+      await verifyProviderWrite(initialProvider.id)
+      toast.error(outcome === 'committed' ? m.providers_write_committed() : m.providers_write_unknown())
     },
   },
 })
@@ -133,35 +138,76 @@ const configurationIssues = $derived(providerConnectionCheckConfigurationIssues(
 
 const submitMessage = $derived(
   draft.partialSaveError !== undefined
-    ? m.provider_config_saved_auth_bind_failed({ error: localizeBackendErrorMessage(draft.partialSaveError) })
-    : draft.submitError !== undefined
-      ? localizeBackendErrorMessage(draft.submitError)
-      : '',
+    ? m.provider_config_saved_auth_bind_failed()
+    : draft.locked
+      ? m.provider_reload_before_write()
+      : draft.submitError !== undefined
+        ? localizeBackendErrorMessage(draft.submitError)
+        : '',
 )
 
 const formError = $derived([connectionError, submitMessage, previewIssueError].filter(Boolean).join(' '))
 const baseline = new DraftBaseline(() => draft.fields)
 const busy = $derived(draft.submitting)
+const stale = $derived.by(() => {
+  const descriptors = projectSnapshotStale(queryClient, ['provider-descriptors'], providerDescriptorsQuery)
+  const connections = staleProviders
+  return descriptors || connections
+})
+const readOnly = $derived(busy || draft.locked || staleProviders)
 const dirty = $derived(baseline.dirty)
 const guard = new DraftGuard({ dirty: () => dirty || (draft.oauthReady && !draft.partialSaveError), busy: () => busy })
+
+// 仅在这条连接从待核实变为已核实时替换字段；查询观察者可能晚于缓存收到新值。
+// 不能重挂载授权组件或调用 resetConnection，否则会取消仍在等待中的 OAuth。
+let awaitingVerification = false
+$effect.pre(() => {
+  if (staleProviders) {
+    awaitingVerification = true
+    return
+  }
+  if (!awaitingVerification || busy) return
+  const verified = queryClient.getQueryData<Provider[]>(['providers'])?.find((item) => item.id === provider.id)
+  if (!verified || verified !== provider) return
+  awaitingVerification = false
+  untrack(() => {
+    invalidateConnectionCheck()
+    draft.applyVerifiedProvider(verified)
+    baseline.reset()
+  })
+})
 
 onDestroy(() => {
   invalidateConnectionCheck()
   draft.dispose()
 })
 
+// 在新控件读取草稿前移除失效输入；保留其他编辑，撤销依赖旧配置的授权。
+let previousFields: typeof configFields = []
+$effect.pre(() => {
+  const current = configFields
+  untrack(() => {
+    const retained = retainProviderInputs(draft.fields.values, previousFields, current)
+    previousFields = current
+    if (retained === draft.fields.values) return
+    const clean = !baseline.dirty
+    draft.fields.values = retained
+    draft.configurationChanged()
+    if (clean) baseline.reset()
+  })
+})
+
 $effect(() => {
   if (!descriptor) return
   const additions: Record<string, unknown> = {}
   for (const field of descriptor.config_fields) {
-    if (!field.secret && !(field.key in draft.fields.values) && field.default_json != null) {
-      additions[field.key] = field.default_json
-    } else if (!field.secret && !(field.key in draft.fields.values) && field.required && field.kind.type === 'bool') {
-      additions[field.key] = false
-    }
+    if (field.secret || Object.hasOwn(draft.fields.values, field.key)) continue
+    if (Object.hasOwn(savedOptions, field.key)) additions[field.key] = savedOptions[field.key]
+    else if (field.default_json != null) additions[field.key] = field.default_json
+    else if (field.required && field.kind.type === 'bool') additions[field.key] = false
   }
   if (Object.keys(additions).length > 0) {
-    // 补齐默认值不是用户改动：基线干净时一并更新基线。
+    // 描述符到达后补齐已保存选项与默认值，不计为用户改动。
     const clean = untrack(() => !baseline.dirty)
     draft.fields.values = { ...additions, ...draft.fields.values }
     if (clean) untrack(() => baseline.reset())
@@ -173,6 +219,7 @@ $effect(() => {
  * 递增代际同时收起旧反馈，允许用户立即用新草稿重新检查。
  */
 function invalidateConnectionCheck(): void {
+  testRequest?.abort()
   testGeneration += 1
   testing = false
   testIssues = []
@@ -189,22 +236,22 @@ $effect(() => {
 
 // 取消：把连接草稿还原为已保存状态，并放弃进行中的授权；有改动时先经过离开确认。
 function revert(): void {
+  if (stale || draft.locked) return
   invalidateConnectionCheck()
-  void draft
-    .resetConnection({
-      name: provider.name,
-      baseUrl: provider.base_url,
-      protocol: provider.protocol,
-      proxyMode: provider.proxy_mode,
-      values: { ...(provider.vendor_options ?? {}) },
-    })
-    .then(() => baseline.reset())
+  draft.resetConnection({
+    name: provider.name,
+    baseUrl: provider.base_url,
+    protocol: provider.protocol,
+    proxyMode: provider.proxy_mode,
+    values: { ...savedOptions },
+  })
+  baseline.reset()
 }
 
 function save(): void {
   invalidateConnectionCheck()
   if (busy) return
-  void draft.submit()
+  if (!stale) void draft.submit()
 }
 
 function nameChanged(): void {
@@ -229,13 +276,14 @@ function oauthStateChanged(sessionId: string | undefined, ready: boolean): void 
 }
 
 async function testConnection(): Promise<void> {
-  if (testing || busy || !descriptor || !channel) return
+  if (testing || readOnly || !descriptor || !channel) return
   const input = draft.connectionCheckInput({ kind: 'edit', provider, descriptor, channel })
   invalidateConnectionCheck()
   testing = true
   const generation = testGeneration
   try {
-    const result = await admin.providers.test(provider.id, input)
+    testRequest = new AbortController()
+    const result = await admin.providers.test(provider.id, input, testRequest.signal)
     if (generation !== testGeneration) return
     if (result.status === 'passed') {
       toast.success(providerConnectionCheckSuccessMessage(result))
@@ -292,7 +340,12 @@ async function testConnection(): Promise<void> {
           class="@2xl/provider-form:grid @2xl/provider-form:grid-cols-[minmax(0,16rem)_minmax(0,1fr)] @2xl/provider-form:gap-x-6">
           <Field.Field>
             <Field.Label for="provider-name">{m.common_connection_name()}</Field.Label>
-            <Input id="provider-name" bind:value={draft.fields.name} required disabled={busy} oninput={nameChanged} />
+            <Input
+              id="provider-name"
+              bind:value={draft.fields.name}
+              required
+              disabled={readOnly}
+              oninput={nameChanged} />
           </Field.Field>
           <Field.Field data-invalid={baseUrlIssues.length > 0 || undefined}>
             <Field.Label for="provider-base-url">{m.common_base_url()}</Field.Label>
@@ -302,7 +355,7 @@ async function testConnection(): Promise<void> {
               bind:value={draft.fields.baseUrl}
               type="url"
               required={!supportsConfigValidation}
-              disabled={busy}
+              disabled={readOnly}
               aria-invalid={baseUrlIssues.length > 0 || undefined}
               oninput={() => configurationChanged()} />
             {#each baseUrlIssues as issue, index (`${issue.field}:${issue.code}:${index}`)}
@@ -320,7 +373,7 @@ async function testConnection(): Promise<void> {
               issues={configurationIssues}
               idPrefix={`provider-config-${provider.id}`}
               vendorName={descriptor.display_name}
-              disabled={busy}
+              disabled={readOnly}
               onChanged={configurationChanged} />
           {/if}
         </Field.Group>
@@ -344,7 +397,7 @@ async function testConnection(): Promise<void> {
             configuration={draft.oauthConfiguration}
             proxyMode={draft.fields.proxyMode}
             mode="reconnect"
-            disabled={busy}
+            disabled={readOnly}
             onStateChange={oauthStateChanged} />
         {/if}
       </FormSection>
@@ -360,7 +413,7 @@ async function testConnection(): Promise<void> {
             <ProxySelect
               id="provider-proxy-mode"
               value={draft.fields.proxyMode}
-              disabled={busy}
+              disabled={readOnly}
               ariaLabelledby={titleId}
               ariaDescribedby={descriptionId}
               onchange={proxyModeChanged} />
@@ -384,7 +437,7 @@ async function testConnection(): Promise<void> {
             class="me-auto"
             data-provider-connection-check
             onclick={() => void testConnection()}
-            disabled={testing || busy}
+            disabled={testing || readOnly}
             aria-busy={testing}
             aria-describedby="provider-connection-check-hint">
             {#if testing}<Spinner data-icon="inline-start" />{/if}
@@ -402,10 +455,10 @@ async function testConnection(): Promise<void> {
           type="button"
           variant="outline"
           onclick={() => guard.request(revert)}
-          disabled={busy || (!dirty && !draft.oauthSessionId)}>
+          disabled={busy || draft.locked || stale || (!dirty && !draft.oauthSessionId)}>
           {m.common_cancel()}
         </Button>
-        <Button type="submit" disabled={busy || !draft.submittable}>
+        <Button type="submit" disabled={busy || stale || !draft.submittable}>
           {#if busy}<Spinner data-icon="inline-start" />{/if}
           {m.provider_connection_view_save_connection()}
         </Button>

@@ -41,7 +41,10 @@ impl AgentTool for EchoTool {
     }
 }
 
-struct BlockOutputTool(Vec<ContentBlock>);
+struct BlockOutputTool {
+    blocks: Vec<ContentBlock>,
+    call_ids: Mutex<Vec<Option<String>>>,
+}
 
 #[async_trait]
 impl stravia_runtime_contract::hook::PlatformTool for BlockOutputTool {
@@ -60,18 +63,19 @@ impl stravia_runtime_contract::hook::PlatformTool for BlockOutputTool {
     async fn execute(
         &self,
         _arguments: Value,
-        _context: stravia_runtime_contract::hook::ToolExecutionContext,
+        context: stravia_runtime_contract::hook::ToolExecutionContext,
     ) -> Result<
         stravia_runtime_contract::hook::PlatformToolOutput,
         stravia_runtime_contract::hook::PlatformToolError,
     > {
+        self.call_ids.lock().push(context.tool_call_id);
         Ok(stravia_runtime_contract::hook::PlatformToolOutput::blocks(
-            self.0.clone(),
+            self.blocks.clone(),
         ))
     }
 }
 
-async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, PlatformToolResult) {
+async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Vec<Option<String>>) {
     let directory = tempfile::tempdir().unwrap();
     let gateway = crate::Gateway::new(crate::config::GatewayConfig {
         data_dir: directory.path().to_owned(),
@@ -79,17 +83,21 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
     })
     .await
     .unwrap();
-    let tool = Arc::new(BlockOutputTool(blocks));
+    let tool = Arc::new(BlockOutputTool {
+        blocks,
+        call_ids: Mutex::default(),
+    });
     let registry = crate::hook::PlatformToolRegistry::new(vec![tool.clone()]).unwrap();
     let ordinary = registry
         .execute(
             &gateway,
             &ToolId::new("echo"),
-            "call-1".into(),
+            "registry-call".into(),
             serde_json::json!({}),
             stravia_runtime_contract::hook::ToolExecutionContext {
                 request_id: "request".into(),
                 run_id: "run".into(),
+                tool_call_id: None,
                 interaction_id: None,
                 principal: Principal::new("owner"),
                 read_scope: stravia_runtime_contract::hook::ReadExposureScope::NONE,
@@ -101,11 +109,13 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
         )
         .await
         .result;
+    assert!(!ordinary.is_error);
     let mut tool_response = AiResponse::new("response-1", "model-1");
     tool_response.extend_tool_calls(vec![ToolCall {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -118,7 +128,8 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
         enabled_registry().await,
         model.clone(),
         vec![Arc::new(crate::agent::PlatformToolAgentAdapter::new(
-            tool, 1,
+            tool.clone(),
+            1,
         ))],
         Arc::new(crate::turn_chain::test_store().await),
     )
@@ -140,7 +151,40 @@ async fn platform_output_roundtrip(blocks: Vec<ContentBlock>) -> (AiRequest, Pla
     );
     let mut requests = model.requests();
     assert_eq!(requests.len(), 2);
-    (requests.remove(1), ordinary)
+    let ids = std::mem::take(&mut *tool.call_ids.lock());
+    (requests.remove(1), ids)
+}
+
+#[tokio::test]
+async fn registry_and_agent_forward_their_own_tool_call_ids() {
+    let (_, ids) =
+        platform_output_roundtrip(vec![ContentBlock::Unknown { raw: Value::Null }]).await;
+    assert_eq!(ids, [Some("registry-call".into()), Some("call-1".into())]);
+}
+
+#[tokio::test]
+async fn standalone_tool_never_takes_a_call_id_from_arguments() {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = crate::Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let tool = Arc::new(BlockOutputTool {
+        blocks: Vec::new(),
+        call_ids: Mutex::default(),
+    });
+    gateway
+        .dispatch_public_platform_tool(
+            tool.clone(),
+            serde_json::json!({"tool_call_id": "spoofed"}),
+            &crate::public_tools::ToolContext::new("owner".into()),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*tool.call_ids.lock(), [None]);
 }
 
 fn agent_tool_payload(request: &AiRequest) -> (&Value, Option<bool>) {
@@ -418,6 +462,106 @@ async fn enabled_registry() -> AgentDefinitionRegistry {
 }
 
 #[tokio::test]
+async fn web_fetch_project_follows_agent_stream_outside_the_calling_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = Arc::new(crate::public_tools::read::tests::FetchProjects::default());
+    let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .public_read_fetch_policy_hook(policy.clone())
+    .build()
+    .await
+    .unwrap();
+    let ctx = crate::public_tools::read::tests::web_read_context(&gateway).await;
+    let key = ctx.principal.api_key_id().unwrap().to_owned();
+    let mut request = AiResponse::new("request", "model-1");
+    request.extend_tool_calls(vec![ToolCall {
+        id: "read".into(),
+        name: "echo".into(),
+        arguments: r#"{"path":"https://example.org/page"}"#.into(),
+        format: Default::default(),
+    }]);
+    request.stop_reason = Some("tool_calls".into());
+    let mut end = AiResponse::new("answer", "model-1");
+    end.push_output_text(r#"{"answer":"done"}"#);
+    let runner = AgentRunner::new(
+        enabled_registry().await,
+        Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
+            request.clone(),
+            end.clone(),
+            request,
+            end,
+        ])),
+        vec![Arc::new(crate::agent::PlatformToolAgentAdapter::with_id(
+            Arc::new(crate::public_tools::read::ReadTool::internal(&gateway)),
+            EchoTool.id(),
+        ))],
+        Arc::new(crate::turn_chain::test_store().await),
+    )
+    .unwrap();
+    let root = crate::public_tools::ToolContext::new(key.clone()).tool_root();
+    let stream = crate::rpm::scope_root_request(root, async {
+        runner.run(AgentInput {
+            principal: ctx.principal,
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+    })
+    .await;
+    let events = stream.collect::<Vec<_>>().await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed(_))),
+        "{events:?}"
+    );
+    assert_eq!(*policy.keys.lock(), [(key.clone(), "default".to_owned())]);
+
+    // 直接嵌入公开 Agent 时没有外层根，必须由公开工具入口绑定实际项目。
+    let project = gateway
+        .admin()
+        .create_project(crate::db::models::CreateProject {
+            name: "Agent project".into(),
+            allow_all_models: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    gateway
+        .admin()
+        .update_api_key(
+            &key,
+            crate::db::models::UpdateApiKey {
+                project_id: Some(project.id.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let tool = crate::agent::AgentCallPublicTool::new(
+        AgentDefinitionId::new("research"),
+        "research",
+        "Research".into(),
+        runner,
+        gateway.clone(),
+    );
+    let context =
+        crate::public_tools::ToolContext::new(key.clone()).with_project_id(project.id.clone());
+    let output = crate::public_tools::PublicTool::call(
+        &tool,
+        serde_json::json!({"prompt":"question", "artifacts":[]}),
+        &context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.structured_content["output"]["answer"], "done");
+    assert_eq!(policy.keys.lock().last(), Some(&(key, project.id)));
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
 async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundles()
 -> anyhow::Result<()> {
     use crate::interaction_observation::{
@@ -536,6 +680,7 @@ async fn deferred_concurrent_agents_export_tool_wire_in_their_parent_debug_bundl
                     "marker": format!("{owner}-{index}"),
                 })
                 .to_string(),
+                format: Default::default(),
             }
         }));
         tool_response.stop_reason = Some("tool_calls".into());
@@ -671,6 +816,59 @@ fn request_session_fingerprint(request: &AiRequest) -> String {
 }
 
 #[tokio::test]
+async fn runner_uses_registered_output_without_truncation() {
+    struct Limits;
+    #[async_trait]
+    impl AgentDefinitionConfigResolver for Limits {
+        async fn model_limits(
+            &self,
+            _: &str,
+            _: bool,
+        ) -> Result<(Option<u32>, Option<u64>), AgentRunError> {
+            Ok((Some(96_000), Some(200_000)))
+        }
+        async fn resolve(
+            &self,
+            _: &Principal,
+            _: &AgentDefinitionId,
+        ) -> Result<Option<stravia_runtime_contract::agent::AgentDefinitionConfig>, AgentRunError>
+        {
+            Ok(None)
+        }
+    }
+    let mut response = AiResponse::new("response-1", "model-1");
+    response.push_output_text(r#"{"answer":"done"}"#);
+    let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
+        response,
+    ]));
+    let runner = AgentRunner::new(
+        enabled_registry().await,
+        model.clone(),
+        vec![Arc::new(EchoTool)],
+        Arc::new(crate::turn_chain::test_store().await),
+    )
+    .unwrap()
+    .with_definition_config_resolver(Arc::new(Limits));
+    let events = runner
+        .run(AgentInput {
+            principal: Principal::new("owner"),
+            definition_id: AgentDefinitionId::new("research"),
+            parent_turn_id: None,
+            prompt: "question".into(),
+            artifacts: Vec::new(),
+            cancellation: CancellationToken::new(),
+        })
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        matches!(events.last(), Some(AgentEvent::Completed(_))),
+        "{:?}",
+        events.last()
+    );
+    assert_eq!(model.requests()[0].generation.max_tokens, Some(96_000));
+}
+
+#[tokio::test]
 async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
     let mut tool_response = AiResponse::new("response-1", "model-1");
     tool_response.push_output_text("private scratch");
@@ -678,6 +876,7 @@ async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -737,7 +936,9 @@ async fn runner_executes_tool_loop_commits_turn_and_emits_one_terminal_event() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|request| {
-        request.reasoning.level == Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium)
+        request.generation.max_tokens == Some(64_000)
+            && request.reasoning.level
+                == Some(stravia_runtime_contract::thinking::ThinkingLevel::Medium)
     }));
     assert_eq!(
         request_session_fingerprint(&requests[0]),
@@ -793,6 +994,7 @@ fn feedback_call(id: &str, alias: &str) -> ToolCall {
         arguments:
             r#"{"tool":"echo","arguments":{"native":true},"hint":"Use a declared tool instead."}"#
                 .into(),
+        format: Default::default(),
     }
 }
 
@@ -864,6 +1066,7 @@ async fn native_tool_feedback_continues_alongside_the_real_agent_tool_of_the_sam
                             id: "real-1".into(),
                             name: "echo".into(),
                             arguments: r#"{"value":"real"}"#.into(),
+                            format: Default::default(),
                         },
                     ]);
                     response.stop_reason = Some("tool_calls".into());
@@ -1131,6 +1334,7 @@ async fn request_content_hook_processes_tool_loop_inputs_once_and_reuses_parent_
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut first_response = AiResponse::new("response-2", "model-1");
@@ -1241,6 +1445,7 @@ async fn model_turn_budget_reserves_a_no_tool_finalization_turn() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"observed"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let mut final_response = AiResponse::new("response-2", "model-1");
@@ -1514,6 +1719,7 @@ async fn registered_public_tool_outside_the_definition_is_neither_exposed_nor_ex
         id: "unassigned".into(),
         name: "StraviaRead".into(),
         arguments: r#"{"path":"stravia://history/"}"#.into(),
+        format: Default::default(),
     }]);
     response.stop_reason = Some("tool_calls".into());
     let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
@@ -1557,6 +1763,7 @@ async fn live_authorization_failure_prevents_tool_execution() {
         id: "call-1".into(),
         name: "echo".into(),
         arguments: r#"{"value":"must-not-run"}"#.into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let model = Arc::new(crate::agent::InMemoryModelTurnExecutor::scripted([
@@ -1828,6 +2035,7 @@ async fn agent_prompt_ordinals_follow_forks_across_runner_recreation_and_tool_lo
         id: "call-1".into(),
         name: "echo".into(),
         arguments: "{}".into(),
+        format: Default::default(),
     }]);
     tool_response.stop_reason = Some("tool_calls".into());
     let response = || {

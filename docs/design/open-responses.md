@@ -14,8 +14,54 @@ Stravia 以官方 **Open Responses 2026-04-24** 为唯一 Responses 协议基线
 解释冲突的顺序：RFC 2119 normative Specification → 日期固定的 OpenAPI → 同日期 Reference → 官方 acceptance 可观察行为。请求只接受 JSON，不因 Reference 或 OpenAPI 列出 form 而接受表单。
 
 Ingress 接受已建模、结构安全的 rolling additive surface，但这不改变定版身份。额外字段不自动获得 canonical 语义或任意透传权限。
-标准之外的已注册扩展使用 `<owner-canonical-slug>:<name>`，Stravia 自有扩展固定为 `stravia:*`；注册由 adapter 静态拥有。未知 namespaced 值不会作为已知语义发送。
+Open Responses 协议内的已注册扩展使用 `<owner-canonical-slug>:<name>`，Stravia 自有扩展固定为 `stravia:*`；模型目录不属于 Responses 消息或事件，使用下文的 `stravia` 对象。注册由 adapter 静态拥有。未知 namespaced 值不会作为已知语义发送。
 平台工具使用标准 function 声明（例如 [StraviaRead](agent-core.md#straviaread-统一读取契约)），不把内部执行过程编码成私有进度事件。公开 `stravia:agent_result` 使用标准 item 生命周期，结果由 `path` 引用。
+
+## 客户端模型目录
+
+`GET /v1/models` 按当前 API Key 和项目的可见范围列出已启用的 Route，排除联网搜索，按展示名和 Route ID 排序。使用推理请求的认证方式；认证、授权或目录投影失败时返回错误，不用空列表表示失败。成功响应带 `Cache-Control: private, no-store`。这是数据面接口，不属于 `/api/v1` 管理 OpenAPI。
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "chat",
+      "object": "model",
+      "created": 0,
+      "owned_by": "Stravia",
+      "display_name": "Chat",
+      "stravia": {
+        "purpose": "inference",
+        "input_modalities": ["text", "image"],
+        "context_window": 200000,
+        "max_output_tokens": 32000,
+        "thinking": {"levels": ["off", "low", "high", "max"], "default_level": "high"},
+        "capabilities": {"remote_compaction": true}
+      }
+    }
+  ]
+}
+```
+
+标准客户端可只读 `id`、`object`、`created`、`owned_by`。`display_name` 仅用于展示，调用时使用 `id`。原来的三个 `stravia:*` 平铺键不再返回。`data[].stravia` 只描述能力和资格，不提供地址、请求头或凭据。未知或不适用的字段省略。
+
+| 字段 | 类型与含义 |
+| --- | --- |
+| `purpose` | Route 用途：`inference`、`image_generation`、`audio_speech`、`audio_transcription`、`embedding` 或 `rerank`。只有 `inference` 进入对话列表。 |
+| `input_modalities` | 对话输入为 `["text"]`；所有启用目标都支持图片或当前 Key 开启透明注入时增加 `"image"`。后者不保证项目已配置可用的图片理解模型；项目关闭图片理解时，纯文本模型仍可能拒绝图片。 |
+| `context_window` | 正整数。全部启用目标的窗口都已知时，取其中最小值。 |
+| `max_output_tokens` | 正整数。取启用目标中已知上限的最大值；客户端本地的缺省输出预算不代表模型规格。 |
+| `thinking.levels` | 对话 Route 的非空档位数组，取自 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。只有明确包含 `off` 才允许关闭思考。当前目录省略 `thinking.mode`；插件仅在该字段缺省或为 `effort` 时解析档位。 |
+| `thinking.default_level` | 可选，须在 `levels` 中且不为 `off`。 |
+| `capabilities.remote_compaction` | 仅在[原生压缩](#原生压缩)可用时为 `true`。每次目录投影按 Provider 和 Vendor 复用身份信息，按模型及版本分别查询 300 秒的协议资格缓存；缺失、损坏或不支持的目标（包括禁用目标）会使该标记省略。 |
+| `capabilities.image_generation_tool` | 仅在项目启用图片生成且生图 Route 通过目标资格校验时为 `true`。未标记的生图 Route 仍可被[直连客户端](media-generation.md#客户端直连-api)发现。 |
+
+omp、pi、OpenCode、OpenClaw、DeepSeek Harness 和 Hermes Agent 的动态插件使用此目录。pi 将 `off` 映射为 Responses 的 `none`，隐藏所有未声明的档位。Codex CLI 和 Antigravity 仍用各自的原生目录。请**先升级网关，再更新插件**；`GET /omp/models` 只为旧桌面扩展和尚未重建的 Nix 配置保留一个发版周期，响应格式不变。
+
+### 长会话中的生图工具
+
+项目图片生成开关控制插件发现和注册工具，不撤销直连生图权限。OpenClaw 在调用前重新读取目录；其他五个动态插件在长会话中可能仍持有注册时的工具回调，刷新对话模型不保证撤销这些回调。修改开关后，请重启客户端或重新加载插件。若要立即阻止直连请求，还须撤销相应的路由访问权限；网关会在执行时复核权限。
 
 ## Canonical Item 图
 
@@ -204,9 +250,9 @@ Responses 用户消息及工具调用结果可包含 `input_audio`。每段录�
 
 在「接入客户端 → omp」选择 API Key。桌面端确认后会安装可执行扩展 `~/.omp/agent/extensions/stravia.js` 和凭据文件 `~/.omp/agent/stravia.json`。Web 端下载相同的两个文件，在运行 omp 的机器上备份后安装。凭据文件和备份仅限本人读取，不要分享。升级旧静态接入时，仅移除 `~/.omp/agent/models.yml` 中确认由 Stravia 生成、未经修改的 `providers.stravia`。不能确认时先手动核对，不要覆盖同名配置。只升级扩展时保留凭据文件。
 
-omp 19.5.1 通过 `GET /omp/models`（Bearer API Key）刷新对话路由与已授权生图路由清单（生图清单同时受项目媒体生成「图片」开关门控），不改当前或默认模型。若目录暂未更新，可运行 `omp models refresh`。首选压缩模型只对 Stravia 对话生效。omp 先选择压缩方法；合格的同提供方模型可参与原生压缩，`soft` 可用首选模型生成文本摘要。首选不可用时，其他候选可能接收历史并产生费用。
+omp 19.5.1 通过 `GET /v1/models`（Bearer API Key）刷新对话路由与已授权生图路由清单（生图清单同时受项目媒体生成「图片」开关门控），不改当前或默认模型。若目录暂未更新，可运行 `omp models refresh`。首选压缩模型只对 Stravia 对话生效。omp 先选择压缩方法；合格的同提供方模型可参与原生压缩，`soft` 可用首选模型生成文本摘要。首选不可用时，其他候选可能接收历史并产生费用。
 
-联网搜索与生图分别接管 `web_search`、`generate_image`，也能在其他对话服务下使用。查询、提示词和工作区参考图会发送给 Stravia，调用计入所选 Key，结果可能被当前对话服务接收。搜索跟随[项目的搜索绑定](web-search.md)，[生图](media-generation.md#客户端直连-api)受项目媒体生成「图片」开关门控，由对话模型在调用时从 `/omp/models` 返回的已授权生图路由中选择 `model`，结果保存在本机临时目录。两者不改变透明注入或其他工具的选路。
+联网搜索与生图分别接管 `web_search`、`generate_image`，也能在其他对话服务下使用。查询、提示词和工作区参考图会发送给 Stravia，调用计入所选 Key，结果可能被当前对话服务接收。搜索跟随[项目的搜索绑定](web-search.md)，[生图](media-generation.md#客户端直连-api)受项目媒体生成「图片」开关门控，由对话模型在调用时从 `/v1/models` 中标有 `stravia.capabilities.image_generation_tool: true` 的生图路由中选择 `model`，结果保存在本机临时目录。两者不改变透明注入或其他工具的选路。
 
 ### Inline 控制
 

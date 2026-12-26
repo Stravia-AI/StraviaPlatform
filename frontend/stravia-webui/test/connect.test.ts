@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   CLI_TOOLS,
+  currentApplyFailure,
   apiKeyAllowsModel,
   buildCode,
   cliToolSupportsModel,
@@ -13,6 +14,16 @@ import {
 import type { Route } from '../src/lib/types'
 
 describe('Connect clients', () => {
+  test('late desktop apply failures cannot restore credentials after hiding', async () => {
+    const old = new AbortController()
+    const deferred = Promise.withResolvers<{ message: string; input: string }>()
+    const late = deferred.promise.then((error) => currentApplyFailure(old.signal, error))
+    old.abort()
+    deferred.resolve({ message: 'previous', input: 'private' })
+    expect(await late).toBeUndefined()
+    const error = { message: 'current', input: 'private' }
+    expect(currentApplyFailure(new AbortController().signal, error)).toEqual({ message: 'current', path: undefined })
+  })
   test('uses the expected gateway protocol for each Connect Client', () => {
     expect(CLI_TOOLS.find((tool) => tool.id === 'claude-code')?.protocol).toBe('anthropic-messages')
     expect(CLI_TOOLS.find((tool) => tool.id === 'antigravity')?.protocol).toBe('openai-compatible')
@@ -150,6 +161,14 @@ describe('Connect clients', () => {
     const unnamed = { ...route, id: 'unnamed', model_id: 'custom/unnamed', display_name: null } satisfies Route
 
     expect(defineClientModel(unnamed).displayName).toBe('custom/unnamed')
+    expect(defineClientModel(route)).not.toHaveProperty('maxOutputTokens')
+    expect(defineClientModel({ ...route, max_output_tokens: 96_000 }).maxOutputTokens).toBe(96_000)
+    expect(defineClientModel({ ...route, context_window: 272_000, max_output_tokens: 393_216 }).maxOutputTokens).toBe(
+      272_000,
+    )
+    expect(defineClientModel({ ...route, context_window: null, max_output_tokens: 96_000 }).maxOutputTokens).toBe(
+      96_000,
+    )
   })
 
   test('detects non-loopback plain HTTP gateway URLs for Antigravity', () => {

@@ -80,15 +80,10 @@ pub fn antigravity_catalog(
     let list = models
         .iter()
         .filter(|model| {
-            !matches!(
-                model.purpose,
-                Some(
-                    crate::db::models::RoutePurpose::ImageGeneration
-                        | crate::db::models::RoutePurpose::WebSearch
-                )
-            )
+            !super::excluded_from_client_config(model)
+                && model.purpose != Some(crate::db::models::RoutePurpose::ImageGeneration)
         })
-        .map(|model| {
+        .filter_map(|model| {
             let supports_thinking = model
                 .supported_thinking_levels
                 .iter()
@@ -104,17 +99,14 @@ pub fn antigravity_catalog(
             if supports_thinking {
                 entry.insert("supportsThoughtCirculation".to_owned(), json!(true));
             }
-            if let Some(context_window) = model.context_window.filter(|window| *window > 0) {
-                entry.insert("maxTokens".to_owned(), json!(context_window));
-                // Antigravity 未收到 `maxOutputTokens` 时默认按 64,000 计算，且执行器要求
-                // `maxTokens - maxOutputTokens >= 24,000`；小上下文窗口（<= 88,000）显式给出
-                // 保守输出上限，避免 64k/32k 等模型在构造执行器阶段失败。
-                if context_window <= 88_000 {
-                    let output_limit = (context_window / 4).clamp(1, 8_192);
-                    entry.insert("maxOutputTokens".to_owned(), json!(output_limit));
-                }
+            let mut output = u64::from(model.output_limit());
+            if let Some(window) = model.context_window.filter(|n| *n > 0) {
+                entry.insert("maxTokens".into(), json!(window));
+                // agy 要求至少 24k 输入余量；没有合法正输出时不发布该模型。
+                output = output.min(window.checked_sub(24_000).filter(|n| *n > 0)?);
             }
-            JsonValue::Object(entry)
+            entry.insert("maxOutputTokens".into(), json!(output));
+            Some(JsonValue::Object(entry))
         })
         .collect::<Vec<_>>();
 
@@ -252,6 +244,39 @@ mod tests {
     }
 
     #[test]
+    fn output_reserves_input_space_when_possible() {
+        for window in [1, 23_999, 24_000] {
+            let entry = ConnectClientModel {
+                context_window: Some(window),
+                ..model("id", "name")
+            };
+            assert_eq!(
+                super::antigravity_catalog(&[entry], false)["list"],
+                serde_json::json!([])
+            );
+        }
+        for (window, output, expected) in [
+            (Some(24_001), None, 1),
+            (Some(30_000), None, 6_000),
+            (Some(30_000), Some(500), 500),
+            (Some(88_000), None, 64_000),
+            (Some(128_000), Some(120_000), 104_000),
+            (Some(128_000), Some(262_144), 104_000),
+            (Some(200_000), Some(120_000), 120_000),
+            (None, Some(100_000), 100_000),
+            (None, None, 64_000),
+        ] {
+            let entry = ConnectClientModel {
+                context_window: window,
+                max_output_tokens: output,
+                ..model("id", "name")
+            };
+            let catalog = super::antigravity_catalog(&[entry], false);
+            assert_eq!(catalog["list"][0]["maxOutputTokens"], expected);
+        }
+    }
+
+    #[test]
     fn antigravity_catalog_projects_capabilities_and_filters_non_inference_routes() {
         let models = vec![
             ConnectClientModel {
@@ -283,7 +308,7 @@ mod tests {
         assert_eq!(list[0]["modelId"], "anthropic/claude-sonnet-4-5");
         assert_eq!(list[0]["displayName"], "Claude Sonnet 4.5");
         assert_eq!(list[0]["maxTokens"], 200_000);
-        assert!(list[0].get("maxOutputTokens").is_none());
+        assert_eq!(list[0]["maxOutputTokens"], 64_000);
         assert_eq!(list[0]["supportsThinking"], true);
         assert_eq!(list[0]["supportsThoughtCirculation"], true);
         assert_eq!(list[0]["supportsImages"], true);
@@ -291,7 +316,7 @@ mod tests {
         assert_eq!(list[1]["modelId"], "plain-route");
         assert_eq!(list[1]["displayName"], "Plain Route");
         assert_eq!(list[1]["maxTokens"], 64_000);
-        assert_eq!(list[1]["maxOutputTokens"], 8_192);
+        assert_eq!(list[1]["maxOutputTokens"], 40_000);
         assert_eq!(list[1]["supportsThinking"], false);
         assert!(list[1].get("supportsThoughtCirculation").is_none());
         assert_eq!(list[1]["supportsImages"], false);

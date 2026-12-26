@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -11,7 +12,9 @@ test.beforeEach(async ({ page }) => {
     route.fulfill({ json: { data: { id: 'default', name: 'Default project', is_default: true, is_enabled: true } } }),
   )
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: [{ id: 'default', name: 'Default project', is_default: true }] } }),
+    route.fulfill({
+      json: { data: { items: [{ id: 'default', name: 'Default project', is_default: true }], total: 1 } },
+    }),
   )
   await page.setViewportSize({ width: 1280, height: 800 })
 })
@@ -46,7 +49,7 @@ test('Chat does not treat a failed configuration fetch as an empty instance', as
   await page.goto('/projects/default/chat')
 
   const main = page.getByRole('main')
-  await expect(main.getByRole('alert')).toContainText('Configuration fetch failed')
+  await expect(main.getByRole('alert')).toContainText('Request failed')
   await expect(main.getByRole('link', { name: 'Available models' })).toHaveCount(0)
 
   modelFetchFails = false
@@ -173,7 +176,9 @@ for (const routePath of ['/stats']) {
     await waitForSettledLatencyCurves(chart)
     const tpsScaled = await axisGeometry(chart)
     expect(tpsScaled.leftTicks).toEqual(baseline.leftTicks)
-    expect(tpsScaled.firstTokenPath).toBe(baseline.firstTokenPath)
+    // 右轴标签变宽时会动态增大右侧留白并等比收窄绘图区 X 宽度；左轴刻度与 TTFT 曲线的 Y 坐标及相对 X 比例须保持不变。
+    expectSameNormalizedCurveGeometry(tpsScaled.firstTokenPath, baseline.firstTokenPath)
+    expect(tpsScaled.leftPositions.map(({ y }) => y)).toEqual(baseline.leftPositions.map(({ y }) => y))
     expect(tpsScaled.rightTicks).not.toEqual(baseline.rightTicks)
 
     firstTokenFactor = 1000
@@ -184,7 +189,8 @@ for (const routePath of ['/stats']) {
     await waitForSettledLatencyCurves(chart)
     const bothScaled = await axisGeometry(chart)
     expect(bothScaled.rightTicks).toEqual(tpsScaled.rightTicks)
-    expect(bothScaled.tpsPath).toBe(tpsScaled.tpsPath)
+    expectSameNormalizedCurveGeometry(bothScaled.tpsPath, tpsScaled.tpsPath)
+    expect(bothScaled.rightPositions.map(({ y }) => y)).toEqual(tpsScaled.rightPositions.map(({ y }) => y))
     expect(bothScaled.leftTicks).not.toEqual(tpsScaled.leftTicks)
   })
 
@@ -280,6 +286,7 @@ for (const routePath of ['/stats']) {
     await page.clock.setFixedTime(new Date(start + 24 * 3_600_000 + 5 * 60_000))
     await page.route('**/api/v1/stats/series**', async (route) => {
       const data = Array.from({ length: 25 }, (_, hour) => ({
+        ...emptyStats.series,
         bucket_ms: 3_600_000,
         bucket_start: start + hour * 3_600_000,
         request_count: 1,
@@ -846,20 +853,23 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-gpt',
-            key: 'sk-****abcd',
-            name: 'GPT key',
-            rpm_limit: null,
-            is_enabled: true,
-            project_id: 'default',
-            transparent_injection_enabled: false,
-            expires_at: null,
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-gpt',
+              key: 'sk-****abcd',
+              name: 'GPT key',
+              rpm_limit: null,
+              is_enabled: true,
+              project_id: 'default',
+              transparent_injection_enabled: false,
+              expires_at: null,
+              created_at: '2026-08-17T00:00:00Z',
+              updated_at: '2026-08-17T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })
@@ -877,6 +887,7 @@ test('deleting an API Key quotes the name on a solid destructive confirm', async
 
 function latencyOverview(firstToken: number | null, tps: number | null) {
   return {
+    ...emptyStats.overview,
     total_requests: 12,
     terminal_request_count: 12,
     failed_request_count: 0,
@@ -899,6 +910,7 @@ function latencyOverview(firstToken: number | null, tps: number | null) {
 
 function latencyBucket(start: number, hour: number, firstToken: number | null, tps: number | null) {
   return {
+    ...emptyStats.series,
     bucket_ms: 3_600_000,
     bucket_start: start + hour * 3_600_000,
     request_count: 1,
@@ -955,6 +967,34 @@ async function waitForSettledLatencyCurves(chart: Locator) {
   })
 }
 
+function pathCoordinates(path: string | null): Array<{ x: number; y: number }> {
+  expect(path).toBeTruthy()
+  const coords: Array<{ x: number; y: number }> = []
+  for (const match of path!.matchAll(/(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/g)) {
+    coords.push({ x: Number(match[1]), y: Number(match[2]) })
+  }
+  expect(coords.length).toBeGreaterThan(1)
+  return coords
+}
+
+function expectSameNormalizedCurveGeometry(actualPath: string | null, expectedPath: string | null) {
+  const actual = pathCoordinates(actualPath)
+  const expected = pathCoordinates(expectedPath)
+  expect(actual).toHaveLength(expected.length)
+  const actualSpan = Math.max(...actual.map(({ x }) => x)) - Math.min(...actual.map(({ x }) => x))
+  const expectedSpan = Math.max(...expected.map(({ x }) => x)) - Math.min(...expected.map(({ x }) => x))
+  expect(actualSpan).toBeGreaterThan(0)
+  expect(expectedSpan).toBeGreaterThan(0)
+  const actualMinX = Math.min(...actual.map(({ x }) => x))
+  const expectedMinX = Math.min(...expected.map(({ x }) => x))
+  for (let i = 0; i < actual.length; i += 1) {
+    expect(Math.abs(actual[i].y - expected[i].y)).toBeLessThan(0.05)
+    const actualRatio = (actual[i].x - actualMinX) / actualSpan
+    const expectedRatio = (expected[i].x - expectedMinX) / expectedSpan
+    expect(Math.abs(actualRatio - expectedRatio)).toBeLessThan(0.002)
+  }
+}
+
 async function axisGeometry(chart: Locator) {
   return chart.evaluate((element) => {
     const ticks = (label: string) => {
@@ -1005,20 +1045,23 @@ async function stubConnectableConfiguration(page: Page): Promise<void> {
   await page.route('**/api/v1/api-keys?project_id=default', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-client',
-            key: 'sk-overview-client',
-            name: 'Client key',
-            rpm_limit: null,
-            is_enabled: true,
-            project_id: 'default',
-            transparent_injection_enabled: false,
-            expires_at: null,
-            created_at: '2026-01-01T00:00:00Z',
-            updated_at: '2026-01-01T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-client',
+              key: 'sk-overview-client',
+              name: 'Client key',
+              rpm_limit: null,
+              is_enabled: true,
+              project_id: 'default',
+              transparent_injection_enabled: false,
+              expires_at: null,
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })
@@ -1032,6 +1075,7 @@ async function stubTraffic(
     await route.fulfill({
       json: {
         data: {
+          ...emptyStats.overview,
           total_requests: counts.requests,
           terminal_request_count: counts.requests,
           failed_request_count: counts.failed,
@@ -1058,6 +1102,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.series,
             bucket_ms: Number(new URL(route.request().url()).searchParams.get('bucket')) * 1000,
             bucket_start:
               Number(new URL(route.request().url()).searchParams.get('end_at')) -
@@ -1089,6 +1134,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.model,
             model_id: 'model-1',
             deleted: false,
             model: 'gpt-5',
@@ -1110,6 +1156,7 @@ async function stubTraffic(
       json: {
         data: [
           {
+            ...emptyStats.apiKey,
             api_key_id: 'key-1',
             deleted: false,
             api_key_name: 'Desktop client',

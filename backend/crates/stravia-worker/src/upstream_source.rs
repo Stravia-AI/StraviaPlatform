@@ -1,6 +1,6 @@
 //! Neutral upstream engine release & remote model hub source seam.
 //!
-//! Community Edition connects directly to upstream GitHub (`0xShug0/audio.cpp`)
+//! Community Edition connects directly to upstream GitHub (`audio.cpp`, `llama.cpp`)
 //! and remote model hubs (Hugging Face / HF-Mirror / ModelScope) with short
 //! in-memory TTL caching (15 minutes). Commercial editions can mount an
 //! accelerated source implementation via [`crate::GatewayExtensions`] without
@@ -17,8 +17,9 @@ use futures::stream::{self, StreamExt as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stravia_worker_contract::constants::{COMPONENT_ID_ENGINE_AUDIO, ENGINE_ID_AUDIO_CPP};
+use stravia_worker_contract::llama_builds::{LLAMA_ASSETS, LLAMA_BUILD, LLAMA_RELEASE, LlamaAsset};
 use stravia_worker_contract::{
+    COMPONENT_ID_ENGINE_AUDIO, COMPONENT_ID_ENGINE_LLAMA, ENGINE_ID_AUDIO_CPP, ENGINE_ID_LLAMA_CPP,
     FileChecksum, HubFileEntry, HubKind, HubRepoSummary, HubResolveQuery,
 };
 
@@ -30,6 +31,7 @@ const DEFAULT_UPDATER_BASE_URL: &str = "https://updater.stravia.cn";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_GITHUB_RAW_BASE: &str = "https://raw.githubusercontent.com";
 const AUDIO_CPP_GITHUB_REPO: &str = "0xShug0/audio.cpp";
+const LLAMA_RELEASES_URL: &str = "https://github.com/ggml-org/llama.cpp/releases";
 const DEFAULT_HF_BASE: &str = "https://huggingface.co";
 const DEFAULT_MODELSCOPE_BASE: &str = "https://modelscope.cn";
 const SPEC_FETCH_CONCURRENCY: usize = 16;
@@ -56,9 +58,26 @@ pub struct UpstreamReleaseAsset {
 }
 
 impl UpstreamReleaseAsset {
-    /// CUDA toolkit version parsed from the asset filename (e.g. `Some("12.8")`), if any.
+    /// Resolve the certified llama.cpp archive identity, including its platform and digest.
+    /// An alternative upstream transport may change the URL, never the artifact metadata.
+    pub fn certified_llama_asset(&self) -> Option<&'static LlamaAsset> {
+        LLAMA_ASSETS.iter().find(|asset| {
+            self.name == asset.name
+                && self.sha256.as_deref() == Some(asset.sha256)
+                && self.size_bytes == Some(asset.size_bytes)
+                && self.os.as_deref() == Some(asset.os)
+                && self.arch.as_deref() == Some(asset.arch)
+                && self.variant.as_deref() == Some(asset.variant)
+                && self.is_companion == asset.companion
+                && !self.download_url.is_empty()
+        })
+    }
+
+    /// CUDA toolkit version from the certified build or audio archive name, if any.
     pub fn cuda_version(&self) -> Option<String> {
-        parse_audio_cpp_asset_name(&self.name).and_then(|p| p.cuda_version)
+        parse_audio_cpp_asset_name(&self.name)
+            .and_then(|p| p.cuda_version)
+            .or_else(|| self.certified_llama_asset()?.cuda.map(str::to_owned))
     }
 
     /// Whether this asset is marked `-portable` (e.g. runtime CPU dispatch across x86_64 levels).
@@ -67,7 +86,7 @@ impl UpstreamReleaseAsset {
     }
 }
 
-/// Upstream engine release metadata returned by [`WorkerEngineUpstreamSource::fetch_latest_release`].
+/// Upstream engine release metadata returned by [`WorkerEngineUpstreamSource::fetch_release`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamEngineRelease {
     pub engine_id: String,
@@ -79,6 +98,40 @@ pub struct UpstreamEngineRelease {
     pub source_kind: EngineSpecSourceKind,
     #[serde(default)]
     pub assets: Vec<UpstreamReleaseAsset>,
+}
+
+impl UpstreamEngineRelease {
+    /// Resolve the tested stable release to its binary build without a network lookup.
+    /// Only the certified release and build tags are valid explicit version selectors.
+    pub fn llama_cpp(version: Option<&str>) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(version, None | Some(LLAMA_RELEASE | LLAMA_BUILD)),
+            "unsupported llama.cpp build; select {LLAMA_RELEASE} ({LLAMA_BUILD})"
+        );
+        Ok(Self {
+            engine_id: ENGINE_ID_LLAMA_CPP.to_owned(),
+            tag: LLAMA_BUILD.to_owned(),
+            published_at: None,
+            html_url: Some(format!("{LLAMA_RELEASES_URL}/tag/{LLAMA_RELEASE}")),
+            source_kind: EngineSpecSourceKind::GithubUpstream,
+            assets: LLAMA_ASSETS
+                .iter()
+                .map(|asset| UpstreamReleaseAsset {
+                    name: asset.name.to_owned(),
+                    download_url: format!(
+                        "{LLAMA_RELEASES_URL}/download/{LLAMA_BUILD}/{}",
+                        asset.name
+                    ),
+                    sha256: Some(asset.sha256.to_owned()),
+                    size_bytes: Some(asset.size_bytes),
+                    os: Some(asset.os.to_owned()),
+                    arch: Some(asset.arch.to_owned()),
+                    variant: Some(asset.variant.to_owned()),
+                    is_companion: asset.companion,
+                })
+                .collect(),
+        })
+    }
 }
 
 /// Aggregated `model_specs/*.json` and `docs/model_licenses.md` bundle for an engine tag.
@@ -98,9 +151,12 @@ pub struct UpstreamEngineSpecsBundle {
 #[async_trait]
 pub trait WorkerEngineUpstreamSource: Send + Sync {
     /// Component IDs exposed in the current edition.
-    /// CE strictly whitelists ONLY `engine-audio`.
+    /// CE exposes upstream engines only, not signed application components.
     fn allowed_component_ids(&self) -> Vec<String> {
-        vec![COMPONENT_ID_ENGINE_AUDIO.to_owned()]
+        vec![
+            COMPONENT_ID_ENGINE_AUDIO.to_owned(),
+            COMPONENT_ID_ENGINE_LLAMA.to_owned(),
+        ]
     }
 
     /// Provenance source kind reported in metadata views.
@@ -118,6 +174,9 @@ pub trait WorkerEngineUpstreamSource: Send + Sync {
     /// Resolve the latest published catalog tag for an engine (lightweight index lookup,
     /// falling back to `fetch_release(engine_id, None)`).
     async fn fetch_latest_catalog_tag(&self, engine_id: &str) -> anyhow::Result<Option<String>> {
+        if engine_id == ENGINE_ID_LLAMA_CPP {
+            return Ok(None);
+        }
         let release = self.fetch_release(engine_id, None).await?;
         Ok(Some(release.tag))
     }
@@ -892,6 +951,9 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
         engine_id: &str,
         version: Option<&str>,
     ) -> anyhow::Result<UpstreamEngineRelease> {
+        if engine_id == ENGINE_ID_LLAMA_CPP {
+            return UpstreamEngineRelease::llama_cpp(version);
+        }
         anyhow::ensure!(
             engine_id == ENGINE_ID_AUDIO_CPP,
             "unsupported engine_id `{engine_id}` for GitHubAudioCppSource"
@@ -990,6 +1052,9 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
         {
             return Ok(Some(tag));
         }
+        if engine_id == ENGINE_ID_LLAMA_CPP {
+            return Ok(None);
+        }
         let release = self.fetch_release(engine_id, None).await?;
         Ok(Some(release.tag))
     }
@@ -1012,11 +1077,8 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
                 .await
             {
                 Ok(bundle_opt) => return Ok(bundle_opt),
-                Err(err) => {
+                Err(_) => {
                     tracing::warn!(
-                        engine_id,
-                        engine_tag,
-                        error = ?err,
                         "public updater worker catalog unavailable; falling back to concurrent GitHub + hub resolution"
                     );
                 }

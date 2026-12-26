@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const sample = ['Default', 'omp', 'test', 'StraviaRelease'].map((name, i) => ({
   name,
@@ -36,9 +36,11 @@ async function openProjects(page: Page, projects = sample) {
     localStorage.setItem('stravia-locale', 'zh-CN')
     localStorage.setItem('stravia-sidebar-state', innerWidth < 768 ? 'collapsed' : 'expanded')
   })
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   await page.route('**/api/v1/projects/omp', (route) => route.fulfill({ json: { data: sample[1] } }))
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.goto('/admin/projects')
   await expect(page.getByRole('main').getByRole('link', { name: 'omp', exact: true })).toBeVisible({ timeout: 20000 })
 }
@@ -76,7 +78,9 @@ test('project allocation distinguishes unrecorded spend, unlimited quotas, remai
 test('currency failure hides amounts until retry confirms the display currency', async ({ page }) => {
   await prepareApp(page)
   await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: sample } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: sample, total: sample.length } } }),
+  )
   await page.route('**/api/v1/currency', (route) => route.fulfill({ status: 503, json: { error: 'Unavailable' } }))
   await page.goto('/admin/projects')
   const main = page.getByRole('main')
@@ -145,10 +149,13 @@ test('English: duplicate names keep the selected allocation and custom currency 
   await page.route('**/api/v1/projects', (route) =>
     route.fulfill({
       json: {
-        data: [
-          { ...sample[1], name, description: 'Sandbox' },
-          { ...exhausted, name, description: 'Archive' },
-        ],
+        data: {
+          items: [
+            { ...sample[1], name, description: 'Sandbox' },
+            { ...exhausted, name, description: 'Archive' },
+          ],
+          total: 2,
+        },
       },
     }),
   )

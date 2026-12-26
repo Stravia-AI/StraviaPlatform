@@ -1,4 +1,70 @@
 use super::*;
+use anyhow::Context;
+use stravia_worker::SettingsStore;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    #[error("Configuration storage unavailable")]
+    Read,
+    #[error("Configuration changed")]
+    Conflict,
+    #[error("Configuration committed")]
+    Committed,
+    #[error("Configuration commit unknown")]
+    Unknown,
+}
+
+pub async fn revision(store: &dyn SettingsStore, key: &str) -> anyhow::Result<u64> {
+    Ok(store
+        .get(key)
+        .await
+        .context(PublishError::Read)?
+        .map(|raw| raw.parse())
+        .transpose()
+        .context(PublishError::Read)?
+        .unwrap_or_default())
+}
+
+pub(crate) async fn publish(
+    store: &dyn SettingsStore,
+    key: &str,
+    expected: u64,
+    changes: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    let next = expected.checked_add(1).context("revision overflow")?;
+    let prior = (expected != 0).then(|| expected.to_string());
+    if !store
+        .publish_revision(key, prior.as_deref(), &next.to_string(), changes)
+        .await
+        .context(PublishError::Unknown)?
+    {
+        return Err(PublishError::Conflict.into());
+    }
+    Ok(())
+}
+
+// 删除代理和选用代理以同一修订号为事务前置条件。校验后任一方发布都会让另一方 CAS 失败。
+fn revision_key(key: &str) -> String {
+    let domain = if key == stravia_core::outbound_proxy::UPDATE_PROXY_MODE_KEY {
+        stravia_core::outbound_proxy::SETTINGS_KEY
+    } else {
+        key
+    };
+    format!("setting_revision:{domain}")
+}
+
+pub fn public_key(key: &str) -> bool {
+    matches!(
+        key,
+        "outbound_proxy"
+            | "artifact_settings"
+            | "rpm_admission"
+            | "update_proxy_mode"
+            | "platform_tool_display"
+            | "log_retention_days"
+            | "reversible_redaction_enabled"
+    )
+}
 
 fn reject_removed_proxy_setting(key: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -23,6 +89,7 @@ fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
         || key.starts_with("vendor_plugin_auto_update_status:")
         || key.starts_with(crate::account_preferences::KEY_PREFIX)
         || key == "artifact_upload_signing_key"
+        || key == stravia_core::public_tools::CLI_HISTORY_CURSOR_KEY_SETTING
         || key == stravia_worker::INSTANCE_ID_KEY
         || key == stravia_worker::WORKER_HUB_CREDENTIALS_KEY_SETTING
     {
@@ -52,31 +119,48 @@ fn reject_managed_or_reserved_setting(key: &str) -> anyhow::Result<()> {
     if key == "history_recall_enabled" {
         anyhow::bail!("removed setting; configure history recall on the API key instead");
     }
+    anyhow::ensure!(public_key(key), "reserved internal setting");
     Ok(())
 }
 
 impl AdminService {
-    // ── Settings ──
+    async fn proxy_snapshot(
+        &self,
+    ) -> anyhow::Result<stravia_core::outbound_proxy::OutboundProxySettings> {
+        let raw = self
+            .gw
+            .storage
+            .settings()
+            .get_authoritative(stravia_core::outbound_proxy::SETTINGS_KEY)
+            .await
+            .context(PublishError::Read)?;
+        stravia_core::outbound_proxy::OutboundProxySettings::from_setting(raw.as_deref())
+            .context(PublishError::Read)
+    }
 
     /// Read a public instance setting, rejecting reserved keys.
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
         reject_managed_or_reserved_setting(key)?;
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
-            let config = stravia_core::outbound_proxy::OutboundProxySettings::load(
-                self.gw.storage.settings(),
-            )
-            .await?;
+            let config = self.proxy_snapshot().await?;
             return Ok(Some(serde_json::to_string(&config)?));
         }
         if key == stravia_core::outbound_proxy::UPDATE_PROXY_MODE_KEY {
             return Ok(Some(
                 stravia_core::outbound_proxy::update_proxy_mode(self.gw.storage.settings())
-                    .await?
+                    .await
+                    .context(PublishError::Read)?
                     .as_str()
                     .to_owned(),
             ));
         }
-        let value = self.gw.storage.settings().get(key).await?;
+        let value = self
+            .gw
+            .storage
+            .settings()
+            .get_authoritative(key)
+            .await
+            .context(PublishError::Read)?;
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
             let display = value
                 .as_deref()
@@ -86,13 +170,15 @@ impl AdminService {
             return Ok(Some(display.as_str().to_owned()));
         }
         if key == stravia_core::rpm::SETTINGS_KEY {
-            let config = stravia_core::rpm::RpmConfig::from_setting(value.as_deref())?;
+            let config = stravia_core::rpm::RpmConfig::from_setting(value.as_deref())
+                .context(PublishError::Read)?;
             return Ok(Some(serde_json::to_string(&config)?));
         }
         if key == "artifact_settings" {
             return value
                 .map(|value| {
-                    let settings = stravia_core::Gateway::parse_artifact_settings(Some(&value))?;
+                    let settings = stravia_core::Gateway::parse_artifact_settings(Some(&value))
+                        .context(PublishError::Read)?;
                     Ok(serde_json::to_string(&settings)?)
                 })
                 .transpose();
@@ -104,16 +190,37 @@ impl AdminService {
     /// Clearing the artifact client address disables temporary uploads and client relay links.
     pub async fn set_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
         reject_managed_or_reserved_setting(key)?;
+        let expected = self.setting_revision(key).await?;
+        self.compare_setting(key, value, expected).await
+    }
+    pub async fn setting_revision(&self, key: &str) -> anyhow::Result<u64> {
+        reject_managed_or_reserved_setting(key)?;
+        revision(self.gw.storage.settings(), &revision_key(key)).await
+    }
+    pub async fn compare_setting(
+        &self,
+        key: &str,
+        value: &str,
+        expected: u64,
+    ) -> anyhow::Result<()> {
+        reject_managed_or_reserved_setting(key)?;
+        let rev_key = revision_key(key);
+        let save = async |data: &str| {
+            publish(
+                self.gw.storage.settings(),
+                &rev_key,
+                expected,
+                &[(key, data)],
+            )
+            .await
+        };
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
             let mut config =
                 stravia_core::outbound_proxy::OutboundProxySettings::from_setting(Some(value))?;
             config.normalize();
             config.validate()?;
 
-            let previous = stravia_core::outbound_proxy::OutboundProxySettings::load(
-                self.gw.storage.settings(),
-            )
-            .await?;
+            let previous = self.proxy_snapshot().await?;
             let next_ids: std::collections::HashSet<&str> = config
                 .proxies
                 .iter()
@@ -125,18 +232,25 @@ impl AdminService {
                 .filter(|entry| !next_ids.contains(entry.id.as_str()))
                 .collect();
             if !removed.is_empty() {
-                let providers = self.gw.storage.providers().list().await?;
+                let providers = self
+                    .gw
+                    .storage
+                    .providers()
+                    .list()
+                    .await
+                    .context(PublishError::Read)?;
                 let web_providers = match self.gw.storage.web_providers() {
-                    Some(store) => store.list().await?,
+                    Some(store) => store.list().await.context(PublishError::Read)?,
                     None => Vec::new(),
                 };
                 let web_access_settings = match self.gw.storage.web_providers() {
-                    Some(store) => store.load_settings().await?,
+                    Some(store) => store.load_settings().await.context(PublishError::Read)?,
                     None => Default::default(),
                 };
                 let update_mode =
                     stravia_core::outbound_proxy::update_proxy_mode(self.gw.storage.settings())
-                        .await?;
+                        .await
+                        .context(PublishError::Read)?;
                 for entry in removed {
                     let mut consumers = Vec::new();
                     for provider in &providers {
@@ -156,6 +270,9 @@ impl AdminService {
                         consumers.push("Product Updates".to_owned());
                     }
                     if !consumers.is_empty() {
+                        if self.setting_revision(key).await? != expected {
+                            return Err(PublishError::Conflict.into());
+                        }
                         anyhow::bail!(
                             "Cannot delete proxy \"{}\": currently used by {}",
                             entry.display_name(),
@@ -165,47 +282,30 @@ impl AdminService {
                 }
             }
 
-            return self
-                .gw
-                .storage
-                .settings()
-                .set(key, &serde_json::to_string(&config)?)
-                .await;
+            return save(&serde_json::to_string(&config)?).await;
         }
         if key == stravia_core::outbound_proxy::UPDATE_PROXY_MODE_KEY {
             let selection = stravia_core::outbound_proxy::ProxySelection::parse(value)?;
             if let Some(proxy_id) = selection.proxy_id() {
-                let proxies = stravia_core::outbound_proxy::OutboundProxySettings::load(
-                    self.gw.storage.settings(),
-                )
-                .await?;
+                let proxies = self.proxy_snapshot().await?;
+                if self.setting_revision(key).await? != expected {
+                    return Err(PublishError::Conflict.into());
+                }
                 anyhow::ensure!(
                     proxies.find(proxy_id).is_some(),
                     "selected outbound proxy does not exist"
                 );
             }
-            return self
-                .gw
-                .storage
-                .settings()
-                .set(key, selection.as_str())
-                .await;
-        }
-        if key == stravia_core::media_generation::config::SETTINGS_KEY {
-            self.update_media_generation_config(serde_json::from_str(value)?)
-                .await?;
-            return Ok(());
+            return save(selection.as_str()).await;
         }
         if key == stravia_core::rpm::SETTINGS_KEY {
             let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
             let config = stravia_core::rpm::RpmConfig::from_setting(Some(value))?;
-            self.gw
-                .storage
-                .settings()
-                .set(key, &serde_json::to_string(&config)?)
-                .await?;
+            save(&serde_json::to_string(&config)?).await?;
             self.gw.rpm_admission.configure(config);
-            stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+            stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+                .await
+                .context(PublishError::Committed)?;
             return Ok(());
         }
         if key == "artifact_settings" {
@@ -216,27 +316,15 @@ impl AdminService {
                 serde_json::from_str(value)?;
             // 允许清空地址以停止临时上传。首次设置和依赖下载链接的生成请求仍须提供地址。
             settings.validate()?;
-            let previous = self.gw.storage.settings().get(key).await?;
-            let previous: stravia_core::agent::artifact::ArtifactSettings = previous
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?
-                .unwrap_or_default();
             let store = self
                 .gw
                 .artifact_store()
                 .ok_or_else(|| anyhow::anyhow!("artifact storage unavailable"))?;
-            store.configure(&settings).await?;
-            if let Err(error) = self
-                .gw
-                .storage
-                .settings()
-                .set(key, &serde_json::to_string(&settings)?)
+            save(&serde_json::to_string(&settings)?).await?;
+            store
+                .configure(&settings)
                 .await
-            {
-                store.configure(&previous).await?;
-                return Err(error);
-            }
+                .context(PublishError::Committed)?;
             return Ok(());
         }
         if key == stravia_core::Gateway::PLATFORM_TOOL_DISPLAY_SETTING_KEY {
@@ -245,7 +333,7 @@ impl AdminService {
             else {
                 anyhow::bail!("platform_tool_display must be auto or off");
             };
-            return self.gw.storage.settings().set(key, display.as_str()).await;
+            return save(display.as_str()).await;
         }
         if key == "reversible_redaction_enabled" && !matches!(value, "true" | "false") {
             anyhow::bail!("reversible_redaction_enabled must be true or false");
@@ -265,11 +353,18 @@ impl AdminService {
                 stravia_core::history_retention::MIN_RETENTION_DAYS
             );
         }
-        self.gw.storage.settings().set(key, value).await?;
+        save(value).await?;
         if let Some(days) = retention_days {
             self.gw.retention().set_days(days);
-            self.gw.observation.apply_retention_change().await?;
-            self.gw.sweep_history().await?;
+            self.gw
+                .observation
+                .apply_retention_change()
+                .await
+                .context(PublishError::Committed)?;
+            self.gw
+                .sweep_history()
+                .await
+                .context(PublishError::Committed)?;
         }
         Ok(())
     }
@@ -298,7 +393,17 @@ impl AdminService {
                 .proxy_mode
                 .as_deref()
                 .unwrap_or(stravia_core::outbound_proxy::PROXY_MODE_SYSTEM);
-            self.gw.vendor_proxy_snapshot(mode).await?
+            use stravia_core::outbound_proxy::{ProxySelection, ResolvedOutboundProxy};
+            let selection = ProxySelection::parse(mode)?;
+            let settings = match selection {
+                ProxySelection::Proxy(_) => self.proxy_snapshot().await?,
+                _ => Default::default(),
+            };
+            ResolvedOutboundProxy::resolve(
+                &selection,
+                &settings,
+                self.gw.config.system_proxy_source,
+            )?
         };
         stravia_core::outbound_proxy::probe_proxy_ai_ips(&resolved).await
     }
@@ -458,6 +563,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn product_update_cache_is_private_and_immutable_when_disabled() -> anyhow::Result<()> {
+        for enabled in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let gateway = Gateway::from_storage(
+                GatewayConfig {
+                    data_dir: dir.path().to_owned(),
+                    product_updates_enabled: enabled,
+                    ..Default::default()
+                },
+                Arc::new(MemoryStorage::new(vec![], vec![], vec![])),
+            )
+            .await?;
+            let admin = gateway.admin();
+            let settings = gateway.storage.settings();
+            for (key, cached) in [
+                (
+                    "product_update_state",
+                    r#"{"available_update":{"release_url":"https://example.invalid/release","manifest_url":"https://example.invalid/manifest"}}"#,
+                ),
+                ("product_update_skipped_version", "9.9.9"),
+            ] {
+                settings.set(key, cached).await?;
+                assert!(admin.get_setting(key).await.is_err());
+                assert!(admin.set_setting(key, "").await.is_err());
+                assert_eq!(settings.get(key).await?.as_deref(), Some(cached));
+            }
+            gateway.shutdown().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn admin_settings_api_blocks_reserved_and_managed_worker_keys() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let config = GatewayConfig {
@@ -472,9 +609,19 @@ mod tests {
         let admin = gateway.admin();
 
         for key in [
+            stravia_core::public_tools::CLI_HISTORY_CURSOR_KEY_SETTING,
             stravia_worker::INSTANCE_ID_KEY,
             stravia_worker::WORKER_HUB_CREDENTIALS_KEY,
             stravia_worker::WORKER_HUB_CREDENTIALS_KEY_SETTING,
+            "web_search_config",
+            "media_generation_config",
+            "media-generation",
+            "platform_llm_config",
+            "custom_currency",
+            "account_preferences:user",
+            "setting_revision:outbound_proxy",
+            "product_update_revision",
+            stravia_core::media_generation::config::SETTINGS_KEY,
             stravia_worker::WORKER_DOWNLOAD_SETTINGS_KEY,
         ] {
             assert!(

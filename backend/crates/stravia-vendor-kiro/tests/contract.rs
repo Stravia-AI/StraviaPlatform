@@ -146,6 +146,7 @@ impl HostServices for FakeServices {
             ),
             _ if request.headers.get("x-amz-target") == Some(b"KiroControlPlaneBearerService.ListAvailableModels".as_slice()) => Some(
                 br#"{"models":[
+                    {"modelId":"withdrawn","tokenLimits":{"maxOutputTokens":0}},
                     {"modelId":"qwen3-coder-next","modelName":"Qwen3 Coder Next","tokenLimits":{"maxInputTokens":256000,"maxOutputTokens":64000}},
                     {"modelId":"claude-sonnet-4.6","supportedInputTypes":["TEXT","IMAGE"],"tokenLimits":{"maxInputTokens":200000,"maxOutputTokens":64000},"additionalModelRequestFieldsSchema":{"properties":{"output_config":{"properties":{"effort":{"enum":["low","medium","high","max"],"default":"high"}}}}}}
                 ]}"#.as_slice(),
@@ -382,14 +383,21 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
     else {
         panic!("expected discovered models");
     };
-    let [without_effort, with_effort] = models.models.as_slice() else {
-        panic!("expected both catalog models")
+    let [withdrawn, without_effort, with_effort] = models.models.as_slice() else {
+        panic!("expected three catalog models")
     };
+    assert_eq!(withdrawn.metadata["limit"], json!({"output":null}));
     assert_eq!(without_effort.id, "qwen3-coder-next");
-    assert_eq!(without_effort.metadata["limit"], json!({"context": 256000}));
+    assert_eq!(
+        without_effort.metadata["limit"],
+        json!({"context": 256000,"output":64000})
+    );
     assert!(!without_effort.metadata.contains_key("reasoning_efforts"));
     assert_eq!(with_effort.id, "claude-sonnet-4.6");
-    assert_eq!(with_effort.metadata["limit"], json!({"context": 200000}));
+    assert_eq!(
+        with_effort.metadata["limit"],
+        json!({"context": 200000,"output":64000})
+    );
     assert_eq!(
         with_effort.metadata["reasoning_efforts"],
         json!(["low", "medium", "high", "max"])
@@ -1324,6 +1332,13 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
 
     let mut req = request("qwen3-coder-next");
     req.instructions = Some("You are a custom agent.".into());
+    req.items.push(AiItem {
+        role: Role::Developer,
+        content: MessageContent::Text("Use plain text.".to_owned().into()),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    });
 
     for (option, expect_injected) in [(None, true), (Some(false), false)] {
         let mut profile = provider("qwen3-coder-next", "synthetic-key", "us-east-1");
@@ -1353,6 +1368,10 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
         let requests = services.requests.lock();
         let body: Value = serde_json::from_slice(&requests.last().unwrap().body).unwrap();
         let state = &body["conversationState"];
+        assert_eq!(
+            state["currentMessage"]["userInputMessage"]["content"],
+            "say hello\n\n<system-reminder>Use plain text.</system-reminder>"
+        );
         if expect_injected {
             assert!(body.get("systemPrompt").is_none());
             assert_eq!(
@@ -1363,17 +1382,9 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
                 state["history"][1]["assistantResponseMessage"]["content"],
                 "I will follow these instructions."
             );
-            assert_eq!(
-                state["currentMessage"]["userInputMessage"]["content"],
-                "say hello"
-            );
         } else {
             assert_eq!(body["systemPrompt"], "You are a custom agent.");
             assert_eq!(state["history"], json!([]));
-            assert_eq!(
-                state["currentMessage"]["userInputMessage"]["content"],
-                "say hello"
-            );
         }
     }
 }

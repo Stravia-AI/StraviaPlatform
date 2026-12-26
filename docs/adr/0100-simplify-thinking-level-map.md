@@ -18,7 +18,7 @@ status: accepted
   - 统一静态出口预算表仅存在于 `stravia-protocol-codec` 出口层（`minimal: 1024`, `low: 2048`, `medium: 8192`, `high: 16384`, `xhigh: 24576`, `max: 32768`），绝不进入核心 IR 或管理界面。
   - Anthropic Messages、官方 Anthropic 插件、Claude Code 与 Bedrock Claude 共用型号代际规则（自适应 vs 手动静态预算、常开型号安全降级 `effort: "low"`、Sonnet ≥ 5.5 `between_tools`、显式与自动 `max_tokens` 缓冲约束）；删除 Claude Code 中的 `effort_from_budget`。
   - Google Gemini 出口保证 `thinkingLevel` 与 `thinkingBudget` 严格互斥：Gemini 3+ 与未知型号走 `thinkingLevel`（支持关闭时 `thinkingBudget: 0`，Pro 不支持关闭时安全降级为 `LOW`）；Gemini 2.5 按静态预算表输出 `thinkingBudget`（Pro 上限 32768、关闭降级 128；Flash 上限 24576、关闭为 0）。
-  - OpenAI-compatible 开关型供应商（DeepSeek、Xiaomi、Zhipu/ZAI、Alibaba/Qwen、Baseten、MiniMax M3、特定 OpenCode 模型）与纯开关型 Cohere/Kiro 模型在发现阶段无显式声明时默认注入 `reasoning_efforts: ["none", "high"]`，出口直接将 `Effort` 翻译为对应开关或静态预算。
+  - OpenAI-compatible 开关型供应商（DeepSeek、Xiaomi、Zhipu/ZAI、Alibaba/Qwen、Baseten、MiniMax M3、特定 OpenCode 模型）与纯开关型 Cohere/Kiro 模型在发现阶段无显式声明时默认注入 `reasoning_efforts: ["none", "high"]`，出口按厂商协议将 `Effort` 翻译为对应开关或静态预算。DeepSeek 开启时同时发送 `thinking.type = enabled` 和目标 `reasoning_effort`；关闭或强制调用工具时只发送 `thinking.type = disabled`。Xiaomi 仅发送开关。
 - **严格校验与兼容性**：
   - Provider Model 声明 `reasoning_efforts` 时作为严格白名单，未声明时回退到 7 个标准 effort 协议基线。
   - 历史生成链快照通过 runtime-contract 私有 legacy DTO 无损读取旧字段；`GENERATION_PREFIX_NAMESPACE` 升级为 `stravia-generation-history-v6:`；Vendor SDK format-1 兼容投影维持既有 WIT 版本不变。

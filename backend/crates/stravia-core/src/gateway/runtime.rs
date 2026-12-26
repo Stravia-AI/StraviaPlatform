@@ -51,15 +51,25 @@ async fn open_runtime_cache(
     }
 }
 
-async fn open_storage_runtime(config: &GatewayConfig) -> anyhow::Result<StorageRuntime> {
+async fn open_storage_runtime(
+    config: &GatewayConfig,
+    host: Option<&dyn migrations::HostMigrations>,
+) -> anyhow::Result<StorageRuntime> {
     crate::startup_progress::report("storage_connect", "Connecting to storage", 0, None);
     let root = crate::data_paths::resolve_data_dir(&config.data_dir)?;
     let paths = crate::data_paths::DataPaths::new(&root);
     paths.prepare()?;
     let diagnostics = paths.diagnostics();
-    let (storage_kind, storage, sqlite_pool, postgres_pool): StorageRuntime =
-        match config.storage.backend {
-            StorageBackendKind::Sqlite => {
+    let (storage_kind, storage, sqlite_pool, postgres_pool): StorageRuntime = match config
+        .storage
+        .backend
+    {
+        StorageBackendKind::Sqlite => {
+            let pool = if let Some(host) = host {
+                migrations::migrate_sqlite_host(paths, host).await?;
+                db::init_pool(&config.data_dir).await?
+            } else {
+                // 测试模板已含完整核心账本，不能在宿主预检之前写入。
                 #[cfg(any(test, feature = "test-support"))]
                 Box::pin(
                     crate::test_support::seed_missing_sqlite_database_if_test_cache_active(&paths),
@@ -67,27 +77,29 @@ async fn open_storage_runtime(config: &GatewayConfig) -> anyhow::Result<StorageR
                 .await;
                 let pool = db::init_pool(&config.data_dir).await?;
                 migrations::migrate_sqlite(&pool, Some(&diagnostics)).await?;
-                let sqlite_storage = SqliteStorage::from_pool(pool.clone());
-                (
-                    RuntimeStorageKind::Sqlite,
-                    Arc::new(sqlite_storage),
-                    Some(pool),
-                    None,
-                )
-            }
-            StorageBackendKind::Postgres => {
-                let backend_config = to_sql_backend_config(&config.storage.postgres, "postgres")?;
-                let postgres_storage = PostgresStorage::connect(backend_config).await?;
-                let pool = postgres_storage.pool().clone();
-                migrations::migrate_postgres(&pool, Some(&diagnostics)).await?;
-                (
-                    RuntimeStorageKind::Postgres,
-                    Arc::new(postgres_storage),
-                    None,
-                    Some(pool),
-                )
-            }
-        };
+                pool
+            };
+            let sqlite_storage = SqliteStorage::from_pool(pool.clone());
+            (
+                RuntimeStorageKind::Sqlite,
+                Arc::new(sqlite_storage),
+                Some(pool),
+                None,
+            )
+        }
+        StorageBackendKind::Postgres => {
+            let backend_config = to_sql_backend_config(&config.storage.postgres, "postgres")?;
+            let postgres_storage = PostgresStorage::connect(backend_config).await?;
+            let pool = postgres_storage.pool().clone();
+            migrations::migrate_postgres_host(&pool, &diagnostics, host).await?;
+            (
+                RuntimeStorageKind::Postgres,
+                Arc::new(postgres_storage),
+                None,
+                Some(pool),
+            )
+        }
+    };
 
     crate::startup_progress::report("storage_connect", "Checking storage health", 0, None);
     let health = storage.bootstrap().health().await?;
@@ -131,6 +143,14 @@ impl PreparedGateway {
         self,
         extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
     ) -> anyhow::Result<Gateway> {
+        self.start_configured(builder::ExtensionSetup::with_factory(extension_factory))
+            .await
+    }
+
+    pub(super) async fn start_configured(
+        self,
+        setup: builder::ExtensionSetup,
+    ) -> anyhow::Result<Gateway> {
         let (kind, storage, sqlite_pool, postgres_pool) = self.runtime;
         Box::pin(Gateway::from_storage_with_kind(
             self.config,
@@ -139,7 +159,7 @@ impl PreparedGateway {
             sqlite_pool,
             postgres_pool,
             None,
-            extension_factory,
+            setup,
             self.admin_runtime,
         ))
         .await
@@ -159,9 +179,20 @@ impl Gateway {
     /// 准备配置指定的存储，执行迁移并检查连接，不启动 Gateway 后台任务。
     /// SQLite 会按需创建数据目录和数据库；连接、迁移或健康检查失败时返回错误。
     /// 返回值保留配置与连接池，可通过 `PreparedGateway::start` 继续启动。
-    pub async fn prepare(mut config: GatewayConfig) -> anyhow::Result<PreparedGateway> {
+    pub async fn prepare(config: GatewayConfig) -> anyhow::Result<PreparedGateway> {
+        Self::prepare_with_migrations(config, None).await
+    }
+
+    /// 以 config 打开存储，返回完成迁移与健康检查、未启动后台任务的网关。
+    /// host 为 None 时只升级核心；否则在同一互斥区先验证两账再依次应用。
+    /// 打开、预检、升级或健康检查失败时返回错误；已提交的迁移不会跨阶段回滚。
+    pub async fn prepare_with_migrations(
+        mut config: GatewayConfig,
+        host: Option<&dyn migrations::HostMigrations>,
+    ) -> anyhow::Result<PreparedGateway> {
+        config.validate_instance_window_mode()?;
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
-        let runtime = Box::pin(open_storage_runtime(&config)).await?;
+        let runtime = Box::pin(open_storage_runtime(&config, host)).await?;
         Ok(PreparedGateway {
             config,
             runtime,
@@ -227,7 +258,7 @@ impl Gateway {
             None,
             None,
             None,
-            None,
+            builder::ExtensionSetup::default(),
             admin_runtime,
         ))
         .await
@@ -247,7 +278,7 @@ impl Gateway {
             None,
             None,
             Some(network),
-            None,
+            builder::ExtensionSetup::default(),
             admin_runtime,
         ))
         .await
@@ -261,9 +292,10 @@ impl Gateway {
         sqlite_pool: Option<SqlitePool>,
         postgres_pool: Option<Pool<Postgres>>,
         vendor_network: Option<VendorNetworkConfig>,
-        extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
+        mut setup: builder::ExtensionSetup,
         admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
+        let window_mode = config.instance_window_mode()?;
         // 注入持久存储时沿用同一连接池，避免历史与插件状态落入两个数据库。
         let sqlite_pool = sqlite_pool.or_else(|| storage.vendor_plugins().sqlite_pool().cloned());
         let postgres_pool =
@@ -354,6 +386,9 @@ impl Gateway {
             None,
         );
         let client_installation_id = load_client_installation_id(storage.settings()).await?;
+        let cli_history_cursors = Arc::new(
+            crate::public_tools::history_cursor::HistoryCursors::load(storage.settings()).await?,
+        );
         let instance_id =
             stravia_worker::load_instance_id(storage.settings(), &client_installation_id).await?;
         let storage = if storage_kind == RuntimeStorageKind::Postgres {
@@ -637,7 +672,7 @@ impl Gateway {
                     entitlement_provider: Arc::clone(&worker_entitlement_provider),
                     extension_registry: Arc::clone(&worker_extension_registry),
                 },
-                stravia_worker::WorkerControlPlaneConfig::default(),
+                setup.control_config.take().unwrap_or_default(),
             ));
         let worker_engine_upstream_source: Arc<
             parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
@@ -651,11 +686,19 @@ impl Gateway {
             worker_storage,
             Arc::clone(&worker_connection_registry),
         ));
+        let route_policy_state = router::RoutePolicyState::new(runtime_cache.clone());
+        let cache_affinity = route_policy_state.affinity().clone();
         let mut gw = Self {
             config,
             storage,
             storage_kind,
             client_installation_id,
+            instance_window: Arc::new(crate::instance_window::Window::new(
+                instance_id.clone(),
+                history_sqlite_pool,
+                postgres_pool.clone(),
+                window_mode,
+            )),
             instance_id,
             runtime_cache: runtime_cache.clone(),
             http_client,
@@ -675,8 +718,8 @@ impl Gateway {
             ),
             admin_runtime: Arc::new(parking_lot::RwLock::new(Arc::clone(&admin_runtime))),
             model_cache,
-            cache_affinity: router::cache_affinity::CacheAffinity::new(runtime_cache.clone()),
-            route_policy_state: router::RoutePolicyState::new(runtime_cache),
+            cache_affinity,
+            route_policy_state,
             custom_currency: Arc::new(parking_lot::RwLock::new(custom_currency.map(Arc::new))),
             observation,
             retention: retention.clone(),
@@ -685,6 +728,7 @@ impl Gateway {
             agent_definitions,
             artifact_store,
             upload_grants,
+            cli_history_cursors,
             media_run_snapshots: stravia_media::MediaRunSnapshotStore::default(),
             media_derivatives,
             media_understanding: Arc::new(tokio::sync::RwLock::new(None)),
@@ -717,6 +761,7 @@ impl Gateway {
             project_lifecycle_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
                 crate::project::NoopProjectLifecycleHook,
             ))),
+            resource_lifecycle_hook: Default::default(),
             worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
                 stravia_worker::NoopWorkerDeleteGuard,
             ))),
@@ -773,10 +818,7 @@ impl Gateway {
             0,
             None,
         );
-        let mut ext = extension_factory
-            .as_ref()
-            .map(|factory| factory.build_extensions(&gw.background_clone()))
-            .unwrap_or_default();
+        let mut ext = setup.resolve(&gw).await?;
         if let Some(resolver) = ext.policy_resolver.take() {
             gw.policy_resolver = resolver;
         }
@@ -786,6 +828,7 @@ impl Gateway {
         if let Some(hook) = ext.project_lifecycle_hook.take() {
             *gw.project_lifecycle_hook.write() = hook;
         }
+        *gw.resource_lifecycle_hook.write() = ext.resource_lifecycle_hook.take();
         if let Some(guard) = ext.worker_delete_guard.take() {
             *gw.worker_delete_guard.write() = guard;
         }
@@ -874,7 +917,13 @@ impl Gateway {
             let gw_sync = gw.background_clone();
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
+                // 启动阶段已完成首次 synchronize，跳过 tokio::time::interval 的 t=0 立即触发，
+                // 避免实例刚就绪就与紧随其后的插件变更或测试产生竞态。
                 let mut interval = tokio::time::interval(Duration::from_secs(30));
+                tokio::select! {
+                    _ = cancellation.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
                 loop {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -962,41 +1011,7 @@ impl Gateway {
                         gw_poll.route_policy_state.clear_pricing();
                         let reload = tokio::select! {
                             _ = cancellation.cancelled() => return,
-                            result = async {
-                                let _reload = crate::rpm::CONFIG_WRITE.lock().await;
-                                let value = gw_poll.storage.settings().get(crate::rpm::SETTINGS_KEY).await?;
-                                let config = crate::rpm::RpmConfig::from_setting(value.as_deref())?;
-                                let custom_currency =
-                                    gw_poll.storage.money().custom_currency().await?;
-                                gw_poll.apply_custom_currency(custom_currency);
-                                let _ = gw_poll.load_retention_window().await?;
-                                gw_poll
-                                    .model_cache
-                                    .write()
-                                    .await
-                                    .reload(gw_poll.storage.routes())
-                                    .await?;
-                                gw_poll.rpm_admission.configure(config);
-                                if let Some(keys) = gw_poll.storage.api_keys() {
-                                    let listed = keys.list().await?;
-                                    let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
-                                    for key in listed {
-                                        gw_poll.principal_admission.set_limit(&key.id, key.rpm_limit);
-                                        active_ids.insert(key.id);
-                                    }
-                                    gw_poll.principal_admission.retain_principals(&active_ids);
-                                }
-                                if let Some(projects) = gw_poll.storage.projects() {
-                                    let listed = projects.list().await?;
-                                    let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
-                                    for project in listed {
-                                        gw_poll.project_admission.set_limit(&project.id, project.rpm_limit);
-                                        active_ids.insert(project.id);
-                                    }
-                                    gw_poll.project_admission.retain_projects(&active_ids);
-                                }
-                                Ok::<(), anyhow::Error>(())
-                            } => result,
+                            result = gw_poll.reload_config_epoch() => result,
                         };
                         if let Err(error) = reload {
                             tracing::warn!("config epoch reload failed: {error}");
@@ -1113,6 +1128,7 @@ impl Gateway {
             retention: self.retention.clone(),
             observation: self.observation.clone(),
             turn_chain: Arc::clone(&self.turn_chains),
+            resource_lifecycle_hook: Arc::clone(&self.resource_lifecycle_hook),
             prompt_admissions: self.storage.prompt_admissions(),
             atomic_state: self.storage.vendor_plugins().clone(),
             history_markers: Arc::clone(&self.history_markers),
@@ -1273,6 +1289,51 @@ impl Gateway {
             if spent >= limit {
                 return Err(GatewayError::UserSpendLimitReached);
             }
+        }
+        Ok(())
+    }
+
+    async fn reload_config_epoch(&self) -> anyhow::Result<()> {
+        let _reload = crate::rpm::CONFIG_WRITE.lock().await;
+        let value = self
+            .storage
+            .settings()
+            .get(crate::rpm::SETTINGS_KEY)
+            .await?;
+        let config = crate::rpm::RpmConfig::from_setting(value.as_deref())?;
+        let custom_currency = self.storage.money().custom_currency().await?;
+        self.apply_custom_currency(custom_currency);
+        let _ = self.load_retention_window().await?;
+        self.model_cache
+            .write()
+            .await
+            .reload(self.storage.routes())
+            .await?;
+        self.rpm_admission.configure(config);
+        if let Some(keys) = self.storage.api_keys() {
+            let listed = keys.list().await?;
+            let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
+            for key in listed {
+                self.principal_admission.set_limit(&key.id, key.rpm_limit);
+                active_ids.insert(key.id);
+            }
+            self.principal_admission.retain_principals(&active_ids);
+        }
+        if let Some(projects) = self.storage.projects() {
+            let listed = projects.list().await?;
+            let mut active_ids = std::collections::HashSet::with_capacity(listed.len());
+            for project in listed {
+                self.project_admission
+                    .set_limit(&project.id, project.rpm_limit);
+                active_ids.insert(project.id);
+            }
+            self.project_admission.retain_projects(&active_ids);
+        }
+        for kind in [
+            stravia_media::MediaKind::Image,
+            stravia_media::MediaKind::Audio,
+        ] {
+            self.media_snapshot(kind, false).await?;
         }
         Ok(())
     }
@@ -1465,6 +1526,86 @@ fn to_sql_backend_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn builder_host_preflight_can_abort_before_core_migrations() -> anyhow::Result<()> {
+        struct RejectHistory {
+            empty: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl migrations::HostMigrations for RejectHistory {
+            async fn validate_sqlite(
+                &self,
+                conn: &mut sqlx::SqliteConnection<'_>,
+            ) -> anyhow::Result<()> {
+                assert_preflight_schema(conn, self.empty).await?;
+                anyhow::bail!("incompatible host history")
+            }
+
+            async fn apply_sqlite(&self, _: &sqlx::SqlitePool) -> anyhow::Result<usize> {
+                panic!("failed preflight must prevent host migrations")
+            }
+
+            fn postgres_lock_key(&self) -> i64 {
+                unreachable!()
+            }
+
+            async fn validate_postgres(
+                &self,
+                _: &mut sqlx::PgConnection<'_>,
+            ) -> anyhow::Result<()> {
+                unreachable!()
+            }
+
+            async fn apply_postgres(&self, _: &mut sqlx::PgConnection<'_>) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+
+        async fn assert_preflight_schema(
+            conn: &mut sqlx::SqliteConnection<'_>,
+            empty: bool,
+        ) -> anyhow::Result<()> {
+            if empty {
+                let tables: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE type = 'table'")
+                        .fetch_one(conn)
+                        .await?;
+                assert_eq!(tables, 0);
+            } else {
+                let version: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+                    .fetch_one(conn)
+                    .await?;
+                assert_eq!(version, 1);
+            }
+            Ok(())
+        }
+
+        for empty in [true, false] {
+            let directory = tempfile::tempdir()?;
+            let paths = crate::data_paths::DataPaths::new(directory.path());
+            if !empty {
+                crate::test_support::seed_sqlite_file_through(&paths.database(), 1).await?;
+            }
+            let error = GatewayBuilder::new(GatewayConfig {
+                data_dir: directory.path().to_owned(),
+                ..Default::default()
+            })
+            .host_migrations(Arc::new(RejectHistory { empty }))
+            .build()
+            .await
+            .err()
+            .expect("host rejection must abort startup");
+            assert_eq!(error.root_cause().to_string(), "incompatible host history");
+            let pool = crate::db::init_pool(directory.path()).await?;
+            let mut conn = pool.acquire().await?;
+            assert_preflight_schema(&mut conn, empty).await?;
+            drop(conn);
+            pool.close().await;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn installation_identity_survives_concurrent_initialization_and_restart()
@@ -1818,6 +1959,98 @@ mod tests {
         result
     }
 
+    #[tokio::test]
+    async fn gateway_runtime_damaged_audio_does_not_block_limits_or_project_override()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gw = Gateway::new(GatewayConfig {
+            data_dir: dir.path().into(),
+            config_poll_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        })
+        .await?;
+        let project = gw
+            .admin()
+            .create_project(crate::db::models::CreateProject {
+                name: "Audio override".into(),
+                ..Default::default()
+            })
+            .await?;
+        let key = gw
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: Some(project.id.clone()),
+                name: "Local".into(),
+                key: None,
+                rpm_limit: None,
+                expires_at: None,
+                history_recall_enabled: false,
+                transparent_injection_enabled: false,
+                spend_reset_policy: None,
+                spend_limit: None,
+            })
+            .await?;
+        // 先用旧配额占满两个窗口。库中均不限额，刷新后应分别释放。
+        let principal = stravia_runtime_contract::Principal::new(key.id.clone());
+        let admit = |project_limit, key_limit| {
+            gw.acquire_root_rpm(
+                None,
+                None,
+                &project.id,
+                project_limit,
+                &principal,
+                key_limit,
+            )
+        };
+        admit(Some(1), Some(1))?;
+        assert!(admit(None, Some(1)).is_err());
+        assert!(admit(Some(1), None).is_err());
+        let config = crate::rpm::RpmConfig {
+            total_wait_ms: 12000,
+            ..Default::default()
+        };
+        gw.storage
+            .settings()
+            .set(crate::rpm::SETTINGS_KEY, &serde_json::to_string(&config)?)
+            .await?;
+        gw.storage
+            .settings()
+            .set(
+                crate::media::stt_bridge::AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY,
+                "{",
+            )
+            .await?;
+        assert!(
+            gw.media_snapshot(stravia_media::MediaKind::Audio, true)
+                .await
+                .is_err()
+        );
+        gw.reload_config_epoch().await?;
+        assert_eq!(gw.rpm_admission.default_worker_wait_ms(), 12000);
+        admit(None, Some(1))?;
+        admit(Some(1), None)?;
+        let overrides = serde_json::json!({"media_understanding":{"audio":{"mode":"override","config":{"enabled":true,"model_id":"project-model","mode":"stt_bridge","default_language":"en"}}}});
+        gw.storage
+            .projects()
+            .unwrap()
+            .update_feature_overrides(&project.id, overrides)
+            .await?;
+        let resolver = crate::project_features::EffectiveProjectConfigResolver::new(gw.clone());
+        let (definition, audio) = resolver
+            .resolve_media_understanding_audio(&project.id)
+            .await?;
+        assert_eq!(definition.model_id.as_deref(), Some("project-model"));
+        assert_eq!(audio.default_language.as_deref(), Some("en"));
+        assert_eq!(
+            resolver
+                .resolve_all(&project.id)
+                .await?
+                .media_understanding_audio,
+            definition
+        );
+        gw.shutdown().await;
+        Ok(())
+    }
     #[tokio::test]
     async fn storage_health_is_reachable_for_sqlite_gateway() -> anyhow::Result<()> {
         let data_dir = tempfile::tempdir()?;

@@ -3,10 +3,12 @@ import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
-import { untrack } from 'svelte'
+import { onDestroy, untrack } from 'svelte'
 
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { routePurposeLabels } from '#lib/logical-model.js'
+import { isTextPurpose, TEXT_ENGINE, textErrorHint } from '#lib/worker-text.js'
 import { formatBytes, formatCompactCount, formatDuration, formatLogTime } from '#lib/format.js'
 import type { WorkerDetailView, WorkerTaskItem, WorkerTaskKind } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -42,14 +44,21 @@ let scopeFilter = $state<ScopeFilter>('all')
 let kindFilter = $state<KindFilter>('all')
 
 let fetchGeneration = 0
+let controller: AbortController | undefined
+onDestroy(() => {
+  fetchGeneration++
+  controller?.abort()
+})
 
 async function loadFirstPage(showSkeleton: boolean): Promise<void> {
   const gen = ++fetchGeneration
+  controller?.abort()
+  controller = new AbortController()
   loadingMore = false
   if (showSkeleton) loading = true
   error = null
   try {
-    const page = await admin.workers.listTasks(worker.id, { limit: PAGE_LIMIT })
+    const page = await admin.workers.listTasks(worker.id, { limit: PAGE_LIMIT }, controller?.signal)
     if (gen !== fetchGeneration) return
     items = page.items
     nextCursor = page.next_cursor ?? null
@@ -67,7 +76,7 @@ async function loadMore(): Promise<void> {
   const gen = fetchGeneration
   loadingMore = true
   try {
-    const page = await admin.workers.listTasks(worker.id, { cursor: nextCursor, limit: PAGE_LIMIT })
+    const page = await admin.workers.listTasks(worker.id, { cursor: nextCursor, limit: PAGE_LIMIT }, controller?.signal)
     if (gen !== fetchGeneration) return
     const seen = new Set(items.map((item) => `${item.kind}:${item.id}`))
     const appended = page.items.filter((item) => !seen.has(`${item.kind}:${item.id}`))
@@ -141,6 +150,9 @@ function taskStatusPresentation(item: WorkerTaskItem): {
   label: string
 } {
   const normalized = item.status.toLowerCase()
+  if (normalized === 'cancelled' || normalized === 'canceled' || item.error_code === 'cancelled') {
+    return { tone: 'neutral', label: m.workers_tasks_status_cancelled() }
+  }
   if (normalized === 'failed' || normalized === 'error' || item.error_code) {
     return { tone: 'error', label: m.workers_tasks_status_failed() }
   }
@@ -155,9 +167,6 @@ function taskStatusPresentation(item: WorkerTaskItem): {
   }
   if (normalized === 'completed' || normalized === 'succeeded' || normalized === 'ok' || normalized === 'success') {
     return { tone: 'healthy', label: m.workers_tasks_status_completed() }
-  }
-  if (normalized === 'cancelled' || normalized === 'canceled') {
-    return { tone: 'neutral', label: m.workers_tasks_status_cancelled() }
   }
   return { tone: item.active ? 'healthy' : 'neutral', label: item.status }
 }
@@ -280,6 +289,9 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
               {:else}
                 <span class="font-technical text-xs text-foreground">{item.id}</span>
               {/if}
+              {#if isTextPurpose(item.route_purpose)}
+                <Badge size="compact" variant="outline">{routePurposeLabels[item.route_purpose]()}</Badge>
+              {/if}
               {#if item.engine_id}
                 <span class="font-technical text-[11px] text-muted-foreground">{item.engine_id}</span>
               {/if}
@@ -297,6 +309,9 @@ function formatPhysicalMetrics(item: WorkerTaskItem): string[] {
             {/if}
             {#if item.error_code || item.error_message}
               <p class="text-xs text-destructive break-words">
+                {#if item.engine_id === TEXT_ENGINE || isTextPurpose(item.route_purpose)}
+                  {textErrorHint(item.error_code) ?? ''}
+                {/if}
                 {#if item.error_code}<span class="font-technical">{item.error_code}</span>{#if item.error_message}:
                   {/if}{/if}{item.error_message ?? ''}
               </p>

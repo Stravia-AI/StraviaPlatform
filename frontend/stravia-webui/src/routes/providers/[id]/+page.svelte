@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -13,7 +14,8 @@ import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelt
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
-import { admin } from '#lib/admin-client.js'
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { admin, pendingProviderWrites, refreshProviderConnection, verifyProviderSnapshot } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
@@ -69,6 +71,13 @@ class SyncSession {
 }
 const syncSession = $derived(new SyncSession(providerId))
 let accountHoldExpanded = $state(true)
+const pendingVerification = pendingProviderWrites(queryClient)
+const staleProviders = $derived(pendingVerification.has(providerId))
+const routeReferencesReady = $derived.by(() => {
+  const ready = routesQuery.isSuccess
+  const stale = projectSnapshotStale(queryClient, ['models'], routesQuery)
+  return ready && !stale
+})
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
 const descriptor = $derived(providerDescriptorsQuery.data?.find((item) => item.provider_id === provider?.vendor))
 const channel = $derived(descriptor?.channels.find((item) => item.id === provider?.channel))
@@ -124,7 +133,6 @@ const usesProviderModels = $derived(
   ),
 )
 const effectiveView = $derived<ProviderDetailView>(view === 'models' && !usesProviderModels ? 'connection' : view)
-
 const routeReferences = $derived(
   (routesQuery.data ?? []).flatMap((route) =>
     route.targets
@@ -158,32 +166,93 @@ $effect(() => {
   }
 })
 
-function handleProviderSaved(saved: Provider): void {
-  queryClient.setQueryData<Provider[]>(['providers'], (items) =>
-    items?.map((item) => (item.id === saved.id ? saved : item)),
-  )
+async function verifyProviderWrite(id: string, saved?: Provider, partial = false) {
+  await queryClient.cancelQueries({ queryKey: ['providers'], exact: true })
+  if (saved)
+    queryClient.setQueryData<Provider[]>(['providers'], (items) =>
+      items?.map((item) => (item.id === id ? saved : item)),
+    )
+  // partial 已有可信的配置快照，需要保留当前草稿的授权失败提示和会话。
+  if (!partial) pendingVerification.add(id)
+  const result = await refreshProviderConnection(queryClient, id)
+  if (partial && result === 'stale') pendingVerification.add(id)
+  return result
 }
 
+const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
 async function syncModels(id = providerId, session = syncSession): Promise<ProviderModelSyncSummary | undefined> {
-  if (session.id !== id || session.status === 'syncing') return undefined
+  if (pendingSync.has(id) || session.id !== id || session.status === 'syncing') return undefined
   // 通知跨页面保留；重试原连接时只更新发起操作的会话，不修改后来打开的页面。
   const retry = () => void syncModels(id, session)
+  const syncKey = ['provider-model-sync-state', id]
+  // 尚未读过状态时，不能把回读到的历史失败归到这次操作。已读但无记录则是有效的空基线。
+  const baseline = queryClient.getQueryData<{ last_check: ProviderModelSyncSummary | null }>(syncKey)
+  const previous = baseline ? (baseline.last_check?.record_id ?? null) : undefined
   session.status = 'syncing'
   session.error = ''
   try {
     const summary = await admin.providers.syncModels(id)
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['provider-models', id] }),
-      queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] }),
-    ])
+    // 同步期间可能已离开当前详情页：主查询失活时改为失效缓存并仅核实仍活跃的关联视图，避免误报刷新失败而吞掉完成提示。
+    const syncActive = Boolean(queryClient.getQueryCache().find({ queryKey: syncKey, exact: true })?.isActive())
+    const refreshKeys = [syncKey, ['provider-models', id], ['providers']]
+    const refreshed = syncActive
+      ? await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+          ['provider-models', id],
+          ['providers'],
+        ])
+      : (await Promise.all(refreshKeys.map((queryKey) => queryClient.cancelQueries({ queryKey }))),
+        await refreshSnapshots(queryClient, refreshKeys))
+    if (refreshed === 'stale') {
+      session.status = 'idle'
+      toast.warning(m.operation_refresh_failed())
+      return undefined
+    }
     session.status = 'success'
     syncToast(summary, changesSheet.reveal, retry)
     return session === syncSession ? summary : undefined
   } catch (error) {
-    await queryClient.invalidateQueries({ queryKey: ['provider-model-sync-state', id] })
+    const outcome = providerWriteOutcome(error)
+    if (outcome !== 'none') {
+      session.status = 'idle'
+      const result = await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+        ['provider-models', id],
+        ['providers'],
+      ])
+      toast.warning(
+        outcome === 'unknown'
+          ? m.providers_write_unknown()
+          : result === 'stale'
+            ? m.operation_refresh_failed()
+            : m.operation_committed(),
+      )
+      return undefined
+    }
+    // 只展示本次手动同步新写入的失败记录，不信任错误正文中的诊断信息。
+    await queryClient.cancelQueries({ queryKey: syncKey, exact: true })
+    await queryClient.invalidateQueries({ queryKey: syncKey, exact: true, refetchType: 'none' })
+    let failure: ProviderModelSyncSummary | undefined
+    try {
+      const { last_check } = await queryClient.fetchQuery({
+        queryKey: syncKey,
+        queryFn: ({ signal }) => admin.providers.syncState(id, signal),
+        retry: false,
+        networkMode: 'always',
+      })
+      if (
+        previous !== undefined &&
+        last_check?.source === 'manual_sync' &&
+        last_check.outcome === 'failure' &&
+        last_check.record_id &&
+        last_check.record_id !== previous
+      )
+        failure = last_check
+    } catch (readError) {
+      toast.warning(localizeBackendErrorMessage(readError))
+    }
     session.status = 'error'
     session.error = modelChangeReason(localizeBackendErrorMessage(error))
-    syncErrorToast(error, changesSheet.reveal, retry)
+    if (failure) syncToast(failure, changesSheet.reveal, retry)
+    else syncErrorToast(error, retry)
     return undefined
   }
 }
@@ -316,7 +385,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
               : 'w-full'} />
       {/if}
       {#if effectiveView === 'connection'}
-        <ProviderConnectionView {provider} onSaved={handleProviderSaved} />
+        <ProviderConnectionView {provider} {staleProviders} {verifyProviderWrite} />
       {:else if effectiveView === 'cost'}
         <ProviderCostView {provider} allowance={provider.is_enabled ? allowance?.entry.snapshot : undefined} />
       {:else if effectiveView === 'allowance'}
@@ -361,7 +430,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
           {provider}
           providers={providersQuery.data ?? []}
           routes={routesQuery.data ?? []}
-          routeReferencesReady={!routesQuery.isPending && !routesQuery.isError}
+          {routeReferencesReady}
           syncing={syncSession.status === 'syncing'}
           onSync={syncModels} />
       {:else}

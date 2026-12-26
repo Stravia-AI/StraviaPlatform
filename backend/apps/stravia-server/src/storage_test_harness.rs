@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use stravia_admin::GatewayAdminExt;
 use stravia_admin::identity::AdminAuth;
-use stravia_core::Gateway;
 use stravia_core::config::{GatewayConfig, SqlStorageConfig, StorageBackendKind};
 use stravia_core::db::models::{
     CreateApiKey, CreateProject, CreateProvider, CreateRoute, CreateTarget,

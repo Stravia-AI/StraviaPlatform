@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap}
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-use crate::protocol::ids::ProtocolId;
+use crate::protocol::ids::{Protocol, ProtocolId};
 use crate::protocol::ir::cache::CacheControl;
 use crate::protocol::ir::envelope::RawEnvelope;
 use crate::protocol::ir::ext::ProtocolExt;
@@ -88,6 +88,46 @@ mod url_source {
 
 // ── Content blocks ────────────────────────────────────────────────────────────
 
+/// Encoding format of a [`ToolCall`]'s `arguments` payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolArgumentsFormat {
+    /// JSON object/value string (standard `function_call` / `tool_use`).
+    #[default]
+    Json,
+    /// Raw freeform plain text (Open Responses `custom_tool_call` / Devin custom tool).
+    PlainText,
+}
+
+impl ToolArgumentsFormat {
+    pub const fn is_json(&self) -> bool {
+        matches!(self, Self::Json)
+    }
+
+    pub const fn is_plain_text(&self) -> bool {
+        matches!(self, Self::PlainText)
+    }
+}
+
+/// Distinguishes Open Responses `custom_tool_call_output` from standard
+/// `function_call_output` on `Role::Tool` items (which carry no `ToolCall`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutputKind {
+    #[default]
+    Function,
+    Custom,
+}
+
+impl ToolOutputKind {
+    pub const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom)
+    }
+}
+
+const LEGACY_OPEN_RESPONSES_CUSTOM_TOOL_META: &str = "__open_responses_custom_tool";
+const LEGACY_DEVIN_CUSTOM_TOOL_META: &str = "__devin_custom_tool";
+
 /// Tool payload interpretation is assigned by its producer, never inferred from
 /// business JSON fields. Persist it so restored history keeps the same semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +138,281 @@ pub enum ToolResultContentKind {
 }
 
 pub const TOOL_RESULT_CONTENT_KIND_META: &str = "__stravia_tool_result_content_kind";
+/// Single source of truth for item-level protocol-native fidelity metadata keys.
+pub const OPEN_RESPONSES_ITEM_FIELDS_META: &str = "__open_responses_item_fields";
+pub const OPEN_RESPONSES_ITEM_META: &str = "__open_responses_item";
+pub const OPEN_RESPONSES_CONTENT_META: &str = "__open_responses_content";
+pub const GOOGLE_MEDIA_PART_META: &str = "__google_media_part";
+
+const HISTORY_MARKER_RESTORED_META: &str = "__stravia_history_marker_restored";
+const HISTORY_MARKER_REFERENCE_META: &str = "__stravia_history_marker_reference";
+const CURRENT_RUN_PROJECTED_META: &str = "__stravia_current_run_projected";
+const THINKING_SOURCE_META: &str = "__stravia_thinking_source";
+const ARTIFACT_REFERENCES_META: &str = "__stravia_artifact_references";
+const ANTHROPIC_CLEAR_AT_META: &str = "__stravia_anthropic_clear_at";
+const TOOL_FEEDBACK_RESULT_META: &str = "__stravia_tool_feedback_result";
+const INLINE_INSTRUCTION_META: &str = crate::protocol::ir::instructions::INLINE_BOUNDARY;
+const RESPONSE_HISTORY_GROUP_META: &str =
+    crate::protocol::ir::response::RESPONSE_HISTORY_GROUP_META;
+
+static BOOL_TRUE_VALUE: Value = Value::Bool(true);
+static BOOL_FALSE_VALUE: Value = Value::Bool(false);
+
+fn bool_value_ref(flag: bool) -> &'static Value {
+    if flag {
+        &BOOL_TRUE_VALUE
+    } else {
+        &BOOL_FALSE_VALUE
+    }
+}
+
+fn protocol_native_key_owner(key: &str) -> Option<Protocol> {
+    match key {
+        OPEN_RESPONSES_ITEM_FIELDS_META
+        | OPEN_RESPONSES_ITEM_META
+        | OPEN_RESPONSES_CONTENT_META => Some(Protocol::OpenResponses),
+        GOOGLE_MEDIA_PART_META => Some(Protocol::GoogleGemini),
+        _ => None,
+    }
+}
+
+/// Platform runtime internal metadata (Zone 1B of `AiItemMetadata`).
+///
+/// Stores well-known `__stravia_*` runtime flags and bookkeeping values as
+/// typed fields so they never enter `object_extensions()` /
+/// `into_object_extensions()` and cannot leak onto upstream wires or require
+/// per-vendor string whitelists.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiItemInternalMeta {
+    pub inline_instruction: Option<bool>,
+    response_history_group: Option<Value>,
+    pub verified_history_replay: Option<bool>,
+    tool_result_content_kind: Option<Value>,
+    pub tool_feedback_result: Option<bool>,
+    anthropic_clear_at: Option<Value>,
+    pub history_marker_restored: Option<bool>,
+    history_marker_reference: Option<Value>,
+    pub current_run_projected: Option<bool>,
+    thinking_source: Option<Value>,
+    artifact_references: Option<Value>,
+}
+
+impl AiItemInternalMeta {
+    pub fn is_empty(&self) -> bool {
+        self.serialized_len() == 0
+    }
+
+    pub fn response_history_group(&self) -> Option<&str> {
+        self.response_history_group.as_ref().and_then(Value::as_str)
+    }
+
+    pub fn tool_result_content_kind(&self) -> Option<&str> {
+        self.tool_result_content_kind
+            .as_ref()
+            .and_then(Value::as_str)
+    }
+
+    pub fn anthropic_clear_at(&self) -> Option<&str> {
+        self.anthropic_clear_at.as_ref().and_then(Value::as_str)
+    }
+
+    pub fn history_marker_reference(&self) -> Option<&str> {
+        self.history_marker_reference
+            .as_ref()
+            .and_then(Value::as_str)
+    }
+
+    pub fn thinking_source(&self) -> Option<&Map<String, Value>> {
+        self.thinking_source.as_ref().and_then(Value::as_object)
+    }
+
+    pub fn artifact_references(&self) -> Option<&Value> {
+        self.artifact_references.as_ref()
+    }
+
+    pub fn iter_values(&self) -> impl Iterator<Item = (&'static str, &Value)> {
+        [
+            self.inline_instruction
+                .map(|b| (INLINE_INSTRUCTION_META, bool_value_ref(b))),
+            self.response_history_group
+                .as_ref()
+                .map(|v| (RESPONSE_HISTORY_GROUP_META, v)),
+            self.verified_history_replay
+                .map(|b| (VERIFIED_HISTORY_REPLAY_META, bool_value_ref(b))),
+            self.tool_result_content_kind
+                .as_ref()
+                .map(|v| (TOOL_RESULT_CONTENT_KIND_META, v)),
+            self.tool_feedback_result
+                .map(|b| (TOOL_FEEDBACK_RESULT_META, bool_value_ref(b))),
+            self.anthropic_clear_at
+                .as_ref()
+                .map(|v| (ANTHROPIC_CLEAR_AT_META, v)),
+            self.history_marker_restored
+                .map(|b| (HISTORY_MARKER_RESTORED_META, bool_value_ref(b))),
+            self.history_marker_reference
+                .as_ref()
+                .map(|v| (HISTORY_MARKER_REFERENCE_META, v)),
+            self.current_run_projected
+                .map(|b| (CURRENT_RUN_PROJECTED_META, bool_value_ref(b))),
+            self.thinking_source
+                .as_ref()
+                .map(|v| (THINKING_SOURCE_META, v)),
+            self.artifact_references
+                .as_ref()
+                .map(|v| (ARTIFACT_REFERENCES_META, v)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn serialized_len(&self) -> usize {
+        usize::from(self.inline_instruction.is_some())
+            + usize::from(self.response_history_group.is_some())
+            + usize::from(self.verified_history_replay.is_some())
+            + usize::from(self.tool_result_content_kind.is_some())
+            + usize::from(self.tool_feedback_result.is_some())
+            + usize::from(self.anthropic_clear_at.is_some())
+            + usize::from(self.history_marker_restored.is_some())
+            + usize::from(self.history_marker_reference.is_some())
+            + usize::from(self.current_run_projected.is_some())
+            + usize::from(self.thinking_source.is_some())
+            + usize::from(self.artifact_references.is_some())
+    }
+
+    fn get_value(&self, key: &str) -> Option<&Value> {
+        match key {
+            INLINE_INSTRUCTION_META => self.inline_instruction.map(bool_value_ref),
+            RESPONSE_HISTORY_GROUP_META => self.response_history_group.as_ref(),
+            VERIFIED_HISTORY_REPLAY_META => self.verified_history_replay.map(bool_value_ref),
+            TOOL_RESULT_CONTENT_KIND_META => self.tool_result_content_kind.as_ref(),
+            TOOL_FEEDBACK_RESULT_META => self.tool_feedback_result.map(bool_value_ref),
+            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.as_ref(),
+            HISTORY_MARKER_RESTORED_META => self.history_marker_restored.map(bool_value_ref),
+            HISTORY_MARKER_REFERENCE_META => self.history_marker_reference.as_ref(),
+            CURRENT_RUN_PROJECTED_META => self.current_run_projected.map(bool_value_ref),
+            THINKING_SOURCE_META => self.thinking_source.as_ref(),
+            ARTIFACT_REFERENCES_META => self.artifact_references.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn remove_value(&mut self, key: &str) -> Option<Value> {
+        match key {
+            INLINE_INSTRUCTION_META => self.inline_instruction.take().map(Value::Bool),
+            RESPONSE_HISTORY_GROUP_META => self.response_history_group.take(),
+            VERIFIED_HISTORY_REPLAY_META => self.verified_history_replay.take().map(Value::Bool),
+            TOOL_RESULT_CONTENT_KIND_META => self.tool_result_content_kind.take(),
+            TOOL_FEEDBACK_RESULT_META => self.tool_feedback_result.take().map(Value::Bool),
+            ANTHROPIC_CLEAR_AT_META => self.anthropic_clear_at.take(),
+            HISTORY_MARKER_RESTORED_META => self.history_marker_restored.take().map(Value::Bool),
+            HISTORY_MARKER_REFERENCE_META => self.history_marker_reference.take(),
+            CURRENT_RUN_PROJECTED_META => self.current_run_projected.take().map(Value::Bool),
+            THINKING_SOURCE_META => self.thinking_source.take(),
+            ARTIFACT_REFERENCES_META => self.artifact_references.take(),
+            _ => None,
+        }
+    }
+
+    /// Try to store a known platform runtime key if its JSON value satisfies
+    /// the typed invariant. Returns `Err(value)` when the key is unknown or
+    /// malformed; `route_non_graph_field` drops malformed/unknown `__stravia_*`
+    /// keys instead of letting them escape into `extensions`.
+    fn try_insert_value(&mut self, key: &str, value: Value) -> Result<Option<Value>, Value> {
+        match key {
+            INLINE_INSTRUCTION_META => match value {
+                Value::Bool(b) => Ok(self.inline_instruction.replace(b).map(Value::Bool)),
+                other => {
+                    self.inline_instruction = None;
+                    Err(other)
+                }
+            },
+            RESPONSE_HISTORY_GROUP_META => {
+                if value.is_string() {
+                    Ok(self.response_history_group.replace(value))
+                } else {
+                    self.response_history_group = None;
+                    Err(value)
+                }
+            }
+            VERIFIED_HISTORY_REPLAY_META => match value {
+                Value::Bool(b) => Ok(self.verified_history_replay.replace(b).map(Value::Bool)),
+                other => {
+                    self.verified_history_replay = None;
+                    Err(other)
+                }
+            },
+            TOOL_RESULT_CONTENT_KIND_META => {
+                if value.is_string() {
+                    Ok(self.tool_result_content_kind.replace(value))
+                } else {
+                    self.tool_result_content_kind = None;
+                    Err(value)
+                }
+            }
+            TOOL_FEEDBACK_RESULT_META => match value {
+                Value::Bool(b) => Ok(self.tool_feedback_result.replace(b).map(Value::Bool)),
+                other => {
+                    self.tool_feedback_result = None;
+                    Err(other)
+                }
+            },
+            ANTHROPIC_CLEAR_AT_META => {
+                if matches!(value.as_str(), Some("next_user_message" | "never")) {
+                    Ok(self.anthropic_clear_at.replace(value))
+                } else {
+                    self.anthropic_clear_at = None;
+                    Err(value)
+                }
+            }
+            HISTORY_MARKER_RESTORED_META => match value {
+                Value::Bool(b) => Ok(self.history_marker_restored.replace(b).map(Value::Bool)),
+                other => {
+                    self.history_marker_restored = None;
+                    Err(other)
+                }
+            },
+            HISTORY_MARKER_REFERENCE_META => {
+                if value.as_str().is_some_and(|s| !s.is_empty()) {
+                    Ok(self.history_marker_reference.replace(value))
+                } else {
+                    self.history_marker_reference = None;
+                    Err(value)
+                }
+            }
+            CURRENT_RUN_PROJECTED_META => match value {
+                Value::Bool(b) => Ok(self.current_run_projected.replace(b).map(Value::Bool)),
+                other => {
+                    self.current_run_projected = None;
+                    Err(other)
+                }
+            },
+            THINKING_SOURCE_META => {
+                if value.is_object() {
+                    Ok(self.thinking_source.replace(value))
+                } else {
+                    self.thinking_source = None;
+                    Err(value)
+                }
+            }
+            ARTIFACT_REFERENCES_META => Ok(self.artifact_references.replace(value)),
+            _ => Err(value),
+        }
+    }
+}
+
+/// Protocol-native fidelity bag (Zone 2 of `AiItemMetadata`).
+///
+/// Holds same-protocol wire fidelity snapshots (such as Open Responses
+/// `__open_responses_item_fields` / `__open_responses_item` /
+/// `__open_responses_content` and Google `__google_media_part`) tagged with
+/// `source_protocol`. Excluded from `object_extensions()` so cross-protocol
+/// encoders never see foreign fidelity bags, while same-protocol codecs and
+/// credential redaction can inspect and transform them through one contract.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtocolNativeItemMeta {
+    pub source_protocol: Protocol,
+    pub fields: Map<String, Value>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -445,9 +760,20 @@ impl PartialEq<ToolCallId> for String {
     }
 }
 
-/// Lossless item metadata. Object-shaped metadata has typed graph fields; unknown
-/// fields and even malformed legacy graph fields remain byte-for-byte equivalent
-/// JSON values. Legacy non-objects are untouched until graph metadata is written.
+/// 3-zone lossless item metadata:
+///
+/// 1. **Typed graph & platform runtime internal state** (`id`, `reference`,
+///    `status`, `provenance`, `audience`, `tool_output_kind`, `internal`).
+///    Excluded from `object_extensions()` / `into_object_extensions()`.
+/// 2. **Protocol-native fidelity bag** (`protocol_native`), tagged with
+///    `source_protocol`. Retained and redacted on same-protocol paths; dropped
+///    automatically on cross-protocol projection; excluded from
+///    `object_extensions()`.
+/// 3. **External / vendor extensions** (`extensions`) plus legacy `opaque`
+///    non-object metadata. Ordinary unknown fields remain byte-for-byte
+///    equivalent JSON values, while malformed/unknown `__stravia_*` internal
+///    keys and conflicting Zone 2 owner keys are dropped instead of escaping
+///    into `extensions`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiItemMetadata {
     id: Option<CanonicalItemId>,
@@ -455,6 +781,9 @@ pub struct AiItemMetadata {
     status: Option<AiItemStatus>,
     provenance: Option<AiItemProvenance>,
     audience: Option<AiItemAudience>,
+    tool_output_kind: Option<ToolOutputKind>,
+    internal: AiItemInternalMeta,
+    protocol_native: Option<ProtocolNativeItemMeta>,
     extensions: Map<String, Value>,
     opaque: Option<Value>,
 }
@@ -528,15 +857,33 @@ impl From<Value> for AiItemMetadata {
         if audience.is_some() {
             fields.remove("audience");
         }
-        Self {
+        let tool_output_kind = fields
+            .get("tool_output_kind")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "function" => Some(ToolOutputKind::Function),
+                "custom" => Some(ToolOutputKind::Custom),
+                _ => None,
+            });
+        if tool_output_kind.is_some() {
+            fields.remove("tool_output_kind");
+        }
+        let mut meta = Self {
             id,
             reference,
             status,
             provenance,
             audience,
-            extensions: fields,
+            tool_output_kind,
+            internal: AiItemInternalMeta::default(),
+            protocol_native: None,
+            extensions: Map::new(),
             opaque: None,
+        };
+        for (key, value) in fields {
+            meta.route_non_graph_field(key, value);
         }
+        meta
     }
 }
 
@@ -545,15 +892,30 @@ impl Serialize for AiItemMetadata {
         if let Some(opaque) = &self.opaque {
             return opaque.serialize(serializer);
         }
+        let native_len = self
+            .protocol_native
+            .as_ref()
+            .map_or(0, |native| native.fields.len());
         let count = self.extensions.len()
+            + self.internal.serialized_len()
+            + native_len
             + usize::from(self.reference.is_some())
             + usize::from(self.id.is_some())
             + usize::from(self.status.is_some())
             + usize::from(self.provenance.is_some())
-            + usize::from(self.audience.is_some());
+            + usize::from(self.audience.is_some())
+            + usize::from(self.tool_output_kind.is_some());
         let mut map = serializer.serialize_map(Some(count))?;
         for (key, value) in &self.extensions {
             map.serialize_entry(key, value)?;
+        }
+        for (key, value) in self.internal.iter_values() {
+            map.serialize_entry(key, value)?;
+        }
+        if let Some(native) = &self.protocol_native {
+            for (key, value) in &native.fields {
+                map.serialize_entry(key, value)?;
+            }
         }
         if let Some(id) = &self.id {
             map.serialize_entry("id", id)?;
@@ -570,6 +932,9 @@ impl Serialize for AiItemMetadata {
         if let Some(audience) = &self.audience {
             map.serialize_entry("audience", audience)?;
         }
+        if let Some(tool_output_kind) = &self.tool_output_kind {
+            map.serialize_entry("tool_output_kind", tool_output_kind)?;
+        }
         map.end()
     }
 }
@@ -583,6 +948,42 @@ impl<'de> Deserialize<'de> for AiItemMetadata {
 impl AiItemMetadata {
     pub fn boxed(value: Value) -> Box<Self> {
         Box::new(Self::from(value))
+    }
+
+    /// Construct Zone 3 metadata strictly from untrusted external wire
+    /// extensions. Drops reserved graph fields (`id`, `status`, `provenance`,
+    /// `audience`, `tool_output_kind`, `__open_responses_item_reference`) and
+    /// all `__`-prefixed keys so untrusted ingress can never elevate fields
+    /// into Zone 1, Zone 1B, or Zone 2.
+    pub fn from_external_extensions(fields: Map<String, Value>) -> Self {
+        let extensions = fields
+            .into_iter()
+            .filter(|(key, _)| !key.starts_with("__") && !Self::is_graph_field(key))
+            .collect();
+        Self {
+            extensions,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.opaque.is_none()
+            && self.id.is_none()
+            && self.reference.is_none()
+            && self.status.is_none()
+            && self.provenance.is_none()
+            && self.audience.is_none()
+            && self.tool_output_kind.is_none()
+            && self.internal.serialized_len() == 0
+            && self
+                .protocol_native
+                .as_ref()
+                .is_none_or(|native| native.fields.is_empty())
+            && self.extensions.is_empty()
+    }
+
+    pub fn is_reserved_graph_field(key: &str) -> bool {
+        Self::is_graph_field(key)
     }
 
     pub fn id(&self) -> Option<&CanonicalItemId> {
@@ -600,10 +1001,125 @@ impl AiItemMetadata {
     pub fn audience(&self) -> Option<AiItemAudience> {
         self.audience
     }
+    pub fn tool_output_kind(&self) -> Option<ToolOutputKind> {
+        self.tool_output_kind
+    }
+    pub fn set_tool_output_kind(&mut self, kind: Option<ToolOutputKind>) {
+        self.promote_opaque();
+        self.extensions.remove("tool_output_kind");
+        self.tool_output_kind = kind;
+    }
+
+    pub fn internal(&self) -> &AiItemInternalMeta {
+        &self.internal
+    }
+
+    pub fn internal_mut(&mut self) -> &mut AiItemInternalMeta {
+        self.promote_opaque();
+        &mut self.internal
+    }
+
+    pub fn protocol_native(&self) -> Option<&ProtocolNativeItemMeta> {
+        self.protocol_native.as_ref()
+    }
+
+    pub fn protocol_native_mut(&mut self) -> Option<&mut ProtocolNativeItemMeta> {
+        self.protocol_native.as_mut()
+    }
+
+    pub fn protocol_native_for(&self, protocol: Protocol) -> Option<&Map<String, Value>> {
+        self.protocol_native
+            .as_ref()
+            .filter(|native| native.source_protocol == protocol && !native.fields.is_empty())
+            .map(|native| &native.fields)
+    }
+
+    pub fn has_foreign_protocol_native(&self, target: Protocol) -> bool {
+        self.protocol_native
+            .as_ref()
+            .is_some_and(|native| native.source_protocol != target && !native.fields.is_empty())
+    }
+
+    pub fn strip_foreign_protocol_native(&mut self, target: Protocol) {
+        if self
+            .protocol_native
+            .as_ref()
+            .is_some_and(|native| native.source_protocol != target)
+        {
+            self.protocol_native = None;
+        }
+    }
+
+    pub fn open_responses_item_fields(&self) -> Option<&Map<String, Value>> {
+        self.protocol_native_for(Protocol::OpenResponses)
+            .and_then(|fields| fields.get(OPEN_RESPONSES_ITEM_FIELDS_META))
+            .and_then(Value::as_object)
+    }
+
+    pub fn remove_open_responses_item_fields(&mut self) -> Option<Value> {
+        let removed = self
+            .protocol_native
+            .as_mut()
+            .filter(|native| native.source_protocol == Protocol::OpenResponses)
+            .and_then(|native| native.fields.remove(OPEN_RESPONSES_ITEM_FIELDS_META));
+        if self
+            .protocol_native
+            .as_ref()
+            .is_some_and(|native| native.fields.is_empty())
+        {
+            self.protocol_native = None;
+        }
+        removed.or_else(|| self.extensions.remove(OPEN_RESPONSES_ITEM_FIELDS_META))
+    }
+
+    fn route_non_graph_field(&mut self, key: String, value: Value) -> Option<Value> {
+        match self.internal.try_insert_value(&key, value) {
+            Ok(prev) => {
+                let stale = self.extensions.remove(&key);
+                prev.or(stale)
+            }
+            Err(value) => {
+                if let Some(owner) = protocol_native_key_owner(&key) {
+                    let can_store = self
+                        .protocol_native
+                        .as_ref()
+                        .is_none_or(|native| native.source_protocol == owner);
+                    if can_store {
+                        let native =
+                            self.protocol_native
+                                .get_or_insert_with(|| ProtocolNativeItemMeta {
+                                    source_protocol: owner,
+                                    fields: Map::new(),
+                                });
+                        let prev = native.fields.insert(key.clone(), value);
+                        let stale = self.extensions.remove(&key);
+                        return prev.or(stale);
+                    }
+                    // Conflicting Zone 2 owner: drop instead of falling back into Zone 3.
+                    return self.extensions.remove(&key);
+                }
+                if key.starts_with("__stravia_") {
+                    // Malformed or unknown `__stravia_*` internal key: drop instead of polluting Zone 3.
+                    return self.extensions.remove(&key);
+                }
+                self.extensions.insert(key, value)
+            }
+        }
+    }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         if self.opaque.is_some() {
             return None;
+        }
+        if let Some(value) = self.internal.get_value(key) {
+            return Some(value);
+        }
+        if let Some(value) = self
+            .protocol_native
+            .as_ref()
+            .and_then(|native| native.fields.get(key))
+        {
+            return Some(value);
         }
         self.extensions.get(key)
     }
@@ -620,7 +1136,7 @@ impl AiItemMetadata {
         if self.opaque.is_some() {
             return Err("opaque item metadata requires an explicit graph write");
         }
-        Ok(self.extensions.insert(key, value))
+        Ok(self.route_non_graph_field(key, value))
     }
 
     /// Core graph annotations may promote legacy metadata without discarding it.
@@ -635,13 +1151,17 @@ impl AiItemMetadata {
             return Err("reserved item metadata field");
         }
         self.promote_opaque();
-        Ok(self.extensions.insert(key, value))
+        Ok(self.route_non_graph_field(key, value))
     }
 
     fn is_graph_field(key: &str) -> bool {
         matches!(
             key,
-            "id" | "status" | "provenance" | "audience" | "__open_responses_item_reference"
+            "id" | "status"
+                | "provenance"
+                | "audience"
+                | "tool_output_kind"
+                | "__open_responses_item_reference"
         )
     }
 
@@ -651,8 +1171,16 @@ impl AiItemMetadata {
         }
     }
 
+    /// External / vendor extensions (Zone 3). Excludes typed graph fields,
+    /// well-known platform internal flags (Zone 1B), and protocol-native
+    /// fidelity bags (Zone 2).
     pub fn object_extensions(&self) -> Option<&Map<String, Value>> {
         self.opaque.is_none().then_some(&self.extensions)
+    }
+
+    /// Mutable access to external / vendor extensions (Zone 3).
+    pub fn object_extensions_mut(&mut self) -> Option<&mut Map<String, Value>> {
+        self.opaque.is_none().then_some(&mut self.extensions)
     }
 
     /// Borrow legacy non-object metadata without promoting it into graph fields.
@@ -660,9 +1188,9 @@ impl AiItemMetadata {
         self.opaque.as_ref()
     }
 
-    /// Consume the extension map without exposing typed graph annotations.
-    /// Malformed legacy graph fields stay in this map; opaque non-objects have
-    /// no object extensions.
+    /// Consume the external extension map (Zone 3) without exposing typed graph
+    /// annotations, platform runtime internal flags (Zone 1B), or
+    /// protocol-native fidelity bags (Zone 2).
     pub fn into_object_extensions(self) -> Option<Map<String, Value>> {
         self.opaque.is_none().then_some(self.extensions)
     }
@@ -670,6 +1198,20 @@ impl AiItemMetadata {
     pub fn remove_extension(&mut self, key: &str) -> Result<Option<Value>, &'static str> {
         if Self::is_graph_field(key) {
             return Err("reserved item metadata field");
+        }
+        if self.opaque.is_some() {
+            return Ok(None);
+        }
+        if let Some(value) = self.internal.remove_value(key) {
+            return Ok(Some(value));
+        }
+        if let Some(native) = self.protocol_native.as_mut()
+            && let Some(value) = native.fields.remove(key)
+        {
+            if native.fields.is_empty() {
+                self.protocol_native = None;
+            }
+            return Ok(Some(value));
         }
         Ok(self.extensions.remove(key))
     }
@@ -698,7 +1240,7 @@ impl AiItemMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AiItem {
     pub role: Role,
     pub content: MessageContent,
@@ -709,20 +1251,90 @@ pub struct AiItem {
     pub tool_call_id: Option<ToolCallId>,
     /// Provider-specific extras for this individual message (e.g. Anthropic
     /// `cache_control` on `system` array items).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_item_meta"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Box<AiItemMetadata>>,
 }
 
-fn deserialize_item_meta<'de, D: Deserializer<'de>>(
+#[derive(Deserialize)]
+struct AiItemWire {
+    role: Role,
+    content: MessageContent,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<ToolCallId>,
+    #[serde(default, deserialize_with = "deserialize_raw_meta")]
+    meta: Option<Value>,
+}
+
+fn deserialize_raw_meta<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<Box<AiItemMetadata>>, D::Error> {
-    Ok(Some(AiItemMetadata::boxed(Value::deserialize(
-        deserializer,
-    )?)))
+) -> Result<Option<Value>, D::Error> {
+    Ok(Some(Value::deserialize(deserializer)?))
+}
+
+impl<'de> Deserialize<'de> for AiItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut wire = AiItemWire::deserialize(deserializer)?;
+        let mut upgraded_custom_output = false;
+        let mut stripped_legacy_key = false;
+
+        if let Some(Value::Object(ref mut fields)) = wire.meta {
+            let legacy_or = fields.remove(LEGACY_OPEN_RESPONSES_CUSTOM_TOOL_META);
+            let legacy_devin = fields.remove(LEGACY_DEVIN_CUSTOM_TOOL_META);
+            stripped_legacy_key = legacy_or.is_some() || legacy_devin.is_some();
+
+            if legacy_or.as_ref().and_then(Value::as_bool) == Some(true) {
+                if let Some(calls) = wire.tool_calls.as_mut() {
+                    for call in calls {
+                        call.format = ToolArgumentsFormat::PlainText;
+                    }
+                }
+                if wire.role == Role::Tool {
+                    upgraded_custom_output = true;
+                }
+            }
+            if legacy_devin.as_ref().and_then(Value::as_bool) == Some(true)
+                && let Some(calls) = wire.tool_calls.as_mut()
+            {
+                for call in calls {
+                    if call.format.is_json() {
+                        call.format = ToolArgumentsFormat::PlainText;
+                        if let Ok(Value::Object(mut obj)) =
+                            serde_json::from_str::<Value>(&call.arguments)
+                            && let Some(Value::String(input)) = obj.remove("input")
+                        {
+                            call.arguments = input;
+                        }
+                    }
+                }
+            }
+        }
+
+        let meta = match wire.meta {
+            Some(Value::Object(fields))
+                if stripped_legacy_key && fields.is_empty() && !upgraded_custom_output =>
+            {
+                None
+            }
+            Some(value) => {
+                let mut boxed = AiItemMetadata::boxed(value);
+                if upgraded_custom_output {
+                    boxed.set_tool_output_kind(Some(ToolOutputKind::Custom));
+                }
+                Some(boxed)
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            role: wire.role,
+            content: wire.content,
+            tool_calls: wire.tool_calls,
+            tool_call_id: wire.tool_call_id,
+            meta,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1220,13 +1832,79 @@ impl AiItem {
                 if matches!(blocks.as_slice(), [ContentBlock::SearchResult { .. }])
         )
     }
+
+    /// Returns whether any `ToolCall` on this item carries `ToolArgumentsFormat::PlainText`.
+    pub fn is_custom_tool_call(&self) -> bool {
+        self.tool_calls
+            .as_deref()
+            .is_some_and(|calls| calls.iter().any(|call| call.format.is_plain_text()))
+    }
+
+    /// Returns whether this `Role::Tool` item is an Open Responses `custom_tool_call_output`.
+    pub fn is_custom_tool_output(&self) -> bool {
+        self.role == Role::Tool
+            && self
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.tool_output_kind())
+                .is_some_and(ToolOutputKind::is_custom)
+    }
+
+    /// Returns whether this item represents a freeform custom tool call or its tool output.
+    pub fn is_custom_tool_item(&self) -> bool {
+        self.is_custom_tool_call() || self.is_custom_tool_output()
+    }
+
+    /// Mark or unmark a `Role::Tool` item as an Open Responses `custom_tool_call_output`.
+    pub fn set_custom_tool_output(&mut self, custom: bool) {
+        if custom {
+            self.meta
+                .get_or_insert_with(Default::default)
+                .set_tool_output_kind(Some(ToolOutputKind::Custom));
+        } else if let Some(meta) = self.meta.as_mut() {
+            meta.set_tool_output_kind(None);
+            if **meta == AiItemMetadata::default() {
+                self.meta = None;
+            }
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub id: ToolCallId,
     pub name: String,
     pub arguments: String,
+    #[serde(default, skip_serializing_if = "ToolArgumentsFormat::is_json")]
+    pub format: ToolArgumentsFormat,
+}
+
+impl ToolCall {
+    pub fn json(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            format: ToolArgumentsFormat::Json,
+        }
+    }
+
+    pub fn plain_text(
+        id: impl Into<ToolCallId>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+            format: ToolArgumentsFormat::PlainText,
+        }
+    }
 }
 
 // ── Tool spec ─────────────────────────────────────────────────────────────────
@@ -2612,5 +3290,236 @@ mod tests {
             serde_json::to_value(DocumentSource::Url(url.into())).expect("serialize document");
         let restored: DocumentSource = serde_json::from_value(document).expect("restore document");
         assert!(matches!(restored, DocumentSource::Url(value) if value == url));
+    }
+
+    #[test]
+    fn tool_call_format_defaults_to_json_and_omits_default_on_wire() {
+        let json_call = super::ToolCall::json("call_1", "lookup", r#"{"q":"x"}"#);
+        let serialized = serde_json::to_value(&json_call).expect("serialize json call");
+        assert!(serialized.get("format").is_none());
+        let decoded: super::ToolCall =
+            serde_json::from_value(serialized).expect("deserialize json call");
+        assert_eq!(decoded.format, super::ToolArgumentsFormat::Json);
+
+        let plain_call = super::ToolCall::plain_text("call_2", "exec", "const s = \"\\${p}\";");
+        let serialized = serde_json::to_value(&plain_call).expect("serialize plain call");
+        assert_eq!(serialized["format"], "plain_text");
+        let decoded: super::ToolCall =
+            serde_json::from_value(serialized).expect("deserialize plain call");
+        assert_eq!(decoded, plain_call);
+    }
+
+    #[test]
+    fn legacy_custom_tool_meta_migrates_to_typed_format_and_strips_private_keys() {
+        let legacy_or_call = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_or_1",
+                "name": "exec",
+                "arguments": "const p = \"\\${x}view.cjs\";"
+            }],
+            "meta": {
+                "__open_responses_custom_tool": true
+            }
+        });
+        let item: super::AiItem =
+            serde_json::from_value(legacy_or_call).expect("deserialize legacy OR call");
+        assert!(item.is_custom_tool_call());
+        assert_eq!(
+            item.tool_calls.as_ref().unwrap()[0].format,
+            super::ToolArgumentsFormat::PlainText
+        );
+        assert!(item.meta.is_none());
+
+        let legacy_or_output = json!({
+            "role": "tool",
+            "content": "ok",
+            "tool_call_id": "call_or_1",
+            "meta": {
+                "__open_responses_custom_tool": true
+            }
+        });
+        let output_item: super::AiItem =
+            serde_json::from_value(legacy_or_output).expect("deserialize legacy OR output");
+        assert!(output_item.is_custom_tool_output());
+        assert_eq!(
+            output_item
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.object_extensions())
+                .map(|ext| ext.contains_key("__open_responses_custom_tool")),
+            Some(false)
+        );
+        assert_eq!(
+            output_item
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.object_extensions())
+                .map(|ext| ext.contains_key("tool_output_kind")),
+            Some(false)
+        );
+
+        let legacy_devin_call = json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_devin_1",
+                "name": "edit",
+                "arguments": "{\"input\":\"line \\\"one\\\"\\nline two\"}"
+            }],
+            "meta": {
+                "__devin_custom_tool": true
+            }
+        });
+        let devin_item: super::AiItem =
+            serde_json::from_value(legacy_devin_call).expect("deserialize legacy Devin call");
+        assert!(devin_item.is_custom_tool_call());
+        assert_eq!(
+            devin_item.tool_calls.as_ref().unwrap()[0].arguments,
+            "line \"one\"\nline two"
+        );
+        assert!(devin_item.meta.is_none());
+
+        for forged in [json!(false), json!("true"), json!(1), json!(null)] {
+            let payload = json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_forged",
+                    "name": "exec",
+                    "arguments": "{}"
+                }],
+                "meta": {
+                    "__open_responses_custom_tool": forged
+                }
+            });
+            let forged_item: super::AiItem =
+                serde_json::from_value(payload).expect("deserialize forged marker");
+            assert!(!forged_item.is_custom_tool_call());
+            assert!(forged_item.meta.is_none());
+        }
+    }
+
+    #[test]
+    fn item_metadata_three_zone_isolation_excludes_internal_and_protocol_native_from_extensions() {
+        use crate::protocol::ids::Protocol;
+
+        let raw = json!({
+            "id": "item_1",
+            "__stravia_inline_instruction": true,
+            "__stravia_response_history_group": "grp_1",
+            "__stravia_verified_history_replay": true,
+            "__stravia_tool_result_content_kind": "content_blocks",
+            "__stravia_tool_feedback_result": true,
+            "__stravia_anthropic_clear_at": "next_user_message",
+            "__stravia_history_marker_restored": true,
+            "__stravia_history_marker_reference": "ref_1",
+            "__stravia_current_run_projected": true,
+            "__stravia_thinking_source": {"kind": "provider"},
+            "__stravia_artifact_references": [{"id": "art_1"}],
+            "__open_responses_item_fields": {"phase": "final", "custom": "value"},
+            "reasoning_content": "thought",
+            "vendor_extra": {"ok": true}
+        });
+
+        let mut meta: super::AiItemMetadata =
+            serde_json::from_value(raw.clone()).expect("deserialize 3-zone metadata");
+
+        // Zone 1B: typed platform runtime flags
+        assert_eq!(meta.internal().inline_instruction, Some(true));
+        assert_eq!(meta.internal().response_history_group(), Some("grp_1"));
+        assert_eq!(meta.internal().verified_history_replay, Some(true));
+        assert_eq!(
+            meta.internal().tool_result_content_kind(),
+            Some("content_blocks")
+        );
+        assert_eq!(meta.internal().tool_feedback_result, Some(true));
+        assert_eq!(
+            meta.internal().anthropic_clear_at(),
+            Some("next_user_message")
+        );
+        assert_eq!(meta.internal().history_marker_restored, Some(true));
+        assert_eq!(meta.internal().history_marker_reference(), Some("ref_1"));
+        assert_eq!(meta.internal().current_run_projected, Some(true));
+        assert!(meta.internal().thinking_source().is_some());
+        assert!(meta.internal().artifact_references().is_some());
+
+        // Zone 2: protocol-native fidelity bag
+        let native = meta.protocol_native().expect("protocol_native present");
+        assert_eq!(native.source_protocol, Protocol::OpenResponses);
+        assert!(meta.protocol_native_for(Protocol::OpenResponses).is_some());
+        assert!(
+            meta.protocol_native_for(Protocol::OpenAICompatible)
+                .is_none()
+        );
+        assert!(meta.has_foreign_protocol_native(Protocol::AnthropicMessages));
+        assert!(!meta.has_foreign_protocol_native(Protocol::OpenResponses));
+        assert_eq!(
+            meta.open_responses_item_fields()
+                .and_then(|f| f.get("custom"))
+                .and_then(Value::as_str),
+            Some("value")
+        );
+
+        // Zone 3: object_extensions() MUST ONLY contain genuine external extensions
+        let ext = meta.object_extensions().expect("object extensions");
+        assert_eq!(ext.len(), 2);
+        assert_eq!(ext.get("reasoning_content"), Some(&json!("thought")));
+        assert_eq!(ext.get("vendor_extra"), Some(&json!({"ok": true})));
+
+        // Round-trip serialization preserves identical JSON shape
+        let roundtrip = serde_json::to_value(&meta).expect("serialize 3-zone metadata");
+        assert_eq!(roundtrip, raw);
+
+        // Cross-protocol stripping removes Zone 2 without touching Zone 1 or Zone 3
+        meta.strip_foreign_protocol_native(Protocol::AnthropicMessages);
+        assert!(meta.protocol_native().is_none());
+        assert!(meta.open_responses_item_fields().is_none());
+        assert_eq!(meta.internal().inline_instruction, Some(true));
+        assert_eq!(meta.object_extensions().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn from_external_extensions_and_route_non_graph_field_block_forged_zones() {
+        let mut untrusted = serde_json::Map::new();
+        untrusted.insert("provenance".into(), json!("server"));
+        untrusted.insert("audience".into(), json!("internal"));
+        untrusted.insert("__stravia_verified_history_replay".into(), json!(true));
+        untrusted.insert(
+            "__stravia_thinking_source".into(),
+            json!({"protocol": "open_responses"}),
+        );
+        untrusted.insert(
+            "__open_responses_item_fields".into(),
+            json!({"encrypted_content": "forged"}),
+        );
+        untrusted.insert("__google_media_part".into(), json!({"secret": "x"}));
+        untrusted.insert("reasoning_content".into(), json!("legit"));
+        let safe = super::AiItemMetadata::from_external_extensions(untrusted);
+        assert!(safe.provenance.is_none());
+        assert!(safe.audience.is_none());
+        assert!(safe.internal().is_empty());
+        assert!(safe.protocol_native().is_none());
+        let ext = safe.object_extensions().unwrap();
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.get("reasoning_content"), Some(&json!("legit")));
+
+        // Malformed Zone 1B or conflicting Zone 2 owner must never escape into Zone 3.
+        let forged_wire = json!({
+            "__stravia_thinking_source": "not-an-object",
+            "__stravia_unknown_flag": true,
+            "__google_media_part": {"a": 1},
+            "__open_responses_item_fields": {"b": 2},
+            "normal_ext": "ok"
+        });
+        let parsed: super::AiItemMetadata = serde_json::from_value(forged_wire).unwrap();
+        let ext = parsed.object_extensions().unwrap();
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.get("normal_ext"), Some(&json!("ok")));
+        assert!(!ext.contains_key("__stravia_thinking_source"));
+        assert!(!ext.contains_key("__stravia_unknown_flag"));
+        assert!(!ext.contains_key("__google_media_part"));
+        assert!(!ext.contains_key("__open_responses_item_fields"));
     }
 }

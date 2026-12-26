@@ -374,6 +374,28 @@ macro_rules! download_job_columns {
     };
 }
 
+async fn ensure_download_slot(
+    conn: &mut sqlx::PgConnection<'_>,
+    worker_id: &str,
+    engine_id: &str,
+    model: &str,
+) -> anyhow::Result<()> {
+    if let Some((id, status)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, status FROM worker_model_download_jobs \
+         WHERE worker_id = $1 AND engine_id = $2 AND worker_model_id = $3 \
+           AND status IN ('queued', 'running', 'paused')",
+    )
+    .bind(worker_id)
+    .bind(engine_id)
+    .bind(model)
+    .fetch_optional(conn)
+    .await?
+    {
+        return Err(crate::storage::active_download_conflict(model, id, status).into());
+    }
+    Ok(())
+}
+
 async fn collect_pg_worker_blockers(
     conn: &mut sqlx::PgConnection<'_>,
     worker_id: &str,
@@ -518,10 +540,68 @@ impl WorkerStore for PostgresStorage {
         rows.into_iter().map(WorkerRow::try_into_record).collect()
     }
 
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>> {
+        if current_id == target_id {
+            return Ok(None);
+        }
+        let mut tx = self.pool.begin().await?;
+        // 反向切换也按同一顺序锁定；再锁凭据，与轮换的锁顺序一致。
+        sqlx::query("SELECT id FROM workers WHERE id IN ($1, $2) ORDER BY id FOR UPDATE")
+            .bind(current_id)
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+        let now = now_ms();
+        let credential = sqlx::query(
+            "SELECT 1 FROM worker_credentials WHERE worker_id = $1 AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > $2) LIMIT 1 FOR UPDATE",
+        )
+        .bind(target_id)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if credential.is_none() {
+            return Ok(None);
+        }
+        let Some(target) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'active', updated_at = $1 \
+             WHERE id = $2 AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining', 'disabled') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(target_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let Some(current) = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET admin_state = 'disabled', updated_at = $1 \
+             WHERE id = $2 AND deployment_mode = 'remote' \
+             AND admin_state IN ('active', 'draining') RETURNING ",
+            worker_columns!()
+        ))
+        .bind(now)
+        .bind(current_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let pair = (current.try_into_record()?, target.try_into_record()?);
+        tx.commit().await?;
+        Ok(Some(pair))
+    }
+
     async fn update_worker(
         &self,
         worker_id: &str,
-        input: UpdateWorker,
+        mut input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>> {
         if let Some(name) = input.name.as_deref() {
             normalize_non_empty(name, "worker name")?;
@@ -542,6 +622,7 @@ impl WorkerStore for PostgresStorage {
             return Ok(None);
         };
         let mut current = current.try_into_record()?;
+        input.apply_policy(&mut current.node_policy);
         if let Some(name) = input.name {
             current.name = normalize_non_empty(&name, "worker name")?;
         }
@@ -553,9 +634,6 @@ impl WorkerStore for PostgresStorage {
         }
         if let Some(admin_state) = input.admin_state {
             current.admin_state = admin_state;
-        }
-        if let Some(node_policy) = input.node_policy {
-            current.node_policy = node_policy;
         }
         if let Some(cost_config_json) = input.cost_config_json {
             current.cost_config_json = cost_config_json;
@@ -581,6 +659,34 @@ impl WorkerStore for PostgresStorage {
         .await?;
         tx.commit().await?;
         Ok(Some(updated.try_into_record()?))
+    }
+
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut tx = self.pool.begin().await?;
+        // 在 UPDATE 的行锁下合并当前值；空策略序列化时省略 extension_policies。
+        let updated = sqlx::query_as::<_, WorkerRow>(concat!(
+            "UPDATE workers SET node_policy = jsonb_set(node_policy, '{extension_policies}', \
+                COALESCE(node_policy->'extension_policies', '{}'::jsonb) \
+                || jsonb_build_object($1::text, $2::jsonb)), updated_at = $3 \
+             WHERE id = $4 RETURNING ",
+            worker_columns!()
+        ))
+        .bind(namespace)
+        .bind(Json(policy))
+        .bind(now_ms())
+        .bind(worker_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(WorkerRow::try_into_record)
+        .transpose()?;
+        tx.commit().await?;
+        Ok(updated)
     }
 
     async fn update_worker_snapshots(
@@ -706,6 +812,11 @@ impl WorkerStore for PostgresStorage {
                 created_at: now,
             },
         })
+    }
+
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT t.worker_id, t.token_hash FROM worker_enrollment_tokens t JOIN workers w ON w.id = t.worker_id")
+            .fetch_all(&self.pool).await?)
     }
 
     async fn list_enrollment_tokens(
@@ -1683,36 +1794,13 @@ impl WorkerStore for PostgresStorage {
         let total_bytes = i64::try_from(input.total_bytes).context("total_bytes overflow")?;
 
         let mut tx = self.pool.begin().await?;
+        // 创建和失败重试都先锁节点，再检查活跃任务；部分唯一索引兜底。
         let worker_exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM workers WHERE id = $1 FOR SHARE")
+            sqlx::query_scalar("SELECT id FROM workers WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(&worker_id)
                 .fetch_optional(&mut *tx)
                 .await?;
         anyhow::ensure!(worker_exists.is_some(), "worker not found: {worker_id}");
-
-        if let Some((existing_id, existing_status)) = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, status FROM worker_model_download_jobs \
-             WHERE worker_id = $1 AND engine_id = $2 AND worker_model_id = $3 \
-               AND status IN ('queued', 'running', 'paused') \
-             LIMIT 1 FOR UPDATE",
-        )
-        .bind(&worker_id)
-        .bind(&engine_id)
-        .bind(&worker_model_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            return Err(ResourceInUseError::new(
-                "download job already active for model",
-                vec![ResourceBlocker {
-                    kind: "model_download_job".to_owned(),
-                    id: existing_id,
-                    label: worker_model_id,
-                    detail: Some(existing_status),
-                }],
-            )
-            .into());
-        }
 
         let id = new_uuid_v7();
         let row = sqlx::query_as::<_, DownloadJobRow>(concat!(
@@ -1721,6 +1809,8 @@ impl WorkerStore for PostgresStorage {
               total_bytes, downloaded_bytes, selected_mirror, retry_count, error_code, \
               error_message, created_at, updated_at, finished_at) \
              VALUES ($1, $2, $3, $4, 'queued', 'preflight', $5, $6, 0, $7, 0, NULL, NULL, $8, $9, NULL) \
+             ON CONFLICT (worker_id, engine_id, worker_model_id) \
+             WHERE status IN ('queued', 'running', 'paused') DO NOTHING \
              RETURNING ",
             download_job_columns!()
         ))
@@ -1733,8 +1823,15 @@ impl WorkerStore for PostgresStorage {
         .bind(&selected_mirror)
         .bind(now)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(row) = row else {
+            // 唯一索引只仲裁同模型活跃任务。另一事务可能已在两条语句之间结束任务。
+            ensure_download_slot(&mut tx, &worker_id, &engine_id, &worker_model_id).await?;
+            return Err(
+                ResourceInUseError::new("download job already active for model", vec![]).into(),
+            );
+        };
         tx.commit().await?;
         row.try_into_record()
     }
@@ -1874,6 +1971,15 @@ impl WorkerStore for PostgresStorage {
             .context("total_bytes overflow")?;
 
         let mut tx = self.pool.begin().await?;
+        if transition
+            .expected_statuses
+            .contains(&WorkerDownloadJobStatus::Failed)
+            && transition.next_status.is_active()
+        {
+            // 与入队保持相同锁序；后续语句在 READ COMMITTED 下可见先行事务提交的活跃任务。
+            sqlx::query("SELECT id FROM workers WHERE id = (SELECT worker_id FROM worker_model_download_jobs WHERE id = $1) FOR NO KEY UPDATE")
+                .bind(job_id).fetch_optional(&mut *tx).await?;
+        }
         let Some(row) = sqlx::query_as::<_, DownloadJobRow>(concat!(
             "SELECT ",
             download_job_columns!(),
@@ -1886,6 +1992,11 @@ impl WorkerStore for PostgresStorage {
             return Ok(None);
         };
         let current = row.try_into_record()?;
+        if transition.expected_statuses == [WorkerDownloadJobStatus::Failed]
+            && current.status != WorkerDownloadJobStatus::Failed
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(
             transition.expected_statuses.contains(&current.status),
             "unexpected download job status {}; expected one of {:?}",
@@ -1893,6 +2004,15 @@ impl WorkerStore for PostgresStorage {
             transition.expected_statuses
         );
         TransitionDownloadJob::validate_transition(current.status, transition.next_status)?;
+        if current.status == WorkerDownloadJobStatus::Failed {
+            ensure_download_slot(
+                &mut tx,
+                &current.worker_id,
+                &current.engine_id,
+                &current.worker_model_id,
+            )
+            .await?;
+        }
 
         let next_stage = transition.stage.unwrap_or(current.stage);
         let next_downloaded = downloaded_patch.unwrap_or(current.downloaded_bytes as i64);

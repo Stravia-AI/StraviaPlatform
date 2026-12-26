@@ -1,7 +1,8 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page, type Route } from '@playwright/test'
 
 import type { ProviderModelDetail, ProviderModelSummary } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 const providerId = 'editing-provider'
 const basePath = `/providers/${providerId}`
@@ -38,7 +39,10 @@ function applyChanges(detail: Detail, changes: Record<string, unknown>): Detail 
   const metadata = structuredClone(detail.metadata)
   if ('name' in changes) metadata.name = changes.name as string | null
   if ('description' in changes) metadata.description = changes.description as string | null
-  if ('limit.context' in changes) metadata.limit = { context: changes['limit.context'] as number | null }
+  for (const key of ['context', 'output'] as const) {
+    if (`limit.${key}` in changes)
+      metadata.limit = { ...metadata.limit, [key]: changes[`limit.${key}`] as number | null }
+  }
   if ('reasoning_efforts' in changes) metadata.reasoning_efforts = changes.reasoning_efforts as string[]
   if ('modalities.input' in changes || 'modalities.output' in changes) {
     metadata.modalities = {
@@ -87,13 +91,13 @@ async function setup(page: Page): Promise<Fixture> {
     failInventory: false,
     inventoryReads: 0,
   }
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (request.method() === 'GET' && path === '/providers') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
     } else if (request.method() === 'GET' && path === basePath) {
       await route.fulfill({ json: { data: provider } })
     } else if (request.method() === 'GET' && path === `${basePath}/models`) {
@@ -104,33 +108,35 @@ async function setup(page: Page): Promise<Fixture> {
           : {
               json: {
                 data: {
-                  models: Object.values(fixture.details).map((detail) => ({
-                    ...detail,
-                    name: detail.metadata.name,
-                    specification: {
-                      limit: detail.metadata.limit,
-                      modalities: null,
-                      reasoning_efforts: detail.metadata.reasoning_efforts,
-                    },
-                  })),
+                  ...routePage(
+                    Object.values(fixture.details).map((detail) => ({
+                      ...detail,
+                      name: detail.metadata.name,
+                      specification: {
+                        limit: detail.metadata.limit,
+                        modalities: null,
+                        reasoning_efforts: detail.metadata.reasoning_efforts,
+                      },
+                    })),
+                  ),
                 },
               },
             },
       )
     } else if (request.method() === 'GET' && path === `${basePath}/model`) {
-      const id = url.searchParams.get('model')!
+      const id = url.searchParams.get('model_id')!
       fixture.reads.push(id)
       const detail = fixture.details[id]
       if (fixture.read) await fixture.read(route, detail)
       else await route.fulfill({ json: { data: detail } })
-    } else if (request.method() === 'PUT' && path === `${basePath}/model`) {
+    } else if (request.method() === 'PATCH' && path === `${basePath}/model`) {
       const body = request.postDataJSON() as Record<string, unknown>
       fixture.writes.push(body)
       const detail =
-        fixture.details[url.searchParams.get('model') ?? String(body.model_id)] ?? fixture.details['model-a']
+        fixture.details[url.searchParams.get('model_id') ?? String(body.model_id)] ?? fixture.details['model-a']
       if (fixture.save) await fixture.save(route, detail, body)
       else await route.fulfill({ json: { data: detail } })
-    } else if (request.method() === 'PUT' && path === `${basePath}/model/selection`) {
+    } else if (request.method() === 'PATCH' && path === `${basePath}/model/selection`) {
       const body = request.postDataJSON() as Record<string, unknown>
       fixture.selections.push(body)
       const detail = fixture.details['model-a']
@@ -153,13 +159,63 @@ async function openModel(page: Page, name: string) {
   await page.getByRole('row').filter({ hasText: name }).getByRole('cell').filter({ hasText: name }).click()
 }
 
+test('max output can be set from the inventory, cleared and restored independently', async ({ page }) => {
+  const fixture = await setup(page)
+  await page.route('**/api/v1/settings/rpm_admission', (route) =>
+    route.fulfill({ json: { data: settingResponse(route) } }),
+  )
+  fixture.save = async (route, detail, body) => {
+    const saved = {
+      ...applyChanges(detail, body.changes as Record<string, unknown>),
+      revision: detail.revision + 1,
+      pinned_fields: ['limit.output'],
+      restorable_fields: ['limit.output'],
+    }
+    fixture.details[detail.id] = saved
+    await route.fulfill({ json: { data: saved } })
+  }
+  const cell = page.getByRole('button', { name: 'Max output tokens model-a', exact: true })
+  await cell.click()
+  await page.getByRole('spinbutton', { name: 'Max output tokens' }).fill('96000')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect.poll(() => fixture.writes.map((write) => write.changes)).toEqual([{ 'limit.output': 96000 }])
+  await expect(cell).toContainText('96')
+  await openModel(page, 'Alpha Model')
+  const output = page.locator('#provider-model-limit-output')
+  await expect(output).toHaveValue('96000')
+  await output.fill('')
+  await expect(page.locator('#provider-model-limit-context')).toHaveValue('128000')
+  await page.getByRole('button', { name: 'Save model', exact: true }).click()
+  await expect.poll(() => fixture.writes[1]?.changes).toEqual({ 'limit.output': null })
+  let restored: unknown
+  await page.route('**/model/restore-sync', async (route) => {
+    restored = route.request().postDataJSON().fields
+    const detail = fixture.details['model-a']
+    await route.fulfill({
+      json: {
+        data: {
+          ...applyChanges(detail, { 'limit.output': 32000 }),
+          revision: detail.revision + 1,
+          pinned_fields: [],
+          restorable_fields: [],
+        },
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Restore sync Max output tokens' }).click()
+  await expect(output).toHaveValue('32000')
+  expect(restored).toEqual(['limit.output'])
+})
+
 for (const surface of ['detail', 'cell'] as const) {
   test(`${surface} modality editing keeps custom choices available and saves independent directions`, async ({
     page,
   }) => {
     const fixture = await setup(page)
     fixture.details['model-a'].metadata.modalities = { input: ['text', 'binary'], output: ['text'] }
-    await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+    await page.route('**/api/v1/settings/rpm_admission', (route) =>
+      route.fulfill({ json: { data: settingResponse(route) } }),
+    )
     if (surface === 'detail') await openModel(page, 'Alpha Model')
     else await page.getByRole('button', { name: 'Modalities model-a', exact: true }).click()
 
@@ -185,7 +241,9 @@ for (const surface of ['detail', 'cell'] as const) {
 
 test('rejected peak pricing retains the model draft and clears the error when discarded', async ({ page }) => {
   const fixture = await setup(page)
-  await page.route('**/api/v1/settings/rpm_admission', (route) => route.fulfill({ json: { data: null } }))
+  await page.route('**/api/v1/settings/rpm_admission', (route) =>
+    route.fulfill({ json: { data: settingResponse(route) } }),
+  )
   fixture.details['model-a'].metadata.cost = {
     input: '1',
     peak: { timezone: 'UTC', weekdays: [1], ranges: [{ start: '09:00', end: '10:00' }], multiplier: '1' },
@@ -283,9 +341,9 @@ test('detail footer saves an RPM-only change once without rewriting the model sp
   const rpmWrites: unknown[] = []
   await page.route('**/api/v1/settings/rpm_admission', async (route) => {
     if (route.request().method() === 'PUT') {
-      rpmWrites.push(JSON.parse(route.request().postDataJSON().value))
-      await route.fulfill({ json: { data: null } })
-    } else await route.fulfill({ json: { data: null } })
+      rpmWrites.push(route.request().postDataJSON().setting.value)
+      await route.fulfill({ json: { data: settingResponse(route) } })
+    } else await route.fulfill({ json: { data: settingResponse(route) } })
   })
   await openModel(page, 'Alpha Model')
   await page.getByRole('spinbutton', { name: 'Requests per minute', exact: true }).fill('12')
@@ -305,7 +363,7 @@ test('RPM failure after a successful specification save protects the remaining d
     if (route.request().method() === 'PUT' && ++writes === 1) {
       await gate.promise
       await route.fulfill({ status: 400, json: { error: 'RPM unavailable' } })
-    } else await route.fulfill({ json: { data: null } })
+    } else await route.fulfill({ json: { data: settingResponse(route) } })
   })
   fixture.save = async (route, detail, body) => {
     const saved = applyChanges(detail, body.changes as Record<string, unknown>)
@@ -345,15 +403,16 @@ test('late Alpha detail cannot replace Beta after an in-app model switch', async
   }
   await openModel(page, 'Alpha Model')
   await expect.poll(() => fixture.reads).toEqual(['model-a'])
+  const cancelled = page.waitForEvent(
+    'requestfailed',
+    (request) => new URL(request.url()).searchParams.get('model_id') === 'model-a',
+  )
   await page.evaluate(() => history.back())
   await expect(page).toHaveURL(`/admin${basePath}?view=models`)
   await openModel(page, 'Beta Model')
   await expect(nameField(page)).toHaveValue('Beta Model')
-  const lateResponse = page.waitForResponse(
-    (response) => new URL(response.url()).searchParams.get('model') === 'model-a',
-  )
   gate.resolve()
-  await (await lateResponse).finished()
+  await cancelled
   await expect(nameField(page)).toHaveValue('Beta Model')
   await expect(page).toHaveURL(/model=model-b/)
   await expect(nameField(page)).toBeEnabled()
@@ -410,6 +469,37 @@ async function chooseManualTemplate(page: Page) {
   await page.getByRole('button', { name: 'Continue' }).click()
 }
 
+test('a missing model after an uncertain creation keeps the draft editable without automatic replay', async ({
+  page,
+}) => {
+  await setup(page)
+  let attempts = 0
+  await page.route(`**/api/v1/providers/${providerId}/model/prepare`, (route) =>
+    route.fulfill({ json: { data: model('gpt-5.4', 'Manual Model') } }),
+  )
+  await page.route(`**/api/v1/providers/${providerId}/models`, (route) => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    attempts++
+    return route.abort('failed')
+  })
+  await page.route(`**/api/v1/providers/${providerId}/model?model_id=gpt-5.4`, (route) =>
+    route.fulfill({
+      status: 404,
+      json: { code: 'PROVIDER_MODEL_NOT_FOUND', message: 'Not found', commit_state: 'none', retryable: false },
+    }),
+  )
+  await chooseManualTemplate(page)
+  await nameField(page).fill('My manual draft')
+  const save = page.getByRole('button', { name: 'Add model', exact: true })
+  await save.click()
+  await expect(
+    page.getByText('The model was not created. Your draft is intact. You can submit it again.'),
+  ).toBeVisible()
+  await expect(nameField(page)).toHaveValue('My manual draft')
+  await expect(save).toBeEnabled()
+  expect(attempts).toBe(1)
+})
+
 test('mobile manual drawer retains dirty fields on Keep and closes only after confirmed discard', async ({ page }) => {
   await setup(page)
   await page.route(`**/api/v1/providers/${providerId}/model/prepare`, (route) =>
@@ -441,10 +531,10 @@ test('cancelling manual preparation prevents late results from reopening the edi
   })
   await chooseManualTemplate(page)
   await expect.poll(() => preparing).toBe(true)
+  const cancelled = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/model/prepare'))
   await page.getByRole('dialog', { name: 'Add a model manually' }).getByRole('button', { name: 'Cancel' }).click()
-  const lateResponse = page.waitForResponse((response) => response.url().endsWith('/model/prepare'))
   gate.resolve()
-  await (await lateResponse).finished()
+  await cancelled
   await expect(nameField(page)).toHaveCount(0)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   await expect(page).not.toHaveURL(/model=/)

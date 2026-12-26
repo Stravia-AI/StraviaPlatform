@@ -39,19 +39,35 @@ let
   isX86Linux = pkgs.stdenv.hostPlatform.system == "x86_64-linux";
   winVm = lib.optionalAttrs isX86Linux (import ./nix/win-vm { inherit pkgs; });
   patchCrate = pkgs.callPackage ./nix/patch-crate.nix { };
+  # 运行期读取 PGHOST / PGDATA / PGPORT，不将工作区专属路径写入 Nix store，消除 devenv-profile 哈希漂移。
+  # 使用 lib.getBin 避免把 postgresql_16-dev / doc 等输出拖入 devenv-profile 闭包。
+  postgresBin = lib.getBin pkgs.postgresql_16;
+  startPostgres = pkgs.writeShellScriptBin "start-postgres" ''
+    export PATH="${lib.makeBinPath [ postgresBin pkgs.coreutils pkgs.gnused ]}:$PATH"
+    exec ${pkgs.runtimeShell} ${./nix/start-postgres.sh} "$@"
+  '';
+  # npm 分发的 rsvelte 使用 FHS 解释器；从 Nix 加载，避免要求 NixOS 开启 nix-ld。
+  straviaRsvelteLoader = pkgs.writeShellScriptBin "stravia-rsvelte-loader" ''
+    exec ${pkgs.stdenv.cc.bintools.dynamicLinker} --library-path ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]} "$@"
+  '';
   workspaceInit = pkgs.writeScript "stravia-workspace-init" ''
     #!${lib.getExe pkgs.python3}
-    from concurrent.futures import ThreadPoolExecutor
     import errno
     import fcntl
     import json
     import os
     from pathlib import Path
-    import shutil
+    import signal
     import socket
     import subprocess
     import sys
     import tempfile
+
+    def _on_signal(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(_sig, _on_signal)
 
     root = Path(os.environ["DEVENV_ROOT"]).resolve(strict=True)
     devenv_state = Path(os.environ["DEVENV_STATE"])
@@ -98,84 +114,38 @@ let
             staged_port = Path(temporary) / "stravia-port"
             staged_port.write_text(f"{assigned_port}\n")
             staged_port.replace(devenv_state / "stravia-port")
-        print(assigned_port)
+        print(assigned_port, flush=True)
 
     if not (root / ".git").is_file():
         raise SystemExit(0)
 
-    worktrees = subprocess.check_output([
-        "${pkgs.git}/bin/git", "-C", str(root), "worktree", "list", "--porcelain", "-z",
-    ])
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    worktrees = subprocess.check_output(
+        ["${pkgs.git}/bin/git", "-C", str(root), "worktree", "list", "--porcelain", "-z"],
+        env=git_env,
+    )
     main = Path(os.fsdecode(worktrees.split(b"\0", 1)[0].removeprefix(b"worktree ")))
     if root.samefile(main):
         raise SystemExit(0)
 
-    bcachefs_bin = shutil.which("bcachefs")
-    if not bcachefs_bin and os.access("/run/current-system/sw/bin/bcachefs", os.X_OK):
-        bcachefs_bin = "/run/current-system/sw/bin/bcachefs"
-
-    def copy_tree(pair):
-        original, copied = pair
-        copied.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([
-            "${pkgs.coreutils}/bin/cp", "--archive", "--reflink=always",
-            "--", str(original), str(copied),
-        ], check=True)
-
-    print("Checking linked worktree initialization", file=sys.stderr, flush=True)
-    # 锁文件保留原 inode，避免等待者与新进程锁住不同文件。
-    with (devenv_state / "worktree-init.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for name in (".stravia-dev", "target"):
-            source = main / name
-            destination = root / name
-            if os.path.lexists(destination) or not source.is_dir():
-                continue
-
-            # 临时副本与目标同文件系统；失败不发布半成品，也不覆盖并发创建的目标。
-            with tempfile.TemporaryDirectory(prefix=".devenv-worktree-init-", dir=root) as temporary:
-                staged = Path(temporary) / name
-                resolved_source = source.resolve()
-                snapshotted = False
-                if bcachefs_bin:
-                    # 源目录是 bcachefs subvolume 时用 O(1) snapshot；非 subvolume 静默回退 reflink。
-                    result = subprocess.run(
-                        [bcachefs_bin, "subvolume", "snapshot", str(resolved_source), str(staged)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    snapshotted = result.returncode == 0
-                if not snapshotted:
-                    if name == "target":
-                        # reflink 仍逐文件创建元数据；只预热构建依赖与 Wasm 成品。
-                        caches = (
-                            "patch",
-                            "debug/deps", "debug/.fingerprint", "debug/build",
-                            "release/deps", "release/.fingerprint", "release/build",
-                            "vendor-plugins", "vendor-plugins-all",
-                        )
-                        staged.mkdir()
-                        copies = [(source / cache, staged / cache) for cache in caches
-                                  if (source / cache).is_dir()]
-                    else:
-                        copies = [(resolved_source, staged)]
-                    if len(copies) > 1:
-                        with ThreadPoolExecutor(max_workers=min(4, len(copies))) as pool:
-                            for _ in pool.map(copy_tree, copies):
-                                pass
-                    elif copies:
-                        copy_tree(copies[0])
-                subprocess.run([
-                    "${pkgs.coreutils}/bin/mv", "--no-clobber", "--no-target-directory",
-                    "--", str(staged), str(destination),
-                ], check=True)
-        # 复用主 worktree 的 prepare-crates 校验摘要，避免内容未变时重复执行 cargo patch-crate --force。
-        src_checksum = main / ".task/checksum/prepare-crates"
-        dst_checksum = root / ".task/checksum/prepare-crates"
-        if (root / "target/patch").is_dir() and src_checksum.is_file() and not os.path.lexists(dst_checksum):
-            dst_checksum.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_checksum, dst_checksum)
-        (devenv_state / "worktree-initialized").touch()
+    # 复用统一的 RO Golden Seed / 精简并发 reflink 助手预热 .stravia-dev 与 target；
+    # 刷新 stdout 后 execve 替换当前进程，确保 SIGINT/SIGTERM 直接送达子脚本清理钩子。
+    child_env = os.environ.copy()
+    child_env["STRAVIA_CP_BIN"] = "${pkgs.coreutils}/bin/cp"
+    child_env["STRAVIA_MV_BIN"] = "${pkgs.coreutils}/bin/mv"
+    sys.stdout.flush()
+    os.execve(
+        "${lib.getExe pkgs.python3}",
+        [
+            "${lib.getExe pkgs.python3}",
+            "${./nix/devenv-cache-seed.py}",
+            "init-worktree",
+            "--dest-root", str(root),
+            "--main-root", str(main),
+            "--state-dir", str(devenv_state),
+        ],
+        child_env,
+    )
   '';
 in
 {
@@ -210,17 +180,39 @@ in
       cmake
       openssl
       docker-client
-    ] ++ [ patchCrate ] ++ cDevelopmentPackages
-      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.mold pkgs.perf ] ++ desktopPackages)
+      (lib.getBin postgresql_16)
+    ] ++ [ patchCrate startPostgres ] ++ cDevelopmentPackages
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.mold pkgs.perf straviaRsvelteLoader ] ++ desktopPackages)
       ++ lib.optionals isX86Linux [
         (if config.stravia.windowsVm.enable && config.stravia.windowsVm.package != null
          then pkgs.callPackage ./nix/win-vm/runner.nix { baseImage = config.stravia.windowsVm.package; }
          else winVm.lazyRunner)
       ];
 
-    services.postgres = {
-      enable = true;
-      package = pkgs.postgresql_16;
+    # 替代 services.postgres.enable：保持 devenv up / processes wait/down 与 PG* 兼容，
+    # 同时不把工作区专属 socket 路径固化进 devenv-profile。
+    processes.postgres = {
+      exec = "${startPostgres}/bin/start-postgres";
+      ready = {
+        exec = ''
+          if [ -f "$PGDATA/.devenv_initialized" ]; then
+            ${postgresBin}/bin/pg_isready -U "$(${pkgs.coreutils}/bin/id -nu)" -h "$PGHOST" -p "''${PGPORT:-5432}" -d template1 && \
+            ${postgresBin}/bin/psql -U "$(${pkgs.coreutils}/bin/id -nu)" -h "$PGHOST" -p "''${PGPORT:-5432}" -c "SELECT 1" template1 > /dev/null 2>&1
+          else
+            echo "Waiting for PostgreSQL initialization to complete..." >&2
+            exit 1
+          fi
+        '';
+        initial_delay = 2;
+        period = 10;
+        probe_timeout = 4;
+        failure_threshold = 5;
+        success_threshold = 1;
+      };
+      shutdown = {
+        signal = 2;
+        grace = 5;
+      };
     };
 
     languages.c.enable = false;
@@ -243,13 +235,13 @@ in
       LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
       LEFTHOOK_BIN = lib.getExe pkgs.lefthook;
       LEFTHOOK_NO_AUTO_INSTALL = "1";
+      PGDATA = "${config.devenv.state}/postgres";
+      PGHOST = "${config.devenv.runtime}/postgres";
+      PGPORT = "5432";
       "CARGO_TARGET_${pkgs.stdenv.hostPlatform.rust.cargoEnvVarTarget}_LINKER" =
         "${nativeStdenv.cc}/bin/clang";
     } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-      # npm 分发的 rsvelte 使用 FHS 解释器；从 Nix 加载，避免要求 NixOS 开启 nix-ld。
-      STRAVIA_RSVELTE_LOADER = pkgs.writeShellScript "stravia-rsvelte-loader" ''
-        exec ${pkgs.stdenv.cc.bintools.dynamicLinker} --library-path ${lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib ]} "$@"
-      '';
+      STRAVIA_RSVELTE_LOADER = "${straviaRsvelteLoader}/bin/stravia-rsvelte-loader";
     } // lib.optionalAttrs (isX86Linux && config.stravia.windowsVm.enable && config.stravia.windowsVm.package != null) {
       WINDOWS_BASE_IMAGE = "${config.stravia.windowsVm.package}/${config.stravia.windowsVm.package.imagePath}";
     };
@@ -267,10 +259,33 @@ in
             exit 1
           fi
 
+          _stravia_is_managed_hook() {
+            _hook_file="$1"
+            cmp -s ${./nix/git-hook.sh} "$_hook_file" && return 0
+            # 放行带稳定 Stravia 托管标记的各版钩子，避免新旧分支 worktree 互锁。
+            _second_line=""
+            { IFS= read -r _ && IFS= read -r _second_line; } < "$_hook_file" || true
+            case "$_second_line" in
+              "# stravia-managed-git-hook:"*) return 0 ;;
+            esac
+            # 放行历史无标记 Stravia 托管钩子（含 Item 299 / caf6dc258），同时继续拒绝非 Stravia 自定义钩子。
+            read -r _hook_sha _ <<EOF
+$(${pkgs.coreutils}/bin/sha256sum "$_hook_file")
+EOF
+            case "$_hook_sha" in
+              b5c5f1856a5c4af28c4cb8fc072b30b858a8a556665add44188ba2bd76933bde|\
+              edb976fdd59e3246ef1875e1ed9574b31072489bc03906bd1c5ff8359d85fd36|\
+              2f6b2a74f8b15269aa1783e968b1eea270c17959dbe3cfd48aeed14618d70397)
+                return 0
+                ;;
+            esac
+            return 1
+          }
+
           for hook in pre-commit pre-push; do
             hook_path="$hooks_dir/$hook"
             if [ -L "$hook_path" ] || { [ -e "$hook_path" ] &&
-              { [ ! -x "$hook_path" ] || ! cmp -s ${./nix/git-hook.sh} "$hook_path"; }; }; then
+              { [ ! -x "$hook_path" ] || ! _stravia_is_managed_hook "$hook_path"; }; }; then
               printf 'Stravia will not replace an existing Git hook: %s\n' "$hook_path" >&2
               exit 1
             fi

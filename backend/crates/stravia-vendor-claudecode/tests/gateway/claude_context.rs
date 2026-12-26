@@ -151,6 +151,7 @@ impl stravia_runtime_contract::hook::HookSession for ToolRespondSession {
             id: "toolu_fixture".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]);
         response.stop_reason = Some("tool_calls".into());
         Ok(stravia_runtime_contract::hook::ActionBatch::one(

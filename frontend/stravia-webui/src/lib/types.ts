@@ -128,7 +128,7 @@ export type CredentialHitDetail =
       masked: boolean
       matches: CredentialHitMatch[]
     }
-  | { state: 'unavailable'; field: CredentialHitField; reason: 'not_retained' | 'missing' }
+  | { state: 'unavailable'; field: CredentialHitField; reason: 'not_retained' | 'missing' | 'restricted' }
 
 export interface CredentialHitReuse {
   interaction_id: string

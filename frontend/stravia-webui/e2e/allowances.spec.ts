@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -123,19 +124,21 @@ async function mockProviders(page: Page, snapshots: AllowanceFixture[]) {
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: snapshots.map((snapshot) => ({
-          id: snapshot.provider_id,
-          name: snapshot.provider_name,
-          vendor: snapshot.catalog_provider_id,
-          channel: snapshot.channel,
-          protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
-          base_url: 'https://fixture.invalid',
-          is_enabled: true,
-          configured_credential_fields: [],
-          proxy_mode: 'none',
-          created_at: '',
-          updated_at: '',
-        })),
+        data: routePage(
+          snapshots.map((snapshot) => ({
+            id: snapshot.provider_id,
+            name: snapshot.provider_name,
+            vendor: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            protocol: snapshot.channel === 'business' ? 'google-gemini' : 'open-responses',
+            base_url: 'https://fixture.invalid',
+            is_enabled: true,
+            configured_credential_fields: [],
+            proxy_mode: 'none',
+            created_at: '',
+            updated_at: '',
+          })),
+        ),
       },
     }),
   )
@@ -167,16 +170,18 @@ async function mockAllowances(page: Page, snapshots: AllowanceFixture[]) {
     }
     await route.fulfill({
       json: {
-        data: snapshots.map((snapshot) => ({
-          provider_id: snapshot.provider_id,
-          guard_supported: snapshot.guard_supported,
-          suspension: snapshot.suspension,
-          provider_name: snapshot.provider_name,
-          catalog_provider_id: snapshot.catalog_provider_id,
-          channel: snapshot.channel,
-          snapshot,
-          refreshing: false,
-        })),
+        data: routePage(
+          snapshots.map((snapshot) => ({
+            provider_id: snapshot.provider_id,
+            guard_supported: snapshot.guard_supported,
+            suspension: snapshot.suspension,
+            provider_name: snapshot.provider_name,
+            catalog_provider_id: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            snapshot,
+            refreshing: false,
+          })),
+        ),
       },
     })
   })
@@ -437,7 +442,9 @@ test('keeps confirmed guards when an older passive batch read finishes after sav
         readStarted.release()
         await releaseRead.promise
         try {
-          await route.fulfill({ json: { data: [{ ...oldSnapshot, snapshot: oldSnapshot, refreshing: false }] } })
+          await route.fulfill({
+            json: { data: routePage([{ ...oldSnapshot, snapshot: oldSnapshot, refreshing: false }]) },
+          })
         } finally {
           readFinished.release()
         }
@@ -484,7 +491,10 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     const path = new URL(route.request().url()).pathname
     if (path.includes('provider-alpha')) {
       await releaseFirstFailure.promise
-      await route.fulfill({ status: 400, json: { error: 'Alpha refresh rejected' } })
+      await route.fulfill({
+        status: 400,
+        json: { code: 'PROVIDER_ALLOWANCE_REFRESH_FAILED', error: 'Alpha refresh rejected' },
+      })
     } else if (path.includes('provider-beta')) {
       successStarted.release()
       await releaseSuccess.promise
@@ -503,7 +513,10 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
       }
       await route.fulfill({ json: { data: snapshots[1] } })
     } else {
-      await route.fulfill({ status: 400, json: { error: 'Gamma refresh rejected' } })
+      await route.fulfill({
+        status: 400,
+        json: { code: 'PROVIDER_ALLOWANCE_UNAVAILABLE', error: 'Gamma refresh rejected' },
+      })
       laterFailureFinished.release()
     }
   })
@@ -521,8 +534,8 @@ test('publishes successful bulk refreshes and toasts the first target failure ev
     await expect(beta).toContainText('75%')
     await expect(page.getByRole('button', { name: 'Refresh all' })).toBeDisabled()
     releaseFirstFailure.release()
-    await expect(page.getByText(/Alpha refresh rejected/)).toBeVisible()
-    await expect(page.getByText(/Gamma refresh rejected/)).toHaveCount(0)
+    await expect(page.getByText(/Provider allowances could not be refreshed/)).toBeVisible()
+    await expect(page.getByText(/Allowance data is no longer available/)).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'Refresh all' })).toBeEnabled()
     await openAllowance(page, 'provider-beta', 'Beta account allowance details')
     await expect(details.getByRole('progressbar', { name: 'Weekly window · requests Remaining' })).toHaveAttribute(
@@ -566,7 +579,7 @@ for (const locale of ['en-US', 'zh-CN']) {
       }
       if (path.endsWith('/provider-allowances')) {
         if (saves > 0) await metadata.promise
-        await route.fulfill({ json: { data: [{ ...snapshot, snapshot, refreshing: false }] } })
+        await route.fulfill({ json: { data: routePage([{ ...snapshot, snapshot, refreshing: false }]) } })
         return
       }
       const captured = structuredClone(snapshot)
@@ -671,10 +684,10 @@ for (const locale of ['en-US', 'zh-CN']) {
       await route.fulfill({
         json: {
           data: path.endsWith('/provider-allowances')
-            ? [
+            ? routePage([
                 { ...snapshot, snapshot, refreshing: false },
                 { ...errorSnapshot, snapshot: errorSnapshot, refreshing: false },
-              ]
+              ])
             : path.includes('provider-gamma')
               ? errorSnapshot
               : snapshot,
@@ -708,7 +721,9 @@ for (const locale of ['en-US', 'zh-CN']) {
     await expect(weekly).toBeChecked()
     fail = true
     await weekly.click()
-    await expect(page.getByText('Guard update rejected').first()).toBeVisible()
+    await expect(
+      details.getByRole('alert').filter({ hasText: locale === 'en-US' ? 'Request failed' : '请求失败' }),
+    ).toBeVisible()
     await expect(weekly).toBeChecked()
     fail = false
     await details
@@ -762,10 +777,10 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
     providerReads++
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           { id: freshSnapshot.provider_id, credential_status: credentialStatus },
           { id: staleSnapshot.provider_id, credential_status: 'ok' },
-        ],
+        ]),
       },
     })
   })
@@ -781,14 +796,16 @@ test('pauses invalid credentials without blocking healthy providers and resumes 
     targetReads++
     await route.fulfill({
       json: {
-        data: [freshSnapshot, staleSnapshot].map((snapshot) => ({
-          provider_id: snapshot.provider_id,
-          provider_name: snapshot.provider_name,
-          catalog_provider_id: snapshot.catalog_provider_id,
-          channel: snapshot.channel,
-          snapshot: snapshot.provider_id === freshSnapshot.provider_id ? undefined : snapshot,
-          refreshing: false,
-        })),
+        data: routePage(
+          [freshSnapshot, staleSnapshot].map((snapshot) => ({
+            provider_id: snapshot.provider_id,
+            provider_name: snapshot.provider_name,
+            catalog_provider_id: snapshot.catalog_provider_id,
+            channel: snapshot.channel,
+            snapshot: snapshot.provider_id === freshSnapshot.provider_id ? undefined : snapshot,
+            refreshing: false,
+          })),
+        ),
       },
     })
   })
@@ -844,10 +861,10 @@ test('pauses immediately when a snapshot reports persisted credential invalidati
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           { id: freshSnapshot.provider_id, credential_status: credentialStatus },
           { id: staleSnapshot.provider_id, credential_status: 'ok' },
-        ],
+        ]),
       },
     })
   })
@@ -1009,7 +1026,7 @@ test('renders provider shells first and fills each group as its snapshot arrives
     }
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             provider_id: freshSnapshot.provider_id,
             provider_name: freshSnapshot.provider_name,
@@ -1017,7 +1034,7 @@ test('renders provider shells first and fills each group as its snapshot arrives
             channel: freshSnapshot.channel,
             refreshing: true,
           },
-        ],
+        ]),
       },
     })
   })
@@ -1989,7 +2006,7 @@ test('a failed overview refresh blocks resets on the provider tab until a succes
   )
   await page.goto('/admin/allowances')
   await page.getByRole('button', { name: 'Refresh Alpha account' }).click()
-  await expect(page.getByText('Refresh rejected')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   const details = await openAllowance(page)
   const reset = details.getByRole('button', { name: 'Reset limits' })
   await expect(reset).toBeDisabled()
@@ -2151,7 +2168,7 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
   await page.route('**/api/v1/provider-allowances', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             provider_id: freshSnapshot.provider_id,
             guard_supported: freshSnapshot.guard_supported,
@@ -2162,7 +2179,7 @@ test('renders unchecked idle providers without firing GET /{id} and populates on
             snapshot: refreshed ? freshSnapshot : undefined,
             refreshing: false,
           },
-        ],
+        ]),
       },
     })
   })
@@ -2242,7 +2259,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
     const snapshot = refreshes >= 2 ? makeSnapshot(0, true) : cachedSnapshot
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             provider_id: snapshot.provider_id,
             guard_supported: snapshot.guard_supported,
@@ -2253,7 +2270,7 @@ test('legacy verification fetches a fresh link for every action', async ({ conte
             snapshot,
             refreshing: false,
           },
-        ],
+        ]),
       },
     })
   })
@@ -2342,7 +2359,7 @@ test('legacy appeal retries missing links and request errors, then recovers with
   await mockProviders(page, [snapshot(cachedUrl)])
   await page.route('**/api/v1/provider-allowances', async (route) => {
     const current = recovered ? recoveredSnapshot : snapshot(cachedUrl)
-    await route.fulfill({ json: { data: [{ ...current, snapshot: current, refreshing: false }] } })
+    await route.fulfill({ json: { data: routePage([{ ...current, snapshot: current, refreshing: false }]) } })
   })
   let links = 0
   await page.route(`**/api/v1/providers/${providerId}/account-hold/links`, async (route) => {

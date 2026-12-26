@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use anyhow::Context;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use stravia_worker_contract::{
@@ -47,6 +48,12 @@ pub enum WorkerAdminError {
     },
     #[error("{message}")]
     UpstreamUnavailable { code: &'static str, message: String },
+    #[error(
+        "The worker disconnected, but cleanup failed. The worker was not deleted. Refresh its status before continuing."
+    )]
+    DeleteDisconnectFailed(#[source] WorkerDispatchError),
+    #[error("Worker disconnected, but deletion was not confirmed. Refresh before continuing.")]
+    DeleteAfterDisconnect(#[source] anyhow::Error),
     #[error("{0}")]
     InvalidInput(String),
 }
@@ -59,6 +66,8 @@ impl WorkerAdminError {
             Self::Conflict { code, .. } => code,
             Self::PreconditionRequired { code, .. } => code,
             Self::UpstreamUnavailable { code, .. } => code,
+            Self::DeleteAfterDisconnect(_) => "worker_delete_partial",
+            Self::DeleteDisconnectFailed(_) => "worker_delete_disconnect_failed",
             Self::InvalidInput(_) => "invalid_input",
         }
     }
@@ -257,6 +266,8 @@ pub struct CreateWorkerRequest {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateWorkerRequest {
     #[serde(default)]
+    pub clear_proxy_override: bool,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
@@ -346,10 +357,11 @@ pub struct RotateWorkerCredentialResponse {
     pub credential: WorkerCredentialView,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PutHubCredentialRequest {
     pub hub: HubKind,
-    pub token: String,
+    // None 保留；Some(None) 清空；Some(Some(token)) 替换。
+    pub token: Option<Option<stravia_worker_contract::RedactedSecret>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +454,7 @@ pub struct WorkerTaskItem {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerTasksPage {
+    pub total: usize,
     pub items: Vec<WorkerTaskItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -567,6 +580,9 @@ fn summarize_components(runtime: Option<&RuntimeSnapshot>) -> Vec<InstalledCompo
 
 pub(super) fn map_dispatch_error(err: WorkerDispatchError) -> anyhow::Error {
     match err {
+        WorkerDispatchError::NotificationAfterCommit => {
+            anyhow::Error::new(err).context(crate::OperationCommitted)
+        }
         WorkerDispatchError::WorkerNotFound { worker_id } => WorkerAdminError::NotFound {
             code: "worker_not_found",
             message: format!("worker `{worker_id}` not found"),
@@ -592,6 +608,29 @@ pub(super) fn map_dispatch_error(err: WorkerDispatchError) -> anyhow::Error {
         .into(),
         WorkerDispatchError::InvalidInput(msg) => WorkerAdminError::InvalidInput(msg).into(),
         other => anyhow::anyhow!(other),
+    }
+}
+
+// 管理响应与下发到节点的线协议分离；整个 URL 都可能包含凭据（含查询参数）。
+fn public_policy(mut policy: NodePolicy) -> NodePolicy {
+    if let Some(stravia_worker_contract::OutboundProxyPolicy::Explicit { url, .. }) =
+        &mut policy.proxy_override
+    {
+        *url = stravia_worker_contract::RedactedSecret::new(
+            stravia_worker_contract::REDACTED_PLACEHOLDER,
+        );
+    }
+    policy
+}
+
+fn require_deleted_after_disconnect(result: anyhow::Result<bool>) -> anyhow::Result<()> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(WorkerAdminError::DeleteAfterDisconnect(anyhow::anyhow!(
+            "no worker deleted"
+        ))
+        .into()),
+        Err(error) => Err(WorkerAdminError::DeleteAfterDisconnect(error).into()),
     }
 }
 
@@ -759,7 +798,7 @@ impl AdminService {
                 WorkerEntitlementSummary {
                     generation: ent.generation,
                     has_official_grant: ent.official_grant.is_some(),
-                    node_policy: ent.node_policy.clone(),
+                    node_policy: public_policy(ent.node_policy.clone()),
                     effective_capabilities: runtime
                         .as_ref()
                         .map(|r| r.available_capabilities.clone())
@@ -769,7 +808,7 @@ impl AdminService {
                 WorkerEntitlementSummary {
                     generation: 0,
                     has_official_grant: false,
-                    node_policy: worker.node_policy.clone(),
+                    node_policy: public_policy(worker.node_policy.clone()),
                     effective_capabilities: runtime
                         .as_ref()
                         .map(|r| r.available_capabilities.clone())
@@ -794,7 +833,7 @@ impl AdminService {
                 .as_ref()
                 .and_then(|r| r.runtime_id.as_ref().map(|id| id.as_str().to_owned())),
             worker_software_version,
-            node_policy: worker.node_policy,
+            node_policy: public_policy(worker.node_policy),
             hardware_snapshot,
             runtime_snapshot,
             capability_slots: runtime
@@ -1131,7 +1170,8 @@ impl AdminService {
             .storage
             .workers()
             .issue_enrollment_token(&worker.id, ENROLLMENT_TOKEN_TTL_MS, now_ms)
-            .await?;
+            .await
+            .context(crate::OperationCommitted)?;
 
         self.gw
             .worker_connection_registry()
@@ -1140,7 +1180,10 @@ impl AdminService {
         let quota_warning = if let Some(max_online) =
             self.gw.worker_admission_policy().max_online_workers()
         {
-            let other_online = self.other_online_workers(Some(&worker.id)).await?;
+            let other_online = self
+                .other_online_workers(Some(&worker.id))
+                .await
+                .context(crate::OperationCommitted)?;
             if other_online.len() >= max_online {
                 other_online.into_iter().next().map(|active_online_worker| {
                     WorkerQuotaWarning {
@@ -1160,7 +1203,10 @@ impl AdminService {
             None
         };
 
-        let detail = self.build_worker_detail(worker).await?;
+        let detail = self
+            .build_worker_detail(worker)
+            .await
+            .context(crate::OperationCommitted)?;
         Ok(CreateWorkerResponse {
             worker: detail,
             enrollment_token: IssuedEnrollmentTokenView {
@@ -1183,7 +1229,24 @@ impl AdminService {
         worker_id: &str,
         req: UpdateWorkerRequest,
     ) -> anyhow::Result<WorkerDetailView> {
-        let _existing = self.require_worker(worker_id).await?;
+        let proxy = req
+            .node_policy
+            .as_ref()
+            .and_then(|p| p.proxy_override.as_ref());
+        if req.clear_proxy_override && proxy.is_some() {
+            return Err(WorkerAdminError::InvalidInput(
+                "Cannot clear and replace a proxy together".into(),
+            )
+            .into());
+        }
+        if let Some(stravia_worker_contract::OutboundProxyPolicy::Explicit { url, .. }) = proxy
+            && url.expose_secret() == stravia_worker_contract::REDACTED_PLACEHOLDER
+        {
+            return Err(WorkerAdminError::InvalidInput(
+                "Omit the proxy override to keep it".into(),
+            )
+            .into());
+        }
         if let Some(name) = &req.name
             && name.trim().is_empty()
         {
@@ -1191,7 +1254,7 @@ impl AdminService {
                 WorkerAdminError::InvalidInput("worker name must not be empty".to_owned()).into(),
             );
         }
-        let policy_changed = req.node_policy.is_some();
+        let policy_changed = req.node_policy.is_some() || req.clear_proxy_override;
         let updated = self
             .gw
             .storage
@@ -1204,6 +1267,7 @@ impl AdminService {
                     tags: req.tags,
                     admin_state: None,
                     node_policy: req.node_policy,
+                    clear_proxy_override: req.clear_proxy_override,
                     cost_config_json: None,
                 },
             )
@@ -1220,16 +1284,12 @@ impl AdminService {
                 Ok(_)
                 | Err(WorkerDispatchError::WorkerOffline { .. })
                 | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        worker_id = %worker_id,
-                        error = %err,
-                        "failed to push entitlement update after worker update"
-                    );
-                }
+                Err(err) => return Err(err).context(crate::OperationCommitted),
             }
         }
-        self.build_worker_detail(updated).await
+        self.build_worker_detail(updated)
+            .await
+            .context(crate::OperationCommitted)
     }
 
     /// Protected worker delete: aggregates `model_backends` references (enabled or disabled)
@@ -1255,26 +1315,21 @@ impl AdminService {
         }
 
         let registry = self.gw.worker_connection_registry();
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker deleted by administrator".to_owned()),
             )
-            .await;
+            .await
+            .map_err(WorkerAdminError::DeleteDisconnectFailed)?;
 
         let deleted = self
             .gw
             .storage
             .workers()
             .delete_worker(worker_id, guard.as_ref())
-            .await?;
-        if !deleted {
-            return Err(WorkerAdminError::NotFound {
-                code: "worker_not_found",
-                message: format!("worker `{worker_id}` not found"),
-            }
-            .into());
-        }
+            .await;
+        require_deleted_after_disconnect(deleted)?;
 
         registry.notify_worker_state_updated(&worker);
         Ok(())
@@ -1291,8 +1346,13 @@ impl AdminService {
             .send_drain_notice(worker_id, true, reason)
             .await
             .map_err(map_dispatch_error)?;
-        let updated = self.require_worker(worker_id).await?;
-        self.build_worker_detail(updated).await
+        let updated = self
+            .require_worker(worker_id)
+            .await
+            .context(crate::OperationCommitted)?;
+        self.build_worker_detail(updated)
+            .await
+            .context(crate::OperationCommitted)
     }
 
     pub async fn activate_worker(&self, worker_id: &str) -> anyhow::Result<WorkerDetailView> {
@@ -1349,8 +1409,71 @@ impl AdminService {
             registry.notify_worker_state_updated(&updated);
         }
 
-        let updated = self.require_worker(worker_id).await?;
-        self.build_worker_detail(updated).await
+        let updated = self
+            .require_worker(worker_id)
+            .await
+            .context(crate::OperationCommitted)?;
+        self.build_worker_detail(updated)
+            .await
+            .context(crate::OperationCommitted)
+    }
+
+    // 只向权限投影提供候选 ID，不为发现命令读取凭据、模型、任务或遥测。
+    pub async fn worker_ids(
+        &self,
+        deployment_mode: Option<DeploymentMode>,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .gw
+            .storage
+            .workers()
+            .list_workers(WorkerListFilter {
+                deployment_mode,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .map(|worker| worker.id)
+            .collect())
+    }
+
+    pub async fn worker_enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        self.gw.storage.workers().enrollment_targets().await
+    }
+
+    pub async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<()> {
+        let registry = self.gw.worker_connection_registry();
+        // 与 Hello 的持久化复核、配额检查和发布互斥，避免旧代次在事务提交后重新上线。
+        let _admission = registry.admission_lock().lock().await;
+        let states = registry.list_runtime_states().await;
+        let occupies = |id: &str| {
+            states
+                .iter()
+                .any(|s| s.worker_id == id && s.connection_state.occupies_quota_slot())
+        };
+        if !occupies(current_id) || occupies(target_id) {
+            return Err(WorkerAdminError::Conflict {
+                code: "worker_switch_stale",
+                message: "Worker connections changed. Reload the workers before switching.".into(),
+            }
+            .into());
+        }
+        let (current, target) = self.gw.storage.workers()
+            .switch_remote_worker(current_id, target_id).await?
+            .ok_or_else(|| WorkerAdminError::Conflict {
+                code: "worker_switch_not_ready",
+                message: "Select distinct remote workers and an enrolled, activatable target with a valid credential. Manage local workers in Desktop.".into(),
+            })?;
+        registry.notify_worker_state_updated(&current);
+        registry.notify_worker_state_updated(&target);
+        registry
+            .disconnect_worker(current_id, Some("worker switched by administrator".into()))
+            .await
+            .context(crate::OperationCommitted)
     }
 
     pub async fn disable_worker(&self, worker_id: &str) -> anyhow::Result<WorkerDetailView> {
@@ -1382,14 +1505,17 @@ impl AdminService {
 
         let registry = self.gw.worker_connection_registry();
         registry.notify_worker_state_updated(&updated);
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker disabled by administrator".to_owned()),
             )
-            .await;
+            .await
+            .context(crate::OperationCommitted)?;
 
-        self.build_worker_detail(updated).await
+        self.build_worker_detail(updated)
+            .await
+            .context(crate::OperationCommitted)
     }
 
     pub async fn revoke_worker(&self, worker_id: &str) -> anyhow::Result<WorkerDetailView> {
@@ -1417,23 +1543,28 @@ impl AdminService {
             .storage
             .workers()
             .revoke_all_worker_credentials(worker_id)
-            .await?;
+            .await
+            .context(crate::OperationCommitted)?;
         self.gw
             .storage
             .workers()
             .revoke_all_enrollment_tokens(worker_id, now_ms)
-            .await?;
+            .await
+            .context(crate::OperationCommitted)?;
 
         let registry = self.gw.worker_connection_registry();
         registry.notify_worker_state_updated(&updated);
-        let _ = registry
+        registry
             .disconnect_worker(
                 worker_id,
                 Some("worker revoked by administrator".to_owned()),
             )
-            .await;
+            .await
+            .context(crate::OperationCommitted)?;
 
-        self.build_worker_detail(updated).await
+        self.build_worker_detail(updated)
+            .await
+            .context(crate::OperationCommitted)
     }
 
     pub async fn list_enrollment_tokens(
@@ -1487,7 +1618,12 @@ impl AdminService {
             .storage
             .workers()
             .issue_enrollment_token(worker_id, ENROLLMENT_TOKEN_TTL_MS, now_ms)
-            .await?;
+            .await;
+        let issued = if req.revoke_existing {
+            issued.context(crate::OperationCommitted)?
+        } else {
+            issued?
+        };
         Ok(IssuedEnrollmentTokenView {
             id: issued.record.token_hash,
             token: issued.token.expose_secret().to_owned(),
@@ -1512,9 +1648,7 @@ impl AdminService {
         if !exists_for_worker {
             return Err(WorkerAdminError::NotFound {
                 code: "enrollment_token_not_found",
-                message: format!(
-                    "enrollment token `{token_id}` not found for worker `{worker_id}`"
-                ),
+                message: "Enrollment token not found for this worker".into(),
             }
             .into());
         }
@@ -1553,7 +1687,13 @@ impl AdminService {
     ) -> anyhow::Result<WorkerDownloadSettings> {
         WorkerDownloadSettings::save(self.gw.storage.settings(), &input)
             .await
-            .map_err(|e| WorkerAdminError::InvalidInput(e.to_string()).into())
+            .map_err(|e| {
+                if e.is::<stravia_worker::InvalidWorkerSettings>() {
+                    WorkerAdminError::InvalidInput("Invalid worker download settings".into()).into()
+                } else {
+                    e
+                }
+            })
     }
 
     pub async fn get_worker_hub_credentials(&self) -> anyhow::Result<WorkerHubCredentialsSummary> {
@@ -1564,10 +1704,33 @@ impl AdminService {
         &self,
         req: PutHubCredentialRequest,
     ) -> anyhow::Result<WorkerHubCredentialSummary> {
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        set_hub_credential(self.gw.storage.settings(), req.hub, &req.token, now_ms)
+        let settings = self.gw.storage.settings();
+        let hub = req.hub;
+        match req.token {
+            None => stravia_worker::preserve_hub_credential(settings, hub).await,
+            Some(None) => {
+                delete_hub_credential(settings, hub).await?;
+                Ok(WorkerHubCredentialSummary {
+                    hub,
+                    configured: false,
+                    updated_at: None,
+                })
+            }
+            Some(Some(token)) => set_hub_credential(
+                settings,
+                hub,
+                token.expose_secret(),
+                chrono::Utc::now().timestamp_millis(),
+            )
             .await
-            .map_err(|e| WorkerAdminError::InvalidInput(e.to_string()).into())
+            .map_err(|e| {
+                if e.is::<stravia_worker::InvalidWorkerSettings>() {
+                    WorkerAdminError::InvalidInput("Invalid hub token".into()).into()
+                } else {
+                    e
+                }
+            }),
+        }
     }
 
     pub async fn delete_worker_hub_credential(&self, hub_raw: &str) -> anyhow::Result<()> {
@@ -1581,7 +1744,7 @@ impl AdminService {
                 .into());
             }
         };
-        let _ = delete_hub_credential(self.gw.storage.settings(), hub).await?;
+        delete_hub_credential(self.gw.storage.settings(), hub).await?;
         Ok(())
     }
 
@@ -1640,7 +1803,13 @@ impl AdminService {
 
         let items = models
             .into_iter()
-            .map(|record| {
+            .map(|mut record| {
+                // 保留原始诊断和管理操作，但不向绑定选择器宣告不符合契约的用途。
+                if record.engine_id == stravia_worker_contract::ENGINE_ID_LLAMA_CPP
+                    && record.capabilities.text().is_none()
+                {
+                    record.capabilities.supported_purposes.clear();
+                }
                 let is_loaded = runtime.as_ref().is_some_and(|rt| {
                     rt.capability_slots.iter().any(|slot| {
                         let engine_matches = slot
@@ -1801,41 +1970,46 @@ impl AdminService {
                 input_characters: None,
                 audio_duration_ms: None,
                 error_code: job.error_code,
-                error_message: job.error_message,
+                error_message: job
+                    .error_message
+                    .map(|_| "Model download failed.".to_owned()),
             });
         }
 
-        let attempt_fetch_limit = (page_limit as i64).saturating_mul(4).clamp(100, 500);
-        if let Ok(attempts) = self
+        let after = decoded_cursor
+            .as_ref()
+            .map(|c| (c.active, c.timestamp_ms, c.id.as_str()));
+        let (attempt_count, attempts) = self
             .gw
             .observation
-            .list_worker_target_attempts(worker_id, attempt_fetch_limit)
-            .await
-        {
-            for attempt in attempts {
-                let active = attempt.status == "running";
-                items.push(WorkerTaskItem {
-                    id: attempt.id,
-                    kind: WorkerTaskKind::TargetAttempt,
-                    status: attempt.status,
-                    active,
-                    timestamp_ms: attempt.started_at,
-                    engine_id: attempt.engine_id,
-                    model_id: attempt.upstream_model,
-                    route_purpose: attempt.route_purpose,
-                    interaction_id: attempt.interaction_id,
-                    run_id: Some(attempt.run_id),
-                    stage: None,
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                    duration_ms: attempt.duration_ms,
-                    image_count: attempt.image_count,
-                    input_characters: attempt.input_characters,
-                    audio_duration_ms: attempt.audio_duration_ms,
-                    error_code: attempt.error_code,
-                    error_message: attempt.error_message,
-                });
-            }
+            .list_worker_target_attempts(worker_id, after, (page_limit + 1) as i64)
+            .await?;
+        let total = items.len() + attempt_count;
+        for attempt in attempts {
+            let active = attempt.status == "running";
+            items.push(WorkerTaskItem {
+                id: attempt.id,
+                kind: WorkerTaskKind::TargetAttempt,
+                status: attempt.status,
+                active,
+                timestamp_ms: attempt.started_at,
+                engine_id: attempt.engine_id,
+                model_id: attempt.upstream_model,
+                route_purpose: attempt.route_purpose,
+                interaction_id: attempt.interaction_id,
+                run_id: Some(attempt.run_id),
+                stage: None,
+                downloaded_bytes: None,
+                total_bytes: None,
+                duration_ms: attempt.duration_ms,
+                image_count: attempt.image_count,
+                input_characters: attempt.input_characters,
+                audio_duration_ms: attempt.audio_duration_ms,
+                error_code: attempt.error_code,
+                error_message: attempt
+                    .error_message
+                    .map(|_| "Worker request failed.".to_owned()),
+            });
         }
 
         // Deterministic descending order: active items first, then newest timestamp_ms, then id.
@@ -1867,6 +2041,7 @@ impl AdminService {
         };
 
         Ok(WorkerTasksPage {
+            total,
             items: page_items,
             next_cursor,
             has_more,
@@ -1877,6 +2052,14 @@ impl AdminService {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    #[test]
+    fn missing_delete_after_disconnect_is_partial() {
+        let error = super::require_deleted_after_disconnect(Ok(false)).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<super::WorkerAdminError>(),
+            Some(super::WorkerAdminError::DeleteAfterDisconnect(_))
+        ));
+    }
 
     use async_trait::async_trait;
     use stravia_worker_contract::{
@@ -1892,7 +2075,10 @@ mod tests {
     use crate::GatewayAdminExt;
     use stravia_core::config::GatewayConfig;
     use stravia_core::db::identity::RouteId;
-    use stravia_core::db::models::{CreateTarget, PutRoute, RoutePurpose, TargetConfigMode};
+    use stravia_core::db::models::{
+        CreateProvider, CreateTarget, ProviderCredentialInput, ProviderSourceInput, PutRoute,
+        RoutePurpose, TargetConfigMode,
+    };
     use stravia_core::error::ResourceBlocker;
     use stravia_core::storage::MemoryStorage;
     use stravia_worker::{
@@ -2240,6 +2426,22 @@ mod tests {
             })
             .await?;
 
+        let provider = admin
+            .create_provider(CreateProvider {
+                name: Some("cloud-provider".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("openai-compatible".into()),
+                    base_url: "http://127.0.0.1:9".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
         // Attach a DISABLED worker target on a route (alongside an enabled provider target)
         gw.storage
             .routes()
@@ -2254,7 +2456,7 @@ mod tests {
                 is_enabled: true,
                 targets: Some(vec![
                     CreateTarget {
-                        provider_id: "cloud-provider".to_owned(),
+                        provider_id: provider.id,
                         worker_id: None,
                         worker_engine_id: None,
                         model: "tts-1".to_owned(),
@@ -2314,7 +2516,7 @@ mod tests {
         let summary = admin
             .put_worker_hub_credential(PutHubCredentialRequest {
                 hub: HubKind::HuggingFace,
-                token: "hf_super_secret_12345".to_owned(),
+                token: Some(Some("hf_super_secret_12345".to_owned().into())),
             })
             .await?;
         assert!(summary.configured);
@@ -2364,6 +2566,35 @@ mod tests {
         assert_eq!(page2.items.len(), 1);
         assert!(!page2.has_more);
         assert!(page2.next_cursor.is_none());
+        let job = &page2.items[0];
+        gw.storage
+            .workers()
+            .transition_download_job(
+                &job.id,
+                stravia_worker::TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                    next_status: WorkerDownloadJobStatus::Failed,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: Some(Some("dispatch_failed".into())),
+                    error_message: Some(Some("private diagnostic".into())),
+                },
+                20_000,
+            )
+            .await?
+            .expect("queued job");
+        let tasks = admin
+            .list_worker_tasks(&created.worker.id, None, Some(3))
+            .await?;
+        let failed = tasks.items.iter().find(|item| item.id == job.id).unwrap();
+        assert_eq!(failed.error_code.as_deref(), Some("dispatch_failed"));
+        assert_eq!(
+            failed.error_message.as_deref(),
+            Some("Model download failed.")
+        );
 
         Ok(())
     }

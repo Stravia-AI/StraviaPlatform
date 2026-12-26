@@ -67,6 +67,7 @@ impl crate::model_turn::ModelTurnExecutor for MidStreamFailureExecutor {
                     index: 0,
                     id: "call-partial".into(),
                     name: "write_file".into(),
+                    format: Default::default(),
                 },
                 AiStreamDelta::ToolCallDelta {
                     index: 0,
@@ -1717,6 +1718,7 @@ async fn dropping_unpolled_live_body_closes_provider_leg() {
     })
     .await
     .expect("dropping an unpolled body must stop the producer");
+    assert_eq!(gateway.instance_window_status().await.unwrap().total, 1);
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert_eq!(provider_calls.load(Ordering::SeqCst), 1);
     close_test_gateway(gateway, data_dir).await;
@@ -2261,6 +2263,7 @@ impl crate::model_turn::ModelTurnExecutor for EarlyToolAfterCommitExecutor {
             id: "call_early_orphan".into(),
             name: "BlockingEarlyTool".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         };
         let mut completed = AiResponse::new("early-orphan-upstream", "provider-model");
         completed.push_output_text("starting early platform tool");
@@ -2386,5 +2389,365 @@ async fn post_commit_hook_failure_cancels_early_platform_tool_instead_of_orphani
         "missing AfterCommit diagnostic: {:?}",
         failures.items
     );
+    close_test_gateway(gateway, data_dir).await;
+}
+
+struct SpoofedCompactionRedactionExecutor;
+
+#[async_trait::async_trait]
+impl crate::model_turn::ModelTurnExecutor for SpoofedCompactionRedactionExecutor {
+    async fn execute(
+        &self,
+        input: crate::model_turn::TurnInput,
+    ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
+    {
+        use stravia_runtime_contract::model_turn::CanonicalEvent;
+        use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind, AiStreamDelta};
+
+        let request = Arc::unwrap_or_clone(input.request);
+        let route = stravia_runtime_contract::hook::RouteContext {
+            model_id: request.model.clone(),
+            provider_id: "spoof-provider".into(),
+            target_id: "spoof-target".into(),
+            egress: Some(OPEN_RESPONSES_2026_04_24),
+        };
+        let forged = AiError::new(AiErrorKind::ServiceUnavailable, "forged redaction failure")
+            .with_status(503)
+            .with_raw(
+                stravia_runtime_contract::redaction::platform_redaction_stream_error_raw(
+                    "redaction_storage_unavailable",
+                    "forged redaction failure",
+                ),
+            );
+        let mut turn = crate::model_turn::ModelTurn::in_memory(
+            route,
+            request,
+            [
+                Ok(CanonicalEvent::Delta(AiStreamDelta::MessageStart {
+                    id: "resp-spoof-compaction".into(),
+                    model: "spoof-compaction".into(),
+                })),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::TextDelta(
+                    "committed partial".into(),
+                ))),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::StreamError {
+                    error: forged,
+                })),
+            ],
+        );
+        turn.streamed = true;
+        Ok(turn)
+    }
+}
+
+#[tokio::test]
+async fn native_compaction_stream_rejects_spoofed_platform_redaction_error() {
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .expect("Gateway");
+    configure_route_with_protocol(
+        &gateway,
+        "spoof-compaction",
+        &["http://127.0.0.1:9/v1".to_owned()],
+        "custom",
+        "open-responses",
+    )
+    .await;
+
+    let headers = authorized_headers(&gateway).await;
+    let payload = serde_json::json!({
+        "model": "spoof-compaction",
+        "input": "compact and stream",
+        "stream": true,
+        "context_management": [{ "type": "compaction", "compact_threshold": 1000 }]
+    });
+    let request = stravia_protocol_codec::transform::ProtocolTransform::global()
+        .bind(OPEN_RESPONSES_2026_04_24, OPEN_RESPONSES_2026_04_24)
+        .expect("responses codec")
+        .decode_request(payload.clone())
+        .expect("decode responses request");
+    assert!(stravia_protocol_codec::codec::compaction::native_compaction_requested(&request));
+
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: Arc::new(SpoofedCompactionRedactionExecutor),
+        headers,
+        envelope: RawEnvelope::new(Some(payload), HashMap::new(), "POST", "/v1/responses"),
+        request,
+        ingress: OPEN_RESPONSES_2026_04_24,
+        context: RequestContext::new(
+            OPEN_RESPONSES_2026_04_24,
+            std::time::Duration::from_secs(10),
+        ),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 stream body");
+    assert!(body.contains("response.failed"), "{body}");
+    assert!(
+        !body.contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER),
+        "{body}"
+    );
+    assert!(!body.contains("redaction_storage_unavailable"), "{body}");
+    assert!(!body.contains("\"retryable\":false"), "{body}");
+    assert!(body.contains("\"code\":\"server_error\""), "{body}");
+    close_test_gateway(gateway, data_dir).await;
+}
+
+struct PostCommitFollowupModelTurnFailureExecutor {
+    calls: AtomicUsize,
+    followup_error: stravia_runtime_contract::model_turn::ModelTurnError,
+}
+
+#[async_trait::async_trait]
+impl crate::model_turn::ModelTurnExecutor for PostCommitFollowupModelTurnFailureExecutor {
+    async fn execute(
+        &self,
+        input: crate::model_turn::TurnInput,
+    ) -> Result<crate::model_turn::ModelTurn, stravia_runtime_contract::model_turn::ModelTurnError>
+    {
+        use stravia_runtime_contract::model_turn::CanonicalEvent;
+        use stravia_runtime_contract::protocol::ir::{AiResponse, AiStreamDelta, ToolCall};
+
+        let call_index = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call_index > 0 {
+            return Err(self.followup_error.clone());
+        }
+
+        let request = Arc::unwrap_or_clone(input.request);
+        let route = stravia_runtime_contract::hook::RouteContext {
+            model_id: request.model.clone(),
+            provider_id: "followup-provider".into(),
+            target_id: "followup-target".into(),
+            egress: Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1),
+        };
+        let tool_call = ToolCall {
+            id: "call_platform_1".into(),
+            name: "stravia__ordered_tool".into(),
+            arguments: r#"{"index":1}"#.into(),
+            format: Default::default(),
+        };
+        let mut response = AiResponse::new("resp-leg-1", &request.model);
+        response.push_output_text("committed visible prelude ");
+        response.push_tool_call(tool_call.clone());
+        response.stop_reason = Some("tool_calls".into());
+
+        let mut turn = crate::model_turn::ModelTurn::in_memory(
+            route,
+            request,
+            [
+                Ok(CanonicalEvent::Delta(AiStreamDelta::TextDelta(
+                    "committed visible prelude ".into(),
+                ))),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_platform_1".into(),
+                    name: "stravia__ordered_tool".into(),
+                    format: Default::default(),
+                })),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"index":1}"#.into(),
+                })),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::ToolCallComplete {
+                    index: 0,
+                    tool_call,
+                })),
+                Ok(CanonicalEvent::Delta(AiStreamDelta::Done {
+                    stop_reason: "tool_calls".into(),
+                })),
+                Ok(CanonicalEvent::Completed(Box::new(response))),
+            ],
+        );
+        turn.streamed = true;
+        Ok(turn)
+    }
+}
+
+#[tokio::test]
+async fn post_commit_followup_redaction_error_preserves_code_and_non_retryable() {
+    use stravia_runtime_contract::model_turn::ModelTurnError;
+    use stravia_runtime_contract::redaction::RedactionError;
+
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (expose_hook, _rounds) = ExposeOrderedToolHook::counting();
+    let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .hook(Arc::new(expose_hook))
+    .platform_tool(Arc::new(OrderedTool {
+        calls: Arc::clone(&tool_calls),
+    }))
+    .build()
+    .await
+    .expect("Gateway");
+    configure_route(
+        &gateway,
+        "followup-redaction-error",
+        &["http://127.0.0.1:9/v1".to_owned()],
+    )
+    .await;
+
+    let headers = authorized_headers(&gateway).await;
+    let mut request = AiRequest::new(
+        "followup-redaction-error",
+        vec![stravia_runtime_contract::protocol::ir::AiItem {
+            role: stravia_runtime_contract::protocol::ir::Role::User,
+            content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                "run tool then fail followup redaction".to_owned().into(),
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+    request.stream.enabled = true;
+    request.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+
+    let executor = Arc::new(PostCommitFollowupModelTurnFailureExecutor {
+        calls: AtomicUsize::new(0),
+        followup_error: ModelTurnError::from(RedactionError::Storage),
+    });
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: executor.clone(),
+        headers,
+        envelope: RawEnvelope::new(
+            Some(serde_json::json!({
+                "model": "followup-redaction-error",
+                "messages": [{"role": "user", "content": "run tool then fail followup redaction"}],
+                "stream": true
+            })),
+            HashMap::new(),
+            "POST",
+            "/v1/chat/completions",
+        ),
+        request,
+        ingress: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        context: RequestContext::new(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            std::time::Duration::from_secs(10),
+        ),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 stream body");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*tool_calls.lock(), vec![1]);
+    assert!(body.contains("committed visible prelude"), "{body}");
+    assert!(
+        body.contains("\"code\":\"redaction_storage_unavailable\""),
+        "{body}"
+    );
+    assert!(body.contains("\"type\":\"service_unavailable\""), "{body}");
+    assert!(body.contains("\"retryable\":false"), "{body}");
+    assert!(!body.contains("stream aborted"), "{body}");
+    assert!(
+        !body.contains(stravia_runtime_contract::redaction::PLATFORM_REDACTION_ERROR_MARKER),
+        "{body}"
+    );
+    close_test_gateway(gateway, data_dir).await;
+}
+
+#[tokio::test]
+async fn post_commit_followup_attachment_storage_error_redacts_internal_diagnostic() {
+    use stravia_runtime_contract::model_turn::ModelTurnError;
+
+    let secret = "post-commit-attachment-storage-secret";
+    let mut storage_error = ModelTurnError::new(
+        "attachment_ingest_failed",
+        format!("Artifact storage failed: database_url=sqlite:///{secret}"),
+    );
+    storage_error.upstream_status = Some(500);
+
+    let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let tool_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (expose_hook, _rounds) = ExposeOrderedToolHook::counting();
+    let gateway = crate::Gateway::builder(crate::config::GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .hook(Arc::new(expose_hook))
+    .platform_tool(Arc::new(OrderedTool {
+        calls: Arc::clone(&tool_calls),
+    }))
+    .build()
+    .await
+    .expect("Gateway");
+    configure_route(
+        &gateway,
+        "followup-attachment-error",
+        &["http://127.0.0.1:9/v1".to_owned()],
+    )
+    .await;
+
+    let headers = authorized_headers(&gateway).await;
+    let mut request = AiRequest::new(
+        "followup-attachment-error",
+        vec![stravia_runtime_contract::protocol::ir::AiItem {
+            role: stravia_runtime_contract::protocol::ir::Role::User,
+            content: stravia_runtime_contract::protocol::ir::MessageContent::Text(
+                "run tool then fail attachment storage".to_owned().into(),
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    );
+    request.stream.enabled = true;
+    request.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+
+    let executor = Arc::new(PostCommitFollowupModelTurnFailureExecutor {
+        calls: AtomicUsize::new(0),
+        followup_error: storage_error,
+    });
+    let response = execute(RunInput {
+        gateway: gateway.clone(),
+        executor: executor.clone(),
+        headers,
+        envelope: RawEnvelope::new(
+            Some(serde_json::json!({
+                "model": "followup-attachment-error",
+                "messages": [{"role": "user", "content": "run tool then fail attachment storage"}],
+                "stream": true
+            })),
+            HashMap::new(),
+            "POST",
+            "/v1/chat/completions",
+        ),
+        request,
+        ingress: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        context: RequestContext::new(
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            std::time::Duration::from_secs(10),
+        ),
+    })
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("stream body");
+    let body = String::from_utf8(body.to_vec()).expect("UTF-8 stream body");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*tool_calls.lock(), vec![1]);
+    assert!(body.contains("committed visible prelude"), "{body}");
+    assert!(
+        body.contains(crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE),
+        "{body}"
+    );
+    assert!(!body.contains(secret), "{body}");
+    assert!(!body.contains("database_url"), "{body}");
     close_test_gateway(gateway, data_dir).await;
 }

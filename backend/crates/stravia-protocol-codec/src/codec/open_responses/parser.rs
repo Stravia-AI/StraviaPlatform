@@ -402,6 +402,11 @@ pub struct ResponsesResponseParser;
 
 impl ResponsesResponseParser {
     pub(crate) fn parse_response(&self, resp: Value) -> Result<AiResponse> {
+        self.parse_response_inner(resp)
+            .map_err(crate::transform::protocol_violation)
+    }
+
+    fn parse_response_inner(&self, resp: Value) -> Result<AiResponse> {
         let wire = parse_dated_response_resource(&resp)?;
         let id = resp
             .get("id")
@@ -528,11 +533,7 @@ impl ResponsesResponseParser {
                         }
                         saw_tool_call = true;
                         items.push(with_wire_metadata(
-                            AiItem::function_call(ToolCall {
-                                id: (call_id).into(),
-                                name,
-                                arguments,
-                            }),
+                            AiItem::function_call(ToolCall::json(call_id, name, arguments)),
                             item,
                         ));
                     }
@@ -557,12 +558,8 @@ impl ResponsesResponseParser {
                             anyhow::bail!("custom_tool_call requires non-empty call_id and name");
                         }
                         saw_tool_call = true;
-                        let mut canonical = AiItem::function_call(ToolCall {
-                            id: (call_id).into(),
-                            name,
-                            arguments: input,
-                        });
-                        crate::codec::namespace_tools::set_item_custom_tool(&mut canonical, true);
+                        let canonical =
+                            AiItem::function_call(ToolCall::plain_text(call_id, name, input));
                         items.push(with_wire_metadata(canonical, item));
                     }
                     "compaction"
@@ -686,6 +683,33 @@ impl ResponsesResponseParser {
     }
 }
 
+const MAX_WARNED_UNKNOWN_EVENTS: usize = 64;
+const MAX_LOGGED_UNKNOWN_EVENT_BYTES: usize = 128;
+
+/// 将未知事件名清洗为可安全写入去重集合和日志的有界字符串：
+/// 转义所有控制字符（防日志伪造/注入）并按 UTF-8 字符边界截断至上限字节数。
+fn sanitize_unknown_event_name(event: &str) -> (String, bool) {
+    let mut sanitized = String::with_capacity(event.len().min(MAX_LOGGED_UNKNOWN_EVENT_BYTES));
+    let mut truncated = false;
+    for ch in event.chars() {
+        if ch.is_control() {
+            let escaped = ch.escape_default().to_string();
+            if sanitized.len() + escaped.len() > MAX_LOGGED_UNKNOWN_EVENT_BYTES {
+                truncated = true;
+                break;
+            }
+            sanitized.push_str(&escaped);
+        } else {
+            if sanitized.len() + ch.len_utf8() > MAX_LOGGED_UNKNOWN_EVENT_BYTES {
+                truncated = true;
+                break;
+            }
+            sanitized.push(ch);
+        }
+    }
+    (sanitized, truncated)
+}
+
 pub struct ResponsesStreamParser {
     buffer: String,
     started: bool,
@@ -700,6 +724,8 @@ pub struct ResponsesStreamParser {
     streamed_reasoning: HashMap<(usize, usize), String>,
     streamed_reasoning_summary: HashMap<(usize, usize), String>,
     next_sequence_number: u64,
+    warned_unknown_events: HashSet<String>,
+    warned_unknown_events_overflow: bool,
     saw_error: bool,
     terminated: bool,
     saw_done: bool,
@@ -726,6 +752,8 @@ impl ResponsesStreamParser {
             streamed_reasoning: HashMap::new(),
             streamed_reasoning_summary: HashMap::new(),
             next_sequence_number: 0,
+            warned_unknown_events: HashSet::new(),
+            warned_unknown_events_overflow: false,
             saw_error: false,
             terminated: false,
             saw_done: false,
@@ -742,7 +770,8 @@ impl ResponsesStreamParser {
             payload.get("type").and_then(Value::as_str),
             payload,
             &mut deltas,
-        )?;
+        )
+        .map_err(crate::transform::protocol_violation)?;
         Ok(deltas)
     }
 
@@ -752,26 +781,41 @@ impl ResponsesStreamParser {
         let mut buffer = std::mem::take(&mut self.buffer);
         let result = crate::consume_sse_frames(&mut buffer, raw, |block| {
             let mut event_name = None;
+            let mut data: Option<std::borrow::Cow<'_, str>> = None;
             for line in block.lines() {
-                if let Some(event) = line.strip_prefix("event: ") {
-                    event_name = Some(event.trim());
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data: ") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
-                    if !self.terminated {
-                        anyhow::bail!("Open Responses SSE ended before a terminal response event");
+                if let Some(event) = line.strip_prefix("event:") {
+                    let event = event.strip_prefix(' ').unwrap_or(event).trim();
+                    // 按 WHATWG SSE 规范，空/空白 event: 字段重置为无具名事件，避免与 {"type":""} 静默匹配。
+                    event_name = (!event.is_empty()).then_some(event);
+                } else if let Some(part) = line.strip_prefix("data:") {
+                    let part = part.strip_prefix(' ').unwrap_or(part);
+                    match &mut data {
+                        None => data = Some(std::borrow::Cow::Borrowed(part)),
+                        Some(existing) => {
+                            existing.to_mut().push('\n');
+                            existing.to_mut().push_str(part);
+                        }
                     }
-                    self.saw_done = true;
-                    continue;
                 }
-                let payload = serde_json::from_str::<Value>(data)
-                    .map_err(|error| anyhow::anyhow!("invalid Open Responses SSE JSON: {error}"))?;
-                self.parse_event(event_name, &payload, &mut deltas)?;
             }
+            let Some(data) = data else {
+                return Ok(());
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                if !self.terminated {
+                    return Err(crate::transform::protocol_violation(anyhow::anyhow!(
+                        "Open Responses SSE ended before a terminal response event"
+                    )));
+                }
+                self.saw_done = true;
+                return Ok(());
+            }
+            // 语法损坏或半截 JSON 保持为瞬时 Wire 错误（可重试），不标记 ProtocolViolation。
+            let payload = serde_json::from_str::<Value>(data)
+                .map_err(|error| anyhow::anyhow!("invalid Open Responses SSE JSON: {error}"))?;
+            self.parse_event(event_name, &payload, &mut deltas)
+                .map_err(crate::transform::protocol_violation)?;
             Ok(())
         });
         self.buffer = buffer;
@@ -957,14 +1001,46 @@ impl ResponsesStreamParser {
         Ok(())
     }
 
+    fn consume_sequence_number(
+        &mut self,
+        payload: &Value,
+        advance_when_missing: bool,
+    ) -> Result<bool> {
+        match payload.get("sequence_number") {
+            None | Some(Value::Null) => {
+                if advance_when_missing {
+                    self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+                }
+                Ok(false)
+            }
+            Some(raw) => {
+                let sequence_number = raw.as_u64().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Open Responses SSE sequence_number must be a non-negative integer"
+                    )
+                })?;
+                if sequence_number != self.next_sequence_number {
+                    anyhow::bail!(
+                        "Open Responses SSE sequence_number {sequence_number} does not match {}",
+                        self.next_sequence_number
+                    );
+                }
+                self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+                Ok(true)
+            }
+        }
+    }
+
     fn parse_event(
         &mut self,
         event: Option<&str>,
         payload: &Value,
         deltas: &mut Vec<AiStreamDelta>,
     ) -> Result<()> {
-        let event =
-            event.ok_or_else(|| anyhow::anyhow!("Open Responses SSE event name missing"))?;
+        let event = event
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Open Responses SSE event name missing"))?;
         let payload_type = payload
             .get("type")
             .and_then(Value::as_str)
@@ -974,25 +1050,55 @@ impl ResponsesStreamParser {
                 "Open Responses SSE event name '{event}' does not match body type '{payload_type}'"
             );
         }
-        if !DATED_EVENT_TYPES.contains(&event) && !ROLLING_RESPONSES_EVENT_TYPES.contains(&event) {
-            anyhow::bail!("unsupported Open Responses 2026-04-24 event '{event}'");
+        let is_known_event =
+            DATED_EVENT_TYPES.contains(&event) || ROLLING_RESPONSES_EVENT_TYPES.contains(&event);
+        if !is_known_event {
+            // 未知非核心顶层扩展事件优雅忽略（包括 response.created 之前或终态事件之后尾随的扩展事件，
+            // 如 codex.response.metadata），不向内部 IR / 下游透传；
+            // 含非 null sequence_number 时严格校验并消费序号，避免后续帧序号空洞；
+            // 缺省或为 null 时不递增序号，并在当前实例内按清洗截断后的事件名有界去重告警。
+            let has_sequence_number = self.consume_sequence_number(payload, false)?;
+            let (logged_event, truncated) = sanitize_unknown_event_name(event);
+            if self.warned_unknown_events.contains(&logged_event) {
+                tracing::debug!(
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "ignoring repeated unknown Open Responses SSE event"
+                );
+            } else if self.warned_unknown_events.len() < MAX_WARNED_UNKNOWN_EVENTS {
+                self.warned_unknown_events.insert(logged_event.clone());
+                tracing::warn!(
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "ignoring unknown Open Responses SSE event"
+                );
+            } else if !self.warned_unknown_events_overflow {
+                self.warned_unknown_events_overflow = true;
+                tracing::warn!(
+                    max_tracked_events = MAX_WARNED_UNKNOWN_EVENTS,
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "unknown Open Responses SSE event warning limit reached; suppressing further per-event warnings"
+                );
+            } else {
+                tracing::debug!(
+                    event_type = logged_event.as_str(),
+                    truncated,
+                    has_sequence_number,
+                    "ignoring unknown Open Responses SSE event after warning limit"
+                );
+            }
+            return Ok(());
         }
         if self.terminated {
             anyhow::bail!("Open Responses SSE emitted '{event}' after a terminal event");
         }
         // OpenAI's rolling Responses SSE does not include the dated protocol's
         // sequence_number; preserve strict ordering when it is present.
-        let sequence_number = payload
-            .get("sequence_number")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.next_sequence_number);
-        if sequence_number != self.next_sequence_number {
-            anyhow::bail!(
-                "Open Responses SSE sequence_number {sequence_number} does not match {}",
-                self.next_sequence_number
-            );
-        }
-        self.next_sequence_number = self.next_sequence_number.saturating_add(1);
+        self.consume_sequence_number(payload, true)?;
         // 心跳不依赖 response 身份，可早于 response.created。
         if !self.started
             && !matches!(
@@ -1330,9 +1436,6 @@ impl ResponsesStreamParser {
                         .filter(|value| !value.is_empty())
                         .map(str::to_owned);
                     if self.started_tool_call_indexes.insert(index) {
-                        if is_custom {
-                            deltas.push(AiStreamDelta::ToolCallCustom { index });
-                        }
                         if let Some(namespace) = namespace {
                             deltas.push(AiStreamDelta::ToolCallNamespace { index, namespace });
                         }
@@ -1340,6 +1443,11 @@ impl ResponsesStreamParser {
                             index,
                             id: call_id,
                             name,
+                            format: if is_custom {
+                                stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText
+                            } else {
+                                stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json
+                            },
                         });
                     }
                     let payload_field = if is_custom { "input" } else { "arguments" };
@@ -1450,6 +1558,9 @@ impl ResponsesStreamParser {
                     // 保留错误体，流信封（含包装响应头）不属于客户端的错误体。
                     let mut error = AiError::new(AiErrorKind::StreamMidError, message)
                         .with_raw(serde_json::json!({ "error": error }));
+                    stravia_runtime_contract::redaction::strip_platform_redaction_marker(
+                        &mut error,
+                    );
                     if let Some(status) = status {
                         error = error.with_status(status);
                     }

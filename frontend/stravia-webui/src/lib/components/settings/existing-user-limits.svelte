@@ -1,8 +1,13 @@
 <script lang="ts">
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { admin, currencyQueryOptions } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import {
+  admin,
+  currencyQueryOptions,
+  pendingProviderWrites,
+  verifyProviderSnapshot,
+  accountNeedsVerification,
+} from '#lib/admin-client.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import SettingsSection from '#lib/components/settings/settings-section.svelte'
@@ -12,31 +17,38 @@ import { buttonVariants } from '#lib/components/ui/button/index.js'
 import { displayCurrency, formatAmountNumber } from '#lib/money.js'
 import * as m from '#lib/paraglide/messages.js'
 import { spendRefresh } from '#lib/spend.js'
+import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 
 const client = useQueryClient()
 const spendKey = ['user-spend'] as const
 const rpmKey = ['user-quota', 'rpm'] as const
 const spend = createQuery(() => ({ queryKey: spendKey, queryFn: admin.userSpend.get, ...spendRefresh }))
+const writeSpend = createSnapshotWriter<Awaited<ReturnType<typeof admin.userSpend.get>>>(() => spendKey)
+const writeRpm = createSnapshotWriter<Awaited<ReturnType<typeof admin.userRpm.get>>>(() => rpmKey)
 const rpm = createQuery(() => ({ queryKey: rpmKey, queryFn: admin.userRpm.get }))
 const currency = createQuery(() => currencyQueryOptions())
 // 消费查询失败时仅展示可单独解除的 RPM，写入仍由服务端独立授权。
 const canRemove = $derived(spend.data?.can_manage ?? spend.isError)
-let removing = $state(false)
+const writing = pendingProviderWrites(client, 'quota-writing')
+const verifying = {
+  spend: pendingProviderWrites(client, 'user-spend'),
+  rpm: pendingProviderWrites(client, 'user-quota'),
+}
+const verify = (kind: 'spend' | 'rpm') =>
+  verifyProviderSnapshot(client, kind === 'spend' ? 'user-spend' : 'user-quota', kind)
 
 async function removeLimit(kind: 'spend' | 'rpm') {
-  if (removing || !canRemove) return
-  removing = true
+  if (writing.has(kind) || verifying[kind].has(kind) || !canRemove) return
+  writing.add(kind)
   try {
-    if (kind === 'spend') {
-      client.setQueryData(spendKey, await admin.userSpend.removeLimit())
-    } else {
-      client.setQueryData(rpmKey, await admin.userRpm.removeLimit())
-    }
+    if (kind === 'spend') await writeSpend(admin.userSpend.removeLimit)
+    else await writeRpm(admin.userRpm.removeLimit)
     toast.success(m.user_limit_removed())
   } catch (cause) {
-    toast.error(localizeBackendErrorMessage(cause))
+    toast.error(m.account_request_failed())
+    if (accountNeedsVerification(cause)) void verify(kind)
   } finally {
-    removing = false
+    writing.delete(kind)
   }
 }
 </script>
@@ -46,7 +58,7 @@ async function removeLimit(kind: 'spend' | 'rpm') {
     <AlertDialog.Root>
       <AlertDialog.Trigger
         class={buttonVariants({ variant: 'outline', size: 'sm' })}
-        disabled={removing}
+        disabled={writing.has(kind) || verifying[kind].has(kind)}
         aria-label={title}>
         {m.user_limit_remove()}
       </AlertDialog.Trigger>
@@ -57,7 +69,9 @@ async function removeLimit(kind: 'spend' | 'rpm') {
         </AlertDialog.Header>
         <AlertDialog.Footer>
           <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-          <AlertDialog.Action disabled={removing} onclick={() => removeLimit(kind)}>
+          <AlertDialog.Action
+            disabled={writing.has(kind) || verifying[kind].has(kind)}
+            onclick={() => removeLimit(kind)}>
             {m.user_limit_remove()}
           </AlertDialog.Action>
         </AlertDialog.Footer>
@@ -66,13 +80,13 @@ async function removeLimit(kind: 'spend' | 'rpm') {
   {/if}
 {/snippet}
 
-{#if spend.error || rpm.error || spend.data?.spend_limit != null || rpm.data?.rpm_limit != null}
+{#if verifying.spend.has('spend') || verifying.rpm.has('rpm') || spend.error || rpm.error || spend.data?.spend_limit != null || rpm.data?.rpm_limit != null}
   <SettingsSection id="user-limits" title={m.user_limits_title()}>
-    {#if spend.error}
+    {#if spend.error || verifying.spend.has('spend')}
       <RequestFailure
         title={m.user_spend_limit()}
-        message={localizeBackendErrorMessage(spend.error)}
-        retry={() => spend.refetch()}
+        message={m.account_request_failed()}
+        retry={() => verify('spend')}
         retrying={spend.isFetching} />
     {:else if spend.data?.spend_limit != null}
       <SettingRow
@@ -86,11 +100,11 @@ async function removeLimit(kind: 'spend' | 'rpm') {
         {@render removeButton('spend', m.user_spend_remove(), m.user_spend_remove_impact())}
       </SettingRow>
     {/if}
-    {#if rpm.error}
+    {#if rpm.error || verifying.rpm.has('rpm')}
       <RequestFailure
         title={m.user_rpm_limit()}
-        message={localizeBackendErrorMessage(rpm.error)}
-        retry={() => rpm.refetch()}
+        message={m.account_request_failed()}
+        retry={() => verify('rpm')}
         retrying={rpm.isFetching} />
     {:else if rpm.data?.rpm_limit != null}
       <SettingRow title={m.user_rpm_limit()} value={m.rpm_value({ limit: rpm.data.rpm_limit })}>

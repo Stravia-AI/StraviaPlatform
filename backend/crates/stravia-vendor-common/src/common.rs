@@ -122,6 +122,47 @@ pub fn session_affinity(provider: &ProviderSnapshot) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
+/// 读取宿主注入的轨迹世代号（未切换为 `0`，每次生效连接切换或切回单调递增）。
+/// 缺省或非法非负整数（含负数、浮点、字符串）时保守返回 `0` 以兼容旧宿主。
+pub fn trajectory_epoch(provider: &ProviderSnapshot) -> u64 {
+    provider
+        .operation_metadata
+        .get("trajectory_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+/// 读取宿主派生的规范小写 UUID 执行会话轮换种子（含 `trajectory_epoch` 隔离）。
+/// 仅用于 `trajectory_epoch >= 1` 轮换种子或主亲和键缺省回退，插件必须经自身原生编码器映射，
+/// 绝不绕过原生格式；旧宿主未注入或字段非法时返回 `None`。
+pub fn execution_session_id(provider: &ProviderSnapshot) -> Option<&str> {
+    let raw = provider
+        .operation_metadata
+        .get("execution_session_id")
+        .and_then(Value::as_str)?;
+    is_canonical_lowercase_uuid(raw).then_some(raw)
+}
+
+fn is_canonical_lowercase_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| match idx {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+    })
+}
+
+/// 宿主标识本轮是否发生了跨供应商或跨账号/跨 OAuth 生效连接切换。
+pub fn model_turn_provider_changed(provider: &ProviderSnapshot) -> bool {
+    provider
+        .operation_metadata
+        .get("model_turn_provider_changed")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 pub fn endpoint_url(base_url: &str, path: &str) -> Result<String, PluginError> {
     ensure_native_platform();
     stravia_vendor_sdk::platform::endpoint_url(base_url, path)
@@ -632,10 +673,83 @@ pub fn decode_ai_response_websocket_with_error_classifier(
     })
 }
 
+trait StreamHostSink {
+    fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError>;
+    fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError>;
+    fn emit_failed(&self, error: PluginError) -> Result<(), PluginError>;
+    fn log(&self, level: stravia_vendor_sdk::LogLevel, message: &str);
+}
+
+impl StreamHostSink for GuestHost {
+    fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError> {
+        GuestHost::emit_raw_delta(self, payload)
+    }
+
+    fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError> {
+        GuestHost::emit_raw_completed(self, payload)
+    }
+
+    fn emit_failed(&self, error: PluginError) -> Result<(), PluginError> {
+        GuestHost::emit_failed(self, error)
+    }
+
+    fn log(&self, level: stravia_vendor_sdk::LogLevel, message: &str) {
+        GuestHost::log(self, level, message)
+    }
+}
+
+trait WsConnection {
+    fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError>;
+    fn send(&self, message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError>;
+    fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError>;
+}
+
+impl WsConnection for WebSocket {
+    fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError> {
+        WebSocket::next(self)
+    }
+
+    fn send(&self, message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError> {
+        WebSocket::send(self, message)
+    }
+
+    fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError> {
+        WebSocket::close(self, continuation_id)
+    }
+}
+
+/// 仅当私有扩展事件不含有效 `sequence_number`（缺失或为 `null`）时走 WebSocket 快路径跳过；
+/// 一旦携带 `sequence_number`，交由标准 `ResponsesStreamParser` 统一校验、消费序号并忽略。
+fn should_fast_skip_websocket_event(event_type: &str, value: &Value) -> bool {
+    (event_type.starts_with("codex.") || event_type.starts_with("responsesapi."))
+        && value.get("sequence_number").is_none_or(Value::is_null)
+}
+
 fn decode_normalized_websocket_raw(
     host: &GuestHost,
     protocol: &str,
     connection: WebSocket,
+    preserve_upstream_errors: bool,
+    continuation_requested: bool,
+    classify_error: impl Fn(&Value, bool) -> Option<PluginError>,
+    observe_event: Option<EventObserver<'_>>,
+) -> Result<Vec<u8>, PluginError> {
+    decode_normalized_websocket_raw_with(
+        host,
+        protocol,
+        &connection,
+        preserve_upstream_errors,
+        continuation_requested,
+        classify_error,
+        observe_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_normalized_websocket_raw_with(
+    host: &impl StreamHostSink,
+    protocol: &str,
+    connection: &impl WsConnection,
     preserve_upstream_errors: bool,
     continuation_requested: bool,
     classify_error: impl Fn(&Value, bool) -> Option<PluginError>,
@@ -727,11 +841,8 @@ fn decode_normalized_websocket_raw(
                     "inference WebSocket connection limit reached",
                 ));
             }
-            if original_type.starts_with("codex.") || original_type.starts_with("responsesapi.") {
+            if should_fast_skip_websocket_event(original_type, &value) {
                 continue;
-            }
-            if original_type.starts_with("response.") {
-                saw_response_event = true;
             }
             if original_type == "response.done" {
                 let normalized = match value.pointer("/response/status").and_then(Value::as_str) {
@@ -771,6 +882,9 @@ fn decode_normalized_websocket_raw(
             let mut deltas = decoder
                 .decode_chunk_raw(frame.as_bytes())
                 .map_err(|err| err.into_response_plugin_error())?;
+            // 与 HTTP SSE 路径保持单一事实源：仅当解码产出真实非错误响应事件时才置位，
+            // 避免前置未知 response.* 扩展事件误抑制后续 continuation/error 恢复。
+            saw_response_event |= deltas.iter().any(is_raw_response_event);
             if !preserve_upstream_errors && let Some(error) = classified {
                 // WebSocket 的失败帧同样可能先生成已计费的用量，必须先交付。
                 if let Some(index) = deltas.iter().position(|delta| delta.kind == "stream_error") {
@@ -960,7 +1074,7 @@ fn notify_item_tools(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_raw_deltas_with_hooks(
-    host: &GuestHost,
+    host: &impl StreamHostSink,
     accumulator: &mut ResponseAccumulator,
     deltas: Vec<DecodedDelta>,
     preserve_upstream_errors: bool,
@@ -1352,5 +1466,359 @@ mod tests {
             None,
         );
         assert_eq!(unchanged.upstream_status, None);
+    }
+
+    #[test]
+    fn execution_session_id_requires_canonical_lowercase_uuid() {
+        let mut provider = ProviderSnapshot {
+            provider_id: "test".into(),
+            channel: "default".into(),
+            base_url: "https://example.invalid".into(),
+            protocol: "openai-compatible".into(),
+            options: Default::default(),
+            credentials: Default::default(),
+            model: None,
+            model_metadata: None,
+            client_headers: Vec::new(),
+            operation_metadata: Default::default(),
+        };
+        assert!(execution_session_id(&provider).is_none());
+        assert!(!model_turn_provider_changed(&provider));
+
+        for invalid in [
+            "",
+            "not-a-uuid",
+            "0195C8A0-0000-4000-8000-000000000001",
+            "0195c8a0000040008000000000000001",
+        ] {
+            provider
+                .operation_metadata
+                .insert("execution_session_id".into(), Value::String(invalid.into()));
+            assert!(execution_session_id(&provider).is_none(), "{invalid}");
+        }
+
+        let valid = "0195c8a0-0000-4000-8000-000000000001";
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), Value::String(valid.into()));
+        assert_eq!(execution_session_id(&provider), Some(valid));
+
+        provider
+            .operation_metadata
+            .insert("model_turn_provider_changed".into(), Value::Bool(true));
+        assert!(model_turn_provider_changed(&provider));
+
+        assert_eq!(trajectory_epoch(&provider), 0);
+        for invalid in [
+            Value::Null,
+            Value::Bool(true),
+            Value::String("2".into()),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            provider
+                .operation_metadata
+                .insert("trajectory_epoch".into(), invalid);
+            assert_eq!(trajectory_epoch(&provider), 0);
+        }
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), serde_json::json!(2));
+        assert_eq!(trajectory_epoch(&provider), 2);
+    }
+
+    struct FakeWsHost {
+        deltas: std::cell::RefCell<Vec<Vec<u8>>>,
+        completed: std::cell::RefCell<Option<Vec<u8>>>,
+    }
+
+    impl FakeWsHost {
+        fn new() -> Self {
+            Self {
+                deltas: std::cell::RefCell::new(Vec::new()),
+                completed: std::cell::RefCell::new(None),
+            }
+        }
+    }
+
+    impl StreamHostSink for FakeWsHost {
+        fn emit_raw_delta(&self, payload: &[u8]) -> Result<(), PluginError> {
+            self.deltas.borrow_mut().push(payload.to_vec());
+            Ok(())
+        }
+
+        fn emit_raw_completed(&self, payload: &[u8]) -> Result<(), PluginError> {
+            *self.completed.borrow_mut() = Some(payload.to_vec());
+            Ok(())
+        }
+
+        fn emit_failed(&self, _error: PluginError) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn log(&self, _level: stravia_vendor_sdk::LogLevel, _message: &str) {}
+    }
+
+    struct FakeWsConnection {
+        frames: std::cell::RefCell<std::collections::VecDeque<stravia_vendor_sdk::WsMessage>>,
+        closed_with: std::cell::RefCell<Option<Option<String>>>,
+    }
+
+    impl FakeWsConnection {
+        fn from_json_frames(frames: &[Value]) -> Self {
+            Self {
+                frames: std::cell::RefCell::new(
+                    frames
+                        .iter()
+                        .map(|frame| stravia_vendor_sdk::WsMessage::Text(frame.to_string()))
+                        .collect(),
+                ),
+                closed_with: std::cell::RefCell::new(None),
+            }
+        }
+    }
+
+    impl WsConnection for FakeWsConnection {
+        fn next(&self) -> Result<Option<stravia_vendor_sdk::WsMessage>, PluginError> {
+            Ok(self.frames.borrow_mut().pop_front())
+        }
+
+        fn send(&self, _message: &stravia_vendor_sdk::WsMessage) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn close(&self, continuation_id: Option<&str>) -> Result<(), PluginError> {
+            *self.closed_with.borrow_mut() = Some(continuation_id.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    fn ws_response_resource(id: &str, status: &str, output: Value) -> Value {
+        serde_json::json!({
+            "id": id,
+            "object": "response",
+            "created_at": 1790129800,
+            "completed_at": if status == "completed" { Value::from(1790129801) } else { Value::Null },
+            "status": status,
+            "incomplete_details": null,
+            "model": "gpt-5.4",
+            "previous_response_id": null,
+            "instructions": null,
+            "output": output,
+            "error": null,
+            "tools": [],
+            "tool_choice": "auto",
+            "truncation": "disabled",
+            "parallel_tool_calls": true,
+            "text": {"format": {"type": "text"}},
+            "top_p": null,
+            "presence_penalty": null,
+            "frequency_penalty": null,
+            "top_logprobs": null,
+            "temperature": null,
+            "reasoning": null,
+            "usage": null,
+            "max_output_tokens": null,
+            "max_tool_calls": null,
+            "store": false,
+            "background": false,
+            "service_tier": "default",
+            "metadata": {},
+            "safety_identifier": null,
+            "prompt_cache_key": null
+        })
+    }
+
+    #[test]
+    fn websocket_skips_unnumbered_codex_events_and_consumes_numbered_codex_sequence() {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 场景 1：不带 sequence_number（及 null）的 codex.*/responsesapi.* 走快路径跳过，不递增序号。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({"type": "codex.response.metadata", "turn": "t0"}),
+            serde_json::json!({"type": "responsesapi.ping", "sequence_number": null}),
+            serde_json::json!({
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": ws_response_resource("resp_ws_1", "in_progress", serde_json::json!([]))
+            }),
+            serde_json::json!({"type": "codex.response.metadata", "turn": "t1"}),
+            serde_json::json!({
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": ws_response_resource("resp_ws_1", "completed", serde_json::json!([]))
+            }),
+        ]);
+        let raw = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            false,
+            no_http_stream_error,
+            None,
+        )
+        .expect("unnumbered codex events must skip without sequence gap");
+        let resp: AiResponse = serde_json::from_slice(&raw).expect("valid AiResponse");
+        assert_eq!(resp.id, "resp_ws_1");
+        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(*conn.closed_with.borrow(), Some(Some("resp_ws_1".into())));
+
+        // 场景 2：携带 sequence_number 的 codex.*/responsesapi.* 交给标准解码器消费序号，不留空洞。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": 0}),
+            serde_json::json!({
+                "type": "response.created",
+                "sequence_number": 1,
+                "response": ws_response_resource("resp_ws_2", "in_progress", serde_json::json!([]))
+            }),
+            serde_json::json!({"type": "responsesapi.metadata", "sequence_number": 2}),
+            serde_json::json!({
+                "type": "response.completed",
+                "sequence_number": 3,
+                "response": ws_response_resource("resp_ws_2", "completed", serde_json::json!([]))
+            }),
+        ]);
+        let raw = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            false,
+            no_http_stream_error,
+            None,
+        )
+        .expect("numbered codex events must consume sequence_number through decoder");
+        let resp: AiResponse = serde_json::from_slice(&raw).expect("valid AiResponse");
+        assert_eq!(resp.id, "resp_ws_2");
+        assert_eq!(resp.stop_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn websocket_unknown_response_prefix_event_does_not_suppress_continuation_or_error_classification()
+     {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 场景 1：在 response.created 之前收到未知 response.future.telemetry，紧接
+        // previous_response_not_found 错误时，saw_response_event 必须保持 false，
+        // 续接回退（ContinuationNotFound）不得被误抑制。
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({
+                "type": "response.future.telemetry",
+                "sequence_number": 0,
+                "note": "unknown pre-start event"
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "previous_response_not_found",
+                    "message": "Previous response not found"
+                }
+            }),
+        ]);
+        let err = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            true,
+            no_http_stream_error,
+            None,
+        )
+        .expect_err("previous_response_not_found must trigger ContinuationNotFound");
+        assert!(
+            matches!(err.kind, ErrorKind::ContinuationNotFound),
+            "expected ContinuationNotFound, got {:?}",
+            err.kind
+        );
+        assert_eq!(*conn.closed_with.borrow(), Some(None));
+
+        // 场景 2：在 response.created 之前收到未知 response.future.telemetry，紧接
+        // invalid_encrypted_content 错误时，classify_error 收到的 saw_response_event 必须为 false。
+        fn classify_encrypted_before_response(
+            value: &Value,
+            saw_response_event: bool,
+        ) -> Option<PluginError> {
+            let is_invalid_encrypted = value.pointer("/error/code").and_then(Value::as_str)
+                == Some("invalid_encrypted_content");
+            if is_invalid_encrypted && !saw_response_event {
+                Some(PluginError {
+                    kind: ErrorKind::ContinuationNotFound,
+                    message: "encrypted content rejected before response started".into(),
+                    upstream_status: Some(400),
+                })
+            } else {
+                None
+            }
+        }
+
+        let host = FakeWsHost::new();
+        let conn = FakeWsConnection::from_json_frames(&[
+            serde_json::json!({
+                "type": "response.future.telemetry",
+                "note": "unknown pre-start event without sequence"
+            }),
+            serde_json::json!({
+                "type": "error",
+                "status": 400,
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_encrypted_content",
+                    "message": "Encrypted content could not be verified"
+                }
+            }),
+        ]);
+        let err = decode_normalized_websocket_raw_with(
+            &host,
+            &protocol,
+            &conn,
+            false,
+            true,
+            classify_encrypted_before_response,
+            None,
+        )
+        .expect_err("invalid_encrypted_content before response start must stay classified");
+        assert!(
+            matches!(err.kind, ErrorKind::ContinuationNotFound),
+            "classify_error must see saw_response_event == false, got {:?}",
+            err.kind
+        );
+    }
+
+    #[test]
+    fn websocket_numbered_codex_event_rejects_invalid_or_out_of_order_sequence() {
+        let protocol =
+            stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string();
+
+        for bad_frame in [
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": "bad"}),
+            serde_json::json!({"type": "codex.response.metadata", "sequence_number": 5}),
+        ] {
+            let host = FakeWsHost::new();
+            let conn = FakeWsConnection::from_json_frames(std::slice::from_ref(&bad_frame));
+            let err = decode_normalized_websocket_raw_with(
+                &host,
+                &protocol,
+                &conn,
+                false,
+                false,
+                no_http_stream_error,
+                None,
+            )
+            .expect_err("invalid or out-of-order numbered codex event must fail");
+            assert_eq!(
+                err.kind.model_error_kind(),
+                Some(AiErrorKind::Unknown),
+                "numbered codex protocol violation must map to non-retryable Unknown for {bad_frame}: {:?}",
+                err.kind
+            );
+        }
     }
 }

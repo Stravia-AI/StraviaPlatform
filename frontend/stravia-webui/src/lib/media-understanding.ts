@@ -123,6 +123,18 @@ export function savedAudioBindingSignature(saved: NormalizedAudioConfig): string
   ])
 }
 
+// 启停回执只能推进同一绑定上的草稿；并发刷新或其他绑定仍需原版本做冲突检测。
+export function audioRevisionAfterToggle(
+  revision: number,
+  base: number,
+  binding: string,
+  receipt: MediaUnderstandingKindConfig & { revision: number },
+) {
+  return revision === base && savedAudioBindingSignature(normalizeAudioConfig(receipt)) === binding
+    ? receipt.revision
+    : revision
+}
+
 export function countConfiguredAdvancedSttParams(draft: AudioUnderstandingDraft): number {
   let count = 0
   if (normalizeOptionalText(draft.defaultLanguage) !== null) count += 1
@@ -235,10 +247,14 @@ export function validateAudioDraft(saved: NormalizedAudioConfig, draft: AudioUnd
   }
 }
 
+export function requireVisibleAudio(...values: string[]) {
+  if (values.some((value) => value.trim() === '[redacted]')) throw new Error('Hidden audio setting')
+}
 export function buildAudioTogglePayload(
   saved: NormalizedAudioConfig,
   enabled: boolean,
 ): UpdateMediaUnderstandingConfig {
+  requireVisibleAudio(saved.defaultPrompt, saved.defaultLanguage, saved.modelId, saved.sttRouteId)
   if (saved.mode === 'stt_bridge') {
     return {
       enabled,
@@ -268,6 +284,13 @@ export function buildAudioSavePayload(
   saved: NormalizedAudioConfig,
   draft: AudioUnderstandingDraft,
 ): UpdateMediaUnderstandingConfig {
+  requireVisibleAudio(
+    draft.defaultPrompt,
+    draft.defaultLanguage,
+    draft.nativeModelId,
+    draft.analysisModelId,
+    draft.sttRouteId,
+  )
   if (draft.mode === 'stt_bridge') {
     const duration = parseMaxAudioDurationSec(draft.maxAudioDurationSecText)
     return {

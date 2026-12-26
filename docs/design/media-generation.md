@@ -176,7 +176,7 @@ Antigravity 只给明确政策 `finishMessage` 的拒绝也归类为 `ContentFil
 | OpenAI 图生图 / 编辑 | `POST /v1/images/edits`（`multipart/form-data` 或 JSON data URI / base64） | `Authorization: Bearer <key>` |
 | Google Gemini 生图 | `POST /v1beta/models/{model}:generateContent` 与 `:streamGenerateContent` | `x-goog-api-key`、`?key=` 或 Bearer |
 
-- **模型列表**：`GET /v1/models` 向有权访问的 API Key 列出启用的 `image_generation` Route，并附 `"stravia:purpose": "image_generation"` 能力标记；客户端按 `model` 选中对应的 `image_generation` Route，若目标 Route 不是 `image_generation` 则在发往上游前返回 `400`。
+- **模型列表**：`GET /v1/models` 向有权访问的 API Key 列出启用的 `image_generation` Route，并附 `stravia.purpose = "image_generation"`。关闭项目生图工具不会隐藏这些路由；只有同时通过项目开关与目标资格校验的条目才带 `stravia.capabilities.image_generation_tool = true`，插件仅从这些条目注册生图工具。详见[客户端模型目录](open-responses.md#客户端模型目录)。直连客户端按 `model` 选中对应的 `image_generation` Route，若目标 Route 不是 `image_generation` 则在发往上游前返回 `400`。
 - **OpenAI 端点契约**：
   - 支持 `size`（`auto` 或 `WxH`，映射为平台 `aspect_ratio` / `resolution`）、可选扩展字段 `aspect_ratio` / `resolution`、`n`（1–10，默认 1；`n > 1` 以有界并发多次调用上游，首错即取消其余并发调用并按序返回）及 `response_format`（`b64_json` 默认，或 `url`）。
   - `response_format: "url"` 将生成图片收存到当前 Principal 的 `ArtifactStore`，并签发 15 分钟有效 `download_url`（需已配置 `client_base_url`，生成前校验）。

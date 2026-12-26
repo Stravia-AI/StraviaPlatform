@@ -24,6 +24,7 @@ pub mod permissions;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub(crate) mod trajectory;
 mod types;
 pub(crate) mod volatile_state;
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod attempt_usage;
 mod attribution;
 mod blocks;
 mod bundle;
@@ -27,6 +28,7 @@ pub mod upgrade_normalize;
 mod writer;
 
 pub use crate::flight_recorder::optimize_trace_directory;
+pub use attempt_usage::{AttemptUsage, AttemptUsageSink, AttemptUsageTx};
 pub use attribution::AdmissionFacts;
 pub use bundle::hex;
 pub use hydrate::{index_events_postgres, index_events_sqlite};
@@ -136,9 +138,12 @@ const MAX_DISCOVERY_LOCATORS: usize = 50;
 
 struct Inner {
     store: ObservationStore,
+    attempt_usage_sink: attempt_usage::SinkSlot,
     writer: writer::WriterSender,
     text_slots: Arc<tokio::sync::Semaphore>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    // 同一实例的调试清理与历史清理共享文件标记。
+    clearing: tokio::sync::Mutex<()>,
     updates: broadcast::Sender<ObservationUpdate>,
     live_content: Arc<live::LiveState>,
     trace_sequence: Arc<AtomicI64>,
@@ -211,7 +216,9 @@ impl InteractionObservation {
         let live_content = Arc::new(live::LiveState::default());
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
         let model_rollup = Arc::new(tokio::sync::Notify::new());
+        let attempt_usage_sink = attempt_usage::SinkSlot::default();
         let (writer, task) = writer::spawn(writer::WriterDeps {
+            attempt_usage_sink: attempt_usage_sink.clone(),
             model_rollup: Arc::clone(&model_rollup),
             store: store.clone(),
             flight_recorder: flight_recorder.clone(),
@@ -295,9 +302,11 @@ impl InteractionObservation {
         Self {
             inner: Arc::new(Inner {
                 store,
+                attempt_usage_sink,
                 writer,
                 text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
+                clearing: tokio::sync::Mutex::new(()),
                 updates,
                 live_content,
                 trace_sequence,
@@ -317,6 +326,18 @@ impl InteractionObservation {
             }),
         }
     }
+
+    /// 装配期为当前实例的写者安装一次接收器；重复安装返回错误，不回放历史。
+    pub fn install_attempt_usage_sink(
+        &self,
+        sink: Arc<dyn AttemptUsageSink>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .attempt_usage_sink
+            .set(attempt_usage::InstalledSink::new(sink))
+            .map_err(|_| anyhow::anyhow!("attempt usage sink already installed"))
+    }
+
     pub fn flight_recorder(&self) -> &FlightRecorderEngine {
         &self.inner.flight_recorder
     }
@@ -404,11 +425,12 @@ impl InteractionObservation {
     pub async fn list_worker_target_attempts(
         &self,
         worker_id: &str,
+        after: Option<(bool, i64, &str)>,
         limit: i64,
-    ) -> anyhow::Result<Vec<WorkerTargetAttemptRecord>> {
+    ) -> anyhow::Result<(usize, Vec<WorkerTargetAttemptRecord>)> {
         self.inner
             .store
-            .list_worker_target_attempts(worker_id, limit)
+            .list_worker_target_attempts(worker_id, after, limit)
             .await
     }
 
@@ -432,6 +454,7 @@ impl InteractionObservation {
         state
     }
     pub async fn clear_debug(&self) -> anyhow::Result<DebugState> {
+        let _guard = self.inner.clearing.lock().await;
         for trace in self.inner.active_traces.lock().values() {
             trace.mark_partial("debug_data_cleared", true);
         }
@@ -457,13 +480,13 @@ impl InteractionObservation {
         Ok(self.debug_state())
     }
     pub async fn clear_history(&self) -> anyhow::Result<ClearHistoryResult> {
+        let _guard = self.inner.clearing.lock().await;
         if let Err(error) = self.inner.writer.send(WriterCommand::ClearTail).await {
             tracing::debug!(%error, "observation writer unavailable during history clear");
         }
         self.flush().await?;
-        let result = self.inner.store.mark_clear_tombstones().await?;
-        self.purge_history(None).await?;
-        Ok(result)
+        self.inner.store.mark_clear_tombstones().await?;
+        self.purge_history(None).await
     }
     /// 统一历史扫描入口：`now` 与 `retention` 都由调用方给定，与其他域同一轮扫描。
     /// 超过保留期且已结束的交互整体清理，过期滚动池/平台错误固化与空闲等待客户端叶也在这里收口。
@@ -498,7 +521,9 @@ impl InteractionObservation {
                 .fetch_max(event.sequence, Ordering::AcqRel);
             let _ = self.inner.updates.send(ObservationUpdate::Event(event));
         }
-        Ok(removed)
+        Ok(removed
+            .deleted_interactions
+            .saturating_add(removed.deleted_rejections))
     }
 
     /// 索引任务复用 Observation 的存储连接，通知不经过推理写入路径。
@@ -703,8 +728,15 @@ impl InteractionObservation {
             .consume(ticket)
             .map_err(anyhow::Error::new)
     }
-    async fn purge_history(&self, expired_before: Option<i64>) -> anyhow::Result<u64> {
-        let mut removed = 0_u64;
+    async fn purge_history(
+        &self,
+        expired_before: Option<i64>,
+    ) -> anyhow::Result<ClearHistoryResult> {
+        let mut removed = ClearHistoryResult {
+            deleted_interactions: 0,
+            deleted_rejections: 0,
+            skipped_active: 0,
+        };
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
@@ -725,7 +757,13 @@ impl InteractionObservation {
             let progress = receiver
                 .await
                 .map_err(|_| anyhow::anyhow!("observation writer unavailable"))??;
-            removed = removed.saturating_add(progress.removed);
+            removed.deleted_interactions = removed
+                .deleted_interactions
+                .saturating_add(progress.counts.deleted_interactions);
+            removed.deleted_rejections = removed
+                .deleted_rejections
+                .saturating_add(progress.counts.deleted_rejections);
+            removed.skipped_active = progress.counts.skipped_active;
             if !progress.has_more {
                 return Ok(removed);
             }
@@ -1049,7 +1087,7 @@ impl IngressObserver {
             rejected_before_target: AtomicBool::new(false),
             upstream_started: AtomicBool::new(false),
             admission_queued: false,
-            event_boundary: Mutex::new(()),
+            event_boundary: Mutex::new(0),
             gap: AtomicBool::new(false),
             gap_reported: AtomicBool::new(false),
             finalization: Mutex::new(self.finalization.take()),
@@ -1096,6 +1134,12 @@ impl IngressObserver {
             None
         };
         if let Some(trace) = &inner.trace {
+            trace.record_runtime_snapshot(
+                self.observation
+                    .inner
+                    .trace_sequence
+                    .load(Ordering::Acquire),
+            );
             trace.record_checkpoint(
                 None,
                 None,
@@ -1160,6 +1204,12 @@ impl IngressObserver {
         let occurred_at = writer::now();
         if let Some(start) = self.start.take() {
             if let Some(trace) = &self.trace {
+                trace.record_runtime_snapshot(
+                    self.observation
+                        .inner
+                        .trace_sequence
+                        .load(Ordering::Acquire),
+                );
                 trace.record_checkpoint(
                     None,
                     None,
@@ -1226,6 +1276,7 @@ impl Drop for IngressObserver {
                 rejection_id: self.rejection_id.take(),
                 trace: self.trace.take(),
                 pending_finish: None,
+                credential_events: 0,
                 gap: false,
                 occurred_at: writer::now(),
             });
@@ -1263,7 +1314,8 @@ struct RunObserverInner {
     /// 宿主已准许真实上游发送；创建 Target 尝试仍可能只是在本地准备。
     upstream_started: AtomicBool,
     admission_queued: bool,
-    event_boundary: Mutex<()>,
+    /// 在同一发送边界累计应发布的命中事件数，含复用和入队失败的事件。
+    event_boundary: Mutex<i64>,
     gap: AtomicBool,
     gap_reported: AtomicBool,
     finalization: Mutex<Option<writer::WriterPermit>>,
@@ -1642,6 +1694,11 @@ impl RunObserver {
     pub fn record_debug(&self, event: impl FnOnce() -> RunEvent) {
         self.record(event());
     }
+    /// 当前 Run 是否挂接了活跃的 `FlightRecorder` Trace。
+    /// 热路径可据此跳过仅用于 `DecisionCheckpoint` 的诊断构造与分配。
+    pub fn has_flight_recorder(&self) -> bool {
+        self.inner.trace.is_some()
+    }
     pub fn record_checkpoint(&self, checkpoint: DecisionCheckpoint) {
         self.record_scoped_checkpoint(None, None, checkpoint);
     }
@@ -1652,7 +1709,13 @@ impl RunObserver {
         checkpoint: DecisionCheckpoint,
     ) {
         if let Some(trace) = &self.inner.trace {
-            trace.record_checkpoint(model_turn_id, attempt_id, checkpoint);
+            let sequence = self
+                .inner
+                .observation
+                .inner
+                .trace_sequence
+                .load(Ordering::Acquire);
+            trace.record_checkpoint_at(sequence, model_turn_id, attempt_id, checkpoint);
         }
     }
     fn record_wire_reconciliation(&self, direction: &str, message_type: &str) {
@@ -1817,6 +1880,11 @@ impl RunObserver {
         // Keep concurrently produced activity ordered with Finish without rejecting
         // meaningful background events that arrive after client delivery.
         let _boundary = self.inner.event_boundary.lock();
+        if let RunEvent::TargetAttemptStarted { attempt_id, .. } = &event
+            && let Some(sink) = self.inner.observation.inner.attempt_usage_sink.get()
+        {
+            sink.capture(&self.inner.run_id, attempt_id, occurred_at);
+        }
         if matches!(event, RunEvent::ClientOutputCommitted) {
             // 已确认的提交不能随普通事件队列溢出丢失；最终由保留的 Finish 槽合并落盘。
             // 同一 Run 重复发出的幂等提交信号在入口去重，避免额外入队与 DB 事务。
@@ -2216,7 +2284,8 @@ impl RunPublicationGuard {
             bound_locators(discovery, self.client_input);
         }
         let occurred_at = writer::now();
-        let _boundary = self.inner.event_boundary.lock();
+        let mut credential_events = self.inner.event_boundary.lock();
+        *credential_events += 1;
         let event = event(discoveries, omitted_discoveries);
         if self
             .inner
@@ -2292,6 +2361,7 @@ impl Drop for RunObserverInner {
                     rejection_id: None,
                     trace: self.trace.take(),
                     pending_finish: None,
+                    credential_events: 0,
                     gap: true,
                     occurred_at,
                 });
@@ -2339,12 +2409,16 @@ impl Drop for RunObserverInner {
             rejection_id: None,
             trace: self.trace.take(),
             pending_finish,
+            credential_events: *self.event_boundary.get_mut(),
             gap: *self.gap.get_mut(),
             occurred_at,
         };
         if let Some(permit) = self.finalization.get_mut().take() {
             permit.send(command);
         } else if self.observation.inner.writer.try_send(command).is_err() {
+            if let Some(sink) = self.observation.inner.attempt_usage_sink.get() {
+                sink.forget(&self.run_id);
+            }
             tracing::warn!(run_id=%self.run_id, "observation finalization unavailable");
         }
     }
@@ -3237,6 +3311,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             })
         };
         let outcome = |node: Option<&str>, delivered_at: i64| RunOutcome {
@@ -3829,6 +3904,7 @@ mod snapshot_tests {
                 id: tool.as_str().into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             let delivered = writer::now();
             source.observe_client_completion(&[], std::slice::from_ref(&call), delivered, true);
@@ -3916,6 +3992,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             run.observe_client_completion(&[], &[call], at, true);
             run
@@ -3979,6 +4056,7 @@ mod snapshot_tests {
             id: "early-call".into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let delivered_at = writer::now();
         source.observe_client_completion(&[], std::slice::from_ref(&call), delivered_at, true);
@@ -4066,6 +4144,7 @@ mod snapshot_tests {
             id: "history-call".into(),
             name: "probe".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         });
         let delivered_at = writer::now();
         let finish = |run: &RunObserver, status: &str| {
@@ -5420,6 +5499,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             });
             run.record(RunEvent::ClientToolHandoff {
                 tool_id: id.into(),
@@ -5616,6 +5696,102 @@ mod snapshot_tests {
     }
 
     #[tokio::test]
+    async fn credential_hit_coverage_requires_complete_publication() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        let observation = test_observation(&pool, directory.path(), false).await;
+        for id in ["restart", "lost", "complete"] {
+            let run = test_run(&observation, id, facts(Vec::new()));
+            let guard = run.publication_guard().unwrap();
+            let discovery = |marker| {
+                reuse_discovery(
+                    Some(marker),
+                    vec![locator("user_message", None, Some(true))],
+                )
+            };
+            guard.credential_mappings_created(vec![discovery("a")]);
+            observation.flush().await?;
+            let seq = sqlx::query_scalar("SELECT sequence FROM observation_events WHERE run_id=? AND kind='credential_mappings_created'").bind(id).fetch_one(&pool).await?;
+            let record = observation
+                .credential_discovery_record(seq, 0)
+                .await?
+                .unwrap();
+            let coverage = || observation.credential_field_coverage(&record, &record.hits[0]);
+            if id == "restart" {
+                observation.inner.store.recover_after_restart().await?;
+                let state: (String,bool) = sqlx::query_as("SELECT r.status,i.observation_gap FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id=?").bind(id).fetch_one(&pool).await?;
+                assert_eq!(state, ("interrupted".into(), false));
+                assert!(coverage().await?.is_none());
+                continue;
+            }
+            run.finish(RunOutcome {
+                client_output_committed: false,
+                delivery: None,
+                delivery_completed_at: None,
+                status: "completed".into(),
+                terminal_reason: None,
+                generation_node_id: None,
+                generation_root_id: None,
+            });
+            drop(run);
+            observation.flush().await?;
+            let finished: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM observation_events WHERE run_id=? AND kind='run_finished')").bind(id).fetch_one(&pool).await?;
+            assert!(finished);
+            assert!(coverage().await?.is_none(), "publication guard still live");
+            guard.credential_mappings_reused(vec![discovery("b")]);
+            observation.flush().await?;
+            let remove_reuse = || async {
+                let mut tx = pool.begin_write().await?;
+                let result = sqlx::query("DELETE FROM observation_events WHERE run_id=? AND kind='credential_mappings_reused'").bind(id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                assert_eq!(result.rows_affected(), 1);
+                Ok::<_, anyhow::Error>(())
+            };
+            if id == "lost" {
+                remove_reuse().await?;
+            }
+            drop(guard);
+            observation.flush().await?;
+            if id == "complete" {
+                assert_eq!(coverage().await?.unwrap().len(), 2);
+                let detail = observation
+                    .get_interaction(&record.interaction_id, Default::default())
+                    .await?
+                    .unwrap();
+                let events = &detail.runs[0].events;
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| event.kind == "credential_mappings_created")
+                );
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event.kind != "credential_publication_finished")
+                );
+                let page = observation
+                    .get_interaction_events(
+                        &record.interaction_id,
+                        InteractionEventsQuery {
+                            limit: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .unwrap();
+                let latest = &page.runs[0].events[0];
+                assert_eq!(latest.kind, "credential_mappings_reused");
+                assert_eq!(page.next_cursor, Some(latest.sequence));
+                remove_reuse().await?;
+            }
+            assert!(coverage().await?.is_none(), "reuse missing");
+        }
+        observation.shutdown().await;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn credential_hit_events_bound_locators_without_losing_a_rule_source_pair()
     -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -5742,6 +5918,7 @@ mod snapshot_tests {
                 id: "verified-call".into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("verified-call", serde_json::json!("ok")),
         ];
@@ -5795,6 +5972,7 @@ mod snapshot_tests {
                 id: id.into(),
                 name: "probe".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             })
         };
         let screenshot = |id: &str| {
@@ -9050,6 +9228,234 @@ mod snapshot_tests {
 
         observation.shutdown().await;
         pool.close().await;
+        Ok(())
+    }
+
+    async fn interrupted_usage(observation: InteractionObservation) -> anyhow::Result<()> {
+        type UsageReceiptRow = (String, Option<String>, Option<i64>, Option<i64>);
+        #[derive(Default)]
+        struct Sink {
+            current: AtomicI64,
+            receipts: Mutex<Vec<UsageReceiptRow>>,
+        }
+        #[async_trait::async_trait]
+        impl AttemptUsageSink for Sink {
+            fn capture_marker(&self, _: &str, _: &str, _: i64) -> Option<String> {
+                let value = self.current.load(Ordering::Relaxed);
+                (value != 0).then(|| value.to_string())
+            }
+            async fn record_attempt_usage(
+                &self,
+                tx: AttemptUsageTx<'_, '_>,
+                fact: AttemptUsage<'_>,
+            ) -> anyhow::Result<()> {
+                const TERMINAL: &str = "SELECT EXISTS(SELECT 1 FROM observation_events WHERE run_id=$1 AND sequence=$2 AND kind='target_attempt_finished')";
+                let exists: bool = match tx {
+                    AttemptUsageTx::Sqlite(tx) => {
+                        sqlx::query_scalar(TERMINAL)
+                            .bind(fact.run_id)
+                            .bind(fact.source_revision)
+                            .fetch_one(tx)
+                            .await?
+                    }
+                    AttemptUsageTx::Postgres(tx) => {
+                        sqlx::query_scalar(TERMINAL)
+                            .bind(fact.run_id)
+                            .bind(fact.source_revision)
+                            .fetch_one(tx)
+                            .await?
+                    }
+                };
+                anyhow::ensure!(exists && fact.confirmed_at_ms >= fact.started_at_ms);
+                self.receipts.lock().push((
+                    fact.attempt_id.to_owned(),
+                    fact.marker,
+                    fact.input_tokens,
+                    fact.output_tokens,
+                ));
+                Ok(())
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        observation.install_attempt_usage_sink(sink.clone())?;
+        let run = test_run(&observation, "gap", facts(Vec::new()));
+        run.record(flow_turn_started("turn"));
+        for (id, marker) in [("first", 10), ("second", 0)] {
+            sink.current.store(marker, Ordering::Relaxed);
+            run.record(flow_attempt_started("turn", id));
+            sink.current.store(42, Ordering::Relaxed);
+            run.record(RunEvent::UsageConfirmed {
+                model_turn_id: "turn".into(),
+                attempt_id: id.into(),
+                usage: ConfirmedUsage {
+                    input_tokens: Some(7),
+                    output_tokens: Some(0),
+                    ..Default::default()
+                },
+            });
+        }
+        observation.flush().await?;
+        assert!(sink.receipts.lock().is_empty());
+        drop(run);
+        observation.flush().await?;
+        assert_eq!(
+            *sink.receipts.lock(),
+            [
+                ("first".into(), Some("10".into()), Some(7), Some(0)),
+                ("second".into(), None, Some(7), Some(0)),
+            ]
+        );
+        observation.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sqlite_finalize_activity_delivers_early_usage_with_start_marker() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        interrupted_usage(test_observation(&pool, dir.path(), false).await).await?;
+        pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
+    async fn postgres_finalize_activity_delivers_early_usage_with_start_marker()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::test_db::IsolatedPostgresSchema::connect_latest(
+            &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+            "usage_gap",
+            2,
+        )
+        .await?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(db.pool.clone()),
+            dir.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let result = interrupted_usage(observation).await;
+        db.close().await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn attempt_usage_sink_settles_once_and_revises_raw_totals_atomically()
+    -> anyhow::Result<()> {
+        struct Sink(AtomicI64);
+        #[async_trait::async_trait]
+        impl AttemptUsageSink for Sink {
+            fn capture_marker(&self, _: &str, _: &str, _: i64) -> Option<String> {
+                Some(self.0.load(Ordering::Relaxed).to_string())
+            }
+            async fn record_attempt_usage(
+                &self,
+                tx: AttemptUsageTx<'_, '_>,
+                fact: AttemptUsage<'_>,
+            ) -> anyhow::Result<()> {
+                let AttemptUsageTx::Sqlite(tx) = tx else {
+                    unreachable!()
+                };
+                anyhow::ensure!(fact.marker.as_deref() == Some("21"));
+                sqlx::query("INSERT INTO usage_receipts VALUES (?,?,?,?,?,?,?)")
+                    .bind(fact.run_id)
+                    .bind(fact.attempt_id)
+                    .bind(fact.source_revision)
+                    .bind(fact.started_at_ms)
+                    .bind(fact.confirmed_at_ms)
+                    .bind(fact.input_tokens)
+                    .bind(fact.output_tokens)
+                    .execute(tx)
+                    .await?;
+                Ok(())
+            }
+        }
+        for merged in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let pool = crate::test_db::migrated_sqlite_pool().await?;
+            write_fixture(&pool, "CREATE TABLE usage_receipts(run_id,attempt_id,rev INTEGER PRIMARY KEY,started_at,confirmed_at,i,o)").await?;
+            let observation = test_observation(&pool, directory.path(), false).await;
+            let sink = Arc::new(Sink(AtomicI64::new(21)));
+            observation.install_attempt_usage_sink(sink.clone())?;
+            let run = test_run(&observation, "source", facts(Vec::new()));
+            run.record(flow_turn_started("turn"));
+            run.record(flow_attempt_started("turn", "attempt"));
+            sink.0.store(22, Ordering::Relaxed);
+            let confirm = |input_tokens, output_tokens| RunEvent::UsageConfirmed {
+                model_turn_id: "turn".into(),
+                attempt_id: "attempt".into(),
+                usage: ConfirmedUsage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens: Some(40),
+                    ..Default::default()
+                },
+            };
+            run.record(confirm(Some(100), None));
+            observation.flush().await?;
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage_receipts")
+                    .fetch_one(&pool)
+                    .await?,
+                0
+            );
+            let terminal = flow_attempt_finished("turn", "attempt", "failed");
+            if merged {
+                // 同批多次补报，最后入队的时间更早，不能把确认时间倒退到较早的修订。
+                let at = writer::now();
+                for (event, occurred_at) in [
+                    (terminal, at),
+                    (confirm(Some(99), None), at + 2),
+                    (confirm(Some(100), None), at + 1),
+                ] {
+                    assert!(
+                        observation
+                            .inner
+                            .writer
+                            .try_send(WriterCommand::Event {
+                                run_id: run.run_id().into(),
+                                event,
+                                occurred_at,
+                            })
+                            .is_ok()
+                    );
+                }
+                run.record(flow_turn_finished("turn", "failed"));
+                observation.flush().await?;
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT confirmed_at FROM usage_receipts")
+                        .fetch_one(&pool)
+                        .await?,
+                    at + 2
+                );
+            } else {
+                run.record(terminal);
+                observation.flush().await?;
+            }
+            run.record(confirm(None, Some(30)));
+            observation.flush().await?;
+            run.record(confirm(None, Some(30)));
+            run.record(confirm(None, Some(0)));
+            observation.flush().await?;
+            let receipts: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT i,o FROM usage_receipts u JOIN target_attempt_observations a ON a.id=u.attempt_id AND a.run_id=u.run_id AND a.started_at=u.started_at WHERE u.confirmed_at>=u.started_at ORDER BY rev",
+            ).fetch_all(&pool).await?;
+            assert_eq!(receipts, [(100, None), (100, Some(30)), (100, Some(0))]);
+            write_fixture(&pool, "CREATE TRIGGER fail_revision BEFORE INSERT ON observation_events BEGIN SELECT RAISE(ABORT,'rollback'); END;").await?;
+            run.record(confirm(None, Some(99)));
+            assert!(observation.flush().await.is_err());
+            let persisted: (i64, i64) = sqlx::query_as("SELECT output_tokens, (SELECT count(*) FROM usage_receipts) FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
+            assert_eq!(persisted, (0, 3));
+            observation.stop_background();
+            drop(run);
+            drop(observation);
+            pool.close().await;
+        }
         Ok(())
     }
 

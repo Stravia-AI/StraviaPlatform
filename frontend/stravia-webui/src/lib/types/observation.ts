@@ -247,6 +247,8 @@ export interface InteractionSummary {
   output: ObservationContentSummary
   failed_request: boolean
   client_output_delivered: boolean
+  tool_call_count?: number
+  thinking_count?: number
   usage: ConfirmedUsage
   debug_status: string
   observation_gap: boolean
@@ -360,6 +362,7 @@ export interface RunDetail {
   events: ObservationEvent[]
   trace: TraceManifest | null
   linked_ops?: LinkedPlatformOpRef[]
+  prefix_diagnostics?: PrefixDiagnosticsCheckpoint[]
 }
 
 export interface LiveContentBlock {
@@ -476,12 +479,35 @@ export interface PlatformErrorSummary {
   bytes_written: number
 }
 
+export type PrefixAffinitySource = 'conversation' | 'prefix_cache' | 'continuation' | 'last_selected' | (string & {})
+
+export interface PrefixDiagnosticsCheckpoint {
+  checkpoint: 'prefix_diagnostics'
+  /** Layer 1：规范控制段哈希前 16 位十六进制摘要。 */
+  controls_hash_prefix: string
+  total_items: number
+  total_units: number
+  matched_prefix_units?: number | null
+  divergence_item_index?: number | null
+  affinity_source?: PrefixAffinitySource | null
+  /** Layer 2：执行轨迹世代与 Egress 改写计数。 */
+  trajectory_epoch: number
+  provider_switched: boolean
+  protected_reasoning_stripped_count: number
+  configuration_updates_removed_count: number
+  mid_conv_system_downgraded_count?: number | null
+  inline_boundary_preserved: boolean
+  continuation_trimmed_items: number
+}
+
+export type DecisionCheckpoint = PrefixDiagnosticsCheckpoint | { checkpoint: string; [key: string]: unknown }
+
 export interface PlatformErrorDetail {
   summary: PlatformErrorSummary
   runtime_snapshot: RuntimeSnapshot
   error_fingerprint?: string | null
   error_chain: ErrorCause[]
-  checkpoints: unknown[]
+  checkpoints: DecisionCheckpoint[]
   tracing_window: RingLogEntry[]
   linked_run_id?: string | null
   trace: TraceManifest

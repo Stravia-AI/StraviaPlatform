@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
 use stravia_protocol_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
 use stravia_protocol_contract::protocol::ir::{
-    AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, ToolChoice,
+    AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, Role, ToolChoice,
 };
 use stravia_protocol_contract::thinking::ThinkingLevel;
 use stravia_vendor_common::{ResponseAccumulator, StreamDecoder, common, gemini};
@@ -252,15 +252,15 @@ pub(crate) fn infer(
             .or_insert_with(|| json!({}))
             .as_object_mut()
             .ok_or_else(|| invalid("generationConfig must be an object"))?;
-        gen_config
-            .entry("maxOutputTokens")
-            .or_insert_with(|| json!(selector_max_output_tokens.unwrap_or(65536)));
-        gen_config
+        // 旧选择表可能只有各档位原生上限。有效规格优先，但不能超出本档硬上限。
+        let explicit = gen_config
             .get("maxOutputTokens")
-            .and_then(Value::as_i64)
-            .and_then(|value| i32::try_from(value).ok())
-            .filter(|&value| value > 0)
-            .unwrap_or(selector_max_output_tokens.unwrap_or(65536))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let budget = resolve_max_output_tokens(&provider, explicit, selector_max_output_tokens);
+        gen_config.insert("maxOutputTokens".into(), budget.into());
+        // 思考预算使用有符号整数；不缩小发送的 u32 输出上限。
+        i32::try_from(budget).unwrap_or(i32::MAX)
     };
     if let Some(level) = explicit_extended_level
         && let Some(thinking) = object
@@ -366,6 +366,9 @@ pub(crate) fn infer(
     };
     host.emit_started()?;
     let (reservation, lifecycle_labels) = crate::lifecycle::Reservation::begin(lifecycle_input)?;
+    if let Some(event) = lifecycle_labels.session_event {
+        host.log(stravia_vendor_sdk::LogLevel::Debug, event);
+    }
     strip_tampered_thought_signatures(&mut body, &lifecycle_labels.signed_turns);
     strip_cross_model_thought_signatures(&mut body, &lifecycle_labels.signed_turns, is_claude);
     align_model_thought_signatures(&mut body, is_claude, &lifecycle_labels.signed_turns);
@@ -922,9 +925,8 @@ fn apply_system_prompt_prefix(
     config: &crate::acp::PromptConfig<'_>,
 ) {
     let object = request.as_object_mut().expect("validated inference object");
-    // Gemini codec 已将所有 Role::System / Role::Developer 项（含 chat completions 的
-    // system/developer 消息和 responses input[] 内的 developer 项）编码进 systemInstruction；
-    // 一并迁入合成首轮对话，系统区对齐 agy 1.5.24 acp ，仅在实际插入桥接轮次时说明其来源。
+    // Gemini codec 只把前导指令写入 systemInstruction。ACP 仅桥接这部分和独立顶层，
+    // 对话内指令已在 contents 原位降级，不参与首轮合成。
     if let Some(existing) = object
         .get_mut("systemInstruction")
         .and_then(|system| system.get_mut("parts"))
@@ -1008,7 +1010,14 @@ fn validate_contents_ending(body: &Value) -> Result<(), PluginError> {
 fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, PluginError> {
     // Unknown 不经过逐签名来源核验。必须在 Gemini 配对空载体之前删除原始签名，
     // 不能依靠最终字段白名单；这里不碰宿主已核验的 Thinking 或工具参数中的同名业务字段。
-    for item in &mut request.items {
+    let (leading, _) =
+        stravia_protocol_contract::protocol::ir::instructions::project_instructions(&request.items);
+    let start = leading.len();
+    for (index, item) in request.items.iter_mut().enumerate() {
+        // 内联指令交由 Gemini codec 校验原始块，不能提前把 Unknown 降为纯文本。
+        if index >= start && matches!(item.role, Role::System | Role::Developer) {
+            continue;
+        }
         let MessageContent::Blocks(blocks) = &mut item.content else {
             continue;
         };
@@ -1105,7 +1114,7 @@ fn encode_history(protocol: &str, request: &mut AiRequest) -> Result<Value, Plug
         Ok(())
     };
     for item in &request.items {
-        if item.role != stravia_protocol_contract::protocol::ir::Role::Assistant {
+        if item.role != Role::Assistant {
             continue;
         }
         let MessageContent::Blocks(blocks) = &item.content else {
@@ -2532,6 +2541,22 @@ impl EventFraming {
     }
 }
 
+fn resolve_max_output_tokens(
+    provider: &ProviderSnapshot,
+    explicit: Option<u32>,
+    selector_max_output_tokens: Option<u32>,
+) -> u32 {
+    let budget = match (
+        explicit,
+        provider.model_output_limit(),
+        selector_max_output_tokens,
+    ) {
+        (None, None, Some(limit)) => provider.output_budget(Some(limit)),
+        _ => provider.output_budget(explicit),
+    };
+    selector_max_output_tokens.map_or(budget, |cap| budget.min(cap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2556,6 +2581,7 @@ mod tests {
         let id = uuid::Uuid::parse_str("00112233-4455-4677-8899-aabbccddeeff").unwrap();
         let labels = RequestLabels::new(
             crate::lifecycle::Labels {
+                session_event: None,
                 request_id: format!("{id}-0"),
                 cascade_id: "conversation".into(),
                 fork: None,
@@ -2727,6 +2753,90 @@ mod tests {
                 Some("opaque-sig".into()),
             ));
         assert!(response_has_substantive_content(&response));
+    }
+
+    #[test]
+    fn inline_instructions_keep_order_and_tool_boundaries() {
+        let fixtures: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        )))
+        .unwrap();
+        let decode = |name: &str| {
+            stravia_protocol_codec::registry::ProtocolRegistry::global()
+                .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+                .unwrap()
+                .decode_request(fixtures[name].clone())
+                .unwrap()
+        };
+        let protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string();
+        for acp in [false, true] {
+            let encode = |mut req: AiRequest| -> Result<Value, PluginError> {
+                let parts = acp
+                    .then(|| take_top_level_instruction_parts(&mut req))
+                    .transpose()?;
+                let mut body = encode_history(&protocol, &mut req)?;
+                sanitize_request(&mut body)?;
+                if let Some(parts) = parts {
+                    apply_system_prompt_prefix(
+                        &mut body,
+                        parts,
+                        "cascade",
+                        &crate::acp::PromptConfig::default(),
+                    );
+                }
+                Ok(body)
+            };
+            let mut req = decode("tail");
+            req.items[2].role = Role::Developer;
+            let parts = json!([{"text":"base"},{"text":"policy"}]);
+            req.meta.vendor.ingress.insert(
+                "__google_raw_system_instruction".into(),
+                json!({"parts":parts}),
+            );
+            let body = encode(req).unwrap();
+            let top = if acp {
+                &body["contents"][0]
+            } else {
+                &body["systemInstruction"]
+            };
+            assert_eq!(top["parts"], parts);
+            let input = &body["contents"].as_array().unwrap()[if acp { 2 } else { 0 }..];
+            assert_eq!(input[0]["parts"][0]["text"], "question");
+            assert_eq!(
+                input[1]["parts"][0]["text"],
+                "<system-reminder>hook</system-reminder>"
+            );
+            assert_eq!(input[2]["role"], "user");
+            assert_eq!(
+                input[2]["parts"][0]["text"],
+                "<system-reminder>skill</system-reminder>"
+            );
+            let body = encode(decode("consecutive")).unwrap();
+            let input = &body["contents"];
+            assert_eq!(input[0]["parts"][0]["text"], "first");
+            assert_eq!(
+                input[1]["parts"][0]["text"],
+                "<system-reminder>context</system-reminder>"
+            );
+            assert_eq!(input[2]["parts"][0]["text"], "second");
+            let body = encode(decode("result")).unwrap();
+            let input = &body["contents"];
+            assert_eq!(input[1]["parts"][0]["functionCall"]["name"], "read");
+            assert_eq!(input[2]["parts"][0]["functionResponse"]["name"], "read");
+            assert_eq!(
+                input[3]["parts"][0]["text"],
+                "<system-reminder>review</system-reminder>"
+            );
+            for name in ["parallel_interrupted", "mixed"] {
+                assert!(encode(decode(name)).is_err(), "{name}");
+            }
+            let mut req = decode("consecutive");
+            req.items[1].content = MessageContent::Blocks(vec![ContentBlock::Unknown {
+                raw: json!({"text":"not a plain block"}),
+            }]);
+            assert!(encode(req).is_err());
+        }
     }
 
     #[test]
@@ -3877,5 +3987,49 @@ mod tests {
             }]
         });
         assert!(empty_prohibited_candidate_error(&normal_stop, 200).is_none());
+    }
+
+    #[test]
+    fn resolve_max_output_tokens_clamps_selector_limit_to_known_context_window() {
+        let make_provider = |limit: Option<Value>| ProviderSnapshot {
+            provider_id: "antigravity".into(),
+            channel: "default".into(),
+            base_url: "https://example.invalid".into(),
+            protocol: "google-gemini".into(),
+            options: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+            model: Some("gemini-2.5-pro".into()),
+            model_metadata: limit.map(|value| stravia_vendor_sdk::ModelMetadata {
+                extensions: BTreeMap::from([("limit".into(), value)]),
+                ..Default::default()
+            }),
+            client_headers: Vec::new(),
+            operation_metadata: BTreeMap::new(),
+        };
+
+        // 仅登记 context=8192（无 output）且省略 explicit：选择表上限 65536 仍须钳制到 8192
+        let context_only = make_provider(Some(json!({ "context": 8_192 })));
+        assert_eq!(
+            resolve_max_output_tokens(&context_only, None, Some(65_536)),
+            8_192
+        );
+        assert_eq!(
+            resolve_max_output_tokens(&context_only, Some(24_000), Some(65_536)),
+            8_192
+        );
+
+        // 未知 context 与 output 时继续沿用选择表原生上限
+        let unknown = make_provider(None);
+        assert_eq!(
+            resolve_max_output_tokens(&unknown, None, Some(65_536)),
+            65_536
+        );
+
+        // 已知 output > selector 上限时仍受 selector 硬上限约束
+        let larger_output = make_provider(Some(json!({ "context": 200_000, "output": 128_000 })));
+        assert_eq!(
+            resolve_max_output_tokens(&larger_output, None, Some(65_536)),
+            65_536
+        );
     }
 }

@@ -1,6 +1,6 @@
 import { createQuery, skipToken } from '@tanstack/svelte-query'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeAccountError } from '#lib/backend-error.js'
 import { displayCurrency } from '#lib/money.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resetDelay, resetPolicy, samePolicy, spendIssue, type SpendDraft } from '#lib/spend.js'
@@ -57,7 +57,7 @@ export function createSpendEditor(
     if (!symbol) return currency.error ? m.currency_not_loaded() : m.common_loading()
     const error = spendIssue(value)
     if (error || !policy || stored) return error
-    if (schedule.error) return m.spend_preview_failed({ reason: localizeBackendErrorMessage(schedule.error) })
+    if (schedule.error) return m.spend_preview_failed({ reason: localizeAccountError(schedule.error) })
     return schedule.data ? '' : m.common_loading()
   })
   return {

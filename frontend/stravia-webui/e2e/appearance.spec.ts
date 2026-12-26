@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { expect, test as base, type Page, type Request } from '@playwright/test'
@@ -25,7 +26,11 @@ test('number scale follows the account across languages and updates open usage r
   await prepareApp(report, { preferences })
   await report.setViewportSize({ width: 1600, height: 950 })
   const data = {
+    ...emptyStats.overview,
     total_requests: 90_000,
+    terminal_request_count: 90_000,
+    failed_request_count: 0,
+    actual_cost: { amount: '0', known_count: 1, unknown_count: 0 },
     total_input_tokens: 2_481_119_926,
     total_output_tokens: 4,
     total_cache_read_tokens: 70,
@@ -40,8 +45,10 @@ test('number scale follows the account across languages and updates open usage r
       json: {
         data: [
           {
+            ...emptyStats.apiKey,
             ...data,
             api_key_id: 'usage',
+            cost: data.actual_cost,
             api_key_name: 'Usage',
             request_count: data.total_requests,
             cache_read_tokens: 70,
@@ -505,6 +512,48 @@ test('no idle polling; reconnect and returning to a visible page pull changed pr
   await expect(page.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
 })
 
+test('background verification waits for the image and hides failures', async ({ page, preferences }) => {
+  await page.goto('/account')
+  const panel = page.locator('#appearance')
+  const upload = panel.getByRole('button', { name: 'Upload image' })
+  await expect(upload).toBeEnabled()
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const logs: string[] = []
+  page.on('console', (message) => logs.push(message.text()))
+  await page.route('**/api/v1/account/preferences/background', async (route) => {
+    started.resolve()
+    await release.promise
+    await route.fulfill({ status: 500, json: { error: 'private-background-error' } })
+  })
+  await page.route('**/api/v1/account/preferences', (route) => {
+    if (route.request().method() !== 'PUT') return route.fallback()
+    preferences.set('playwright-admin', {
+      theme: 'dark',
+      palette: 'iris',
+      background: 'winter',
+      experimental: true,
+      locale: 'en-US',
+      number_scale: 'international',
+      custom: { name: 'Lake', revision: 'v2', position: 0, highlight: 100 },
+      image: null,
+    })
+    return route.fulfill({ status: 409, json: { commit_state: 'none' } })
+  })
+  await panel
+    .locator('input[type=file]')
+    .setInputFiles({ name: 'lake.webp', mimeType: 'image/webp', buffer: firstWallpaper })
+  await started.promise
+  try {
+    await expect(upload).toBeDisabled()
+  } finally {
+    release.resolve()
+  }
+  await expect(page.getByText('Could not sync your preferences')).toBeVisible()
+  await expect(upload).toBeDisabled()
+  expect(logs.join(' ')).not.toContain('private-background-error')
+})
+
 test('a stalled image download does not block other account preferences', async ({ page, preferences }) => {
   preferences.set('playwright-admin', {
     theme: 'dark',
@@ -512,6 +561,7 @@ test('a stalled image download does not block other account preferences', async 
     background: 'winter',
     experimental: true,
     locale: 'en-US',
+    number_scale: 'international',
     custom: { name: 'Lake', revision: 'v1', position: 0, highlight: 100 },
     image: null,
   })

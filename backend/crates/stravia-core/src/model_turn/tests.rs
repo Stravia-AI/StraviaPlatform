@@ -3078,6 +3078,68 @@ async fn add_captured_thinking_provider(gateway: &Gateway, base_url: String) -> 
     provider.id
 }
 
+#[tokio::test]
+async fn protocol_selection_failure_records_the_pinned_plugin_before_execution()
+-> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let provider_id = add_captured_thinking_provider(&gateway, "http://127.0.0.1:1".into()).await;
+    let mut context = crate::plugin::VendorCallContext::new(
+        CancellationToken::new(),
+        Deadline::fixed(Instant::now() + Duration::from_secs(30)),
+    );
+    let mut execution = gateway
+        .prepare_vendor_execution(
+            &provider_id,
+            Some("upstream-model"),
+            stravia_vendor_sdk::Operation::Infer,
+            &context,
+        )
+        .await?;
+    let pinned = execution.pinned_component();
+    let op = gateway.start_platform_op("provider_connection_check", None, None);
+    context.operation_sink = Some(Arc::new(op.clone()));
+    context.deadline = Deadline::fixed(Instant::now());
+    let error = gateway
+        .select_vendor_protocol(
+            &mut execution,
+            &AiRequest::new("upstream-model", Vec::new()),
+            &context,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<stravia_vendor_runtime::RuntimeError>(),
+        Some(stravia_vendor_runtime::RuntimeError::DeadlineExceeded)
+    ));
+    op.finish_error("selection_failed", "protocol selection failed", None, false)
+        .await;
+    let detail = gateway
+        .observation
+        .flight_recorder()
+        .get_platform_error(op.op_id())
+        .unwrap();
+    assert_eq!(
+        detail.runtime_snapshot.provider_id.as_ref(),
+        Some(&provider_id)
+    );
+    assert_eq!(
+        detail.runtime_snapshot.plugin_digest.as_deref(),
+        Some(pinned.identity())
+    );
+    assert_eq!(
+        detail.runtime_snapshot.plugin_version.unwrap(),
+        pinned.descriptor().version.to_string()
+    );
+    drop(execution);
+    gateway.shutdown().await;
+    Ok(())
+}
+
 async fn set_thinking_metadata(gateway: &Gateway, provider_id: &str, efforts: Option<&[&str]>) {
     let detail = gateway
         .admin()

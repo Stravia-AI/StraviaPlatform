@@ -14,7 +14,7 @@ from tests.common.helpers import (
     create_scoped_project, http_request, start_stravia_server, stop_stravia_server, wait_until_ready,
 )
 from tests.e2e.admin.test_auth import _initialized_server, _login, _recover_in_terminal
-from tests.e2e.admin.test_stravia_cli import advance_idle, authorize, cli  # noqa: F401
+from tests.e2e.admin.test_stravia_cli import advance_idle, authorize, cli, finish_login  # noqa: F401
 from tests.e2e.admin.test_stravia_cli_resources import loopback
 from tests.e2e.admin.test_stravia_cli_tools import ARTICLE, web  # noqa: F401
 
@@ -113,7 +113,7 @@ def test_delayed_approval_cannot_replace_new_login_or_undo_logout(cli, admin_env
         }, auth)
         assert status == 200
         assert requests.get(consent["redirect_uri"], timeout=3).status_code == 200
-        stdout, stderr = pending.communicate(timeout=5)
+        stdout, stderr = finish_login(pending)
         assert pending.returncode == 1 and not stdout and stderr
     assert devices(admin_env) == active
     result = cli("status")
@@ -140,7 +140,7 @@ def test_management_confirmation_stays_bound_to_original_login(cli, admin_env, t
             authorize(cli, admin_env)
     assert (process.returncode == 0) is same_device
     result = cli("project", "list")
-    assert [p["name"] for p in json.loads(result.stdout)["data"]].count(name) == int(same_device)
+    assert [p["name"] for p in json.loads(result.stdout)["data"]["items"]].count(name) == int(same_device)
 
 
 def test_temporary_failures_preserve_login_and_lost_writes_are_not_replayed(cli, admin_env, web, tmp_path):
@@ -191,11 +191,11 @@ def test_temporary_failures_preserve_login_and_lost_writes_are_not_replayed(cli,
         source = tmp_path / "create.json"
         source.write_text(json.dumps({"name": "interrupted-after-rotation"}))
         change = cli("project", "create", "--input", source, "--yes")
-        assert change.returncode == 1 and not change.stdout and "unknown" in change.stderr
+        assert change.returncode == 5 and not change.stdout and "unknown" in change.stderr
         assert writes == [(f"/api/v1/cli/projects/{project}/tools/StraviaRead", 200),
-                          ("/api/v1/cli/admin/projects", 200)]
+                          ("/api/v1/projects", 200)]
     offline = cli("logout")
     assert offline.returncode == 1 and not offline.stdout and "reach" in offline.stderr
     cli.route_http_to(base)
-    assert cli("capability", "get").returncode == 0
+    assert cli("project", "capabilities", "get").returncode == 0
     assert devices(admin_env) - before == {device}

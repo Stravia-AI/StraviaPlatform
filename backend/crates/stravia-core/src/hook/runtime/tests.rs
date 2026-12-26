@@ -242,6 +242,7 @@ async fn assert_abandoned_inference_delivery(cancel: bool) {
                 id: "controlled-call".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -351,6 +352,7 @@ async fn marker_delivery_persistence_failure_returns_to_owning_inference_run() {
                 id: "failed-delivery-write".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -448,6 +450,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 id: "fixed-reference-call".into(),
                 name: "controlled_delivery".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -508,6 +511,7 @@ async fn marker_reference_delivery_is_fixed_after_background_completion_and_hook
                 id: "independent-query-call".into(),
                 name: "StraviaRead".into(),
                 arguments: serde_json::json!({"path":path,"body":{"wait":120}}).to_string(),
+                format: Default::default(),
             },
         },
         stravia_runtime_contract::CancellationToken::new(),
@@ -1592,11 +1596,13 @@ async fn exposed_platform_tool_is_classified_without_claiming_client_tool() {
             id: "platform-call".into(),
             name: platform_name,
             arguments: "{}".into(),
+            format: Default::default(),
         },
         stravia_runtime_contract::protocol::ir::ToolCall {
             id: "client-call".into(),
             name: "stravia__understand_image".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     ]);
 
@@ -1683,6 +1689,7 @@ fn tool_call(
         id: id.into(),
         name: name.into(),
         arguments: arguments.into(),
+        format: Default::default(),
     }
 }
 
@@ -1914,6 +1921,7 @@ async fn early_abort_cancellation_cancels_abandoned_marker_delivery_on_drop() {
                     id: "early-abort-call".into(),
                     name: "controlled_delivery".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             },
             stravia_runtime_contract::CancellationToken::new(),
@@ -2019,5 +2027,27 @@ async fn dynamic_platform_tool_loader_receives_project_id_and_respects_transpare
         calls.lock().unwrap().as_slice(),
         &[("key-on".to_owned(), "proj-alpha".to_owned())],
         "DynamicPlatformToolLoader must receive exact (principal, project_id)"
+    );
+}
+
+#[tokio::test]
+async fn on_request_arc_avoids_clone_when_no_request_hooks_mutate_request() {
+    let runtime = HookRuntime::new(vec![]);
+    let mut request = Arc::new(AiRequest::new("gpt-5", vec![]));
+    let shared_view =
+        stravia_runtime_contract::protocol::ir::CanonicalPrefixView::new(Arc::clone(&request));
+    assert_eq!(Arc::strong_count(&request), 2);
+
+    let mut run = runtime
+        .begin(session_context(), &request, ContextCompleteness::Full, 0)
+        .unwrap();
+    let outcome = run
+        .on_request_arc_with_provenance(&mut request)
+        .await
+        .expect("on_request_arc_with_provenance succeeds");
+    assert!(matches!(outcome.control, HookControl::Continue));
+    assert!(
+        shared_view.matches_request(&request),
+        "no-op request hook pipeline must keep Arc<AiRequest> pointer intact so CanonicalPrefixView stays valid"
     );
 }

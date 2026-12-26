@@ -32,7 +32,7 @@ let { provider, oauth, discovery }: Props = $props()
 
 const syncStateQuery = createQuery(() => ({
   queryKey: ['provider-model-sync-state', provider.id],
-  queryFn: () => admin.providers.syncState(provider.id),
+  queryFn: ({ signal }) => admin.providers.syncState(provider.id, signal),
   enabled: discovery,
 }))
 

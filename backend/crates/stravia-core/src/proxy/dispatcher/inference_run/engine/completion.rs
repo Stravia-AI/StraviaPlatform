@@ -117,7 +117,7 @@ struct GenerationChainCompletion {
 pub(super) struct CompletionContext {
     gateway: Gateway,
     actual_model: String,
-    thinking_source: crate::history_marker::ThinkingSource,
+    thinking_source: stravia_runtime_contract::thinking_provenance::ThinkingSource,
     logical_model: String,
     principal: Principal,
     generation_chain: Option<GenerationChainCompletion>,
@@ -486,6 +486,7 @@ impl CompletionLease {
 }
 
 pub(super) enum CompletionFailure {
+    Composition(crate::tool_composition::CompositionError),
     Control(Box<stravia_runtime_contract::hook::HookControl>),
     Hook(String),
     AfterCommit(String),
@@ -781,6 +782,99 @@ fn append_restored_platform_round(
     result_gap
 }
 
+/// 组合在终态前不能发布父 Marker；否则续请求会先等待自己即将交付的回执。
+async fn drive_composites(
+    context: &CompletionContext,
+    run: &mut crate::hook::InferenceRun,
+    response: &mut AiResponse,
+    ledger: &RunLedger,
+) -> Result<Vec<PreparedPlatformMarker>, crate::tool_composition::CompositionError> {
+    let mut completed = Vec::new();
+    let mut replaced = std::collections::HashSet::new();
+    let mut native = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for call in run.classify_tool_calls(response).platform {
+        if !run.is_composite(&call.tool_id) {
+            continue;
+        }
+        if !seen.insert(call.call.id.clone()) {
+            return Err(HistoryMarkerError::InvalidPayload.into());
+        }
+        if !native.is_empty() {
+            // 下一父调用可能等待同一资源，先交付已形成的批次。只保留从未启动的意图。
+            replaced.insert(call.call.id.clone());
+            ledger.child_delivery.defer(call)?;
+            continue;
+        }
+        let chain = context
+            .generation_chain
+            .as_ref()
+            .ok_or(HistoryMarkerError::InvalidPayload)?;
+        let admission = chain
+            .write
+            .composition_admission()
+            .ok_or(HistoryMarkerError::InvalidPayload)?;
+        let plan = run.child_plan(&chain.provider_request);
+        let (mut driver, host, cancellation) = crate::tool_composition::Driver::new(
+            &plan,
+            call.tool_id.clone(),
+            run.composite_loader(&call.call.name),
+            admission,
+            &context.gateway,
+        );
+        let call_id = call.call.id.clone();
+        let execution = run
+            .detached_platform_execution(call, cancellation.clone())
+            .with_composition(host, cancellation);
+        let (mut prepared, jobs) = prepare_platform_markers(context, vec![execution], None).await?;
+        let mut started = context
+            .gateway
+            .start_history_marker_executions(context.principal.clone(), jobs);
+        driver.attach(started.pop().expect("single composition"));
+        let calls = driver
+            .drive(
+                &context.gateway,
+                run,
+                &plan,
+                &context.observer,
+                &ledger.child_delivery,
+            )
+            .await?;
+        if calls.is_empty() {
+            completed.append(&mut prepared);
+        } else {
+            replaced.insert(call_id);
+            native.extend(calls);
+        }
+    }
+    if !native.is_empty() {
+        response.items.retain_mut(|item| {
+            let mut changed = false;
+            if let Some(calls) = &mut item.tool_calls {
+                calls.retain(|call| {
+                    let remove = replaced.contains(&call.id);
+                    changed |= remove;
+                    !remove
+                });
+                if calls.is_empty() { item.tool_calls = None; }
+            }
+            let empty = match &mut item.content {
+                MessageContent::Text(text) => text.is_empty(),
+                MessageContent::Blocks(blocks) => {
+                    blocks.retain(|block| !matches!(block,ContentBlock::ToolUse{id,..} if replaced.contains(id)));
+                    blocks.is_empty()
+                }
+            };
+            !changed || !empty || item.tool_calls.is_some()
+        });
+        response
+            .items
+            .extend(native.into_iter().map(AiItem::function_call));
+        response.stop_reason = Some("tool_calls".into());
+    }
+    Ok(completed)
+}
+
 pub(super) async fn complete_canonical_response(
     context: &CompletionContext,
     input: CompletionInput<'_>,
@@ -831,6 +925,10 @@ pub(super) async fn complete_canonical_response(
         }
     }
     let observer = context.observer.clone();
+    let mut composed = match Box::pin(drive_composites(context, run, &mut response, ledger)).await {
+        Ok(composed) => composed,
+        Err(error) => return CompletionOutcome::Failed(CompletionFailure::Composition(error)),
+    };
     let classified = run.classify_tool_calls(&response);
     let has_platform_calls = !classified.platform.is_empty();
     let has_client_calls = !classified.client.is_empty();
@@ -864,7 +962,9 @@ pub(super) async fn complete_canonical_response(
         let executions = classified
             .platform
             .into_iter()
-            .filter(|call| !early_call_ids.contains(call.call.id.as_str()))
+            .filter(|call| {
+                !early_call_ids.contains(call.call.id.as_str()) && !run.is_composite(&call.tool_id)
+            })
             .map(|call| {
                 run.detached_platform_execution(
                     call,
@@ -887,6 +987,7 @@ pub(super) async fn complete_canonical_response(
             })
             .chain(prepared)
             .collect::<Vec<_>>();
+        prepared_platform.append(&mut composed);
         platform_jobs = jobs;
     }
     let platform = prepared_platform.iter().collect::<Vec<_>>();
@@ -1143,6 +1244,7 @@ mod tests {
                 id: format!("hidden-{index}").into(),
                 name: "search".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             };
             let segment = HiddenHistorySegment::Platform {
                 call: call.clone(),
@@ -1219,10 +1321,11 @@ mod tests {
             id: "public-call".into(),
             name: "client-tool".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }));
         let id = write.id().to_owned();
         let source = crate::generation_chain::GenerationSource::Target(
-            crate::history_marker::ThinkingSource {
+            stravia_runtime_contract::thinking_provenance::ThinkingSource {
                 namespace: "provider:model".into(),
                 protocol: Some(OPEN_RESPONSES_2026_04_24.into()),
                 actual_model: "model".into(),
@@ -1364,6 +1467,7 @@ mod tests {
                     id: "call_echo".into(),
                     name: "echo".into(),
                     arguments: "{}".into(),
+                    format: Default::default(),
                 },
             ));
             let mut request = AiRequest::new("model", Vec::new());
@@ -1617,7 +1721,7 @@ mod tests {
         let mut turn1 = chain.begin(owner.clone(), turn1_input).await.unwrap();
         let turn1_id = turn1.id().to_owned();
 
-        let source = crate::history_marker::ThinkingSource {
+        let source = stravia_runtime_contract::thinking_provenance::ThinkingSource {
             namespace: "gemini:model".into(),
             protocol: Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.into()),
             actual_model: "gemini-4".into(),
@@ -1648,6 +1752,7 @@ mod tests {
             id: "call_gen_1".into(),
             name: "StraviaGenerate".into(),
             arguments: r#"{"type":"image","input":{"prompt":"portrait"}}"#.into(),
+            format: Default::default(),
         };
         let platform_marker = markers
             .create_platform(
@@ -1694,6 +1799,7 @@ mod tests {
                         index: 2,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: Default::default(),
                     },
                     AiStreamDelta::ToolCallComplete {
                         index: 2,

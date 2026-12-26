@@ -1,4 +1,5 @@
 import { sortLogicalModels } from '#lib/logical-model.js'
+import { isTextPurpose } from '#lib/worker-text.js'
 import type { BindRouteInput, ProviderModelSummary, Route, RoutePurpose } from '#lib/types.js'
 
 export type BindDestinationMode = 'existing' | 'create'
@@ -16,26 +17,53 @@ const PURPOSE_ROUTE_SUFFIX: Record<RoutePurpose, string> = {
   web_search: 'web-search',
   audio_speech: 'speech',
   audio_transcription: 'transcription',
+  embedding: 'embedding',
+  rerank: 'rerank',
 }
 
-/** 与 Core 的目标去重口径相同；泳道共享配置仍要求上游 ID 精确相同。 */
-export function modelMatchKey(modelId: string): string {
-  const trimmed = modelId.trim()
-  const slash = trimmed.lastIndexOf('/')
-  return (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).toLowerCase()
+// 与 Core 一致：精确 ID 优先，限定名按完整名称折叠 ASCII 大小写，短名只接受唯一尾段。
+function fold(id: string): string {
+  return id.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+}
+
+export type ResolveModel = (id: string) => string | undefined
+
+export function modelResolver(models: readonly Pick<ProviderModelSummary, 'id'>[]): ResolveModel {
+  const exact = new Set<string>()
+  const aliases = new Map<string, string | undefined>()
+  function index(key: string, id: string) {
+    if (key) aliases.set(key, aliases.has(key) ? undefined : id)
+  }
+  for (const { id } of models) {
+    exact.add(id)
+    const key = fold(id)
+    index(key, id)
+    if (key.includes('/')) index(key.slice(key.lastIndexOf('/') + 1), id)
+  }
+  return (input) => {
+    const id = input.trim()
+    if (exact.has(id)) return id
+    const key = fold(id)
+    if (aliases.has(key)) return aliases.get(key)
+    if (!key.includes('/')) return undefined
+    const candidate = aliases.get(key.slice(key.lastIndexOf('/') + 1))
+    return candidate?.includes('/') ? undefined : candidate
+  }
 }
 
 export function supportedRoutePurposes(model: Pick<ProviderModelSummary, 'route_purposes'>): RoutePurpose[] {
-  return Array.isArray(model.route_purposes) ? model.route_purposes : []
+  return Array.isArray(model.route_purposes) ? model.route_purposes.filter((purpose) => !isTextPurpose(purpose)) : []
 }
 
-export function routeReferencesProviderModel(route: Route, providerId: string, modelId: string): boolean {
-  const key = modelMatchKey(modelId)
+export function routeReferencesProviderModel(
+  route: Route,
+  providerId: string,
+  modelId: string,
+  resolve: ResolveModel,
+): boolean {
   return route.targets.some(
     (target) =>
-      target.backend_kind === 'provider' &&
-      target.provider_id === providerId &&
-      (target.model === modelId || (key !== '' && modelMatchKey(target.model) === key)),
+      target.backend_kind === 'provider' && target.provider_id === providerId && resolve(target.model) === modelId,
   )
 }
 
@@ -48,7 +76,7 @@ export function findCompatibleMatchingRoute(
   routes: readonly Route[],
 ): Route | undefined {
   const exact = findExactRouteByModelId(routes, model.id)
-  if (!exact) return undefined
+  if (!exact || isTextPurpose(exact.purpose)) return undefined
   const purposes = supportedRoutePurposes(model)
   if (purposes.length === 0) return exact
   return exact.purpose != null && purposes.includes(exact.purpose) ? exact : undefined
@@ -75,12 +103,13 @@ export function unusedPurposesForProviderModel(
   model: Pick<ProviderModelSummary, 'id' | 'route_purposes'>,
   routes: readonly Route[],
   providerId: string,
+  resolve: ResolveModel,
 ): RoutePurpose[] {
   const purposes = supportedRoutePurposes(model)
   if (purposes.length <= 1) return []
   const usedPurposes = new Set<RoutePurpose>()
   for (const route of routes) {
-    if (route.purpose && routeReferencesProviderModel(route, providerId, model.id)) {
+    if (route.purpose && routeReferencesProviderModel(route, providerId, model.id, resolve)) {
       usedPurposes.add(route.purpose)
     }
   }
@@ -92,8 +121,11 @@ export function purposeUsedByProviderModel(
   providerId: string,
   modelId: string,
   purpose: RoutePurpose,
+  resolve: ResolveModel,
 ): boolean {
-  return routes.some((route) => route.purpose === purpose && routeReferencesProviderModel(route, providerId, modelId))
+  return routes.some(
+    (route) => route.purpose === purpose && routeReferencesProviderModel(route, providerId, modelId, resolve),
+  )
 }
 
 export function compatibleRoutesForPurpose(
@@ -101,10 +133,11 @@ export function compatibleRoutesForPurpose(
   providerId: string,
   modelId: string,
   purpose: RoutePurpose,
+  resolve: ResolveModel,
 ): Route[] {
   const suffixCandidate = purposeRouteId(modelId, purpose)
   const candidates = routes.filter(
-    (route) => route.purpose === purpose && !routeReferencesProviderModel(route, providerId, modelId),
+    (route) => route.purpose === purpose && !routeReferencesProviderModel(route, providerId, modelId, resolve),
   )
   return sortLogicalModels(candidates).sort((left, right) => {
     const rank = (route: Route): number => {
@@ -152,8 +185,9 @@ export function defaultDestinationForPurpose(
   purpose: RoutePurpose,
   routes: readonly Route[],
   providerId: string,
+  resolve: ResolveModel,
 ): Omit<BindSelection, 'purpose'> {
-  const compatible = compatibleRoutesForPurpose(routes, providerId, modelId, purpose)
+  const compatible = compatibleRoutesForPurpose(routes, providerId, modelId, purpose, resolve)
   const preferredExisting = preferredRouteForPurpose(
     modelId,
     purpose,
@@ -171,6 +205,7 @@ export function initialBindSelection(
   model: Pick<ProviderModelSummary, 'id' | 'route_purposes'>,
   routes: readonly Route[],
   providerId: string,
+  resolve: ResolveModel,
   preferredPurpose?: RoutePurpose,
 ): BindSelection | null {
   const purposes = supportedRoutePurposes(model)
@@ -184,16 +219,16 @@ export function initialBindSelection(
     const exactUsable =
       exact?.purpose != null &&
       purposes.includes(exact.purpose) &&
-      !routeReferencesProviderModel(exact, providerId, model.id)
+      !routeReferencesProviderModel(exact, providerId, model.id, resolve)
     if (exactUsable && exact.purpose) {
       purpose = exact.purpose
     } else {
-      const unused = unusedPurposesForProviderModel(model, routes, providerId)
+      const unused = unusedPurposesForProviderModel(model, routes, providerId, resolve)
       purpose = unused[0] ?? purposes[0]
     }
   }
 
-  return { purpose, ...defaultDestinationForPurpose(model.id, purpose, routes, providerId) }
+  return { purpose, ...defaultDestinationForPurpose(model.id, purpose, routes, providerId, resolve) }
 }
 
 export function buildProviderBindInput(params: {

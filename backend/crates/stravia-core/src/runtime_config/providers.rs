@@ -23,7 +23,9 @@ impl ProviderStore for RuntimeConfig {
             Domain::Providers,
             |values| values.providers.get(id).cloned(),
             |values, provider| {
-                values.providers.insert(id.to_owned(), provider);
+                if provider.is_some() {
+                    values.providers.insert(id.to_owned(), provider);
+                }
             },
             || self.source.providers().get(id),
         )
@@ -45,6 +47,27 @@ impl ProviderStore for RuntimeConfig {
             id,
         );
         let result = self.source.providers().update(id, input).await;
+        mutation.finish();
+        result
+    }
+
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: crate::db::models::UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mutation = self.projection.begin_provider(
+            Domains::PROVIDERS
+                .union(Domains::INVALID_PROVIDERS)
+                .union(Domains::ACCOUNT_HELD_PROVIDERS),
+            id,
+        );
+        let result = self
+            .source
+            .providers()
+            .bind_oauth(id, expected_revision, input)
+            .await;
         mutation.finish();
         result
     }
@@ -207,6 +230,40 @@ impl ProviderStore for RuntimeConfig {
             .source
             .providers()
             .record_model_allowance_suspension(provider_id, model_id, observed_at_micros, until_ms)
+            .await;
+        mutation.finish();
+        result
+    }
+
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        self.source
+            .providers()
+            .allowance_credentials_current(provider_id, expected, connection_id)
+            .await
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mutation = self.projection.begin_provider(Domains::MODELS, provider_id);
+        let result = self
+            .source
+            .providers()
+            .resume_model_allowance_suspensions(
+                provider_id,
+                expected,
+                connection_id,
+                observed_through_micros,
+            )
             .await;
         mutation.finish();
         result

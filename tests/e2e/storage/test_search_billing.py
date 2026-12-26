@@ -187,7 +187,7 @@ def test_direct_search_bills_selected_key_and_numbers_only_report_sources(search
     }, {"Authorization": f"Bearer {key['key']}"})
     assert status == 429 and body["error"]["type"] == "STRAVIA_USER_SPEND_LIMIT", body
     admin(env, "POST", "user-quota/spend/reset")
-    admin(env, "PUT", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"spend_limit": "0.01"})
     status, headers, raw = http_bytes("POST", f"{env['proxy']}/v1/web/search", {
         "query": "over budget",
     }, {"Authorization": f"Bearer {key['key']}"})
@@ -247,7 +247,7 @@ def test_direct_search_follows_project_binding_and_limits(search_gateway):
     admin(env, "PUT", feature, {"mode": "override", "config": {
         "enabled": True, "backend": {"kind": "external", "route_id": route["model_id"]},
     }})
-    admin(env, "PUT", f"api-keys/{key['id']}", {"rpm_limit": 1})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"rpm_limit": 1})
     status, body = http_request("POST", url, payload, auth, timeout=60)
     assert status == 200, body
     status, body = http_request("POST", url, payload, auth)
@@ -263,7 +263,7 @@ def test_direct_search_follows_project_binding_and_limits(search_gateway):
         "targets": [{"backend_kind": "provider", "provider_id": route["targets"][0]["provider_id"],
                      "model": "fixture-model", "target_retry_budget": 0, "target_cooldown_ms": 0}],
     })
-    admin(env, "PUT", f"api-keys/{key['id']}", {"rpm_limit": None})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"rpm_limit": None})
     admin(env, "PUT", feature, {"mode": "override", "config": {
         "enabled": True, "backend": {"kind": "external", "route_id": other["model_id"]},
     }})
@@ -271,7 +271,7 @@ def test_direct_search_follows_project_binding_and_limits(search_gateway):
     assert status == 200, body
     wait_spent(env, key, "0.03")
     assert {row["model_id"] for row in stats(env, "models")} == {route["id"], other["id"]}
-    admin(env, "PUT", f"api-keys/{key['id']}", {"is_enabled": False})
+    admin(env, "PATCH", f"api-keys/{key['id']}", {"is_enabled": False})
     status, body = http_request("POST", url, payload, auth)
     assert status == 403, body
     assert len(upstream.requests) == 2

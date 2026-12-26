@@ -226,7 +226,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await expect
       .poll(() => scopeRequests.some((url) => new URL(url).searchParams.get('project_id') === project.id))
       .toBe(true)
-    await api(`/api-keys/${clientKey.id}`, 'PUT', { project_id: beta.id })
+    await api(`/api-keys/${clientKey.id}/rebind`, 'POST', { project_id: beta.id })
     const list = `/observations/interactions?${windowQuery}&api_key=${clientKey.id}&limit=1`
     const first = await api(`${list}&project_id=${project.id}`)
     expect(first.root_total).toBe(2)
@@ -294,22 +294,30 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     // Delay the real HTTP response until after switching. Never synthesize observation data.
     const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     const { promise: pending, resolve: arrived } = Promise.withResolvers<void>()
-    await page.route(
-      (url) => url.pathname === `/api/v1${resource}`,
-      async (route) => {
-        const response = await route.fetch()
-        arrived()
-        await gate
-        await route.fulfill({ response })
-      },
-      { times: 1 },
-    )
-    await page.reload()
-    await pending
-    await switchToBeta()
-    const returned = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/v1${resource}`)
-    release()
-    expect(await (await returned).finished()).toBeNull()
+    const { promise: fulfilled, resolve: delivered } = Promise.withResolvers<void>()
+    try {
+      await page.route(
+        (url) => url.pathname === `/api/v1${resource}`,
+        async (route) => {
+          try {
+            const response = await route.fetch()
+            arrived()
+            await gate
+            await route.fulfill({ response })
+          } finally {
+            delivered()
+          }
+        },
+        { times: 1 },
+      )
+      await page.reload()
+      await pending
+      await switchToBeta()
+      release()
+      await fulfilled
+    } finally {
+      release()
+    }
     await expect(page.getByText('Fixed range', { exact: true })).toBeVisible()
     await expect(page.getByText('No interaction chains yet', { exact: true })).toBeVisible()
     await expect(page.getByRole('log')).toHaveCount(0)

@@ -58,7 +58,7 @@ describe('provider model form', () => {
     expect(JSON.parse(result.json!)).toEqual({
       id: 'model-id',
       name: 'Model',
-      limit: { context: 128000 },
+      limit: { context: 128000, output: 32000 },
       reasoning_efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'custom'],
     })
   })

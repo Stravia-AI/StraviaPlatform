@@ -3,7 +3,8 @@
 //! Invariants:
 //! - At most ONE `running` download job per worker at any time; additional jobs remain `queued`
 //!   and auto-start when the active job completes, pauses, fails, or is cancelled.
-//! - On worker reconnect (`WorkerEvent::WorkerState` Online), any previously `running` job is
+//! - On worker reconnect (`WorkerEvent::WorkerState` Online), a previously `running` job is
+//!   paused if its engine lacks a negotiated feature. Otherwise it is
 //!   automatically resumed up to [`MAX_DOWNLOAD_RETRY_ATTEMPTS`] (5) consecutive attempts;
 //!   reaching 5 failures transitions the job to `failed` while retaining `.part` files for manual retry.
 //! - Gated/private Hub credentials are NEVER persisted in `request_spec_json`; they are transiently
@@ -16,13 +17,15 @@ use parking_lot::Mutex as SyncMutex;
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::CancellationToken;
 use stravia_worker_contract::{
-    HubGatedCredential, HubKind, JobId, MirrorCandidate, MirrorPreference, ModelDownloadFile,
-    ModelDownloadStart, ModelSourceKind, ModelSourceMetadata, WorkerEngineId, WorkerModelId,
+    ENGINE_ID_LLAMA_CPP, HubGatedCredential, HubKind, JobId, MirrorCandidate, MirrorPreference,
+    ModelDownloadFile, ModelDownloadStart, ModelSourceKind, ModelSourceMetadata, TaskErrorCode,
+    WorkerEngineId, WorkerModelId,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use crate::registry::{
     WorkerConnectionRegistry, WorkerDispatchError, WorkerEvent, WorkerRuntimeConnectionState,
+    WorkerRuntimeSnapshot,
 };
 use crate::settings::get_hub_credential_secret;
 use crate::store::DynWorkerStorage;
@@ -83,6 +86,19 @@ pub fn official_hosts_for_hub(hub: HubKind) -> Vec<String> {
         HubKind::ModelScope => vec!["modelscope.cn".to_owned()],
         HubKind::Custom => Vec::new(),
     }
+}
+
+fn supports_text_downloads(runtime: &WorkerRuntimeSnapshot) -> bool {
+    runtime
+        .negotiated_protocol
+        .as_ref()
+        .is_some_and(crate::in_memory::text_negotiated)
+}
+
+// 快照检查之后可能发生连接替换；以控制面入队时持锁复查的拒绝为准。
+fn text_feature_rejected(job: &WorkerModelDownloadJobRecord, error: &WorkerDispatchError) -> bool {
+    job.engine_id == ENGINE_ID_LLAMA_CPP
+        && matches!(error, WorkerDispatchError::Rejected(err) if err.code == TaskErrorCode::CapabilityDisabled)
 }
 
 /// Coordinates single-worker serial download scheduling and reconnect auto-resume.
@@ -150,7 +166,8 @@ impl WorkerDownloadScheduler {
     }
 
     /// Enforce single-worker serial scheduling: if `worker_id` is online and has no `running` job,
-    /// promote the oldest `queued` job to `running` and dispatch `ModelDownloadStart`.
+    /// promote the oldest compatible `queued` job to `running` and dispatch `ModelDownloadStart`.
+    /// Incompatible text jobs stay queued without blocking other engines.
     pub async fn schedule_next_for_worker(
         &self,
         worker_id: &str,
@@ -160,9 +177,36 @@ impl WorkerDownloadScheduler {
         self.schedule_next_locked(worker_id).await
     }
 
+    // Running 不能直接退回 Queued。暂停保留暂存进度，不把能力降级计入重试预算。
+    async fn pause_unsupported_text(&self, job_id: &str) -> anyhow::Result<()> {
+        self.storage
+            .workers()
+            .transition_download_job(
+                job_id,
+                TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Running],
+                    next_status: WorkerDownloadJobStatus::Paused,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count: false,
+                    error_code: Some(Some("worker_feature_unavailable".to_owned())),
+                    error_message: Some(Some(
+                        "Reconnect a worker with text retrieval support, then resume the download."
+                            .to_owned(),
+                    )),
+                },
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Handle a worker transitioning to `Online`: auto-resume any previously `running` job
     /// (up to [`MAX_DOWNLOAD_RETRY_ATTEMPTS`] consecutive failures before marking `failed`
     /// while preserving `.part` staging files), then schedule the next queued job if idle.
+    /// A downgraded worker pauses incompatible text downloads without consuming a retry.
     pub async fn handle_worker_online(&self, worker_id: &str) -> anyhow::Result<()> {
         let lock = self.worker_lock(worker_id);
         let _guard = lock.lock().await;
@@ -190,6 +234,12 @@ impl WorkerDownloadScheduler {
             .iter()
             .find(|j| j.status == WorkerDownloadJobStatus::Running)
         {
+            let text = running_job.engine_id == ENGINE_ID_LLAMA_CPP;
+            if text && !supports_text_downloads(&runtime_state) {
+                self.pause_unsupported_text(&running_job.id).await?;
+                self.schedule_next_locked(worker_id).await?;
+                return Ok(());
+            }
             // If the Worker already reported this job active during `Hello` reconciliation,
             // leave it running seamlessly without burning a retry attempt or sending a duplicate Start.
             if runtime_state
@@ -222,36 +272,48 @@ impl WorkerDownloadScheduler {
                     )
                     .await?;
             } else {
-                // Auto-resume: increment retry counter and re-dispatch `ModelDownloadStart`
-                // (re-delivering any ephemeral gated token in memory).
+                // 文本重派先确认任务仍在运行，等控制面完成同锁能力检查后再记重试。
+                let resume = |increment_retry_count| TransitionDownloadJob {
+                    expected_statuses: vec![WorkerDownloadJobStatus::Running],
+                    next_status: WorkerDownloadJobStatus::Running,
+                    stage: None,
+                    downloaded_bytes: None,
+                    total_bytes: None,
+                    selected_mirror: None,
+                    increment_retry_count,
+                    error_code: None,
+                    error_message: None,
+                };
                 let updated = workers
-                    .transition_download_job(
-                        &running_job.id,
-                        TransitionDownloadJob {
-                            expected_statuses: vec![WorkerDownloadJobStatus::Running],
-                            next_status: WorkerDownloadJobStatus::Running,
-                            stage: None,
-                            downloaded_bytes: None,
-                            total_bytes: None,
-                            selected_mirror: None,
-                            increment_retry_count: true,
-                            error_code: None,
-                            error_message: None,
-                        },
-                        now_ms,
-                    )
+                    .transition_download_job(&running_job.id, resume(!text), now_ms)
                     .await?;
                 if let Some(job) = updated {
                     let start = self.build_start_command(&job).await?;
-                    match self.registry.start_model_download(worker_id, start).await {
+                    let result = self.registry.start_model_download(worker_id, start).await;
+                    if let Err(err) = &result
+                        && text_feature_rejected(&job, err)
+                    {
+                        self.pause_unsupported_text(&job.id).await?;
+                        self.schedule_next_locked(worker_id).await?;
+                        return Ok(());
+                    }
+                    if text {
+                        workers
+                            .transition_download_job(
+                                &job.id,
+                                resume(true),
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                            .await?;
+                    }
+                    match result {
                         Ok(())
                         | Err(WorkerDispatchError::WorkerOffline { .. })
                         | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {}
-                        Err(err) => {
+                        Err(_) => {
                             tracing::warn!(
                                 worker_id = %worker_id,
                                 job_id = %job.id,
-                                error = %err,
                                 "failed to auto-resume model download on worker reconnect"
                             );
                         }
@@ -275,14 +337,13 @@ impl WorkerDownloadScheduler {
         &self,
         worker_id: &str,
     ) -> anyhow::Result<Option<WorkerModelDownloadJobRecord>> {
-        let is_online = self
-            .registry
-            .worker_runtime_state(worker_id)
-            .await
-            .is_some_and(|s| s.connection_state == WorkerRuntimeConnectionState::Online);
-        if !is_online {
+        let Some(runtime) = self.registry.worker_runtime_state(worker_id).await else {
+            return Ok(None);
+        };
+        if runtime.connection_state != WorkerRuntimeConnectionState::Online {
             return Ok(None);
         }
+        let mut allow_text = supports_text_downloads(&runtime);
 
         let workers = self.storage.workers();
         let active = workers
@@ -303,87 +364,75 @@ impl WorkerDownloadScheduler {
             return Ok(None);
         }
 
-        let mut queued: Vec<&WorkerModelDownloadJobRecord> = active
+        while let Some(next_job) = active
             .iter()
-            .filter(|j| j.status == WorkerDownloadJobStatus::Queued)
-            .collect();
-        queued.sort_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let Some(next_job) = queued.first().copied() else {
-            return Ok(None);
-        };
+            .filter(|job| {
+                job.status == WorkerDownloadJobStatus::Queued
+                    && (allow_text || job.engine_id != ENGINE_ID_LLAMA_CPP)
+            })
+            .min_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+        {
+            let start = self.build_start_command(next_job).await?;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let Some(running) = workers
+                .transition_download_job(
+                    &next_job.id,
+                    TransitionDownloadJob {
+                        expected_statuses: vec![WorkerDownloadJobStatus::Queued],
+                        next_status: WorkerDownloadJobStatus::Running,
+                        stage: Some(Some(WorkerDownloadJobStage::Preflight)),
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        selected_mirror: None,
+                        increment_retry_count: false,
+                        error_code: Some(None),
+                        error_message: Some(None),
+                    },
+                    now_ms,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
 
-        let start = self.build_start_command(next_job).await?;
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let Some(running) = workers
-            .transition_download_job(
-                &next_job.id,
-                TransitionDownloadJob {
-                    expected_statuses: vec![WorkerDownloadJobStatus::Queued],
-                    next_status: WorkerDownloadJobStatus::Running,
-                    stage: Some(Some(WorkerDownloadJobStage::Preflight)),
-                    downloaded_bytes: None,
-                    total_bytes: None,
-                    selected_mirror: None,
-                    increment_retry_count: false,
-                    error_code: Some(None),
-                    error_message: Some(None),
-                },
-                now_ms,
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        match self.registry.start_model_download(worker_id, start).await {
-            Ok(()) => Ok(Some(running)),
-            Err(WorkerDispatchError::WorkerOffline { .. })
-            | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {
-                // Worker dropped while transitioning: revert to queued so reconnect starts cleanly.
-                let _ = workers
-                    .transition_download_job(
-                        &running.id,
-                        TransitionDownloadJob {
-                            expected_statuses: vec![WorkerDownloadJobStatus::Running],
-                            next_status: WorkerDownloadJobStatus::Queued,
-                            stage: Some(None),
-                            downloaded_bytes: None,
-                            total_bytes: None,
-                            selected_mirror: None,
-                            increment_retry_count: false,
-                            error_code: None,
-                            error_message: None,
-                        },
-                        chrono::Utc::now().timestamp_millis(),
-                    )
-                    .await;
-                Ok(None)
-            }
-            Err(err) => {
-                let _ = workers
-                    .transition_download_job(
-                        &running.id,
-                        TransitionDownloadJob {
-                            expected_statuses: vec![WorkerDownloadJobStatus::Running],
-                            next_status: WorkerDownloadJobStatus::Failed,
-                            stage: None,
-                            downloaded_bytes: None,
-                            total_bytes: None,
-                            selected_mirror: None,
-                            increment_retry_count: true,
-                            error_code: Some(Some("dispatch_failed".to_owned())),
-                            error_message: Some(Some(err.to_string())),
-                        },
-                        chrono::Utc::now().timestamp_millis(),
-                    )
-                    .await;
-                Err(err.into())
+            match self.registry.start_model_download(worker_id, start).await {
+                Ok(()) => return Ok(Some(running)),
+                Err(err) if text_feature_rejected(&running, &err) => {
+                    self.pause_unsupported_text(&running.id).await?;
+                    allow_text = false;
+                }
+                Err(WorkerDispatchError::WorkerOffline { .. })
+                | Err(WorkerDispatchError::WorkerInReconnectGrace { .. }) => {
+                    // Running 不能直接回退为 Queued；重连时由 handle_worker_online 对账恢复。
+                    return Ok(None);
+                }
+                Err(err) => {
+                    workers
+                        .transition_download_job(
+                            &running.id,
+                            TransitionDownloadJob {
+                                expected_statuses: vec![WorkerDownloadJobStatus::Running],
+                                next_status: WorkerDownloadJobStatus::Failed,
+                                stage: None,
+                                downloaded_bytes: None,
+                                total_bytes: None,
+                                selected_mirror: None,
+                                increment_retry_count: true,
+                                error_code: Some(Some("dispatch_failed".to_owned())),
+                                error_message: Some(Some(err.to_string())),
+                            },
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                        .await?;
+                    return Err(err.into());
+                }
             }
         }
+        Ok(None)
     }
 
     /// Background event loop driving reconnect auto-resume and serial next-job dispatch.
@@ -405,10 +454,9 @@ impl WorkerDownloadScheduler {
                     connection_state: WorkerRuntimeConnectionState::Online,
                     ..
                 } => {
-                    if let Err(err) = self.handle_worker_online(&worker_id).await {
+                    if self.handle_worker_online(&worker_id).await.is_err() {
                         tracing::warn!(
                             worker_id = %worker_id,
-                            error = ?err,
                             "worker download scheduler failed to handle worker online event"
                         );
                     }
@@ -417,14 +465,11 @@ impl WorkerDownloadScheduler {
                     worker_id,
                     finished: Some(_),
                     ..
-                } => {
-                    if let Err(err) = self.handle_download_finished(&worker_id).await {
-                        tracing::warn!(
-                            worker_id = %worker_id,
-                            error = ?err,
-                            "worker download scheduler failed to schedule next job after completion"
-                        );
-                    }
+                } if self.handle_download_finished(&worker_id).await.is_err() => {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        "worker download scheduler failed to schedule next job after completion"
+                    );
                 }
                 _ => {}
             }

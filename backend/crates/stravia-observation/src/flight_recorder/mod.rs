@@ -160,7 +160,6 @@ pub struct PlatformOpHandle {
     trace: FlightTraceHandle,
     engine: FlightRecorderEngine,
     error_causes: Arc<parking_lot::Mutex<Vec<ErrorCause>>>,
-    runtime_snapshot: Arc<parking_lot::Mutex<RuntimeSnapshot>>,
 }
 
 impl PlatformOpHandle {
@@ -187,16 +186,15 @@ impl PlatformOpHandle {
         };
         let created_at = chrono::Utc::now().timestamp_millis();
         let trace = engine.create_trace(owner, String::new(), redaction_mode, created_at);
-        let mut snapshot = RuntimeSnapshot::current();
+        // oauth_session 的主体也可能是未保存的会话 ID，连接身份仅由执行租约提供。
         if matches!(
             domain.as_str(),
             "oauth_refresh"
-                | "oauth_session"
                 | "provider_connection_check"
                 | "provider_model_sync"
                 | "provider_allowance"
         ) {
-            snapshot.provider_id = subject_id.clone();
+            trace.update_runtime(|snapshot| snapshot.provider_id = subject_id.clone());
         }
         Self {
             op_id,
@@ -207,7 +205,6 @@ impl PlatformOpHandle {
             trace,
             engine,
             error_causes: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            runtime_snapshot: Arc::new(parking_lot::Mutex::new(snapshot)),
         }
     }
 
@@ -251,16 +248,17 @@ impl PlatformOpHandle {
         plugin_id: Option<String>,
         plugin_digest: Option<String>,
     ) {
-        let mut snap = self.runtime_snapshot.lock();
-        if vendor_id.is_some() {
-            snap.vendor_id = vendor_id;
-        }
-        if plugin_id.is_some() {
-            snap.plugin_id = plugin_id;
-        }
-        if plugin_digest.is_some() {
-            snap.plugin_digest = plugin_digest;
-        }
+        self.trace.update_runtime(|snap| {
+            if vendor_id.is_some() {
+                snap.vendor_id = vendor_id;
+            }
+            if plugin_id.is_some() {
+                snap.plugin_id = plugin_id;
+            }
+            if plugin_digest.is_some() {
+                snap.plugin_digest = plugin_digest;
+            }
+        });
     }
 
     /// 正常完成：关闭 Trace，仅保留在 1 小时滚动池，不固化。
@@ -279,7 +277,7 @@ impl PlatformOpHandle {
         let code = code.into();
         let message = message.into();
         let scrubbed_message = redaction::scrub_diagnostic_text(&message);
-        let snapshot = self.runtime_snapshot.lock().clone();
+        let snapshot = self.trace.runtime_snapshot();
         let cause = ErrorCause {
             layer: "platform".into(),
             component: self.domain.clone(),
@@ -366,6 +364,7 @@ impl OperationSink for PlatformOpHandle {
     }
 
     fn record_error_cause(&self, cause: ErrorCause) {
+        let cause = redaction::scrub_error_cause(cause);
         self.error_causes.lock().push(cause.clone());
         self.trace.record_error_chain(vec![cause]);
     }
@@ -1008,6 +1007,72 @@ mod tests {
             DecisionCheckpoint::PlatformStep { step, outcome, .. }
                 if step == "allowance_suspension" && outcome == "suspended"
         )));
+
+        // B2 回归：PlatformOpHandle::record_error_cause 与 record_step 必须同步脱敏，不直出凭据。
+        let oauth_op = PlatformOpHandle::start(
+            engine.clone(),
+            "oauth_refresh",
+            Some("prov-oauth".into()),
+            Some("Provider OAuth".into()),
+            7,
+        );
+        let mut step_details = std::collections::BTreeMap::new();
+        step_details.insert("refresh_token".into(), "rt_secret_step_111".into());
+        step_details.insert(
+            "url".into(),
+            "https://alice:hunter2@auth.example.com/token?code=step_code_222&client_secret=cs_333"
+                .into(),
+        );
+        oauth_op.record_step(
+            "token_exchange",
+            "failed with Bearer step_bearer_444 and sk-ant-api03-REALKEY1234567890",
+            step_details,
+        );
+        oauth_op.record_error_cause(ErrorCause {
+            layer: "platform".into(),
+            component: "oauth_refresh".into(),
+            plugin_id: None,
+            plugin_digest: None,
+            code: "oauth_refresh_failed".into(),
+            kind: "oauth_refresh".into(),
+            retryable: false,
+            http_status: Some(401),
+            upstream_code: Some("invalid_grant".into()),
+            message: "refresh_token=rt_cause_555&client_secret=cs_cause_666 Basic dXNlcjpwYXNz"
+                .into(),
+        });
+        oauth_op
+            .finish_error(
+                "oauth_refresh_failed",
+                "x-api-key: raw_finish_777 https://auth.example.com/token?code=finish_code_888",
+                Some(401),
+                false,
+            )
+            .await;
+
+        let oauth_detail = engine
+            .get_platform_error(oauth_op.op_id())
+            .expect("pinned oauth error detail");
+        let serialized = serde_json::to_string(&oauth_detail).unwrap();
+        for secret in [
+            "rt_secret_step_111",
+            "alice",
+            "hunter2",
+            "step_code_222",
+            "cs_333",
+            "step_bearer_444",
+            "sk-ant-api03-REALKEY1234567890",
+            "rt_cause_555",
+            "cs_cause_666",
+            "dXNlcjpwYXNz",
+            "raw_finish_777",
+            "finish_code_888",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "leaked {secret} in platform error detail: {serialized}"
+            );
+        }
 
         engine.shutdown().await;
     }

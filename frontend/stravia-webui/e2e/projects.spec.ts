@@ -1,6 +1,7 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage, projectCapabilitiesFixture } from './prepare-app'
 import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
 const modelId = '4d93a8ac-0d1f-4891-8780-55c2f566c084'
@@ -25,7 +26,7 @@ const project = {
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
-  await page.route('**/api/v1/projects/*/effective-config', (route) => route.fulfill({ json: { data: effective } }))
+  await page.route('**/api/v1/projects/*/capabilities', (route) => route.fulfill({ json: { data: effective } }))
   await page.route('**/api/v1/projects/team', (route) => route.fulfill({ json: { data: project } }))
 })
 
@@ -34,7 +35,9 @@ test('overview returns from global setup and offers only the next missing resour
   let haveModel = false
   let haveKey = false
   await page.route('**/api/v1/providers', (route) =>
-    route.fulfill({ json: { data: haveProvider ? [{ id: 'local', name: 'Local', is_enabled: true }] : [] } }),
+    route.fulfill({
+      json: { data: routePage(haveProvider ? [{ id: 'local', name: 'Local', is_enabled: true }] : []) },
+    }),
   )
   await page.route('**/api/v1/projects/default/models', (route) =>
     route.fulfill({
@@ -42,7 +45,14 @@ test('overview returns from global setup and offers only the next missing resour
     }),
   )
   await page.route('**/api/v1/api-keys?project_id=default', (route) =>
-    route.fulfill({ json: { data: haveKey ? [{ id: 'ready', project_id: 'default', is_enabled: true }] : [] } }),
+    route.fulfill({
+      json: {
+        data: {
+          items: haveKey ? [{ id: 'ready', project_id: 'default', is_enabled: true }] : [],
+          total: haveKey ? 1 : 0,
+        },
+      },
+    }),
   )
   await page.goto('/projects/default')
   const step = page.getByRole('region', { name: 'Get started' })
@@ -83,7 +93,9 @@ test('project overview requests and links advance with the open usage bucket', a
 test('overview separates billed usage from cost, keeps partial data and switches every panel together', async ({
   page,
 }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.route('**/api/v1/projects/team', (route) =>
     route.fulfill({ json: { data: { ...project, spend_limit: '30', spend: { spent: '17' }, spend_available: '13' } } }),
@@ -96,6 +108,7 @@ test('overview separates billed usage from cost, keeps partial data and switches
       return route.fulfill({ status: 503, json: { message: 'Unavailable' } })
     const data = url.pathname.endsWith('/overview')
       ? {
+          ...emptyStats.overview,
           total_requests: 6,
           terminal_request_count: 4,
           failed_request_count: 1,
@@ -103,14 +116,15 @@ test('overview separates billed usage from cost, keeps partial data and switches
           total_output_tokens: null,
           total_cache_read_tokens: 54,
           total_cache_write_tokens: 11,
-          currency: { symbol: '$' },
+          currency: { kind: 'usd', symbol: '$' },
           billing: { amount: '7', known_count: 3, unknown_count: 1 },
           actual_cost: { amount: '19', known_count: 4, unknown_count: 0 },
         }
       : url.pathname.endsWith('/models')
-        ? [{ model_id: 'private', model: 'Team model', request_count: 6 }]
+        ? [{ ...emptyStats.model, model_id: 'private', model: 'Team model', request_count: 6 }]
         : [
             {
+              ...emptyStats.series,
               bucket_start: Number(url.searchParams.get('start_at')),
               bucket_ms: 900000,
               request_count: 6,
@@ -134,6 +148,8 @@ test('overview separates billed usage from cost, keeps partial data and switches
           count: 1,
           started_at: Date.now(),
           model_display_name: 'Team failure',
+          model: null,
+          code: null,
           status_code: 429,
         },
       ],
@@ -190,6 +206,7 @@ test('overview opens a repeated rejection in the same project, model and time wi
               type: 'rejected',
               route_id: modelId,
               model_display_name: 'Smol',
+              model: null,
               count: 12,
               started_at: Number(window.get('start_at')) + 60_000,
               code: 'invalid_request',
@@ -217,13 +234,14 @@ test('overview opens a repeated rejection in the same project, model and time wi
 test('overview ranks models against all requests and keeps hidden models reachable on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 720 })
   const data = Array.from({ length: 6 }, (_, index) => ({
+    ...emptyStats.model,
     model_id: 'model-' + index,
     model: 'Route ' + index,
     request_count: index === 5 ? 15 : 1,
   }))
   await page.route('**/api/v1/stats/models**', (route) => route.fulfill({ json: { data } }))
   await page.route('**/api/v1/stats/overview**', (route) =>
-    route.fulfill({ json: { data: { total_requests: 20, avg_first_token_ms: 450 } } }),
+    route.fulfill({ json: { data: { ...emptyStats.overview, total_requests: 20, avg_first_token_ms: 450 } } }),
   )
   await page.goto('/projects/team')
   const main = page.getByRole('main')
@@ -241,7 +259,7 @@ test('overview ranks models against all requests and keeps hidden models reachab
 test('each tab restores its own project, task, and navigation across reload and history', async ({ page, context }) => {
   const other = await context.newPage()
   await prepareApp(other)
-  await other.route('**/api/v1/projects/*/effective-config', (route) => route.fulfill({ json: { data: effective } }))
+  await other.route('**/api/v1/projects/*/capabilities', (route) => route.fulfill({ json: { data: effective } }))
   await other.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ json: { data: { ...project, id: 'beta', name: 'Beta' } } }),
   )
@@ -283,7 +301,9 @@ test('project request windows are tab-local and switching carries time but not t
   const other = await context.newPage()
   await prepareApp(other)
   for (const tab of [page, other]) {
-    await tab.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+    await tab.route('**/api/v1/projects', (route) =>
+      route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+    )
     await tab.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   }
   const end = Math.floor(Date.now() / 60_000) * 60_000 - 60_000
@@ -364,7 +384,9 @@ test('a direct global deep link keeps its scope without inventing a source proje
 
 test('a late project response cannot replace the next project', async ({ page }) => {
   const slow = { ...project, id: 'slow', name: 'Slow' }
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [slow, project] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [slow, project], total: 2 } } }),
+  )
   const gate = Promise.withResolvers<void>()
   await page.route('**/api/v1/projects/slow', async (route) => {
     await gate.promise
@@ -392,7 +414,9 @@ test('a late project response cannot replace the next project', async ({ page })
 const beta = { ...project, id: 'beta', name: 'Beta' }
 
 test('old bookmarks replace their own entry without writing or assuming the most recent project', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   const writes: string[] = []
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname
@@ -429,7 +453,7 @@ test('old bookmarks replace their own entry without writing or assuming the most
 })
 
 test('new chat from an old link requires a choice and project history stays within that choice', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items: [project], total: 1 } } }))
   await page.goto('/?chat=new')
   await page.getByRole('link', { name: 'Team', exact: true }).click()
   await expect(page).toHaveURL('/projects/team/chat')
@@ -443,7 +467,9 @@ test('new chat from an old link requires a choice and project history stays with
 
 test('ordinary launch restores only an accessible last project and explains a stale selection', async ({ page }) => {
   let projects = [project]
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: projects } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: projects, total: projects.length } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team')
@@ -463,7 +489,9 @@ test('ordinary launch restores only an accessible last project and explains a st
 test('launch failure can be retried and an empty list explains how to get access', async ({ page }) => {
   let failed = true
   await page.route('**/api/v1/projects', (route) =>
-    failed ? route.fulfill({ status: 503, json: { error: 'offline' } }) : route.fulfill({ json: { data: [] } }),
+    failed
+      ? route.fulfill({ status: 503, json: { error: 'offline' } })
+      : route.fulfill({ json: { data: { items: [], total: 0 } } }),
   )
   await page.goto('/')
   await expect(page.getByText('Could not load projects.')).toBeVisible()
@@ -475,7 +503,9 @@ test('launch failure can be retried and an empty list explains how to get access
 
 test('a long project name wraps at narrow widths and remains a usable project link', async ({ page }) => {
   const name = 'release-branch'.repeat(6)
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [{ ...project, name }] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [{ ...project, name }], total: 1 } } }),
+  )
   await page.setViewportSize({ width: 320, height: 780 })
   await page.goto('/projects')
   const link = page.getByRole('main').getByRole('link', { name, exact: true })
@@ -493,7 +523,7 @@ test('a failed project refresh keeps cached links available until retry succeeds
   await page.route('**/api/v1/projects', async (route) => {
     await pending.promise
     if (fail) return route.fulfill({ status: 503, json: { error: 'offline' } })
-    return route.fulfill({ json: { data: [project] } })
+    return route.fulfill({ json: { data: { items: [project], total: 1 } } })
   })
   await page.goto('/projects')
   const main = page.getByRole('main')
@@ -514,7 +544,9 @@ test('a failed project refresh keeps cached links available until retry succeeds
 })
 
 test('multiple projects require selection and the list searches beyond recent visits', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.goto('/')
   const search = page.getByRole('textbox', { name: 'Search projects' })
   await search.fill('team')
@@ -525,7 +557,9 @@ test('multiple projects require selection and the list searches beyond recent vi
 
 for (const tab of ['client-errors', 'upstream-errors']) {
   test('switching retains the ' + tab + ' window but not the previous filters', async ({ page }) => {
-    await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+    await page.route('**/api/v1/projects', (route) =>
+      route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+    )
     await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
     await page.route('**/api/v1/observations/' + tab + '**', (route) =>
       route.fulfill({ json: { data: { items: [], total: 0, next_cursor: null, snapshot_sequence: 0 } } }),
@@ -539,7 +573,9 @@ for (const tab of ['client-errors', 'upstream-errors']) {
 }
 
 test('collapsed and narrow project switcher restores focus and carries only the active task', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/projects/team/api-keys?key=private&filter=old')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
@@ -582,9 +618,108 @@ test('collapsed and narrow project switcher restores focus and carries only the 
   await expect(titleSwitcher).toBeFocused()
 })
 
+test('committed reset closes confirmation, warns against replay and refreshes the budget', async ({ page }) => {
+  let writes = 0
+  let refreshed = false
+  await page.route('**/api/v1/projects/team', (route) => {
+    if (writes > 0) refreshed = true
+    return route.fulfill({ json: { data: { ...project, spend: { spent: writes ? '0' : '5', reset_at: null } } } })
+  })
+  await page.route('**/api/v1/projects/team/spend/reset', (route) => {
+    writes++
+    return route.fulfill({
+      status: 500,
+      json: { code: 'PROJECT_COMMITTED', message: 'Reload projects', commit_state: 'committed', retryable: false },
+    })
+  })
+  await page.goto('/admin/projects/team')
+  await page.getByRole('main').getByRole('button', { name: 'Reset', exact: true }).click()
+  const dialog = page.getByRole('alertdialog')
+  await dialog.getByRole('button', { name: 'Reset', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page.getByText(/Do not reset it again/)).toBeVisible()
+  await expect.poll(() => refreshed).toBe(true)
+  expect(writes).toBe(1)
+})
+
+for (const failure of ['notification', 'refresh']) {
+  test(`committed delete distinguishes ${failure} failure and never invites a replay`, async ({ page }) => {
+    let deleted = false
+    await page.route('**/api/v1/projects', (route) => {
+      if (deleted && failure === 'refresh') return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+      const items = deleted ? [] : [project]
+      return route.fulfill({ json: { data: { items, total: items.length } } })
+    })
+    await page.route('**/api/v1/projects/team', (route) => {
+      if (route.request().method() !== 'DELETE') return route.fallback()
+      deleted = true
+      return failure === 'notification'
+        ? route.fulfill({
+            status: 500,
+            json: { code: 'PROJECT_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
+          })
+        : route.fulfill({ json: { data: { deleted: true } } })
+    })
+    await page.goto('/admin/projects')
+    const actions = page.getByRole('button', { name: 'More actions for Team' })
+    await actions.click()
+    await page.getByRole('menuitem', { name: 'Delete project' }).click()
+    const dialog = page.getByRole('alertdialog')
+    await dialog.getByRole('textbox').fill('Team')
+    await dialog.getByRole('button', { name: 'Delete project' }).click()
+    await expect(dialog).toBeHidden()
+    await expect(
+      page.getByText(
+        failure === 'notification'
+          ? /Project deleted, but a notification failed/
+          : /Project deleted, but the list could not be refreshed/,
+      ),
+    ).toBeVisible()
+    if (failure === 'refresh') {
+      await actions.click()
+      await expect(page.getByRole('menuitem', { name: 'Delete project' })).toBeDisabled()
+    } else await expect(actions).toHaveCount(0)
+  })
+}
+
+test('committed edit locks the old snapshot until retry and then sends the reversed change', async ({ page }) => {
+  const writes: unknown[] = []
+  let offline = false
+  let stored = project
+  await page.route('**/api/v1/projects/team', (route) => {
+    if (route.request().method() === 'PATCH') {
+      writes.push(route.request().postDataJSON())
+      stored = { ...stored, ...route.request().postDataJSON() }
+      if (writes.length === 1) {
+        offline = true
+        return route.fulfill({
+          status: 500,
+          json: { code: 'PROJECT_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
+        })
+      }
+    }
+    if (offline) return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
+    return route.fulfill({ json: { data: stored } })
+  })
+  await page.goto('/admin/projects/team')
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  const save = page.getByRole('button', { name: 'Save', exact: true })
+  await name.fill('Renamed')
+  await save.click()
+  await expect(page.getByText(/Project data is out of date/)).toBeVisible()
+  await expect(name).toBeDisabled()
+  await expect(save).toBeDisabled()
+  offline = false
+  await page.getByRole('button', { name: 'Retry' }).click()
+  await expect(name).toBeEnabled()
+  await expect(name).toHaveValue('Renamed')
+  await name.fill(project.name)
+  await save.click()
+  await expect.poll(() => writes).toEqual([{ name: 'Renamed' }, { name: project.name }])
+})
 test('failed save and cancelled navigation preserve the global project draft', async ({ page }) => {
   await page.route('**/api/v1/projects/team', (route) =>
-    route.request().method() === 'PUT'
+    route.request().method() === 'PATCH'
       ? route.fulfill({ status: 400, json: { error: 'Name unavailable' } })
       : route.fallback(),
   )
@@ -593,7 +728,7 @@ test('failed save and cancelled navigation preserve the global project draft', a
   await name.fill('Unsaved team')
   await page.getByRole('radio', { name: 'Box', exact: true }).check()
   await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(page.getByText('Name unavailable')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   await page
     .getByRole('navigation', { name: 'Primary navigation' })
     .getByRole('link', { name: 'Projects', exact: true })
@@ -614,10 +749,10 @@ test('default project settings preserve allocations and return from the same glo
     spend_limit: '14.50',
   }
   await page.route('**/api/v1/projects/default', (route) => {
-    if (route.request().method() === 'PUT') stored = { ...stored, ...route.request().postDataJSON() }
+    if (route.request().method() === 'PATCH') stored = { ...stored, ...route.request().postDataJSON() }
     return route.fulfill({ json: { data: stored } })
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.goto('/projects/default/settings')
   const main = page.getByRole('main')
   await expect(main.getByRole('textbox')).toHaveCount(0)
@@ -633,7 +768,7 @@ test('default project settings preserve allocations and return from the same glo
   await main.getByRole('radio', { name: 'Rocket' }).check()
   await main.getByLabel('Name', { exact: true }).fill('Primary')
   await main.getByLabel('Description').fill('Production')
-  const request = page.waitForRequest((req) => req.method() === 'PUT' && req.url().endsWith('/projects/default'))
+  const request = page.waitForRequest((req) => req.method() === 'PATCH' && req.url().endsWith('/projects/default'))
   await main.getByRole('button', { name: 'Save', exact: true }).click()
   expect((await request).postDataJSON()).toEqual({ icon: 'rocket', name: 'Primary', description: 'Production' })
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
@@ -700,7 +835,7 @@ test('returning to a cached project waits for access before mounting its tasks',
   const release = Promise.withResolvers<void>()
   let revoked = false
   await page.route('**/api/v1/projects', (route) =>
-    route.fulfill({ json: { data: revoked ? [beta] : [project, beta] } }),
+    route.fulfill({ json: { data: { items: revoked ? [beta] : [project, beta], total: revoked ? 1 : 2 } } }),
   )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.route('**/api/v1/projects/team', async (route) => {
@@ -732,9 +867,11 @@ test('returning to a cached project waits for access before mounting its tasks',
 test('switching away from a project override preserves the editor until discard and opens only the target list', async ({
   page,
 }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project, beta] } }))
+  await page.route('**/api/v1/projects', (route) =>
+    route.fulfill({ json: { data: { items: [project, beta], total: 2 } } }),
+  )
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
-  await page.route('**/api/v1/projects/beta/effective-config', (route) =>
+  await page.route('**/api/v1/projects/beta/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
   )
   await page.goto('/projects/team/features/web-search')
@@ -760,7 +897,7 @@ test('switching away from a project override preserves the editor until discard 
 })
 
 test('a project that disappears while switching leads back to the accessible list', async ({ page }) => {
-  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: [project] } }))
+  await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items: [project], total: 1 } } }))
   await page.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ status: 404, json: { error: 'project not found' } }),
   )
@@ -778,7 +915,7 @@ test('the switcher opens the shared creation form and keeps input after failure 
       return failed
         ? route.fulfill({ status: 400, json: { error: 'Creation blocked' } })
         : route.fulfill({ json: { data: beta } })
-    return route.fulfill({ json: { data: [project] } })
+    return route.fulfill({ json: { data: { items: [project], total: 1 } } })
   })
   await page.route('**/api/v1/projects/beta', (route) => route.fulfill({ json: { data: beta } }))
   await page.goto('/projects/team')
@@ -788,7 +925,8 @@ test('the switcher opens the shared creation form and keeps input after failure 
   const name = sheet.getByRole('textbox', { name: 'Name', exact: true })
   await name.fill('Beta')
   await sheet.getByRole('button', { name: 'Create project' }).click()
-  await expect(page.getByText(/Creation blocked/)).toBeVisible()
+  await expect(sheet.getByRole('alert')).toHaveText('Request failed')
+  await expect(page.getByText(/Creation blocked/)).toHaveCount(0)
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Keep editing' }).click()
   await expect(name).toHaveValue('Beta')
@@ -812,20 +950,21 @@ test.describe('local project reset times', () => {
       return route.fulfill({ json: { data: { next_reset_at: next } } })
     })
     await page.route('**/api/v1/projects', (route) => {
-      if (route.request().method() !== 'POST') return route.fulfill({ json: { data: created ? [stored] : [] } })
+      if (route.request().method() !== 'POST')
+        return route.fulfill({ json: { data: { items: created ? [stored] : [], total: created ? 1 : 0 } } })
       created = route.request().postDataJSON()
       stored = { ...stored, ...created }
       return route.fulfill({ json: { data: stored } })
     })
     await page.route('**/api/v1/projects/team', (route) => {
-      if (route.request().method() === 'PUT') {
+      if (route.request().method() === 'PATCH') {
         const input = route.request().postDataJSON()
         updates.push(input)
         stored = { ...stored, ...input }
       }
       return route.fulfill({ json: { data: stored } })
     })
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
     await page.goto('/projects?create=1')
     const sheet = page.getByRole('dialog', { name: 'Create project' })
     await sheet.getByLabel('Name', { exact: true }).fill('Team')
@@ -876,12 +1015,16 @@ test.describe('local project reset times', () => {
     await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
     await page.route('**/api/v1/currency', (route) =>
       currencyReady
-        ? route.fulfill({ json: { data: { custom: { symbol: 'Â¥', usd_rate: '7', first_rate: '7' } } } })
+        ? route.fulfill({
+            json: {
+              data: { custom: { symbol: 'Â¥', usd_rate: '7', first_rate: '7', configured_at: '2026-10-28T08:00:00Z' } },
+            },
+          })
         : route.fulfill({ status: 503, json: { error: 'Unavailable' } }),
     )
     await page.route('**/api/v1/projects', (route) => {
       if (route.request().method() === 'POST') submissions++
-      return route.fulfill({ json: { data: [project] } })
+      return route.fulfill({ json: { data: { items: [project], total: 1 } } })
     })
     await page.route('**/api/v1/spend/preview', (route) =>
       route.request().postDataJSON().day === 2
@@ -923,7 +1066,7 @@ async function openModelAccess(
   let stored = initial
   const updates: Record<string, unknown>[] = []
   await page.route('**/api/v1/projects/team', async (route) => {
-    if (route.request().method() === 'PUT') {
+    if (route.request().method() === 'PATCH') {
       const input = route.request().postDataJSON()
       updates.push(input)
       stored = { ...stored, ...input, updated_at: new Date(Date.parse(stored.updated_at) + 1000).toISOString() }
@@ -933,7 +1076,7 @@ async function openModelAccess(
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: modelId,
             model_id: modelName,
@@ -952,7 +1095,7 @@ async function openModelAccess(
             created_at: '2026-08-17T00:00:00Z',
             targets: [],
           },
-        ],
+        ]),
       },
     })
   })
@@ -1032,7 +1175,7 @@ test('an allocation failure keeps the draft and retry clears only this projectâ€
   await page.route(
     '**/api/v1/projects/team',
     (route) =>
-      route.request().method() === 'PUT'
+      route.request().method() === 'PATCH'
         ? route.fulfill({ status: 400, json: { error: 'Limit rejected' } })
         : route.fallback(),
     { times: 1 },
@@ -1042,7 +1185,7 @@ test('an allocation failure keeps the draft and retry clears only this projectâ€
   await rpm.clear()
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await save.click()
-  await expect(page.getByText('Limit rejected')).toBeVisible()
+  await expect(page.getByText('Request failed')).toBeVisible()
   await expect(rpm).toHaveValue('')
   await save.click()
   await expect(page.getByText('Project saved', { exact: true })).toBeVisible()
@@ -1072,19 +1215,9 @@ test('A project can deny its last model and persist an empty allowlist', async (
   await expect(menu.getByRole('group', { name: 'Not allowed' })).toContainText('GPT 5.6 Sol')
 })
 
-const inherited = { mode: 'inherit', override: { mode: 'inherit' }, effective: { enabled: false } }
-const generation = { ...inherited, validation: { valid: false, code: 'media_generation_no_eligible_routes' } }
-const effective = {
-  project_id: project.id,
-  web_search: inherited,
-  web_fetch: inherited,
-  media_understanding: { image: inherited, audio: inherited },
-  media_generation: { image: generation, speech: generation },
-  reversible_redaction: {
-    ...inherited,
-    effective: { enabled: false, disabled_builtin_rules: [], global_custom_rule_overrides: {} },
-  },
-}
+const effective = projectCapabilitiesFixture(project.id)
+const inherited = effective.web_fetch
+const generation = effective.media_generation.image
 
 for (const locale of ['en-US', 'zh-CN']) {
   test(`CLI web reading works without a search route (${locale})`, async ({ page, context }) => {
@@ -1093,7 +1226,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     await page.route('**/api/v1/web-search/external-routes', (route) => route.fulfill({ json: { data: [] } }))
     let fetchView = inherited
     const view = () => ({ data: { ...effective, web_fetch: fetchView } })
-    await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: view() }))
+    await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: view() }))
     const endpoint = '**/api/v1/projects/team/features/web-fetch'
     await page.route(endpoint, (route) => {
       const override = route.request().postDataJSON()
@@ -1124,29 +1257,136 @@ for (const locale of ['en-US', 'zh-CN']) {
   })
 }
 
+for (const outcome of ['conflict', 'committed', 'truncated']) {
+  test(`Project web search ${outcome} keeps the error visible after a verified draft reset`, async ({ page }) => {
+    let reads = 0
+    await page.route('**/api/v1/projects/team/capabilities', (route) => {
+      reads++
+      return route.fulfill({ json: { data: effective } })
+    })
+    await page.route('**/api/v1/projects/team/features/web-search', (route) =>
+      outcome === 'truncated'
+        ? route.fulfill({ contentType: 'application/json', body: '{"data":' })
+        : route.fulfill({
+            status: outcome === 'conflict' ? 409 : 500,
+            json: {
+              message: 'Web write needs review',
+              code: 'WEB_CHANGE',
+              commit_state: outcome === 'conflict' ? 'none' : 'committed',
+              retryable: false,
+            },
+          }),
+    )
+    await page.goto('/projects/team/features/web-search')
+    const section = page.getByRole('region', { name: 'Web search', exact: true })
+    await section.getByRole('radio', { name: 'Project override' }).click()
+    const before = reads
+    await section.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    await expect(section.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+    await expect(section.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('alert')).toHaveText('Request failed')
+    await expect(page.getByText(/Web write needs review/)).toHaveCount(0)
+  })
+}
+
+test('Project web search verification keeps the unsaved reading draft guarded', async ({ page, context }) => {
+  const settings = await context.newPage()
+  await prepareApp(settings)
+  await settings.goto('/account#experimental-features')
+  await settings.locator('#experimental-features-enabled').click()
+  let stale = false
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
+    route.fulfill({
+      json: { data: stale ? { ...effective, web_fetch: { ...inherited, effective: { enabled: true } } } : effective },
+    }),
+  )
+  await page.route('**/api/v1/projects/team/features/web-search', (route) => {
+    stale = true
+    return route.fulfill({ status: 409, json: { message: 'Conflict', commit_state: 'none' } })
+  })
+  await page.goto('/projects/team/features/web-search')
+  const search = page.getByRole('region', { name: 'Web search', exact: true })
+  const reading = page.getByRole('region', { name: 'CLI webpage reading' })
+  for (const section of [search, reading]) await section.getByRole('radio', { name: 'Project override' }).click()
+  await reading.getByRole('switch').click()
+  await search.getByRole('button', { name: 'Save', exact: true }).click()
+  const retry = page.getByRole('button', { name: 'Retry' }).first()
+  await expect(retry).toBeEnabled({ timeout: 23000 })
+  await page.getByRole('link', { name: 'Advanced Features', exact: true }).last().click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Keep editing' }).click()
+  await expect(page).toHaveURL(/team\/features\/web-search$/)
+  stale = false
+  await retry.click()
+  await expect(search.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+  await expect(reading.getByRole('switch')).toBeChecked()
+  await expect(reading.getByRole('button', { name: 'Save', exact: true })).toBeEnabled()
+})
+
+test('Project web search unknown write needs a complete capabilities GET to reset the draft', async ({ page }) => {
+  let stale = false
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
+    route.fulfill({ json: stale ? {} : { data: effective } }),
+  )
+  await page.route('**/api/v1/projects/team/features/web-search', (route) => {
+    stale = true
+    return route.fulfill({
+      status: 500,
+      json: { message: 'Unknown write', commit_state: 'unknown', retryable: false, code: 'INTERNAL_ERROR' },
+    })
+  })
+  await page.goto('/projects/team/features/web-search')
+  const section = page.getByRole('region', { name: 'Web search', exact: true })
+  await section.getByRole('radio', { name: 'Project override' }).click()
+  await section.getByRole('button', { name: 'Save', exact: true }).click()
+  const retry = page.getByRole('button', { name: 'Retry' }).first()
+  await expect(retry).toBeVisible({ timeout: 23000 })
+  await expect(section).toHaveCount(0)
+  const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
+  await back.click()
+  await expect(page).toHaveURL(/team\/features$/)
+  await expect(page.getByRole('alertdialog')).toHaveCount(0)
+  await page.goBack()
+  await expect(page).toHaveURL(/team\/features\/web-search$/)
+  await expect(retry).toBeEnabled({ timeout: 23000 })
+  await expect(section).toHaveCount(0)
+  stale = false
+  await retry.click()
+  await expect(section.getByRole('radio', { name: 'Inherit global' })).toBeChecked()
+})
 test('Project can enable search despite a disabled default, then restore inheritance without changing another project', async ({
   page,
 }) => {
-  let search = inherited
+  let search = effective.web_search
   await page.route('**/api/v1/web-search/external-routes', (route) =>
     route.fulfill({
       json: { data: [{ id: modelId, model_id: modelName, display_name: 'Search service', available: true }] },
     }),
   )
-  await page.route('**/api/v1/projects/team/effective-config', (route) =>
-    route.fulfill({ json: { data: { ...effective, web_search: search } } }),
-  )
+  const view = () => {
+    const web_fetch = { ...inherited, effective: { enabled: search.effective.enabled } }
+    return { data: { ...effective, web_search: search, web_fetch } }
+  }
+  await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: view() }))
   await page.route('**/api/v1/projects/beta', (route) =>
     route.fulfill({ json: { data: { ...project, id: 'beta', name: 'Beta' } } }),
   )
-  await page.route('**/api/v1/projects/beta/effective-config', (route) =>
+  await page.route('**/api/v1/projects/beta/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, project_id: 'beta' } } }),
   )
   const endpoint = '**/api/v1/projects/team/features/web-search'
   await page.route(endpoint, (route) => {
     const override = route.request().postDataJSON()
-    search = override.mode === 'inherit' ? inherited : { mode: override.mode, override, effective: override.config }
-    return route.fulfill({ json: { data: { ...effective, web_search: search } } })
+    search =
+      override.mode === 'inherit'
+        ? effective.web_search
+        : {
+            ...effective.web_search,
+            mode: override.mode,
+            override,
+            effective: { ...effective.web_search.effective, ...override.config },
+          }
+    return route.fulfill({ json: view() })
   })
   const link = page.getByRole('link', { name: /Web search/ })
   await page.goto('/projects/team/features')
@@ -1211,12 +1451,18 @@ test('Project search, understanding and generation overrides save independently 
 }) => {
   const enabled = { ...inherited, effective: { enabled: true } }
   const config = {
-    ...effective,
-    web_search: enabled,
-    media_understanding: { ...effective.media_understanding, image: enabled },
+    ...projectCapabilitiesFixture(project.id, true),
+    media_understanding: {
+      ...effective.media_understanding,
+      image: {
+        ...effective.media_understanding.image,
+        global_enabled: true,
+        effective: { ...effective.media_understanding.image.effective, enabled: true },
+      },
+    },
     media_generation: { ...effective.media_generation, image: { ...generation, ...enabled } },
   }
-  await page.route('**/api/v1/projects/team/effective-config', (route) => route.fulfill({ json: { data: config } }))
+  await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: { data: config } }))
   const featureSection = (name: string) => page.getByRole('region', { name, exact: true })
   const features = [
     { section: featureSection('Image Generation'), path: 'media-generation/image', fields: {} },
@@ -1225,7 +1471,11 @@ test('Project search, understanding and generation overrides save independently 
       path: 'media-understanding/image',
       fields: { model_id: null, thinking_level: null },
     },
-    { section: featureSection('Web search'), path: 'web-search', fields: { backend: null } },
+    {
+      section: featureSection('Web search'),
+      path: 'web-search',
+      fields: { backend: { kind: 'external', route_id: 'search' } },
+    },
   ]
   await page.goto('/projects/team/features')
   const back = page.getByRole('link', { name: 'Advanced Features', exact: true }).last()
@@ -1239,8 +1489,14 @@ test('Project search, understanding and generation overrides save independently 
     await page.route(endpoint, async (route) => {
       const override = route.request().postDataJSON()
       const view = { mode: override.mode, override, effective: override.config, global_enabled: true }
-      if (path === 'web-search') config.web_search = view
-      else if (path === 'media-understanding/image') config.media_understanding.image = view
+      if (path === 'web-search') {
+        config.web_search = { ...view, effective: { ...effective.web_search.effective, ...override.config } }
+        config.web_fetch.effective.enabled = config.web_search.effective.enabled
+      } else if (path === 'media-understanding/image')
+        config.media_understanding.image = {
+          ...view,
+          effective: { ...effective.media_understanding.image.effective, ...override.config },
+        }
       else config.media_generation.image = { ...generation, ...view }
       await route.fulfill({ json: { data: config } })
     })
@@ -1290,7 +1546,8 @@ test('project saves keep an independent failed override editable while the next 
   }
   await expect.poll(() => writes).toEqual(['image'])
   gate.resolve()
-  await expect(image.getByRole('alert')).toContainText('Image override rejected')
+  await expect(image.getByRole('alert')).toContainText('Request failed')
+  await expect(image).not.toContainText('Image override rejected')
   await expect(save(speech)).toHaveCount(0)
   await expect(speech.getByRole('switch')).toBeChecked()
   await expect(image.getByRole('switch')).toBeChecked()
@@ -1371,7 +1628,7 @@ test('private creation retries with the original text on a small screen and reop
   const create = editor.getByRole('button', { name: 'Add rule' })
   await expect(create).toBeInViewport()
   await create.click()
-  await expect(editor.getByRole('alert')).toContainText('Project save unavailable')
+  await expect(editor.getByRole('alert')).toHaveText('The request failed.')
   await expect(secret).toHaveValue('project-only-text')
   const request = page.waitForRequest(
     (request) => request.method() === 'POST' && new URL(request.url()).pathname === privateRules,
@@ -1413,7 +1670,7 @@ test('private deletion keeps confirmation pending and retries without touching g
   } finally {
     gate.resolve()
   }
-  await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+  await expect(confirm.getByRole('alert')).toHaveText('The request failed.')
   await remove.click()
   await expect(confirm).toBeHidden()
   await expect(page.getByText('Internal token')).toHaveCount(0)
@@ -1426,12 +1683,37 @@ test('Project credential protection protects unsaved changes, persists a project
   page,
 }) => {
   await page.route('**/api/v1/reversible-redaction/rules', (route) =>
-    route.fulfill({ json: { data: { rules: [{ name: 'Example key', id: 'example-key', description: 'Example' }] } } }),
+    route.fulfill({
+      json: {
+        data: {
+          prefilter: '',
+          filter: '',
+          rules: [
+            {
+              name: 'Example key',
+              id: 'example-key',
+              description: 'Example',
+              enabled: true,
+              target: 'token',
+              regex: null,
+              path: null,
+              secret_group: 0,
+              keywords: [],
+              filter: '',
+              components: [],
+              skip_report: false,
+              specificity: 1,
+              confidence: 'high',
+            },
+          ],
+        },
+      },
+    }),
   )
   await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   await page.route('**/api/v1/projects/team/redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
   let protection = effective.reversible_redaction
-  await page.route('**/api/v1/projects/team/effective-config', (route) =>
+  await page.route('**/api/v1/projects/team/capabilities', (route) =>
     route.fulfill({ json: { data: { ...effective, reversible_redaction: protection } } }),
   )
   const endpoint = '**/api/v1/projects/team/features/reversible-redaction'
@@ -1440,7 +1722,7 @@ test('Project credential protection protects unsaved changes, persists a project
     protection =
       override.mode === 'inherit'
         ? effective.reversible_redaction
-        : { mode: override.mode, override, effective: override.config }
+        : { ...effective.reversible_redaction, mode: override.mode, override, effective: override.config }
     return route.fulfill({ json: { data: { ...effective, reversible_redaction: protection } } })
   })
   await page.goto('/projects/team/features')
@@ -1488,7 +1770,7 @@ test('Project credential protection protects unsaved changes, persists a project
   )
   await save.click()
   const failure = page.getByRole('tabpanel').getByRole('alert')
-  await expect(failure).toContainText('Protection override unavailable')
+  await expect(failure).toContainText('Request failed')
   await expect(toggle).toBeChecked()
   await save.click()
   await expect(save).toHaveCount(0)

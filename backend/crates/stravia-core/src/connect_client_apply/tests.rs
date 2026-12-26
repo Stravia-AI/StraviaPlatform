@@ -16,6 +16,7 @@ pub(super) fn model(id: &str, display_name: &str) -> ConnectClientModel {
         supports_image_input: true,
         supports_remote_compaction: false,
         context_window: Some(200_000),
+        max_output_tokens: None,
     }
 }
 
@@ -50,6 +51,113 @@ pub(super) fn planned_text(plan: &ConnectClientApplyPlan, suffix: &str) -> Strin
         .find(|file| file.path.ends_with(suffix))
         .unwrap_or_else(|| panic!("missing planned file ending with {suffix}"));
     String::from_utf8(file.bytes.clone()).expect("UTF-8 config")
+}
+
+#[test]
+fn projects_output_limits_only_to_supported_clients() {
+    for (context, output, expected_output, expected_budget) in [
+        (Some(200_000), Some(96_000), Some(96_000), 96_000),
+        (Some(272_000), Some(393_216), Some(272_000), 272_000),
+        (Some(8_192), Some(128_000), Some(8_192), 8_192),
+        (Some(200_000), None, None, 64_000),
+        (Some(8_192), None, None, 8_192),
+        (None, None, None, 64_000),
+        (None, Some(96_000), Some(96_000), 96_000),
+    ] {
+        let mut input = standard_input(ConnectClientId::Pi);
+        input.models[0].context_window = context;
+        input.models[0].max_output_tokens = output;
+        let catalog = super::omp_catalog(&input.models, false);
+        assert_eq!(catalog["models"][0]["maxTokens"], expected_budget);
+        assert_eq!(
+            catalog["models"][0].get("maxOutputTokens"),
+            expected_output.map(serde_json::Value::from).as_ref()
+        );
+        for (tool, path) in [
+            (ConnectClientId::Pi, "/providers/stravia/models/0/maxTokens"),
+            (
+                ConnectClientId::Openclaw,
+                "/models/providers/stravia/models/0/maxTokens",
+            ),
+            (
+                ConnectClientId::Opencode,
+                "/provider/stravia/models/route-one/limit/output",
+            ),
+            (
+                ConnectClientId::Zcode,
+                "/config/modelConfigRules/providerModelRules/0/config/optionSpecs/maxOutputTokens/max",
+            ),
+        ] {
+            input.tool = tool;
+            let plan = preview_connect_client_apply(&input).unwrap();
+            let doc: serde_json::Value =
+                serde_json::from_str(plan.preview.split_once('\n').unwrap().1).unwrap();
+            if matches!(tool, ConnectClientId::Opencode) && context.is_none() {
+                assert!(
+                    doc["provider"]["stravia"]["models"]["route-one"]
+                        .get("limit")
+                        .is_none()
+                );
+                continue;
+            }
+            let value = if matches!(tool, ConnectClientId::Zcode) {
+                expected_output
+            } else {
+                Some(expected_budget)
+            };
+            assert_eq!(
+                doc.pointer(path),
+                value.map(serde_json::Value::from).as_ref(),
+                "{tool:?}"
+            );
+            if matches!(tool, ConnectClientId::Opencode) {
+                assert_eq!(
+                    doc["provider"]["stravia"]["models"]["route-one"]["limit"]["context"],
+                    context.unwrap()
+                );
+            }
+        }
+        // DeepSeek Harness 静态配置中的 maxTokens 亦不超过 contextWindow
+        input.tool = ConnectClientId::DeepseekHarness;
+        let dsh_plan = preview_connect_client_apply(&input).unwrap();
+        let (patch_yaml, _) = dsh_plan
+            .preview
+            .split_once("\n# $DSH_HOME/.credentials.yaml\n")
+            .expect("DeepSeek Harness preview sections");
+        let patch_yaml = patch_yaml
+            .strip_prefix("# $DSH_HOME/cordis.patch.yml\n")
+            .expect("DeepSeek Harness patch header");
+        let dsh_yaml: serde_json::Value =
+            serde_saphyr::from_str(patch_yaml).expect("DeepSeek Harness patch YAML");
+        assert_eq!(
+            dsh_yaml[0]["insert"][0]["config"]["models"][0].get("maxTokens"),
+            expected_output.map(serde_json::Value::from).as_ref(),
+            "DeepSeekHarness"
+        );
+    }
+}
+
+#[test]
+fn unsupported_clients_do_not_project_output_limits() {
+    for mut input in [
+        claude_input(),
+        standard_input(ConnectClientId::Workbuddy),
+        standard_input(ConnectClientId::Trae),
+        standard_input(ConnectClientId::HermesAgent),
+    ] {
+        let before = preview_connect_client_apply(&input).unwrap().preview;
+        for entry in &mut input.models {
+            entry.max_output_tokens = Some(96_000);
+        }
+        assert_eq!(
+            preview_connect_client_apply(&input).unwrap().preview,
+            before
+        );
+    }
+    let mut input = standard_input(ConnectClientId::CodexCli);
+    let before = codex_catalog(&input.models, false);
+    input.models[0].max_output_tokens = Some(96_000);
+    assert_eq!(codex_catalog(&input.models, false), before);
 }
 
 #[test]
@@ -144,6 +252,35 @@ fn agent_openclaw_separates_manifests_and_restores_upgradeable_config() {
         planned_text(&upgrade, "stravia.json"),
         planned_text(&install, "stravia.json")
     );
+}
+
+#[test]
+fn pi_and_omp_downloads_match_the_three_file_nix_bundle() {
+    // 外部 stravia-gateway.nix 以单个换行拼接三个文件；升级时两种安装方式应生成相同字节。
+    for (tool, adapter) in [
+        (ConnectClientId::Pi, include_str!("pi.js")),
+        (ConnectClientId::Omp, include_str!("omp.js")),
+    ] {
+        let mut input = standard_input(tool);
+        input.omp = Some(super::OmpOptions {
+            web_search: true,
+            image_generation: false,
+            compaction_model: None,
+        });
+        let plan = preview_connect_client_apply(&input).unwrap();
+        let extension = plan
+            .downloads
+            .iter()
+            .find(|file| file.path.ends_with("extensions/stravia.js"))
+            .unwrap();
+        let expected = [
+            include_str!("omp-tools.js"),
+            include_str!("catalog.js"),
+            adapter,
+        ]
+        .join("\n");
+        assert!(extension.content == expected, "unexpected {tool:?} bundle");
+    }
 }
 
 #[test]
@@ -296,19 +433,30 @@ fn hermes_install_keeps_custom_auxiliary_tasks_and_respects_disabled_plugins() {
 }
 
 #[test]
-fn web_search_routes_are_excluded_from_client_bindings() {
+fn search_and_text_retrieval_routes_are_excluded_from_client_bindings() {
+    use crate::db::models::RoutePurpose;
     let mut input = standard_input(ConnectClientId::Opencode);
-    input.models.push(ConnectClientModel {
-        purpose: Some(crate::db::models::RoutePurpose::WebSearch),
-        ..model("search-only", "Search only")
-    });
+    let original_count = input.models.len();
+    for purpose in [
+        RoutePurpose::WebSearch,
+        RoutePurpose::Embedding,
+        RoutePurpose::Rerank,
+    ] {
+        input.models.push(ConnectClientModel {
+            purpose: Some(purpose),
+            ..model(&format!("hidden-{}", purpose.as_str()), "Not a chat model")
+        });
+    }
     let plan = preview_connect_client_apply(&input).expect("client preview");
-    assert!(!plan.preview.contains("search-only"));
-    let catalog = codex_catalog(&input.models, false);
-    assert!(!catalog.to_string().contains("search-only"));
-    let antigravity = antigravity_catalog(&input.models, false);
-    assert!(!antigravity.to_string().contains("search-only"));
-    input.models.retain(|model| model.model_id == "search-only");
+    assert!(!plan.preview.contains("hidden-"));
+    for catalog in [
+        codex_catalog(&input.models, false),
+        antigravity_catalog(&input.models, false),
+        super::omp_catalog(&input.models, false),
+    ] {
+        assert!(!catalog.to_string().contains("hidden-"));
+    }
+    input.models.drain(..original_count);
     assert_eq!(
         preview_connect_client_apply(&input).unwrap_err().code,
         "invalid_input"

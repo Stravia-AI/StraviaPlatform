@@ -264,6 +264,7 @@ async fn reuse_is_recorded_where_the_request_submits_a_credential_not_in_replaye
             id: "call-1".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         })
     };
     let send = |items: Vec<AiItem>| {
@@ -750,13 +751,13 @@ async fn canonical_completion_reports_publication_failure_without_success_or_ups
     store.release.notify_one();
     assert_eq!(
         turn.output.next().await.unwrap().unwrap_err().code,
-        "reversible_redaction_failed"
+        "redaction_storage_unavailable"
     );
     for _ in 0..3 {
         assert!(turn.output.next().await.is_none());
     }
     drop(turn);
-    assert_publication_observation(&gateway, "reversible_redaction_failed").await;
+    assert_publication_observation(&gateway, "redaction_storage_unavailable").await;
 }
 
 #[tokio::test]

@@ -23,6 +23,7 @@ const CLEAR_THINKING_EDIT: &str = "clear_thinking_20251015";
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NormalizeOptions {
     pub auto_output_limit: bool,
+    pub hard_output_limit: Option<u32>,
     pub allow_default_effort: bool,
     pub explicit_off: bool,
 }
@@ -31,6 +32,7 @@ impl Default for NormalizeOptions {
     fn default() -> Self {
         Self {
             auto_output_limit: false,
+            hard_output_limit: None,
             allow_default_effort: true,
             explicit_off: false,
         }
@@ -262,6 +264,7 @@ pub(crate) fn normalize(
         body,
         capabilities_override: Some(shared_caps),
         auto_output_limit: options.auto_output_limit,
+        hard_output_limit: options.hard_output_limit,
         allow_default_effort: options.allow_default_effort,
         explicit_off: options.explicit_off,
     })
@@ -496,6 +499,20 @@ mod tests {
 
     #[test]
     fn explicit_output_limit_keeps_room_above_the_thinking_budget() {
+        let mut body = json!({"model":"claude-sonnet-4-5", "max_tokens":32000,
+            "thinking":{"type":"enabled","budget_tokens":32768}});
+        normalize(
+            body.as_object_mut().unwrap(),
+            &caps(false, true, &[]),
+            NormalizeOptions {
+                hard_output_limit: Some(32_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(body["max_tokens"], 32_000);
+        assert_eq!(body["thinking"]["budget_tokens"], 28_000);
+
         // 显式上限低于预算加正文缓冲时抬高到下限。
         let body = run_with_limit(
             "claude-sonnet-4-5",

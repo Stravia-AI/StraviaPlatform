@@ -109,8 +109,11 @@ blake2 = { workspace = true }
 md-5 = { workspace = true }
 num-bigint = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { workspace = true, features = ["time"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["fs", "pipe", "process"] }
+rustix = { workspace = true, features = ["fs", "pipe", "process", "time"] }
 toml_datetime = { workspace = true }
 toml_parser = { workspace = true }
 winnow = { workspace = true }

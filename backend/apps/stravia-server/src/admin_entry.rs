@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 
-use crate::http_auth::auth_error;
+use axum::{Json, response::IntoResponse};
+use stravia_api_contract::{CommitState, ErrorEnvelope};
 
 /// Immutable, validated deployment policy for the entire Server management surface.
 #[derive(Clone, Default)]
@@ -133,7 +134,20 @@ async fn require_entry(
             request.extensions_mut().insert(origin);
             next.run(request).await
         }
-        Err(_) => auth_error(StatusCode::FORBIDDEN, "admin_entry_forbidden"),
+        Err(_) => (
+            StatusCode::FORBIDDEN,
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(ErrorEnvelope {
+                code: "admin_entry_forbidden".into(),
+                message: "This management entry is not allowed.".into(),
+                field: None,
+                params: None,
+                blockers: None,
+                commit_state: CommitState::None,
+                retryable: false,
+            }),
+        )
+            .into_response(),
     }
 }
 

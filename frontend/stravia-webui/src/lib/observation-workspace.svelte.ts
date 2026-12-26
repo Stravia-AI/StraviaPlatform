@@ -10,7 +10,6 @@ import {
   type ObservationWorkspaceSubscribeLive,
 } from '#lib/observation-workspace.js'
 import type {
-  BundleResourceKind,
   ClientErrorDetail,
   ClientErrorSummary,
   ClientErrorType,
@@ -136,6 +135,8 @@ export class ObservationWorkspace {
   captureState = (): ObservationWorkspacePersistedState => this.#controller.captureState()
   restoreState = (state: Partial<ObservationWorkspacePersistedState>): void => this.#controller.restoreState(state)
   dispose = (): void => this.#controller.dispose()
+  clearSensitive = (): void => this.#controller.clearSensitive()
+  refreshAuthentication = (renewal: Promise<boolean>): Promise<void> => this.#controller.refreshAuthentication(renewal)
   advanceClock = (): void => this.#controller.advanceClock()
   choosePreset = (minutes: number): Promise<void> => this.#controller.choosePreset(minutes)
   applyRange = (startMs: number, endMs: number): Promise<void> => this.#controller.applyRange(startMs, endMs)
@@ -164,7 +165,7 @@ export class ObservationWorkspace {
   loadUpstreamErrors = (replace = true): Promise<void> => this.#controller.loadUpstreamErrors(replace)
   pauseFollow = (): void => this.#controller.pauseFollow()
   resumeFollow = (): void => this.#controller.resumeFollow()
-  bundleTarget = (): { kind: BundleResourceKind; id: string } | null => this.#controller.bundleTarget()
+  bundleTarget = () => this.#controller.bundleTarget()
 
   #applySnapshot(snapshot: ObservationWorkspaceSnapshot): void {
     this.windowStart = snapshot.windowStart

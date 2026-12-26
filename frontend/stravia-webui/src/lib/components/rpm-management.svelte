@@ -19,6 +19,7 @@ const write = createRpmWriter()
 
 type Draft = Pick<RpmConfig, 'preferred_wait_ms' | 'total_wait_ms' | 'queue_capacity'>
 
+let original: RpmConfig | undefined
 let open = $state(false)
 let draft = $state<Draft>({ preferred_wait_ms: 0, total_wait_ms: 0, queue_capacity: 0 })
 let saving = $state(false)
@@ -28,6 +29,7 @@ const config = $derived(query.data)
 
 function openEditor(): void {
   if (!config) return
+  original = config
   draft = {
     preferred_wait_ms: config.preferred_wait_ms,
     total_wait_ms: config.total_wait_ms,
@@ -38,7 +40,7 @@ function openEditor(): void {
 }
 
 async function save(): Promise<void> {
-  if (saving) return
+  if (saving || !original) return
   saving = true
   error = ''
   try {
@@ -47,7 +49,7 @@ async function save(): Promise<void> {
       total_wait_ms: Number(draft.total_wait_ms),
       queue_capacity: Number(draft.queue_capacity),
     }
-    await write((latest) => ({ ...latest, ...queue }))
+    await write({ ...original, ...queue })
     open = false
     toast.success(m.rpm_saved())
   } catch (cause) {

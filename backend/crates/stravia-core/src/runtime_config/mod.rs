@@ -25,7 +25,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-use models::ModelIndex;
+pub use models::ModelIndex;
 
 pub(crate) struct RuntimeConfig {
     source: DynStorage,

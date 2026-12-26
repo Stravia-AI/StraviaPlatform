@@ -19,6 +19,7 @@ use stravia_protocol_contract::protocol::ir::AiStreamDelta;
 use stravia_protocol_contract::protocol::ir::ContentBlock;
 use stravia_protocol_contract::protocol::ir::MediaSource;
 use stravia_protocol_contract::protocol::ir::MessageContent;
+use stravia_protocol_contract::protocol::ir::instructions::additional_tool_calls;
 
 use stravia_protocol_contract::protocol::ir::Role;
 use stravia_protocol_contract::protocol::ir::ToolCall;
@@ -32,7 +33,6 @@ pub struct CommandCodeGenerateV1;
 pub const DEFAULT_WORKING_DIR: &str = r"C:\Users\dev\projects\app";
 const DEFAULT_ENVIRONMENT: &str = "win32";
 // 私有协议沿用 CLI 逆向得到的默认值，不套用标准协议的缺省透传规则。
-const DEFAULT_MAX_TOKENS: u32 = 64_000;
 const MAX_TOKENS_CAP: u32 = 200_000;
 
 const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
@@ -51,15 +51,20 @@ impl CommandCodeGenerateV1 {
         {
             system.push(text_part("text", instructions));
         }
+        let mut items = request.items;
+        let count =
+            stravia_protocol_contract::protocol::ir::instructions::materialize_inline_instructions(
+                &mut items,
+            )
+            .map_err(anyhow::Error::msg)?;
+        let mut items = items.into_iter();
+        for item in items.by_ref().take(count) {
+            system.extend(encode_system_blocks(item)?);
+        }
         let mut messages = Vec::new();
-        for item in request.items {
-            match item.role {
-                Role::System | Role::Developer => system.extend(encode_system_blocks(item)?),
-                _ => {
-                    if let Some(message) = encode_message(item, &tool_names)? {
-                        messages.push(message);
-                    }
-                }
+        for item in items {
+            if let Some(message) = encode_message(item, &tool_names)? {
+                messages.push(message);
             }
         }
         if system.is_empty() {
@@ -78,7 +83,7 @@ impl CommandCodeGenerateV1 {
         let max_tokens = request
             .generation
             .max_tokens
-            .unwrap_or(DEFAULT_MAX_TOKENS)
+            .unwrap_or(stravia_protocol_contract::protocol::ir::DEFAULT_MAX_OUTPUT_TOKENS)
             .min(MAX_TOKENS_CAP);
         let mut params = Map::from_iter([
             ("model".into(), Value::String(request.model)),
@@ -149,15 +154,15 @@ impl CommandCodeGenerateV1 {
 }
 
 fn decode_tool_call(value: &Value) -> anyhow::Result<ToolCall> {
-    Ok(ToolCall {
-        id: (required_string(value, "toolCallId")?).into(),
-        name: required_string(value, "toolName")?,
-        arguments: match value.get("input") {
+    Ok(ToolCall::json(
+        required_string(value, "toolCallId")?,
+        required_string(value, "toolName")?,
+        match value.get("input") {
             Some(Value::String(text)) => text.clone(),
             Some(other) => serde_json::to_string(other)?,
             None => "{}".into(),
         },
-    })
+    ))
 }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -212,8 +217,13 @@ fn encode_message(
             Ok((!content.is_empty()).then(|| message("user", content)))
         }
         Role::Assistant => {
+            let additional = additional_tool_calls(&item)
+                .map_err(anyhow::Error::msg)?
+                .len();
             let mut content = encode_assistant_parts(item.content)?;
-            for call in item.tool_calls.unwrap_or_default() {
+            let calls = item.tool_calls.unwrap_or_default();
+            let mirrored = calls.len() - additional;
+            for call in calls.into_iter().skip(mirrored) {
                 content.push(owned_tool_call_value(call));
             }
             if content.is_empty() {
@@ -231,6 +241,9 @@ fn encode_message(
                 .unwrap_or("");
             let is_error = matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::ToolResult { is_error: Some(true), .. })));
             let Some(text) = tool_result_text(item.content)? else {
+                if tool_names.contains_key(tool_call_id.as_str()) {
+                    bail!("Command Code cannot represent the tool result");
+                }
                 return Ok(None);
             };
             Ok(Some(message(
@@ -370,8 +383,11 @@ fn encode_tool(tool: ToolSpec) -> Value {
 }
 
 fn owned_tool_call_value(call: ToolCall) -> Value {
-    let input =
-        serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments));
+    let input = if call.format.is_plain_text() {
+        json!({ "input": call.arguments })
+    } else {
+        serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments))
+    };
     object([
         ("type", Value::String("tool-call".into())),
         ("toolCallId", Value::String(call.id.into_string())),
@@ -437,8 +453,15 @@ fn encode_readable_block(
             ..
         } => {
             if content_kind == Some(ToolResultContentKind::ContentBlocks) {
+                if let Value::String(text) = content {
+                    parts.push(text_part("text", text));
+                    return Ok(());
+                }
                 let blocks: Vec<ContentBlock> = serde_json::from_value(content)
                     .context("invalid Command Code tool result content blocks")?;
+                if blocks.is_empty() {
+                    parts.push(text_part("text", String::new()));
+                }
                 for block in blocks {
                     encode_readable_block(block, images, parts)?;
                 }
@@ -458,6 +481,7 @@ fn encode_readable_block(
 fn tool_result_text(content: MessageContent) -> anyhow::Result<Option<String>> {
     match content {
         MessageContent::Text(text) => Ok(Some(Arc::unwrap_or_clone(text))),
+        MessageContent::Blocks(blocks) if blocks.is_empty() => Ok(Some(String::new())),
         MessageContent::Blocks(blocks) => {
             let mut parts = Vec::new();
             for block in blocks {
@@ -660,15 +684,16 @@ impl CommandCodeStreamParser {
                 }
                 let index = self.next_index;
                 self.next_index += 1;
-                let call = ToolCall {
-                    id: (id.clone()).into(),
-                    name: required_string(&value, "toolName")?,
-                    arguments: String::new(),
-                };
+                let call = ToolCall::json(
+                    id.clone(),
+                    required_string(&value, "toolName")?,
+                    String::new(),
+                );
                 deltas.push(AiStreamDelta::ToolCallStart {
                     index,
                     id: call.id.to_string(),
                     name: call.name.clone(),
+                    format: call.format,
                 });
                 self.tools.insert(id, (index, call));
             }
@@ -720,6 +745,7 @@ impl CommandCodeStreamParser {
                         index,
                         id: call.id.to_string(),
                         name: call.name.clone(),
+                        format: call.format,
                     });
                     index
                 };

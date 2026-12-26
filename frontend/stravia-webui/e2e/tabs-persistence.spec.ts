@@ -1,5 +1,6 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test } from '@playwright/test'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage } from './prepare-app'
 
 test.describe('multi-tab state persistence', () => {
   test('connect persists active tab across reload and restores code options on back navigation', async ({ page }) => {
@@ -27,7 +28,19 @@ test.describe('multi-tab state persistence', () => {
     await prepareApp(page)
     await page.route('**/api/v1/vendor-plugins', (route) => route.fulfill({ json: { data: [] } }))
     await page.route('**/api/v1/plugin-marketplace**', (route) =>
-      route.fulfill({ json: { data: { sources: [], entries: [], update_count: 0, auto_updates: [] } } }),
+      route.fulfill({
+        json: {
+          data: {
+            sources: [],
+            entries: [],
+            bundled: [],
+            refreshing: false,
+            update_count: 0,
+            auto_updates: [],
+            pending_auto_updates: [],
+          },
+        },
+      }),
     )
     await page.goto('/vendor-plugins')
 
@@ -51,12 +64,37 @@ test.describe('multi-tab state persistence', () => {
     await prepareApp(page)
     let discoveryRequests = 0
     await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
-      route.fulfill({ json: { data: { key: 'reversible_redaction_enabled', value: 'true' } } }),
+      route.fulfill({ json: { data: { revision: 0, setting: { key: 'reversible_redaction_enabled', value: true } } } }),
     )
-    await page.route('**/api/v1/credential-protection/rules', (route) =>
-      route.fulfill({ json: { data: { rules: [] } } }),
+    await page.route('**/api/v1/reversible-redaction/rules', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            prefilter: 'test',
+            filter: '',
+            rules: [
+              {
+                id: 'github-pat',
+                name: 'GitHub PAT',
+                description: 'Matches GitHub personal access tokens',
+                enabled: true,
+                target: 'body',
+                regex: 'ghp_[A-Za-z0-9]{36}',
+                path: null,
+                secret_group: 0,
+                keywords: ['ghp_'],
+                filter: '',
+                components: [],
+                skip_report: false,
+                specificity: 100,
+                confidence: 'high',
+              },
+            ],
+          },
+        },
+      }),
     )
-    await page.route('**/api/v1/credential-protection/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/reversible-redaction/custom-rules', (route) => route.fulfill({ json: { data: [] } }))
     await page.route('**/api/v1/reversible-redaction/discoveries**', (route) => {
       discoveryRequests += 1
       return route.fulfill({ json: { data: { items: [], next_cursor: null } } })
@@ -151,7 +189,13 @@ test.describe('multi-tab state persistence', () => {
                 model: 'race-rejected-model',
                 model_display_name: null,
                 services: [],
-                error: { source: 'platform', code: 'model_not_found', message: 'Not found', status_code: 404 },
+                error: {
+                  source: 'platform',
+                  code: 'model_not_found',
+                  message: 'Not found',
+                  status_code: 404,
+                  upstream_code: null,
+                },
                 interaction_id: null,
                 root_id: null,
                 run_id: null,
@@ -205,7 +249,7 @@ test.describe('multi-tab state persistence', () => {
     await page.route('**/api/v1/providers', (route) =>
       route.fulfill({
         json: {
-          data: [
+          data: routePage([
             {
               id: 'provider-alpha',
               name: 'Alpha Provider',
@@ -218,12 +262,12 @@ test.describe('multi-tab state persistence', () => {
               created_at: '2026-01-01T00:00:00Z',
               updated_at: '2026-01-01T00:00:00Z',
             },
-          ],
+          ]),
         },
       }),
     )
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
-    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
+    await page.route('**/api/v1/api-keys', (route) => route.fulfill({ json: { data: { items: [], total: 0 } } }))
     await page.route('**/api/v1/observations/interactions**', (route) => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/observations/interactions')) {
@@ -286,6 +330,7 @@ test.describe('multi-tab state persistence', () => {
         await route.fulfill({
           json: {
             data: {
+              ...emptyStats.overview,
               total_requests: 5,
               terminal_request_count: 5,
               failed_request_count: 0,
@@ -311,6 +356,7 @@ test.describe('multi-tab state persistence', () => {
           json: {
             data: [
               {
+                ...emptyStats.provider,
                 provider_id: 'p-a',
                 provider: 'Alpha',
                 deleted: false,
@@ -321,6 +367,7 @@ test.describe('multi-tab state persistence', () => {
                 allocated_cost: { amount: '0.01', known_count: 2, unknown_count: 0 },
               },
               {
+                ...emptyStats.provider,
                 provider_id: 'p-b',
                 provider: 'Beta',
                 deleted: false,

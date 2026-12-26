@@ -3,7 +3,6 @@ import { createQuery } from '@tanstack/svelte-query'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 
 import { admin } from '#lib/admin-client.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import StatusIndicator from '#lib/components/status-indicator.svelte'
 import * as Item from '#lib/components/ui/item/index.js'
@@ -157,7 +156,7 @@ const diskServiceText = $derived(formatRateBps(diskTotalBps(current, 'service'),
   {#if liveQuery.error && !snapshot}
     <RequestFailure
       title={m.common_unavailable()}
-      message={localizeBackendErrorMessage(liveQuery.error)}
+      message={m.observation_request_failed()}
       retry={() => void liveQuery.refetch()}
       retrying={liveQuery.isFetching} />
   {:else if liveQuery.isPending && snapshot === undefined}

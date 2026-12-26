@@ -237,11 +237,12 @@ async fn read_tool_responses_schema_accepts_path_and_body() {
 }
 
 async fn test_app() -> TestApp {
+    test_app_with_config(Default::default()).await
+}
+
+async fn test_app_with_config(mut config: crate::config::GatewayConfig) -> TestApp {
     let data_dir = tempfile::tempdir().expect("temp data dir");
-    let config = crate::config::GatewayConfig {
-        data_dir: data_dir.path().to_path_buf(),
-        ..Default::default()
-    };
+    config.data_dir = data_dir.path().to_path_buf();
     let builder = crate::Gateway::builder(config).public_tool(Arc::new(EchoTool));
     let gateway = builder.build().await.expect("gateway");
     let key = gateway
@@ -1456,6 +1457,7 @@ async fn agent_call_public_tool_project_override_on_when_global_default_off() {
         is_enabled: true,
         created_at: String::new(),
         supported_thinking_levels: Vec::new(),
+        max_output_tokens: None,
         context_window: None,
         supports_image_input: true,
         supports_remote_compaction: false,

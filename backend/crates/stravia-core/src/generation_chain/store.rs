@@ -51,11 +51,21 @@ impl DiscoveryWorkspace {
         &self,
         request: &Arc<AiRequest>,
     ) -> Option<DiscoveryHashCache> {
-        let ptr = Arc::as_ptr(request) as usize;
         self.last_hash_cache
             .as_ref()
-            .filter(|cache| cache.request_ptr == ptr)
+            .filter(|cache| cache.matches_request(request))
             .cloned()
+    }
+
+    /// 释放指向指定临时快照的哈希缓存强引用，避免后续 `Arc::unwrap_or_clone` 退化为深拷贝。
+    pub(super) fn clear_hash_cache_for(&mut self, request: &Arc<AiRequest>) {
+        if self
+            .last_hash_cache
+            .as_ref()
+            .is_some_and(|cache| cache.matches_request(request))
+        {
+            self.last_hash_cache = None;
+        }
     }
 
     pub(super) fn into_request(self) -> Option<GenerationDiscoveryWorkspace> {
@@ -516,7 +526,7 @@ impl MaterializedGeneration {
 /// 流式规范单元前缀比对器：沿祖先链 root→head 边折叠客户端历史边与 `request.items` 逐项比对，
 /// 零 SHA-256、零整段复检；1-to-1 同构项走借用零拷贝快路径，多单元拆分/零单元项回退到规范单元队列，
 /// 语义与 `history_item_refs_equal(client_items, &request[..count])` 严格等价。
-struct StreamingPrefixMatcher<'a> {
+pub(super) struct StreamingPrefixMatcher<'a> {
     request: &'a [AiItem],
     req_idx: usize,
     req_units: std::collections::VecDeque<serde_json::Value>,
@@ -524,7 +534,7 @@ struct StreamingPrefixMatcher<'a> {
 }
 
 impl<'a> StreamingPrefixMatcher<'a> {
-    fn new(request: &'a [AiItem]) -> Self {
+    pub(super) fn new(request: &'a [AiItem]) -> Self {
         Self {
             request,
             req_idx: 0,
@@ -539,7 +549,12 @@ impl<'a> StreamingPrefixMatcher<'a> {
         self.still_matching = true;
     }
 
-    fn push(&mut self, item: &AiItem) {
+    /// 已推入的历史在请求中的结束位置；出现差异或停在某一项中间时没有位置。
+    pub(super) fn boundary(&self) -> Option<usize> {
+        (self.still_matching && self.req_units.is_empty()).then_some(self.req_idx)
+    }
+
+    pub(super) fn push(&mut self, item: &AiItem) {
         if !self.still_matching {
             return;
         }
@@ -953,14 +968,27 @@ impl GenerationChainStore {
         if limit == 0 || min_len > limit {
             return Ok(None);
         }
-        let controls_hash =
-            stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
-                &client_request,
-            );
+        let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
+        let prefix_view = can_cache_for_admission.then(|| {
+            stravia_runtime_contract::protocol::ir::CanonicalPrefixView::for_request(
+                workspace
+                    .last_hash_cache
+                    .as_ref()
+                    .map(|cache| &cache.prefix_view),
+                &snapshot,
+            )
+        });
+        let controls_hash = prefix_view.as_ref().map_or_else(
+            || {
+                stravia_runtime_contract::protocol::ir::canonical::history_request_controls_hash(
+                    &client_request,
+                )
+            },
+            stravia_runtime_contract::protocol::ir::CanonicalPrefixView::history_controls_hash,
+        );
         let controls_fingerprint =
             stravia_runtime_contract::protocol::ir::canonical::hash_hex(&controls_hash);
         let session_fingerprint = generation_session_fingerprint(&client_request);
-        let can_cache_for_admission = matches!(client_request, Cow::Borrowed(_));
         let mut context_fingerprints = Vec::with_capacity(limit - min_len + 1);
         let mut prefix_units = Vec::with_capacity(limit);
         let mut admission_prefixes = if can_cache_for_admission {
@@ -976,11 +1004,10 @@ impl GenerationChainStore {
 
         // 若同一请求的严格前缀（例如刚跑完 begin() 的 0..N-1）已在 workspace 缓存，
         // 且本次只查询更长的窗口（如仅完整窗口 N），直接从 tail_hash 续算剩余项，避免整段重算 SHA-256。
-        let request_ptr = Arc::as_ptr(&snapshot) as usize;
         if can_cache_for_admission
             && let Some(cached) = workspace.last_hash_cache.as_ref()
-            && cached.request_ptr == request_ptr
-            && cached.controls_hash == controls_hash
+            && cached.matches_request(&snapshot)
+            && cached.controls_hash() == controls_hash
             && cached.hashed_items <= limit
             && cached.hashed_items > 0
             && min_len > cached.hashed_items
@@ -1016,10 +1043,9 @@ impl GenerationChainStore {
                 context_fingerprints.push((hex, units));
             }
         }
-        if admission_units_ok {
+        if admission_units_ok && let Some(prefix_view) = prefix_view {
             workspace.last_hash_cache = Some(DiscoveryHashCache {
-                request_ptr,
-                controls_hash,
+                prefix_view,
                 hashed_items: limit,
                 tail_hash: context,
                 tail_units: semantic_units,

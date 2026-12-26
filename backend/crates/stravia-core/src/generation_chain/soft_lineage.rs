@@ -260,6 +260,7 @@ mod tests {
                 id: id.into(),
                 name: name.into(),
                 arguments: "{\"path\":\"Cargo.toml\"}".into(),
+                format: Default::default(),
             }]),
             tool_call_id: None,
             meta: None,

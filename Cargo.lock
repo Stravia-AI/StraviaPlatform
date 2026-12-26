@@ -5243,6 +5243,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7265,6 +7271,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cfg-if",
+ "chrono",
  "crc",
  "crossbeam-queue",
  "either",
@@ -7290,6 +7297,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
  "webpki-roots",
 ]
 
@@ -7341,6 +7349,7 @@ dependencies = [
  "bitflags",
  "byteorder",
  "bytes",
+ "chrono",
  "crc",
  "digest 0.11.3",
  "dotenvy",
@@ -7357,6 +7366,7 @@ dependencies = [
  "sqlx-core",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7369,6 +7379,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags",
  "byteorder",
+ "chrono",
  "crc",
  "dotenvy",
  "etcetera",
@@ -7392,6 +7403,7 @@ dependencies = [
  "stringprep",
  "thiserror 2.0.21",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -7402,6 +7414,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi",
+ "chrono",
  "flume",
  "form_urlencoded",
  "futures-channel",
@@ -7417,6 +7430,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -7462,7 +7476,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "stravia-admin"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7525,6 +7539,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-api-contract"
+version = "0.8.5"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "stravia-cli"
 version = "0.8.4"
 dependencies = [
@@ -7532,6 +7556,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures",
+ "mime",
  "rand 0.10.5",
  "reqwest",
  "rustix",
@@ -7539,15 +7564,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sse-stream 0.3.0",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "stravia-core"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "TinyUFO",
  "ahash",
@@ -7660,7 +7688,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-credential-protection"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -7682,8 +7710,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-db"
+version = "0.8.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "stravia-runtime-contract",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "stravia-desktop"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7738,7 +7785,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-devtools"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -7774,7 +7821,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-media"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7798,7 +7845,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-observation"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7845,7 +7892,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-protocol-codec"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7863,7 +7910,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-protocol-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -7872,11 +7919,12 @@ dependencies = [
 
 [[package]]
 name = "stravia-runtime-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "chrono",
  "futures",
  "parking_lot 0.13.0",
  "rand 0.10.5",
@@ -7892,7 +7940,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-server"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7903,7 +7951,10 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "flate2",
  "futures",
+ "jsonschema",
+ "matchit",
  "mimalloc",
  "objc2",
  "objc2-core-foundation",
@@ -7915,6 +7966,7 @@ dependencies = [
  "serde_json",
  "shellexpand",
  "stravia-admin",
+ "stravia-api-contract",
  "stravia-core",
  "stravia-credential-protection",
  "stravia-media",
@@ -7936,6 +7988,9 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.27.0",
  "url",
+ "utoipa",
+ "utoipa-axum",
+ "utoipa-swagger-ui",
  "uuid",
  "winapi",
  "windows 0.61.3",
@@ -7947,7 +8002,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-sql"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "futures",
  "log 0.4.35",
@@ -7987,7 +8042,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-base"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "aws-credential-types",
@@ -8012,7 +8067,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-capability-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8044,13 +8099,16 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-codex"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "jsonwebtoken",
  "parking_lot 0.13.0",
+ "rand 0.10.5",
  "reqwest",
+ "rsa",
  "semver",
  "serde",
  "serde_json",
@@ -8064,6 +8122,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -8087,7 +8146,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-common"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "stravia-protocol-contract",
@@ -8167,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-lifecycle-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8177,7 +8236,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-management-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "semver",
  "serde",
@@ -8187,7 +8246,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-manual-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "flate2",
  "serde_json",
@@ -8196,7 +8255,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-net-1-0-compat-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "wit-bindgen 0.64.0",
@@ -8224,7 +8283,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-platform"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8239,7 +8298,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-runtime"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "libc",
@@ -8268,7 +8327,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-sdk"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "base64 0.23.1",
  "semver",
@@ -8281,7 +8340,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-vendor-state-contract-fixture"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "serde_json",
  "stravia-vendor-sdk",
@@ -8289,7 +8348,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-access"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "bytes",
  "dom_smoothie",
@@ -8314,7 +8373,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-access-contract"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "serde",
@@ -8326,7 +8385,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-web-search"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8344,7 +8403,7 @@ dependencies = [
 
 [[package]]
 name = "stravia-worker"
-version = "0.8.4"
+version = "0.8.5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9799,6 +9858,65 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "utoipa"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8765fe27aeff71012a3f90fa474cf1df863a7d0dd81ed25de4e63fff2544994f"
+dependencies = [
+ "indexmap 2.14.2",
+ "serde",
+ "serde_json",
+ "utoipa-gen",
+]
+
+[[package]]
+name = "utoipa-axum"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "865319162dc3d0032e1e40ed11bd49d5b78e8ef576740589fd6823e2e9977423"
+dependencies = [
+ "axum",
+ "pastey",
+ "tower-layer",
+ "tower-service",
+ "utoipa",
+]
+
+[[package]]
+name = "utoipa-gen"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d935f1c83fdf8b88f09bbe050d0cea78ea4afee6d7b0317403228c1200b2c8ab"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "utoipa-swagger-ui"
+version = "10.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f1fd2f9615838885c6ff4115fde8a2b58825dc7b4617f78d29c167377a15c92"
+dependencies = [
+ "base64 0.23.1",
+ "flate2",
+ "mime_guess",
+ "regex",
+ "serde",
+ "serde_json",
+ "utoipa",
+ "utoipa-swagger-ui-vendored",
+ "zip",
+]
+
+[[package]]
+name = "utoipa-swagger-ui-vendored"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "552a64d6a0d251ae28bc021838800943cce60c9ec2e60ff331f54e79f696268f"
 
 [[package]]
 name = "uuid"

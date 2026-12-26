@@ -1,5 +1,10 @@
 <script lang="ts">
-import { untrack } from 'svelte'
+import { onMount, untrack } from 'svelte'
+import {
+  bindDiagnosticVisibility,
+  observationRequests,
+  platformErrorSelection,
+} from '#lib/observation-session-visibility.js'
 import * as m from '#lib/paraglide/messages.js'
 import { platformErrorDomainLabel } from '#lib/observation-labels.js'
 import type { ObservationInspectorLayout } from '#lib/observation-workspace.svelte.js'
@@ -13,8 +18,10 @@ import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatBytes, formatLogTime } from '#lib/format.js'
+import { extractPrefixDiagnosticsList } from '#lib/observation-prefix-diagnostics.js'
 import { navigateToBundle } from '#lib/observation-stream.js'
 import type { PlatformErrorPage, PlatformErrorSummary } from '#lib/types/observation.js'
+import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -55,23 +62,40 @@ let {
 
 let extraPage = $state.raw<(PlatformErrorPage & { scopeKey: string }) | null>(null)
 let loadingMore = $state(false)
-let selectedOpId = $state<string | null>(null)
+const select = platformErrorSelection()
+let selection = $state.raw<ReturnType<typeof select>>(null)
+const selectedOpId = $derived(selection?.id ?? null)
+let retrySession = $state.raw<(() => void) | undefined>()
 let downloading = $state(false)
+let visible = $state(false)
+let authEpoch = $state(0)
+const requests = observationRequests()
+onMount(() =>
+  bindDiagnosticVisibility(requests, (ready, epoch, retry) => {
+    retrySession = retry
+    authEpoch = epoch
+    visible = ready
+    if (!ready) {
+      extraPage = null
+      closeDetail()
+    }
+  }),
+)
 
 $effect(() => {
-  if (initialOpId) selectedOpId = initialOpId
+  if (initialOpId) selection = select(initialOpId)
 })
 
 function closeDetail(): void {
-  selectedOpId = null
+  selection = select(null)
 }
 
 // 实时模式下窗口每 1s 随页面时钟滑动，queryKey 按窗口模式与时长稳定，避免每秒重建查询闪现骨架屏；
 // 查询实际执行时再读取当前边界，且实时窗口不传上界 end_at。
 const listQueryKey = $derived(
   live
-    ? (['platform-errors', domainFilter, subjectFilter, 'live', durationMs ?? null] as const)
-    : (['platform-errors', domainFilter, subjectFilter, 'fixed', startAt ?? null, endAt ?? null] as const),
+    ? (['platform-errors', domainFilter, subjectFilter, 'live', durationMs ?? null, authEpoch] as const)
+    : (['platform-errors', domainFilter, subjectFilter, 'fixed', startAt ?? null, endAt ?? null, authEpoch] as const),
 )
 const listScopeKey = $derived(listQueryKey.join('\0'))
 let previousScope: string | undefined
@@ -88,16 +112,19 @@ const listQuery = createQuery(() => {
   const queryKey = listQueryKey
   return {
     queryKey,
-    enabled: active,
+    enabled: active && visible,
     staleTime: 0,
-    queryFn: async ({ queryKey: key }) => {
+    queryFn: async ({ queryKey: key, signal }) => {
       const [, domain, subject] = key
-      const page = await admin.observations.platformErrors({
-        domain: domain === 'all' ? undefined : domain,
-        subject_id: subject ?? undefined,
-        ...currentWindowBounds(),
-        limit: 100,
-      })
+      const page = await admin.observations.platformErrors(
+        {
+          domain: domain === 'all' ? undefined : domain,
+          subject_id: subject ?? undefined,
+          ...currentWindowBounds(),
+          limit: 100,
+        },
+        AbortSignal.any([signal, requests.signal]),
+      )
       if (extraPage?.scopeKey === key.join('\0')) {
         extraPage = null
       }
@@ -127,12 +154,18 @@ export const results = {
   get refreshing() {
     return listQuery.isFetching
   },
-  refresh: () => listQuery.refetch(),
+  async refresh() {
+    if (retrySession) {
+      retrySession()
+      return
+    }
+    if (visible) await listQuery.refetch()
+  },
 }
 
 // 实时窗口滑动使已展示条目滑出左边界时，静默重查一次以移除过期条目（保留当前列表，不闪骨架屏）。
 $effect(() => {
-  if (!active || !live || startAt === undefined) return
+  if (!visible || !active || !live || startAt === undefined) return
   const items = untrack(() => visibleItems)
   if (
     items.length > 0 &&
@@ -145,48 +178,56 @@ $effect(() => {
 })
 
 async function loadMore(): Promise<void> {
-  if (loadingMore || !nextCursor) return
+  if (!visible || loadingMore || !nextCursor) return
+  const signal = requests.signal
   const scopeKey = listScopeKey
   const cursor = nextCursor
   loadingMore = true
   try {
-    const page = await admin.observations.platformErrors({
-      domain: domainFilter === 'all' ? undefined : domainFilter,
-      subject_id: subjectFilter ?? undefined,
-      ...currentWindowBounds(),
-      cursor,
-      limit: 100,
-    })
-    if (scopeKey !== listScopeKey) return
+    const page = await admin.observations.platformErrors(
+      {
+        domain: domainFilter === 'all' ? undefined : domainFilter,
+        subject_id: subjectFilter ?? undefined,
+        ...currentWindowBounds(),
+        cursor,
+        limit: 100,
+      },
+      signal,
+    )
+    if (signal.aborted || scopeKey !== listScopeKey) return
     extraPage = { ...page, scopeKey, items: currentExtra ? [...currentExtra.items, ...page.items] : page.items }
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    if (!signal.aborted) toast.error(localizeBackendErrorMessage(error))
   } finally {
     loadingMore = false
   }
 }
 
 const detailQuery = createQuery(() => ({
-  queryKey: ['platform-error-detail', selectedOpId],
-  queryFn: ({ queryKey }) => admin.observations.platformError(queryKey[1]!),
-  enabled: selectedOpId !== null,
+  queryKey: ['platform-error-detail', selectedOpId, authEpoch] as const,
+  queryFn: ({ queryKey, signal }) =>
+    admin.observations.platformError(queryKey[1]!, AbortSignal.any([signal, requests.signal])),
+  enabled: active && visible && selectedOpId !== null,
 }))
 
 async function downloadBundle(opId: string): Promise<void> {
-  if (downloading) return
+  const target = selection
+  if (!visible || downloading || target?.id !== opId) return
+  const signal = requests.signal
+  const current = () => !signal.aborted && target.current()
   downloading = true
   try {
-    const ticket = await admin.observations.issueBundleTicket('platform_op', opId)
-    await navigateToBundle(ticket)
+    const ticket = await admin.observations.issueBundleTicket('platform_op', opId, undefined, undefined, signal)
+    await navigateToBundle(ticket, current)
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    if (current()) toast.error(localizeBackendErrorMessage(error))
   } finally {
     downloading = false
   }
 }
 
 function selectRow(row: PlatformErrorSummary): void {
-  selectedOpId = row.id
+  if (selectedOpId !== row.id) selection = select(row.id)
 }
 
 const labels = $derived(getDataTableLabels())
@@ -256,7 +297,12 @@ const columns = helper.columns([
 {/snippet}
 
 <div class="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-  {#if listQuery.error}
+  {#if retrySession}
+    <RequestFailure
+      title={m.observation_platform_errors()}
+      message={m.frontend_error_authentication_required()}
+      retry={retrySession} />
+  {:else if listQuery.error}
     <RequestFailure
       title={m.observation_platform_errors()}
       message={localizeBackendErrorMessage(listQuery.error)}
@@ -432,6 +478,18 @@ const columns = helper.columns([
         {/if}
 
         {#if detail.checkpoints.length}
+          {@const prefixDiagnosticsList = extractPrefixDiagnosticsList(detail.checkpoints)}
+          {#if prefixDiagnosticsList.length}
+            <section class="space-y-2">
+              {#each prefixDiagnosticsList as diag, idx (`${detail.summary.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
+                <PrefixDiagnosticsPanel
+                  diagnostics={diag}
+                  attemptLabel={prefixDiagnosticsList.length > 1
+                    ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
+                    : undefined} />
+              {/each}
+            </section>
+          {/if}
           <section class="space-y-2">
             <h3 class="text-xs font-medium text-muted-foreground">{m.observation_platform_error_checkpoints()}</h3>
             <pre

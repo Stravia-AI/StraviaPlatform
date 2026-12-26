@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import http_bytes, http_request
 from tests.e2e.admin.test_observations import _create_peer_key, _create_route, _proxy
 
@@ -140,12 +141,7 @@ def echo_provider(
 
 
 def set_enabled(env: dict[str, Any], enabled: bool) -> None:
-    status, body = http_request(
-        "PUT",
-        f"{env['admin']}/api/v1/settings/reversible_redaction_enabled",
-        payload={"value": "true" if enabled else "false"},
-        headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/reversible_redaction_enabled", enabled, env["auth"])
     assert status == 200, body
 
 
@@ -304,7 +300,9 @@ def test_redaction_storage_failures_never_bypass_protection(
                     if line.startswith(b"data: {")
                 ]
                 failures = [event for event in events if "error" in event]
-                assert failures and failures[-1]["error"]["code"] == "stream_mid_error"
+                assert failures and failures[-1]["error"]["code"] == "redaction_storage_unavailable"
+                assert failures[-1]["error"]["type"] == "service_unavailable"
+                assert failures[-1]["error"]["retryable"] is False
                 assert "injected" not in json.dumps(failures)
                 assert SECRET not in json.dumps(failures)
                 assert [
@@ -313,8 +311,9 @@ def test_redaction_storage_failures_never_bypass_protection(
                 ] == ["failed"]
             else:
                 status, body = _proxy(env, key, model, [{"role": "user", "content": text}])
-                assert status == 502, body
-                assert body["error"]["code"] == "reversible_redaction_failed"
+                assert status == 503, body
+                assert body["error"]["code"] == "redaction_storage_unavailable"
+                assert body["error"]["retryable"] is False
                 assert "injected" not in json.dumps(body)
                 assert SECRET not in json.dumps(body)
             assert len(received) == (1 if failure.startswith("publish") else 0)
@@ -370,10 +369,7 @@ def test_redaction_storage_failures_never_bypass_protection(
 
 def save_retention_days(env: dict[str, Any], days: str) -> None:
     """保存保留天数会立即清扫一轮历史。"""
-    status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/log_retention_days", payload={"value": days},
-        headers=env["auth"],
-    )
+    status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(days), env["auth"])
     assert status == 200 and "error" not in body, body
 
 
@@ -529,7 +525,7 @@ def test_target_retries_and_failover_keep_provider_text_protected(admin_env: dic
         )
         assert status == 201, body
         status, body = http_request(
-            "PUT", f"{env['admin']}/api/v1/models/{model}",
+            "PATCH", f"{env['admin']}/api/v1/models/{model}",
             payload={"targets": [
                 {"backend_kind": "provider", "provider_id": first_provider, "model": "gpt-4o-mini", "priority": 1,
                  "target_retry_budget": 1, "target_cooldown_ms": 0},

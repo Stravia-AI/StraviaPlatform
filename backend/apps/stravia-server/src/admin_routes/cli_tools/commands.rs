@@ -147,5 +147,5 @@ pub(super) fn catalog(project: &str, tools: Vec<ResolvedTool>) -> Value {
             ));
         }
     }
-    json!({"version":1,"project_id":project,"commands":entries})
+    json!({"version":2,"project_id":project,"commands":entries})
 }

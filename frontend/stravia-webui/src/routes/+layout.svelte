@@ -110,6 +110,10 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1, staleTime: 10_000 } },
 })
 
+// 设置快照由用户显式重试，身份切换或视图卸载不能触发 Query 的第二次请求。
+for (const scope of ['setting', 'outbound-proxy-settings', 'outbound-proxy-system', 'artifact-settings'])
+  queryClient.setQueryDefaults([scope], { retry: false })
+
 ProviderAllowanceRead.provide(queryClient, { providers: admin.providers.list, ...admin.allowances })
 
 const updates = new ProductUpdateCoordinator(admin.updates, browser && isTauri ? createDesktopUpdateBridge() : null)
@@ -124,12 +128,13 @@ $effect(() => {
 $effect(() => {
   if (!updatesReady) return
 
+  const controller = new AbortController()
   let active = true
   let disconnect: (() => void) | undefined
 
   void (async () => {
     try {
-      await updates.load()
+      await updates.load(controller.signal)
       if (!active) return
 
       const stop = await updates.connectDesktopBridge()
@@ -148,6 +153,7 @@ $effect(() => {
 
   return () => {
     active = false
+    controller.abort()
     disconnect?.()
   }
 })
@@ -327,6 +333,9 @@ onMount(() => {
   </QueryClientProvider>
 {:else if isTauri && (!authReady || desktopStartup.status !== 'ready')}
   <DesktopStartup state={desktopSurfaceState} />
+  {#if desktopStartup.status === 'starting' && desktopStartup.stage === 'data_directory' && extensions.desktopFirstRunGate}
+    <extensions.desktopFirstRunGate />
+  {/if}
 {:else if !isTauri && (!authReady || serverStartup.status !== 'ready' || serverConnectionError)}
   <ServerStartup
     state={serverSurfaceState}

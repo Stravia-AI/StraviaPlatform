@@ -399,7 +399,7 @@ def _fallback_target(env, model, fallback_model):
             "priority": priority, "enabled": True,
             "target_retry_budget": 1, "target_cooldown_ms": 0,
         })
-    status, body = http_request("PUT", f"{env['admin']}/api/v1/models/{model}",
+    status, body = http_request("PATCH", f"{env['admin']}/api/v1/models/{model}",
                                payload={"targets": targets}, headers=env["auth"])
     assert status == 200, body
 
@@ -602,7 +602,7 @@ def test_registered_state_rejects_changed_target_configuration(admin_env, compac
     status, body = http_request("GET", f"{admin_env['admin']}/api/v1/models/{model}", headers=admin_env["auth"])
     assert status == 200, body
     provider = body["data"]["targets"][0]["provider_id"]
-    status, body = http_request("PUT", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"api_key": "replacement-local-account"}, headers=admin_env["auth"])
+    status, body = http_request("PATCH", f"{admin_env['admin']}/api/v1/providers/{provider}", payload={"api_key": "replacement-local-account"}, headers=admin_env["auth"])
     assert status == 200, body
     status, body = _request(admin_env, key, model, window + [{"role": "user", "content": "must not replay into another account"}])
     assert status == 400, body

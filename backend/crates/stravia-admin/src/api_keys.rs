@@ -35,6 +35,7 @@ pub struct CreateManagedApiKey {
 async fn authorize_key_write(
     principal: &AdminPrincipal,
     authorizer: &dyn AdminAuthorizer,
+    action: AdminAction,
     id: Option<&str>,
     project_id: &str,
     ownership: KeyOwnership,
@@ -55,9 +56,7 @@ async fn authorize_key_write(
         id,
         project_id: Some(project_id),
     };
-    authorizer
-        .authorize(principal, AdminAction::Write, &resource)
-        .await?;
+    authorizer.authorize(principal, action, &resource).await?;
     authorize_ownership(principal, authorizer, &resource, ownership).await
 }
 
@@ -73,6 +72,18 @@ async fn authorize_ownership(
             .await?;
     }
     Ok(())
+}
+
+pub use stravia_core::admin_seam::OperationCommitted;
+
+/// 也覆盖非 SQL 错误（例如存储记录解码失败），与找不到密钥区分。
+#[derive(Debug, thiserror::Error)]
+#[error("API key storage unavailable")]
+pub(crate) struct RevealReadFailed;
+
+enum KeyRevocation {
+    Disable,
+    Delete,
 }
 
 impl AdminService {
@@ -110,17 +121,20 @@ impl AdminService {
             )
             .await?;
         let limit = validate_rpm_limit(limit)?;
+        let expected = self.user_rpm_limit(principal).await?;
         // 与配置重载和其他写入串行，避免较早的解除操作清空新配置的窗口。
         let _write = stravia_core::rpm::CONFIG_WRITE.lock().await;
         self.api_keys_store()?
-            .set_user_rpm_limit(&principal.user_id, limit)
+            .set_user_rpm_limit(&principal.user_id, limit, expected)
             .await?;
         if limit.is_none() {
             self.gw
                 .principal_admission
                 .clear_user_window(&principal.user_id);
         }
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(())
     }
 
@@ -193,7 +207,15 @@ impl AdminService {
         let project_id = self
             .resolve_project_id_for_api_key(input.project_id.as_deref())
             .await?;
-        authorize_key_write(principal, authorizer, None, &project_id, ownership).await?;
+        authorize_key_write(
+            principal,
+            authorizer,
+            AdminAction::Write,
+            None,
+            &project_id,
+            ownership,
+        )
+        .await?;
         let owner = (ownership == KeyOwnership::Personal).then_some(principal.user_id.as_str());
         self.create_key_for(project_id, owner, input).await
     }
@@ -241,22 +263,90 @@ impl AdminService {
             )
             .await?;
         self.gw.principal_admission.set_limit(&result.id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(result)
     }
 
+    /// 仅向获授权的管理会话交付当前项目中的密钥。按同一快照检查归属与权限。
+    pub async fn reveal_api_key(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<String> {
+        Ok(self
+            .authorized_reveal(principal, authorizer, id, scope)
+            .await?
+            .token)
+    }
+
+    /// 审批预检只交付实际项目；消费后必须以此项目重新校验，不能跟随改绑。
+    pub async fn reveal_project(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<String> {
+        Ok(self
+            .authorized_reveal(principal, authorizer, id, scope)
+            .await?
+            .project_id)
+    }
+
+    async fn authorized_reveal(
+        &self,
+        principal: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+        id: &str,
+        scope: Option<&str>,
+    ) -> anyhow::Result<ApiKeyWithBindings> {
+        let key = self
+            .find_scoped_api_key(id, scope)
+            .await
+            .context(RevealReadFailed)?
+            .context("api key not found")?;
+        if principal.user_id.trim().is_empty()
+            || principal
+                .project_scopes
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&key.project_id))
+        {
+            return Err(
+                AuthorizationDenied::forbidden("forbidden", "Project access required").into(),
+            );
+        }
+        authorizer
+            .authorize(
+                principal,
+                AdminAction::ManageSecurity,
+                &AdminResourceRef {
+                    kind: "api_key",
+                    id: Some(id),
+                    project_id: Some(&key.project_id),
+                },
+            )
+            .await?;
+        Ok(key)
+    }
+
     /// Global edit; name collisions are checked against the destination project.
+    /// 禁用提交后即使资源清理失败也不恢复 Key，此时返回清理错误。
     pub async fn update_api_key(
         &self,
         id: &str,
         input: UpdateApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
-        let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        let save = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let current = self.get_api_key(id).await?;
-        self.persist_key_update(current, input).await
+        self.persist_key_update(save, current, input).await
     }
 
     /// 在同一写锁内校验来源和目标项目权限。项目工作台不能改绑，跨项目改绑自动撤销历史回看。
+    /// 禁用提交后即使资源清理失败也不恢复 Key，此时返回清理错误。
     pub async fn update_scoped_api_key(
         &self,
         principal: &AdminPrincipal,
@@ -265,7 +355,7 @@ impl AdminService {
         scope: Option<&str>,
         input: UpdateApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
-        let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        let save = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let current = self.scoped_api_key(id, scope).await?;
         if scope.is_some() {
             check_project_binding(&current.project_id, input.project_id.as_deref())?;
@@ -274,6 +364,7 @@ impl AdminService {
         authorize_key_write(
             principal,
             authorizer,
+            AdminAction::Write,
             Some(id),
             &current.project_id,
             ownership,
@@ -283,13 +374,22 @@ impl AdminService {
             && target != current.project_id
             && !target.is_empty()
         {
-            authorize_key_write(principal, authorizer, Some(id), target, ownership).await?;
+            authorize_key_write(
+                principal,
+                authorizer,
+                AdminAction::Write,
+                Some(id),
+                target,
+                ownership,
+            )
+            .await?;
         }
-        self.persist_key_update(current, input).await
+        self.persist_key_update(save, current, input).await
     }
 
     async fn persist_key_update(
         &self,
+        save: tokio::sync::MutexGuard<'static, ()>,
         current: ApiKeyWithBindings,
         input: UpdateApiKey,
     ) -> anyhow::Result<ApiKeyWithBindings> {
@@ -331,52 +431,64 @@ impl AdminService {
             &name,
         )
         .await?;
-        let result = self
-            .api_keys_store()?
-            .update(
-                id,
-                UpdateApiKey {
-                    key,
-                    name: Some(name),
-                    project_id,
-                    rpm_limit: Some(rpm_limit),
-                    is_enabled: Some(is_enabled),
-                    transparent_injection_enabled: Some(transparent_injection_enabled),
-                    history_recall_enabled: input.history_recall_enabled,
-                    expires_at,
-                    spend_limit: input.spend_limit,
-                    spend_reset_policy: input.spend_reset_policy,
-                },
-            )
-            .await?;
+        let revoke = input.is_enabled == Some(false);
+        let update = UpdateApiKey {
+            key,
+            name: Some(name),
+            project_id,
+            rpm_limit: Some(rpm_limit),
+            is_enabled: Some(is_enabled),
+            transparent_injection_enabled: Some(transparent_injection_enabled),
+            history_recall_enabled: input.history_recall_enabled,
+            expires_at,
+            spend_limit: input.spend_limit,
+            spend_reset_policy: input.spend_reset_policy,
+        };
+        if revoke {
+            let admin = self.clone();
+            return self
+                .commit_revocation(save, KeyRevocation::Disable, async move {
+                    let result = admin.api_keys_store()?.update(&current.id, update).await?;
+                    admin
+                        .gw
+                        .principal_admission
+                        .set_limit(&current.id, rpm_limit);
+                    Ok((current.id, result))
+                })
+                .await;
+        }
+        let result = self.api_keys_store()?.update(id, update).await?;
         self.gw.principal_admission.set_limit(id, rpm_limit);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
+        stravia_core::storage::bump_config_epoch(self.gw.storage.settings())
+            .await
+            .context(OperationCommitted)?;
         Ok(result)
     }
 
-    // 调用方持有 CONFIG_WRITE。控制台沿用原路由权限；CLI 的共享密钥额外要求项目安全管理权限。
+    // 调用方持有 CONFIG_WRITE。控制台和 CLI 操作共享密钥均额外要求项目安全管理权限。
     async fn check_key_target(
         &self,
         id: &str,
         scope: Option<&str>,
-        cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
+        actor: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
+        action: AdminAction,
     ) -> anyhow::Result<()> {
-        if scope.is_some() || cli.is_some() {
-            let current = self.scoped_api_key(id, scope).await?;
-            if let Some((principal, authorizer)) = cli {
-                let resource = AdminResourceRef {
-                    kind: "api_key",
-                    id: Some(id),
-                    project_id: Some(&current.project_id),
-                };
-                authorize_ownership(principal, authorizer, &resource, KeyOwnership::of(&current))
-                    .await?;
-            }
+        let current = self.scoped_api_key(id, scope).await?;
+        if let Some((principal, authorizer)) = actor {
+            authorize_key_write(
+                principal,
+                authorizer,
+                action,
+                Some(id),
+                &current.project_id,
+                KeyOwnership::of(&current),
+            )
+            .await?;
         }
         Ok(())
     }
 
-    /// 清零指定范围内的密钥消费。CLI 必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
+    /// 清零指定范围内的密钥消费。HTTP 入口必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
     pub async fn reset_scoped_api_key_spend(
         &self,
         id: &str,
@@ -384,29 +496,93 @@ impl AdminService {
         cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
     ) -> anyhow::Result<stravia_core::storage::traits::ApiKeySpend> {
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
-        self.check_key_target(id, scope, cli).await?;
+        self.check_key_target(id, scope, cli, AdminAction::Write)
+            .await?;
         self.reset_api_key_spend(id).await
     }
 
     /// Delete a key from the global management view.
+    /// 删除提交后即使资源清理失败也不恢复 Key，此时返回清理错误。
     pub async fn delete_api_key(&self, id: &str) -> anyhow::Result<()> {
         self.delete_scoped_api_key(id, None, None).await
     }
 
-    /// 删除指定范围内的密钥。CLI 必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
+    /// 删除指定范围内的密钥。HTTP 入口必须传入已认证主体与授权器；越界、拒绝或存储失败返回错误。
+    /// 删除提交后即使资源清理失败也不恢复 Key，此时返回清理错误。
     pub async fn delete_scoped_api_key(
         &self,
         id: &str,
         scope: Option<&str>,
         cli: Option<(&AdminPrincipal, &dyn AdminAuthorizer)>,
     ) -> anyhow::Result<()> {
-        let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
-        self.check_key_target(id, scope, cli).await?;
-        self.api_keys_store()?.delete(id).await?;
-        self.gw.principal_admission.remove_principal(id);
-        stravia_core::storage::bump_config_epoch(self.gw.storage.settings()).await?;
-        Ok(())
+        let save = stravia_core::rpm::CONFIG_WRITE.lock().await;
+        // 仅受信任的内部全局删除允许目标已不存在；HTTP 和 CLI 对缺失或越界统一返回 404。
+        if cli.is_none() && scope.is_none() {
+            if self.api_keys_store()?.get(id).await?.is_none() {
+                return Ok(());
+            }
+        } else {
+            self.check_key_target(id, scope, cli, AdminAction::Delete)
+                .await?;
+        }
+        let admin = self.clone();
+        let id = id.to_owned();
+        self.commit_revocation(save, KeyRevocation::Delete, async move {
+            admin.api_keys_store()?.delete(&id).await?;
+            admin.gw.principal_admission.remove_principal(&id);
+            Ok((id, ()))
+        })
+        .await
     }
+
+    // 从提交到取消、通知完成都由网关持有写锁，避免管理请求断开或并发重新启用截断撤销。
+    async fn commit_revocation<T: Send + 'static>(
+        &self,
+        save: tokio::sync::MutexGuard<'static, ()>,
+        kind: KeyRevocation,
+        write: impl Future<Output = anyhow::Result<(String, T)>> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let storage = std::sync::Arc::clone(&self.gw.storage);
+        let hook = self.gw.resource_lifecycle_hook();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.gw.lifecycle.spawn(async move {
+            let _save = save;
+            let outcome = async {
+                let (id, result) = write.await?;
+                stravia_core::tool_composition::cancel_principal(
+                    &stravia_runtime_contract::Principal::new(&id),
+                );
+                let cleanup = async {
+                    let Some(hook) = hook else { return Ok(()) };
+                    match kind {
+                        KeyRevocation::Disable => hook.key_disabled(&id).await,
+                        KeyRevocation::Delete => hook.key_deleted(&id).await,
+                    }
+                };
+                // 一个通知失败不得跳过另一个；两者都发生在授权投影失效之后。
+                let (resources, epoch) = tokio::join!(
+                    cleanup,
+                    stravia_core::storage::bump_config_epoch(storage.settings())
+                );
+                if let Err(error) = &epoch {
+                    tracing::warn!(%error, "config notification failed after key revocation");
+                }
+                resources
+                    .context("API key revoked but associated resource cleanup failed")
+                    .context(OperationCommitted)?;
+                epoch
+                    .context("API key revoked but config notification failed")
+                    .context(OperationCommitted)?;
+                Ok(result)
+            }
+            .await;
+            if let Err(Err(error)) = tx.send(outcome) {
+                tracing::warn!(%error, "key revocation failed after caller disconnected");
+            }
+        });
+        rx.await.context("key revocation interrupted")?
+    }
+
     async fn ensure_api_key_name_unique(
         &self,
         project_id: &str,
@@ -491,6 +667,9 @@ fn normalize_api_key_expiry(value: Option<String>) -> anyhow::Result<Option<Stri
         parsed.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     ))
 }
+
+#[cfg(test)]
+mod resource_lifecycle_tests;
 
 #[cfg(test)]
 mod expiry_tests {
@@ -644,6 +823,15 @@ mod expiry_tests {
             .await
             .expect("create custom API key");
         assert_eq!(created.token, "custom-client-key");
+        let preview = admin.api_key_json(&created).await.unwrap();
+        assert!(preview.get("key").is_none());
+        assert!(!preview.to_string().contains(&created.token));
+        assert_eq!(
+            preview
+                .get("key_preview")
+                .and_then(serde_json::Value::as_str),
+            Some("custom••••••••-key")
+        );
 
         let updated = admin
             .update_api_key(

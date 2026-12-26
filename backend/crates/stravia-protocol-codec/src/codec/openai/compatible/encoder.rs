@@ -117,6 +117,7 @@ impl OpenAIEncoder {
                 obj.insert("reasoning_effort".into(), Value::String(value));
             }
             None => {
+                // 仅为未做目标解析的直接协议转换保留历史兜底；已解析的 max 必须按上面的 Effort 原样发送。
                 if let Some(level) = req.reasoning.level {
                     let effort = match level {
                         stravia_runtime_contract::thinking::ThinkingLevel::Off => "none",
@@ -430,11 +431,11 @@ fn normalize_messages_for_openai(
             out.push(AiItem {
                 role: Role::Assistant,
                 content: MessageContent::Text(String::new().into()),
-                tool_calls: Some(vec![ToolCall {
-                    id: final_id.clone(),
-                    name: fallback_tool_name.clone(),
-                    arguments: "{}".to_string(),
-                }]),
+                tool_calls: Some(vec![ToolCall::json(
+                    final_id.clone(),
+                    fallback_tool_name.clone(),
+                    "{}",
+                )]),
                 tool_call_id: None,
                 meta: None,
             });
@@ -753,7 +754,14 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
             //     OpenAI cross-protocol conversion (the Anthropic decoder
             //     carries `tool_use` in BOTH `content` and `tool_calls`).
             let strip_for_assistant = msg.role == Role::Assistant;
+            let mut assistant_refusals = Vec::new();
             let mut visible = blocks.into_iter().filter(|b| {
+                if strip_for_assistant && let ContentBlock::Refusal { refusal } = b {
+                    if !refusal.is_empty() {
+                        assistant_refusals.push(refusal.clone());
+                    }
+                    return false;
+                }
                 !(strip_for_assistant
                     && matches!(
                         b,
@@ -781,6 +789,9 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
                 }
                 (None, _) => {}
             }
+            if !assistant_refusals.is_empty() {
+                map.insert("refusal".into(), Value::String(assistant_refusals.join("")));
+            }
             // An assistant turn that carries only tool calls / thinking has no
             // textual content — leave `content` unset (OpenAI accepts its
             // absence when `tool_calls` is present) rather than emitting `[]`,
@@ -792,6 +803,11 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
         let arr: Vec<Value> = tcs
             .into_iter()
             .map(|tc| {
+                let arguments = if tc.format.is_plain_text() {
+                    crate::codec::namespace_tools::wrap_custom_tool_input(&tc.arguments)
+                } else {
+                    tc.arguments
+                };
                 object([
                     ("id", Value::String(tc.id.into_string())),
                     ("type", Value::String("function".into())),
@@ -799,7 +815,7 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
                         "function",
                         object([
                             ("name", Value::String(tc.name)),
-                            ("arguments", Value::String(tc.arguments)),
+                            ("arguments", Value::String(arguments)),
                         ]),
                     ),
                 ])
@@ -811,11 +827,11 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
         map.insert("tool_call_id".into(), Value::String(tid.into_string()));
     }
 
-    // Internal canonical metadata participates in local semantics but must never
-    // become an upstream vendor field.
+    // Internal / protocol-private metadata (`__*`) participates in local semantics
+    // but must never become an upstream vendor field.
     if let Some(extra) = msg.meta.and_then(|meta| meta.into_object_extensions()) {
         for (key, value) in extra {
-            if !key.starts_with("__stravia_")
+            if !key.starts_with("__")
                 // `reasoning_signature` 是受保护载荷的来源侧载体，chat 协议无法
                 // 承载，静默丢弃而不是作为可读字段透传。
                 && key.as_str() != "reasoning_signature"
@@ -831,6 +847,7 @@ fn encode_message(msg: AiItem) -> Result<Option<Value>> {
     // unexpected block combinations.
     if msg.role == Role::Assistant
         && !map.contains_key("tool_calls")
+        && !map.contains_key("refusal")
         && map.get("content").is_none_or(Value::is_null)
     {
         map.insert("content".into(), Value::String(String::new()));
@@ -967,6 +984,10 @@ fn encode_content_block_for_openai(b: ContentBlock) -> Value {
         ContentBlock::RedactedThinking { .. } => {
             serde_json::json!({"type": "text", "text": ""})
         }
+        ContentBlock::Refusal { refusal } => object([
+            ("type", Value::String("text".into())),
+            ("text", Value::String(refusal)),
+        ]),
         ContentBlock::Unknown { raw } => raw,
         other => {
             // Other block types (Document, SearchResult, etc.) not supported

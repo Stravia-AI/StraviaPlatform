@@ -101,13 +101,17 @@ impl Api {
     }
 
     /// 对 OAuth 和管理成功响应使用同一解压后字节上限，不回显原始响应。
-    pub(super) async fn decode<T: serde::de::DeserializeOwned>(
+    pub(super) async fn decode<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+        Self::decode_bounded(response, 4 * 1024 * 1024).await
+    }
+    pub(super) async fn decode_bounded<T: serde::de::DeserializeOwned>(
         mut response: Response,
+        max: usize,
     ) -> Result<T> {
         let mut body = Vec::new();
         let invalid = || Error::Failed("Invalid response from the Stravia instance.");
         while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
-            if body.len() + chunk.len() > 4 * 1024 * 1024 {
+            if body.len() + chunk.len() > max {
                 return Err(invalid());
             }
             body.extend_from_slice(&chunk);
@@ -115,13 +119,13 @@ impl Api {
         serde_json::from_slice(&body).map_err(|_| invalid())
     }
 
-    /// 管理请求固定在登录源和 CLI 管理前缀内；资源 ID 永远只占一个路径段。
+    /// 管理请求固定在登录源和 API 前缀内；资源 ID 永远只占一个路径段。
     pub(super) fn admin_request<'a>(
         &self,
         method: reqwest::Method,
         path: &[&str],
         query: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Result<RequestBuilder> {
+    ) -> Result<(RequestBuilder, Url)> {
         if path.is_empty()
             || path.iter().any(|s| {
                 s.trim().is_empty() || matches!(*s, "." | "..") || s.chars().any(char::is_control)
@@ -129,14 +133,22 @@ impl Api {
         {
             return Err(Error::Usage("Expected a non-empty resource ID."));
         }
-        let mut url = self.endpoint("/api/v1/cli/admin");
+        let mut url = self.endpoint("/api/v1");
         url.path_segments_mut()
             .map_err(|_| Error::Failed("Invalid instance URL."))?
             .extend(path);
         for (key, value) in query {
             url.query_pairs_mut().append_pair(key, value);
         }
-        Ok(self.client.request(method, url))
+        Ok((self.client.request(method, url.clone()), url))
+    }
+
+    pub(super) async fn control(
+        &self,
+        request: RequestBuilder,
+        token: &str,
+    ) -> Result<serde_json::Value> {
+        Self::json(request.bearer_auth(token)).await
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -173,25 +185,34 @@ impl Api {
         Ok(url)
     }
 
-    /// 只向登录源发送 OAuth、已选项目和收窄能力。目录请求没有参数正文或本地路径。
+    pub(super) async fn management<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        project: Option<&str>,
+        global: bool,
+    ) -> Result<T> {
+        let mut url = self.endpoint("/api/v1/cli/v2/catalog");
+        if global {
+            url.query_pairs_mut().append_pair("global", "true");
+        } else if let Some(id) = project {
+            url.query_pairs_mut().append_pair("project_id", id);
+        }
+        Self::json(self.client.get(url).bearer_auth(token)).await
+    }
+
     pub(super) async fn commands<T: serde::de::DeserializeOwned>(
         &self,
         token: &str,
-        project: Option<(&str, &crate::tools::Preferences)>,
+        id: &str,
+        preferences: &crate::tools::Preferences,
     ) -> Result<T> {
-        let mut request = if let Some((id, preferences)) = project {
-            let url = self.tool_url(id, "commands", None, preferences)?;
-            let mut request = self.client.get(url);
-            for capability in preferences.disabled_capabilities() {
-                request = request.header("X-Stravia-Disabled-Capabilities", capability);
-            }
-            request
-        } else {
-            self.client
-                .get(self.endpoint("/api/v1/cli/commands"))
-                .header("X-Stravia-CLI-Features", "tool-scope")
-        };
-        request = request.bearer_auth(token);
+        let mut request = self
+            .client
+            .get(self.tool_url(id, "commands", None, preferences)?)
+            .bearer_auth(token);
+        for capability in preferences.disabled_capabilities() {
+            request = request.header("X-Stravia-Disabled-Capabilities", capability);
+        }
         Self::json(request).await
     }
 
@@ -264,7 +285,11 @@ impl Api {
     }
 
     /// 三种批准方式共用同一对凭据；响应不完整时保留原登录。
-    pub(super) async fn login(&self, login: &Login) -> Result<Credentials> {
+    pub(super) async fn login(
+        &self,
+        login: &Login,
+        ui: crate::login_ui::LoginUi,
+    ) -> Result<Credentials> {
         let state: AuthState =
             Self::json(self.client.get(self.endpoint("/api/v1/auth/state"))).await?;
         let desktop = matches!(state.mode, Mode::Desktop);
@@ -274,10 +299,10 @@ impl Api {
                     "Open Stravia Desktop and run `stravia login` without --device.",
                 ));
             }
-            self.device_token(login.timeout).await?
+            self.device_token(login.timeout, ui).await?
         } else {
             let exchange = login
-                .authorize(self.origin.clone(), desktop.then_some(self))
+                .authorize(self.origin.clone(), desktop.then_some(self), ui)
                 .await?;
             let response = Self::request(
                 self.client

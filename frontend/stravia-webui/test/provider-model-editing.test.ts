@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test'
-import { ProviderModelEditingController } from '../src/lib/provider-model-editing'
+import { ProviderModelEditingController, setModelLimit } from '../src/lib/provider-model-editing'
+import { buildProviderModelChanges, emptyPriceForm } from '../src/lib/components/price-form'
+import { buildProviderModelMetadataJson } from '../src/lib/components/provider-model-form'
 import type {
   ProviderModelEditingApi,
   ProviderModelEditingDeps,
@@ -83,6 +85,100 @@ function harness(overrides: Partial<ProviderModelEditingDeps> = {}, api: Partial
 }
 
 describe('provider model editing', () => {
+  test('limits are edited and pinned independently, including explicit unknown', () => {
+    const initial = { limit: { context: 200_000, output: 96_000 } }
+    const draft: { limit: { context: number; output: number | null } } = structuredClone(initial)
+    const cost = emptyPriceForm()
+    const changes = (key: string) => buildProviderModelChanges(initial, draft, cost, cost, new Set([key])).changes
+    setModelLimit(draft, 'output', '')
+    expect(draft.limit).toEqual({ context: 200_000, output: null })
+    expect(changes('limit.output')).toEqual({ 'limit.output': null })
+    setModelLimit(draft, 'output', '96000')
+    expect(changes('limit.output')).toEqual({ 'limit.output': 96_000 })
+    setModelLimit(draft, 'context', '160000')
+    expect(draft.limit).toEqual({ context: 160_000, output: 96_000 })
+    expect(changes('limit.context')).toEqual({ 'limit.context': 160_000 })
+    for (const output of [0, -1, 1.5]) {
+      draft.limit.output = output
+      expect(buildProviderModelChanges(initial, draft, cost, cost, new Set()).errors).toHaveLength(1)
+      expect(buildProviderModelMetadataJson('model', draft, cost).json).toBeNull()
+    }
+  })
+
+  test('restore requests only the output field', async () => {
+    const { controller, writes } = harness()
+    await controller.select('provider', 'A')
+    controller.restore(['limit.output'])
+    expect(writes).toEqual([['provider', 'A', ['limit.output'], 1]])
+  })
+  for (const failure of [
+    new TypeError('offline'),
+    Object.assign(new Error('timeout'), { status: 408 }),
+    Object.assign(new Error('unavailable'), { status: 503 }),
+    Object.assign(new Error('unknown'), { commit_state: 'unknown' }),
+  ]) {
+    test(`uncertain model write requires readback: ${JSON.stringify(failure)}`, async () => {
+      let attempts = 0
+      const { controller } = harness(
+        {
+          refresh: () => {
+            return Promise.reject(new Error('offline'))
+          },
+        },
+        {
+          updateModelSelection: () => {
+            attempts++
+            return Promise.reject(failure)
+          },
+        },
+      )
+      await controller.select('provider', 'A')
+      await controller.changeSelection('force_disabled')
+      await controller.changeSelection('force_disabled')
+      expect(attempts).toBe(1)
+      expect(controller.snapshot.refreshError).toBeDefined()
+    })
+  }
+  test('a late save still handles refresh rejection after disposal', async () => {
+    const saving = Promise.withResolvers<ProviderModelDetail>()
+    const { controller } = harness(
+      { refresh: () => Promise.reject(new Error('offline')) },
+      { updateModelSelection: () => saving.promise },
+    )
+    await controller.select('provider', 'A')
+    const finished = controller.changeSelection('force_disabled')
+    controller.dispose()
+    saving.resolve(detail('A', 2))
+    await finished
+    expect(controller.snapshot.detail).toBeUndefined()
+  })
+  test('committed policy change retries only reads and advances the same editor revision', async () => {
+    let writes = 0
+    let reads = 0
+    const { controller } = harness(
+      {},
+      {
+        model: () => {
+          if (++reads === 2) return Promise.reject(new Error('read unavailable'))
+          return Promise.resolve(detail('A', reads))
+        },
+        updateModelSelection: () => {
+          writes++
+          return Promise.reject(Object.assign(new Error('committed'), { commit_state: 'committed' }))
+        },
+      },
+    )
+    await controller.select('provider', 'A')
+    controller.markDirty(true)
+    await controller.changeSelection('force_disabled')
+    expect(controller.snapshot.refreshError).toBeDefined()
+    await controller.changeSelection('force_disabled')
+    await controller.refresh()
+    expect(writes).toBe(1)
+    expect(controller.snapshot.detail?.revision).toBe(3)
+    expect(controller.snapshot.specificationDirty).toBe(true)
+  })
+
   test('late A success cannot replace B or finish its loading', async () => {
     const a = Promise.withResolvers<ProviderModelDetail>()
     const b = Promise.withResolvers<ProviderModelDetail>()
@@ -267,7 +363,7 @@ describe('provider model editing', () => {
   })
 
   test('write failure retains confirmed detail and dirty state', async () => {
-    const failure = new Error('conflict')
+    const failure = Object.assign(new Error('conflict'), { status: 409 })
     const { controller, errors, refreshes } = harness({}, { updateModel: () => Promise.reject(failure) })
     await controller.select('provider', 'A')
     const confirmed = controller.snapshot.detail
@@ -328,6 +424,74 @@ describe('provider model editing', () => {
     expect(refreshCount).toBe(2)
     expect(controller.snapshot.refreshError).toBeUndefined()
   })
+
+  test('an unknown creation confirmed absent preserves the draft and allows explicit submission', async () => {
+    let writes = 0
+    let reads = 0
+    const missing = Object.assign(new Error('missing'), { status: 404, code: 'PROVIDER_MODEL_NOT_FOUND' })
+    const { controller } = harness(
+      {},
+      {
+        createManualModel: () =>
+          ++writes === 1 ? Promise.reject(new TypeError('offline')) : Promise.resolve(detail('template')),
+        model: () => Promise.reject(++reads === 1 ? new Error('read failed') : missing),
+      },
+    )
+    await controller.prepareManual('provider', 'vendor/template', [])
+    controller.markDirty(true)
+    const draft = controller.snapshot.detail
+    const submission = { kind: 'create' as const, metadataJson: '{"name":"My draft"}' }
+    await controller.save(submission)
+    expect(controller.snapshot.refreshError).toBeDefined()
+    await controller.refresh()
+    expect(controller.snapshot.refreshError).toBeUndefined()
+    expect(controller.snapshot.writeError).toBeDefined()
+    expect(controller.snapshot.detail).toBe(draft)
+    expect(controller.snapshot.dirty).toBe(true)
+    expect(controller.snapshot.draft).toBe(true)
+    expect(writes).toBe(1)
+    await controller.save(submission)
+    expect(writes).toBe(2)
+    expect(controller.snapshot.draft).toBe(false)
+    expect(controller.snapshot.writeError).toBeUndefined()
+  })
+
+  for (const scenario of ['existing', 'committed', 'other-404', 'wrong-status']) {
+    test(`readback must not allow replay: ${scenario}`, async () => {
+      let writes = 0
+      let reads = 0
+      const write = () => {
+        writes++
+        return Promise.reject(
+          Object.assign(new Error('write failed'), {
+            commit_state: scenario === 'committed' ? 'committed' : 'unknown',
+          }),
+        )
+      }
+      const missing = Object.assign(new Error('missing'), {
+        status: scenario === 'wrong-status' ? 500 : 404,
+        code: scenario === 'other-404' ? 'HTTP_404' : 'PROVIDER_MODEL_NOT_FOUND',
+      })
+      const { controller } = harness(
+        {},
+        {
+          createManualModel: write,
+          updateModel: write,
+          model: () => (scenario === 'existing' && ++reads === 1 ? Promise.resolve(detail()) : Promise.reject(missing)),
+        },
+      )
+      if (scenario === 'existing') await controller.select('provider', 'A')
+      else await controller.prepareManual('provider', 'vendor/template', [])
+      const submit = () =>
+        scenario === 'existing'
+          ? controller.save({ kind: 'update', changes: { name: 'Edit' } })
+          : controller.save({ kind: 'create', metadataJson: '{}' })
+      await submit()
+      expect(controller.snapshot.refreshError).toBe(missing)
+      await submit()
+      expect(writes).toBe(1)
+    })
+  }
 
   test('manual prepare carries template and captured provider into creation and closes draft drawer', async () => {
     const { controller, writes, navigations } = harness()

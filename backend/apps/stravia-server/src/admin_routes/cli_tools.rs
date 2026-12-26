@@ -4,7 +4,7 @@ use crate::http_auth::bearer_token;
 use axum::{
     Json, Router,
     extract::{FromRequest, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -47,7 +47,12 @@ pub(super) fn router(auth: CliAuth, gateway: Gateway) -> Router {
         .route("/cli/projects/{project}/tools", get(list))
         .route(
             "/cli/projects/{project}/tools/{name}",
-            get(describe).post(call),
+            get(describe).post(call).layer(axum::middleware::from_fn(
+                |request: Request, next: axum::middleware::Next| {
+                    use stravia_core::instance_window::{HttpSurface, deliver_http};
+                    deliver_http(HttpSurface::Cli, next.run(request))
+                },
+            )),
         )
         .with_state(Tools { auth, gateway })
 }
@@ -107,18 +112,7 @@ impl Tools {
 }
 
 fn tool_error(error: ToolError) -> Response {
-    let status = match error.code {
-        "unauthorized" => StatusCode::UNAUTHORIZED,
-        "authorization_failed" | "tool_unavailable" => StatusCode::FORBIDDEN,
-        "tool_not_found" => StatusCode::NOT_FOUND,
-        "invalid_input" => StatusCode::BAD_REQUEST,
-        "user_spend_limit" | "project_spend_limit" | "user_rpm_limit" | "project_rpm_limit" => {
-            StatusCode::TOO_MANY_REQUESTS
-        }
-        "timeout" => StatusCode::GATEWAY_TIMEOUT,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    (status, success(json!({"error":error.code}))).into_response()
+    (error.cli_status(), success(json!({"error":error.code}))).into_response()
 }
 
 fn metadata(tool: ResolvedTool) -> Value {

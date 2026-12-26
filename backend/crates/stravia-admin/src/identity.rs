@@ -89,11 +89,20 @@ impl AdminPrincipal {
         self.roles.iter().any(|candidate| candidate == role)
     }
 
+    /// 只有未限定项目范围的管理员能管理整个实例；空的范围列表也不授权。
+    pub fn is_instance_admin(&self) -> bool {
+        self.has_role(ROLE_ADMIN) && self.project_scopes.is_none()
+    }
+
     pub fn to_session(&self) -> AdminSession {
-        let role = if self.has_role(ROLE_ADMIN) {
+        let role = if self.is_instance_admin() {
             ROLE_ADMIN.to_string()
         } else {
-            self.roles.first().cloned().unwrap_or_default()
+            self.roles
+                .iter()
+                .find(|role| *role != ROLE_ADMIN)
+                .cloned()
+                .unwrap_or_default()
         };
         AdminSession {
             session_id: self.session_id.clone(),
@@ -925,6 +934,11 @@ mod tests {
         assert_eq!(principal.username.as_deref(), Some("rootadmin"));
         assert!(principal.has_role(ROLE_ADMIN));
         assert!(principal.to_session().may_reveal_credentials());
+        assert!(principal.is_instance_admin());
+        let mut scoped = principal.clone();
+        scoped.project_scopes = Some(Vec::new());
+        assert!(!scoped.is_instance_admin());
+        assert!(!scoped.to_session().may_reveal_credentials());
 
         let authorizer = SingleAdminAuthorizer;
         let resource = AdminResourceRef::new("settings", Some("proxy"));
@@ -943,6 +957,7 @@ mod tests {
             project_scopes: Some(vec!["proj-a".to_string()]),
         };
         assert!(!non_admin.to_session().may_reveal_credentials());
+        assert!(!non_admin.is_instance_admin());
         assert!(
             authorizer
                 .authorize(&non_admin, AdminAction::Read, &resource)

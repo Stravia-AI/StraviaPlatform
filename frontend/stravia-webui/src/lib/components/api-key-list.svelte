@@ -1,4 +1,5 @@
 <script lang="ts">
+import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import { spendRefresh } from '#lib/spend.js'
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
@@ -94,6 +95,13 @@ const apiKeysQuery = createQuery(() => {
     staleTime: 0,
   }
 })
+const stale = $derived(
+  projectSnapshotStale(
+    queryClient,
+    scopeId === undefined ? ['api-keys'] : ['api-keys', { projectId: scopeId }],
+    apiKeysQuery,
+  ),
+)
 const apiKeys = $derived(apiKeysQuery.data ?? [])
 const activityQuery = createQuery(() => {
   const id = scopeId
@@ -110,7 +118,7 @@ const symbol = $derived(currencyQuery.isSuccess ? displayCurrency(currencyQuery.
 let editorOpen = $state(false)
 let editorApiKey = $state<ApiKey>()
 let openedRows: ApiKey[] | undefined
-// Keep the detail's secret and draft independent of refreshed (possibly masked) rows.
+// 刷新列表时保留当前编辑草稿。
 const refreshedKey = $derived(
   editorOpen && editorApiKey && apiKeysQuery.data !== openedRows
     ? apiKeys.find((item) => item.id === editorApiKey?.id)
@@ -231,10 +239,6 @@ function getApiKeyRowId(apiKey: ApiKey): string {
   return apiKey.id
 }
 
-function maskedKey(key: string): string {
-  return !key || key.length <= 14 ? '' : `${key.slice(0, 6)}••••••••${key.slice(-4)}`
-}
-
 function expirationLabel(expiresAt: string | null | undefined): string {
   if (!expiresAt) return m.api_keys_never()
   return Number.isNaN(new Date(expiresAt).valueOf()) ? m.api_keys_invalid_date() : formatLogTime(expiresAt)
@@ -284,34 +288,44 @@ function askDelete(apiKey: ApiKey): void {
 }
 
 async function toggleKey(apiKey: ApiKey): Promise<void> {
-  if (actingKeyIds.has(apiKey.id)) return
+  if (stale || actingKeyIds.has(apiKey.id)) return
   actingKeyIds.add(apiKey.id)
   try {
     await admin.apiKeys.update(apiKey.id, { is_enabled: !apiKey.is_enabled }, projectId)
-    await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
+    if ((await refreshSnapshots(queryClient, [['api-keys']])) === 'stale' && !disposed)
+      toast.warning(m.operation_refresh_failed())
   } catch (error) {
-    if (!disposed) toast.error(localizeBackendErrorMessage(error))
+    if (isCommitted(error)) {
+      const result = await refreshSnapshots(queryClient, [['api-keys']])
+      if (!disposed) toast.warning(result === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    } else if (!disposed) toast.error(localizeBackendErrorMessage(error))
   } finally {
     actingKeyIds.delete(apiKey.id)
   }
 }
 
 async function deleteKey(): Promise<void> {
-  if (!deleteTarget || actingKeyIds.has(deleteTarget.id)) return
+  if (stale || !deleteTarget || actingKeyIds.has(deleteTarget.id)) return
   const id = deleteTarget.id
   actingKeyIds.add(id)
   try {
-    await admin.apiKeys.delete(id, projectId)
-    await queryClient.invalidateQueries({ queryKey: ['api-keys'] })
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['projects'] }),
-      queryClient.invalidateQueries({ queryKey: ['project'] }),
-    ])
+    let committed = false
+    try {
+      await admin.apiKeys.delete(id, projectId)
+    } catch (error) {
+      if (!isCommitted(error)) {
+        if (!disposed) toast.error(localizeBackendErrorMessage(error))
+        return
+      }
+      committed = true
+    }
     deleteOpen = false
     deleteTarget = undefined
-    if (!disposed) toast.success(m.api_keys_api_key_deleted())
-  } catch (error) {
-    if (!disposed) toast.error(localizeBackendErrorMessage(error))
+    const result = await refreshSnapshots(queryClient, [['api-keys'], ['projects'], ['project']])
+    if (disposed) return
+    if (result === 'stale') toast.warning(m.operation_refresh_failed())
+    else if (committed) toast.warning(m.operation_committed())
+    else toast.success(m.api_keys_api_key_deleted())
   } finally {
     actingKeyIds.delete(id)
   }
@@ -344,26 +358,28 @@ async function deleteKey(): Promise<void> {
 {/snippet}
 
 {#snippet keyActions(apiKey: ApiKey)}
-  {#if apiKey.key}
+  {#if apiKey.id}
     <Button
       size="icon-sm"
       variant="ghost"
       aria-label={m.api_keys_copy({ name: apiKey.name || apiKey.id })}
       onclick={async (event: MouseEvent & { currentTarget: HTMLElement }) => {
         const trigger = event.currentTarget
-        let detail = apiKey
+        const secret = admin.apiKeys.reveal(apiKey.id, projectId).then((value) => {
+          if (disposed || !value) throw new Error('Key unavailable')
+          return value
+        })
         try {
-          if (projectId) detail = await admin.apiKeys.get(projectId, apiKey.id)
-        } catch (error) {
-          return recoverKeyDetail(error)
-        }
-        if (disposed) return
-        if (!detail.key) return toast.error(m.api_key_editor_not_copy_api_key())
-        try {
-          await copyText(detail.key, trigger)
-          toast.success(m.api_key_editor_api_key_copied())
+          await copyText(secret, trigger)
+          if (!disposed) toast.success(m.api_key_editor_api_key_copied())
         } catch {
-          toast.error(m.api_key_editor_not_copy_api_key())
+          // WebKit 的 write 可能先于 reveal 失败，分别处理权限与剪贴板错误。
+          try {
+            await secret
+          } catch (error) {
+            return recoverKeyDetail(error)
+          }
+          if (!disposed) toast.error(m.api_key_editor_not_copy_api_key())
         }
       }}>
       <CopyIcon />
@@ -383,7 +399,7 @@ async function deleteKey(): Promise<void> {
     </DropdownMenu.Trigger>
     <DropdownMenu.Content class="w-48" align="end">
       <DropdownMenu.Group>
-        <DropdownMenu.Item onSelect={() => void toggleKey(apiKey)} disabled={actingKeyIds.has(apiKey.id)}>
+        <DropdownMenu.Item onSelect={() => void toggleKey(apiKey)} disabled={stale || actingKeyIds.has(apiKey.id)}>
           {apiKey.is_enabled ? m.api_keys_disable_api_key() : m.api_keys_enable_api_key()}
         </DropdownMenu.Item>
       </DropdownMenu.Group>
@@ -391,7 +407,7 @@ async function deleteKey(): Promise<void> {
       <DropdownMenu.Group>
         <DropdownMenu.Item
           variant="destructive"
-          disabled={actingKeyIds.has(apiKey.id)}
+          disabled={stale || actingKeyIds.has(apiKey.id)}
           onSelect={() => askDelete(apiKey)}>
           {m.api_keys_delete_api_key()}
         </DropdownMenu.Item>
@@ -439,7 +455,7 @@ async function deleteKey(): Promise<void> {
 {/snippet}
 
 {#snippet identity(apiKey: ApiKey)}
-  {@const mask = maskedKey(apiKey.key)}
+  {@const mask = apiKey.key_preview}
   <button
     type="button"
     data-row-primary
@@ -508,6 +524,7 @@ async function deleteKey(): Promise<void> {
         retry={() => activityQuery.refetch()}
         retrying={activityQuery.isFetching} />
     {/if}
+    {#if stale}<p role="alert">{m.operation_snapshot_stale()}</p>{/if}
     {#if apiKeysQuery.error}
       <RequestFailure
         title={m.api_keys_api_keys_not_loaded()}
@@ -600,6 +617,7 @@ async function deleteKey(): Promise<void> {
 
 {#key editorSession}
   <ApiKeyEditor
+    {stale}
     {project}
     initialProjectId={filterProjectId}
     {focusHistoryRecall}
@@ -620,7 +638,7 @@ async function deleteKey(): Promise<void> {
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" onclick={() => void deleteKey()}>
+      <AlertDialog.Action disabled={stale} variant="destructive" onclick={() => void deleteKey()}>
         {m.api_keys_delete_api_key_label()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

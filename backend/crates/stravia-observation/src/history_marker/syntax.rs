@@ -210,10 +210,7 @@ pub fn render_history_marker_token(reference: &str) -> String {
 
 /// Provider ciphertext is opaque base64-like data and never begins with our private prefix,
 /// so the prefix alone separates Stravia-issued tokens (new or legacy) from real protected payloads.
-pub fn is_history_marker_token(encrypted_content: &str) -> bool {
-    encrypted_content.starts_with(STRAVIA_HISTORY_REF_MD_PREFIX)
-        || encrypted_content.starts_with(LEGACY_HISTORY_MARKER_PREFIX)
-}
+pub use stravia_runtime_contract::thinking_provenance::is_history_marker_token;
 
 pub fn render_badge_thinking_start(reference: &str, ordinal: usize) -> String {
     if ordinal == 0 {

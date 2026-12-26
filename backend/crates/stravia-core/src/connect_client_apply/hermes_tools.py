@@ -15,19 +15,11 @@ _IMAGE_EXT_RE = re.compile(r"\.(png|jpe?g|webp)$", re.IGNORECASE)
 
 
 def _fetch_image_models() -> list[dict[str, str]]:
-    raw_images = _catalog().get("imageModels", [])
-    if not isinstance(raw_images, list):
-        raise RuntimeError("Invalid Stravia image model catalog")
     models: list[dict[str, str]] = []
-    for item in raw_images:
-        if (
-            not isinstance(item, dict)
-            or not isinstance(item.get("id"), str)
-            or not item["id"].strip()
-            or not isinstance(item.get("name"), str)
-        ):
-            raise RuntimeError("Invalid Stravia image model")
-        models.append({"id": item["id"], "name": item["name"]})
+    for model_id, name, meta in _catalog("image_generation"):
+        capabilities = meta.get("capabilities")
+        if isinstance(capabilities, dict) and capabilities.get("image_generation_tool") is True:
+            models.append({"id": model_id, "name": name})
     return models
 
 

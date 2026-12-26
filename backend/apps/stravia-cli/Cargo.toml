@@ -1,6 +1,6 @@
 [package]
 name = "stravia-cli"
-version.workspace = true
+version = "0.8.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,16 +18,25 @@ axum = { workspace = true, features = ["http1", "tokio", "query"] }
 base64.workspace = true
 clap = { workspace = true, features = ["string"] }
 futures.workspace = true
+mime.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["form", "json", "stream"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sse-stream.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 url.workspace = true
 
+[build-dependencies]
+toml.workspace = true
+
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console", "Win32_System_LibraryLoader"] }

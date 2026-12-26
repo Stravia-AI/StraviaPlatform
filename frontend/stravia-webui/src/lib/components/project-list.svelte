@@ -19,6 +19,7 @@ import { toast } from 'svelte-sonner'
 import { adminPath } from '#lib/admin-workspace.js'
 import { selectedProjectPath } from '#lib/workspace-bookmarks.js'
 import { projectNavigation } from '#lib/project-navigation.js'
+import { projectSnapshotStale, recoverCommittedProject, refreshProject } from '#lib/project-commit.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import { admin, capabilitiesQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
 import type { ResourceConflictError } from '#lib/auth.js'
@@ -47,6 +48,7 @@ const projectsQuery = createQuery(() => ({
   staleTime: 0,
   ...spendRefresh,
 }))
+const stale = $derived(projectSnapshotStale(queryClient, ['projects'], projectsQuery))
 const projects = $derived.by(() => {
   const items = projectsQuery.data ?? []
   if (governance || !recent.length) return items
@@ -102,7 +104,7 @@ function openCreate(): void {
 
 async function submitCreate(): Promise<void> {
   createError = ''
-  if (creating) return
+  if (stale || creating) return
   if (!createName.trim()) {
     createError = m.projects_name_required()
     return
@@ -121,27 +123,37 @@ async function submitCreate(): Promise<void> {
       ...spendChanges(quota),
     })
     createOpen = false
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
+    if ((await refreshProject(queryClient, { action: 'create' })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_created())
     creating = false
     await goto(resolve(selectedProjectPath(created.id, page.url.searchParams)))
   } catch (error) {
-    createError = localizeBackendErrorMessage(error)
+    const result = await recoverCommittedProject(error, queryClient, { action: 'create' }, () => {
+      createOpen = false
+    })
+    if (result === 'uncommitted') createError = localizeBackendErrorMessage(error)
+    else toast.warning(result === 'stale' ? m.projects_refresh_failed() : m.projects_committed_read_failed())
   } finally {
     creating = false
   }
 }
 
 async function toggleProject(project: Project): Promise<void> {
-  if (saving) return
+  if (stale || saving) return
   saving = true
   try {
     const updated = await admin.projects.update(project.id, { is_enabled: !project.is_enabled })
     queryClient.setQueryData(['project', project.id], updated)
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
+    if ((await refreshProject(queryClient, { action: 'update', id: project.id })) === 'stale')
+      return void toast.warning(m.projects_refresh_failed())
     toast.success(m.projects_saved())
   } catch (error) {
-    toast.error(localizeBackendErrorMessage(error))
+    const result = await recoverCommittedProject(error, queryClient, { action: 'update', id: project.id }, () => {
+      toast.warning(m.projects_committed_read_failed())
+    })
+    if (result === 'uncommitted') toast.error(localizeBackendErrorMessage(error))
+    else if (result === 'stale') toast.warning(m.projects_refresh_failed())
   } finally {
     saving = false
   }
@@ -155,17 +167,31 @@ function askDelete(project: Project): void {
 }
 
 async function confirmDelete(): Promise<void> {
-  if (!deleteTarget || !canDeleteProject(deleteTarget) || conflict || confirmation !== deleteTarget.name || deleting)
+  if (
+    stale ||
+    !deleteTarget ||
+    !canDeleteProject(deleteTarget) ||
+    conflict ||
+    confirmation !== deleteTarget.name ||
+    deleting
+  )
     return
   deleting = true
   const id = deleteTarget.id
   try {
     await admin.projects.delete(id)
     deleteOpen = false
-    queryClient.removeQueries({ queryKey: ['project', id] })
-    await queryClient.invalidateQueries({ queryKey: ['projects'] })
-    toast.success(m.projects_deleted())
+    const result = await refreshProject(queryClient, { action: 'delete', id })
+    if (result === 'stale') toast.warning(m.projects_deleted_refresh_failed())
+    else toast.success(m.projects_deleted())
   } catch (error) {
+    const result = await recoverCommittedProject(error, queryClient, { action: 'delete', id }, () => {
+      deleteOpen = false
+    })
+    if (result !== 'uncommitted') {
+      toast.warning(result === 'stale' ? m.projects_deleted_refresh_failed() : m.projects_deleted_notification_failed())
+      return
+    }
     if (isResourceConflictError(error)) {
       conflict = error
       void queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -181,7 +207,7 @@ async function confirmDelete(): Promise<void> {
 <svelte:head><title>{title} · Stravia</title></svelte:head>
 
 {#snippet createAction()}
-  <Button onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.projects_create()}</Button>
+  <Button disabled={stale} onclick={openCreate}><PlusIcon data-icon="inline-start" />{m.projects_create()}</Button>
 {/snippet}
 
 {#snippet projectActions(project: Project)}
@@ -203,7 +229,7 @@ async function confirmDelete(): Promise<void> {
           <DropdownMenu.Item onSelect={() => void goto(resolve(projectPath(project.id)))}>
             {m.projects_enter()}
           </DropdownMenu.Item>
-          <DropdownMenu.Item disabled={saving} onSelect={() => void toggleProject(project)}>
+          <DropdownMenu.Item disabled={stale || saving} onSelect={() => void toggleProject(project)}>
             {project.is_enabled ? m.projects_disable() : m.projects_enable()}
           </DropdownMenu.Item>
         </DropdownMenu.Group>
@@ -214,7 +240,7 @@ async function confirmDelete(): Promise<void> {
               {m.projects_delete_default_protected()}
             </DropdownMenu.Label>
           {:else}
-            <DropdownMenu.Item variant="destructive" disabled={saving} onSelect={() => askDelete(project)}>
+            <DropdownMenu.Item variant="destructive" disabled={stale || saving} onSelect={() => askDelete(project)}>
               {m.projects_delete()}
             </DropdownMenu.Item>
           {/if}
@@ -232,6 +258,7 @@ async function confirmDelete(): Promise<void> {
 
   {#if page.url.searchParams.has('unavailable')}<p role="alert">{m.projects_unavailable()}</p>{/if}
   <section class={['route-section', governance && 'route-table-workspace gap-3']}>
+    {#if stale}<p role="alert">{m.projects_snapshot_stale()}</p>{/if}
     {#if projectsQuery.error}
       <RequestFailure
         title={m.projects_list_failed()}
@@ -269,7 +296,7 @@ async function confirmDelete(): Promise<void> {
   saving={creating}
   error={createError}
   submitLabel={m.projects_create()}
-  submitDisabled={!!spend.issue}
+  submitDisabled={stale || !!spend.issue}
   onsubmit={submitCreate}>
   <Field.Group>
     <Field.Field>
@@ -343,7 +370,7 @@ async function confirmDelete(): Promise<void> {
           <AlertDialog.Cancel disabled={deleting}>{m.common_cancel()}</AlertDialog.Cancel>
           <Button
             variant="destructive"
-            disabled={deleting || confirmation !== deleteTarget.name}
+            disabled={stale || deleting || confirmation !== deleteTarget.name}
             onclick={confirmDelete}>
             {m.projects_delete()}
           </Button>

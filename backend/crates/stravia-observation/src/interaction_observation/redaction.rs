@@ -382,7 +382,7 @@ pub fn redact_url(value: &str) -> (String, RedactionReport) {
         }
     }
 
-    if relative {
+    let output = if relative {
         let mut output = url.path().to_owned();
         if let Some(query) = url.query() {
             output.push('?');
@@ -392,10 +392,12 @@ pub fn redact_url(value: &str) -> (String, RedactionReport) {
             output.push('#');
             output.push_str(fragment);
         }
-        (output, report)
+        output
     } else {
-        (url.into(), report)
-    }
+        url.into()
+    };
+    let output = redact_standalone_secrets(Cow::Owned(output), &mut report).into_owned();
+    (output, report)
 }
 
 pub fn redact_text(message: &str) -> String {
@@ -1088,7 +1090,7 @@ fn redact_text_token_without_markers<'a>(
             output.push_str(&redacted);
             output.push_str(&token[leading + trimmed.len()..]);
             report.merge(url_report);
-            return Cow::Owned(output);
+            return redact_standalone_secrets(Cow::Owned(output), report);
         }
     } else if let Some(path_start) = trimmed
         .find("/worker/v1/streams/")
@@ -1103,7 +1105,7 @@ fn redact_text_token_without_markers<'a>(
             output.push_str(&redacted);
             output.push_str(&token[leading + trimmed.len()..]);
             report.merge(url_report);
-            return Cow::Owned(output);
+            return redact_standalone_secrets(Cow::Owned(output), report);
         }
     }
 
@@ -1141,10 +1143,165 @@ fn redact_text_token_without_markers<'a>(
         report.record(RedactionKind::CredentialText);
         copied_through = value_end;
     }
-    if copied_through == 0 {
+    let result = if copied_through == 0 {
         Cow::Borrowed(token)
     } else {
         output.push_str(&token[copied_through..]);
+        Cow::Owned(output)
+    };
+    redact_standalone_secrets(result, report)
+}
+
+fn is_secret_body_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn standalone_secret_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let rest = &bytes[i..];
+    let b = bytes[i];
+    if b == b'g' {
+        if rest.starts_with(b"github_pat_")
+            && rest
+                .get(11..93)
+                .is_some_and(|s| s.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_'))
+        {
+            let total = 11
+                + rest[11..]
+                    .iter()
+                    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'_')
+                    .count();
+            return Some(total);
+        }
+        if [b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_"]
+            .iter()
+            .any(|prefix| rest.starts_with(*prefix))
+            && rest
+                .get(4..40)
+                .is_some_and(|s| s.iter().all(u8::is_ascii_alphanumeric))
+        {
+            let total = 4 + rest[4..]
+                .iter()
+                .take_while(|&&c| c.is_ascii_alphanumeric())
+                .count();
+            return Some(total);
+        }
+    }
+    if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    if b == b's' && rest.starts_with(b"sk-") {
+        for subprefix in [
+            b"sk-ant-".as_slice(),
+            b"sk-proj-",
+            b"sk-live-",
+            b"sk-test-",
+            b"sk-svcacct-",
+            b"sk-admin-",
+            b"sk-or-",
+        ] {
+            if let Some(tail) = rest.strip_prefix(subprefix) {
+                let tail_len = tail.iter().take_while(|&&c| is_secret_body_byte(c)).count();
+                if tail_len >= 6 {
+                    return Some(subprefix.len() + tail_len);
+                }
+            }
+        }
+        let body_len = rest[3..]
+            .iter()
+            .take_while(|&&c| is_secret_body_byte(c))
+            .count();
+        if body_len >= 16 {
+            return Some(3 + body_len);
+        }
+    }
+    if b == b'A' {
+        if let Some(tail) = rest.strip_prefix(b"AIza") {
+            let tail_len = tail.iter().take_while(|&&c| is_secret_body_byte(c)).count();
+            if tail_len >= 16 {
+                return Some(4 + tail_len);
+            }
+        }
+        if (rest.starts_with(b"AKIA") || rest.starts_with(b"ASIA"))
+            && rest.get(4..20).is_some_and(|body| {
+                body.iter()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            })
+            && rest.get(20).is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            return Some(20);
+        }
+    }
+    if b == b'x' {
+        for prefix in [b"xoxb-", b"xoxa-", b"xoxp-", b"xoxr-", b"xoxs-"] {
+            if let Some(tail) = rest.strip_prefix(prefix) {
+                let tail_len = tail
+                    .iter()
+                    .take_while(|&&c| c.is_ascii_alphanumeric() || c == b'-')
+                    .count();
+                if tail_len >= 10 {
+                    return Some(prefix.len() + tail_len);
+                }
+            }
+        }
+    }
+    if b == b'e' && (i == 0 || !is_secret_body_byte(bytes[i - 1])) && rest.starts_with(b"eyJ") {
+        const MAX_JWT_HEADER_LEN: usize = 512;
+        const MAX_JWT_PAYLOAD_LEN: usize = 16_384;
+        const MAX_JWT_SIG_LEN: usize = 1024;
+        let seg1 = rest
+            .iter()
+            .take(MAX_JWT_HEADER_LEN + 1)
+            .take_while(|&&c| is_secret_body_byte(c))
+            .count();
+        if (10..=MAX_JWT_HEADER_LEN).contains(&seg1) && rest.get(seg1) == Some(&b'.') {
+            let after1 = &rest[seg1 + 1..];
+            let seg2 = after1
+                .iter()
+                .take(MAX_JWT_PAYLOAD_LEN + 1)
+                .take_while(|&&c| is_secret_body_byte(c))
+                .count();
+            if (4..=MAX_JWT_PAYLOAD_LEN).contains(&seg2) && after1.get(seg2) == Some(&b'.') {
+                let after2 = &after1[seg2 + 1..];
+                let seg3 = after2
+                    .iter()
+                    .take(MAX_JWT_SIG_LEN + 1)
+                    .take_while(|&&c| is_secret_body_byte(c))
+                    .count();
+                if (4..=MAX_JWT_SIG_LEN).contains(&seg3) {
+                    return Some(seg1 + 1 + seg2 + 1 + seg3);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn redact_standalone_secrets<'a>(
+    input: Cow<'a, str>,
+    report: &mut RedactionReport,
+) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    let mut output = String::new();
+    let mut copied_through = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(len) = standalone_secret_len(bytes, i) {
+            if output.capacity() == 0 {
+                output.reserve(input.len());
+            }
+            output.push_str(&input[copied_through..i]);
+            output.push_str(REDACTED);
+            report.record(RedactionKind::CredentialText);
+            i += len;
+            copied_through = i;
+        } else {
+            i += 1;
+        }
+    }
+    if copied_through == 0 {
+        input
+    } else {
+        output.push_str(&input[copied_through..]);
         Cow::Owned(output)
     }
 }
@@ -1740,5 +1897,103 @@ mod tests {
             text_transfer,
             "uploading to /worker/v1/transfers/*** failed"
         );
+    }
+
+    #[test]
+    fn standalone_secret_prefixes_are_redacted_while_preserving_benign_diagnostics() {
+        let ghp = format!("ghp_{}", "a1".repeat(18));
+        let fine = format!("github_pat_{}_{}", "X".repeat(22), "B".repeat(59));
+        for (input, secret) in [
+            (
+                "Invalid API key provided: sk-ant-api03-REALKEY1234567890",
+                "sk-ant-api03-REALKEY1234567890",
+            ),
+            ("Rejected sk-ant-REALKEY in upstream", "sk-ant-REALKEY"),
+            (
+                "Rejected sk-live-REALKEY1234567890",
+                "sk-live-REALKEY1234567890",
+            ),
+            (
+                "Legacy key sk-1234567890abcdef1234 failed",
+                "sk-1234567890abcdef1234",
+            ),
+            (
+                "Google error AIzaSyREALGOOGLEKEY123456789.",
+                "AIzaSyREALGOOGLEKEY123456789",
+            ),
+            (
+                "Slack token xoxb-123456789012-1234567890123-AbCdEfGhIjKl",
+                "xoxb-123456789012-1234567890123-AbCdEfGhIjKl",
+            ),
+            ("AWS AKIAIOSFODNN7EXAMPLE denied", "AKIAIOSFODNN7EXAMPLE"),
+            (
+                "Token eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG expired",
+                "eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG",
+            ),
+            (&format!("GitHub {ghp} rejected"), ghp.as_str()),
+            (&format!("Fine-grained {fine} rejected"), fine.as_str()),
+        ] {
+            let redacted = redact_text(input);
+            assert!(!redacted.contains(secret), "leaked {secret} in {redacted}");
+            assert!(redacted.contains(REDACTED), "{redacted}");
+        }
+        for benign in [
+            "retry",
+            "vision upstream down",
+            "Compaction capacity is exhausted.",
+            "locale=sk-SK",
+            "status_code=503",
+        ] {
+            assert_eq!(redact_text(benign), benign);
+        }
+    }
+
+    #[test]
+    fn url_redaction_also_scrubs_standalone_secrets_without_corrupting_placeholders() {
+        let secret = "sk-ant-api03-REALKEY1234567890";
+        for input in [
+            format!("https://alice:hunter2@example.com/v1/{secret}"),
+            format!("https://example.com/x?api_key=1&debug={secret}"),
+            format!("upstream failed at https://alice:hunter2@example.com/v1/{secret}"),
+            format!("upstream failed at https://example.com/x?api_key=1&debug={secret}"),
+        ] {
+            let text_out = redact_text(&input);
+            assert!(
+                !text_out.contains(secret) && !text_out.contains("hunter2"),
+                "leaked in redact_text: {text_out}"
+            );
+            assert!(text_out.contains(REDACTED), "{text_out}");
+
+            let mut value = Value::String(input.clone());
+            redact_value(&mut value);
+            let rendered = value.as_str().expect("string value");
+            assert!(
+                !rendered.contains(secret) && !rendered.contains("hunter2"),
+                "leaked in redact_value: {rendered}"
+            );
+            assert!(rendered.contains(REDACTED), "{rendered}");
+        }
+
+        let (direct_url, report) =
+            redact_url(&format!("https://alice:hunter2@example.com/v1/{secret}"));
+        assert!(!direct_url.contains(secret), "{direct_url}");
+        assert!(!direct_url.contains("hunter2"), "{direct_url}");
+        assert!(report.kinds.contains(&RedactionKind::UrlUserinfo));
+        assert!(report.kinds.contains(&RedactionKind::CredentialText));
+    }
+
+    #[test]
+    fn repeated_eyj_prefix_stays_linear_time_while_valid_jwt_is_redacted() {
+        let jwt_dos = "eyJ_".repeat(50_000);
+        let started = std::time::Instant::now();
+        assert_eq!(redact_text(&jwt_dos), jwt_dos);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "jwt scan took too long: {:?}",
+            started.elapsed()
+        );
+        let valid_jwt = "eyJhbGciOiJIUzI1NiJ9.REAL_PAYLOAD.REAL_SIG";
+        let redacted = redact_text(&format!("token {valid_jwt}"));
+        assert_eq!(redacted, "token ***");
     }
 }

@@ -759,6 +759,23 @@ pub async fn execute_gateway_transcription(
         reject_early!("admission", map_gateway_auth_error(err));
     }
 
+    if let Err(error) = gateway.instance_window.admit_http().await {
+        let code = error.code();
+        let message = error.to_string();
+        reject_early!(
+            "admission",
+            match error {
+                crate::instance_window::WindowError::Exhausted { retry_after, .. } =>
+                    AudioTranscriptionError::RateLimited {
+                        code,
+                        message,
+                        retry_after_secs: Some(retry_after)
+                    },
+                _ => AudioTranscriptionError::ServiceUnavailable { code, message },
+            }
+        );
+    }
+
     // 6. Admit RunObserver (standalone non-conversation run, no GenerationChain/InferenceRun)
     let observer = ingress_observer.admit(
         RunStart {
@@ -1429,11 +1446,10 @@ async fn execute_transcription_on_route(
                         }
                         attempt.finish("completed", Some(200), None, None, None);
                         turn_guard.finish("completed");
-                        policy.state().record_success(
-                            policy.context(),
-                            &target_key,
-                            policy.current_epoch(),
-                        );
+                        policy
+                            .state()
+                            .record_success(policy.context(), &target_key, policy.current_epoch())
+                            .await;
                         policy.accept_current();
 
                         return Ok(RouteExecutionOutcome::Complete {
@@ -1592,11 +1608,10 @@ async fn execute_transcription_on_route(
                 }
 
                 // Client Output Commit! No failover allowed from this point onward.
-                policy.state().record_success(
-                    policy.context(),
-                    &target_key,
-                    policy.current_epoch(),
-                );
+                policy
+                    .state()
+                    .record_success(policy.context(), &target_key, policy.current_epoch())
+                    .await;
                 policy.accept_current();
 
                 let (sse_tx, sse_rx) =

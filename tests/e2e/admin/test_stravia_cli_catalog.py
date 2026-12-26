@@ -23,13 +23,6 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
         def do_GET(self):
             requests.append((self.command, self.path))
             response = self.forward()
-            if self.path == "/api/v1/cli/commands":
-                catalog = response.json()
-                catalog.pop("tool_scope_help", None)
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(json.dumps(catalog).encode())
-                return
             if not self.path.endswith("/default/commands") or not option:
                 return self.reply(response)
             catalog = response.json()
@@ -51,9 +44,7 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
         authorize(cli, admin_env, instance=instance)
         ref = success(piped(cli, "saved page", "read", "-"))["files"][0]["path"]
         assert "notebook extract" not in success(cli("commands"))["commands"]
-        # An instance without the scope declaration must not fall back.
-        rejected(cli("tools", "list", "--scope", "group/reports"), 2)
-        assert "--scope" not in cli("tools", "list", "--help").stdout
+        assert "--scope" in cli("tools", "list", "--help").stdout
         for option in ("entry", "page"):
             requests.clear()
             assert "notebook extract" in success(cli("commands"))["commands"]
@@ -62,7 +53,7 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
             assert "extract" in cli("help", "notebook").stdout
             if option == "page":
                 rejected(cli("notebook", "extract", "--entry", ref), 2)
-            assert all(method == "GET" and path in ("/api/v1/cli/me", "/api/v1/cli/commands",
+            assert all(method == "GET" and path in ("/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default",
                                                     "/api/v1/cli/projects/default/commands") for method, path in requests)
             result = success(cli("notebook", "extract", "--" + option, ref))
             assert result["structured_content"]["content"] == "saved page"
@@ -71,8 +62,11 @@ def test_runtime_command_and_parameter_changes_without_reinstall(cli, admin_env,
         option = None
         rejected(cli("notebook", "extract", "--page", ref), 4)
         assert all(method == "GET" for method, _ in requests)
+        requests.clear()
+        assert success(cli("stats", "overview", "--global"))["project_id"] is None
+        assert ("GET", "/api/v1/cli/v2/catalog?global=true") in requests
         (tmp_path / "repo/.stravia.toml").write_text("[broken")
-        assert success(cli("runtime"))["project_id"] is None
+        assert success(cli("system", "status"))["project_id"] is None
         rejected(cli("commands"), 1)
 
 
@@ -89,15 +83,16 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
 
         def do_GET(self):
             response = self.forward()
-            if self.path != "/api/v1/cli/commands":
+            if not self.path.startswith("/api/v1/cli/v2/catalog"):
                 return self.reply(response)
             catalog = response.json()
-            for name, route, scope in (("network", "projects/{id}/network", "project"),
-                                       ("requests", "user-settings/requests", "global")):
+            for name, route in (("network", "/projects/{project_id}/network"), ("requests", "/user-settings/requests")):
                 catalog["commands"].append({
-                    "path": "configure " + name, "about": "Change " + name,
-                    "action": {"kind": "admin", "method": "PUT", "route": route, "scope": scope},
-                    "args": [{"kind": "input", "name": "input", "required": True, "help": "Change"}],
+                    "command_path": ["configure", name], "operation_id": "configure_" + name,
+                    "method": "PUT", "path_template": route, "guard": "confirm", "secret_output": False,
+                    "cli_auth_supported": True, "permissions": [{"resource": "settings", "action": "write"}],
+                    "params": [{"in": "path", "name": "project_id"}] if name == "network" else [],
+                    "request_schema": {"type": "object"}, "request_body_required": True,
                 })
             self.send_response(200)
             self.end_headers()
@@ -116,12 +111,12 @@ def test_runtime_management_settings_use_selected_project_or_current_user(cli, a
         rejected(cli(*command), 1)
         assert not writes
         assert _data(cli, *command, "--yes")["web_fetch"]["effective"]["enabled"]
-        assert admin(admin_env, "GET", f"projects/{project}/effective-config")["web_fetch"]["effective"]["enabled"]
+        assert admin(admin_env, "GET", f"projects/{project}/capabilities")["web_fetch"]["effective"]["enabled"]
         (tmp_path / "repo/.stravia.toml").write_text("[broken")
         _input(tmp_path, {"rpm_limit": 7})
         _data(cli, "configure", "requests", "--input", source, "--yes")
         assert admin(admin_env, "GET", "user-quota/rpm")["rpm_limit"] == 7
-        assert writes == [f"/api/v1/cli/admin/projects/{project}/network", "/api/v1/cli/admin/user-settings/requests"]
+        assert writes == [f"/api/v1/projects/{project}/network", "/api/v1/user-settings/requests"]
 
 
 def test_local_read_preference_disables_wait_before_calling_other_tools(cli, admin_env, tmp_path):
@@ -211,7 +206,7 @@ def test_untrusted_catalog_cannot_select_local_files_or_override_guards(cli, adm
 
         def do_GET(self):
             requests.append(self.path)
-            if self.path != "/api/v1/cli/commands":
+            if not self.path.startswith("/api/v1/cli/v2/catalog"):
                 return super().do_GET()
             self.send_response(200)
             self.end_headers()
@@ -223,38 +218,228 @@ def test_untrusted_catalog_cannot_select_local_files_or_override_guards(cli, adm
             requests.append(self.path)
             self.send_error(400)
 
-    entry = {"path": "project create", "about": "Create", "args": [],
-             "action": {"kind": "admin", "method": "POST", "route": "projects", "scope": "global"}}
+    entry = {"operation_id": "project_create", "command_path": ["project", "create"], "params": [],
+             "cli_auth_supported": True, "method": "POST", "guard": "confirm", "secret_output": False,
+             "path_template": "/projects", "permissions": [{"resource": "project", "action": "write"}]}
     with loopback(Instance) as instance:
         authorize(cli, admin_env, instance=instance)
         assert "login" in cli("--help").stdout
         assert success(cli("status"))["project"]["id"] == "default"
-        invalid_entries = [dict(entry, path=name) for name in ("login", "logout", "status", "project bind", "bad/name", "--yes", "help")]
-        for route in ("../logout", "https://example.org", "projects?project_id=default", "%2e%2e", "/api/v1/setup"):
-            invalid_entries.append(dict(entry, action=dict(entry["action"], route=route)))
-        for name in ("yes", "project", "scope", "json", "input", "show-key", "output", "file"):
-            invalid_entries.append(dict(entry, args=[{"name": name, "kind": "flag", "help": "Unsafe"}]))
-        invalid_entries.extend([
-            dict(entry, about="\x1b[31m"), dict(entry, action={"kind": "shell", "command": "false"}),
-            dict(entry, action=dict(entry["action"], method="DELETE")),
-            dict(entry, action=dict(entry["action"], route="projects/hardcoded/spend/reset")),
-            dict(entry, action=dict(entry["action"], method="PUT", route="models/hardcoded")),
-            dict(entry, action=dict(entry["action"], method="PUT", scope="project", route="projects/{id}")),
-            dict(entry, action=dict(entry["action"], method="PUT", scope="project", route="projects/{id}/keys/hardcoded")),
-            dict(entry, action=dict(entry["action"], scope="project", route="projects/{id}/spend/reset")),
-            dict(entry, action=dict(entry["action"], method="DELETE", route="projects/hardcoded/{id}"),
-                 args=[{"name": "id", "kind": "positional", "required": True, "help": "ID"}]),
-            dict(entry, path="tools list"),
-            dict(entry, args=[{"name": "input", "kind": "switch", "field": "ownership", "choices": ["shared", "personal"], "help": "Unsafe"}]),
-            dict(entry, args=[{"kind": "input", "name": "input", "required": True, "help": "Input", "default": str(local)}]),
-            dict(entry, output=str(destination)),
-        ])
-        for invalid in ([{"version": 1, "commands": [e]} for e in invalid_entries] + [
-            {"version": 2, "commands": [entry]}, {"version": 1, "commands": [entry, deepcopy(entry)]},
-            {"version": 1, "commands": [entry] * 513}, {"version": 1, "commands": [dict(entry, about="x" * (4 << 20))]},
+        invalid_entries = [dict(entry, command_path=name.split()) for name in ("login", "logout", "status", "project bind", "bad/name", "--yes", "help", "tools list")]
+        for route in ("/../logout", "https://example.org", "/projects?project_id=default", "/%2e%2e", "/auth/login", "/cli/logout", "/api-keys/{api_key_id}/reveal"):
+            invalid_entries.append(dict(entry, path_template=route))
+        for name in ("yes", "project", "scope", "json", "input", "show-key", "output", "file", "to-file", "dry-run"):
+            invalid_entries.append(dict(entry, params=[{"name": name, "in": "query"}]))
+        invalid_entries.extend([dict(entry, operation_id="\x1b[31m"), dict(entry, guard="shell")])
+        for invalid in ([{"version": 2, "components": {}, "commands": [e]} for e in invalid_entries] + [
+            {"version": 1, "commands": [entry], "components": {}},
+            {"version": 2, "commands": [entry, deepcopy(entry)], "components": {}},
+            {"version": 2, "commands": [dict(entry, operation_id="x" * (4 << 20))], "components": {}},
         ]):
             requests.clear()
             result = cli("project", "create", "--yes")
             rejected(result, 1)
             assert "not for discovery" not in result.stderr and not destination.exists()
-            assert requests == ["/api/v1/cli/me", "/api/v1/cli/commands"]
+            assert requests == ["/api/v1/cli/me", "/api/v1/cli/v2/catalog?project_id=default"]
+
+
+def test_v2_management_without_tools_and_response_shapes(cli, admin_env, tmp_path):
+    requests = []
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/cli/projects/"):
+                requests.append("tools")
+                return self.send_error(403)
+            if not self.path.startswith("/api/v1/cli/v2/catalog"):
+                return super().do_GET()
+            catalog = self.forward().json()
+            for method in ("PATCH", "DELETE", "POST"):
+                catalog["commands"].append({
+                    "operation_id": "fixture_" + method.lower(), "command_path": ["fixture", method.lower()],
+                    "path_template": "/fixture", "method": method, "params": [], "guard": "confirm",
+                    "permissions": [{"action": "write"}], "cli_auth_supported": True, "secret_output": False,
+                    "request_body_required": True, "request_schema": {"type": "array"},
+                })
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(catalog).encode())
+
+        def submit(self):
+            if self.path != "/api/v1/fixture":
+                return super().do_POST()
+            requests.append((self.command, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(204 if self.command == "DELETE" else 200)
+            if self.command == "POST":
+                self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if self.command == "PATCH":
+                self.wfile.write(b'42')
+            elif self.command == "POST":
+                self.wfile.write(b'data: 1\n\nevent: done\ndata: {"data":null}\n\n')
+
+        do_PATCH = do_DELETE = do_POST = submit
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        assert "fixture patch" in success(cli("commands"))["commands"]
+        source = tmp_path / "body.json"
+        source.write_text('[1,2]')
+        for method, expected in (("patch", 42), ("delete", None), ("post", None)):
+            args = ("fixture", method, "--input", source)
+            rejected(cli(*args), 1)
+            result = cli(*args, "--yes", "--wait")
+            assert result.returncode == 0 and json.loads(result.stdout)["data"] == expected, result.stderr
+        assert requests == ["tools", ("PATCH", [1, 2]), ("DELETE", [1, 2]), ("POST", [1, 2])]
+
+
+def test_read_only_secret_delivery_race_is_not_a_commit(cli, admin_env, tmp_path):
+    dest = tmp_path / "oauth.json"
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path != "/api/v1/oauth/sessions/example/status":
+                return super().do_GET()
+            dest.write_text("other writer")
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"data":{"status":"pending"}}')
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        result = cli("oauth", "status", "example", "--to-file", dest)
+        rejected(result, 1)
+        assert "--to-file" in result.stderr and "committed" not in result.stderr
+        assert dest.read_text() == "other writer"
+def test_server_can_require_approval_after_discovery(cli, admin_env, tmp_path):
+    from tests.e2e.admin.test_stravia_cli_projects import _input, _issued
+    from tests.common.helpers import http_request
+
+    executions = []
+
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            response = self.forward()
+            if not self.path.startswith("/api/v1/cli/v2/catalog"):
+                return self.reply(response)
+            catalog = response.json()
+            reveal = next(c for c in catalog["commands"] if c["operation_id"] == "api_key_reveal")
+            reveal["guard"] = "direct"
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(catalog).encode())
+
+        def do_POST(self):
+            if "/reveal?" not in self.path:
+                return super().do_POST()
+            import requests
+            executions.append((self.path, "x-stravia-approval" in self.headers))
+            headers = {k: self.headers[k] for k in ("authorization", "x-stravia-approval") if k in self.headers}
+            self.reply(requests.post(self.base + self.path, headers=headers, timeout=5))
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        key = _issued(cli, tmp_path, _input(tmp_path, {"name": "approval-after-discovery"}))
+        dest = tmp_path / "revealed.json"
+        with cli.running("api-key", "reveal", key["id"], "--to-file", dest) as process:
+            prompt = process.stderr.readline()
+            assert "/cli/authorize?approval=" in prompt
+            approval = prompt.strip().split("?approval=")[1]
+            url = admin_env["admin"] + "/api/v1/cli/v2/approvals/" + approval
+            assert http_request("POST", url, {"approved": True}, admin_env["auth"])[0] == 204
+            out, err = process.communicate(timeout=10)
+            assert process.returncode == 0 and not out and key["key"] not in prompt + err
+        path = f"/api/v1/api-keys/{key['id']}/reveal?project_id=default"
+        assert executions == [(path, False), (path, True)]
+        assert json.loads(dest.read_text())["data"]["key"] == key["key"]
+
+
+def test_statistic_receipts_fail_closed_without_diagnostics(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_GET(self):
+            if self.path.startswith("/api/v1/cli/v2/catalog"):
+                catalog = self.forward().json()
+                catalog["commands"].append({
+                    "operation_id": "host_latency", "command_path": ["stats", "latency"],
+                    "method": "GET", "path_template": "/stats/latency", "guard": "direct", "secret_output": False,
+                    "cli_auth_supported": True, "permissions": [{"resource": "stats", "action": "read"}], "params": [],
+                })
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(catalog).encode())
+                return
+            if self.path == "/api/v1/stats/latency":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data":{"p50_ms":42}}')
+                return
+            if not self.path.startswith("/api/v1/stats/overview") or kind is None:
+                return self.reply(self.forward())
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with loopback(Instance) as instance:
+        kind = None
+        authorize(cli, admin_env, instance=instance)
+        assert success(cli("stats", "latency"))["data"] == {"p50_ms": 42}
+        overview = success(cli("stats", "overview"))["data"]
+        frame = b'data: ' + json.dumps({"data": overview}).encode() + b'\n\n'
+        kind, body = "text/event-stream", frame + b'data: [DONE]\n\n'
+        assert success(cli("stats", "overview", "--wait"))["data"] == overview
+        for kind, body in [
+            ("application/json", b'{}'),
+            ("application/json", b'{"data":{}}'),
+            ("application/json", b'{"data":[],"TaskError":{"message":"internal-diagnostic"}}'),
+            ("application/json", b'{"code":"FAIL","message":"internal-diagnostic","commit_state":"none","retryable":false}'),
+            ("text/event-stream", frame + b'event: error\ndata: [DONE]\n\n'),
+            ("text/event-stream", b'event: error\ndata: {"message":"internal-diagnostic","commit_state":"unknown"}\n\n'),
+            ("text/event-stream", b'event: progress\ndata: 50\n\n'),
+        ]:
+            result = cli("stats", "overview", "--wait")
+            rejected(result, 1)
+            assert "internal-diagnostic" not in result.stdout + result.stderr
+            assert "commit_state" not in result.stderr
+
+
+def test_incomplete_management_responses_and_model_confirmation(cli, admin_env):
+    class Instance(Relay):
+        base = admin_env["admin"]
+
+        def do_PATCH(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":{"commit_state":"partial","provider_id":"source","session_id":"operation"}}')
+
+        def do_POST(self):
+            if not self.path.endswith("/account-hold/links"):
+                return super().do_POST()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'event: progress\ndata: 50\n\n')
+
+    with loopback(Instance) as instance:
+        authorize(cli, admin_env, instance=instance)
+        partial = piped(cli, '{}', "provider", "update-oauth", "source", "--input", "-", "--yes")
+        rejected(partial, 7)
+        assert all(word in partial.stderr for word in ("partial", "source", "operation", "Do not retry"))
+        interrupted = cli("provider", "account-links", "source", "--wait")
+        # account-links 是只读 POST；只有写入中断才报告提交状态不明。
+        rejected(interrupted, 1)
+        assert "unknown" not in interrupted.stderr and "Do not retry" not in interrupted.stderr
+        for model in ("first", "second"):
+            preview = cli("provider", "model-delete", "source", "--model-id", model)
+            rejected(preview, 1)
+            assert f"/providers/source/model?model_id={model}" in preview.stderr

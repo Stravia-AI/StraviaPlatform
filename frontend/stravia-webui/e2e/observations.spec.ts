@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
+import { expect, test, type Locator, type Page, type Request, type Route } from '@playwright/test'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
@@ -16,7 +16,7 @@ import type {
   RunDetail,
   TraceManifest,
 } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { prepareApp, routePage, settingResponse } from './prepare-app'
 
 // 模拟共享内容库：同一文本复用同一 content_id，/observations/contents 按 id 回读正文。
 const contentTexts = new Map<number, string>()
@@ -832,6 +832,24 @@ async function installObservationFixture(
   }
 }
 
+async function holdNextContents(page: Page, contentId?: number) {
+  const pending = Promise.withResolvers<Request>()
+  const release = Promise.withResolvers<void>()
+  const pattern = '**/api/v1/observations/contents?**'
+  const intercept = async (route: Route) => {
+    const request = route.request()
+    const ids = new URL(request.url()).searchParams.get('ids')!.split(',').map(Number)
+    if (contentId !== undefined && !ids.includes(contentId)) return route.fallback()
+    await page.unroute(pattern, intercept)
+    const data = contentsPage(ids)
+    pending.resolve(request)
+    await release.promise
+    await route.fulfill({ json: { data } })
+  }
+  await page.route(pattern, intercept)
+  return { pending: pending.promise, release: release.resolve }
+}
+
 async function installPersistentObservationStream(page: Page): Promise<void> {
   await page.addInitScript(() => {
     const browser: Window = window
@@ -955,7 +973,7 @@ test.describe('Interaction Observation canvas', () => {
           localStorage.setItem('stravia-experimental-features', 'true')
         }, mobile)
         await installPersistentObservationStream(page)
-        await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [] } }))
+        await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([]) } }))
         await installObservationFixture(page, false, false, false, undefined, Date.parse('2026-12-14T23:58:00+08:00'))
         await page.goto('/logs')
         const cinder = node(page, 'Cinder', '运行中')
@@ -1025,6 +1043,78 @@ test.describe('Interaction Observation canvas', () => {
     await main.getByRole('tab', { name: '上游错误' }).click()
     await expect(main.getByRole('tab', { name: '上游错误' })).toHaveAttribute('aria-selected', 'true')
     expect(await main.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+  })
+
+  test('keeps the canvas surface aligned with app theme, tab focus unclipped, and tail previews on the line grid', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
+    await page.addInitScript(() => {
+      localStorage.setItem('stravia-theme', sessionStorage.getItem('e2e-theme') ?? 'light')
+      localStorage.setItem('stravia-background', 'none')
+    })
+    const fixture = await installObservationFixture(page)
+    fixture.rewriteContent(
+      'Cinder client-visible answer',
+      'First paragraph that wraps cleanly across two lines in the card preview.\n\nSecond paragraph line.\n\nFinal summary line.',
+    )
+    await page.goto('/logs')
+    const cinder = node(page, 'Cinder', 'running')
+    await expect(cinder).toContainText('Final summary line.')
+
+    const lightStyles = await page.evaluate(() => {
+      const workspace = getComputedStyle(document.querySelector('.observation-workspace')!)
+      const flow = getComputedStyle(document.querySelector('.svelte-flow')!)
+      const grid = getComputedStyle(document.querySelector('.canvas-dot-grid')!)
+      return {
+        workspaceBg: workspace.backgroundColor,
+        flowBg: flow.backgroundColor,
+        flowColorScheme: flow.colorScheme,
+        gridImage: grid.backgroundImage,
+      }
+    })
+    expect(lightStyles.workspaceBg).toBe('rgb(248, 251, 255)')
+    expect(lightStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
+    expect(lightStyles.flowColorScheme).toBe('light')
+    expect(lightStyles.gridImage).toContain('radial-gradient(')
+
+    // Multi-paragraph tail preview aligns blocks to the 1rem line grid without vertically slicing the top line.
+    const clippedParagraphs = await cinder.locator('.tail-preview').evaluate((viewport) => {
+      const vp = viewport.getBoundingClientRect()
+      const lineHeight = parseFloat(getComputedStyle(viewport).lineHeight)
+      return [...viewport.querySelectorAll('p')].filter((paragraph) => {
+        const rect = paragraph.getBoundingClientRect()
+        if (rect.bottom <= vp.top + 0.5 || rect.top >= vp.bottom - 0.5) return false
+        const offsetFromTop = rect.top - vp.top
+        const remainder = ((offsetFromTop % lineHeight) + lineHeight) % lineHeight
+        return remainder > 0.5 && lineHeight - remainder > 0.5
+      }).length
+    })
+    expect(clippedParagraphs).toBe(0)
+
+    // Keyboard focus on underline route tabs must not render an outer box-shadow clipped by overflow-x: auto.
+    await page.getByRole('button', { name: 'More actions' }).focus()
+    await page.keyboard.press('Tab')
+    const activeTab = page.getByRole('tab', { selected: true })
+    await expect(activeTab).toBeFocused()
+    expect(await activeTab.evaluate((el) => getComputedStyle(el).boxShadow)).toBe('none')
+
+    // Dark app theme keeps the canvas transparent so the active palette paper shows through instead of #141414.
+    await page.evaluate(() => {
+      sessionStorage.setItem('e2e-theme', 'dark')
+      localStorage.setItem('stravia-theme', 'dark')
+    })
+    await page.reload()
+    await expect(node(page, 'Cinder', 'running')).toBeVisible()
+    const darkStyles = await page.evaluate(() => {
+      const workspace = getComputedStyle(document.querySelector('.observation-workspace')!)
+      const flow = getComputedStyle(document.querySelector('.svelte-flow')!)
+      return { workspaceBg: workspace.backgroundColor, flowBg: flow.backgroundColor, flowColorScheme: flow.colorScheme }
+    })
+    expect(darkStyles.workspaceBg).toBe('rgb(13, 23, 37)')
+    expect(darkStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
+    expect(darkStyles.flowColorScheme).toBe('dark')
   })
 
   test('locating a chain opens its inspector and leaves adjacent nodes available', async ({ page }) => {
@@ -1964,7 +2054,8 @@ test.describe('Interaction Observation canvas', () => {
         complete: true,
       },
     })
-    const refreshError = page.getByRole('alert').filter({ hasText: 'Summary unavailable' })
+    const refreshError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(refreshError).not.toContainText('Summary unavailable')
     await expect(refreshError).toBeVisible()
     await expect(node(page, 'Cinder', 'running').locator('article')).toContainText('Cinder client-visible answer')
     await refreshError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2223,7 +2314,8 @@ test.describe('Interaction Observation canvas', () => {
     }
     await page.route('**/api/v1/observations/client-errors/rejection/**', failDetail)
     await rowTime.click()
-    const detailError = page.getByRole('alert').filter({ hasText: 'Failure detail unavailable' })
+    const detailError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(detailError).not.toContainText('Failure detail unavailable')
     await expect(detailError).toBeVisible()
     await expect(inspector.getByText(longError, { exact: true })).toHaveCount(0)
     await detailError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -2255,16 +2347,18 @@ test.describe('Interaction Observation canvas', () => {
     const resize = page.getByRole('slider', { name: 'Resize details panel' })
     await resize.focus()
     for (let step = 0; step < 6; step++) await resize.press('ArrowRight')
-    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeGreaterThan(defaultWidth + 4 * rem)
+    await expect
+      .poll(async () => (await inspector.boundingBox())!.width)
+      .toBeGreaterThanOrEqual(defaultWidth + 6 * rem - 1)
     const handle = (await resize.boundingBox())!
     await page.mouse.move(handle.x + handle.width / 2, handle.y + handle.height / 2)
     await page.mouse.down()
     await page.mouse.move(handle.x - 1500, handle.y + handle.height / 2, { steps: 4 })
     await page.mouse.up()
     // 拖到极限仍受 56rem 上限约束，画布保留远大于最小宽度的可见区域。
-    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeLessThanOrEqual(56 * rem + 1)
+    await expect.poll(async () => (await inspector.boundingBox())!.width).toBeGreaterThan(54 * rem)
     const widest = (await inspector.boundingBox())!
-    expect(widest.width).toBeGreaterThan(54 * rem)
+    expect(widest.width).toBeLessThanOrEqual(56 * rem + 1)
     expect(workspaceBox.width - widest.width).toBeGreaterThan(40 * rem)
 
     // 调整检查器不重置相机；运行中的节点保持可读尺寸与选中详情。
@@ -2717,7 +2811,8 @@ test.describe('Interaction Observation canvas', () => {
     }
     await page.route('**/api/v1/observations/client-errors?**', failList)
     await page.getByRole('button', { name: 'Refresh and pin the latest time range' }).click()
-    const listError = page.getByRole('alert').filter({ hasText: 'Failed requests unavailable' })
+    const listError = page.getByRole('alert').filter({ hasText: 'Request failed' })
+    await expect(listError).not.toContainText('Failed requests unavailable')
     await expect(listError).toBeVisible()
     await expect(page.getByText('No client errors', { exact: true })).toHaveCount(0)
     await listError.getByRole('button', { name: 'Retry', exact: true }).click()
@@ -4422,7 +4517,16 @@ test.describe('Interaction Observation canvas', () => {
         )
       })
       await page.route('**/api/v1/settings/artifact_settings', (route) =>
-        route.fulfill({ json: { data: JSON.stringify({ client_base_url: `${origin}/client` }) } }),
+        route.fulfill({
+          json: {
+            data: settingResponse(route, {
+              client_base_url: `${origin}/client`,
+              external_signed_downloads: false,
+              file_public_base_url: null,
+              s3: null,
+            }),
+          },
+        }),
       )
       await page.route('https://untrusted.invalid/**', (route) => {
         externalRequests++
@@ -4527,10 +4631,148 @@ test.describe('Interaction Observation canvas', () => {
     }
   })
 
+  test('selection invalidates a pending preview without losing the mounted card or accepting late text', async ({
+    page,
+  }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    const outputId = contentOf('Cinder client-visible answer').refs[0].content_id
+    const held = await holdNextContents(page, outputId)
+    await page.goto('/logs')
+    const card = node(page, 'Cinder', 'running').getByRole('button', { name: 'Model output' })
+    try {
+      const request = await held.pending
+      fixture.rewriteContent('Cinder client-visible answer', 'Fresh Cinder answer')
+      await node(page, 'Atlas', 'completed').press('Enter')
+      await expect(card).toContainText('Fresh Cinder answer')
+      const late = page.waitForResponse((response) => response.request() === request)
+      held.release()
+      await (await late).finished()
+      await expect(card).toContainText('Fresh Cinder answer')
+      await expect(card).not.toContainText('Cinder client-visible answer')
+    } finally {
+      held.release()
+    }
+  })
+
+  test('disconnect restarts a pending tooltip without retrying a failed preview', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    fixture.failContents(true)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input' })
+    const failure = 'Could not load this text. Request failed'
+    await expect(input).toContainText(failure)
+    const held = await holdNextContents(page)
+    try {
+      await input.hover()
+      await held.pending
+      fixture.failContents(false)
+      fixture.rewriteContent('Atlas user question', 'Fresh Atlas question')
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('observation-fixture', { detail: 'disconnect' })))
+      const tooltip = page.getByRole('tooltip')
+      await expect(tooltip.locator('strong')).toHaveText('Fresh Atlas question')
+      await expect(input).toContainText(failure)
+      await tooltip.getByRole('button', { name: 'Retry' }).click()
+      await expect(input.locator('strong')).toHaveText('Fresh Atlas question')
+    } finally {
+      held.release()
+    }
+  })
+
+  test('pending project A previews never read through B while its forest is pending', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    const items = [
+      { id: 'alpha', name: 'Alpha' },
+      { id: 'beta', name: 'Beta' },
+    ]
+    await page.route('**/api/v1/projects', (route) => route.fulfill({ json: { data: { items, total: items.length } } }))
+    const beta = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/interactions?**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('project_id') === 'beta') {
+        beta.resolve()
+        await release.promise
+      }
+      await route.fallback()
+    })
+    const betaReads: string[] = []
+    await page.route('**/api/v1/observations/contents?**', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.searchParams.get('project_id') !== 'beta') return route.fallback()
+      betaReads.push(url.searchParams.get('ids')!)
+      await route.fulfill({ json: { data: { contents: [] } } })
+    })
+    const held = await holdNextContents(page, contentOf('Cinder client-visible answer').refs[0].content_id)
+    const selectProject = async (name: string) => {
+      await page.getByRole('button', { name: /^Filters(?: · \d+)?$/ }).click()
+      await page.getByLabel('Project', { exact: true }).click()
+      await page.getByRole('option', { name, exact: true }).click()
+      await page.getByRole('button', { name: 'Apply filters' }).click()
+    }
+    await page.goto('/logs?project_id=alpha')
+    const card = node(page, 'Cinder', 'running').getByRole('button', { name: 'Model output' })
+    try {
+      const request = await held.pending
+      expect(new URL(request.url()).searchParams.get('project_id')).toBe('alpha')
+      await selectProject('Beta')
+      await beta.promise
+      await expect(card).toHaveCount(0)
+      fixture.rewriteContent('Cinder client-visible answer', 'Fresh Alpha answer')
+      await selectProject('Alpha')
+      await expect(card).toContainText('Fresh Alpha answer')
+      expect(betaReads).toEqual([])
+    } finally {
+      held.release()
+      release.resolve()
+    }
+  })
+
+  test('authentication refresh clears rendered previews before replaying the content read', async ({ page }) => {
+    const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
+    await expect(input.locator('strong')).toHaveText('Atlas user question')
+    const refresh = Promise.withResolvers<void>()
+    await page.route(
+      '**/api/v1/auth/state',
+      async (route) => {
+        await refresh.promise
+        await route.fulfill({ json: { data: { authenticated: true } } })
+      },
+      { times: 1 },
+    )
+    // 刷新会卸载整个旧森林。先完成触发读取的指针动作，再允许 401 返回。
+    const unauthorized = Promise.withResolvers<void>()
+    await page.route(
+      '**/api/v1/observations/contents?**',
+      async (route) => {
+        await unauthorized.promise
+        await route.fulfill({ status: 401 })
+      },
+      { times: 1 },
+    )
+    fixture.rewriteContent('Atlas user question', 'Atlas refreshed')
+    await input.hover()
+    unauthorized.resolve()
+    try {
+      await expect(input).toHaveCount(0)
+      await expect(page.getByText('Atlas user question', { exact: true })).toHaveCount(0)
+    } finally {
+      refresh.resolve()
+    }
+    await expect(input.locator('strong')).toHaveText('Atlas refreshed')
+  })
+
   test('revalidates content with If-None-Match and shows re-masked text after the credential mapping changes', async ({
     page,
   }) => {
     const fixture = await installObservationFixture(page)
+    await installPersistentObservationStream(page)
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
@@ -4559,6 +4801,21 @@ test.describe('Interaction Observation canvas', () => {
     const third = await openTooltip('Atlas masked question')
     expect(third).toMatchObject({ ids: first.ids, ifNoneMatch: first.etag, status: 200 })
     expect(third.etag).not.toBe(first.etag)
+
+    // 断开再连接后，旧会话的验证器和正文都不能复用。
+    await page.evaluate(() => window.dispatchEvent(new CustomEvent('observation-fixture', { detail: 'disconnect' })))
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            'observationEventScopes' in window &&
+            Array.isArray(window.observationEventScopes) &&
+            window.observationEventScopes.length,
+        ),
+      )
+      .toBe(2)
+    const fresh = await openTooltip('Atlas masked question')
+    expect(fresh).toMatchObject({ ids: first.ids, ifNoneMatch: null, status: 200 })
   })
 
   test('a failed content read is styled as an error with its reason and Retry recovers it', async ({ page }) => {
@@ -4567,7 +4824,8 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs')
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     const input = node(page, 'Atlas', 'completed').getByRole('button', { name: 'User input', exact: true })
-    await expect(input).toContainText('Could not load this text. Request failed: content store offline')
+    await expect(input).toContainText('Could not load this text. Request failed')
+    await expect(input).not.toContainText('content store offline')
     // 失败不用弱化色承载：文字色是 destructive 语义色，而不是 muted-foreground。
     const colors = await input.evaluate((button) => {
       const resolve = (token: string) => {
@@ -4592,7 +4850,8 @@ test.describe('Interaction Observation canvas', () => {
 
     await input.hover()
     const tooltip = page.getByRole('tooltip')
-    await expect(tooltip).toContainText('Could not load this text. Request failed: content store offline')
+    await expect(tooltip).toContainText('Could not load this text. Request failed')
+    await expect(tooltip).not.toContainText('content store offline')
     fixture.failContents(false)
     await tooltip.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect(input.locator('strong')).toHaveText('Atlas user question')
@@ -4757,8 +5016,38 @@ test.describe('Interaction Observation canvas', () => {
           json: {
             data: {
               rules: [
-                { id: 'github-pat', name: 'GitHub token' },
-                { id: 'aws-key', name: 'AWS key' },
+                {
+                  id: 'github-pat',
+                  name: 'GitHub token',
+                  description: '',
+                  enabled: true,
+                  target: 'token',
+                  regex: null,
+                  path: null,
+                  secret_group: 0,
+                  keywords: [],
+                  filter: '',
+                  components: [],
+                  skip_report: false,
+                  specificity: 1,
+                  confidence: 'high',
+                },
+                {
+                  id: 'aws-key',
+                  name: 'AWS key',
+                  description: '',
+                  enabled: true,
+                  target: 'token',
+                  regex: null,
+                  path: null,
+                  secret_group: 0,
+                  keywords: [],
+                  filter: '',
+                  components: [],
+                  skip_report: false,
+                  specificity: 1,
+                  confidence: 'high',
+                },
               ],
               prefilter: '',
               filter: '',
@@ -4936,13 +5225,57 @@ test.describe('Interaction Observation canvas', () => {
     })
   })
 
+  test('diagnostic ticket issuance is single flight and closing the selection cancels navigation', async ({ page }) => {
+    await installObservationFixture(page)
+    let issued = 0
+    let downloads = 0
+    const gate = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/interactions/interaction-atlas/debug-bundle-tickets', async (route) => {
+      issued++
+      await gate.promise
+      await route.fulfill({
+        json: {
+          data: {
+            download_url: `/api/v1/observations/debug-bundles/${'a'.repeat(64)}`,
+            expires_at: Date.now() + 60_000,
+            through_sequence: 10,
+          },
+        },
+      })
+    })
+    await page.route('**/api/v1/observations/debug-bundles/*', async (route) => {
+      downloads++
+      await route.fulfill({ status: 404 })
+    })
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
+    await node(page, 'Atlas', 'completed').getByRole('heading', { name: 'Atlas', exact: true }).click()
+    const response = page.waitForResponse((r) => r.url().endsWith('/interaction-atlas/debug-bundle-tickets'))
+    try {
+      await page.getByRole('button', { name: 'Debug bundle', exact: true }).dblclick()
+      await page.getByRole('button', { name: 'Close', exact: true }).click()
+      await node(page, 'Boreal', 'waiting_client').press('Enter')
+      await expect(
+        page
+          .getByRole('complementary', { name: 'Observation details' })
+          .getByRole('heading', { name: 'Boreal', level: 2 }),
+      ).toBeVisible()
+    } finally {
+      gate.resolve()
+    }
+    await (await response).finished()
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    expect(issued).toBe(1)
+    expect(downloads).toBe(0)
+  })
+
   test('downloads the bundle as a file without entering the application router', async ({ page }) => {
     await installObservationFixture(page)
     await page.route('**/api/v1/observations/interactions/interaction-atlas/debug-bundle-tickets', (route) =>
       route.fulfill({
         json: {
           data: {
-            download_url: '/api/v1/observations/debug-bundles/browser-export-fixture',
+            download_url: `/api/v1/observations/debug-bundles/${'a'.repeat(64)}`,
             expires_at: Date.now() + 60_000,
             through_sequence: 10,
           },
@@ -4951,7 +5284,7 @@ test.describe('Interaction Observation canvas', () => {
     )
     const emptyZip = Buffer.alloc(22)
     emptyZip.writeUInt32LE(0x06054b50)
-    await page.route('**/api/v1/observations/debug-bundles/browser-export-fixture', (route) =>
+    await page.route(`**/api/v1/observations/debug-bundles/${'a'.repeat(64)}`, (route) =>
       route.fulfill({
         contentType: 'application/zip',
         headers: { 'content-disposition': 'attachment; filename="observation.zip"', 'cache-control': 'no-store' },
@@ -5458,6 +5791,79 @@ test.describe('Interaction Observation canvas', () => {
     })
   }
 
+  test('diagnostic clear conflict keeps verification locked but dialog cancellable', async ({ page }) => {
+    await installObservationFixture(page)
+    let reads = 0
+    const gate = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/debug', async (route) => {
+      if (route.request().method() === 'DELETE')
+        return route.fulfill({ status: 409, json: { code: 'HTTP_409', message: 'private', commit_state: 'none' } })
+      if (++reads === 2) await gate.promise
+      await route.fallback()
+    })
+    await page.goto('/settings?view=advanced')
+    const clear = page.getByRole('button', { name: 'Clear debug data', exact: true })
+    await clear.click()
+    const dialog = page.getByRole('alertdialog')
+    try {
+      const confirm = dialog.getByRole('button', { name: 'Clear debug data' })
+      await confirm.click()
+      await expect.poll(() => reads).toBe(2)
+      await expect(confirm).toBeDisabled()
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await expect(dialog).toBeHidden()
+      await expect(clear).toBeDisabled()
+    } finally {
+      gate.resolve()
+    }
+    await expect(clear).toBeEnabled()
+  })
+
+  test('performance recording conflicts refresh only recording and export a ZIP', async ({ page }) => {
+    await installObservationFixture(page)
+    let writes = 0
+    let reads = 0
+    let debugReads = 0
+    const verify = Promise.withResolvers<void>()
+    await page.route('**/api/v1/observations/debug', async (route) => {
+      debugReads++
+      await route.fallback()
+    })
+    await page.route('**/api/v1/performance/recording', async (route) => {
+      if (route.request().method() === 'PUT') {
+        writes++
+        await route.fulfill({
+          status: 409,
+          json: { code: 'HTTP_409', message: 'private diagnostic', commit_state: 'none' },
+        })
+      } else {
+        reads++
+        if (reads === 2) await verify.promise
+        await route.fallback()
+      }
+    })
+    const zip = Buffer.alloc(22)
+    zip.writeUInt32LE(0x06054b50)
+    await page.route('**/api/v1/performance/export', (route) =>
+      route.fulfill({ contentType: 'application/zip', body: zip }),
+    )
+    await page.goto('/settings?view=advanced')
+    await expect(page.getByRole('button', { name: 'Clear debug data' })).toBeEnabled()
+    const recording = page.getByRole('switch', { name: 'Performance recording' })
+    await recording.click()
+    await expect.poll(() => reads).toBe(2)
+    await expect(recording).not.toBeChecked()
+    await expect(recording).toBeDisabled()
+    verify.resolve()
+    await expect(recording).toBeEnabled()
+    expect(writes).toBe(1)
+    expect(debugReads).toBe(1)
+    await expect(page.getByText('private diagnostic')).toHaveCount(0)
+    const download = page.waitForEvent('download')
+    await page.getByRole('button', { name: 'Download performance data' }).click()
+    expect((await download).suggestedFilename()).toBe('stravia-performance.zip')
+  })
+
   test('retries a failed recording query without blocking flight recorder controls', async ({ page }) => {
     await installObservationFixture(page)
     let failing = true
@@ -5467,14 +5873,14 @@ test.describe('Interaction Observation canvas', () => {
     })
     await page.goto('/settings?view=advanced')
     const diagnostics = page.getByRole('region', { name: 'Diagnostics' })
-    await expect(diagnostics).toContainText('Recording unavailable')
+    await expect(diagnostics).toContainText('Request failed')
     await expect(diagnostics.getByRole('button', { name: 'Clear debug data' })).toBeEnabled()
     const recordingSwitch = diagnostics.getByRole('switch', { name: 'Performance recording' })
     await expect(recordingSwitch).toBeHidden()
     failing = false
     await diagnostics.getByRole('button', { name: 'Retry' }).click()
     await expect(recordingSwitch).toBeEnabled()
-    await expect(diagnostics).not.toContainText('Recording unavailable')
+    await expect(diagnostics).not.toContainText('Request failed')
   })
 
   test.describe('touch input', () => {
@@ -5598,6 +6004,7 @@ test.describe('Interaction Observation canvas', () => {
       interaction_id: null,
       root_id: null,
       request_id: 'req-upstream',
+      backend_kind: 'provider',
       started_at: started,
       duration_ms: 1_250,
       provider_id: null,
@@ -5633,6 +6040,7 @@ test.describe('Interaction Observation canvas', () => {
                   started_at: started - 5_000,
                   duration_ms: 420,
                   status: 'failed',
+                  backend_kind: 'provider',
                   provider_id: null,
                   provider_name: 'Ember Provider',
                   upstream_model: 'ember-upstream-v1',
@@ -5645,6 +6053,7 @@ test.describe('Interaction Observation canvas', () => {
                   started_at: started,
                   duration_ms: 1_250,
                   status: 'failed',
+                  backend_kind: 'provider',
                   provider_id: null,
                   provider_name: 'Ember Provider',
                   upstream_model: 'ember-upstream-v1',
@@ -5710,6 +6119,7 @@ test.describe('Interaction Observation canvas', () => {
       interaction_id: null,
       root_id: null,
       request_id: `req-${index}`,
+      backend_kind: 'provider',
       started_at: startedAt + index * 1_000,
       duration_ms: 500 + index,
       provider_id: null,
@@ -5758,6 +6168,11 @@ test.describe('Interaction Observation canvas', () => {
     const pinnedAt = startedAt + 5_000
     const summary = {
       id: 'op-mcp-001',
+      trace_id: 'trace',
+      occurred_at: startedAt,
+      promotion_reason: 'error',
+      debug_status: 'complete',
+      linked_run_id: null,
       domain: 'mcp',
       subject_id: 'web_search',
       subject_name: 'web_search',
@@ -5789,6 +6204,16 @@ test.describe('Interaction Observation canvas', () => {
               ],
               checkpoints: [{ checkpoint: 'platform_step', step: 'mcp_call_tool', outcome: 'dispatched' }],
               runtime_snapshot: { stravia_version: '0.7.11', os: 'linux', arch: 'x86_64' },
+              error_fingerprint: summary.error_fingerprint,
+              linked_run_id: null,
+              trace: {
+                trace_id: 'trace',
+                enabled: true,
+                status: 'complete',
+                bytes_written: 4096,
+                event_count: 1,
+                reasons: [],
+              },
               tracing_window: [],
             },
           },
@@ -5852,6 +6277,15 @@ test.describe('Interaction Observation canvas', () => {
       const items = [
         {
           id: more ? 'second' : 'first',
+          trace_id: 'trace',
+          occurred_at: startedAt,
+          promotion_reason: 'error',
+          debug_status: 'complete',
+          linked_run_id: null,
+          http_status: null,
+          subject_name: null,
+          error_fingerprint: null,
+          error_code: null,
           domain: 'mcp',
           subject_id: 'web_search',
           pinned_at: Number(url.searchParams.get('start_at')) + (more ? 1000 : 2000),
@@ -5862,7 +6296,14 @@ test.describe('Interaction Observation canvas', () => {
       await route.fulfill({ json: { data: { items, total: more ? 2 : 3, next_cursor: more ? null : 'first' } } })
     })
     await page.goto('/logs?tab=platform-errors')
+    await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('latest failure')
+    await page.route('**/api/v1/auth/state', (route) => route.fulfill({ status: 503 }), { times: 1 })
+    await page.route('**/api/v1/observations/platform-errors**', (route) => route.fulfill({ status: 401 }), {
+      times: 1,
+    })
     await page.getByRole('button', { name: 'Older', exact: true }).click()
+    await expect(page.getByText('Authentication required.', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Retry', exact: true }).click()
     await expect.poll(() => requests.at(-1)?.searchParams.has('end_at')).toBe(true)
     await page.getByRole('button', { name: 'Load more', exact: true }).click()
     await expect(page.getByRole('table', { name: 'Platform errors' })).toContainText('earlier failure')
@@ -5887,6 +6328,11 @@ test.describe('Interaction Observation canvas', () => {
     const initialPinnedAt = startedAt + 10_000
     const initialSummary = {
       id: 'op-live-001',
+      trace_id: 'trace',
+      occurred_at: startedAt,
+      promotion_reason: 'error',
+      debug_status: 'complete',
+      linked_run_id: null,
       domain: 'provider_allowance',
       subject_id: 'grok-1',
       subject_name: 'xAI Grok',

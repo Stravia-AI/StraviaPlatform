@@ -99,6 +99,53 @@ pub(super) fn mask_matches(
     (masked, remapped.into_iter().flatten().collect())
 }
 
+/// 在原始 UTF-16 坐标中逐一核对规则与映射值，而不是只检查规则 ID。
+pub(super) fn covers_field<'a>(
+    text: &str,
+    matches: &[CredentialTextMatch],
+    expected: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+    secrets: impl Iterator<Item = &'a String>,
+) -> bool {
+    let mut offsets: Vec<_> = matches.iter().flat_map(|m| [m.start, m.end]).collect();
+    offsets.sort_unstable();
+    offsets.dedup();
+    let bytes = boundary_bytes(text, &offsets);
+    let boundary = |offset| bytes[offsets.binary_search(&offset).ok()?];
+    let mut covered = std::collections::HashSet::with_capacity(matches.len());
+    for found in matches {
+        let (Some(start), Some(end)) = (boundary(found.start), boundary(found.end)) else {
+            return false;
+        };
+        let Some(value) = text.get(start..end) else {
+            return false;
+        };
+        if !value.is_empty() {
+            covered.insert((start, end));
+        }
+        if let Some(values) = expected.get_mut(&found.rule_id) {
+            values.remove(value);
+        }
+    }
+    if expected.values().any(|values| !values.is_empty()) {
+        return false;
+    }
+    // 同值可能也出现在正则捕获上下文之外。逐字符推进以包含重叠出现；只认完整匹配，不推断部分覆盖。
+    for secret in secrets {
+        if secret.is_empty() {
+            return false;
+        }
+        let mut cursor = 0;
+        while let Some(offset) = text[cursor..].find(secret) {
+            let start = cursor + offset;
+            if !covered.contains(&(start, start + secret.len())) {
+                return false;
+            }
+            cursor = text.ceil_char_boundary(start + 1);
+        }
+    }
+    true
+}
+
 /// 把有序的 UTF-16 偏移映射为字节偏移；落在代理对内部或超出文本长度时为 `None`。
 fn boundary_bytes(text: &str, targets: &[usize]) -> Vec<Option<usize>> {
     let mut resolved = vec![None; targets.len()];
@@ -140,6 +187,34 @@ mod tests {
             end_column: 0,
             hit,
         }
+    }
+
+    #[test]
+    fn every_literal_occurrence_requires_full_coverage() {
+        let check = |text: &str, literal: &str, matches: &[CredentialTextMatch]| {
+            let value = literal.to_owned();
+            let mut expected = std::collections::HashMap::from([(
+                "rule".to_string(),
+                std::collections::HashSet::from([value.clone()]),
+            )]);
+            covers_field(text, matches, &mut expected, std::iter::once(&value))
+        };
+        let first = match_at("rule", 2, 5, true);
+        assert!(!check(
+            "x=甲乙甲 甲乙甲",
+            "甲乙甲",
+            std::slice::from_ref(&first)
+        ));
+        assert!(!check(
+            "x=甲乙甲乙甲",
+            "甲乙甲",
+            std::slice::from_ref(&first)
+        ));
+        assert!(check(
+            "x=甲乙甲 甲乙甲",
+            "甲乙甲",
+            &[first, match_at("rule", 6, 9, true)]
+        ));
     }
 
     #[test]

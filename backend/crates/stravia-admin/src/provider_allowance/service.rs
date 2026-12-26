@@ -1,3 +1,5 @@
+mod recovery;
+
 use crate::GatewayAdminExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,7 +17,9 @@ use stravia_core::db::models::{OAuthCredential, Provider, ProviderCredentialVers
 use stravia_core::plugin::{VendorCallContext, VendorRequest};
 use stravia_core::runtime_cache::RuntimeCache;
 
-use super::samples::{AllowanceSample, AllowanceSampleStore, SAMPLE_RETENTION_MILLIS};
+use super::samples::{
+    AllowanceSample, AllowanceSampleStore, SAMPLE_RETENTION_MILLIS, sample_key, scoped_items,
+};
 use super::{
     Allowance, AllowanceAmount, AllowanceCondition, AllowanceKind, ExhaustionForecast,
     ExhaustionForecastStatus, ModelAllowance, ProviderAllowanceBilling,
@@ -75,6 +79,7 @@ impl ProviderAllowanceState {
                 started_at: Instant::now(),
                 inflight: Mutex::new(HashMap::new()),
                 operations: Mutex::new(HashMap::new()),
+                reset_baselines: recovery::ResetBaselines::default(),
                 reset_requests: Mutex::new(HashMap::new()),
             }),
         }
@@ -120,16 +125,6 @@ impl ProviderAllowanceState {
     async fn cache_snapshot(
         &self,
         identity: &str,
-        snapshot: ProviderAllowanceSnapshot,
-    ) -> ProviderAllowanceSnapshot {
-        self.cache_snapshot_with_previous_identity(identity, None, snapshot)
-            .await
-    }
-
-    async fn cache_snapshot_with_previous_identity(
-        &self,
-        identity: &str,
-        previous_identity: Option<&str>,
         mut snapshot: ProviderAllowanceSnapshot,
     ) -> ProviderAllowanceSnapshot {
         let now = self.elapsed_millis();
@@ -140,16 +135,9 @@ impl ProviderAllowanceState {
         } else if snapshot.status == ProviderAllowanceStatus::Stale {
             // Read the raw entry, not `cached`: a refresh may have held the
             // previous snapshot while its absolute retention deadline elapsed.
-            // When an in-flight OAuth token refresh rotated `identity` on the
-            // same connection, fall back to `previous_identity` so last-good
-            // retention carries over without extending its deadline.
-            let mut previous: Option<Arc<CacheEntry>> =
+            // 同一账号续期不会改变键；身份变化后不得继承旧读数。
+            let previous: Option<Arc<CacheEntry>> =
                 self.inner.cache.get(CACHE_DOMAIN, identity).await;
-            if previous.is_none()
-                && let Some(prev_id) = previous_identity.filter(|prev| *prev != identity)
-            {
-                previous = self.inner.cache.get(CACHE_DOMAIN, prev_id).await;
-            }
             let expires_at = previous
                 .as_ref()
                 .and_then(|entry| entry.last_good_expires_at_millis);
@@ -198,6 +186,10 @@ impl ProviderAllowanceState {
     pub(crate) async fn changed(&self) {
         self.inner.changed.notified().await;
     }
+    pub(crate) async fn forget_recovery(&self, provider_id: &str) {
+        self.inner.reset_baselines.forget(provider_id).await;
+    }
+
     pub(crate) fn notify_changed(&self) {
         self.inner.changed.notify_one();
     }
@@ -209,9 +201,11 @@ struct ProviderAllowanceStateInner {
     started_at: Instant,
     inflight: Mutex<HashMap<String, InflightAllowanceFetch>>,
     operations: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    reset_baselines: recovery::ResetBaselines,
     reset_requests: Mutex<HashMap<(String, String), ResetSubmission>>,
 }
 
+#[derive(Clone)]
 struct ResetSubmission {
     identity: String,
     component: String,
@@ -347,7 +341,8 @@ impl AdminService {
             )
             .await?;
         let key = (provider_id.to_owned(), request.request_id.clone());
-        if let Some(submission) = state.inner.reset_requests.lock().await.get(&key)
+        let submission = state.inner.reset_requests.lock().await.get(&key).cloned();
+        if let Some(submission) = submission
             && let Some(result) = &submission.result
         {
             let latest = self
@@ -366,13 +361,17 @@ impl AdminService {
             )
             .await?;
             anyhow::ensure!(
-                identity.as_deref() == Some(submission.identity.as_str())
+                identity
+                    .as_ref()
+                    .is_some_and(|(cache, _)| cache == &submission.identity)
                     && submission.component == prepared.pinned_component().identity()
                     && submission.grant_id == request.grant_id,
                 "reset request identity changed"
             );
+            tracing::info!(%provider_id, outcome = ?result.outcome, replay = true, "provider allowance reset");
             return Ok(result.clone());
         }
+        let reset_generation = state.inner.reset_baselines.begin(provider_id).await;
         let read = self
             .gw
             .execute_prepared_vendor_once(
@@ -398,7 +397,7 @@ impl AdminService {
                 && eligible_allowance_provider(self, &latest),
             "provider changed during allowance read"
         );
-        let identity = successful_execution_identity(
+        let (identity, sample_identity) = successful_execution_identity(
             self,
             &latest,
             fingerprint.as_slice(),
@@ -422,7 +421,7 @@ impl AdminService {
             .ok_or_else(|| anyhow::anyhow!("provider does not support allowance resets"))?;
         let key = (provider_id.to_owned(), request.request_id.clone());
         let component = prepared.pinned_component().identity().to_owned();
-        let mut submissions = state.inner.reset_requests.lock().await;
+        let submissions = state.inner.reset_requests.lock().await;
         let retry = if let Some(submission) = submissions.get(&key) {
             anyhow::ensure!(
                 submission.identity == identity
@@ -449,6 +448,7 @@ impl AdminService {
             );
             false
         };
+        drop(submissions);
         if !retry {
             let grant = resets
                 .grants
@@ -464,10 +464,49 @@ impl AdminService {
                         .is_none_or(|expires| expires > chrono::Utc::now().timestamp_millis()),
                 "reset grant is unavailable"
             );
+            // 只保留首次提交前的读数。未决请求重试时，预读可能已经是恢复后的值。
+            // 采样不可用时保留进程内证据，不能把未提交误报为上游结果未知。
+            state
+                .inner
+                .reset_baselines
+                .preflight(
+                    &reset_generation,
+                    &self.allowance_samples(),
+                    &sample_identity,
+                    &snapshot,
+                )
+                .await;
         }
-        read.publication.ensure_current()?;
+        // 缓存失效也可能等待 I/O；先移除旧展示读数，避免身份复核与提交之间再次等待。
+        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
+        state.notify_changed();
+        // 同 Provider 由 operation_lock 串行化；全局请求表只在登记时短暂持锁。
+        // 最后一次存储读取在同一快照中复核启用状态、凭据状态及两种代际。
+        let current = self
+            .gw
+            .storage
+            .providers()
+            .allowance_credentials_current(
+                provider_id,
+                version,
+                read.oauth_connection_id.as_deref(),
+            )
+            .await;
+        if !matches!(current, Ok(true)) || read.publication.ensure_current().is_err() {
+            tracing::warn!(%provider_id, retry, outcome = "not_submitted", "provider allowance reset");
+            if retry {
+                return Err(super::ProviderAllowanceResetError::UnknownRequest.into());
+            }
+            return Ok(super::ProviderAllowanceResetResult {
+                outcome: super::ProviderAllowanceResetOutcome::Unavailable,
+            });
+        }
         drop(_publication_guard);
-        submissions
+        state
+            .inner
+            .reset_requests
+            .lock()
+            .await
             .entry(key.clone())
             .or_insert_with(|| ResetSubmission {
                 identity: identity.clone(),
@@ -475,11 +514,6 @@ impl AdminService {
                 grant_id: request.grant_id.clone(),
                 result: None,
             });
-        drop(submissions);
-        // Remove the old snapshot before submission, including if this future
-        // is cancelled or the remote outcome is indeterminate.
-        state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
-        state.notify_changed();
         let result = self
             .gw
             .execute_prepared_vendor_once(
@@ -496,15 +530,15 @@ impl AdminService {
             .await;
         state.inner.cache.remove(CACHE_DOMAIN, &identity).await;
         state.notify_changed();
-        let execution = result?;
-        let response = match execution.output {
-            stravia_vendor_sdk::OperationOutput::Allowance(response) => response,
-            _ => anyhow::bail!("vendor returned a non-allowance result"),
-        };
-        let result = response
-            .reset_result
-            .filter(|result| result.request_id == request.request_id)
-            .ok_or_else(|| anyhow::anyhow!("vendor did not acknowledge the reset request"))?;
+        let result = result.and_then(|execution| {
+            let stravia_vendor_sdk::OperationOutput::Allowance(response) = execution.output else {
+                anyhow::bail!("vendor returned a non-allowance result");
+            };
+            response.reset_result.filter(|result| result.request_id == request.request_id)
+                .ok_or_else(|| anyhow::anyhow!("vendor did not acknowledge the reset request"))
+        }).inspect_err(|_| {
+            tracing::warn!(%provider_id, outcome = "unknown", retry, "provider allowance reset");
+        }).map_err(|_| super::ProviderAllowanceResetError::UnknownRequest)?;
         use super::ProviderAllowanceResetOutcome as D;
         use stravia_vendor_sdk::AllowanceResetOutcome as S;
         let outcome = match result.outcome {
@@ -515,6 +549,7 @@ impl AdminService {
             S::Ineligible => D::Ineligible,
             S::Unavailable => D::Unavailable,
         };
+        tracing::info!(%provider_id, ?outcome, retry, "provider allowance reset");
         let result = super::ProviderAllowanceResetResult { outcome };
         if let Some(submission) = state.inner.reset_requests.lock().await.get_mut(&key) {
             submission.result = Some(result.clone());
@@ -602,7 +637,8 @@ impl AdminService {
         if was_suspended
             && self
                 .get_provider_allowance_suspension(provider_id)
-                .await?
+                .await
+                .map_err(|error| error.context(crate::OperationCommitted))?
                 .is_none()
         {
             tracing::info!(
@@ -638,9 +674,13 @@ impl AdminService {
             snapshot = Some(invalid_credential_snapshot(self, &provider, &identity).await);
         }
         if let Some(snapshot) = snapshot.as_mut() {
-            super::suspension::decorate(self, snapshot).await?;
+            super::suspension::decorate(self, snapshot)
+                .await
+                .map_err(|error| error.context(crate::OperationCommitted))?;
         }
-        let target = allowance_target(self, &provider, snapshot, refreshing).await?;
+        let target = allowance_target(self, &provider, snapshot, refreshing)
+            .await
+            .map_err(|error| error.context(crate::OperationCommitted))?;
         Ok(Some(super::ProviderAllowanceGuardUpdate { keys, target }))
     }
     pub async fn list_provider_allowances(&self) -> anyhow::Result<Vec<ProviderAllowanceSnapshot>> {
@@ -1125,25 +1165,60 @@ async fn fetch_provider_allowance_outcome(
         register_allowance_fetch(admin, &provider, identity, purpose).await
     };
 
-    let result = shared_fetch
-        .await
-        .map_err(|error| anyhow::anyhow!("provider allowance revalidation failed: {error:#}"));
-    if let Some(current) = admin.gw.storage.providers().get(&provider.id).await?
-        && eligible_allowance_provider(admin, &current)
-        && current.credential_invalid()
-    {
-        let identity = provider_identity(admin, &current).await?;
-        return Ok(Some(AllowanceProbeOutcome {
-            snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
-            fresh_links: None,
-        }));
-    }
-    match result {
-        Ok(Some(mut outcome)) => {
-            super::suspension::decorate(admin, &mut outcome.snapshot).await?;
-            Ok(Some(outcome))
+    let result = shared_fetch.await.map_err(|error| {
+        let shared = anyhow::anyhow!("provider allowance revalidation failed: {error:#}");
+        if error.is::<crate::OperationCommitted>() {
+            shared.context(crate::OperationCommitted)
+        } else {
+            shared
         }
-        other => other,
+    });
+    if result
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::OperationCommitted>())
+    {
+        return result;
+    }
+    let published = matches!(result, Ok(Some(_))) && purpose != AllowanceFetchPurpose::AccountLinks;
+    async {
+        if let Some(current) = admin.gw.storage.providers().get(&provider.id).await?
+            && eligible_allowance_provider(admin, &current)
+            && current.credential_invalid()
+        {
+            let identity = provider_identity(admin, &current).await?;
+            return Ok(Some(AllowanceProbeOutcome {
+                snapshot: invalid_credential_snapshot(admin, &current, &identity).await,
+                fresh_links: None,
+            }));
+        }
+        match result {
+            Ok(Some(mut outcome)) => {
+                super::suspension::decorate(admin, &mut outcome.snapshot).await?;
+                Ok(Some(outcome))
+            }
+            other => other,
+        }
+    }
+    .await
+    .map_err(|error: anyhow::Error| after_allowance_fetch(error, published))
+}
+
+fn after_allowance_fetch(error: anyhow::Error, published: bool) -> anyhow::Error {
+    if published {
+        error.context(crate::OperationCommitted)
+    } else {
+        error
+    }
+}
+
+#[test]
+fn allowance_follow_up_preserves_commit_only_after_publication() {
+    for published in [true, false] {
+        let error = after_allowance_fetch(
+            anyhow::Error::new(std::io::Error::other("readback failed")),
+            published,
+        );
+        assert_eq!(error.is::<crate::OperationCommitted>(), published);
     }
 }
 
@@ -1419,8 +1494,8 @@ async fn register_allowance_fetch(
                     if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
                         return Ok(None);
                     }
-                    let publication_identity = if let Some(version) = evidence_version {
-                        let Some(identity) = successful_execution_identity(
+                    let (publication_identity, sample_identity) = if let Some(version) = evidence_version {
+                        let Some((identity, samples)) = successful_execution_identity(
                             &admin,
                             &latest,
                             configuration_fingerprint.as_slice(),
@@ -1431,7 +1506,7 @@ async fn register_allowance_fetch(
                         else {
                             return Ok(None);
                         };
-                        identity
+                        (identity, Some(samples))
                     } else {
                         let Some(identity) = failed_execution_identity(
                             &admin,
@@ -1445,8 +1520,12 @@ async fn register_allowance_fetch(
                         else {
                             return Ok(None);
                         };
-                        identity
+                        (identity, None)
                     };
+                    if publication_identity != identity_for_future {
+                        tracing::debug!(%provider_id, reason = "identity_changed", "discarded allowance result");
+                        return Ok(None);
+                    }
 
                     // Successful guest results remain fenced until the final
                     // sample, forecast and cache publication has completed.
@@ -1464,6 +1543,9 @@ async fn register_allowance_fetch(
                     if !latest.is_enabled || !eligible_allowance_provider(&admin, &latest) {
                         return Ok(None);
                     }
+                    if snapshot.status != ProviderAllowanceStatus::Fresh {
+                        tracing::debug!(%provider_id, reason = "not_fresh", "skipped model allowance recovery");
+                    }
                     let fenced_identity = if let Some(version) = evidence_version {
                         successful_execution_identity(
                             &admin,
@@ -1472,7 +1554,7 @@ async fn register_allowance_fetch(
                             version,
                             oauth_connection_id.as_deref(),
                         )
-                        .await?
+                        .await?.map(|(cache, _)| cache)
                     } else {
                         failed_execution_identity(
                             &admin,
@@ -1488,30 +1570,29 @@ async fn register_allowance_fetch(
                         return Ok(None);
                     }
                     if links_only {
+                        tracing::debug!(%provider_id, reason = "links_only", "skipped model allowance recovery");
                         if !op_already_finished {
                             op.finish_ok().await;
                         }
                         return Ok(Some(AllowanceProbeOutcome { snapshot, fresh_links }));
                     }
                     if snapshot.status == ProviderAllowanceStatus::Fresh {
-                        if previous
-                            .as_ref()
-                            .is_some_and(|entry| allowance_increased(&entry.snapshot, &snapshot))
-                            && let Err(error) = resume_models_after_allowance_increase(
-                                &admin,
-                                &provider_id,
-                                fetch_started_at,
-                            )
-                            .await
-                        {
-                            tracing::warn!(%provider_id, %error, "failed to resume models after allowance increased");
-                        }
+                        let (Some(version), Some(sample_identity)) =
+                            (evidence_version, sample_identity.as_deref())
+                        else {
+                            return Ok(None);
+                        };
                         if purpose == AllowanceFetchPurpose::AccountVerification
-                            && admin.gw.storage.providers().resolve_verified_account_hold(&provider_id, fetch_started_at).await?
+                            && admin
+                                .gw
+                                .storage
+                                .providers()
+                                .resolve_verified_account_hold(&provider_id, fetch_started_at)
+                                .await?
                         {
                             state.notify_changed();
                         }
-                        if let Some(version) = evidence_version {
+                        {
                             // Close admission before submit reads persisted keys.
                             // A later save must receive its own evidence, while
                             // ordinary GETs can still join this publication.
@@ -1532,20 +1613,26 @@ async fn register_allowance_fetch(
                             .await;
                             state.notify_changed();
                         }
-                        if let Err(error) = admin
-                            .allowance_samples()
-                            .record_snapshot_at(&snapshot, chrono::Utc::now().timestamp_millis())
-                            .await
-                        {
-                            tracing::warn!(
-                                provider_id = %provider_id,
-                                error = ?error,
-                                "provider allowance sample write failed"
-                            );
-                        }
+                        let samples = admin.allowance_samples();
+                        let recovery = recovery::ModelRecovery {
+                            providers: admin.gw.storage.providers(),
+                            samples: &samples,
+                            identity: sample_identity,
+                            version,
+                            connection_id: oauth_connection_id.as_deref(),
+                        };
+                        recovery
+                            .apply(
+                                &state.inner.reset_baselines,
+                                previous.as_ref().map(|entry| &entry.snapshot),
+                                &snapshot,
+                                fetch_started_at,
+                            )
+                            .await;
                         if let Err(error) = apply_forecasts(
                             &mut snapshot,
-                            &admin.allowance_samples(),
+                            sample_identity,
+                            &samples,
                             chrono::Utc::now().timestamp_millis(),
                         )
                         .await
@@ -1587,13 +1674,7 @@ async fn register_allowance_fetch(
                         op.finish_ok().await;
                     }
 
-                    snapshot = state
-                        .cache_snapshot_with_previous_identity(
-                            &publication_identity,
-                            Some(&identity_for_future),
-                            snapshot,
-                        )
-                        .await;
+                    snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
                     Ok(Some(AllowanceProbeOutcome {
                         snapshot,
                         fresh_links,
@@ -1737,14 +1818,15 @@ async fn account_held_snapshot(
     snapshot
 }
 
-fn provider_configuration_digest(
-    admin: &AdminService,
-    provider: &Provider,
-) -> anyhow::Result<Sha256> {
+// 持久样本按连接与上游范围隔离，改名、原样保存及插件文案变化不切断时间序列。
+pub(crate) fn sample_scope(provider: &Provider) -> [u8; 32] {
+    sample_configuration_digest(provider).finalize().into()
+}
+
+fn sample_configuration_digest(provider: &Provider) -> Sha256 {
     let mut digest = Sha256::new();
     for value in [
         provider.id.as_str(),
-        provider.name.as_str(),
         provider.vendor.as_deref().unwrap_or_default(),
         provider.preset_key.as_deref().unwrap_or_default(),
         provider.channel.as_deref().unwrap_or("default"),
@@ -1754,6 +1836,20 @@ fn provider_configuration_digest(
         provider.adapter_credentials.as_str(),
         provider.vendor_options.as_str(),
         provider.auth_mode.as_str(),
+    ] {
+        digest.update(value.as_bytes());
+        digest.update([0]);
+    }
+    digest
+}
+
+fn provider_configuration_digest(
+    admin: &AdminService,
+    provider: &Provider,
+) -> anyhow::Result<Sha256> {
+    let mut digest = sample_configuration_digest(provider);
+    for value in [
+        provider.name.as_str(),
         provider.proxy_mode.as_str(),
         provider.updated_at.as_str(),
     ] {
@@ -1787,6 +1883,32 @@ fn provider_identity_with_oauth(
             digest.update(value.as_bytes());
             digest.update([0]);
         }
+        // 同一次续期可能切换工作区。仅选取稳定范围字段，不使用邮箱、令牌或整份 meta。
+        let meta = match serde_json::from_str::<serde_json::Value>(&credential.meta) {
+            Ok(meta) if meta.is_object() => meta,
+            _ => {
+                // 无法确认工作区的异常元数据不能跨凭据代际复用。
+                digest.update(b"invalid-meta");
+                digest.update(credential.status_version.to_be_bytes());
+                return URL_SAFE_NO_PAD.encode(digest.finalize());
+            }
+        };
+        for key in [
+            "account_id",
+            "chatgpt_account_id",
+            "chatgpt-account-id",
+            "account_uuid",
+            "organization_uuid",
+            "organization_id",
+            "workspace_id",
+            "project_id",
+        ] {
+            if let Some(value) = meta.get(key).filter(|v| !v.is_null()) {
+                digest.update(key.as_bytes());
+                digest.update(value.to_string().as_bytes());
+                digest.update([0]);
+            }
+        }
     }
     URL_SAFE_NO_PAD.encode(digest.finalize())
 }
@@ -1815,7 +1937,7 @@ async fn successful_execution_identity(
     configuration_fingerprint: &[u8],
     version: ProviderCredentialVersion,
     oauth_connection_id: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, String)>> {
     let digest = provider_configuration_digest(admin, provider)?;
     if digest.clone().finalize().as_slice() != configuration_fingerprint
         || provider.revision != version.provider_revision
@@ -1840,11 +1962,12 @@ async fn successful_execution_identity(
     {
         return Ok(None);
     }
-    Ok(Some(provider_identity_with_oauth(
-        digest,
-        credential
-            .as_ref()
-            .filter(|_| provider.auth_mode.trim() == "oauth"),
+    let credential = credential
+        .as_ref()
+        .filter(|_| provider.auth_mode.trim() == "oauth");
+    Ok(Some((
+        provider_identity_with_oauth(digest, credential),
+        provider_identity_with_oauth(sample_configuration_digest(provider), credential),
     )))
 }
 
@@ -2288,6 +2411,36 @@ fn allowance_remaining_percent(allowance: &Allowance) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+// reset_at 即使推进一个周期也不等于恢复；只认当前未耗尽且实际增加的可比读数。
+fn item_increased(
+    new: &Allowance,
+    old_percent: Option<f64>,
+    old_remaining: Option<&AllowanceAmount>,
+) -> bool {
+    if !item_available(new) {
+        return false;
+    }
+    allowance_remaining_percent(new)
+        .zip(old_percent)
+        .is_some_and(|(new, old)| new > old)
+        || new.kind == AllowanceKind::Balance
+            && new
+                .remaining
+                .as_ref()
+                .zip(old_remaining)
+                .is_some_and(|(new, old)| {
+                    new.unit == old.unit && new.currency == old.currency && new.value > old.value
+                })
+}
+
+// 插件的有效比例优先于不透明单位的剩余值，但不能覆盖明确的耗尽状态。
+fn item_available(item: &Allowance) -> bool {
+    item.condition != Some(AllowanceCondition::Exhausted)
+        && allowance_remaining_percent(item)
+            .or_else(|| item.remaining.as_ref().map(|amount| amount.value))
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+}
+
 fn allowance_increased(
     previous: &ProviderAllowanceSnapshot,
     current: &ProviderAllowanceSnapshot,
@@ -2297,24 +2450,16 @@ fn allowance_increased(
             previous.iter().any(|old| {
                 old.key == new.key
                     && old.kind == new.kind
-                    && (allowance_remaining_percent(new)
-                        .zip(allowance_remaining_percent(old))
-                        .is_some_and(|(new, old)| new > old)
-                        || new.kind == AllowanceKind::Balance
-                            && new
-                                .remaining
-                                .as_ref()
-                                .zip(old.remaining.as_ref())
-                                .is_some_and(|(new, old)| {
-                                    new.unit == old.unit
-                                        && new.currency == old.currency
-                                        && new.value > old.value
-                                }))
+                    && item_increased(
+                        new,
+                        allowance_remaining_percent(old),
+                        old.remaining.as_ref(),
+                    )
             })
         })
     }
 
-    // 失败刷新可能保留上次成功的数值；没有上一份成功读数时，这次只建立基线。
+    // 失败刷新可能保留上次成功的数值；没有成功读数的缓存不能作基线。
     previous.fetched_at.is_some()
         && current.status == ProviderAllowanceStatus::Fresh
         && (any_increased(&previous.allowances, &current.allowances)
@@ -2325,29 +2470,39 @@ fn allowance_increased(
             }))
 }
 
-async fn resume_models_after_allowance_increase(
-    admin: &AdminService,
-    provider_id: &str,
-    fetch_started_at: i64,
-) -> anyhow::Result<()> {
-    let providers = admin.gw.storage.providers();
-    let now = chrono::Utc::now().timestamp_millis();
-    if providers
-        .model_allowance_suspensions()
-        .await?
-        .get(provider_id)
-        .is_some_and(|models| models.values().any(|&until| until > now))
-    {
-        // 刷新开始后收到的新拒绝不可被这次读取解除。
-        providers
-            .clear_model_allowance_suspensions(provider_id, None, fetch_started_at)
-            .await?;
+fn increased_since_samples(
+    identity: &str,
+    current: &ProviderAllowanceSnapshot,
+    samples: &[AllowanceSample],
+) -> bool {
+    let mut by_key = HashMap::new();
+    for sample in samples {
+        // 同一毫秒有重复键时，无法确认哪条是最后一次读取。
+        by_key
+            .entry(sample.allowance_key.as_str())
+            .and_modify(|row| *row = None)
+            .or_insert(Some(sample));
     }
-    Ok(())
+    scoped_items(current).any(|(model, item)| {
+        let key = sample_key(identity, model, item);
+        let Some(Some(old)) = by_key.get(key.as_str()) else {
+            return false;
+        };
+        let remaining = old
+            .remaining_value
+            .zip(old.amount_unit.as_ref())
+            .map(|(value, unit)| AllowanceAmount {
+                value,
+                unit: unit.clone(),
+                currency: old.currency.clone(),
+            });
+        item_increased(item, sample_remaining_percent(old), remaining.as_ref())
+    })
 }
 
 async fn apply_forecasts(
     snapshot: &mut ProviderAllowanceSnapshot,
+    identity: &str,
     store: &AllowanceSampleStore,
     now: i64,
 ) -> anyhow::Result<()> {
@@ -2364,7 +2519,11 @@ async fn apply_forecasts(
             })
             .unwrap_or_else(|| now.saturating_sub(SAMPLE_RETENTION_MILLIS));
         let samples = store
-            .list_for_item(&snapshot.provider_id, &allowance.key, since)
+            .list_for_item(
+                &snapshot.provider_id,
+                &sample_key(identity, None, allowance),
+                since,
+            )
             .await?;
         allowance.forecast = forecast_allowance(allowance, &samples);
     }
@@ -2698,7 +2857,7 @@ mod tests {
         assert_eq!(type_id(None, None), "");
     }
 
-    fn cached_snapshot(status: ProviderAllowanceStatus) -> ProviderAllowanceSnapshot {
+    pub(super) fn cached_snapshot(status: ProviderAllowanceStatus) -> ProviderAllowanceSnapshot {
         ProviderAllowanceSnapshot {
             provider_id: "provider".into(),
             provider_name: "Provider".into(),
@@ -2718,6 +2877,177 @@ mod tests {
             suspension: None,
             account_hold: None,
         }
+    }
+
+    #[tokio::test]
+    async fn sample_recovery_requires_same_connection_scope_kind_and_balance_unit()
+    -> anyhow::Result<()> {
+        let store = AllowanceSampleStore::memory();
+        let mut current = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        store.record_snapshot_at("first", &current, 100).await?;
+        let samples = store.latest_snapshot("provider", 0).await?;
+        current.allowances[0].remaining.as_mut().unwrap().value += 1.0;
+        assert!(increased_since_samples("first", &current, &samples));
+        assert!(!increased_since_samples("second", &current, &samples));
+        let mut different = current.clone();
+        different.allowances[0].remaining.as_mut().unwrap().unit = "other".into();
+        assert!(!increased_since_samples("first", &different, &samples));
+        let mut legacy = samples.clone();
+        legacy[0].allowance_key = current.allowances[0].key.clone();
+        assert!(!increased_since_samples("first", &current, &legacy));
+
+        current.models.push(ModelAllowance {
+            model: "model".into(),
+            allowances: std::mem::take(&mut current.allowances),
+        });
+        assert!(!increased_since_samples("first", &current, &samples));
+        current.models[0].allowances[0].used_percent = Some(100.0);
+        store.record_snapshot_at("first", &current, 200).await?;
+        let samples = store.latest_snapshot("provider", 0).await?;
+        current.models[0].allowances[0].used_percent = Some(0.0);
+        assert!(increased_since_samples("first", &current, &samples));
+        current.models[0].allowances[0].kind = AllowanceKind::QuotaWindow;
+        assert!(!increased_since_samples("first", &current, &samples));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebind_while_reading_samples_cannot_resume_another_connection() -> anyhow::Result<()> {
+        use stravia_core::db::models::UpsertOAuthCredential;
+        use stravia_core::provider_models::{
+            NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+            ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+        };
+        use stravia_core::storage::{MemoryStorage, Storage};
+        let storage = MemoryStorage::new(vec![provider_with(None, None)], vec![], vec![]);
+        let providers = storage.providers();
+        let bound = providers
+            .bind_oauth("provider", 0, UpsertOAuthCredential::default())
+            .await?;
+        let oauth = storage.oauth_credentials().get("provider").await?.unwrap();
+        storage
+            .provider_models()
+            .create(
+                NewProviderModelRecord {
+                    provider_id: "provider".into(),
+                    model_id: "model".into(),
+                    source_kind: ProviderModelSourceKind::Manual,
+                    snapshot_state: SnapshotState::Unregistered,
+                    source_metadata: None,
+                    metadata_source_provider_id: None,
+                    presence: ProviderModelPresence::Present,
+                    selection_policy: ProviderModelSelectionPolicy::Auto,
+                    metadata: ProviderModelMetadata::bare("model"),
+                },
+                None,
+            )
+            .await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        providers
+            .record_model_allowance_suspension("provider", "model", 1, now + 60000)
+            .await?;
+        let samples = AllowanceSampleStore::memory();
+        let mut current = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        samples.record_snapshot_at("first", &current, now).await?;
+        current.allowances[0].remaining.as_mut().unwrap().value += 1.0;
+        let recovery = recovery::ModelRecovery {
+            providers,
+            samples: &samples,
+            identity: "first",
+            version: ProviderCredentialVersion {
+                provider_revision: bound.revision,
+                oauth_status_version: Some(oauth.status_version),
+            },
+            connection_id: Some(&oauth.connection_id),
+        };
+        let baselines = recovery::ResetBaselines::default();
+        let AllowanceSampleStore::Memory(rows) = &samples else {
+            unreachable!()
+        };
+        let gate = rows.write().await;
+        let apply = recovery.apply(&baselines, None, &current, 2);
+        tokio::pin!(apply);
+        assert!(futures::poll!(&mut apply).is_pending());
+        providers
+            .bind_oauth("provider", bound.revision, UpsertOAuthCredential::default())
+            .await?;
+        drop(gate);
+        apply.await;
+        assert!(providers.model_allowance_suspensions().await?["provider"].contains_key("model"));
+        Ok(())
+    }
+
+    #[test]
+    fn sample_scope_ignores_name_and_save_timestamp_but_tracks_connection_configuration() {
+        let mut provider = provider_with(None, None);
+        let identity =
+            |p: &Provider| provider_identity_with_oauth(sample_configuration_digest(p), None);
+        let initial = identity(&provider);
+        provider.updated_at = "2026-12-24T00:00:00Z".into();
+        provider.revision += 1;
+        assert_eq!(initial, identity(&provider));
+        provider.name = "renamed".into();
+        assert_eq!(initial, identity(&provider));
+        provider.base_url = "https://other.example".into();
+        assert_ne!(initial, identity(&provider));
+    }
+
+    #[tokio::test]
+    async fn opaque_zero_does_not_override_a_recovered_fraction() -> anyhow::Result<()> {
+        let mut item = sdk_item("USD");
+        item.kind = "quota_window".into();
+        item.remaining = Some(stravia_vendor_sdk::AllowanceAmount {
+            value: "0".into(),
+            unit: "unknown".into(),
+            currency: None,
+        });
+        item.used_percent = Some("100".into());
+        item.condition = Some("exhausted".into());
+        let mut previous = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        previous.allowances = vec![map_allowance(item.clone())?];
+        let store = AllowanceSampleStore::memory();
+        store.record_snapshot_at("workspace", &previous, 1).await?;
+        let rows = store.latest_snapshot("provider", 0).await?;
+        let mut current = previous.clone();
+        for (used, condition, expected) in [
+            ("50", "normal", true),
+            ("50", "exhausted", false),
+            ("100", "normal", false),
+        ] {
+            item.used_percent = Some(used.into());
+            item.condition = Some(condition.into());
+            current.allowances = vec![map_allowance(item.clone())?];
+            assert_eq!(allowance_increased(&previous, &current), expected);
+            assert_eq!(
+                increased_since_samples("workspace", &current, &rows),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reset_clock_drift_is_not_recovery_and_exhaustion_vetoes_an_increase() {
+        let mut previous = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        let item = &mut previous.allowances[0];
+        item.kind = AllowanceKind::QuotaWindow;
+        item.remaining = None;
+        item.used_percent = Some(0.0);
+        let reset = 1_798_703_369_000;
+        item.reset_at = Some(reset);
+        let mut current = previous.clone();
+        for drift in [1_000, 41 * 60_000, 7 * 86_400_000] {
+            current.allowances[0].reset_at = Some(reset + drift);
+            for used in [0.0, 1.0] {
+                current.allowances[0].used_percent = Some(used);
+                assert!(!allowance_increased(&previous, &current));
+            }
+        }
+        previous.allowances[0].used_percent = Some(100.0);
+        current.allowances[0].used_percent = Some(0.0);
+        assert!(allowance_increased(&previous, &current));
+        current.allowances[0].condition = Some(AllowanceCondition::Exhausted);
+        assert!(!allowance_increased(&previous, &current));
     }
 
     #[test]
@@ -2847,44 +3177,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_snapshot_carries_stale_retention_across_rotated_identity_without_extending_deadline()
-     {
-        let mut state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+    async fn stale_retention_cannot_cross_workspaces() {
+        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
         let fresh = cached_snapshot(ProviderAllowanceStatus::Fresh);
-        state
-            .cache_snapshot("old-token-identity", fresh.clone())
-            .await;
-        Arc::get_mut(&mut state.inner)
-            .expect("sole state owner")
-            .started_at = Instant::now() - SNAPSHOT_RETENTION / 2;
-        let mut stale = fresh.clone();
+        state.cache_snapshot("first-workspace", fresh.clone()).await;
+        let mut stale = fresh;
         stale.status = ProviderAllowanceStatus::Stale;
-        stale.error = Some(safe_error(
-            ProviderAllowanceErrorCategory::UpstreamUnavailable,
-        ));
-
-        let carried = state
-            .cache_snapshot_with_previous_identity(
-                "new-token-identity",
-                Some("old-token-identity"),
-                stale.clone(),
-            )
-            .await;
-        assert_eq!(carried, stale);
-        let cached = state
-            .cached("new-token-identity")
-            .await
-            .expect("stale snapshot carried across rotated token identity");
-        assert_eq!(cached.snapshot, stale);
-        assert!(!state.is_recently_sampled(&cached));
-
-        Arc::get_mut(&mut state.inner)
-            .expect("sole state owner")
-            .started_at = Instant::now() - SNAPSHOT_RETENTION - Duration::from_secs(1);
-        assert!(
-            state.cached("new-token-identity").await.is_none(),
-            "carried stale snapshot must not extend original last-good retention"
-        );
+        let discarded = state.cache_snapshot("other-workspace", stale).await;
+        assert_eq!(discarded.status, ProviderAllowanceStatus::Error);
+        assert!(discarded.allowances.is_empty());
+        assert!(state.cached("other-workspace").await.is_none());
     }
 
     #[test]
@@ -3079,7 +3381,7 @@ mod tests {
         };
         let store = AllowanceSampleStore::memory();
         store
-            .record_snapshot_at(&snapshot, first_at)
+            .record_snapshot_at("identity", &snapshot, first_at)
             .await
             .expect("first sample");
         snapshot.allowances[0]
@@ -3088,18 +3390,22 @@ mod tests {
             .expect("remaining")
             .value = 10.0;
         store
-            .record_snapshot_at(&snapshot, second_at)
+            .record_snapshot_at("identity", &snapshot, second_at)
             .await
             .expect("second sample");
 
         let samples = store
-            .list_for_item("provider", "balance_usd", first_at)
+            .list_for_item(
+                "provider",
+                &sample_key("identity", None, &snapshot.allowances[0]),
+                first_at,
+            )
             .await
             .expect("samples");
         assert_eq!(samples.len(), 2);
         assert!(samples.iter().all(|sample| sample.reset_at.is_none()));
 
-        apply_forecasts(&mut snapshot, &store, second_at)
+        apply_forecasts(&mut snapshot, "identity", &store, second_at)
             .await
             .expect("forecast");
         let forecast = &snapshot.allowances[0].forecast;

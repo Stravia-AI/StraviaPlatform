@@ -3,26 +3,63 @@ use super::*;
 pub struct GatewayBuilder {
     config: GatewayConfig,
     storage: Option<DynStorage>,
-    hooks: Vec<Arc<dyn Hook>>,
-    tools: Vec<Arc<dyn PlatformTool>>,
-    dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
-    public_tools: Vec<Arc<dyn PublicTool>>,
-    tool_catalog_provider: Option<Arc<dyn crate::public_tools::ToolCatalogProvider>>,
-    agent_definitions: Vec<stravia_runtime_contract::agent::AgentDefinitionSpec>,
-    web_provider_factories: Vec<Arc<dyn stravia_web_access::WebProviderFactory>>,
-    public_read_fetch_policy_hook: Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>,
-    policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
-    extension_factory: Option<Arc<dyn GatewayExtensionFactory>>,
-    project_lifecycle_hook: Option<Arc<dyn crate::project::ProjectLifecycleHook>>,
-    worker_delete_guard: Option<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
-    maintenance_sweep_hook: Option<Arc<dyn stravia_worker::MaintenanceSweepHook>>,
-    worker_entitlement_provider: Option<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
-    worker_admission_policy: Option<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
-    worker_extension_handlers: Vec<Arc<dyn stravia_worker::WorkerExtensionHandler>>,
-    worker_engine_upstream_source: Option<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
-    media_preprocessor_backend: Option<Arc<dyn stravia_media::MediaPreprocessorBackend>>,
-    worker_control_plane_config: Option<stravia_worker::WorkerControlPlaneConfig>,
+    host_migrations: Option<Arc<dyn migrations::HostMigrations>>,
+    setup: ExtensionSetup,
     admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
+}
+
+#[derive(Default)]
+pub(super) struct ExtensionSetup {
+    pub factory: Option<Arc<dyn GatewayExtensionFactory>>,
+    pub control_config: Option<stravia_worker::WorkerControlPlaneConfig>,
+    extensions: GatewayExtensions,
+}
+
+impl ExtensionSetup {
+    pub(super) fn with_factory(factory: Option<Arc<dyn GatewayExtensionFactory>>) -> Self {
+        Self {
+            factory,
+            ..Default::default()
+        }
+    }
+
+    // 显式传入的单值项优先；列表保持 Builder 在前、工厂在后的注册顺序。
+    pub(super) async fn resolve(self, gateway: &Gateway) -> anyhow::Result<GatewayExtensions> {
+        let mut ext = self.extensions;
+        if let Some(factory) = self.factory {
+            let host = gateway.host_extensions(factory.as_ref()).await?;
+            ext.hooks.extend(host.hooks);
+            ext.platform_tools.extend(host.platform_tools);
+            ext.dynamic_tool_loaders.extend(host.dynamic_tool_loaders);
+            ext.public_tools.extend(host.public_tools);
+            ext.agent_definitions.extend(host.agent_definitions);
+            ext.web_provider_factories
+                .extend(host.web_provider_factories);
+            ext.worker_extension_handlers
+                .extend(host.worker_extension_handlers);
+            ext.resource_lifecycle_hook = host.resource_lifecycle_hook;
+            ext.public_read_fetch_policy_hook = ext
+                .public_read_fetch_policy_hook
+                .or(host.public_read_fetch_policy_hook);
+            ext.tool_catalog_provider = ext.tool_catalog_provider.or(host.tool_catalog_provider);
+            ext.policy_resolver = ext.policy_resolver.or(host.policy_resolver);
+            ext.project_lifecycle_hook = ext.project_lifecycle_hook.or(host.project_lifecycle_hook);
+            ext.worker_delete_guard = ext.worker_delete_guard.or(host.worker_delete_guard);
+            ext.maintenance_sweep_hook = ext.maintenance_sweep_hook.or(host.maintenance_sweep_hook);
+            ext.worker_entitlement_provider = ext
+                .worker_entitlement_provider
+                .or(host.worker_entitlement_provider);
+            ext.worker_admission_policy =
+                ext.worker_admission_policy.or(host.worker_admission_policy);
+            ext.worker_engine_upstream_source = ext
+                .worker_engine_upstream_source
+                .or(host.worker_engine_upstream_source);
+            ext.media_preprocessor_backend = ext
+                .media_preprocessor_backend
+                .or(host.media_preprocessor_backend);
+        }
+        Ok(ext)
+    }
 }
 
 impl GatewayBuilder {
@@ -31,27 +68,17 @@ impl GatewayBuilder {
         Self {
             config,
             storage: None,
-            hooks: Vec::new(),
-            tools: Vec::new(),
-            dynamic_tool_loaders: Vec::new(),
-            public_tools: Vec::new(),
-            tool_catalog_provider: None,
-            agent_definitions: Vec::new(),
-            web_provider_factories: Vec::new(),
-            public_read_fetch_policy_hook: None,
-            policy_resolver: None,
-            extension_factory: None,
-            project_lifecycle_hook: None,
-            worker_delete_guard: None,
-            maintenance_sweep_hook: None,
-            worker_entitlement_provider: None,
-            worker_admission_policy: None,
-            worker_extension_handlers: Vec::new(),
-            worker_engine_upstream_source: None,
-            media_preprocessor_backend: None,
-            worker_control_plane_config: None,
+            host_migrations: None,
+            setup: ExtensionSetup::default(),
             admin_runtime: None,
         }
+    }
+
+    /// 在核心迁移前持锁预检两份账本，随后依次应用核心和宿主迁移。
+    /// 仅适用于由网关打开的持久存储，不可与 `storage` 同用。
+    pub fn host_migrations(mut self, host: Arc<dyn migrations::HostMigrations>) -> Self {
+        self.host_migrations = Some(host);
+        self
     }
 
     pub fn storage(mut self, storage: DynStorage) -> Self {
@@ -60,12 +87,12 @@ impl GatewayBuilder {
     }
 
     pub fn hook(mut self, hook: Arc<dyn Hook>) -> Self {
-        self.hooks.push(hook);
+        self.setup.extensions.hooks.push(hook);
         self
     }
 
     pub fn platform_tool(mut self, tool: Arc<dyn PlatformTool>) -> Self {
-        self.tools.push(tool);
+        self.setup.extensions.platform_tools.push(tool);
         self
     }
 
@@ -73,13 +100,13 @@ impl GatewayBuilder {
         mut self,
         loader: Arc<dyn crate::hook::DynamicPlatformToolLoader>,
     ) -> Self {
-        self.dynamic_tool_loaders.push(loader);
+        self.setup.extensions.dynamic_tool_loaders.push(loader);
         self
     }
 
     /// 注册公开工具。启动时拒绝重复名称或无效 schema；Agent 仍需显式装配工具版本。
     pub fn public_tool(mut self, tool: Arc<dyn PublicTool>) -> Self {
-        self.public_tools.push(tool);
+        self.setup.extensions.public_tools.push(tool);
         self
     }
 
@@ -88,12 +115,12 @@ impl GatewayBuilder {
         mut self,
         provider: Arc<dyn crate::public_tools::ToolCatalogProvider>,
     ) -> Self {
-        self.tool_catalog_provider = Some(provider);
+        self.setup.extensions.tool_catalog_provider = Some(provider);
         self
     }
 
     pub fn extension_factory(mut self, factory: Arc<dyn GatewayExtensionFactory>) -> Self {
-        self.extension_factory = Some(factory);
+        self.setup.factory = Some(factory);
         self
     }
 
@@ -101,7 +128,7 @@ impl GatewayBuilder {
         mut self,
         definition: stravia_runtime_contract::agent::AgentDefinitionSpec,
     ) -> Self {
-        self.agent_definitions.push(definition);
+        self.setup.extensions.agent_definitions.push(definition);
         self
     }
 
@@ -110,7 +137,7 @@ impl GatewayBuilder {
         mut self,
         factory: Arc<dyn stravia_web_access::WebProviderFactory>,
     ) -> Self {
-        self.web_provider_factories.push(factory);
+        self.setup.extensions.web_provider_factories.push(factory);
         self
     }
 
@@ -119,14 +146,14 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn crate::web_access::PublicReadFetchPolicyHook>,
     ) -> Self {
-        self.public_read_fetch_policy_hook = Some(hook);
+        self.setup.extensions.public_read_fetch_policy_hook = Some(hook);
         self
     }
 
     /// Install an external [`crate::policy::PolicyResolver`] enforced fail-closed
     /// across inference and platform capability gates.
     pub fn policy_resolver(mut self, resolver: Arc<dyn crate::policy::PolicyResolver>) -> Self {
-        self.policy_resolver = Some(resolver);
+        self.setup.extensions.policy_resolver = Some(resolver);
         self
     }
 
@@ -134,7 +161,7 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn crate::project::ProjectLifecycleHook>,
     ) -> Self {
-        self.project_lifecycle_hook = Some(hook);
+        self.setup.extensions.project_lifecycle_hook = Some(hook);
         self
     }
 
@@ -142,7 +169,7 @@ impl GatewayBuilder {
         mut self,
         guard: Arc<dyn stravia_worker::WorkerDeleteGuard>,
     ) -> Self {
-        self.worker_delete_guard = Some(guard);
+        self.setup.extensions.worker_delete_guard = Some(guard);
         self
     }
 
@@ -150,7 +177,7 @@ impl GatewayBuilder {
         mut self,
         backend: Arc<dyn stravia_media::MediaPreprocessorBackend>,
     ) -> Self {
-        self.media_preprocessor_backend = Some(backend);
+        self.setup.extensions.media_preprocessor_backend = Some(backend);
         self
     }
 
@@ -158,7 +185,7 @@ impl GatewayBuilder {
         mut self,
         hook: Arc<dyn stravia_worker::MaintenanceSweepHook>,
     ) -> Self {
-        self.maintenance_sweep_hook = Some(hook);
+        self.setup.extensions.maintenance_sweep_hook = Some(hook);
         self
     }
 
@@ -166,7 +193,7 @@ impl GatewayBuilder {
         mut self,
         provider: Arc<dyn stravia_worker::WorkerEntitlementProvider>,
     ) -> Self {
-        self.worker_entitlement_provider = Some(provider);
+        self.setup.extensions.worker_entitlement_provider = Some(provider);
         self
     }
 
@@ -174,7 +201,7 @@ impl GatewayBuilder {
         mut self,
         policy: Arc<dyn stravia_worker::WorkerAdmissionPolicy>,
     ) -> Self {
-        self.worker_admission_policy = Some(policy);
+        self.setup.extensions.worker_admission_policy = Some(policy);
         self
     }
 
@@ -182,7 +209,10 @@ impl GatewayBuilder {
         mut self,
         handler: Arc<dyn stravia_worker::WorkerExtensionHandler>,
     ) -> Self {
-        self.worker_extension_handlers.push(handler);
+        self.setup
+            .extensions
+            .worker_extension_handlers
+            .push(handler);
         self
     }
 
@@ -190,7 +220,7 @@ impl GatewayBuilder {
         mut self,
         source: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
     ) -> Self {
-        self.worker_engine_upstream_source = Some(source);
+        self.setup.extensions.worker_engine_upstream_source = Some(source);
         self
     }
 
@@ -198,7 +228,7 @@ impl GatewayBuilder {
         mut self,
         config: stravia_worker::WorkerControlPlaneConfig,
     ) -> Self {
-        self.worker_control_plane_config = Some(config);
+        self.setup.control_config = Some(config);
         self
     }
 
@@ -207,162 +237,22 @@ impl GatewayBuilder {
         self
     }
 
+    /// 复用准备好的存储，在后台任务启动前完成工厂准备和扩展安装。准备或安装失败时中止启动。
     pub async fn build(self) -> anyhow::Result<Gateway> {
-        let Self {
-            config,
-            storage,
-            mut hooks,
-            mut tools,
-            mut dynamic_tool_loaders,
-            mut public_tools,
-            mut tool_catalog_provider,
-            mut agent_definitions,
-            mut web_provider_factories,
-            mut public_read_fetch_policy_hook,
-            mut policy_resolver,
-            extension_factory,
-            mut project_lifecycle_hook,
-            mut worker_delete_guard,
-            mut maintenance_sweep_hook,
-            mut worker_entitlement_provider,
-            mut worker_admission_policy,
-            mut worker_extension_handlers,
-            mut worker_engine_upstream_source,
-            mut media_preprocessor_backend,
-            worker_control_plane_config,
-            admin_runtime,
-        } = self;
-        let mut gateway = if let Some(storage) = storage {
-            Gateway::from_storage_with_admin(config, storage, admin_runtime).await?
+        let mut prepared = if let Some(storage) = self.storage {
+            anyhow::ensure!(
+                self.host_migrations.is_none(),
+                "host migrations require gateway-managed storage"
+            );
+            PreparedGateway {
+                config: self.config,
+                runtime: (RuntimeStorageKind::Memory, storage, None, None),
+                admin_runtime: None,
+            }
         } else {
-            let mut prepared = Gateway::prepare(config).await?;
-            if let Some(runtime) = admin_runtime {
-                prepared = prepared.admin_runtime(runtime);
-            }
-            prepared.start().await?
+            Gateway::prepare_with_migrations(self.config, self.host_migrations.as_deref()).await?
         };
-        if let Some(factory) = extension_factory {
-            let ext = factory.build_extensions(&gateway.background_clone());
-            hooks.extend(ext.hooks);
-            tools.extend(ext.platform_tools);
-            dynamic_tool_loaders.extend(ext.dynamic_tool_loaders);
-            public_tools.extend(ext.public_tools);
-            agent_definitions.extend(ext.agent_definitions);
-            web_provider_factories.extend(ext.web_provider_factories);
-            if public_read_fetch_policy_hook.is_none() {
-                public_read_fetch_policy_hook = ext.public_read_fetch_policy_hook;
-            }
-            if tool_catalog_provider.is_none() {
-                tool_catalog_provider = ext.tool_catalog_provider;
-            }
-            if policy_resolver.is_none() {
-                policy_resolver = ext.policy_resolver;
-            }
-            if project_lifecycle_hook.is_none() {
-                project_lifecycle_hook = ext.project_lifecycle_hook;
-            }
-            if worker_delete_guard.is_none() {
-                worker_delete_guard = ext.worker_delete_guard;
-            }
-            if maintenance_sweep_hook.is_none() {
-                maintenance_sweep_hook = ext.maintenance_sweep_hook;
-            }
-            if worker_entitlement_provider.is_none() {
-                worker_entitlement_provider = ext.worker_entitlement_provider;
-            }
-            if worker_admission_policy.is_none() {
-                worker_admission_policy = ext.worker_admission_policy;
-            }
-            worker_extension_handlers.extend(ext.worker_extension_handlers);
-            if worker_engine_upstream_source.is_none() {
-                worker_engine_upstream_source = ext.worker_engine_upstream_source;
-            }
-            if media_preprocessor_backend.is_none() {
-                media_preprocessor_backend = ext.media_preprocessor_backend;
-            }
-        }
-        let mut registry = stravia_web_access::WebProviderRegistry::new();
-        for factory in web_provider_factories {
-            registry.register(factory).map_err(anyhow::Error::msg)?;
-        }
-        gateway.web_provider_registry = Arc::new(registry);
-        if let Some(hook) = public_read_fetch_policy_hook {
-            *gateway.public_read_fetch_policy_hook.write() = Some(hook);
-        }
-        if let Some(resolver) = policy_resolver {
-            gateway.policy_resolver = resolver;
-        }
-        if let Some(provider) = tool_catalog_provider {
-            gateway.tool_catalog_provider = provider;
-        }
-        if let Some(hook) = project_lifecycle_hook {
-            *gateway.project_lifecycle_hook.write() = hook;
-        }
-        if let Some(guard) = worker_delete_guard {
-            *gateway.worker_delete_guard.write() = guard;
-        }
-        if let Some(backend) = media_preprocessor_backend {
-            *gateway.media_preprocessor_backend.write() = backend;
-        }
-        if let Some(hook) = maintenance_sweep_hook {
-            *gateway.maintenance_sweep_hook.write() = hook;
-        }
-        if let Some(provider) = worker_entitlement_provider {
-            *gateway.worker_entitlement_provider.write() = provider;
-        }
-        if let Some(policy) = worker_admission_policy {
-            *gateway.worker_admission_policy.write() = policy;
-        }
-        if !worker_extension_handlers.is_empty() {
-            *gateway.worker_extension_registry.write() =
-                stravia_worker::WorkerExtensionRegistry::new(worker_extension_handlers)?;
-        }
-        if let Some(source) = worker_engine_upstream_source {
-            *gateway.worker_engine_upstream_source.write() = source;
-        }
-        if let Some(control_config) = worker_control_plane_config {
-            gateway.worker_connection_registry =
-                Arc::new(stravia_worker::InMemoryWorkerConnectionRegistry::new(
-                    Arc::clone(&gateway.storage) as stravia_worker::DynWorkerStorage,
-                    Arc::clone(&gateway.instance_id),
-                    stravia_worker::WorkerControlSeams {
-                        admission_policy: Arc::clone(&gateway.worker_admission_policy),
-                        entitlement_provider: Arc::clone(&gateway.worker_entitlement_provider),
-                        extension_registry: Arc::clone(&gateway.worker_extension_registry),
-                    },
-                    control_config,
-                ));
-            let scheduler = Arc::new(stravia_worker::WorkerDownloadScheduler::new(
-                Arc::clone(&gateway.storage) as stravia_worker::DynWorkerStorage,
-                Arc::clone(&gateway.worker_connection_registry),
-            ));
-            gateway.worker_download_scheduler = Arc::clone(&scheduler);
-            let cancel = gateway.lifecycle.cancellation.clone();
-            gateway.lifecycle.spawn(async move {
-                scheduler.run_event_loop(cancel).await;
-            });
-        }
-        gateway.generation_chains = generation_chain::GenerationChain::from_turn_chain(
-            Arc::clone(&gateway.turn_chains),
-            gateway.artifact_store.clone(),
-            gateway.runtime_cache.clone(),
-            gateway.retention.clone(),
-        )
-        .with_history_markers(Arc::clone(&gateway.history_markers))
-        .with_redaction_references()
-        .with_prompt_admissions(gateway.storage.prompt_admissions())
-        .with_atomic_state(gateway.storage.vendor_plugins().clone())
-        .with_compaction(gateway.compaction.clone());
-        gateway.install_model_turn();
-        configure_gateway_extensions(
-            &mut gateway,
-            hooks,
-            tools,
-            dynamic_tool_loaders,
-            public_tools,
-            agent_definitions,
-        )
-        .await?;
-        Ok(gateway)
+        prepared.admin_runtime = self.admin_runtime;
+        prepared.start_configured(self.setup).await
     }
 }

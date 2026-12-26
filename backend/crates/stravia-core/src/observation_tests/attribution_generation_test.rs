@@ -23,6 +23,7 @@ fn tool_call(id: &str) -> AiItem {
         id: id.into(),
         name: "lookup".into(),
         arguments: serde_json::json!({"q": id}).to_string(),
+        format: Default::default(),
     })
 }
 

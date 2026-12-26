@@ -1,6 +1,13 @@
+import { useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin, isLicenseAcceptanceRequiredError } from '#lib/admin-client.js'
+import {
+  admin,
+  isLicenseAcceptanceRequiredError,
+  workerWriteGuard,
+  workerNeedsVerification,
+  runWorkerWrite,
+} from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { EnqueueModelDownloadRequest, HardwareFitEstimate, HubKind } from '#lib/types/worker.js'
 import type { LicenseGateContext, LiveDownloadJob } from '#lib/worker-models-workspace.js'
@@ -23,6 +30,8 @@ type Gate =
 
 /** One worker-scoped enqueue flow. A failed confirmation stays open for retry with the same payload. */
 export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownloadJob, stay: boolean) => void) {
+  const client = useQueryClient()
+  const locked = workerWriteGuard(client, 'worker-downloads')
   let gate = $state.raw<Gate | undefined>()
   let error = $state.raw<unknown>()
   let pending = $state(false)
@@ -38,22 +47,24 @@ export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownlo
   }
 
   async function enqueue(intent: PendingDownloadIntent) {
-    if (pending || disposed) return
+    if (pending || locked(workerId) || disposed) return
     pending = true
     error = undefined
     try {
-      if (gate?.kind === 'license' && !gate.accepted) {
-        await admin.workers.models.acceptLicense(workerId, {
-          model_source_key: gate.context.modelSourceKey,
-          license_id: gate.context.licenseId,
-        })
+      await runWorkerWrite(client, 'worker-downloads', workerId, async () => {
+        if (gate?.kind === 'license' && !gate.accepted) {
+          await admin.workers.models.acceptLicense(workerId, {
+            model_source_key: gate.context.modelSourceKey,
+            license_id: gate.context.licenseId,
+          })
+          if (disposed) return
+          gate = { ...gate, accepted: true }
+        }
+        const job = await admin.workers.downloads.enqueue(workerId, intent.payload)
         if (disposed) return
-        gate = { ...gate, accepted: true }
-      }
-      const job = await admin.workers.downloads.enqueue(workerId, intent.payload)
-      if (disposed) return
-      gate = undefined
-      onCreated(job, Boolean(intent.stayOnCurrentTab))
+        gate = undefined
+        onCreated(job, Boolean(intent.stayOnCurrentTab))
+      })
     } catch (cause) {
       if (disposed) return
       if (isLicenseAcceptanceRequiredError(cause)) {
@@ -73,6 +84,9 @@ export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownlo
             gatedTokenConfigured: cause.gatedTokenConfigured,
           },
         }
+      } else if (workerNeedsVerification(cause)) {
+        gate = undefined
+        toast.error(localizeBackendErrorMessage(cause))
       } else if (gate) {
         error = cause
       } else {
@@ -90,6 +104,9 @@ export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownlo
     get license() {
       return gate?.kind === 'license' ? gate.context : null
     },
+    get locked() {
+      return locked(workerId)
+    },
     get pending() {
       return pending
     },
@@ -98,7 +115,7 @@ export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownlo
     },
     dismiss,
     submit(intent: PendingDownloadIntent) {
-      if (gate || pending || disposed) return
+      if (gate || pending || locked(workerId) || disposed) return
       if (intent.hardwareFit?.tier === 'insufficient_memory') gate = { kind: 'memory', intent }
       else void enqueue(intent)
     },

@@ -2,7 +2,7 @@
 import type { createSpendEditor } from '#lib/spend-editor.svelte.js'
 import DateTimePicker from '#lib/components/date-time-picker.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeAccountError } from '#lib/backend-error.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -65,7 +65,7 @@ function setAmount(value: unknown) {
       <RequestFailure
         class="col-span-full"
         title={m.currency_not_loaded()}
-        message={localizeBackendErrorMessage(editor.currency.error)}
+        message={localizeAccountError(editor.currency.error)}
         retry={() => editor.currency.refetch()}
         retrying={editor.currency.isFetching} />
     {:else if !editor.symbol}
@@ -131,7 +131,7 @@ function setAmount(value: unknown) {
     {/if}
     {#if editor.symbol && policy && editor.schedule.error}
       <RequestFailure
-        message={m.spend_preview_failed({ reason: localizeBackendErrorMessage(editor.schedule.error) })}
+        message={m.spend_preview_failed({ reason: localizeAccountError(editor.schedule.error) })}
         retry={() => editor.schedule.refetch()}
         retrying={editor.schedule.isFetching} />
     {:else if editor.symbol && !issue}

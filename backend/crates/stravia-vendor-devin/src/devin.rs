@@ -76,6 +76,7 @@ pub(crate) fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: true,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
@@ -211,6 +212,7 @@ fn infer(
 ) -> Result<OperationOutput, PluginError> {
     let token = session_token(&provider)?;
     let platform = client_platform(&provider)?;
+    request.generation.max_tokens = Some(provider.output_budget(request.generation.max_tokens));
     crate::codec::devin_connect::prepare_request(&mut request);
     let configured_model = provider
         .model
@@ -245,9 +247,7 @@ fn infer(
     {
         request.model = selector::selector_with_level(&request.model, value);
     }
-    stravia_vendor_common::ensure_native_platform();
-    stravia_vendor_sdk::codec::normalize_request_tool_results(&mut request)
-        .map_err(|err| err.into_request_plugin_error())?;
+    normalize_tool_results(&mut request)?;
     request.stream.enabled = true;
 
     let affinity = provider
@@ -774,6 +774,20 @@ fn connect_http_error_kind(bytes: &[u8]) -> Option<ErrorKind> {
         .then(|| ErrorKind::upstream(Some(AiErrorKind::InvalidRequest), None))
 }
 
+fn normalize_tool_results(
+    request: &mut stravia_protocol_contract::protocol::ir::AiRequest,
+) -> Result<(), PluginError> {
+    // FIFO 会为重复结果分配其他未完成的调用 ID。先按原始 ID 校验指令边界。
+    let (_, projected) =
+        stravia_protocol_contract::protocol::ir::instructions::project_instructions(&request.items);
+    for item in projected {
+        item.map_err(|message| error(ErrorKind::Invalid, message))?;
+    }
+    stravia_vendor_common::ensure_native_platform();
+    stravia_vendor_sdk::codec::normalize_request_tool_results(request)
+        .map_err(|err| err.into_request_plugin_error())
+}
+
 fn error(kind: ErrorKind, message: impl Into<String>) -> PluginError {
     PluginError {
         kind,
@@ -785,6 +799,30 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> PluginError {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+
+    #[test]
+    fn repeated_result_cannot_complete_a_different_call_before_a_reminder() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, AiRequest, Role, ToolCall};
+        let call = |id: &str| AiItem::function_call(ToolCall::json(id, "read", "{}"));
+        let mut reminder = AiItem::output_text("review");
+        reminder.role = Role::Developer;
+        let mut req = AiRequest::new(
+            "model",
+            vec![
+                call("a"),
+                call("b"),
+                AiItem::function_call_output("a", serde_json::json!("first")),
+                AiItem::function_call_output("a", serde_json::json!("again")),
+                reminder,
+            ],
+        );
+        let error = normalize_tool_results(&mut req).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::Invalid));
+        assert_eq!(req.items[3].tool_call_id.as_deref(), Some("a"));
+        req.items[3].tool_call_id = Some("b".into());
+        normalize_tool_results(&mut req).unwrap();
+        assert_eq!(req.items[3].tool_call_id.as_deref(), Some("b"));
+    }
 
     struct TestCell {
         snapshot: std::cell::RefCell<stravia_vendor_sdk::state::Snapshot>,

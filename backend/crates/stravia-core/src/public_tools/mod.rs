@@ -17,11 +17,15 @@ mod accounting;
 pub(crate) mod bridge;
 pub(crate) mod catalog;
 mod files;
+pub(crate) mod history_cursor;
 pub use files::ToolFile;
 #[cfg(any(test, feature = "test-support"))]
 pub mod read;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) mod read;
+
+/// 仅供实例内部签发 CLI 历史分页；普通设置接口不得读写该项。
+pub const CLI_HISTORY_CURSOR_KEY_SETTING: &str = "cli_history_cursor_signing_key";
 
 const TOOL_DEADLINE: Duration = Duration::from_secs(60);
 
@@ -30,6 +34,7 @@ const TOOL_DEADLINE: Duration = Duration::from_secs(60);
 pub struct ToolContext {
     pub subject: ToolSubject,
     pub project_id: String,
+    pub(crate) tool_call_id: Option<String>,
     pub(crate) read_scope: ReadExposureScope,
     read_disabled: bool,
     cli_history: bool,
@@ -39,6 +44,8 @@ pub struct ToolContext {
     request_cancellation: Option<stravia_runtime_contract::CancellationToken>,
     // ReadTool 在注册表构造前创建，只有入口持有包含所有宿主工具的完整目录。
     result_gateway: Option<Arc<crate::Gateway>>,
+    // 具体工具分支完成权限检查后才接管本次入口观测和窗口策略。
+    cli_admission: Option<Arc<parking_lot::Mutex<Option<accounting::CliAdmission>>>>,
     pub(crate) result_only: bool,
 }
 
@@ -61,6 +68,7 @@ impl ToolContext {
         Self {
             subject: ToolSubject::ApiKey(stravia_runtime_contract::Principal::new(api_key_id)),
             project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+            tool_call_id: None,
             read_scope: ReadExposureScope::FULL,
             read_disabled: false,
             cli_history: false,
@@ -69,6 +77,7 @@ impl ToolContext {
             execution: None,
             request_cancellation: None,
             result_gateway: None,
+            cli_admission: None,
             result_only: false,
         }
     }
@@ -78,6 +87,7 @@ impl ToolContext {
         Self {
             subject: ToolSubject::Cli { user_id },
             project_id,
+            tool_call_id: None,
             read_scope: ReadExposureScope::FULL,
             read_disabled: false,
             cli_history: false,
@@ -86,6 +96,7 @@ impl ToolContext {
             execution: None,
             request_cancellation: None,
             result_gateway: None,
+            cli_admission: None,
             result_only: false,
         }
     }
@@ -137,6 +148,16 @@ impl ToolContext {
         self
     }
 
+    pub(crate) fn tool_root(&self) -> crate::rpm::RootRequest {
+        let root = crate::rpm::RootRequest::default();
+        if let ToolSubject::ApiKey(principal) = &self.subject
+            && let Some(key) = principal.api_key_id()
+        {
+            root.bind_key_project(key, &self.project_id);
+        }
+        root
+    }
+
     /// 仅从已授权工具上下文构造执行主体，不从私有数据引用推断权限。
     pub fn execution_principal(&self) -> stravia_runtime_contract::Principal {
         match &self.subject {
@@ -175,6 +196,7 @@ impl ToolContext {
         Self {
             subject: ToolSubject::ApiKey(stravia_runtime_contract::Principal::new(api_key_id)),
             project_id: crate::db::models::DEFAULT_PROJECT_ID.to_owned(),
+            tool_call_id: None,
             read_scope: ReadExposureScope::FULL,
             read_disabled: false,
             cli_history: false,
@@ -186,6 +208,7 @@ impl ToolContext {
             }),
             request_cancellation: None,
             result_gateway: None,
+            cli_admission: None,
             result_only: false,
         }
     }
@@ -226,6 +249,24 @@ pub struct ToolError {
 }
 
 impl ToolError {
+    /// CLI 目录和调度错误的交付状态；已交付的工具业务错误仍使用成功信封。
+    /// 调度取消不是客户端断连，沿用 CLI 的服务不可用状态。
+    pub fn cli_status(&self) -> http::StatusCode {
+        use http::StatusCode;
+        match self.code {
+            "unauthorized" => StatusCode::UNAUTHORIZED,
+            "authorization_failed" | "tool_unavailable" => StatusCode::FORBIDDEN,
+            "tool_not_found" => StatusCode::NOT_FOUND,
+            "invalid_input" => StatusCode::BAD_REQUEST,
+            "user_spend_limit" | "project_spend_limit" | "user_rpm_limit" | "project_rpm_limit" => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            "timeout" => StatusCode::GATEWAY_TIMEOUT,
+            code => crate::instance_window::WindowError::status_for_code(code)
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
     /// 用稳定错误码与可向调用者展示的消息构造错误。
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
@@ -704,19 +745,21 @@ impl AuthorizedTools {
         cancellation: CancellationToken,
     ) -> Result<(ToolOutput, Vec<ArtifactRef>), ToolError> {
         self.check_principal().await?;
-        if matches!(self.context.subject, ToolSubject::Cli { .. }) {
-            // 复合工具还有其他可见类型时，不能仅凭工具名放行被关闭的生成请求和附件。
-            if name == crate::media_generation::platform::TOOL_NAME
-                && match arguments["type"].as_str() {
-                    Some("image") => !self.context.generate_scope.image,
-                    Some("speech") => !self.context.generate_scope.speech,
-                    _ => false,
+        let mut context = self.context.clone();
+        if matches!(context.subject, ToolSubject::Cli { .. }) {
+            // 可见性须按请求的生成类型检查；另一种可用不能代替本次授权。
+            if name == crate::media_generation::platform::TOOL_NAME {
+                match arguments["type"].as_str() {
+                    Some("image") => context.generate_scope.speech = false,
+                    Some("speech") => context.generate_scope.image = false,
+                    _ => {}
                 }
-            {
-                return Err(ToolError::new(
-                    "tool_unavailable",
-                    "Generation type disabled",
-                ));
+                if !context.generate_scope.image && !context.generate_scope.speech {
+                    return Err(ToolError::new(
+                        "tool_unavailable",
+                        "Generation type disabled",
+                    ));
+                }
             }
             // 不让已收回的扩展或只在其他作用域存在的同名工具进入根准入。
             if !self.cli_exposes(name)
@@ -731,13 +774,11 @@ impl AuthorizedTools {
                 return Err(ToolError::new("tool_not_found", "Unknown tool"));
             }
         }
-        let mut context = self.context.clone();
         context.request_cancellation = Some(cancellation);
-        crate::rpm::scope_root_request(crate::rpm::RootRequest::default(), async {
-            match &context.subject {
+        crate::rpm::scope_root_request(context.tool_root(), async {
+            match &self.context.subject {
                 ToolSubject::Cli { user_id } => {
-                    self.call_cli(user_id, name, arguments, &context, files)
-                        .await
+                    Box::pin(self.call_cli(user_id, name, arguments, &mut context, files)).await
                 }
                 ToolSubject::ApiKey(_) => {
                     if files.is_some() {

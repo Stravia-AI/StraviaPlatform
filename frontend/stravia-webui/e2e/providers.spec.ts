@@ -1,7 +1,10 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Page } from '@playwright/test'
 
+import type { ManagedProvider } from '../src/lib/generated/admin/types.gen'
 import type { ProviderMetadata } from '../src/lib/types'
-import { prepareApp } from './prepare-app'
+import { midConversationField } from '../test/provider-mid-conversation'
+import { prepareApp, routePage } from './prepare-app'
 
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
@@ -29,12 +32,12 @@ for (const locale of ['en-US', 'zh-CN']) {
         earliest_reset_at: 1788883200000,
       },
     }
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.clock.setFixedTime(provider.allowance_suspension.earliest_reset_at - 65 * 60_000)
     const reset = locale === 'en-US' ? 'Expected to reset in 1h 5m' : '预计 1 小时 5 分钟后重置'
     await page.route('**/api/v1/providers/paused-provider', (route) => route.fulfill({ json: { data: provider } }))
     await page.route('**/api/v1/providers/paused-provider/models', (route) =>
-      route.fulfill({ json: { data: { models: [] } } }),
+      route.fulfill({ json: { data: { ...routePage([]) } } }),
     )
     await page.goto('/providers')
     await expect(
@@ -103,9 +106,9 @@ test('Provider detail header names the provider, keeps status on the title row, 
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/unnamed-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
 
   await page.goto('/providers/unnamed-provider?view=connection')
@@ -156,15 +159,15 @@ test('Provider detail checks the current draft, separates stages, and never save
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/providers/check-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
 
   const requests: Array<{ method: string; body: CheckRequestBody }> = []
   const saves: string[] = []
   page.on('request', (request) => {
-    if (request.method() === 'PUT' && new URL(request.url()).pathname === '/api/v1/providers/check-provider') {
+    if (request.method() === 'PATCH' && new URL(request.url()).pathname === '/api/v1/providers/check-provider') {
       saves.push(request.url())
     }
   })
@@ -277,14 +280,14 @@ test('Provider detail checks the current draft, separates stages, and never save
   gateForStale = true
   await testButton.click()
   await expect(testButton).toHaveAttribute('aria-busy', 'true')
+  await expect.poll(() => requests.length).toBe(5)
+  const cancelled = page.waitForEvent('requestfailed', (request) =>
+    request.url().endsWith('/api/v1/providers/check-provider/test'),
+  )
   await page.locator('#provider-base-url').fill('https://later.invalid/v1')
   await expect(testButton).toHaveAttribute('aria-busy', 'false')
-  const staleResponse = page.waitForResponse(
-    (response) =>
-      response.url().endsWith('/api/v1/providers/check-provider/test') && response.request().method() === 'POST',
-  )
   staleRelease.resolve()
-  await (await staleResponse).finished()
+  expect((await cancelled).failure()?.errorText).toContain('ABORTED')
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
   await expect(configurationAlert).toHaveCount(0)
   expect(requests).toHaveLength(5)
@@ -357,7 +360,7 @@ test('service cards filter sign-in methods and use host logos before letter fall
       },
     },
   ] satisfies ProviderMetadata[]
-  await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: descriptors } }))
+  await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage(descriptors) } }))
   let failLogo = false
   const logoRequests: string[] = []
   await page.route('**/api/v1/catalog/providers/*/logo', async (route) => {
@@ -457,7 +460,9 @@ for (const width of [1440, 320]) {
       { id: 'deepseek/deepseek-v4-flash-thinking-preview-20261020', name: 'DeepSeek V4 Flash Thinking Preview' },
     ]
     await page.route('**/api/v1/catalog/models', (route) =>
-      route.fulfill({ json: { revision: 'long-names', generated_at: '2026-08-20T14:01:40Z', models } }),
+      route.fulfill({
+        json: { data: { revision: 'long-names', generated_at: '2026-08-20T14:01:40Z', ...routePage(models) } },
+      }),
     )
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/models/new')
@@ -557,10 +562,10 @@ test('configured Providers table shows available inventory, upstream activity an
     { id: 'route-c', model_id: 'model-c', targets: [routeTarget('other-provider')] },
   ]
   await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({ json: { data: configuredProviders } })
+    await route.fulfill({ json: { data: routePage(configuredProviders) } })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: linkedRoutes } })
+    await route.fulfill({ json: { data: routePage(linkedRoutes) } })
   })
   await page.route('**/api/v1/stats/providers**', async (route) => {
     await route.fulfill({
@@ -663,7 +668,7 @@ test('configured Providers table shows available inventory, upstream activity an
   await table.getByRole('button', { name: 'Sort Available models ascending' }).click()
   await expect(table.getByRole('row').nth(1)).toContainText('Alpha Service')
   await page.route('**/api/v1/providers/zeta-provider/models', (route) =>
-    route.fulfill({ json: { data: { models: [] } } }),
+    route.fulfill({ json: { data: { ...routePage([]) } } }),
   )
   await zeta.getByRole('link', { name: '1', exact: true }).click()
   await expect(page.getByRole('link', { name: 'Upstream models', exact: true })).toHaveAttribute('aria-current', 'page')
@@ -675,7 +680,7 @@ test('configured Providers table shows available inventory, upstream activity an
 
 test('provider editor selects a service before validating its configuration', async ({ page }) => {
   let previewAttempts = 0
-  await page.route('**/api/v1/providers/configuration-preview', async (route) => {
+  await page.route('**/api/v1/providers/actions/configuration-preview', async (route) => {
     previewAttempts += 1
     const input = route.request().postDataJSON() as { base_url: string }
     await route.fulfill({
@@ -765,7 +770,7 @@ test('Provider draft submission locks editing and dismissal until a failed write
   const writeGate = Promise.withResolvers<void>()
   let previewStarted = false
   let writes = 0
-  await page.route('**/api/v1/providers/configuration-preview', async (route) => {
+  await page.route('**/api/v1/providers/actions/configuration-preview', async (route) => {
     previewStarted = true
     const input = route.request().postDataJSON() as { base_url: string }
     await previewGate.promise
@@ -775,7 +780,7 @@ test('Provider draft submission locks editing and dismissal until a failed write
     if (route.request().method() !== 'POST') return route.fallback()
     writes += 1
     await writeGate.promise
-    await route.fulfill({ status: 500, json: { error: 'Fixture write rejected' } })
+    await route.fulfill({ status: 422, json: { error: 'Fixture write rejected' } })
   })
 
   await page.goto('/providers')
@@ -813,7 +818,7 @@ test('Provider draft submission locks editing and dismissal until a failed write
     await expect(name).toHaveValue('Unsubmitted fixture')
     await expect(baseUrl).toHaveValue('https://fixture.example/v1')
     await expect(secret).toHaveValue('fixture-only-provider-secret')
-    await expect(page.getByText(/Fixture write rejected/)).toBeVisible()
+    await expect(page.getByText(/Request failed/)).toBeVisible()
     expect(writes).toBe(1)
     // 写入失败后草稿仍在：取消先确认，放弃后才关闭。
     await page.getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -828,34 +833,92 @@ test('Provider draft submission locks editing and dismissal until a failed write
   }
 })
 
-test('editing a Provider keeps saved credentials write-only', async ({ page }) => {
-  const credentialProvider = {
-    id: 'credential-provider',
-    name: 'Credential Provider',
-    vendor: 'openai',
-    channel: 'default',
-    protocol: 'openai-compatible',
-    base_url: 'https://credential.example/v1',
-    proxy_mode: 'none',
-    vendor_options: {},
-    configured_credential_fields: ['api_key'],
-    is_enabled: true,
-    created_at: '2026-01-01T00:00:00Z',
-    updated_at: '2026-01-01T00:00:00Z',
+const credentialProvider = {
+  id: 'credential-provider',
+  name: 'Credential Provider',
+  vendor: 'openai',
+  channel: 'default',
+  protocol: 'openai-compatible',
+  base_url: 'https://credential.example/v1',
+  proxy_mode: 'none',
+  vendor_options: {},
+  configured_credential_fields: ['api_key'],
+  is_enabled: true,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+}
+
+test('editing a Provider blocks saving unrecognized mid-conversation settings on a non-custom vendor', async ({
+  page,
+}) => {
+  const provider = {
+    ...credentialProvider,
+    vendor_options: { mid_conversation_system: 'native', api_key: 'legacy-option' },
   }
+  const writes: string[] = []
+  page.on('request', (request) => {
+    if (request.method() === 'PATCH' && new URL(request.url()).pathname.startsWith('/api/v1/providers/')) {
+      writes.push(request.url())
+    }
+  })
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
+  await page.goto(`/providers/${provider.id}?view=connection`)
+  await expect(page.getByLabel('API key', { exact: true })).toBeVisible()
+  const warning = page.getByRole('alert').filter({ hasText: 'Saved settings unrecognized by current plugin' })
+  await expect(warning).toBeVisible()
+  await expect(warning).toContainText('mid_conversation_system')
+  await expect(warning).toContainText('api_key')
+  const apiKey = page.getByLabel('API key', { exact: true })
+  await expect(apiKey).toHaveValue('')
+  await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
+  const endpoint = `**/api/v1/providers/${provider.id}/test`
+  await page.route(endpoint, (route) => route.fulfill({ json: { data: { status: 'unsupported' } } }))
+  const check = async (credentials: Record<string, string>) => {
+    const pending = page.waitForRequest(endpoint)
+    await page.getByRole('button', { name: 'Test connection', exact: true }).click()
+    const request = await pending
+    expect(request.method()).toBe('POST')
+    expect(request.postDataJSON()).toEqual({
+      configuration: {
+        provider_id: provider.id,
+        vendor_id: provider.vendor,
+        channel: provider.channel,
+        protocol: provider.protocol,
+        base_url: provider.base_url,
+        options: {},
+        credentials,
+      },
+      proxy_mode: provider.proxy_mode,
+    })
+    await expect(page.getByText('Configuration checked.', { exact: false })).toBeVisible()
+  }
+  await check({})
+  await apiKey.fill('new-input')
+  await check({ api_key: 'new-input' })
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+  await expect(apiKey).toHaveValue('')
+  await check({})
+  expect(writes).toEqual([])
+  await expect(warning).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
+})
+
+test('editing a Provider keeps saved credentials write-only', async ({ page }) => {
   let updateBody: Record<string, unknown> | undefined
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [credentialProvider] } })
+      await route.fulfill({ json: { data: routePage([credentialProvider]) } })
       return
     }
     if (path === '/providers/credential-provider/models' && request.method() === 'GET') {
       await route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               {
                 id: 'test-model',
                 name: 'GPT Test',
@@ -866,13 +929,13 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
                 specification: { limit: { context: 128000 }, modalities: null },
                 revision: 1,
               },
-            ],
+            ]),
           },
         },
       })
       return
     }
-    if (path === '/providers/credential-provider' && request.method() === 'PUT') {
+    if (path === '/providers/credential-provider' && request.method() === 'PATCH') {
       updateBody = request.postDataJSON()
       await route.fulfill({ json: { data: credentialProvider } })
       return
@@ -884,6 +947,7 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
   await expect(page.getByRole('heading', { name: credentialProvider.name })).toBeVisible()
   await expect(page.getByRole('link', { name: 'Upstream models' })).toBeVisible()
   await expect(page.getByLabel('API key', { exact: true })).toHaveValue('')
+  await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
   await page.getByRole('button', { name: 'Save connection' }).click()
 
   await expect.poll(() => updateBody).toBeDefined()
@@ -891,6 +955,170 @@ test('editing a Provider keeps saved credentials write-only', async ({ page }) =
   expect(updateBody).not.toHaveProperty('vendor')
   expect(updateBody).not.toHaveProperty('channel')
   expect(updateBody).toMatchObject({ vendor_options: {} })
+  expect(updateBody).not.toHaveProperty('vendor_options.mid_conversation_system')
+  expect(updateBody).not.toHaveProperty('options')
+})
+
+test.describe('Mid-conversation instructions', () => {
+  test.beforeEach(async ({ page }) => {
+    const common = {
+      plugin: { id: 'base', name: 'Base' },
+      channels: [
+        {
+          id: 'default',
+          name: { 'en-US': 'Default' },
+          protocol: 'openai-compatible',
+          default_base_url: 'https://fixture.invalid/v1',
+          capabilities: ['infer', 'config_validation'],
+        },
+      ],
+      capabilities: ['infer', 'config_validation'],
+    }
+    const data = [
+      {
+        ...common,
+        provider_id: 'custom',
+        display_name: 'Custom',
+        config_fields: [midConversationField],
+        config_groups: [{ id: 'advanced', label: { 'en-US': 'Advanced', 'zh-CN': '高级设置' } }],
+      },
+      { ...common, provider_id: 'openai', display_name: 'OpenAI', config_fields: [], config_groups: [] },
+    ]
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage(data) } }))
+  })
+
+  test('creates with auto, restores the saved role and updates all three modes', async ({ page }) => {
+    const provider = {
+      id: 'custom-connection',
+      name: 'Custom',
+      vendor: 'custom',
+      channel: 'default',
+      protocol: 'openai-compatible',
+      base_url: 'https://fixture.invalid/v1',
+      proxy_mode: 'system',
+      vendor_options: { mid_conversation_system: 'auto' },
+      configured_credential_fields: [],
+      is_enabled: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    const creates: unknown[] = []
+    const updates: unknown[] = []
+    await page.route('**/api/v1/providers', (route) => {
+      const request = route.request()
+      if (request.method() === 'GET')
+        return route.fulfill({ json: { data: routePage(creates.length ? [provider] : []) } })
+      if (request.method() !== 'POST') return route.fallback()
+      const body = request.postDataJSON()
+      creates.push(body)
+      provider.vendor_options = body.vendor_options
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
+      const request = route.request()
+      if (request.method() !== 'PATCH') return route.fallback()
+      const body = request.postDataJSON()
+      updates.push(body)
+      provider.vendor_options = body.vendor_options
+      return route.fulfill({ json: { data: provider } })
+    })
+    await page.goto('/providers')
+    await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+    await page.getByRole('button', { name: /^Custom / }).click()
+    const field = page.getByRole('group', { name: 'Advanced' }).getByLabel('Mid-conversation instructions')
+    await expect(field).toContainText('Automatic')
+    await field.click()
+    await page.getByRole('option', { name: 'Native roles' }).click()
+    await expect(field).toContainText('Native roles')
+    await page.getByLabel('Connection name').fill('Discarded name')
+    await page.getByLabel('Base URL', { exact: true }).fill('https://discarded.invalid/v1')
+    await page.getByRole('tab', { name: 'Choose provider' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+    await page.getByRole('tab', { name: 'Connection details' }).click()
+    await expect(field).toContainText('Automatic')
+    await expect(page.getByLabel('Connection name')).toHaveValue(provider.name)
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue(provider.base_url)
+    const preview = page.waitForRequest('**/api/v1/providers/actions/configuration-preview')
+    await page.getByRole('button', { name: 'Connect', exact: true }).click()
+    expect((await preview).postDataJSON().options).toEqual({ mid_conversation_system: 'auto' })
+    await expect
+      .poll(() => creates)
+      .toEqual([
+        {
+          name: provider.name,
+          source: {
+            type: 'custom',
+            vendor: provider.vendor,
+            channel: provider.channel,
+            protocol: provider.protocol,
+            base_url: provider.base_url,
+          },
+          credential: { type: 'none' },
+          proxy_mode: provider.proxy_mode,
+          vendor_options: { mid_conversation_system: 'auto' },
+        },
+      ])
+    expect(updates).toHaveLength(0)
+    await expect(page).toHaveURL(/\/providers\/custom-connection/)
+    await page.goto(`/providers/${provider.id}?view=connection`)
+    for (const [mode, label] of [
+      ['native', 'Native roles'],
+      ['user_reminder', 'User reminders'],
+      ['auto', 'Automatic'],
+    ]) {
+      await field.click()
+      await page.getByRole('option', { name: label, exact: true }).click()
+      const index = updates.length
+      await page.getByRole('button', { name: 'Save connection' }).click()
+      await expect
+        .poll(() => updates[index])
+        .toEqual({
+          name: provider.name,
+          base_url: provider.base_url,
+          proxy_mode: provider.proxy_mode,
+          vendor_options: { mid_conversation_system: mode },
+        })
+      await expect(page.getByRole('button', { name: 'Save connection' })).toBeEnabled()
+      await page.reload()
+      await expect(field).toContainText(label)
+    }
+    expect(creates).toHaveLength(1)
+    expect(updates).toHaveLength(3)
+    await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+    await page.reload()
+    const localized = page.getByRole('group', { name: '高级设置' }).getByLabel('对话内指令')
+    await expect(localized).toContainText('自动')
+    await localized.click()
+    await expect(page.getByRole('option', { name: '原生角色' })).toBeVisible()
+    await expect(page.getByRole('option', { name: '用户提醒' })).toBeVisible()
+  })
+
+  test('switching away from custom removes the override from preview and create', async ({ page }) => {
+    await page.goto('/providers')
+    await page.getByRole('button', { name: /Add (your first )?provider/ }).click()
+    await page.getByRole('button', { name: /^Custom / }).click()
+    const field = page.getByLabel('Mid-conversation instructions')
+    await field.click()
+    await page.getByRole('option', { name: 'Native roles' }).click()
+    await expect(field).toContainText('Native roles')
+    await page.getByRole('tab', { name: 'Choose provider' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+    await page.getByRole('button', { name: /^OpenAI API key$/ }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI')
+    await expect(field).toHaveCount(0)
+    const preview = page.waitForRequest('**/api/v1/providers/actions/configuration-preview')
+    const create = page.waitForRequest(
+      (req) => new URL(req.url()).pathname === '/api/v1/providers' && req.method() === 'POST',
+    )
+    await page.getByRole('button', { name: 'Connect', exact: true }).click()
+    const configuration = (await preview).postDataJSON()
+    expect(configuration.vendor_id).toBe('openai')
+    expect(configuration.options).toEqual({})
+    const body = (await create).postDataJSON()
+    expect(body.source.vendor).toBe('openai')
+    expect(body.vendor_options).toEqual({})
+    expect(body).not.toHaveProperty('options')
+  })
 })
 
 test('Provider configuration follows plugin field visibility conditions', async ({ page }) => {
@@ -911,7 +1139,7 @@ test('Provider configuration follows plugin field visibility conditions', async 
   await page.route('**/api/v1/vendors*', async (route) => {
     await route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             provider_id: provider.vendor,
             plugin: { id: provider.vendor, name: 'Conditional fixture plugin' },
@@ -965,12 +1193,12 @@ test('Provider configuration follows plugin field visibility conditions', async 
               model_metadata_format: 1,
             },
           },
-        ],
+        ]),
       },
     })
   })
   await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({ json: { data: [provider] } })
+    await route.fulfill({ json: { data: routePage([provider]) } })
   })
 
   await page.goto(`/providers/${provider.id}?view=connection`)
@@ -993,7 +1221,7 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
     base_url: 'https://api.openai.com/v1',
     proxy_mode: 'none',
     channel: 'codex',
-    vendor_options: {},
+    vendor_options: { mid_conversation_system: 'native' },
     configured_credential_fields: [],
     is_enabled: true,
     created_at: '2026-01-01T00:00:00Z',
@@ -1003,7 +1231,7 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     await route.fallback()
@@ -1018,16 +1246,344 @@ test('OAuth Provider connection view reconnects the saved vendor channel', async
   await page.getByRole('button', { name: 'Sign in again' }).click()
   const popup = await popupPromise
   await popup.close()
-  expect((await initRequest).postDataJSON()).toMatchObject({
+  const configuration = {
+    provider_id: provider.id,
     vendor_id: provider.vendor,
     channel: provider.channel,
-    proxy_mode: 'none',
-    callback_mode: 'auto',
-  })
+    proxy_mode: provider.proxy_mode,
+    protocol: provider.protocol,
+    base_url: provider.base_url,
+    options: {},
+    credentials: {},
+  }
+  expect((await initRequest).postDataJSON()).toEqual({ ...configuration, callback_mode: 'auto', locale: 'en-US' })
   await expect(page.getByText('Waiting for authorization…')).toBeVisible()
   await page.getByRole('button', { name: 'Cancel sign-in' }).click()
   await expect(page.getByRole('button', { name: 'Sign in again' })).toBeVisible()
+  await page.getByRole('tab', { name: 'Refresh token', exact: true }).click()
+  await page.getByRole('textbox', { name: 'Refresh token', exact: true }).fill('fixture-input')
+  const refresh = page.waitForRequest('**/api/v1/oauth/sessions/refresh-token')
+  await page.getByRole('button', { name: 'Verify & authorize', exact: true }).click()
+  const refreshRequest = await refresh
+  expect(refreshRequest.method()).toBe('POST')
+  expect(refreshRequest.postDataJSON()).toEqual({ ...configuration, refresh_token: 'fixture-input' })
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save connection' })).toBeDisabled()
 })
+
+for (const mode of [
+  'oauth',
+  'api-key',
+  'binding-failure',
+  'refresh-failure',
+  'get-failure',
+  'unknown',
+  'unchecked-unknown',
+  'unchecked-failure',
+]) {
+  test(`Duplicate provider waits for Connect and uses fresh credentials (${mode})`, async ({ page, context }) => {
+    const oauth = mode === 'oauth'
+    const copyTargets = mode !== 'api-key' && !mode.startsWith('unchecked')
+    const unknown = mode.endsWith('unknown')
+    const source = {
+      id: 'original',
+      name: 'Original',
+      vendor: oauth ? 'openai-codex' : 'custom',
+      channel: oauth ? 'codex' : 'default',
+      protocol: oauth ? 'open-responses' : 'openai-compatible',
+      base_url: 'https://fixture.invalid/v1',
+      proxy_mode: 'none',
+      is_enabled: true,
+      vendor_options: {
+        device_id: 'private-device',
+        token: 'private-token',
+        ...(!oauth && { mid_conversation_system: 'native' }),
+      },
+      configured_credential_fields: ['api_key'],
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+    const copy = { ...source, id: 'connected', name: 'Renamed', vendor_options: {} }
+    const providers: Array<typeof source | typeof copy> = [source]
+    if (!oauth) {
+      await page.route('**/api/v1/vendors', (route) =>
+        route.fulfill({
+          json: {
+            data: routePage([
+              {
+                provider_id: source.vendor,
+                plugin: { id: 'base', name: 'Base' },
+                display_name: 'Custom',
+                channels: [
+                  {
+                    id: source.channel,
+                    name: { 'en-US': 'Default' },
+                    capabilities: ['infer', 'model_discovery'],
+                    protocols: [source.protocol, 'open-responses'].map((value) => ({
+                      value,
+                      label: { 'en-US': value },
+                    })),
+                  },
+                ],
+                config_fields: [
+                  {
+                    key: 'api_key',
+                    label: { 'en-US': 'API key' },
+                    kind: { type: 'string', multiline: false },
+                    secret: true,
+                    required: true,
+                  },
+                  midConversationField,
+                ],
+                config_groups: [{ id: 'advanced', label: { 'en-US': 'Advanced' } }],
+                capabilities: ['infer', 'model_discovery'],
+              },
+            ]),
+          },
+        }),
+      )
+    }
+    const refreshStarted = Promise.withResolvers<void>()
+    const refresh = Promise.withResolvers<void>()
+    let attempts = 0
+    let requestId = ''
+    let getFailed = false
+    const connectPath = '/providers/original/connect-copy'
+    const publish = '/providers/actions/publish-bindings'
+    const writes: string[] = []
+    let submitted: unknown
+    await page.route('**/api/v1/providers**', async (route) => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname.replace('/api/v1', '')
+      if (request.method() === 'GET') {
+        if (path === `/providers/original/copies/${requestId}`)
+          return route.fulfill({ json: { data: { provider: copy, request_id: requestId, commit_state: 'committed' } } })
+        if (path === '/providers') {
+          if (providers.length > 1) {
+            refreshStarted.resolve()
+            await refresh.promise
+            if (mode === 'get-failure' && !getFailed)
+              return route.fulfill({ status: 500, json: { error: 'Read failed' } })
+          }
+          return route.fulfill({ json: { data: routePage(providers) } })
+        }
+        if (path === '/providers/connected' && providers.length > 1) return route.fulfill({ json: { data: copy } })
+        return route.fallback()
+      }
+      if (path === '/providers/actions/configuration-preview') return route.fallback()
+      writes.push(path)
+      if (path === publish) return route.fulfill({ status: 204 })
+      if (path !== connectPath) return route.fallback()
+      const payload = request.postDataJSON()
+      submitted = payload
+      requestId = payload.request_id
+      if (oauth && ++attempts === 1) return route.fulfill({ status: 400, json: { error: 'Name rejected' } })
+      if (mode === 'binding-failure' || mode === 'unchecked-failure')
+        return route.fulfill({ status: 409, json: { code: 'PROVIDER_MODEL_NOT_FOUND', error: 'Model unavailable' } })
+      providers.push(copy)
+      if (unknown) return route.abort()
+      if (mode === 'refresh-failure')
+        return route.fulfill({
+          status: 500,
+          json: {
+            code: 'OPERATION_COMMITTED',
+            commit_state: 'committed',
+            retryable: false,
+            message: 'Change committed.',
+          },
+        })
+      return route.fulfill({
+        json: { data: { provider: copy, request_id: requestId, commit_state: 'committed', published: true } },
+      })
+    })
+    await page.goto('/providers')
+    const open = async () => {
+      await page.getByRole('button', { name: 'More actions for Original' }).click()
+      await page.getByRole('menuitem', { name: 'Duplicate provider' }).click()
+    }
+    await open()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel' }).click()
+    await open()
+    await page.getByLabel('Add this copy to the same models').check()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('Original_Copy')
+    if (!oauth) await expect(page.getByLabel('Mid-conversation instructions')).toContainText('Native roles')
+    await page.keyboard.press('Escape')
+    await expect(page.getByLabel('Connection name')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Add provider', exact: true }).click()
+    await page.getByRole('button', { name: /^OpenAI Compatible / }).click()
+    await expect(page.getByLabel('Connection name')).toHaveValue('OpenAI Compatible')
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('')
+    await expect(page.getByLabel('Mid-conversation instructions')).toHaveCount(0)
+    await expect(page.getByRole('combobox', { name: 'Proxy' })).toContainText('Use system proxy')
+    await page.keyboard.press('Escape')
+    await open()
+    if (copyTargets) await page.getByLabel('Add this copy to the same models').check()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Next' }).click()
+    const connect = page.getByRole('button', { name: 'Connect', exact: true })
+    if (oauth) {
+      await expect(connect).toBeDisabled()
+      const ready = Promise.withResolvers<void>()
+      await context.route('https://auth.openai.example/authorize', (route) => route.fulfill({ body: 'Sign in' }))
+      await page.route('**/oauth/sessions/oauth-session-1/status', async (route) => {
+        await ready.promise
+        await route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } })
+      })
+      const init = page.waitForRequest('**/oauth/sessions/init')
+      const popup = page.waitForEvent('popup')
+      await page.getByRole('button', { name: 'Sign in with OAuth' }).click()
+      await (await popup).close()
+      expect((await init).postDataJSON()).not.toHaveProperty('provider_id')
+      await expect(connect).toBeDisabled()
+      ready.resolve()
+      await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+    } else {
+      await expect(page.locator('#provider-protocol')).toBeDisabled()
+      const field = page.getByLabel('API key', { exact: true })
+      await expect(field).toHaveValue('')
+      await field.fill('fresh-fixture')
+    }
+    expect(writes).toEqual([])
+    if (oauth) {
+      await connect.click()
+      await expect(page.locator('[data-sonner-toast]').getByText('Request failed', { exact: true })).toBeVisible()
+      expect(providers).toEqual([source])
+      expect(writes).toEqual([connectPath])
+    }
+    await page.getByLabel('Connection name').fill('Renamed')
+    await connect.click()
+    if (mode === 'binding-failure' || mode === 'unchecked-failure') {
+      await expect(page.getByText(/This upstream model was not found/)).toBeVisible()
+      await expect(connect).toBeEnabled()
+      expect(providers).toEqual([source])
+      expect(writes).toEqual([connectPath])
+      return
+    }
+    if (!unknown && mode !== 'refresh-failure') {
+      await refreshStarted.promise
+      await expect(page.getByRole('button', { name: 'Loading Connect' })).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(page.getByLabel('Connection name')).toBeVisible()
+      await page.locator('form.route-overlay-form').evaluate((form: HTMLFormElement) => form.requestSubmit())
+    }
+    refresh.resolve()
+    if (mode.endsWith('failure') || unknown) {
+      await expect(
+        page
+          .getByRole('alert')
+          .filter({ hasText: unknown ? 'Could not confirm whether the copy' : 'The copy was saved' }),
+      ).toBeVisible()
+      await expect(connect).toHaveCount(0)
+      await expect(page).toHaveURL(/\/providers$/)
+      getFailed = true
+      await page.getByRole('button', { name: 'Refresh', exact: true }).last().click()
+    }
+    await expect(page).toHaveURL(/providers\/connected\?view=models/)
+    await expect(page.getByRole('heading', { name: copy.name })).toBeVisible()
+    expect(providers).toEqual([source, copy])
+    const input = {
+      name: 'Renamed',
+      vendor_options: oauth ? {} : { mid_conversation_system: 'native' },
+      proxy_mode: 'none',
+      source: {
+        type: 'custom',
+        vendor: source.vendor,
+        channel: source.channel,
+        base_url: source.base_url,
+        protocol: source.protocol,
+      },
+      credential: oauth ? { type: 'none' } : { type: 'fields', values: { api_key: 'fresh-fixture' } },
+    }
+    expect(requestId).toMatch(/^[a-f0-9-]{36}$/)
+    expect(submitted).toEqual({
+      request_id: requestId,
+      copy_targets: copyTargets,
+      ...(oauth ? { session_id: 'oauth-session-1' } : {}),
+      input,
+    })
+    await expect
+      .poll(() => writes)
+      .toEqual([
+        ...(oauth ? [connectPath, connectPath] : [connectPath]),
+        ...(mode === 'refresh-failure' || (copyTargets && unknown) ? [publish] : []),
+        '/providers/connected/models/sync',
+      ])
+  })
+}
+
+for (const outcome of ['unknown', 'committed', 'stale'] as const) {
+  test(`OAuth menu handles ${outcome} without replaying a binding`, async ({ page }) => {
+    const provider = {
+      id: 'menu-oauth-provider',
+      name: 'Expired Codex account',
+      vendor: 'openai-codex',
+      protocol: 'open-responses',
+      base_url: 'https://fixture.invalid/codex',
+      proxy_mode: 'system',
+      channel: 'codex',
+      vendor_options: { workspace: 'keep-existing' },
+      configured_credential_fields: [],
+      credential_status: 'invalid',
+      is_enabled: true,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    }
+
+    if (outcome === 'stale') await page.clock.install()
+    let bindings = 0
+    let reads = 0
+    const ready = Promise.withResolvers<void>()
+    await page.route('**/api/v1/providers', (route) => {
+      reads++
+      if (bindings || (outcome === 'stale' && (reads === 2 || reads === 3)))
+        return route.fulfill({ status: 400, json: { error: 'List unavailable' } })
+      return route.fulfill({ json: { data: routePage([provider]) } })
+    })
+    await page.route('**/api/v1/providers/*/oauth/bind', (route) => {
+      bindings++
+      return outcome === 'stale'
+        ? route.fulfill({ json: { data: provider } })
+        : route.fulfill({
+            status: 500,
+            json: { code: 'INTERNAL_ERROR', message: 'Failed', commit_state: outcome, retryable: false },
+          })
+    })
+    await page.route('**/api/v1/oauth/sessions/oauth-session-1/status', async (route) => {
+      await ready.promise
+      await route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } })
+    })
+    await page.goto('/providers')
+    await page.getByRole('button', { name: `More actions for ${provider.name}` }).click()
+    const popup = page.waitForEvent('popup')
+    await page.getByRole('menuitem', { name: 'Reauthorize', exact: true }).click()
+    await (await popup).close()
+    if (outcome === 'stale') {
+      await page.clock.fastForward(16000)
+      await expect.poll(() => reads).toBeGreaterThanOrEqual(2)
+      await expect(page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })).toContainText(
+        'Request failed',
+      )
+    }
+    ready.resolve()
+    const dialog = page.getByRole('dialog')
+    if (outcome === 'stale') {
+      const refresh = dialog.getByRole('button', { name: 'Refresh', exact: true })
+      await expect(refresh).toBeVisible()
+      expect(bindings).toBe(0)
+      await refresh.click()
+    } else {
+      await expect(
+        page.getByText(
+          outcome === 'unknown' ? /Could not confirm whether authorization was saved/ : /Authorization was saved, but/,
+        ),
+      ).toBeVisible()
+      await expect(page.getByText('Provider reauthorized', { exact: true })).toHaveCount(0)
+    }
+    await expect(dialog).toHaveCount(0)
+    await expect.poll(() => bindings).toBe(1)
+    expect(reads).toBeGreaterThan(1)
+  })
+}
 
 test('OAuth service menu reauthorizes without updating the saved connection', async ({ page }) => {
   const provider = {
@@ -1053,7 +1609,7 @@ test('OAuth service menu reauthorizes without updating the saved connection', as
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (request.method() !== 'GET') providerWrites.push(`${request.method()} ${path}`)
     if (path === '/providers') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
     } else if (path === `/providers/${provider.id}/oauth/bind`) {
       bindings += 1
       if (bindings === 1) {
@@ -1079,17 +1635,21 @@ test('OAuth service menu reauthorizes without updating the saved connection', as
   const popup = page.waitForEvent('popup')
   await page.getByRole('menuitem', { name: 'Reauthorize', exact: true }).click()
   await (await popup).close()
-  expect((await initRequest).postDataJSON()).toMatchObject({
+  expect((await initRequest).postDataJSON()).toEqual({
     provider_id: provider.id,
     vendor_id: provider.vendor,
     channel: provider.channel,
     base_url: provider.base_url,
+    protocol: provider.protocol,
     proxy_mode: 'system',
-    options: provider.vendor_options,
+    callback_mode: 'auto',
+    locale: 'en-US',
+    options: {},
+    credentials: {},
   })
   await expect.poll(() => bindings).toBe(1)
   const authorization = page.getByRole('dialog')
-  await expect(authorization.getByRole('alert')).toContainText('Fixture binding rejected')
+  await expect(authorization.getByRole('alert')).toContainText('Request failed')
   expect(provider.credential_status).toBe('invalid')
   await authorization.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect.poll(() => bindings).toBe(2)
@@ -1116,7 +1676,7 @@ test('Provider list tests the saved connection over POST and localizes the faile
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
   }
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   const requests: Array<{ method: string; body: unknown }> = []
   await page.route('**/api/v1/providers/list-check-provider/test', async (route) => {
     requests.push({ method: route.request().method(), body: route.request().postDataJSON() })
@@ -1149,21 +1709,18 @@ test('OAuth Provider connection view waits for Save connection after authorizati
   }
   let updateBody: Record<string, unknown> | undefined
   let bindBody: Record<string, unknown> | undefined
-  await page.route('**/api/v1/providers/oauth-provider/oauth/bind', async (route) => {
-    bindBody = route.request().postDataJSON()
-    await route.fulfill({ json: { data: null } })
-  })
-  await page.route('**/api/v1/providers/oauth-provider', async (route) => {
-    if (route.request().method() === 'PUT') {
-      updateBody = route.request().postDataJSON()
-      await route.fulfill({ json: { data: provider } })
-      return
-    }
-    await route.fallback()
+  await page.route('**/api/v1/providers/oauth-provider/oauth', async (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    const { session_id, input } = route.request().postDataJSON()
+    bindBody = { session_id }
+    updateBody = input
+    await route.fulfill({
+      json: { data: { provider, provider_id: provider.id, session_id, commit_state: 'committed' } },
+    })
   })
   await page.route('**/api/v1/providers', async (route) => {
     if (route.request().method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     await route.fallback()
@@ -1210,17 +1767,17 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
   let writes = 0
   let binds = 0
   let authorizations = 0
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [saved] } }))
-  await page.route('**/api/v1/providers/partial-provider', async (route) => {
-    if (route.request().method() !== 'PUT') return route.fallback()
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([saved]) } }))
+  await page.route('**/api/v1/providers/partial-provider/oauth', async (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    const { session_id, input } = route.request().postDataJSON()
     writes += 1
-    saved = { ...provider, ...route.request().postDataJSON(), base_url: 'https://normalized.example/v1' }
-    await route.fulfill({ json: { data: saved } })
-  })
-  await page.route('**/api/v1/providers/partial-provider/oauth/bind', async (route) => {
+    saved = { ...provider, ...input, base_url: 'https://normalized.example/v1' }
     binds += 1
     await bindGate.promise
-    await route.fulfill({ status: 400, json: { error: 'Fixture authorization rejected' } })
+    await route.fulfill({
+      json: { data: { provider: saved, provider_id: saved.id, session_id, commit_state: 'partial' } },
+    })
   })
   await page.route('**/api/v1/oauth/sessions/init', async (route) => {
     authorizations += 1
@@ -1255,9 +1812,10 @@ test('Provider draft keeps partial save failure visible and blocks navigation du
 
     bindGate.resolve()
     await expect(
-      page.getByText(/Connection settings were saved, but the authorization could not be attached:/),
+      page.getByText(/Connection settings were saved, but the authorization could not be attached/),
     ).toBeVisible()
-    await expect(name).toBeEnabled()
+    await expect(name).toBeDisabled()
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
     await expect(name).toHaveValue('Updated account')
     await expect(baseUrl).toHaveValue('https://draft.example/v1')
     expect(saved.name).toBe('Updated account')
@@ -1286,7 +1844,7 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
       capabilities: ['infer'],
       network: { extra_origins: [], field_origins: [] },
     }
-    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage([descriptor]) } }))
     await page.goto('/providers')
     await page.getByRole('button', { name: locale === 'en-US' ? /Add (your first )?provider/ : /添加.*供应商/ }).click()
     const grid = page.locator('[data-provider-grid]')
@@ -1373,8 +1931,21 @@ for (const mode of ['create', 'reconnect'] as const) {
     let updateInput: unknown
     let bindInput: unknown
     let cancelled = false
-    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
-    await page.route('**/api/v1/platform-llm', (route) => route.fulfill({ json: { data: { status: 'available' } } }))
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage([descriptor]) } }))
+    const taskRoute = { id: 'task', model_id: 'task-model', display_name: 'Task' }
+    await page.route('**/api/v1/platform-llm', (route) =>
+      route.fulfill({
+        json: {
+          data: {
+            revision: 1,
+            status: 'available',
+            route_id: taskRoute.id,
+            route: taskRoute,
+            eligible_routes: [taskRoute],
+          },
+        },
+      }),
+    )
     await page.route('**/api/v1/platform-llm/provider-config-group', (route) =>
       route.fulfill({ json: { data: { values: generated } } }),
     )
@@ -1390,23 +1961,30 @@ for (const mode of ['create', 'reconnect'] as const) {
       cancelled = true
       return route.fulfill({ json: { data: null } })
     })
-    await page.route('**/api/v1/providers/oauth', (route) => {
+    await page.route('**/api/v1/providers/actions/create-oauth', (route) => {
       createInput = route.request().postDataJSON()
-      return route.fulfill({ json: { data: provider } })
+      return route.fulfill({
+        json: {
+          data: {
+            commit_state: 'committed',
+            session_id: route.request().postDataJSON().session_id,
+            provider_id: provider.id,
+            provider: provider,
+          },
+        },
+      })
     })
     await page.route('**/api/v1/providers', (route) =>
-      route.fulfill({ json: { data: mode === 'reconnect' || createInput ? [saved] : [] } }),
+      route.fulfill({ json: { data: routePage(mode === 'reconnect' || createInput ? [saved] : []) } }),
     )
-    await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
-      if (route.request().method() === 'PUT') {
-        updateInput = route.request().postDataJSON()
-        saved = { ...saved, ...route.request().postDataJSON() }
-      }
-      return route.fulfill({ json: { data: saved } })
-    })
-    await page.route(`**/api/v1/providers/${provider.id}/oauth/bind`, (route) => {
-      bindInput = route.request().postDataJSON()
-      return route.fulfill({ json: { data: saved } })
+    await page.route(`**/api/v1/providers/${provider.id}/oauth`, (route) => {
+      const { session_id, input } = route.request().postDataJSON()
+      updateInput = input
+      bindInput = { session_id }
+      saved = { ...saved, ...input }
+      return route.fulfill({
+        json: { data: { provider: saved, provider_id: saved.id, session_id, commit_state: 'committed' } },
+      })
     })
 
     if (mode === 'create') {
@@ -1486,14 +2064,14 @@ test('Provider Model specifications preserve direction, precision, and unknown s
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
       await route.fulfill({
         json: {
           data: {
-            models: [
+            ...routePage([
               summary,
               unknownSummary,
               {
@@ -1502,7 +2080,7 @@ test('Provider Model specifications preserve direction, precision, and unknown s
                 name: 'Binary Limit',
                 specification: { ...summary.specification, limit: { context: 1048576 } },
               },
-            ],
+            ]),
           },
         },
       })
@@ -1658,17 +2236,17 @@ test('Model specification filters combine all conditions and compose with catalo
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models } } })
+      await route.fulfill({ json: { data: { ...routePage(models) } } })
       return
     }
     if (path === `/providers/${provider.id}/model` && request.method() === 'GET') detailRequests += 1
     await route.fallback()
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [referencedRoute] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([referencedRoute]) } }))
 
   await page.goto(`/providers/${provider.id}?view=models`)
   const table = page.getByRole('table', { name: 'Models from this provider' })
@@ -1832,22 +2410,22 @@ test('Provider Model editor uses structured fields and preserves exact decimal i
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === '/providers/visual-provider/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [unavailableSummary, summary] } } })
+      await route.fulfill({ json: { data: { ...routePage([unavailableSummary, summary]) } } })
       return
     }
     if (
       path === '/providers/visual-provider/model' &&
-      url.searchParams.get('model') === 'gpt-test' &&
+      url.searchParams.get('model_id') === 'gpt-test' &&
       request.method() === 'GET'
     ) {
       await route.fulfill({ json: { data: detail } })
       return
     }
-    if (path === '/providers/visual-provider/model' && request.method() === 'PUT') {
+    if (path === '/providers/visual-provider/model' && request.method() === 'PATCH') {
       updateBody = request.postData() ?? ''
       await route.fulfill({ json: { data: { ...detail, revision: 2 } } })
       return
@@ -2098,10 +2676,27 @@ test('OAuth Provider configuration allows manual completion while the localhost 
 
   let createBody: Record<string, unknown> | undefined
   const createGate = Promise.withResolvers<void>()
-  await page.route('**/api/v1/providers/oauth', async (route) => {
+  await page.route('**/api/v1/providers/actions/create-oauth', async (route) => {
     createBody = route.request().postDataJSON()
     await createGate.promise
-    await route.fulfill({ json: { data: {} } })
+    await route.fulfill({
+      json: {
+        data: {
+          commit_state: 'committed',
+          session_id: route.request().postDataJSON().session_id,
+          provider_id: 'connected',
+          provider: detailProvider('connected', {
+            name: 'OpenAI Codex',
+            vendor: 'openai-codex',
+            channel: 'codex',
+            protocol: 'open-responses',
+            proxy_mode: 'system',
+            configured_credential_fields: [],
+            auth_mode: 'oauth',
+          }),
+        },
+      },
+    })
   })
   await page.route('**/api/v1/oauth/sessions/oauth-session-1/complete', async (route) => {
     await page.route('**/api/v1/oauth/sessions/oauth-session-1/status', async (statusRoute) => {
@@ -2157,9 +2752,26 @@ test('OAuth refresh-token tab verifies a token, preserves input on error, and ca
       },
     })
   })
-  await page.route('**/api/v1/providers/oauth', async (route) => {
+  await page.route('**/api/v1/providers/actions/create-oauth', async (route) => {
     createBody = route.request().postDataJSON()
-    await route.fulfill({ json: { data: {} } })
+    await route.fulfill({
+      json: {
+        data: {
+          commit_state: 'committed',
+          session_id: route.request().postDataJSON().session_id,
+          provider_id: 'connected',
+          provider: detailProvider('connected', {
+            name: 'OpenAI Codex',
+            vendor: 'openai-codex',
+            channel: 'codex',
+            protocol: 'open-responses',
+            proxy_mode: 'system',
+            configured_credential_fields: [],
+            auth_mode: 'oauth',
+          }),
+        },
+      },
+    })
   })
 
   await page.goto('/providers')
@@ -2213,7 +2825,7 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
     base_url: 'https://fixture.invalid/codex',
     proxy_mode: 'none',
     channel: 'codex',
-    vendor_options: {},
+    vendor_options: { mid_conversation_system: 'native' } as Record<string, string>,
     configured_credential_fields: [],
     credential_status: 'invalid',
     is_enabled: true,
@@ -2227,18 +2839,23 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
-      return
-    }
-    if (path === `/providers/${provider.id}` && request.method() === 'PUT') {
-      updateBody = request.postDataJSON()
-      await route.fulfill({ json: { data: provider } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/oauth/bind` && request.method() === 'POST') {
       bindBody = request.postDataJSON()
       provider.credential_status = 'ok'
-      await route.fulfill({ json: { data: null } })
+      await route.fulfill({ json: { data: provider } })
+      return
+    }
+    if (path === `/providers/${provider.id}/oauth` && request.method() === 'PATCH') {
+      const { session_id, input } = request.postDataJSON()
+      updateBody = input
+      bindBody = { session_id }
+      provider.credential_status = 'ok'
+      await route.fulfill({
+        json: { data: { provider, provider_id: provider.id, session_id, commit_state: 'committed' } },
+      })
       return
     }
     await route.fallback()
@@ -2259,10 +2876,25 @@ test('OAuth reauthorize dialog and connection view support refresh-token authori
   await dialog.getByRole('tab', { name: 'Refresh token', exact: true }).click()
   await expect.poll(() => cancelledSessions).toContain('oauth-session-1')
   await dialog.getByRole('textbox', { name: 'Refresh token', exact: true }).fill('rt-reauth-token')
+  const refresh = page.waitForRequest('**/api/v1/oauth/sessions/refresh-token')
   await dialog.getByRole('button', { name: 'Verify & authorize', exact: true }).click()
+  const refreshRequest = await refresh
+  expect(refreshRequest.method()).toBe('POST')
+  expect(refreshRequest.postDataJSON()).toEqual({
+    provider_id: provider.id,
+    vendor_id: provider.vendor,
+    channel: provider.channel,
+    proxy_mode: provider.proxy_mode,
+    protocol: provider.protocol,
+    base_url: provider.base_url,
+    options: {},
+    credentials: {},
+    refresh_token: 'rt-reauth-token',
+  })
   await expect.poll(() => bindBody).toEqual({ session_id: 'oauth-session-refresh-1' })
   await expect(page.getByRole('dialog')).toHaveCount(0)
 
+  provider.vendor_options = {}
   bindBody = undefined
   await page.goto(`/providers/${provider.id}?view=connection`)
   await page.getByRole('tab', { name: 'Refresh token', exact: true }).click()
@@ -2323,7 +2955,7 @@ for (const scenario of ['single', 'multiple', 'disabled', 'temporary'] as const)
     }
     let status: Record<string, unknown> = { ...session, status: 'pending' }
     const submitted: string[] = []
-    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
+    await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage([descriptor]) } }))
     await page.route('**/api/v1/oauth/sessions/init', (route) => route.fulfill({ json: { data: session } }))
     await page.route('**/api/v1/oauth/sessions/choice-session/status', (route) =>
       route.fulfill({ json: { data: status } }),
@@ -2463,8 +3095,8 @@ test('completed OAuth satisfies session credential fields and submits the provid
   let initBody: Record<string, unknown> | undefined
   let createBody: Record<string, unknown> | undefined
 
-  await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: [descriptor] } }))
-  await page.route('**/api/v1/providers/configuration-preview', async (route) => {
+  await page.route('**/api/v1/vendors*', (route) => route.fulfill({ json: { data: routePage([descriptor]) } }))
+  await page.route('**/api/v1/providers/actions/configuration-preview', async (route) => {
     const input = route.request().postDataJSON() as { base_url: string; credentials: Record<string, unknown> }
     expect(input.credentials).toEqual({})
     await route.fulfill({ json: { data: { base_url: input.base_url, issues: [], network_permissions: [] } } })
@@ -2517,24 +3149,29 @@ test('completed OAuth satisfies session credential fields and submits the provid
     await route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } })
   })
   const createGate = Promise.withResolvers<void>()
-  await page.route('**/api/v1/providers/oauth', async (route) => {
+  await page.route('**/api/v1/providers/actions/create-oauth', async (route) => {
     createBody = route.request().postDataJSON()
     await createGate.promise
     await route.fulfill({
       json: {
         data: {
-          id: 'devin-provider',
-          name: 'Devin',
-          vendor: 'devin',
-          channel: 'devin',
-          protocol: 'devin-connect',
-          base_url: 'https://server.codeium.test',
-          proxy_mode: 'none',
-          vendor_options: {},
-          configured_credential_fields: ['apiKey'],
-          is_enabled: true,
-          created_at: '2026-09-21T00:00:00Z',
-          updated_at: '2026-09-21T00:00:00Z',
+          commit_state: 'committed',
+          session_id: route.request().postDataJSON().session_id,
+          provider_id: 'devin-provider',
+          provider: {
+            id: 'devin-provider',
+            name: 'Devin',
+            vendor: 'devin',
+            channel: 'devin',
+            protocol: 'devin-connect',
+            base_url: 'https://server.codeium.test',
+            proxy_mode: 'none',
+            vendor_options: {},
+            configured_credential_fields: ['apiKey'],
+            is_enabled: true,
+            created_at: '2026-09-21T00:00:00Z',
+            updated_at: '2026-09-21T00:00:00Z',
+          },
         },
       },
     })
@@ -2597,7 +3234,7 @@ test('Provider draft discards OAuth initialization completed after configuration
   await page.route('**/api/v1/oauth/sessions/oauth-session-1/status', (route) =>
     route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } }),
   )
-  await page.route('**/api/v1/providers/oauth', async (route) => {
+  await page.route('**/api/v1/providers/actions/create-oauth', async (route) => {
     writes += 1
     await route.fulfill({ status: 400, json: { error: 'Stale authorization must not save' } })
   })
@@ -2758,15 +3395,15 @@ test('Provider detail separates connection, inventory, references, and guarded m
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [available, unavailable] } } })
+      await route.fulfill({ json: { data: { ...routePage([available, unavailable]) } } })
       return
     }
     if (path === `/providers/${provider.id}/model` && request.method() === 'GET') {
-      const modelId = url.searchParams.get('model')
+      const modelId = url.searchParams.get('model_id')
       await route.fulfill({
         json: {
           data: {
@@ -2802,7 +3439,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
       await route.fulfill({ json: { data: { ...detail, revision: 2 } } })
       return
     }
-    if (path === `/providers/${provider.id}/model/selection` && request.method() === 'PUT') {
+    if (path === `/providers/${provider.id}/model/selection` && request.method() === 'PATCH') {
       selectionBody = request.postDataJSON()
       await route.fulfill({ json: { data: { ...detail, selection_policy: selectionBody?.policy, revision: 2 } } })
       return
@@ -2813,7 +3450,7 @@ test('Provider detail separates connection, inventory, references, and guarded m
     if (routeQueryFails) {
       await route.fulfill({ status: 500, json: { error: 'Route dependency query failed' } })
     } else {
-      await route.fulfill({ json: { data: [routeModel] } })
+      await route.fulfill({ json: { data: routePage([routeModel]) } })
     }
   })
 
@@ -2965,7 +3602,6 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
   page,
 }) => {
   const provider = detailProvider('delete-provider', { name: 'Delete Provider' })
-  const failedDelete = Promise.withResolvers<void>()
   const successfulDelete = Promise.withResolvers<void>()
   const refresh = Promise.withResolvers<void>()
   let deletes = 0
@@ -2977,19 +3613,15 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
       refreshing = true
       await refresh.promise
     }
-    await route.fulfill({ json: { data: deleted ? [] : [provider] } })
+    await route.fulfill({ json: { data: routePage(deleted ? [] : [provider]) } })
   })
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
   await page.route(`**/api/v1/providers/${provider.id}`, async (route) => {
     if (route.request().method() !== 'DELETE') return route.fallback()
-    const attempt = ++deletes
-    await (attempt === 1 ? failedDelete.promise : successfulDelete.promise)
-    if (attempt === 1) {
-      await route.fulfill({ status: 500, json: { error: 'Fixture delete rejected' } })
-    } else {
-      deleted = true
-      await route.fulfill({ json: { data: null } })
-    }
+    deletes++
+    await successfulDelete.promise
+    deleted = true
+    await route.fulfill({ status: 204 })
   })
 
   try {
@@ -3014,15 +3646,6 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
     await expect(dialog).toBeVisible()
     await page.screenshot({ path: test.info().outputPath('provider-delete-pending.png'), animations: 'disabled' })
 
-    failedDelete.resolve()
-    await expect(page.getByText(/Fixture delete rejected/)).toBeVisible()
-    await expect(confirm).toBeEnabled()
-    await expect(dialog).toBeVisible()
-    await confirm.evaluate((button: HTMLButtonElement) => {
-      button.click()
-      button.click()
-    })
-    await expect.poll(() => deletes).toBe(2)
     successfulDelete.resolve()
     await expect.poll(() => refreshing).toBe(true)
     await expect(confirm).toBeDisabled()
@@ -3031,13 +3654,55 @@ test('Provider deletion prevents duplicate requests and dismissal until deletion
     refresh.resolve()
     await expect(dialog).toBeHidden()
     await expect(page.getByRole('row').filter({ hasText: provider.name })).toHaveCount(0)
-    expect(deletes).toBe(2)
+    expect(deletes).toBe(1)
   } finally {
-    failedDelete.resolve()
     successfulDelete.resolve()
     refresh.resolve()
   }
 })
+
+for (const method of ['PATCH', 'DELETE'] as const) {
+  for (const outcome of ['unknown', 'committed'] as const) {
+    test(`Provider ${method} ${outcome} blocks replay on failed verification`, async ({ page }) => {
+      const provider = detailProvider('verify-write')
+      let writes = 0
+      await page.route('**/api/v1/providers', (route) =>
+        writes
+          ? route.fulfill({ status: 500, json: { error: 'List unavailable' } })
+          : route.fulfill({ json: { data: routePage([provider]) } }),
+      )
+      await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([]) } }))
+      await page.route(`**/api/v1/providers/${provider.id}`, (route) => {
+        expect(route.request().method()).toBe(method)
+        writes++
+        return route.fulfill({
+          status: 500,
+          json:
+            outcome === 'unknown'
+              ? { error: 'Unclassified failure' }
+              : { code: 'OPERATION_COMMITTED', commit_state: 'committed', message: 'Saved', retryable: false },
+        })
+      })
+      await page.goto('/providers')
+      const menu = page.getByRole('button', { name: `More actions for ${provider.name}` })
+      const action = page.getByRole('menuitem', { name: method === 'DELETE' ? 'Delete provider…' : 'Disable provider' })
+      await menu.click()
+      await action.click()
+      if (method === 'DELETE')
+        await page
+          .getByRole('alertdialog')
+          .getByRole('button', { name: /Delete provider/ })
+          .click()
+      await expect(
+        page.getByText(outcome === 'unknown' ? /Could not confirm the change/ : /The change was saved, but/),
+      ).toBeVisible()
+      await expect(page.getByRole('alertdialog')).toHaveCount(0)
+      await menu.click()
+      await expect(action).toBeDisabled()
+      expect(writes).toBe(1)
+    })
+  }
+}
 
 for (const locale of ['en-US', 'zh-CN']) {
   test(`provider deletion distinguishes shared models from models losing multiple destinations (${locale})`, async ({
@@ -3108,13 +3773,13 @@ for (const locale of ['en-US', 'zh-CN']) {
       ],
     }
     let providerDeletes = 0
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
     await page.route(`**/api/v1/providers/${provider.id}`, async (route) => {
       expect(route.request().method()).toBe('DELETE')
       providerDeletes += 1
-      await route.fulfill({ json: { data: null } })
+      await route.fulfill({ status: 204 })
     })
-    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: [model, orphan] } }))
+    await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage([model, orphan]) } }))
     await page.goto('/providers')
     await page
       .getByRole('button', {
@@ -3172,9 +3837,9 @@ test('provider shortcut refreshes a stale destination count before deleting', as
     targets: [target, { ...target, id: 'removed-target', provider_id: 'other-provider' }],
   }
   let refreshed = false
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/models', (route) =>
-    route.fulfill({ json: { data: [refreshed ? { ...model, targets: [target] } : model] } }),
+    route.fulfill({ json: { data: routePage([refreshed ? { ...model, targets: [target] } : model]) } }),
   )
   await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
   await page.getByRole('button', { name: 'More actions for Stale Provider' }).click()
@@ -3196,11 +3861,11 @@ test('provider deletion rejects stale impact on refetch failure and retries with
     targets: [target, { ...target, id: 'other', provider_id: 'other', model: 'kept' }],
   }
   let fail = false
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [provider] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([provider]) } }))
   await page.route('**/api/v1/models', (route) =>
     fail
       ? route.fulfill({ status: 503, json: { error: 'Fixture unavailable' } })
-      : route.fulfill({ json: { data: [model] } }),
+      : route.fulfill({ json: { data: routePage([model]) } }),
   )
   await Promise.all([page.waitForResponse('**/api/v1/models'), page.goto('/providers')])
   await page.getByRole('button', { name: `More actions for ${provider.name}` }).click()
@@ -3257,32 +3922,43 @@ test('dependency previews allow referenced Provider deletion and explain Route d
   let providerDeletes = 0
 
   await page.route('**/api/v1/providers**', async (route) => {
-    if (route.request().method() === 'DELETE') providerDeletes += 1
-    await route.fulfill({ json: { data: route.request().method() === 'GET' ? [provider, safeProvider] : provider } })
+    if (route.request().method() === 'DELETE') {
+      providerDeletes += 1
+      return route.fulfill({ status: 204 })
+    }
+    await route.fulfill({ json: { data: routePage([provider, safeProvider]) } })
   })
   await page.route('**/api/v1/models', async (route) => {
-    await route.fulfill({ json: { data: [routeModel] } })
+    await route.fulfill({ json: { data: routePage([routeModel]) } })
   })
   await page.route('**/api/v1/projects', async (route) => {
     await route.fulfill({
-      json: { data: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }] },
+      json: {
+        data: {
+          items: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }],
+          total: 1,
+        },
+      },
     })
   })
   await page.route('**/api/v1/api-keys', async (route) => {
     await route.fulfill({
       json: {
-        data: [
-          {
-            id: 'key-used',
-            key: 'sk-test',
-            name: 'Production key',
-            is_enabled: true,
-            project_id: 'project-used',
-            transparent_injection_enabled: false,
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ],
+        data: {
+          items: [
+            {
+              id: 'key-used',
+              key: 'sk-test',
+              name: 'Production key',
+              is_enabled: true,
+              project_id: 'project-used',
+              transparent_injection_enabled: false,
+              created_at: '2026-08-17T00:00:00Z',
+              updated_at: '2026-08-17T00:00:00Z',
+            },
+          ],
+          total: 1,
+        },
       },
     })
   })
@@ -3349,7 +4025,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: created ? [createdProvider] : [] } })
+      await route.fulfill({ json: { data: routePage(created ? [createdProvider] : []) } })
       return
     }
     if (path === '/providers' && request.method() === 'POST') {
@@ -3362,7 +4038,10 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
       syncCalls += 1
       if (syncCalls === 1) {
         await initialSync.promise
-        await route.fulfill({ status: 502, json: { error: 'The model service did not respond. Try syncing again.' } })
+        await route.fulfill({
+          status: 502,
+          json: { error: 'The model service did not respond. Try syncing again.', commit_state: 'none' },
+        })
         return
       }
       await route.fulfill({ json: { data: savedSummary } })
@@ -3383,7 +4062,7 @@ test('creating a Provider opens its saved detail and recovers automatic model sy
       return
     }
     if (path === `/providers/${createdProvider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: [] } } })
+      await route.fulfill({ json: { data: { ...routePage([]) } } })
       return
     }
     await route.fallback()
@@ -3519,11 +4198,11 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: providerModels } } })
+      await route.fulfill({ json: { data: routePage(providerModels) } })
       return
     }
     await route.fallback()
@@ -3532,10 +4211,10 @@ test('visible provider model actions bind exact IDs and keep inventory open', as
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: routes } })
+      await route.fulfill({ json: { data: routePage(routes) } })
       return
     }
-    if (path === '/models/bind' && request.method() === 'POST') {
+    if (path === '/models/actions/bind' && request.method() === 'POST') {
       const input = request.postDataJSON() as Record<string, unknown>
       bindBodies.push(input)
       if (input.model === 'gpt-existing') {
@@ -3651,11 +4330,11 @@ test('provider model catalog prompts to confirm purpose for multi-purpose models
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: [provider] } })
+      await route.fulfill({ json: { data: routePage([provider]) } })
       return
     }
     if (path === `/providers/${provider.id}/models` && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: providerModels } } })
+      await route.fulfill({ json: { data: routePage(providerModels) } })
       return
     }
     await route.fallback()
@@ -3664,10 +4343,10 @@ test('provider model catalog prompts to confirm purpose for multi-purpose models
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/models' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: routes } })
+      await route.fulfill({ json: { data: routePage(routes) } })
       return
     }
-    if (path === '/models/bind' && request.method() === 'POST') {
+    if (path === '/models/actions/bind' && request.method() === 'POST') {
       const input = request.postDataJSON() as Record<string, unknown>
       bindBodies.push(input)
       const modelId = (input.route_id as string | undefined) ?? (input.model as string)
@@ -3780,7 +4459,7 @@ test('duplicate names retain independent activity, cost and actions after filter
     protocol: index === 1 ? 'anthropic-messages' : 'openai-compatible',
     model_inventory: { total: 3, available, last_check: null, in_progress: false, route_purposes: ['inference'] },
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(data) } }))
   const spans: number[] = []
   await page.route('**/api/v1/stats/providers**', (route) => {
     const params = new URL(route.request().url()).searchParams
@@ -3790,6 +4469,7 @@ test('duplicate names retain independent activity, cost and actions after filter
       json: {
         data: [
           {
+            ...emptyStats.provider,
             provider_id: days === 1 ? 'duplicate-1' : 'duplicate-0',
             provider: 'Same provider',
             upstream_request_count: days === 1 ? 0 : 100,
@@ -3840,7 +4520,7 @@ test('duplicate names retain independent activity, cost and actions after filter
 
 for (const width of [390, 320]) {
   test(`narrow Provider list is searchable by name and vendor at ${width}px`, async ({ page }) => {
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(listProviders) } }))
     await page.setViewportSize({ width, height: 800 })
     await page.goto('/providers')
 
@@ -3885,7 +4565,7 @@ test('Provider list keeps actions near names on wide screens, fills remaining he
     id: `provider-${index}`,
     name: `Provider ${index}`,
   }))
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: many } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(many) } }))
   await page.setViewportSize({ width: 2560, height: 1440 })
   await page.goto('/providers')
   const table = page.getByRole('table', { name: 'Connected AI providers' })
@@ -3929,7 +4609,7 @@ for (const [locale, label, action] of [
 ] as const) {
   test(`OAuth Provider state is a localized recoverable credential state (${locale})`, async ({ page }) => {
     await page.addInitScript((value) => localStorage.setItem('stravia-locale', value), locale)
-    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(listProviders) } }))
     await page.goto('/providers')
     const row = page.getByRole('row').filter({ hasText: 'Alpha Service' })
     await expect(row.getByText(label)).toBeVisible()
@@ -3944,7 +4624,7 @@ for (const [locale, label, action] of [
 
 test('disabled credential recovery does not activate the compact provider row', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: listProviders } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(listProviders) } }))
   const pending = Promise.withResolvers<void>()
   await page.route('**/api/v1/providers/alpha-provider/test', async (route) => {
     await pending.promise
@@ -3967,7 +4647,7 @@ test('disabled credential recovery does not activate the compact provider row', 
 })
 
 test('Providers empty state shows one primary action centered in the remaining area', async ({ page }) => {
-  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: [] } }))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage([]) } }))
   for (const [width, height] of [
     [1440, 900],
     [390, 844],
@@ -4058,25 +4738,14 @@ test('Add provider draft asks before every close path', async ({ page }) => {
 
 const detailTimestamp = '2026-01-01T00:00:00Z'
 
-interface DetailProvider {
-  id: string
-  name: string
-  vendor: string
-  channel: string
-  protocol: string
-  base_url: string
-  proxy_mode: string
-  vendor_options: Record<string, unknown>
-  configured_credential_fields: string[]
-  is_enabled: boolean
-  created_at: string
-  updated_at: string
-  [key: string]: unknown
-}
+type DetailProvider = ManagedProvider & { vendor: string; channel: string; configured_credential_fields: string[] }
 
-function detailProvider(id: string, overrides: Record<string, unknown> = {}): DetailProvider {
+function detailProvider(id: string, overrides: Partial<DetailProvider> = {}): DetailProvider {
   return {
     id,
+    auth_mode: 'apikey',
+    cost_basis: 'usage',
+    credential_status: 'ok',
     name: `Provider ${id}`,
     vendor: 'openai',
     channel: 'default',
@@ -4097,18 +4766,18 @@ async function mockProviderDetail(
   providers: DetailProvider[],
   options: { updates?: unknown[]; models?: unknown[]; routes?: unknown[]; syncState?: unknown } = {},
 ) {
-  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: options.routes ?? [] } }))
+  await page.route('**/api/v1/models', (route) => route.fulfill({ json: { data: routePage(options.routes ?? []) } }))
   await page.route('**/api/v1/providers**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (path === '/providers' && request.method() === 'GET') {
-      await route.fulfill({ json: { data: providers } })
+      await route.fulfill({ json: { data: routePage(providers) } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path) && request.method() === 'GET') {
-      await route.fulfill({ json: { data: { models: options.models ?? [] } } })
+      await route.fulfill({ json: { data: { ...routePage(options.models ?? []) } } })
     } else if (path.endsWith('/models/sync-state') && request.method() === 'GET') {
       if (options.syncState) await route.fulfill({ json: { data: options.syncState } })
       else await route.fulfill({ status: 404, json: { error: 'not found' } })
-    } else if (/^\/providers\/[^/]+$/.test(path) && request.method() === 'PUT') {
+    } else if (/^\/providers\/[^/]+$/.test(path) && request.method() === 'PATCH') {
       options.updates?.push(request.postDataJSON())
       const saved = providers.find((item) => path.endsWith(item.id))
       await route.fulfill({ json: { data: saved } })
@@ -4228,6 +4897,265 @@ test('Tab keeps the API key and reveal button above wrapped connection actions',
   }
 })
 
+for (const outcome of ['committed', 'unknown'] as const) {
+  test(`Provider connection ${outcome} replaces the cached draft only after a verified read`, async ({ page }) => {
+    const provider = detailProvider('actions', {
+      vendor: 'openai-compatible',
+      configured_credential_fields: ['apiKey'],
+    })
+    await mockProviderDetail(page, [provider])
+    let writes = 0
+    const gate = Promise.withResolvers<void>()
+    let reads = 0
+    await page.route('**/api/v1/providers', async (route) => {
+      reads++
+      if (writes) await gate.promise
+      return route.fulfill({ json: { data: routePage([writes ? { ...provider, name: 'Verified value' } : provider]) } })
+    })
+    await page.route('**/api/v1/providers/actions', (route) => {
+      if (route.request().method() !== 'PATCH') return route.fallback()
+      writes++
+      return route.fulfill({
+        status: 500,
+        json: { code: 'INTERNAL_ERROR', commit_state: outcome, message: 'Failed', retryable: false },
+      })
+    })
+    await page.goto('/providers/actions?view=connection')
+    const name = page.getByLabel('Connection name')
+    await name.fill('New value')
+    const before = reads
+    const save = page.getByRole('button', { name: 'Save connection' })
+    await save.click()
+    await expect.poll(() => reads).toBeGreaterThan(before)
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
+    await expect(name).toHaveValue('New value')
+    await expect(save).toBeDisabled()
+    gate.resolve()
+    await expect(name).toHaveValue('Verified value')
+    await expect(name).toBeEnabled()
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
+    expect(writes).toBe(1)
+  })
+}
+
+test('Provider connection preserves an unsaved OAuth draft when ordinary polling fails and recovers', async ({
+  page,
+}) => {
+  await page.clock.install()
+  const provider = detailProvider('poll-draft', {
+    vendor: 'openai-codex',
+    channel: 'codex',
+    protocol: 'open-responses',
+    auth_mode: 'oauth',
+    configured_credential_fields: [],
+  })
+  await mockProviderDetail(page, [provider])
+  let fail = false
+  let writes = 0
+  let cancellations = 0
+  await page.route('**/api/v1/providers', (route) =>
+    fail
+      ? route.fulfill({ status: 500, json: { error: 'Polling unavailable' } })
+      : route.fulfill({ json: { data: routePage([provider]) } }),
+  )
+  await page.route('**/api/v1/providers/poll-draft**', (route) => {
+    if (route.request().method() === 'PATCH') writes++
+    return route.fallback()
+  })
+  await page.route('**/api/v1/oauth/sessions/oauth-session-1/cancel', (route) => {
+    cancellations++
+    return route.fulfill({ status: 204 })
+  })
+  await page.goto('/providers/poll-draft?view=connection')
+  const name = page.getByLabel('Connection name')
+  await name.fill('Unsaved draft')
+  const popup = page.waitForEvent('popup')
+  await page.getByRole('button', { name: 'Sign in again' }).click()
+  await (await popup).close()
+  const pending = page.getByText('Waiting for authorization…')
+  await expect(pending).toBeVisible()
+  fail = true
+  await page.clock.fastForward(16000)
+  const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
+  await expect(failure).toBeVisible()
+  await expect(name).toBeEnabled()
+  fail = false
+  await page.clock.fastForward(16000)
+  await expect(failure).toHaveCount(0)
+  await expect(name).toHaveValue('Unsaved draft')
+  await expect(pending).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeEnabled()
+  expect(cancellations).toBe(0)
+  expect(writes).toBe(0)
+})
+
+for (const outcome of ['committed', 'unknown'] as const) {
+  test(`Provider connection ${outcome} verification survives leaving the detail route`, async ({ page }) => {
+    const provider = detailProvider('route-return', {
+      vendor: 'openai-compatible',
+      configured_credential_fields: ['apiKey'],
+    })
+    await mockProviderDetail(page, [provider])
+    let writes = 0
+    let recover = false
+    await page.route('**/api/v1/providers', (route) => {
+      if (!writes) return route.fulfill({ json: { data: routePage([provider]) } })
+      if (!recover) return route.fulfill({ status: 500, json: { error: 'Cannot verify' } })
+      return route.fulfill({
+        json: { data: routePage([{ ...provider, name: 'After recovery', base_url: 'https://verified.example/v1' }]) },
+      })
+    })
+    await page.route('**/api/v1/providers/route-return', (route) => {
+      expect(route.request().method()).toBe('PATCH')
+      writes++
+      return route.fulfill({
+        status: 500,
+        json: { code: 'INTERNAL_ERROR', message: 'Failed', commit_state: outcome, retryable: false },
+      })
+    })
+    const name = page.getByLabel('Connection name')
+    const save = page.getByRole('button', { name: 'Save connection' })
+    const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
+    await page.goto('/providers/route-return?view=connection')
+    await name.fill('Draft')
+    await save.click()
+    await expect(page.getByText('Reload to check the connection before making more changes.')).toBeVisible()
+    await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Providers' }).click()
+    await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+    await expect(page).toHaveURL(/\/providers$/)
+    await expect(name).toHaveCount(0)
+    await page.goBack()
+    await expect(page).toHaveURL(/route-return\?view=connection/)
+    await expect(name).toBeDisabled()
+    await expect(save).toBeDisabled()
+    const retry = failure.getByRole('button', { name: 'Retry' })
+    await expect(retry).toBeEnabled()
+    recover = true
+    await retry.click()
+    await expect(name).toHaveValue('After recovery')
+    await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('https://verified.example/v1')
+    await expect(name).toBeEnabled()
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
+    expect(writes).toBe(1)
+  })
+}
+
+test('Provider connection rename preserves a pending OAuth session through completion', async ({ page }) => {
+  const provider = detailProvider('rename-oauth', {
+    vendor: 'openai-codex',
+    channel: 'codex',
+    protocol: 'open-responses',
+    auth_mode: 'oauth',
+    configured_credential_fields: [],
+  })
+  await mockProviderDetail(page, [provider])
+  let ready = false
+  let cancellations = 0
+  let renames = 0
+  const bound: string[] = []
+  await page.route('**/api/v1/oauth/sessions/oauth-session-1/status', (route) =>
+    ready ? route.fulfill({ json: { data: { status: 'ready', expires_in: 600 } } }) : route.fallback(),
+  )
+  await page.route('**/api/v1/oauth/sessions/oauth-session-1/cancel', (route) => {
+    cancellations++
+    return route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/v1/providers/rename-oauth', (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    const input = route.request().postDataJSON()
+    expect(input.name).toBe('Renamed account')
+    renames++
+    provider.name = input.name
+    return route.fulfill({ json: { data: provider } })
+  })
+  await page.route('**/api/v1/providers/rename-oauth/oauth', (route) => {
+    const { session_id } = route.request().postDataJSON()
+    bound.push(session_id)
+    return route.fulfill({
+      json: { data: { provider, session_id, provider_id: provider.id, commit_state: 'committed' } },
+    })
+  })
+  await page.goto('/providers/rename-oauth?view=connection')
+  const popup = page.waitForEvent('popup')
+  await page.getByRole('button', { name: 'Sign in again' }).click()
+  await (await popup).close()
+  const pending = page.getByText('Waiting for authorization…')
+  await expect(pending).toBeVisible()
+  await page.getByLabel('Connection name').fill('Renamed account')
+  const save = page.getByRole('button', { name: 'Save connection' })
+  await save.click()
+  await expect(page.getByText('Connection settings saved.', { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Renamed account' })).toBeVisible()
+  await expect(pending).toBeVisible()
+  expect(renames).toBe(1)
+  expect(cancellations).toBe(0)
+  ready = true
+  await expect(page.getByText('Authorization complete', { exact: true })).toBeVisible()
+  await save.click()
+  await expect.poll(() => bound).toEqual(['oauth-session-1'])
+  await expect(page.getByRole('button', { name: 'Sign in again' })).toBeEnabled()
+  expect(cancellations).toBe(0)
+})
+
+test('Provider connection stale remount waits for a fresh snapshot and replaces every saved field', async ({
+  page,
+}) => {
+  const provider = detailProvider('stale-form', {
+    vendor: 'openai-compatible',
+    configured_credential_fields: ['apiKey'],
+  })
+  await mockProviderDetail(page, [provider])
+  let writes = 0
+  let recovering = false
+  const gate = Promise.withResolvers<void>()
+  await page.route('**/api/v1/providers', async (route) => {
+    if (!writes) return route.fulfill({ json: { data: routePage([provider]) } })
+    if (!recovering) return route.fulfill({ status: 500, json: { error: 'List unavailable' } })
+    await gate.promise
+    return route.fulfill({
+      json: {
+        data: routePage([
+          { ...provider, name: 'Server value', base_url: 'https://new.example/v1', proxy_mode: 'system' },
+        ]),
+      },
+    })
+  })
+  await page.route('**/api/v1/providers/stale-form', (route) => {
+    expect(route.request().method()).toBe('PATCH')
+    writes++
+    return route.fulfill({
+      status: 500,
+      json: { code: 'OPERATION_COMMITTED', message: 'Saved', commit_state: 'committed', retryable: false },
+    })
+  })
+  await page.goto('/providers/stale-form?view=connection')
+  const name = page.getByLabel('Connection name')
+  const save = page.getByRole('button', { name: 'Save connection' })
+  await name.fill('Submitted')
+  await save.click()
+  const failure = page.getByRole('alert').filter({ hasText: 'Providers could not be loaded.' })
+  await expect(failure).toContainText('Request failed')
+  await expect(page.getByText('Reload to check the connection before making more changes.')).toBeVisible()
+  const tabs = page.getByRole('navigation', { name: 'Provider details' })
+  await tabs.getByRole('link', { name: 'Linked models' }).click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard changes' }).click()
+  await expect(page).toHaveURL(/view=routes/)
+  await tabs.getByRole('link', { name: 'Connection settings' }).click()
+  await expect(name).toBeDisabled()
+  await expect(save).toBeDisabled()
+  recovering = true
+  await failure.getByRole('button', { name: 'Retry' }).click()
+  await expect(name).toBeDisabled()
+  await expect(save).toBeDisabled()
+  gate.resolve()
+  await expect(name).toHaveValue('Server value')
+  await expect(page.getByLabel('Base URL', { exact: true })).toHaveValue('https://new.example/v1')
+  await expect(page.getByRole('combobox', { name: 'Proxy' })).toContainText('Use system proxy')
+  await expect(name).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeDisabled()
+  expect(writes).toBe(1)
+})
+
 test('Provider connection actions stay in view and lock while saving, and a saved draft leaves without confirmation', async ({
   page,
 }) => {
@@ -4240,7 +5168,7 @@ test('Provider connection actions stay in view and lock while saving, and a save
   const updates: unknown[] = []
   await mockProviderDetail(page, [provider])
   await page.route('**/api/v1/providers/lock-provider', async (route) => {
-    if (route.request().method() !== 'PUT') return route.fallback()
+    if (route.request().method() !== 'PATCH') return route.fallback()
     updates.push(route.request().postDataJSON())
     await gate
     await route.fulfill({ json: { data: { ...provider, name: 'Saved once' } } })
@@ -4438,18 +5366,18 @@ test('batch binding skips refresh on rejection and refreshes after navigating du
   let loads = 0
   await page.route('**/api/v1/models', (route) => {
     loads++
-    return route.fulfill({ json: { data: [] } })
+    return route.fulfill({ json: { data: routePage([]) } })
   })
   const attempts: string[][] = []
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  await page.route('**/api/v1/models/bind-batch', async (route) => {
+  await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
     const { items } = route.request().postDataJSON()
     attempts.push(items.map((item: { model: string }) => item.model))
     if (attempts.length === 1) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
     started.resolve()
     await release.promise
-    await route.fulfill({ json: { data: null } })
+    await route.fulfill({ status: 204 })
   })
   await page.goto(`/admin/providers/${provider.id}?view=connection`)
   await page.getByRole('link', { name: 'Upstream models', exact: true }).click()
@@ -4491,13 +5419,21 @@ for (const failedAt of ['server', 'client'] as const) {
         refreshed = true
         if (failedAt === 'client') return route.fulfill({ status: 500, json: { error: 'Failed to load models' } })
       }
-      return route.fulfill({ json: { data: [] } })
+      return route.fulfill({ json: { data: routePage([]) } })
     })
-    await page.route('**/api/v1/models/bind-batch', (route) => {
+    await page.route('**/api/v1/models/actions/bind-batch', (route) => {
       writes++
       return failedAt === 'server'
-        ? route.fulfill({ status: 500, json: { code: 'BATCH_BIND_REFRESH_FAILED', error: 'Epoch update failed' } })
-        : route.fulfill({ json: { data: null } })
+        ? route.fulfill({
+            status: 500,
+            json: {
+              code: 'BATCH_BIND_REFRESH_FAILED',
+              message: 'Bindings saved',
+              commit_state: 'committed',
+              retryable: false,
+            },
+          })
+        : route.fulfill({ status: 204 })
     })
     await page.goto(`/admin/providers/${provider.id}?view=models`)
     await page.getByRole('button', { name: 'Batch bind', exact: true }).click()
@@ -4521,7 +5457,7 @@ for (const failure of [400, 409, 500, 'network'] as const) {
     })
     const started = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
-    await page.route('**/api/v1/models/bind-batch', async (route) => {
+    await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
       started.resolve()
       await release.promise
       if (failure === 'network') return route.abort('failed')
@@ -4545,9 +5481,8 @@ for (const failure of [400, 409, 500, 'network'] as const) {
     } finally {
       release.resolve()
     }
-    await expect(page.locator('[data-sonner-toast]')).toContainText(
-      failure === 'network' ? 'Request failed' : 'Rejected after leaving',
-    )
+    await expect(page.locator('[data-sonner-toast]')).toContainText('Request failed')
+    await expect(page.locator('[data-sonner-toast]')).not.toContainText('Rejected after leaving')
     await expect(open).toBeEnabled()
     await expect(dialog).toBeHidden()
   })
@@ -4561,7 +5496,7 @@ test('narrow batch binding retains all selections and highlights the rejected it
     models: ['fresh-a', 'fresh-b'].map((id) => ({ ...compactModel(id, id, {}), route_purposes: ['inference'] })),
   })
   const attempts: string[][] = []
-  await page.route('**/api/v1/models/bind-batch', async (route) => {
+  await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
     const { items } = route.request().postDataJSON()
     for (const item of items) expect(item.provider_id).toBe(provider.id)
     attempts.push(items.map((item: { model: string }) => item.model))
@@ -4571,7 +5506,7 @@ test('narrow batch binding retains all selections and highlights the rejected it
         json: { code: 'ROUTE_BIND_FAILED', error: 'Fixture conflict', params: { item_index: 1 } },
       })
     } else {
-      await route.fulfill({ json: { data: null } })
+      await route.fulfill({ status: 204 })
     }
   })
   await page.goto(`/providers/${provider.id}?view=models`)
@@ -4581,13 +5516,13 @@ test('narrow batch binding retains all selections and highlights the rejected it
   await dialog.getByRole('button', { name: '全选', exact: true }).click()
   await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
   await dialog.getByRole('button', { name: /绑定.*2/ }).click()
-  await expect(dialog).toContainText('Fixture conflict')
+  await expect(dialog).toContainText('请求失败')
   await expect(dialog).toContainText('本次未保存任何绑定')
   await expect(dialog.getByRole('checkbox', { checked: true })).toHaveCount(2)
   const rejected = dialog.getByRole('checkbox', { name: /fresh-b/ })
   await expect(rejected).toBeFocused()
   await expect(rejected).toHaveAttribute('aria-invalid', 'true')
-  await expect(rejected).toHaveAccessibleDescription(/Fixture conflict/)
+  await expect(rejected).toHaveAccessibleDescription(/请求失败/)
   await expect(dialog.getByRole('alert')).toHaveCount(1)
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
   await page.screenshot({ path: test.info().outputPath('batch-rejected-mobile.png'), animations: 'disabled' })
@@ -4622,11 +5557,19 @@ for (const width of [390, 320]) {
 
     // 带标签的 dl：每个事实都有可见的名称。
     const labels = row.locator('dt:not(.sr-only)')
-    await expect(labels).toHaveText(['Context', 'RPM limit', 'Modalities', 'Reasoning effort', 'Model availability'])
+    await expect(labels).toHaveText([
+      'Context',
+      'RPM limit',
+      'Max output tokens',
+      'Modalities',
+      'Reasoning effort',
+      'Model availability',
+    ])
 
-    // 四类单元格的编辑入口都可见且在视口内。
+    // 五类单元格的编辑入口都可见且在视口内。
     for (const name of [
       'Context tokens mobile-a',
+      'Max output tokens mobile-a',
       'Modalities mobile-a',
       'Reasoning effort mobile-a',
       'Availability when adding models mobile-a',

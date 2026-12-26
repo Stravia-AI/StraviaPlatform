@@ -28,6 +28,7 @@ from typing import Any, Iterator
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     http_request, initialize_server, start_stravia_server, stop_stravia_server,
     wait_for_setup_token, wait_until_ready, find_free_port,
@@ -128,9 +129,9 @@ def repoint_provider(env: dict[str, Any], name: str, upstream: str) -> None:
     """录制库里的 Provider 指向已不存在的 mock 端口：改为本次测试的上游，其余配置与 id 保持升级后原样。"""
     status, body = http_request("GET", f"{env['admin']}/api/v1/providers", headers=env["auth"])
     assert status == 200, body
-    provider = next(item for item in body["data"] if item["name"] == name)
+    provider = next(item for item in body["data"]["items"] if item["name"] == name)
     status, body = http_request(
-        "PUT", f"{env['admin']}/api/v1/providers/{provider['id']}", payload={"base_url": upstream},
+        "PATCH", f"{env['admin']}/api/v1/providers/{provider['id']}", payload={"base_url": upstream},
         headers=env["auth"],
     )
     assert status == 200, body
@@ -332,7 +333,7 @@ def assert_dependency_resolution(env: dict[str, Any], fixture: dict[str, Any]) -
 
 
 def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) -> None:
-    """已录制的映射：复用同一引用、管理面命中详情可展示明文。"""
+    """已录制的映射：复用同一引用；缺少 finalize 收据的旧库命中详情按收紧策略 fail-closed。"""
     redaction = fixture["expectations"]["redaction"]
     content = restored(env, redaction["key"], redaction["model"], f"Again {SECRET} please.")
     assert content == f"Again {SECRET} please."
@@ -346,8 +347,11 @@ def assert_mapping_and_hit_detail(env: dict[str, Any], fixture: dict[str, Any]) 
     items = discoveries(env, limit=100)["items"]
     created = [item for item in items if item["api_key_name"] == f"{redaction['model']}-key"]
     assert created, items
+    # 旧库在引入 credential_publication_finished 不可变收据之前录制，无收据时按 c2960aca7 策略 fail-closed，
+    # 不在缺少完整覆盖证明时暴露正文或明文。
     revealed = discovery_hit(env, created[-1]["id"], reveal=True)
-    assert revealed["masked"] is False and SECRET in revealed["text"], revealed
+    assert revealed["state"] == "unavailable" and revealed["reason"] == "missing", revealed
+    assert SECRET not in json.dumps(revealed)
 
 
 def converted_kinds(old_kinds: list[str]) -> list[str]:
@@ -501,11 +505,11 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
     """Legacy item flags must not disable inherited features or change the master switch."""
     status, body = http_request("GET", f"{env['admin']}/api/v1/projects", headers=env["auth"])
     assert status == 200, body
-    default, = [item for item in body["data"] if item["is_default"]]
+    default, = [item for item in body["data"]["items"] if item["is_default"]]
     assert default["allow_all_models"] is True and default["feature_overrides"] == {}, default
     status, body = http_request("GET", f"{env['admin']}/api/v1/api-keys", headers=env["auth"])
     assert status == 200, body
-    keys = {item["name"]: item for item in body["data"]}
+    keys = {item["name"]: item for item in body["data"]["items"]}
     for key in keys.values():
         assert key["ownership"] == "shared" and key["owner_user_id"] is None
         assert key["history_recall_enabled"] is False, key
@@ -529,7 +533,7 @@ def test_upgrade_keeps_turn_content_markers_mappings_and_compactions(
 ) -> None:
     with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture) as env:
         status, body = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
-        assert status == 200 and str(body["data"]) == fixture["settings"]["log_retention_days"], body
+        assert status == 200 and str(body["data"]["setting"]["value"]) == fixture["settings"]["log_retention_days"], body
         assert_api_key_injections_converted(env)
         # 先读升级后的原始时间线：随后的续接请求会给同一 Interaction 追加新 Run。
         assert_observation_converted(env, fixture)
@@ -547,12 +551,11 @@ def test_upgrade_does_not_shorten_dependency_expiry_across_retention_sweep(
 ) -> None:
     """清扫保留续期 Marker，回收过期 Marker，并遵循 0053 的映射寿命。"""
     with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture) as env:
-        status, body = http_request(
-            "PUT", f"{env['admin']}/api/v1/settings/log_retention_days",
-            payload={"value": fixture["settings"]["log_retention_days"]}, headers=env["auth"],
-        )
+        status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(fixture["settings"]["log_retention_days"]), env["auth"])
         # 保存设置会 await sweep_history；不依赖启动清扫进度，也不让回放请求改变引用。
-        assert status == 200 and body["ok"] is True, body
+        assert status == 200 and body["data"]["setting"] == {
+            "key": "log_retention_days", "value": int(fixture["settings"]["log_retention_days"]),
+        }, body
         assert_swept_markers(env, fixture)
         assert_dependency_resolution(env, fixture)
 

@@ -1287,6 +1287,34 @@ mod tests {
     }
 
     #[test]
+    fn turn_scoped_system_disables_threads_and_survives_request_shaping() {
+        use crate::session::SessionStore;
+
+        let mut fixtures: Value = serde_json::from_str(include_str!(
+            "../../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+        ))
+        .unwrap();
+        fixtures["turn_scoped"]["model"] = json!("claude-sonnet-5");
+        let prepared = prep(fixtures["turn_scoped"].take());
+        let plan = SessionStore::from_bytes(None)
+            .unwrap()
+            .plan("s", "session".into(), None, &prepared, 0, true)
+            .unwrap();
+        assert_eq!(plan.mode, ThreadMode::Off);
+        let (body, shaped) = wire(&prepared, &context());
+        assert!(betas_of(&shaped).contains(&"mid-conversation-system-clear-at-2026-08-21"));
+        assert_eq!(
+            body["messages"].as_array().unwrap().last().unwrap(),
+            &json!({"role":"system","clear_at":"next_user_message","content":[{"type":"text","text":"hook"}]})
+        );
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn thread_modes_shape_history_and_diagnostics() {
         let prepared = prep(user_turns());
         let context = prior_context();

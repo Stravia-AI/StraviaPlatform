@@ -12,8 +12,8 @@ use stravia_protocol_codec::codec::openai::compatible::chat_completions::OpenAIC
 use stravia_protocol_codec::registry::ProtocolRegistry;
 use stravia_protocol_codec::transform::{ProtocolTransform, StreamDecodeStage, TransformError};
 use stravia_protocol_contract::protocol::ids::{
-    EndpointCapabilities, OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-    Protocol, ProtocolEndpoint,
+    EndpointCapabilities, MidConversationSystem, OPEN_RESPONSES_2026_04_24,
+    OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol, ProtocolEndpoint,
 };
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
@@ -37,7 +37,7 @@ fn map_transform_error(error: TransformError) -> CodecError {
         TransformError::Unsupported { .. } | TransformError::UnsupportedOperation { .. } => {
             "unsupported"
         }
-        TransformError::Wire { .. } => "invalid",
+        TransformError::Wire { .. } | TransformError::Protocol { .. } => "invalid",
         TransformError::StreamClosed { .. } => "trapped",
     };
     CodecError {
@@ -49,18 +49,36 @@ fn map_transform_error(error: TransformError) -> CodecError {
 }
 
 fn map_response_transform_error(error: TransformError) -> CodecError {
-    let code = match &error {
+    match &error {
         TransformError::Unsupported { .. } | TransformError::UnsupportedOperation { .. } => {
-            "unsupported"
+            CodecError {
+                code: "unsupported".into(),
+                message: error.to_string(),
+                model_error_kind: None,
+                raw_error: None,
+            }
         }
-        TransformError::Wire { .. } => "server-error",
-        TransformError::StreamClosed { .. } => "trapped",
-    };
-    CodecError {
-        code: code.into(),
-        message: error.to_string(),
-        model_error_kind: None,
-        raw_error: None,
+        // 确定性协议违约映射为不可重试的上游 model-error(unknown)：
+        // 既有 Wasm 插件 SDK 无需发版即可透传为 ModelErrorKind::Unknown，
+        // 单目标快速失败不触发 RetrySame 退避，多目标可直接故障转移且保留上游诊断与 502 语义。
+        TransformError::Protocol { .. } => CodecError {
+            code: "model-error".into(),
+            message: error.to_string(),
+            model_error_kind: Some(ai_error_kind_wire(&AiErrorKind::Unknown).into()),
+            raw_error: None,
+        },
+        TransformError::Wire { .. } => CodecError {
+            code: "server-error".into(),
+            message: error.to_string(),
+            model_error_kind: None,
+            raw_error: None,
+        },
+        TransformError::StreamClosed { .. } => CodecError {
+            code: "trapped".into(),
+            message: error.to_string(),
+            model_error_kind: None,
+            raw_error: None,
+        },
     }
 }
 
@@ -166,23 +184,66 @@ pub fn can_encode_request(egress_protocol: &str, request: &AiRequest) -> bool {
     pair.can_encode_request(request)
 }
 
+/// 宿主编码请求附带的轻量诊断摘要（不改变 WASM ABI）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodedRequestDiagnostics {
+    /// 宿主编码路径实际降级为 `<system-reminder>` 的对话内指令条数；
+    /// 延迟在协议内部投影的路径（如 Gemini）返回 `None`。
+    pub mid_conv_system_downgraded_count: Option<u32>,
+}
+
 pub fn encode_request(
+    egress_protocol: &str,
+    request: AiRequest,
+    options: Option<&Value>,
+) -> Result<EncodedRequest, CodecError> {
+    encode_request_with_diagnostics(egress_protocol, request, options).map(|(encoded, _)| encoded)
+}
+
+pub fn encode_request_with_diagnostics(
     egress_protocol: &str,
     mut request: AiRequest,
     options: Option<&Value>,
-) -> Result<EncodedRequest, CodecError> {
+) -> Result<(EncodedRequest, EncodedRequestDiagnostics), CodecError> {
     let egress = resolve_endpoint(egress_protocol)?;
     request.normalize_parameters();
+    let capability = options
+        .and_then(|options| options.get("mid_conversation_system"))
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| CodecError::invalid(format!("invalid mid_conversation_system: {error}")))?
+        .unwrap_or_default();
+    let mid_conv_system_downgraded_count = match egress.protocol {
+        Protocol::AnthropicMessages => {
+            let count = stravia_protocol_codec::codec::anthropic::messages::encoder::apply_instruction_capability_with_downgraded_count(
+                &mut request, capability,
+            )
+            .map_err(CodecError::invalid)?;
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
+        }
+        // Gemini 自行恢复重放边界后再投影，不能提前改变角色，此处不伪造 0。
+        Protocol::GoogleGemini => None,
+        _ => {
+            let count = project_instructions(&mut request, capability)?;
+            Some(u32::try_from(count).unwrap_or(u32::MAX))
+        }
+    };
+    let diagnostics = EncodedRequestDiagnostics {
+        mid_conv_system_downgraded_count,
+    };
     if include_input_gaps(options) && egress == OPEN_RESPONSES_2026_04_24 {
         let (encoded, gaps) = OpenResponses20260424
             .encode_request_with_input_gaps(request)
             .map_err(map_transform_error)?;
-        return Ok(EncodedRequest {
-            path: encoded.path,
-            headers: headers_to_pairs(&encoded.headers),
-            body: encoded.body,
-            metadata: Some(json!({ "input_gaps": gaps })),
-        });
+        return Ok((
+            EncodedRequest {
+                path: encoded.path,
+                headers: headers_to_pairs(&encoded.headers),
+                body: encoded.body,
+                metadata: Some(json!({ "input_gaps": gaps })),
+            },
+            diagnostics,
+        ));
     }
     let ingress = resolved_ingress(&request, egress);
     // 已授权目标 profile 的临时投影，不把供应商开关放回入口参数。
@@ -210,12 +271,15 @@ pub fn encode_request(
             body.insert(key.into(), value);
         }
     }
-    Ok(EncodedRequest {
-        path: encoded.path,
-        headers: headers_to_pairs(&encoded.headers),
-        body: encoded.body,
-        metadata: None,
-    })
+    Ok((
+        EncodedRequest {
+            path: encoded.path,
+            headers: headers_to_pairs(&encoded.headers),
+            body: encoded.body,
+            metadata: None,
+        },
+        diagnostics,
+    ))
 }
 
 pub fn decode_response(
@@ -396,11 +460,32 @@ pub fn normalize_request_tool_results(request: &mut AiRequest) {
     stravia_protocol_codec::codec::tool_correlation::normalize_request_tool_results(request);
 }
 
+fn project_instructions(
+    request: &mut AiRequest,
+    capability: MidConversationSystem,
+) -> Result<usize, CodecError> {
+    let (_, downgraded) =
+        stravia_protocol_contract::protocol::ir::instructions::apply_instruction_capability_with_downgraded_count(
+            &mut request.items,
+            capability,
+        )
+        .map_err(CodecError::invalid)?;
+    Ok(downgraded)
+}
+
 pub fn prune_request(
     egress_protocol: &str,
     capabilities: &EndpointCapabilities,
     request: &mut AiRequest,
 ) -> Result<(), CodecError> {
+    prune_request_with_diagnostics(egress_protocol, capabilities, request).map(|_| ())
+}
+
+pub fn prune_request_with_diagnostics(
+    egress_protocol: &str,
+    capabilities: &EndpointCapabilities,
+    request: &mut AiRequest,
+) -> Result<EncodedRequestDiagnostics, CodecError> {
     let endpoint = ProtocolEndpoint::from_identifier(egress_protocol)
         .or_else(|| ProtocolRegistry::global().resolve_alias(egress_protocol))
         .ok_or_else(|| CodecError {
@@ -409,8 +494,11 @@ pub fn prune_request(
             model_error_kind: None,
             raw_error: None,
         })?;
+    let downgraded = project_instructions(request, capabilities.mid_conversation_system)?;
     ProtocolTransform::prune_request_for(endpoint, capabilities, request);
-    Ok(())
+    Ok(EncodedRequestDiagnostics {
+        mid_conv_system_downgraded_count: Some(u32::try_from(downgraded).unwrap_or(u32::MAX)),
+    })
 }
 
 pub fn normalize_response_reasoning(response: &mut AiResponse) {
@@ -500,5 +588,173 @@ impl NativeCodecBackend for HostCodecBackend {
     fn normalize_response_reasoning(&self, response: &mut AiResponse) -> Result<(), CodecError> {
         normalize_response_reasoning(response);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use stravia_protocol_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+    use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
+
+    fn msg(role: Role, text: &str) -> AiItem {
+        AiItem {
+            role,
+            content: MessageContent::Text(Arc::new(text.to_owned())),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }
+    }
+
+    #[test]
+    fn encode_request_with_diagnostics_counts_mid_conv_downgrades_and_leaves_gemini_none() {
+        let req = AiRequest::new(
+            "gpt-5",
+            vec![
+                msg(Role::System, "leading system"),
+                msg(Role::User, "hi"),
+                msg(Role::System, "mid instruction 1"),
+                msg(Role::Assistant, "ok"),
+                msg(Role::Developer, "mid instruction 2"),
+                msg(Role::User, "next"),
+            ],
+        );
+
+        // OpenAI Chat 默认 UserReminder：两条对话内指令均降级。
+        let (_, diag_downgraded) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req.clone(),
+            None,
+        )
+        .expect("openai chat encode");
+        assert_eq!(diag_downgraded.mid_conv_system_downgraded_count, Some(2));
+
+        // OpenAI Chat 显式 native：0 条降级。
+        let (_, diag_native) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "native"})),
+        )
+        .expect("openai chat native encode");
+        assert_eq!(diag_native.mid_conv_system_downgraded_count, Some(0));
+
+        // Anthropic UserReminder：两条对话内指令降级；Native 仅降级 Developer（1 条）。
+        let (_, diag_anth_down) = encode_request_with_diagnostics(
+            &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "user_reminder"})),
+        )
+        .expect("anthropic user_reminder encode");
+        assert_eq!(diag_anth_down.mid_conv_system_downgraded_count, Some(2));
+
+        let (_, diag_anth_native) = encode_request_with_diagnostics(
+            &ANTHROPIC_MESSAGES_2023_06_01.to_string(),
+            req.clone(),
+            Some(&json!({"mid_conversation_system": "native"})),
+        )
+        .expect("anthropic native encode");
+        assert_eq!(diag_anth_native.mid_conv_system_downgraded_count, Some(1));
+
+        // Gemini 在协议编码器内部延迟投影：此处不伪造 Some(0)，保持 None。
+        let (_, diag_gemini) = encode_request_with_diagnostics(
+            &GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA.to_string(),
+            req,
+            None,
+        )
+        .expect("gemini encode");
+        assert_eq!(diag_gemini.mid_conv_system_downgraded_count, None);
+    }
+
+    #[test]
+    fn prune_request_with_diagnostics_reports_downgraded_count_before_subsequent_encode() {
+        let mut req = AiRequest::new(
+            "watsonx-model",
+            vec![
+                msg(Role::System, "leading system"),
+                msg(Role::User, "hi"),
+                msg(Role::System, "mid instruction 1"),
+                msg(Role::Assistant, "ok"),
+                msg(Role::Developer, "mid instruction 2"),
+                msg(Role::User, "next"),
+            ],
+        );
+        let caps = EndpointCapabilities::CHAT_STANDARD;
+        let prune_diag = prune_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            &caps,
+            &mut req,
+        )
+        .expect("prune request");
+        assert_eq!(prune_diag.mid_conv_system_downgraded_count, Some(2));
+
+        // 二次进入 encode_request_with_diagnostics 时对话内指令已降级完毕，返回 Some(0)；
+        // 宿主发射器按累加口径合并后保留 2，不被后续 0 覆盖。
+        let (_, encode_diag) = encode_request_with_diagnostics(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            req,
+            None,
+        )
+        .expect("encode pruned request");
+        assert_eq!(encode_diag.mid_conv_system_downgraded_count, Some(0));
+    }
+
+    #[test]
+    fn host_decoder_maps_protocol_violations_to_non_retryable_unknown_and_keeps_wire_server_error()
+    {
+        let protocol = OPEN_RESPONSES_2026_04_24.to_string();
+
+        // 确定性协议违约 -> model-error(unknown)（不可重试）
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let mismatch = decoder
+            .decode_chunk(
+                br#"event: response.output_text.delta
+data: {"type":"response.refusal.delta","sequence_number":0,"delta":"no"}
+
+"#,
+            )
+            .expect_err("mismatched event type must fail");
+        assert_eq!(mismatch.code, "model-error");
+        assert_eq!(mismatch.model_error_kind.as_deref(), Some("unknown"));
+
+        // 瞬时故障：坏 JSON / 无效 UTF-8 / EOF 截断 -> server-error（可重试）
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let bad_json = decoder
+            .decode_chunk(b"event: response.created\ndata: {\"broken\":\n\n")
+            .expect_err("malformed JSON must fail");
+        assert_eq!(bad_json.code, "server-error");
+        assert_eq!(bad_json.model_error_kind, None);
+
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let bad_utf8 = decoder
+            .decode_chunk(&[0xff, 0xfe])
+            .expect_err("invalid UTF-8 must fail");
+        assert_eq!(bad_utf8.code, "server-error");
+        assert_eq!(bad_utf8.model_error_kind, None);
+
+        let mut decoder = HostStreamDecoder::open(&protocol, None).expect("open decoder");
+        let truncated = decoder
+            .finish()
+            .expect_err("EOF without terminal event must fail");
+        assert_eq!(truncated.code, "server-error");
+        assert_eq!(truncated.model_error_kind, None);
+
+        // 非流式响应：坏 JSON 保持 server-error，合法 JSON 但协议违约映射为 model-error(unknown)。
+        let unary_bad_json =
+            decode_response(&protocol, b"{not json", None).expect_err("bad JSON unary");
+        assert_eq!(unary_bad_json.code, "server-error");
+
+        let unary_protocol = decode_response(
+            &protocol,
+            br#"{"id":"r1","object":"response","status":"unknown"}"#,
+            None,
+        )
+        .expect_err("protocol violation unary");
+        assert_eq!(unary_protocol.code, "model-error");
+        assert_eq!(unary_protocol.model_error_kind.as_deref(), Some("unknown"));
     }
 }

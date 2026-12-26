@@ -67,13 +67,15 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
                     completed = true;
                 }
                 AiStreamDelta::ResponseTerminal { status, .. } if status != "completed" => {
-                    return Err(anyhow::Error::new(
-                        stravia_runtime_contract::protocol::ir::AiError::new(
-                            stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
-                            format!("Responses compaction response status is {status}"),
-                        )
-                        .with_raw(payload),
-                    ));
+                    let mut stream_error = stravia_runtime_contract::protocol::ir::AiError::new(
+                        stravia_runtime_contract::protocol::ir::AiErrorKind::ServerError,
+                        format!("Responses compaction response status is {status}"),
+                    )
+                    .with_raw(payload);
+                    stravia_runtime_contract::redaction::strip_platform_redaction_marker(
+                        &mut stream_error,
+                    );
+                    return Err(anyhow::Error::new(stream_error));
                 }
                 _ => {}
             }

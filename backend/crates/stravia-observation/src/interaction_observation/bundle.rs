@@ -20,7 +20,8 @@ use super::types::{
 };
 use super::writer::{WriterCommand, WriterSender};
 use crate::flight_recorder::{
-    FlightRecorderEngine, FlightTraceHandle, FlightTraceSnapshot, materialize_snapshot_records,
+    FlightRecorderEngine, FlightTraceHandle, FlightTraceSnapshot, RuntimeSnapshot,
+    materialize_snapshot_records,
 };
 
 const BUNDLE_SCHEMA_VERSION: u32 = 1;
@@ -40,8 +41,15 @@ struct BundleSnapshot {
     resolved_contents: HashMap<String, Vec<u8>>,
 }
 
+impl BundleSnapshot {
+    fn runtime_snapshot(&self) -> Option<&RuntimeSnapshot> {
+        self.runs.last()?.runtime_snapshot.as_ref()
+    }
+}
+
 struct BundleRunSnapshot {
     run_id: String,
+    runtime_snapshot: Option<RuntimeSnapshot>,
     debug_enabled: bool,
     trace_status: String,
     bytes_written: u64,
@@ -208,6 +216,7 @@ impl BundleExport {
                 let summary = serde_json::to_value(&detail)?;
                 let capture = BundleRunSnapshot {
                     run_id: request.resource_id.clone(),
+                    runtime_snapshot: Some(manifest.runtime_snapshot),
                     debug_enabled: true,
                     trace_status: manifest.status.clone(),
                     bytes_written: trace.as_ref().map_or(manifest.bytes_written, |t| t.bytes),
@@ -226,6 +235,11 @@ impl BundleExport {
                 }
             }
         };
+        // 顶层表示最后一个 Run，完整的逐次执行版本保留在各 Run 的检查点中。
+        if !matches!(snapshot.kind, BundleResourceKind::PlatformOp) {
+            snapshot.summary["runtime_snapshot"] =
+                serde_json::to_value(snapshot.runtime_snapshot())?;
+        }
         // 批量无损回填所有 `$stravia_content_ref` 对应的数据库正文内容。
         snapshot.resolved_contents = self.resolve_snapshot_content_refs(&snapshot).await?;
         self.describe_legacy_media(&mut snapshot).await?;
@@ -334,6 +348,10 @@ impl BundleExport {
         );
         BundleRunSnapshot {
             run_id,
+            runtime_snapshot: trace
+                .as_ref()
+                .and_then(FlightTraceSnapshot::runtime_snapshot)
+                .cloned(),
             debug_enabled,
             trace_status,
             bytes_written: trace.as_ref().map_or(0, |snapshot| snapshot.bytes),
@@ -735,6 +753,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 #[derive(Serialize)]
 struct BundleManifest<'a> {
     schema_version: u32,
+    stravia_version: &'static str,
+    runtime_snapshot: Option<&'a RuntimeSnapshot>,
     kind: &'static str,
     resource_id: &'a str,
     exported_at: i64,
@@ -754,6 +774,7 @@ struct BundleManifest<'a> {
 
 #[derive(Serialize)]
 struct CaptureManifest<'a> {
+    runtime_snapshot: Option<&'a RuntimeSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -777,6 +798,7 @@ impl<'a> BundleManifest<'a> {
     fn from_snapshot(snapshot: &'a BundleSnapshot, completeness: &'static str) -> Self {
         let interaction = matches!(&snapshot.kind, BundleResourceKind::Interaction);
         let capture = |run: &'a BundleRunSnapshot| CaptureManifest {
+            runtime_snapshot: run.runtime_snapshot.as_ref(),
             run_id: interaction.then_some(run.run_id.as_str()),
             rejection_id: (!interaction).then_some(run.run_id.as_str()),
             debug_enabled: run.debug_enabled,
@@ -787,6 +809,8 @@ impl<'a> BundleManifest<'a> {
         };
         Self {
             schema_version: BUNDLE_SCHEMA_VERSION,
+            stravia_version: env!("CARGO_PKG_VERSION"),
+            runtime_snapshot: snapshot.runtime_snapshot(),
             kind: match &snapshot.kind {
                 BundleResourceKind::Interaction => "interaction",
                 BundleResourceKind::RejectedRequest => "rejected_request",

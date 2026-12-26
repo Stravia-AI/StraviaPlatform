@@ -239,6 +239,7 @@ fn legacy_models(input: &ConnectClientApplyInput) -> Vec<JsonValue> {
                     json!({ "supportsResponsesContinuation": true }),
                 ),
             ]);
+            value.insert("maxTokens".into(), json!(model.output_limit()));
             insert_optional_context(&mut value, model, "contextWindow");
             JsonValue::Object(value)
         })

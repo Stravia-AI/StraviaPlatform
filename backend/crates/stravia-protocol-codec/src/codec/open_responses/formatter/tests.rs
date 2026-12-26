@@ -165,11 +165,13 @@ fn mixed_assistant_response_preserves_reasoning_text_and_all_unique_calls() {
             id: "first".into(),
             name: "lookup".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
         stravia_runtime_contract::protocol::ir::ToolCall {
             id: "second".into(),
             name: "read".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         },
     ]);
     let mut response = AiResponse::new("resp_mixed_native", "model");
@@ -558,6 +560,7 @@ fn preserves_canonical_item_order_without_collapsing_messages() {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{}".into(),
+                format: Default::default(),
             },
         ),
         stravia_runtime_contract::protocol::ir::AiItem::thinking(

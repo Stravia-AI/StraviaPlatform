@@ -462,9 +462,24 @@ impl AgentRunner {
             .hydrate_transcript(&input.principal, &transcript)
             .await?;
         let model_instructions = model_instructions(&record.spec);
-        let mut initial_request = AiRequest::new(&model_id, transcript.clone());
-        initial_request.instructions = Some(model_instructions.clone());
-        initial_request.reasoning.level = thinking_level;
+        let capability_authorization = self
+            .capability_model_authorizations
+            .get(&(record.spec.id.clone(), record.spec.revision))
+            .copied();
+        let (output, context) = match &self.definition_config_resolver {
+            Some(resolver) => resolver.model_limits(&model_id, capability_authorization.is_some()).await?,
+            None => (None, None),
+        };
+        let new_request = |items| {
+            let mut request = AiRequest::new(&model_id, items);
+            request.generation.max_tokens.get_or_insert_with(|| {
+                stravia_runtime_contract::protocol::ir::default_max_output_tokens(output, context)
+            });
+            request.instructions = Some(model_instructions.clone());
+            request.reasoning.level = thinking_level;
+            request
+        };
+        let mut initial_request = new_request(transcript.clone());
         initial_request.tools = (!allowed_tools.is_empty()).then_some(allowed_tools.clone());
         crate::generation_chain::set_generation_session_id(
             &mut initial_request,
@@ -498,10 +513,6 @@ impl AgentRunner {
             .transpose()
             .map_err(|error| AgentRunError::new("hook_policy_error", error.to_string()))?
             .map(|run| Arc::new(tokio::sync::Mutex::new(run)));
-        let capability_authorization = self
-            .capability_model_authorizations
-            .get(&(record.spec.id.clone(), record.spec.revision))
-            .copied();
         let mut total_usage: Option<Usage> = None;
         let mut vendor_publications = Vec::new();
         let mut model_turns = 0_u32;
@@ -556,9 +567,7 @@ impl AgentRunner {
             )
             .await?;
 
-            let mut request = AiRequest::new(&model_id, std::mem::take(&mut transcript));
-            request.instructions = Some(model_instructions.clone());
-            request.reasoning.level = thinking_level;
+            let mut request = new_request(std::mem::take(&mut transcript));
             crate::generation_chain::set_generation_session_id(
                 &mut request,
                 generation_session_id.as_str(),

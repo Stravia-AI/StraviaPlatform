@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -121,7 +122,7 @@ test('a managed worker keeps its task history across tabs without exposing deskt
     active_component_job_ids: [],
     credentials: [],
   }
-  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: [worker] } }))
+  await page.route('**/api/v1/workers', (route) => route.fulfill({ json: { data: routePage([worker]) } }))
   await page.route('**/api/v1/workers/events**', (route) =>
     route.fulfill({ contentType: 'text/event-stream', body: '' }),
   )
@@ -165,7 +166,7 @@ test('model editor hides worker backend source when experimental features are of
   await page.route('**/api/v1/providers', (route) =>
     route.fulfill({
       json: {
-        data: [
+        data: routePage([
           {
             id: 'provider-1',
             name: 'OpenAI',
@@ -183,7 +184,7 @@ test('model editor hides worker backend source when experimental features are of
             created_at: '',
             updated_at: '',
           },
-        ],
+        ]),
       },
     }),
   )
@@ -191,7 +192,9 @@ test('model editor hides worker backend source when experimental features are of
     route.fulfill({
       json: {
         data: {
-          models: [{ id: 'gpt-4o', name: 'GPT-4o', available: true, route_purposes: ['inference'], specification: {} }],
+          ...routePage([
+            { id: 'gpt-4o', name: 'GPT-4o', available: true, route_purposes: ['inference'], specification: {} },
+          ]),
         },
       },
     }),

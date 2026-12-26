@@ -83,6 +83,15 @@ fn count_user_turns(items: &[AiItem]) -> anyhow::Result<i64> {
     )?)
 }
 
+/// 继承的 checkpoint 或父准入已不存在；两者都在提交前确认，写入已整体回滚。
+fn replayed_state_is_gone(error: &anyhow::Error) -> bool {
+    error.is::<crate::storage::traits::AdmissionParentMissing>()
+        || matches!(
+            error.downcast_ref(),
+            Some(crate::plugin::PluginStorageError::MissingLineage)
+        )
+}
+
 type HistoryProof = (i64, String, Vec<(i64, String)>);
 
 struct SeededHistoryProof {
@@ -165,6 +174,12 @@ fn metadata_from_admission(entry: &crate::storage::PromptAdmission) -> Option<Us
 }
 
 impl GenerationChainWrite {
+    pub(crate) fn prefix_view(
+        &self,
+    ) -> Option<&stravia_runtime_contract::protocol::ir::CanonicalPrefixView> {
+        self.prefix_view.as_ref()
+    }
+
     pub(crate) fn logical_turn(&self) -> Option<LogicalTurn> {
         self.logical_turn
     }
@@ -200,6 +215,12 @@ impl GenerationChainWrite {
         self.atomic_guard.clone()
     }
 
+    pub(crate) fn composition_admission(&self) -> Option<(&str, &str)> {
+        self.prompt_admission
+            .as_ref()
+            .map(|entry| (entry.id.as_str(), entry.conversation_id.as_str()))
+    }
+
     pub(crate) fn user_prompt_metadata(&self) -> Option<UserPromptMetadata> {
         self.prompt_admission
             .as_ref()
@@ -222,19 +243,54 @@ impl GenerationChainWrite {
         {
             return Ok(());
         }
-        let Some(store) = &self.chain.prompt_admissions else {
+        let Some(store) = self.chain.prompt_admissions.clone() else {
             return Ok(());
         };
         let _memory_history_guard = match store.memory_history_lock() {
             Some(lock) => Some(lock.read_owned().await),
             None => None,
         };
+        if let Some(state) = &self.chain.atomic_state {
+            // 分步 fork 没有 SQL 事务回滚能力，只能在内存历史锁覆盖两步时使用。
+            anyhow::ensure!(
+                state.is_sql_backed() == store.shares_sql_database()
+                    && (state.is_sql_backed() || _memory_history_guard.is_some()),
+                "incompatible atomic state and admission stores"
+            );
+        }
         let history_epoch = store.history_epoch().await?;
+        if let Some(replayed) = self.replayed.take() {
+            let strict_parent = std::mem::replace(&mut self.parent, replayed.parent);
+            let Err(error) = self
+                .admit_at_epoch(&store, history_epoch, replayed.delta_start)
+                .await
+            else {
+                tracing::debug!(event = "lossy_replay_continued");
+                return Ok(());
+            };
+            self.parent = strict_parent;
+            // 更近节点的状态可能在查到之后被清理：存储层在提交前确认了这一点，首次写入已整体回滚，
+            // 才按严格父节点重算一次。其他错误（包括提交结果未知）原样上抛。
+            if !replayed_state_is_gone(&error) {
+                return Err(error);
+            }
+            replay::log_fallback("state_cleared");
+        }
+        self.admit_at_epoch(&store, history_epoch, 0).await
+    }
+
+    /// `delta_start` 是 `request_delta` 中本轮新输入的起点。
+    async fn admit_at_epoch(
+        &mut self,
+        store: &Arc<dyn crate::storage::PromptAdmissionStore>,
+        history_epoch: i64,
+        delta_start: usize,
+    ) -> anyhow::Result<()> {
         let principal = self.principal.continuation_key();
         let discovery_cache = self.discovery_hash_cache.take();
         let controls_hash = discovery_cache
             .as_ref()
-            .map(|cache| cache.controls_hash)
+            .map(DiscoveryHashCache::controls_hash)
             .unwrap_or_else(|| canonical::history_request_controls_hash(&self.admission_input));
         let controls = controls_digest_from_hash(&controls_hash);
         let explicit = self
@@ -315,8 +371,9 @@ impl GenerationChainWrite {
                 .ok_or_else(|| anyhow::anyhow!("user turn ordinal overflow"))?;
             (None, None, prompts, turns)
         } else if has_proven_parent {
-            let increment = count_prompts(&self.request_delta.items)?;
-            let turn_increment = count_user_turns(&self.request_delta.items)?;
+            let delta = &self.request_delta.items[delta_start..];
+            let increment = count_prompts(delta)?;
+            let turn_increment = count_user_turns(delta)?;
             let metadata = self.parent.parent_prompt_metadata.clone();
             let parent = match self.parent.parent_prompt_admission_id.as_deref() {
                 Some(id) => store.get(&principal, id).await?,
@@ -772,7 +829,7 @@ impl GenerationChainWrite {
             controls_digest: controls,
         };
         let (atomic_context, atomic_guard) = if let Some(state) = &self.chain.atomic_state {
-            if store.shares_sql_database() && state.is_sql_backed() {
+            if state.is_sql_backed() {
                 let lease_id =
                     stravia_runtime_contract::identifier::GenerationChainId::new().into_string();
                 let (committed, lease_id) = state
@@ -827,13 +884,12 @@ impl GenerationChainWrite {
         }) {
             Some(start)
         } else {
+            let delta = &self.request_delta.items[delta_start..];
             self.request
                 .items
                 .len()
-                .checked_sub(self.request_delta.items.len())
-                .filter(|start| {
-                    same_item_positions(&self.request.items[*start..], &self.request_delta.items)
-                })
+                .checked_sub(delta.len())
+                .filter(|start| same_item_positions(&self.request.items[*start..], delta))
         };
         self.atomic_context = atomic_context;
         self.atomic_guard = atomic_guard;

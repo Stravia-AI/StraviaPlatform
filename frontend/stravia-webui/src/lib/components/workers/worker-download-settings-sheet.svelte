@@ -4,7 +4,7 @@ import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline } from '#lib/draft-guard.svelte.js'
 import { formatLogTime } from '#lib/format.js'
@@ -32,6 +32,16 @@ interface Props {
 let { open = $bindable(false) }: Props = $props()
 
 const queryClient = useQueryClient()
+let session = $state.raw<AbortController>()
+$effect(() => {
+  if (!open) return
+  const current = new AbortController()
+  session = current
+  return () => current.abort()
+})
+const downloadLocked = workerWriteGuard(queryClient, 'worker-download-settings')
+const settingsLocked = $derived(downloadLocked(''))
+const hubLocked = workerWriteGuard(queryClient, 'worker-hub-credentials')
 
 const downloadSettingsQuery = createQuery(() => ({
   queryKey: ['worker-download-settings'],
@@ -85,13 +95,17 @@ const mirrorOptions: SegmentedControlOption<MirrorPreference>[] = $derived([
 $effect(() => {
   if (!open) {
     hydrated = false
+    savingSettings = false
+    savingHub = null
+    deletingHub = null
+    deleteConfirmHub = null
     settingsError = ''
     hfTokenInput = ''
     msTokenInput = ''
     return
   }
   const loaded = downloadSettingsQuery.data
-  if (loaded && !hydrated) {
+  if (loaded && !hydrated && !settingsLocked && !downloadSettingsQuery.isError) {
     form = formFromSettings(loaded)
     baseline.reset()
     hydrated = true
@@ -112,7 +126,9 @@ const rateLimitIssue = $derived.by(() => {
 })
 
 async function saveDownloadSettings(): Promise<void> {
-  if (busy || !dirty || concurrencyIssue || rateLimitIssue) return
+  const current = session
+  if (!current || current.signal.aborted || settingsLocked || busy || !dirty || concurrencyIssue || rateLimitIssue)
+    return
 
   savingSettings = true
   settingsError = ''
@@ -125,54 +141,74 @@ async function saveDownloadSettings(): Promise<void> {
     const shardConcurrency = form.shardConcurrency.trim() ? Number(form.shardConcurrency.trim()) : null
     const maxDownloadBytesPerSec = mibToBytesPerSec(form.rateLimitMib)
 
-    const saved = await admin.workers.downloadSettings.update({
-      mirror_preference: form.mirrorPreference,
-      hf_mirrors: hfMirrors,
-      modelscope_repo_mappings: existing?.modelscope_repo_mappings ?? {},
-      shard_concurrency: shardConcurrency,
-      max_download_bytes_per_sec: maxDownloadBytesPerSec,
-    })
-    queryClient.setQueryData(['worker-download-settings'], saved)
-    form = formFromSettings(saved)
-    baseline.reset()
-    toast.success(m.workers_download_settings_saved())
+    const verification = await runWorkerWrite(queryClient, 'worker-download-settings', '', () =>
+      admin.workers.downloadSettings.update(
+        {
+          mirror_preference: form.mirrorPreference,
+          hf_mirrors: hfMirrors,
+          modelscope_repo_mappings: existing?.modelscope_repo_mappings ?? {},
+          shard_concurrency: shardConcurrency,
+          max_download_bytes_per_sec: maxDownloadBytesPerSec,
+        },
+        current.signal,
+      ),
+    )
+    if (current.signal.aborted || !verification) return
+    // 只由核实锁解除后的 GET 重建整份表单；回读失败时缓存仍是写前快照。
+    hydrated = false
+    if (verification === 'refreshed') toast.success(m.workers_download_settings_saved())
   } catch (error) {
+    if (current.signal.aborted) return
+    if (workerNeedsVerification(error)) hydrated = false
     settingsError = localizeBackendErrorMessage(error)
   } finally {
-    savingSettings = false
+    if (!current.signal.aborted) savingSettings = false
   }
 }
 
 async function saveHubToken(hub: 'huggingface' | 'modelscope'): Promise<void> {
   const token = (hub === 'huggingface' ? hfTokenInput : msTokenInput).trim()
-  if (!token || savingHub || deletingHub) return
+  const current = session
+  if (!current || current.signal.aborted || !token || busy || hubLocked(hub)) return
   savingHub = hub
   try {
-    await admin.workers.hubCredentials.put({ hub, token })
+    await runWorkerWrite(queryClient, 'worker-hub-credentials', hub, () =>
+      admin.workers.hubCredentials.put({ hub, token }, current.signal),
+    )
+    if (current.signal.aborted) return
     if (hub === 'huggingface') hfTokenInput = ''
     else msTokenInput = ''
-    await queryClient.invalidateQueries({ queryKey: ['worker-hub-credentials'] })
     toast.success(m.workers_hub_credential_saved({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
+    if (current.signal.aborted) return
+    if (workerNeedsVerification(error)) {
+      if (hub === 'huggingface') hfTokenInput = ''
+      else msTokenInput = ''
+    }
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    savingHub = null
+    if (!current.signal.aborted) savingHub = null
   }
 }
 
 async function confirmDeleteHubToken(): Promise<void> {
   const hub = deleteConfirmHub
-  if (!hub || deletingHub) return
+  const current = session
+  if (!current || current.signal.aborted || !hub || busy || hubLocked(hub)) return
   deletingHub = hub
   try {
-    await admin.workers.hubCredentials.delete(hub)
-    await queryClient.invalidateQueries({ queryKey: ['worker-hub-credentials'] })
+    await runWorkerWrite(queryClient, 'worker-hub-credentials', hub, () =>
+      admin.workers.hubCredentials.delete(hub, current.signal),
+    )
+    if (current.signal.aborted) return
     deleteConfirmHub = null
     toast.success(m.workers_hub_credential_deleted({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
+    if (current.signal.aborted) return
+    if (workerNeedsVerification(error)) deleteConfirmHub = null
     toast.error(localizeBackendErrorMessage(error))
   } finally {
-    deletingHub = null
+    if (!current.signal.aborted) deletingHub = null
   }
 }
 </script>
@@ -186,7 +222,10 @@ async function confirmDeleteHubToken(): Promise<void> {
   error={settingsError}
   cancelLabel={m.common_close()}
   submitLabel={m.workers_download_save_action()}
-  submitDisabled={!dirty || downloadSettingsQuery.isError || Boolean(concurrencyIssue || rateLimitIssue)}
+  submitDisabled={settingsLocked ||
+    !dirty ||
+    downloadSettingsQuery.isError ||
+    Boolean(concurrencyIssue || rateLimitIssue)}
   onsubmit={saveDownloadSettings}>
   <div class="flex flex-col gap-8">
     <!-- Global Model Download Settings -->
@@ -206,7 +245,7 @@ async function confirmDeleteHubToken(): Promise<void> {
             retrying={downloadSettingsQuery.isFetching} />
         </div>
       {:else}
-        <fieldset class="m-0 border-0 p-0" disabled={savingSettings}>
+        <fieldset class="m-0 border-0 p-0" disabled={!hydrated || savingSettings || settingsLocked}>
           <SettingRow
             title={m.workers_download_mirror_preference()}
             hint={m.workers_download_mirror_preference_hint()}
@@ -330,7 +369,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                   variant="ghost"
                   size="sm"
                   class="text-destructive hover:text-destructive"
-                  disabled={savingHub !== null || deletingHub !== null}
+                  disabled={busy || hubLocked('huggingface')}
                   onclick={() => (deleteConfirmHub = 'huggingface')}>
                   <Trash2Icon data-icon="inline-start" />{m.common_remove()}
                 </Button>
@@ -342,6 +381,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                   id="worker-hub-hf-token"
                   class="font-technical"
                   bind:value={hfTokenInput}
+                  disabled={busy}
                   resetKey={open}
                   placeholder={hf?.configured ? m.workers_hub_replace_placeholder() : m.workers_hub_enter_placeholder()}
                   autocomplete="off" />
@@ -350,7 +390,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!hfTokenInput.trim() || savingHub !== null || deletingHub !== null}
+                disabled={!hfTokenInput.trim() || busy || hubLocked('huggingface')}
                 onclick={() => void saveHubToken('huggingface')}>
                 {#if savingHub === 'huggingface'}<Spinner data-icon="inline-start" />{/if}
                 {m.common_save()}
@@ -383,7 +423,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                   variant="ghost"
                   size="sm"
                   class="text-destructive hover:text-destructive"
-                  disabled={savingHub !== null || deletingHub !== null}
+                  disabled={busy || hubLocked('modelscope')}
                   onclick={() => (deleteConfirmHub = 'modelscope')}>
                   <Trash2Icon data-icon="inline-start" />{m.common_remove()}
                 </Button>
@@ -395,6 +435,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                   id="worker-hub-ms-token"
                   class="font-technical"
                   bind:value={msTokenInput}
+                  disabled={busy}
                   resetKey={open}
                   placeholder={ms?.configured ? m.workers_hub_replace_placeholder() : m.workers_hub_enter_placeholder()}
                   autocomplete="off" />
@@ -403,7 +444,7 @@ async function confirmDeleteHubToken(): Promise<void> {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!msTokenInput.trim() || savingHub !== null || deletingHub !== null}
+                disabled={!msTokenInput.trim() || busy || hubLocked('modelscope')}
                 onclick={() => void saveHubToken('modelscope')}>
                 {#if savingHub === 'modelscope'}<Spinner data-icon="inline-start" />{/if}
                 {m.common_save()}
@@ -439,7 +480,7 @@ async function confirmDeleteHubToken(): Promise<void> {
       <AlertDialog.Cancel disabled={deletingHub !== null}>{m.common_cancel()}</AlertDialog.Cancel>
       <AlertDialog.Action
         variant="destructive"
-        disabled={deletingHub !== null}
+        disabled={busy || (deleteConfirmHub !== null && hubLocked(deleteConfirmHub))}
         onclick={() => void confirmDeleteHubToken()}>
         {m.common_remove()}
       </AlertDialog.Action>

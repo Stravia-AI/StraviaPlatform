@@ -7,7 +7,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use stravia_admin::identity::AdminAuth;
-use stravia_core::config::GatewayConfig;
+use stravia_core::config::{GatewayConfig, StorageBackendKind};
 use stravia_core::db::models::DEFAULT_PROJECT_ID;
 use stravia_core::{Gateway, ProjectLifecycleHook, ResourceBlocker};
 use tower::ServiceExt;
@@ -34,6 +34,7 @@ async fn sqlite_app_fixture(
         gateway.clone(),
         AdminHttpState::single_admin(auth.clone(), AdminMode::Desktop),
         Arc::new(crate::CeCapabilityProvider),
+        None,
         None,
         None,
     );
@@ -178,6 +179,152 @@ async fn connect_prompt_is_project_scoped_and_rechecks_the_original_key_on_every
 
 #[tokio::test]
 async fn cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
+    run_cli_history_body_access(StorageBackendKind::Sqlite).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn postgres_cli_history_requires_current_observation_body_access() -> anyhow::Result<()> {
+    run_cli_history_body_access(StorageBackendKind::Postgres).await
+}
+
+async fn run_cli_history_body_access(backend: StorageBackendKind) -> anyhow::Result<()> {
+    use futures::FutureExt;
+    use std::panic::{AssertUnwindSafe, resume_unwind};
+    use stravia_core::test_support::IsolatedPostgresSchema;
+
+    stravia_core::test_support::enable_shared_test_cache();
+    let dir = tempfile::tempdir()?;
+    let mut config = GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    };
+    config.storage.backend = backend;
+    let mut isolated = None;
+    let mut gateway = None;
+    let mut server = None;
+    // 资源由检查外层持有，初始化后任意一步出错或断言失败都先关服务再删本例 schema。
+    let mut result = AssertUnwindSafe(async {
+        if backend == StorageBackendKind::Postgres {
+            config.cache.redis_url = Some(std::env::var("STRAVIA_TEST_REDIS_URL")?);
+            let schema = IsolatedPostgresSchema::connect_latest(
+                &std::env::var("STRAVIA_TEST_POSTGRES_URL")?,
+                "cli_history_auth",
+                3,
+            )
+            .await?;
+            config.storage.postgres.url = Some(isolated.insert(schema).isolated_url()?);
+        }
+        let gw = gateway.insert(Gateway::new(config).await?);
+        let auth = AdminAuth::new(gw.storage.clone());
+        auth.ensure_native_admin().await?;
+        let token = auth.login_native().await?.access_token;
+        check_cli_history_body_access(gw, &token, &mut server).await
+    })
+    .catch_unwind()
+    .await;
+    let mut cleanup = |resource: &str, closed: anyhow::Result<()>| {
+        if let Err(error) = closed {
+            if matches!(result, Ok(Ok(()))) {
+                result = Ok(Err(error.context(format!("closing {resource}"))));
+            } else {
+                eprintln!("CLI history test also failed to close {resource}: {error:#}");
+            }
+        }
+    };
+    if let Some(server) = server {
+        cleanup("HTTP server", server.shutdown().await);
+    }
+    if let Some(gw) = gateway {
+        gw.shutdown().await;
+    }
+    if let Some(schema) = isolated {
+        cleanup("PostgreSQL schema", schema.close().await);
+    }
+    result.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+// 使用实际观测写入一份跨页转录，避免用伪造的游标把验签失败误当撤权成功。
+async fn history_transcript(gw: &Gateway) -> anyhow::Result<String> {
+    use stravia_core::interaction_observation::{
+        AdmissionFacts, IngressStart, RunOutcome, RunStart,
+    };
+    use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
+    let mut ingress = gw.observation.observe_ingress(IngressStart {
+        id: "history-run".into(),
+        method: "POST".into(),
+        path: "/v1/responses".into(),
+        protocol: "responses".into(),
+    });
+    ingress.set_authenticated_project(DEFAULT_PROJECT_ID, DEFAULT_PROJECT_ID);
+    let input = vec![AiItem {
+        role: Role::User,
+        content: MessageContent::Text(Arc::new("line\n".repeat(210) + "body-on-next-page")),
+        tool_calls: None,
+        tool_call_id: None,
+        meta: None,
+    }];
+    let run = ingress.admit(
+        RunStart {
+            id: "history-run".into(),
+            principal: "history-owner".into(),
+            api_key_id: Some("history-owner".into()),
+            api_key_name: None,
+            route_id: "history-route".into(),
+            model_display_name: None,
+            ingress_protocol: "responses".into(),
+        },
+        AdmissionFacts {
+            client_request: Arc::new(AiRequest::new("history-route", input.clone())),
+            has_new_user: true,
+            has_matching_pending_tool_result: false,
+            generation_root_id: None,
+            generation_parent_id: None,
+        },
+    );
+    run.capture_user_input(&input);
+    run.publish_user_input();
+    run.finish(RunOutcome {
+        client_output_committed: true,
+        delivery: None,
+        delivery_completed_at: Some(chrono::Utc::now().timestamp_millis()),
+        status: "completed".into(),
+        terminal_reason: None,
+        generation_node_id: None,
+        generation_root_id: None,
+    });
+    gw.observation.flush().await?;
+    const PATH: &str =
+        "SELECT root_id, id FROM interaction_observations WHERE root_run_id='history-run'";
+    let (root, id): (String, String) = if let Some(pool) = gw.postgres_pool() {
+        sqlx::query_as(PATH).fetch_one(pool).await?
+    } else {
+        sqlx::query_as(PATH)
+            .fetch_one(gw.sqlite_pool().unwrap())
+            .await?
+    };
+    Ok(format!("stravia://history/{root}/{id}"))
+}
+
+async fn cli_history_counts(gw: &Gateway) -> anyhow::Result<(i64, i64)> {
+    gw.observation.flush().await?;
+    const RUNS: &str =
+        "SELECT COUNT(*) FROM inference_run_observations WHERE ingress_protocol='cli'";
+    let runs = if let Some(pool) = gw.postgres_pool() {
+        sqlx::query_scalar(RUNS).fetch_one(pool).await?
+    } else {
+        sqlx::query_scalar(RUNS)
+            .fetch_one(gw.sqlite_pool().unwrap())
+            .await?
+    };
+    Ok((runs, gw.instance_window_status().await?.total))
+}
+
+async fn check_cli_history_body_access(
+    gw: &Gateway,
+    token: &str,
+    server: &mut Option<crate::RunningHttpServer>,
+) -> anyhow::Result<()> {
     use stravia_admin::identity::{
         AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
         cli::CliAuth,
@@ -201,12 +348,11 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
             Ok(())
         }
     }
-    let (_dir, gw, _, token) = sqlite_app_fixture(None).await?;
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     let access = Arc::new(Restricted(AtomicBool::new(false)));
     auth.authorizer = access.clone();
-    let user = auth.auth_provider.authenticate(&token).await?;
+    let user = auth.auth_provider.authenticate(token).await?;
     let cli = CliAuth::new(
         gw.storage.clone(),
         auth.auth_provider.clone(),
@@ -228,7 +374,14 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
         }))?)
         .await?
         .access_token;
-    let app = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let app = create_router(
+        gw.clone(),
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let url = "/api/v1/cli/projects/default/tools/StraviaRead";
     for allowed in [false, true, false] {
         access.0.store(allowed, Ordering::SeqCst);
@@ -273,6 +426,49 @@ async fn cli_history_requires_current_observation_body_access() -> anyhow::Resul
             }
         }
     }
+    // CE 的单管理员没有细粒度权限开关。测试授权器只收回服务端正文权限，
+    // 同一 OAuth 会话保留项目与工具权限，客户端始终发送同一个已签发的 next_path。
+    let transcript = history_transcript(gw).await?;
+    let server = server.insert(crate::start_http_server("127.0.0.1:0", app).await?);
+    let endpoint = format!("http://{}{url}", server.local_addr());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let read = async |path: &str| -> anyhow::Result<(StatusCode, Value)> {
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body(json!({"arguments":{"path":path}}).to_string())
+            .send()
+            .await?;
+        Ok((
+            response.status(),
+            serde_json::from_slice(&response.bytes().await?)?,
+        ))
+    };
+    access.0.store(true, Ordering::SeqCst);
+    let (status, first) = read(&transcript).await?;
+    assert_eq!(status, StatusCode::OK);
+    let link = first["structured_content"]["next_path"]
+        .as_str()
+        .expect("long transcript");
+    let before = cli_history_counts(gw).await?;
+    for allowed in [true, false, true] {
+        access.0.store(allowed, Ordering::SeqCst);
+        let (status, body) = read(link).await?;
+        if allowed {
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body["structured_content"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("body-on-next-page")
+            );
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body, json!({"error":"authorization_failed"}));
+        }
+        assert_eq!(cli_history_counts(gw).await?, before);
+    }
     Ok(())
 }
 
@@ -284,8 +480,8 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         cli::CliAuth,
     };
 
-    // 允许默认项目内的日常写入，但没有全局项目管理权、共享密钥管理权或上游读取权。
-    struct ProjectAccess(AtomicBool);
+    // 允许默认项目内的日常写入和单个上游的读取，但没有全局项目管理权或共享密钥管理权。
+    struct ProjectAccess(AtomicBool, String);
     #[async_trait]
     impl AdminAuthorizer for ProjectAccess {
         async fn authorize(
@@ -295,9 +491,16 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
             if action == AdminAction::ManageSecurity
-                || resource.kind == "provider"
+                || (resource.kind == "provider"
+                    && (action != AdminAction::Read || resource.id != Some(self.1.as_str())))
+                || (resource.kind == "http_route"
+                    && resource.id.is_some_and(|p| p.starts_with("/providers/"))
+                    && action != AdminAction::Read)
                 || (resource.kind == "project" && resource.project_id.is_none())
                 || (resource.kind == "http_route" && resource.id == Some("/stats/api-keys"))
+                || (resource.kind == "stats" && resource.project_id == Some(DEFAULT_PROJECT_ID))
+                || (matches!(resource.kind, "stats" | "status" | "capabilities")
+                    && !self.0.load(Ordering::SeqCst))
                 || resource
                     .project_id
                     .is_some_and(|id| id != DEFAULT_PROJECT_ID || !self.0.load(Ordering::SeqCst))
@@ -311,17 +514,40 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         }
     }
     let (_dir, gw, console, native) = sqlite_app_fixture(None).await?;
-    let policy = Arc::new(ProjectAccess(AtomicBool::new(true)));
+    let (status,provider)=send_json(&console,&native,Method::POST,"/api/v1/providers",Some(json!({
+        "name":"readable","source":{"type":"custom","vendor":"custom","channel":"default","protocol":"openai-compatible","base_url":"http://127.0.0.1:1"},"credential":{"type":"none"}
+    }))).await?;
+    assert_eq!(status, StatusCode::OK);
+    let readable = provider["data"]["id"].as_str().unwrap();
+    let policy = Arc::new(ProjectAccess(AtomicBool::new(true), readable.to_owned()));
     let mut state =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     state.authorizer = policy.clone();
+    let cookie_app = create_router(
+        gw.clone(),
+        AdminHttpState {
+            mode: AdminMode::Server,
+            ..state.clone()
+        },
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let user = state.auth_provider.authenticate(&native).await?;
     let auth = CliAuth::new(
         gw.storage.clone(),
         state.auth_provider.clone(),
         policy.clone(),
     );
-    let app = create_router(gw, state, Arc::new(crate::CeCapabilityProvider), None, None);
+    let app = create_router(
+        gw,
+        state,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     let redirect = "http://127.0.0.1:41381/callback";
     let callback = auth
         .decide(
@@ -347,10 +573,179 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         }))?)
         .await?
         .access_token;
-    let project = "/api/v1/cli/admin/projects/default";
-    let keys = "/api/v1/cli/admin/api-keys?project_id=default";
+    let get = async |path: &str, expected: StatusCode| -> anyhow::Result<()> {
+        let path = format!("/api/v1/{path}");
+        for credential in [&native, &token] {
+            assert_eq!(
+                send_json(&app, credential, Method::GET, &path, None)
+                    .await?
+                    .0,
+                expected,
+                "{path}"
+            );
+        }
+        let response = cookie_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(
+                        "cookie",
+                        format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected, "{path}");
+        Ok(())
+    };
+    for view in ["overview", "models", "series", "sources", "api-keys"] {
+        for id in ["default", "other"] {
+            get(
+                &format!("stats/{view}?project_id={id}"),
+                StatusCode::FORBIDDEN,
+            )
+            .await?;
+        }
+    }
+    {
+        assert_eq!(
+            send_json(
+                &app,
+                &native,
+                Method::GET,
+                "/api/v1/stats/overview?project_ids=default,other",
+                None
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    get("stats/overview", StatusCode::OK).await?;
+    for query in [
+        "project_id=",
+        "project_ids=",
+        "project_id=default&project_ids=other",
+        "start_at=900000",
+        "end_at=900000",
+        "start_at=1800000&end_at=900000",
+    ] {
+        let path = format!("/api/v1/stats/overview?{query}");
+        let (status, body) = send_json(&app, &native, Method::GET, &path, None).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        assert_eq!(body["code"], "invalid_stats_query", "{query}");
+        let response = cookie_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&path)
+                    .header(
+                        "cookie",
+                        format!("{}={native}", crate::http_auth::ACCESS_COOKIE),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(body["code"], "invalid_stats_query", "{query}");
+    }
+    let (_, global) = send_json(
+        &app,
+        &token,
+        Method::GET,
+        "/api/v1/cli/v2/catalog?global=true",
+        None,
+    )
+    .await?;
+    assert!(
+        global["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["operation_id"] == "stats_overview")
+    );
     assert_eq!(
-        send_json(&app, &native, Method::GET, project, None)
+        send_json(
+            &app,
+            &token,
+            Method::GET,
+            "/api/v1/cli/v2/catalog?global=true&project_id=default",
+            None
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let project = "/api/v1/projects/default";
+    let keys = "/api/v1/api-keys?project_id=default";
+    for (action, input) in [
+        ("account-hold/links", None),
+        ("model/prepare", Some(json!({"model_id":"example"}))),
+    ] {
+        let path = format!("/api/v1/providers/{readable}/{action}");
+        let expected = send_json(&console, &native, Method::POST, &path, input.clone()).await?;
+        assert_ne!(expected.0, StatusCode::FORBIDDEN);
+        let actual = send_json(&app, &token, Method::POST, &path, input.clone()).await?;
+        assert_eq!(actual, expected, "{action}");
+        let path = format!("/api/v1/providers/denied/{action}");
+        assert_eq!(
+            send_json(&app, &token, Method::POST, &path, input).await?.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (status, catalog) =
+        send_json(&app, &token, Method::GET, "/api/v1/cli/v2/catalog", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let commands = catalog["commands"].as_array().unwrap();
+    for id in [
+        "api_key_list",
+        "api_key_create",
+        "provider_get",
+        "provider_account_links",
+        "provider_model_prepare",
+        "project_get",
+        "project_set_web_fetch",
+    ] {
+        assert!(commands.iter().any(|e| e["operation_id"] == id), "{id}");
+    }
+    for id in [
+        "api_key_reveal",
+        "project_list",
+        "project_create",
+        "project_update",
+        "project_delete",
+        "project_reset_spend",
+        "provider_list",
+    ] {
+        assert!(!commands.iter().any(|e| e["operation_id"] == id), "{id}");
+    }
+    let create = commands
+        .iter()
+        .find(|e| e["operation_id"] == "api_key_create")
+        .unwrap();
+    assert_eq!(create["shared_key_allowed"], false);
+    assert_eq!(create["candidate_sources"], json!([]));
+    assert!(
+        catalog
+            .pointer("/components/schemas/IssuedKeyResult")
+            .is_some()
+    );
+    assert!(catalog.pointer("/components/schemas/IssuedKey").is_some());
+    for hidden in [
+        "ProjectsResult",
+        "NewProject",
+        "ApprovalIssued",
+        "CheckInput",
+    ] {
+        assert!(
+            catalog["components"]["schemas"].get(hidden).is_none(),
+            "{hidden}"
+        );
+    }
+    assert_eq!(
+        send_json(&app, &native, Method::GET, "/api/v1/cli/v2/catalog", None)
             .await?
             .0,
         StatusCode::UNAUTHORIZED
@@ -359,7 +754,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         send_json(&app, &token, Method::GET, "/api/v1/projects", None)
             .await?
             .0,
-        StatusCode::UNAUTHORIZED
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         send_json(&app, &token, Method::GET, project, None).await?.0,
@@ -375,19 +770,15 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     .await?;
     assert_eq!(status, StatusCode::OK);
     for (method, path, payload) in [
-        (Method::GET, "/api/v1/cli/admin/providers", None),
-        (Method::GET, "/api/v1/cli/admin/global/stats/api-keys", None),
+        (Method::GET, "/api/v1/providers", None),
+        (Method::GET, "/api/v1/stats/api-keys", None),
         (
             Method::POST,
             keys,
             Some(json!({"name":"team", "ownership":"shared"})),
         ),
-        (Method::PUT, project, Some(json!({"is_enabled":false}))),
-        (
-            Method::POST,
-            "/api/v1/cli/admin/projects/default/spend/reset",
-            None,
-        ),
+        (Method::PATCH, project, Some(json!({"is_enabled":false}))),
+        (Method::POST, "/api/v1/projects/default/spend/reset", None),
         (Method::DELETE, project, None),
     ] {
         assert_eq!(
@@ -407,10 +798,27 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     assert_eq!(status, StatusCode::OK);
     let key = format!("/api-keys/{}", shared["data"]["id"].as_str().unwrap());
     for (method, suffix) in [(Method::POST, "/spend/reset"), (Method::DELETE, "")] {
-        let url = format!("/api/v1/cli/admin{key}{suffix}?project_id=default");
+        let url = format!("/api/v1{key}{suffix}?project_id=default");
         assert_eq!(
             send_json(&app, &token, method, &url, None).await?.0,
             StatusCode::FORBIDDEN
+        );
+    }
+    for (prefix, status) in [
+        ("/api/v1", StatusCode::FORBIDDEN),
+        ("/api/v1/cli/admin", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            send_json(
+                &app,
+                &token,
+                Method::POST,
+                &format!("{prefix}{key}/reveal"),
+                None
+            )
+            .await?
+            .0,
+            status
         );
     }
     let url = format!("/api/v1{key}");
@@ -448,22 +856,27 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
             "{path}"
         );
     }
-    let rpm = "/api/v1/cli/admin/user-quota/rpm";
+    for auth in [&native, &token] {
+        for name in ["project_id", "project_ids", "project", "scope"] {
+            let path = format!("/api/v1/user-quota/rpm?{name}=default");
+            assert_eq!(
+                send_json(&app, auth, Method::GET, &path, None).await?.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    let rpm = "/api/v1/user-quota/rpm";
     let (status, quota) = send_json(&app, &token, Method::GET, rpm, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(quota["data"], json!({"rpm_limit":null}));
-    let spend = "/api/v1/cli/admin/user-quota/spend";
+    let spend = "/api/v1/user-quota/spend";
     let (status, quota) = send_json(&app, &token, Method::GET, spend, None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(quota["data"]["can_manage"], false);
     for (method, path, body) in [
         (Method::PUT, rpm, Some(json!({"rpm_limit": 2}))),
         (Method::PUT, spend, Some(json!({"spend_limit": "2"}))),
-        (
-            Method::POST,
-            "/api/v1/cli/admin/user-quota/spend/reset",
-            None,
-        ),
+        (Method::POST, "/api/v1/user-quota/spend/reset", None),
     ] {
         assert_eq!(
             send_json(&app, &token, method, path, body).await?.0,
@@ -489,12 +902,27 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
     )
     .await?;
     assert_eq!(unchanged["data"], json!({"rpm_limit":null}));
-    let fetch = "/api/v1/cli/admin/projects/default/features/web-fetch";
+    let fetch = "/api/v1/projects/default/features/web-fetch";
     let enable = json!({"mode":"override", "config":{"enabled":true}});
     let (status, updated) = send_json(&app, &token, Method::PUT, fetch, Some(enable)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["data"]["web_fetch"]["effective"]["enabled"], true);
     policy.0.store(false, Ordering::SeqCst);
+    for path in [
+        "stats/overview",
+        "stats/series",
+        "stats/models",
+        "stats/providers",
+        "stats/workers",
+        "stats/api-keys",
+        "stats/projects",
+        "stats/sources",
+        "stats/runtime-resources",
+        "status",
+        "capabilities",
+    ] {
+        get(path, StatusCode::FORBIDDEN).await?;
+    }
     let inherit = json!({"mode":"inherit"});
     let (status, _) = send_json(&app, &token, Method::PUT, fetch, Some(inherit)).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -502,7 +930,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         &console,
         &native,
         Method::GET,
-        "/api/v1/projects/default/effective-config",
+        "/api/v1/projects/default/capabilities",
         None,
     )
     .await?;
@@ -524,7 +952,7 @@ async fn cli_daily_admin_on_desktop_checks_live_project_and_global_permissions()
         StatusCode::FORBIDDEN
     );
     let (_, list) = send_json(&console, &native, Method::GET, "/api/v1/api-keys", None).await?;
-    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"]["items"].as_array().unwrap().len(), 1);
     Ok(())
 }
 
@@ -561,7 +989,14 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     auth.authorizer = Arc::new(Restricted);
-    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let restricted = create_router(
+        gw,
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
     // 具备普通写权限仍不能更改用户跨项目额度或清零。
     let spend = "/api/v1/user-quota/spend";
     let (status, quota) = send_json(&restricted, &token, Method::GET, spend, None).await?;
@@ -590,6 +1025,22 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, body) = send_json(&app, &token, Method::POST, path, Some(shared)).await?;
+    let id = body.pointer("/data/id").and_then(Value::as_str).unwrap();
+    for (method, suffix) in [
+        (Method::POST, "/reveal"),
+        (Method::POST, "/spend/reset"),
+        (Method::DELETE, ""),
+    ] {
+        let (denied, _) = send_json(
+            &restricted,
+            &token,
+            method,
+            &format!("{path}/{id}{suffix}"),
+            None,
+        )
+        .await?;
+        assert_eq!(denied, StatusCode::FORBIDDEN);
+    }
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["ownership"], "shared");
     assert_eq!(body["data"].get("owner_user_id"), Some(&Value::Null));
@@ -618,7 +1069,7 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
         json!({"owner_user_id":"other"}),
         json!({"owner_user_id":null}),
     ] {
-        let (status, _) = send_json(&app, &token, Method::PUT, &key_path, Some(edit)).await?;
+        let (status, _) = send_json(&app, &token, Method::PATCH, &key_path, Some(edit)).await?;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
     let (status, project) = send_json(
@@ -631,12 +1082,12 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     .await?;
     assert_eq!(status, StatusCode::OK);
     let destination = &project["data"]["id"];
-    let change = json!({"project_id":destination,"history_recall_enabled":true});
+    let change = json!({"project_id":destination});
     let (status, _) = send_json(
         &restricted,
         &token,
-        Method::PUT,
-        &key_path,
+        Method::POST,
+        &format!("{key_path}/rebind"),
         Some(change.clone()),
     )
     .await?;
@@ -644,10 +1095,43 @@ async fn key_ownership_and_project_moves_require_project_authorization() -> anyh
     let (_, detail) = send_json(&app, &token, Method::GET, &key_path, None).await?;
     assert_eq!(detail["data"]["project_id"], DEFAULT_PROJECT_ID);
     assert_eq!(detail["data"]["history_recall_enabled"], true);
-    let (status, moved) = send_json(&app, &token, Method::PUT, &key_path, Some(change)).await?;
+    let (status, moved) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("{key_path}/rebind"),
+        Some(change),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(moved["data"]["project_id"], *destination);
     assert_eq!(moved["data"]["owner_user_id"], original["owner_user_id"]);
+    for (method, suffix) in [(Method::POST, "/spend/reset"), (Method::DELETE, "")] {
+        assert_eq!(
+            send_json(
+                &restricted,
+                &token,
+                method,
+                &format!("{key_path}{suffix}"),
+                None
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        send_json(&app, &token, Method::DELETE, &key_path, None)
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_json(&app, &token, Method::DELETE, &key_path, None)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(moved["data"]["history_recall_enabled"], false);
     Ok(())
 }
@@ -667,7 +1151,9 @@ async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
             action: AdminAction,
             resource: &AdminResourceRef<'_>,
         ) -> Result<(), AuthorizationDenied> {
-            if action == AdminAction::ManageSecurity && resource.project_id.is_none() {
+            if matches!(resource.kind, "currency" | "account_preferences" | "spend")
+                || (action == AdminAction::ManageSecurity && resource.project_id.is_none())
+            {
                 return Err(AuthorizationDenied::forbidden("denied", "Project only"));
             }
             Ok(())
@@ -677,7 +1163,34 @@ async fn user_rpm_requires_global_security_management() -> anyhow::Result<()> {
     let mut auth =
         AdminHttpState::single_admin(AdminAuth::new(gw.storage.clone()), AdminMode::Desktop);
     auth.authorizer = Arc::new(ProjectSecurity);
-    let restricted = create_router(gw, auth, Arc::new(crate::CeCapabilityProvider), None, None);
+    let restricted = create_router(
+        gw,
+        auth,
+        Arc::new(crate::CeCapabilityProvider),
+        None,
+        None,
+        None,
+    );
+    for path in [
+        "/api/v1/currency",
+        "/api/v1/account/preferences",
+        "/api/v1/account/preferences/background",
+    ] {
+        assert_eq!(
+            send_json(&restricted, &token, Method::GET, path, None)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for path in ["/api/v1/spend/preview", "/api/v1/user-quota/spend/reset"] {
+        assert_eq!(
+            send_json(&restricted, &token, Method::POST, path, None)
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
     let path = "/api/v1/user-quota/rpm";
     let (status, body) = send_json(&app, &token, Method::GET, path, None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -773,7 +1286,7 @@ async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyh
     let (status, edited) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &key_path,
         Some(json!({"spend_limit": "6"})),
     )
@@ -784,7 +1297,7 @@ async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyh
     let (status, disabled) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &key_path,
         Some(json!({"spend_reset_policy": null})),
     )
@@ -806,7 +1319,7 @@ async fn spend_reset_preview_and_independent_project_and_key_schedules() -> anyh
     let (status, cleared) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &path,
         Some(json!({"spend_limit": null})),
     )
@@ -854,7 +1367,7 @@ async fn spend_reset_rejects_invalid_calendar_and_missing_limit() -> anyhow::Res
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
         Some(json!({"spend_reset_policy": policy})),
     )
@@ -866,6 +1379,7 @@ async fn spend_reset_rejects_invalid_calendar_and_missing_limit() -> anyhow::Res
 #[derive(Default)]
 struct RecordingProjectLifecycleHook {
     block_delete: AtomicBool,
+    fail_after_delete: AtomicBool,
     before_calls: Mutex<Vec<String>>,
     deleted_calls: Mutex<Vec<String>>,
 }
@@ -892,6 +1406,10 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
     }
 
     async fn on_project_deleted(&self, project_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.fail_after_delete.load(Ordering::SeqCst),
+            "notification failed"
+        );
         self.deleted_calls
             .lock()
             .unwrap()
@@ -901,13 +1419,72 @@ impl ProjectLifecycleHook for RecordingProjectLifecycleHook {
 }
 
 #[tokio::test]
+async fn project_entry_and_storage_rejections_are_safe_envelopes() -> anyhow::Result<()> {
+    let (_dir, gw, app, token) = sqlite_app_fixture(None).await?;
+    let entry = crate::AdminEntryPolicy::new(&["https://allowed.example".into()], &[])?
+        .protect(app.clone());
+    let (status, denied) = send_json(&entry, &token, Method::GET, "/api/v1/projects", None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["code"], "admin_entry_forbidden");
+    assert_eq!(denied["commit_state"], "none");
+    assert_eq!(denied["retryable"], false);
+    let pool = gw.sqlite_pool().unwrap();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("CREATE TRIGGER reject_project BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'internal storage diagnostic'); END").execute(&mut *tx).await?;
+    tx.commit().await?;
+    let (status, failure) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Write"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failure["code"], "STORAGE_ERROR");
+    assert_eq!(failure["message"], "Storage operation failed.");
+    assert_eq!(failure["retryable"], false);
+    assert!(!failure.to_string().contains("internal storage diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_post_commit_failure_does_not_invite_replay() -> anyhow::Result<()> {
+    let hook = Arc::new(RecordingProjectLifecycleHook::default());
+    hook.fail_after_delete.store(true, Ordering::SeqCst);
+    let (_dir, _gw, app, token) = sqlite_app_fixture(Some(hook)).await?;
+    let (status, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        "/api/v1/projects",
+        Some(json!({"name":"Release"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let path = format!(
+        "/api/v1/projects/{}",
+        created["data"]["id"].as_str().unwrap()
+    );
+    let (status, failure) = send_json(&app, &token, Method::DELETE, &path, None).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(failure["commit_state"], "committed");
+    assert_eq!(failure["retryable"], false);
+    assert_eq!(
+        send_json(&app, &token, Method::GET, &path, None).await?.0,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow::Result<()> {
     let (_dir, _gw, app, token) = sqlite_app_fixture(None).await?;
 
     // List starts with the single built-in protected default project.
     let (status, body) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
     assert_eq!(status, StatusCode::OK);
-    let list = body["data"].as_array().expect("projects array");
+    let list = body["data"]["items"].as_array().expect("projects array");
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["id"], DEFAULT_PROJECT_ID);
     assert_eq!(list[0]["is_default"], true);
@@ -917,7 +1494,7 @@ async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow
     let (status, updated) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{DEFAULT_PROJECT_ID}"),
         Some(json!({
             "name": "Primary Workspace",
@@ -944,6 +1521,9 @@ async fn default_project_exists_can_be_renamed_and_cannot_be_deleted() -> anyhow
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err_body["code"], "PROJECT_DEFAULT_PROTECTED_CONFLICT");
+    assert_eq!(err_body["commit_state"], "none");
+    assert_eq!(err_body["retryable"], false);
+    assert!(err_body["message"].is_string());
 
     Ok(())
 }
@@ -986,7 +1566,8 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     // Default project stays pinned first in list.
     let (status, listed) = send_json(&app, &token, Method::GET, "/api/v1/projects", None).await?;
     assert_eq!(status, StatusCode::OK);
-    let items = listed["data"].as_array().expect("list");
+    let items = listed["data"]["items"].as_array().expect("list");
+    assert_eq!(listed["data"]["total"], 2);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["id"], DEFAULT_PROJECT_ID);
     assert_eq!(items[1]["id"], alpha_id);
@@ -1018,15 +1599,15 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(blocked["code"], "resource_in_use");
-    assert_eq!(blocked["params"]["blockers"][0]["kind"], "api_key");
-    assert_eq!(blocked["params"]["blockers"][0]["id"], key_id);
+    assert_eq!(blocked["blockers"][0]["kind"], "api_key");
+    assert_eq!(blocked["blockers"][0]["id"], key_id);
 
     // Move the key to the default project; now Project Alpha is empty.
     let (status, moved) = send_json(
         &app,
         &token,
-        Method::PUT,
-        &format!("/api/v1/api-keys/{key_id}"),
+        Method::POST,
+        &format!("/api/v1/api-keys/{key_id}/rebind"),
         Some(json!({ "project_id": DEFAULT_PROJECT_ID })),
     )
     .await?;
@@ -1045,10 +1626,7 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(hook_blocked["code"], "resource_in_use");
-    assert_eq!(
-        hook_blocked["params"]["blockers"][0]["kind"],
-        "extension_resource"
-    );
+    assert_eq!(hook_blocked["blockers"][0]["kind"], "extension_resource");
     assert!(hook.deleted_calls.lock().unwrap().is_empty());
 
     // Once unblocked, deletion succeeds and invokes on_project_deleted.
@@ -1078,6 +1656,104 @@ async fn project_crud_delete_guards_and_lifecycle_hook_contract() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn api_key_disclosure_requires_explicit_actions() -> anyhow::Result<()> {
+    let (_dir, _, app, token) = sqlite_app_fixture(None).await?;
+    let collection = "/api/v1/api-keys";
+    let (status, created) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        collection,
+        Some(json!({"name":"client"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let id = created.pointer("/data/id").and_then(Value::as_str).unwrap();
+    let original = created
+        .pointer("/data/key")
+        .and_then(Value::as_str)
+        .unwrap();
+    let path = format!("{collection}/{id}");
+    for suffix in ["", "?limit=1"] {
+        let (status, page) = send_json(
+            &app,
+            &token,
+            Method::GET,
+            &format!("{collection}{suffix}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page.pointer("/data/total"), Some(&json!(1)));
+        assert!(page.pointer("/data/items/0/key_preview").is_some());
+        assert!(page.pointer("/data/items/0/key").is_none());
+        assert!(!page.to_string().contains(original));
+    }
+    for (method, body) in [
+        (Method::GET, None),
+        (Method::PATCH, Some(json!({"name":"edited"}))),
+    ] {
+        let (status, view) = send_json(&app, &token, method, &path, body).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(view.pointer("/data/key_preview").is_some());
+        assert!(view.pointer("/data/key").is_none());
+    }
+    for invalid in [
+        json!({"key":null}),
+        json!({"project_id":"default"}),
+        json!({"name":null}),
+        json!({"is_enabled":null}),
+        json!({"history_recall_enabled":null}),
+        json!({"transparent_injection_enabled":null}),
+    ] {
+        assert_eq!(
+            send_json(&app, &token, Method::PATCH, &path, Some(invalid))
+                .await?
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    let reveal = format!("{path}/reveal");
+    assert_eq!(
+        send_json(
+            &app,
+            &token,
+            Method::POST,
+            &format!("{reveal}?project_id=other"),
+            None
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send_json(&app, &token, Method::POST, &reveal, None)
+            .await?
+            .1
+            .pointer("/data/key"),
+        Some(&json!(original))
+    );
+    let replacement = uuid::Uuid::new_v4().to_string();
+    let (status, rotated) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &format!("{path}/rotate"),
+        Some(json!({"key":replacement})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rotated.pointer("/data/key"), Some(&json!(replacement)));
+    assert_eq!(
+        send_json(&app, &token, Method::POST, &reveal, None)
+            .await?
+            .1,
+        rotated
+    );
     Ok(())
 }
 
@@ -1134,8 +1810,8 @@ async fn api_key_defaults_to_default_project_supports_rebind_and_filter() -> any
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
-        &format!("/api/v1/api-keys/{k1_id}"),
+        Method::POST,
+        &format!("/api/v1/api-keys/{k1_id}/rebind"),
         Some(json!({ "project_id": "does-not-exist" })),
     )
     .await?;
@@ -1145,8 +1821,8 @@ async fn api_key_defaults_to_default_project_supports_rebind_and_filter() -> any
     let (status, updated) = send_json(
         &app,
         &token,
-        Method::PUT,
-        &format!("/api/v1/api-keys/{k1_id}"),
+        Method::POST,
+        &format!("/api/v1/api-keys/{k1_id}/rebind"),
         Some(json!({ "project_id": beta_id })),
     )
     .await?;
@@ -1173,8 +1849,8 @@ async fn api_key_defaults_to_default_project_supports_rebind_and_filter() -> any
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(filtered_beta["data"].as_array().unwrap().len(), 1);
-    assert_eq!(filtered_beta["data"][0]["id"], k1_id);
+    assert_eq!(filtered_beta["data"]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_beta["data"]["items"][0]["id"], k1_id);
 
     let (status, filtered_default) = send_json(
         &app,
@@ -1185,7 +1861,12 @@ async fn api_key_defaults_to_default_project_supports_rebind_and_filter() -> any
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    assert!(filtered_default["data"].as_array().unwrap().is_empty());
+    assert!(
+        filtered_default["data"]["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     Ok(())
 }
@@ -1277,6 +1958,7 @@ async fn full_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axum:
         gateway.clone(),
         AdminHttpState::single_admin(auth.clone(), AdminMode::Desktop),
         Arc::new(crate::CeCapabilityProvider),
+        None,
         None,
         None,
     );
@@ -1385,7 +2067,7 @@ async fn admin_api_removes_per_key_model_whitelist_from_create_update_and_read()
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/api-keys/{key_id}"),
         Some(json!({ "allow_all_models": false })),
     )
@@ -1549,7 +2231,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "rpm_limit": 2 })),
     )
@@ -1605,7 +2287,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": false, "rpm_limit": null })),
     )
@@ -1634,7 +2316,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": true, "expires_at": "2020-01-01T00:00:00Z" })),
     )
@@ -1645,7 +2327,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, restored) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/projects/{project_id}"),
         Some(json!({ "is_enabled": true })),
     )
@@ -1670,7 +2352,7 @@ async fn project_route_allowlist_and_dual_layer_quotas_enforce_distinguishable_e
     let (status, _) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &format!("/api/v1/api-keys/{key1_id}"),
         Some(json!({ "is_enabled": false })),
     )
@@ -1761,7 +2443,7 @@ async fn project_key_queries_and_mutations_share_the_same_scope() -> anyhow::Res
     let wrong = format!("{path}?project_id={DEFAULT_PROJECT_ID}");
     for (method, input) in [
         (Method::GET, None),
-        (Method::PUT, Some(json!({"name":"Changed"}))),
+        (Method::PATCH, Some(json!({"name":"Changed"}))),
         (Method::DELETE, None),
     ] {
         let (status, _) = send_json(&app, &token, method, &wrong, input).await?;
@@ -1777,7 +2459,7 @@ async fn project_key_queries_and_mutations_share_the_same_scope() -> anyhow::Res
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let scoped = format!("{path}?project_id={project_id}");
-    for (method, url) in [(Method::PUT, &scoped), (Method::POST, &collection)] {
+    for (method, url) in [(Method::PATCH, &scoped), (Method::POST, &collection)] {
         let (status, _) = send_json(
             &app,
             &token,
@@ -1793,7 +2475,7 @@ async fn project_key_queries_and_mutations_share_the_same_scope() -> anyhow::Res
     let (status, updated) = send_json(
         &app,
         &token,
-        Method::PUT,
+        Method::PATCH,
         &scoped,
         Some(json!({"name":"Updated"})),
     )

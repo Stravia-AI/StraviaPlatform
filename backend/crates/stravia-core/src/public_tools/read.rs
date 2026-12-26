@@ -134,6 +134,28 @@ impl PublicReadFetcher for DefaultPublicReadFetcher {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum TurnLookupError {
+    #[error("Invalid Turn Reference")]
+    Invalid,
+    #[error("Turn unavailable")]
+    Unavailable,
+    #[error("Turn lookup failed")]
+    Failed,
+    #[error("StraviaRead cancelled")]
+    Cancelled,
+    #[error("Media Understanding is unavailable")]
+    MediaDisabled,
+    #[error("Media Understanding Turn is unavailable")]
+    NotMedia,
+}
+
+impl From<TurnLookupError> for PlatformToolError {
+    fn from(error: TurnLookupError) -> Self {
+        PlatformToolError::new(error.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub struct ReadTool {
     gateway: crate::Gateway,
@@ -795,17 +817,32 @@ impl ReadTool {
         let mut policy_metadata = std::collections::BTreeMap::new();
 
         if stage1_mode && let Some(hook) = self.gateway.public_read_fetch_policy_hook() {
-            let project_id = self
-                .gateway
-                .effective_project_config()
-                .resolve_project_id_for_principal(&context.principal)
-                .await;
+            // 只将入口原项目交给宿主。等待期间 Key 改绑、失效或原项目缺失均停止，
+            // 不能将新绑定或默认项目的抓取策略应用到旧请求。
+            let root = crate::rpm::current_root_request();
+            let denied = || PlatformToolError::new("Web Fetch project is unavailable");
+            let project_id = root.key_project(key_id).ok_or_else(denied)?;
+            let current = crate::proxy::security::Security::new(self.gateway.storage.auth())
+                .authorized_tool_project(&context.principal)
+                .await
+                .map_err(|error| {
+                    if error.http_status().is_server_error() {
+                        tracing::warn!(
+                            code = error.stable_code(),
+                            "Web Fetch project lookup failed"
+                        );
+                    }
+                    denied()
+                })?;
+            if current != project_id {
+                return Err(denied());
+            }
             let decision = before_execution(
                 &context.cancellation,
                 hook.evaluate(&crate::web_access::PublicReadFetchPolicyRequest {
                     url: &url,
                     api_key_id: key_id,
-                    project_id: &project_id,
+                    project_id,
                 }),
             )
             .await?;
@@ -1616,6 +1653,58 @@ impl ReadTool {
         .await
     }
 
+    // CLI 准入和真正续接都只按当前主体可见的节点判型，不从地址猜测能力。
+    async fn continuation_kind(
+        &self,
+        turn_path: &str,
+        principal: &Principal,
+        cancellation: &CancellationToken,
+    ) -> Result<TurnNodeKind, TurnLookupError> {
+        let id = TurnNodeId::from_reference(turn_path).map_err(|_| TurnLookupError::Invalid)?;
+        before_execution(
+            cancellation,
+            self.gateway.turn_chains.node_kind(principal, &id),
+        )
+        .await
+        .map_err(|_| TurnLookupError::Cancelled)?
+        .map_err(|error| match error {
+            TurnUnavailable::Unavailable => TurnLookupError::Unavailable,
+            TurnUnavailable::Storage(_) | TurnUnavailable::Decode(_) => {
+                tracing::warn!("StraviaRead Turn lookup failed");
+                TurnLookupError::Failed
+            }
+        })
+    }
+
+    // 父轮次决定模态；不能用本次附件替换。准入和后台执行都必须按原主体检查。
+    async fn media_parent(
+        &self,
+        turn_path: &str,
+        principal: &Principal,
+        cancellation: &CancellationToken,
+    ) -> Result<(AgentTurnId, MediaKind), TurnLookupError> {
+        let previous =
+            AgentTurnId::from_reference(turn_path).map_err(|_| TurnLookupError::Invalid)?;
+        let kind = before_execution(cancellation, async {
+            let service = crate::media::runtime(&self.gateway)
+                .host
+                .service()
+                .await
+                .ok_or(TurnLookupError::MediaDisabled)?;
+            service
+                .parent_kind(principal, &previous)
+                .await
+                .map_err(|error| match error.code.as_str() {
+                    "media_turn_unavailable" => TurnLookupError::NotMedia,
+                    "cancelled" => TurnLookupError::Cancelled,
+                    _ => TurnLookupError::Failed,
+                })
+        })
+        .await
+        .map_err(|_| TurnLookupError::Cancelled)??;
+        Ok((previous, kind))
+    }
+
     /// 续接一个已有 Turn：按节点类型分派到搜索续接或媒体续接。
     async fn read_continuation(
         &self,
@@ -1628,20 +1717,9 @@ impl ReadTool {
             attachments,
             allowed_domains,
         } = continuation;
-        let id = TurnNodeId::from_reference(&turn_path)
-            .map_err(|_| PlatformToolError::new("Invalid Turn Reference"))?;
-        let kind = before_execution(
-            &context.cancellation,
-            self.gateway.turn_chains.node_kind(&context.principal, &id),
-        )
-        .await?
-        .map_err(|error| match error {
-            TurnUnavailable::Unavailable => PlatformToolError::new("Turn unavailable"),
-            error => {
-                tracing::warn!(%error, "StraviaRead Turn lookup failed");
-                PlatformToolError::new("Turn lookup failed")
-            }
-        })?;
+        let kind = self
+            .continuation_kind(&turn_path, &context.principal, &context.cancellation)
+            .await?;
         match kind {
             TurnNodeKind::WebSearch => {
                 require(
@@ -1674,25 +1752,14 @@ impl ReadTool {
                     allowed_domains.is_none(),
                     "body.allowed_domains is only supported for search continuation; remove body.allowed_domains for a media continuation",
                 )?;
-                let previous_turn_id = AgentTurnId::from_reference(&turn_path)
-                    .map_err(|_| PlatformToolError::new("Invalid Turn Reference"))?;
-                // A new attachment cannot change the parent Turn's modality.
-                let kind = before_execution(&context.cancellation, async {
-                    let service = crate::media::runtime(&self.gateway)
-                        .host
-                        .service()
-                        .await
-                        .ok_or_else(|| {
-                            PlatformToolError::new("Media Understanding is unavailable")
-                        })?;
-                    service
-                        .parent_kind(&context.principal, &previous_turn_id)
-                        .await
-                        .map_err(|_| {
-                            PlatformToolError::new("Media Understanding Turn is unavailable")
-                        })
-                })
-                .await??;
+                let (previous_turn_id, kind) = self
+                    .media_parent(&turn_path, &context.principal, &context.cancellation)
+                    .await
+                    .map_err(|error| match error {
+                        // 平台工具保留原有的父轮次不可用提示。
+                        TurnLookupError::Failed => TurnLookupError::NotMedia,
+                        other => other,
+                    })?;
                 self.require_media(&context, kind).await?;
                 let mut artifacts = Vec::with_capacity(attachments.len());
                 for attachment in &attachments {
@@ -1799,15 +1866,14 @@ impl ReadTool {
         context: &ToolExecutionContext,
         kind: MediaKind,
     ) -> Result<(), PlatformToolError> {
-        require_media_scope(context.read_scope, kind)?;
-        require(
-            before_execution(
-                &context.cancellation,
-                self.media_available(&context.principal, kind),
+        before_execution(&context.cancellation, async {
+            require_media_scope(context.read_scope, kind)?;
+            require(
+                self.media_available(&context.principal, kind).await,
+                "Media Understanding is unavailable",
             )
-            .await?,
-            "Media Understanding is unavailable",
-        )
+        })
+        .await?
     }
 }
 

@@ -370,8 +370,13 @@ impl wit_codec::Host for StoreState {
             }
             None => None,
         };
-        match codec::encode_request(&egress_protocol, request, options.as_ref()) {
-            Ok(encoded) => Ok(to_wit_encoded_request(encoded, request_json)),
+        match codec::encode_request_with_diagnostics(&egress_protocol, request, options.as_ref()) {
+            Ok((encoded, diagnostics)) => {
+                if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
+                    self.services.record_mid_conv_system_downgraded(count);
+                }
+                Ok(to_wit_encoded_request(encoded, request_json))
+            }
             Err(err) => Ok(Err(to_wit_codec_error(err))),
         }
     }
@@ -523,8 +528,13 @@ impl wit_codec::Host for StoreState {
             }
         };
         let caps = spec.to_endpoint_capabilities();
-        if let Err(err) = codec::prune_request(&egress_protocol, &caps, &mut request) {
-            return Ok(Err(to_wit_codec_error(err)));
+        let diagnostics =
+            match codec::prune_request_with_diagnostics(&egress_protocol, &caps, &mut request) {
+                Ok(diagnostics) => diagnostics,
+                Err(err) => return Ok(Err(to_wit_codec_error(err))),
+            };
+        if let Some(count) = diagnostics.mid_conv_system_downgraded_count {
+            self.services.record_mid_conv_system_downgraded(count);
         }
         match encode_into_request_buffer(request_json, &request) {
             Ok(bytes) => Ok(Ok(bytes)),

@@ -312,7 +312,7 @@ fn read_state(host: &GuestHost) -> Result<AuthState, PluginError> {
     Ok(state)
 }
 
-fn generate_verifier() -> String {
+pub(super) fn generate_verifier() -> String {
     format!(
         "{}{}{}",
         uuid::Uuid::new_v4().simple(),

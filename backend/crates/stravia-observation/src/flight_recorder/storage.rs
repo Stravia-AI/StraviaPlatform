@@ -200,6 +200,18 @@ pub struct FlightTraceSnapshot {
     pub cas_locations: HashMap<String, SnapshotCasSource>,
 }
 
+impl FlightTraceSnapshot {
+    pub(crate) fn runtime_snapshot(&self) -> Option<&RuntimeSnapshot> {
+        self.frames.iter().rev().find_map(|frame| match frame {
+            StoredFrame::Checkpoint {
+                checkpoint: DecisionCheckpoint::RuntimeSnapshot { runtime_snapshot },
+                ..
+            } => Some(runtime_snapshot.as_ref()),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SnapshotCasSource {
     RollingBucket {
@@ -343,6 +355,7 @@ pub struct FlightTraceState {
     pub known_artifacts: parking_lot::RwLock<HashMap<[u8; 32], String>>,
     /// 本次运行捕获到的关联平台操作。
     pub linked_ops: parking_lot::Mutex<Vec<LinkedPlatformOpRef>>,
+    runtime_snapshot: parking_lot::Mutex<RuntimeSnapshot>,
     /// 关联的推理运行 ID（仅 `TraceOwner::InferenceRun` 存在），用于自动标注检查点与错误链。
     pub run_id: parking_lot::RwLock<Option<String>>,
 }
@@ -381,6 +394,10 @@ enum WorkerMsg {
         trace_id: String,
         through_sequence: i64,
         response: oneshot::Sender<io::Result<FlightTraceSnapshot>>,
+    },
+    ReadPrefixDiagnostics {
+        trace_id: String,
+        response: oneshot::Sender<Vec<DecisionCheckpoint>>,
     },
     Pin {
         request: Box<PinRequest>,
@@ -803,6 +820,7 @@ impl FlightRecorderEngine {
             known_content_digests: parking_lot::RwLock::new(HashSet::new()),
             known_artifacts: parking_lot::RwLock::new(HashMap::new()),
             linked_ops: parking_lot::Mutex::new(Vec::new()),
+            runtime_snapshot: parking_lot::Mutex::new(RuntimeSnapshot::current()),
             run_id: parking_lot::RwLock::new(initial_run_id),
         });
         let handle = FlightTraceHandle {
@@ -894,6 +912,17 @@ impl FlightRecorderEngine {
         None
     }
 
+    /// 与详情使用同一份去重索引。只在读锁内复制 ID，不让授权等待占用索引锁。
+    pub fn platform_error_ids(&self) -> Vec<String> {
+        self.inner
+            .index
+            .read()
+            .pinned_by_op
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub fn for_platform_op(&self, op_id: &str) -> Option<PinnedManifest> {
         let idx = self.inner.index.read();
         idx.pinned_by_op
@@ -909,6 +938,57 @@ impl FlightRecorderEngine {
             .and_then(|tid| idx.pinned_manifests.get(tid))
             .map(|m| m.linked_ops.clone())
             .unwrap_or_default()
+    }
+
+    /// 轻量读取单次推理 Run 的 `DecisionCheckpoint::PrefixDiagnostics` 检查点。
+    ///
+    /// 仅用于详情查询接口；优先命中内存中的 Pinned 清单，未固化或优先读取完整 Rolling
+    /// 热池时按 `trace_id` 顺序过滤检查点帧，不扫描 CAS 且任何缺失/读错均 fail-open 返回空。
+    pub async fn prefix_diagnostics_for_run(&self, run_id: &str) -> Vec<DecisionCheckpoint> {
+        let trace_id = {
+            let idx = self.inner.index.read();
+            if let Some(tid) = idx.pinned_by_run.get(run_id)
+                && let Some(m) = idx.pinned_manifests.get(tid)
+            {
+                let trimmed_pinned = m.promotion_reason == PromotionReason::RecoveredRequest
+                    || m.reasons
+                        .iter()
+                        .any(|reason| reason == REASON_RECOVERED_ATTEMPT_TRIMMED);
+                if trimmed_pinned
+                    && let Some(rolling_tid) = idx.rolling_by_run.get(run_id)
+                    && let Some(rm) = idx.rolling_traces.get(rolling_tid)
+                    && !rm.buckets.is_empty()
+                {
+                    Some(rm.trace_id.clone())
+                } else {
+                    return m
+                        .checkpoints
+                        .iter()
+                        .filter(|cp| matches!(cp, DecisionCheckpoint::PrefixDiagnostics { .. }))
+                        .cloned()
+                        .collect();
+                }
+            } else {
+                idx.rolling_by_run.get(run_id).cloned()
+            }
+        };
+        let Some(trace_id) = trace_id else {
+            return Vec::new();
+        };
+        if !self.inner.available {
+            return Vec::new();
+        }
+        let (response, rx) = oneshot::channel();
+        if self
+            .inner
+            .tx
+            .send(WorkerMsg::ReadPrefixDiagnostics { trace_id, response })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
     }
 
     pub fn debug_state(&self, retention_days: u32) -> crate::interaction_observation::DebugState {
@@ -1406,31 +1486,87 @@ impl FlightTraceHandle {
         true
     }
 
+    pub(crate) fn record_runtime_snapshot(&self, sequence: i64) {
+        self.record_checkpoint_at(
+            sequence,
+            None,
+            None,
+            DecisionCheckpoint::RuntimeSnapshot {
+                runtime_snapshot: Box::new(self.runtime_snapshot()),
+            },
+        );
+    }
+
+    pub(crate) fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        self.state.runtime_snapshot.lock().clone()
+    }
+
+    pub(super) fn update_runtime(&self, update: impl FnOnce(&mut RuntimeSnapshot)) {
+        update(&mut self.state.runtime_snapshot.lock());
+    }
+
     pub fn record_checkpoint(
         &self,
         model_turn_id: Option<String>,
         attempt_id: Option<String>,
         checkpoint: DecisionCheckpoint,
     ) {
-        let now = chrono::Utc::now().timestamp_millis();
-        let run_id = self.state.run_id.read().clone();
-        let _ = self.record_at(
-            RawTraceEvent::Checkpoint {
-                sequence: 0,
-                recorded_at: now,
-                run_id,
-                model_turn_id,
-                attempt_id,
-                checkpoint,
-            },
-            now,
-        );
+        self.record_checkpoint_at(0, model_turn_id, attempt_id, checkpoint);
+    }
+
+    pub(crate) fn record_checkpoint_at(
+        &self,
+        sequence: i64,
+        model_turn_id: Option<String>,
+        attempt_id: Option<String>,
+        mut checkpoint: DecisionCheckpoint,
+    ) {
+        super::redaction::scrub_checkpoint(&mut checkpoint);
+        let enqueue = |checkpoint| {
+            let now = chrono::Utc::now().timestamp_millis();
+            self.record_at(
+                RawTraceEvent::Checkpoint {
+                    sequence,
+                    recorded_at: now,
+                    run_id: self.state.run_id.read().clone(),
+                    model_turn_id,
+                    attempt_id,
+                    checkpoint,
+                },
+                now,
+            )
+        };
+        match checkpoint {
+            DecisionCheckpoint::RuntimeSnapshot {
+                mut runtime_snapshot,
+            } if runtime_snapshot.plugin_id.is_some() => {
+                // 只有快照之间需要排序。持锁到 try_send 返回，丢弃的帧不能更新固化上下文。
+                let mut current = self.state.runtime_snapshot.lock();
+                if runtime_snapshot.provider_id.is_none() {
+                    runtime_snapshot
+                        .provider_id
+                        .clone_from(&current.provider_id);
+                }
+                if enqueue(DecisionCheckpoint::RuntimeSnapshot {
+                    runtime_snapshot: runtime_snapshot.clone(),
+                }) {
+                    *current = *runtime_snapshot;
+                }
+            }
+            other => {
+                enqueue(other);
+            }
+        }
     }
 
     pub fn record_error_chain(&self, causes: Vec<ErrorCause>) {
         if causes.is_empty() {
             return;
         }
+        let causes = causes
+            .into_iter()
+            .map(super::redaction::scrub_error_cause)
+            .collect();
         let now = chrono::Utc::now().timestamp_millis();
         let run_id = self.state.run_id.read().clone();
         let _ = self.record_at(
@@ -1679,6 +1815,17 @@ impl RecorderWorker {
                     }
                     let result = self.build_snapshot(&trace_id, through_sequence);
                     let _ = response.send(result);
+                }
+                WorkerMsg::ReadPrefixDiagnostics { trace_id, response } => {
+                    if let Err(error) = self.flush_trace(&trace_id) {
+                        tracing::debug!(
+                            %error,
+                            %trace_id,
+                            "failed to flush trace before reading prefix diagnostics"
+                        );
+                    }
+                    let checkpoints = self.read_prefix_diagnostics(&trace_id);
+                    let _ = response.send(checkpoints);
                 }
                 WorkerMsg::Pin { request, response } => {
                     let result = self.handle_pin(*request);
@@ -2328,6 +2475,85 @@ impl RecorderWorker {
         })
     }
 
+    fn read_prefix_diagnostics(&self, trace_id: &str) -> Vec<DecisionCheckpoint> {
+        let (buckets, pinned_fallback) = {
+            let idx = self.index.read();
+            let rolling_buckets = idx
+                .rolling_traces
+                .get(trace_id)
+                .filter(|m| !m.buckets.is_empty())
+                .map(|m| m.buckets.iter().copied().collect::<Vec<_>>());
+            let pinned_cps = idx.pinned_manifests.get(trace_id).map(|m| {
+                m.checkpoints
+                    .iter()
+                    .filter(|cp| matches!(cp, DecisionCheckpoint::PrefixDiagnostics { .. }))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            (rolling_buckets, pinned_cps)
+        };
+
+        if let Some(buckets) = buckets {
+            match self.scan_rolling_prefix_diagnostics(trace_id, &buckets) {
+                Ok(found) if !found.is_empty() || pinned_fallback.is_none() => return found,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::debug!(
+                        %error,
+                        %trace_id,
+                        "fail-open while scanning rolling trace prefix diagnostics"
+                    );
+                }
+            }
+        }
+        pinned_fallback.unwrap_or_default()
+    }
+
+    fn scan_rolling_prefix_diagnostics(
+        &self,
+        trace_id: &str,
+        buckets: &[i64],
+    ) -> io::Result<Vec<DecisionCheckpoint>> {
+        let mut checkpoints = Vec::new();
+        for bucket_id in buckets {
+            let dat_path = self.rolling_dir.join(format!("bucket-{bucket_id}.dat"));
+            let idx_path = self.rolling_dir.join(format!("bucket-{bucket_id}.idx"));
+            if !dat_path.is_file() || !idx_path.is_file() {
+                continue;
+            }
+            let mut dat_file = File::open(&dat_path)?;
+            let idx_content = fs::read_to_string(&idx_path)?;
+            for line in idx_content.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(tid) = parts.next() else { continue };
+                if tid != trace_id {
+                    continue;
+                }
+                let Some(offset) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(len) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+                    continue;
+                };
+                dat_file.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; len as usize];
+                dat_file.read_exact(&mut buf)?;
+                let mut cursor = io::Cursor::new(buf);
+                if let Some((
+                    _tid,
+                    StoredFrame::Checkpoint {
+                        checkpoint: cp @ DecisionCheckpoint::PrefixDiagnostics { .. },
+                        ..
+                    },
+                )) = decode_binary_frame(&mut cursor)?
+                {
+                    checkpoints.push(cp);
+                }
+            }
+        }
+        Ok(checkpoints)
+    }
+
     fn resolve_pinned_cas_sources(
         &self,
         frames: &[StoredFrame],
@@ -2388,6 +2614,11 @@ impl RecorderWorker {
             .get(&request.trace_id)
             .cloned();
 
+        // 与 Bundle 共用物理帧顺序；无快照帧的旧记录或平台操作才使用请求上下文。
+        let runtime_snapshot = snapshot
+            .runtime_snapshot()
+            .cloned()
+            .unwrap_or(request.runtime_snapshot);
         // 若为 RecoveredRequest，只固化失败尝试、决策检查点、错误因果链与请求骨架，不固化后续正常的长流式输出。
         let original_frame_count = snapshot.frames.len();
         let mut frames: Vec<StoredFrame> = if request.reason == PromotionReason::RecoveredRequest
@@ -2637,7 +2868,7 @@ impl RecorderWorker {
             pinned_at: request.pinned_at,
             expires_at: request.expires_at,
             promotion_reason: request.reason,
-            runtime_snapshot: request.runtime_snapshot.clone(),
+            runtime_snapshot,
             error_fingerprint: request.error_fingerprint,
             error_chain,
             linked_ops: request.linked_ops.clone(),
@@ -2691,7 +2922,7 @@ impl RecorderWorker {
                         reason: PromotionReason::ContextPredecessor,
                         pinned_at: request.pinned_at,
                         expires_at: None,
-                        runtime_snapshot: request.runtime_snapshot.clone(),
+                        runtime_snapshot: RuntimeSnapshot::current(),
                         error_fingerprint: None,
                         error_chain: Vec::new(),
                         linked_ops: Vec::new(),
@@ -2733,7 +2964,7 @@ impl RecorderWorker {
                         reason: PromotionReason::LinkedCascade,
                         pinned_at: request.pinned_at,
                         expires_at: Some(request.pinned_at.saturating_add(platform_retention_ms)),
-                        runtime_snapshot: request.runtime_snapshot.clone(),
+                        runtime_snapshot: RuntimeSnapshot::current(),
                         error_fingerprint: None,
                         error_chain: Vec::new(),
                         linked_ops: Vec::new(),
@@ -3940,6 +4171,110 @@ fn subtract_saturating(counter: &AtomicU64, amount: u64) {
     let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
         Some(current.saturating_sub(amount))
     });
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn platform_error_ids_snapshot_is_unique_and_stable_across_removal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7)?;
+    let op = super::PlatformOpHandle::start(engine.clone(), "mcp", None, None, 7);
+    op.finish_error("failed", "failed", Some(500), false).await;
+    let template = engine.for_platform_op(op.op_id()).expect("pinned failure");
+    let mut expected = HashSet::from([op.op_id().to_owned()]);
+    {
+        let mut index = engine.inner.index.write();
+        // 两条固化清单对应同一操作，重复项不能挤掉旧分页边界之后的合法候选。
+        for i in 0..=201 {
+            let mut manifest = template.clone();
+            manifest.trace_id = format!("trace-{i}");
+            let id = format!("op-{}", i % 201);
+            expected.insert(id.clone());
+            manifest.owner = TraceOwner::PlatformOp {
+                domain: "mcp".into(),
+                subject_id: None,
+                op_id: id,
+            };
+            index.insert_pinned(manifest);
+        }
+    }
+    let snapshot = engine.platform_error_ids();
+    engine.inner.index.write().remove_pinned("trace-200");
+    assert_eq!(snapshot.len(), expected.len());
+    assert_eq!(snapshot.into_iter().collect::<HashSet<_>>(), expected);
+    assert!(!engine.platform_error_ids().iter().any(|id| id == "op-200"));
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_runtime_snapshots_follow_queue_order_and_ignore_overflow() -> anyhow::Result<()>
+{
+    use super::{OperationSink, PlatformOpHandle};
+    let dir = tempfile::tempdir()?;
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7)?;
+    let op = PlatformOpHandle::start(
+        engine.clone(),
+        "oauth_session",
+        Some("unsaved-session".into()),
+        None,
+        7,
+    );
+    let record = |id: &str| {
+        op.record_checkpoint(
+            None,
+            None,
+            DecisionCheckpoint::RuntimeSnapshot {
+                runtime_snapshot: Box::new(RuntimeSnapshot {
+                    plugin_id: Some(id.to_owned()),
+                    plugin_version: Some("1.0.0".into()),
+                    ..RuntimeSnapshot::current()
+                }),
+            },
+        );
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in ["primary", "fallback"] {
+            let barrier = &barrier;
+            let record = &record;
+            scope.spawn(move || {
+                barrier.wait();
+                record(id);
+            });
+        }
+    });
+    op.trace.flush().await?;
+    let frames = op.trace.snapshot(i64::MAX).await?;
+    let last = frames.runtime_snapshot().expect("queued plugin checkpoint");
+    assert_eq!(&op.trace.runtime_snapshot(), last);
+    assert!(last.provider_id.is_none());
+    let tx = &engine.inner.tx;
+    let capacity = tx.reserve_many(tx.max_capacity()).await?;
+    record("discarded");
+    drop(capacity);
+    assert_eq!(&op.trace.runtime_snapshot(), last);
+    op.finish_error("failed", "operation failed", None, false)
+        .await;
+    let detail = engine.get_platform_error(op.op_id()).unwrap();
+    assert!(
+        detail
+            .trace
+            .reasons
+            .iter()
+            .any(|reason| reason == REASON_WRITER_OVERFLOW)
+    );
+    assert_eq!(&detail.runtime_snapshot, last);
+    assert_eq!(detail.error_chain.last().unwrap().plugin_id, last.plugin_id);
+    assert_eq!(
+        detail.summary.subject_id.as_deref(),
+        Some("unsaved-session")
+    );
+    assert!(detail.checkpoints.iter().all(|checkpoint| !matches!(checkpoint,
+        DecisionCheckpoint::RuntimeSnapshot { runtime_snapshot } if runtime_snapshot.provider_id.is_some())));
+    engine.shutdown().await;
+    Ok(())
 }
 
 fn writer_unavailable() -> io::Error {

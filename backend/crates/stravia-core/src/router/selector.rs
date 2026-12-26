@@ -13,8 +13,7 @@ use crate::db::identity::{
 };
 use crate::db::models::{RoutePurpose, RouteSelectionStrategy, TargetConfig};
 use crate::runtime_cache::RuntimeCache;
-use stravia_runtime_contract::protocol::ir::AiErrorKind;
-use stravia_runtime_contract::protocol::ir::AiRequest;
+use stravia_runtime_contract::protocol::ir::{AiErrorKind, AiRequest, CanonicalPrefixView};
 use stravia_worker_contract::{TaskError, TaskErrorCategory};
 
 #[derive(Debug, Clone)]
@@ -83,7 +82,7 @@ enum RetryAfterPolicy {
     Cooldown(Duration),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum ConversationIdentity {
     GenerationParent(String),
     PromptCacheKey(String),
@@ -167,7 +166,9 @@ pub struct RouteAttemptContext {
     pub(super) purpose: RoutePurpose,
     pub(super) conversation: Option<ConversationIdentity>,
     pub(super) conversation_affinity_target: Option<String>,
+    pub(super) conversation_affinity_from_continuation: bool,
     pub(super) cache_affinity_target: Option<String>,
+    pub(super) cache_affinity_match: Option<super::cache_affinity::CacheAffinityMatch>,
     pub(super) estimated_uncached_input_tokens: u64,
     pub(super) now_ms: u64,
     pub(super) worker_reservation: WorkerReservationSlot,
@@ -176,6 +177,24 @@ pub struct RouteAttemptContext {
 impl RouteAttemptContext {
     pub(crate) fn allows_cache_affinity(&self) -> bool {
         self.purpose == RoutePurpose::Inference && self.conversation.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            cooldown: CooldownAttempts::default(),
+            principal: "test-principal".into(),
+            route_id: "test-route".into(),
+            purpose: RoutePurpose::Inference,
+            conversation: None,
+            conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
+            cache_affinity_target: None,
+            cache_affinity_match: None,
+            estimated_uncached_input_tokens: 0,
+            now_ms: 0,
+            worker_reservation: WorkerReservationSlot::default(),
+        }
     }
 }
 
@@ -258,6 +277,7 @@ pub struct RoutePolicyState {
     worker_release_version: Arc<std::sync::atomic::AtomicU64>,
     runtime_cache: RuntimeCache,
     pricing_namespace: Arc<str>,
+    affinity: super::cache_affinity::RouteAffinityStore,
     vendor_rejections: super::vendor_rejection::VendorRejectionCache,
 }
 
@@ -304,7 +324,6 @@ struct RoutePolicyStateInner {
     next_epoch: u64,
     next_reservation_id: u64,
     selection_sequence: u64,
-    conversation_targets: HashMap<ConversationAffinityKey, String>,
     /// `pricing_generation` bumps on every clear so a load that raced an
     /// invalidation can never reinsert stale data.
     pricing_generation: u64,
@@ -325,13 +344,6 @@ pub(super) enum PricingProbe {
     Miss(u64),
     /// `Some` prices, or `None` for a known not-found/no-cost result.
     Hit(Option<TargetPricing>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ConversationAffinityKey {
-    principal: String,
-    route_id: String,
-    identity: ConversationIdentity,
 }
 
 impl RoutePolicyStateInner {
@@ -428,6 +440,7 @@ impl Default for RoutePolicyState {
 
 impl RoutePolicyState {
     pub(crate) fn new(runtime_cache: RuntimeCache) -> Self {
+        let affinity = super::cache_affinity::RouteAffinityStore::new(runtime_cache.clone());
         let vendor_rejections =
             super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
@@ -437,8 +450,13 @@ impl RoutePolicyState {
             worker_release_version: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             runtime_cache,
             pricing_namespace: uuid::Uuid::new_v4().to_string().into(),
+            affinity,
             vendor_rejections,
         }
+    }
+
+    pub(crate) fn affinity(&self) -> &super::cache_affinity::RouteAffinityStore {
+        &self.affinity
     }
 
     pub(super) fn worker_release_notify(&self) -> &Arc<tokio::sync::Notify> {
@@ -461,10 +479,10 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
     ) -> Option<super::vendor_rejection::RejectionScope> {
         self.vendor_rejections
-            .lookup(principal, route_id, request)
+            .lookup(principal, route_id, prefix)
             .await
     }
 
@@ -473,13 +491,13 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
     ) {
         self.vendor_rejections
             .record(
                 principal,
                 route_id,
-                request,
+                prefix,
                 super::vendor_rejection::RejectionScope::ContentFiltered,
             )
             .await;
@@ -489,11 +507,11 @@ impl RoutePolicyState {
         &self,
         principal: &stravia_runtime_contract::Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         vendor: &str,
     ) {
         self.vendor_rejections
-            .record_rejection(principal, route_id, request, vendor)
+            .record_rejection(principal, route_id, prefix, vendor)
             .await;
     }
 
@@ -547,40 +565,70 @@ impl RoutePolicyState {
         }
     }
 
+    /// 异步读取托管在共享 `RuntimeCache` 中的会话亲和目标（兼容本地 TinyUFO 与远端 Redis，fail-open）。
+    pub(super) async fn conversation_target(
+        &self,
+        principal: &str,
+        route_id: &str,
+        identity: &ConversationIdentity,
+    ) -> Option<String> {
+        self.affinity
+            .conversation_target(principal, route_id, identity)
+            .await
+    }
+
+    /// 同步读取本地内存层已有会话亲和目标，不阻塞 Tokio 线程也不发起远端 Redis 往返。
+    fn conversation_target_local(
+        &self,
+        principal: &str,
+        route_id: &str,
+        identity: &ConversationIdentity,
+    ) -> Option<String> {
+        self.affinity
+            .conversation_target_local(principal, route_id, identity)
+    }
+
     /// The single success path: clears the target's cooldown when the
     /// recorded generation still owns it, releases the in-flight input
     /// reservation, and stores conversation affinity. A success carrying a
     /// stale `epoch` can never clear a newer cooldown or an in-flight probe.
-    pub fn record_success(&self, context: &RouteAttemptContext, target_key: &str, epoch: u64) {
-        let mut inner = self.inner.lock();
-        let mut cleared_gate = false;
-        if let Some(runtime) = inner.targets.get_mut(target_key)
-            && runtime.epoch == epoch
-        {
-            cleared_gate = runtime.cooldown_until > 0 || runtime.probe_epoch.is_some();
-            runtime.consecutive_failures = 0;
-            runtime.cooldown_until = 0;
-            runtime.probe_epoch = None;
-        }
-        let released_worker = release_reservation(
-            &mut inner.targets,
-            target_key,
-            context.estimated_uncached_input_tokens,
-            &context.worker_reservation,
-        );
-        if let Some(identity) = context.conversation.clone() {
-            inner.conversation_targets.insert(
-                ConversationAffinityKey {
-                    principal: context.principal.clone(),
-                    route_id: context.route_id.clone(),
-                    identity,
-                },
-                target_key.to_owned(),
+    pub async fn record_success(
+        &self,
+        context: &RouteAttemptContext,
+        target_key: &str,
+        epoch: u64,
+    ) {
+        let (released_worker, cleared_gate) = {
+            let mut inner = self.inner.lock();
+            let mut cleared_gate = false;
+            if let Some(runtime) = inner.targets.get_mut(target_key)
+                && runtime.epoch == epoch
+            {
+                cleared_gate = runtime.cooldown_until > 0 || runtime.probe_epoch.is_some();
+                runtime.consecutive_failures = 0;
+                runtime.cooldown_until = 0;
+                runtime.probe_epoch = None;
+            }
+            let released_worker = release_reservation(
+                &mut inner.targets,
+                target_key,
+                context.estimated_uncached_input_tokens,
+                &context.worker_reservation,
             );
-        }
-        drop(inner);
+            (released_worker, cleared_gate)
+        };
         if released_worker || cleared_gate {
             self.notify_worker_waiters();
+        }
+        if let Some(identity) = context.conversation.as_ref() {
+            self.affinity
+                .record_conversation_target(
+                    &context.principal,
+                    &context.route_id,
+                    identity,
+                    target_key,
+                )
+                .await;
         }
     }
 
@@ -805,6 +853,7 @@ pub struct RouteAttemptPolicy {
     current_exception: bool,
     preferred: Option<String>,
     preferred_source: Option<&'static str>,
+    preferred_prefix_source: Option<&'static str>,
 }
 
 impl RouteAttemptPolicy {
@@ -821,32 +870,43 @@ impl RouteAttemptPolicy {
         // virtual clock through it — while `state.now_ms()` floors it so a
         // stale signal can never rewind the cooldown window in production.
         let now_ms = context.now_ms.max(state.now_ms());
-        let (preferred, preferred_source) = {
-            let inner = state.inner.lock();
-            if let Some(target) = context.conversation.as_ref().and_then(|identity| {
-                inner
-                    .conversation_targets
-                    .get(&ConversationAffinityKey {
-                        principal: context.principal.clone(),
-                        route_id: context.route_id.clone(),
-                        identity: identity.clone(),
-                    })
-                    .cloned()
-                    .or_else(|| context.conversation_affinity_target.clone())
-            }) {
-                (Some(target), Some("conversation_affinity"))
+        let (preferred, preferred_source, preferred_prefix_source) =
+            if let Some(identity) = context.conversation.as_ref() {
+                if let Some(target) =
+                    state.conversation_target_local(&context.principal, &context.route_id, identity)
+                {
+                    (
+                        Some(target),
+                        Some("conversation_affinity"),
+                        Some("conversation"),
+                    )
+                } else if let Some(target) = context.conversation_affinity_target.clone() {
+                    let prefix_source = if context.conversation_affinity_from_continuation {
+                        "continuation"
+                    } else {
+                        "conversation"
+                    };
+                    (
+                        Some(target),
+                        Some("conversation_affinity"),
+                        Some(prefix_source),
+                    )
+                } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
+                    (Some(target), Some("last_selected"), Some("last_selected"))
+                } else {
+                    (None, None, None)
+                }
             } else if let Some(target) = context
                 .allows_cache_affinity()
                 .then(|| context.cache_affinity_target.clone())
                 .flatten()
             {
-                (Some(target), Some("cache_affinity"))
+                (Some(target), Some("cache_affinity"), Some("prefix_cache"))
             } else if let Some(target) = context.cooldown.inner.lock().last_selected.clone() {
-                (Some(target), Some("last_selected"))
+                (Some(target), Some("last_selected"), Some("last_selected"))
             } else {
-                (None, None)
-            }
-        };
+                (None, None, None)
+            };
         let snapshots = snapshot
             .targets
             .iter()
@@ -867,7 +927,8 @@ impl RouteAttemptPolicy {
                 } => {
                     // 已禁用、凭据失效、额度守护暂停或账号挂起的 Provider 不参与调度——
                     // 均为持久化资格状态，不进入瞬态冷却探活。
-                    if snapshot.disabled_providers.contains(provider_id.as_str())
+                    if context.purpose.is_text_retrieval()
+                        || snapshot.disabled_providers.contains(provider_id.as_str())
                         || snapshot
                             .credential_invalid_providers
                             .contains(provider_id.as_str())
@@ -951,6 +1012,7 @@ impl RouteAttemptPolicy {
             current_exception: false,
             preferred,
             preferred_source,
+            preferred_prefix_source,
         }
     }
 
@@ -959,6 +1021,24 @@ impl RouteAttemptPolicy {
         (self.preferred.as_deref() == Some(selected_target_key))
             .then_some(self.preferred_source)
             .flatten()
+    }
+
+    /// 返回 `PrefixDiagnostics` 使用的标准化亲和来源标签：
+    /// `"conversation" | "prefix_cache" | "continuation" | "last_selected"`。
+    pub(crate) fn prefix_affinity_source_for(
+        &self,
+        selected_target_key: &str,
+    ) -> Option<&'static str> {
+        (self.preferred.as_deref() == Some(selected_target_key))
+            .then_some(self.preferred_prefix_source)
+            .flatten()
+    }
+
+    /// 返回本轮路由前缀缓存亲和匹配基线（仅在 `RouteAffinityStore` 实际命中时为 `Some`）。
+    pub(crate) fn cache_affinity_match(
+        &self,
+    ) -> Option<&super::cache_affinity::CacheAffinityMatch> {
+        self.context.cache_affinity_match.as_ref()
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &SelectedTarget> {
@@ -1553,9 +1633,10 @@ fn traffic_score(
                 .map_or(0.0, |ms| ms.max(0) as f64 / 10_000.0);
             successes + audio_secs
         }
-        RoutePurpose::ImageGeneration | RoutePurpose::WebSearch => {
-            snapshot.map_or(0.0, |s| s.successes_1h.max(0) as f64)
-        }
+        RoutePurpose::ImageGeneration
+        | RoutePurpose::Embedding
+        | RoutePurpose::Rerank
+        | RoutePurpose::WebSearch => snapshot.map_or(0.0, |s| s.successes_1h.max(0) as f64),
     }
 }
 
@@ -1590,6 +1671,8 @@ fn latency_score(purpose: RoutePurpose, snapshot: &TargetSchedulingSnapshot) -> 
             Some(success_rate / avg_secs)
         }
         RoutePurpose::ImageGeneration
+        | RoutePurpose::Embedding
+        | RoutePurpose::Rerank
         | RoutePurpose::AudioTranscription
         | RoutePurpose::WebSearch => {
             let total_ms = snapshot.successful_upstream_ms_1h?;
@@ -1792,7 +1875,9 @@ mod tests {
             purpose: RoutePurpose::Inference,
             conversation: None,
             conversation_affinity_target: None,
+            conversation_affinity_from_continuation: false,
             cache_affinity_target: None,
+            cache_affinity_match: None,
             estimated_uncached_input_tokens: 0,
             now_ms,
             worker_reservation: WorkerReservationSlot::default(),
@@ -1880,8 +1965,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn idle_ties_rotate_after_success_and_cancellation_without_leaking_reservations() {
+    #[tokio::test]
+    async fn idle_ties_rotate_after_success_and_cancellation_without_leaking_reservations() {
         let state = RoutePolicyState::default();
         let targets = vec![target("a", 0), target("b", 0)];
         let mut selected = Vec::new();
@@ -1899,7 +1984,9 @@ mod tests {
             if completed {
                 let epoch = policy.current_epoch();
                 policy.accept_current();
-                state.record_success(&request, &selected_target_key(&target), epoch);
+                state
+                    .record_success(&request, &selected_target_key(&target), epoch)
+                    .await;
             }
         }
         assert_eq!(selected, ["a", "b", "a", "b"]);
@@ -2064,8 +2151,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn conversation_affinity_precedes_priority_and_suppresses_cache_affinity() {
+    #[tokio::test]
+    async fn conversation_affinity_precedes_priority_and_suppresses_cache_affinity() {
         let state = RoutePolicyState::default();
         let targets = vec![
             target("primary", 10),
@@ -2075,7 +2162,9 @@ mod tests {
         let identity = ConversationIdentity::PromptCacheKey("chat-a".into());
         let mut first_context = context(0);
         first_context.conversation = Some(identity.clone());
-        state.record_success(&first_context, "conversation:model", 0);
+        state
+            .record_success(&first_context, "conversation:model", 0)
+            .await;
 
         let mut next_context = context(1);
         next_context.conversation = Some(identity);
@@ -2103,20 +2192,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn conversation_affinity_isolated_by_identity_principal_and_route() {
+    #[tokio::test]
+    async fn conversation_affinity_isolated_by_identity_principal_and_route() {
         let state = RoutePolicyState::default();
         let targets = vec![target("primary", 10), target("affinity", 0)];
         let mut recorded_context = context(0);
         recorded_context.conversation =
             Some(ConversationIdentity::GenerationParent("parent-a".into()));
-        state.record_success(&recorded_context, "affinity:model", 0);
+        state
+            .record_success(&recorded_context, "affinity:model", 0)
+            .await;
 
         for (principal, route_id, identity) in [
             (
                 "principal",
                 "route",
                 ConversationIdentity::GenerationParent("parent-b".into()),
+            ),
+            (
+                "principal",
+                "route",
+                ConversationIdentity::PromptCacheKey("parent-a".into()),
             ),
             (
                 "other-principal",
@@ -2142,6 +2238,89 @@ mod tests {
             );
             assert_eq!(next_provider(&mut policy).as_deref(), Some("primary"));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conversation_affinity_expires_after_thirty_minutes_and_is_bounded_by_runtime_cache() {
+        let state = RoutePolicyState::new(RuntimeCache::tinyufo(64 * 1024));
+        let identity = ConversationIdentity::GenerationParent("parent-ttl".into());
+        let mut ctx = context(0);
+        ctx.conversation = Some(identity.clone());
+        state.record_success(&ctx, "affinity:model", 0).await;
+
+        assert_eq!(
+            state
+                .conversation_target(&ctx.principal, &ctx.route_id, &identity)
+                .await
+                .as_deref(),
+            Some("affinity:model")
+        );
+        tokio::time::advance(crate::router::cache_affinity::AFFINITY_TTL - Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            state
+                .conversation_target(&ctx.principal, &ctx.route_id, &identity)
+                .await
+                .as_deref(),
+            Some("affinity:model")
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            state
+                .conversation_target(&ctx.principal, &ctx.route_id, &identity)
+                .await,
+            None
+        );
+
+        // 写入大量唯一 GenerationParent 时由 RuntimeCache 有界淘汰，旧条目必然被逐出而非无界增长。
+        let first_id = ConversationIdentity::GenerationParent("parent-0".into());
+        for i in 0..512usize {
+            let mut entry_ctx = context(0);
+            entry_ctx.conversation = Some(ConversationIdentity::GenerationParent(format!(
+                "parent-{i}"
+            )));
+            state
+                .record_success(&entry_ctx, &format!("target-{i}:model"), 0)
+                .await;
+        }
+        assert_eq!(
+            state
+                .conversation_target(&ctx.principal, &ctx.route_id, &first_id)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn separate_route_policy_states_share_conversation_affinity_across_runtime_cache() {
+        let shared_cache = RuntimeCache::tinyufo(1024 * 1024);
+        let writer = RoutePolicyState::new(shared_cache.clone());
+        let reader = RoutePolicyState::new(shared_cache);
+        let identity = ConversationIdentity::PromptCacheKey("shared-chat".into());
+        let mut ctx = context(0);
+        ctx.conversation = Some(identity.clone());
+
+        writer.record_success(&ctx, "affinity:model", 0).await;
+
+        assert_eq!(
+            reader
+                .conversation_target(&ctx.principal, &ctx.route_id, &identity)
+                .await
+                .as_deref(),
+            Some("affinity:model")
+        );
+        assert_eq!(
+            reader
+                .conversation_target("other-principal", &ctx.route_id, &identity)
+                .await,
+            None
+        );
+        assert_eq!(
+            reader
+                .conversation_target(&ctx.principal, "other-route", &identity)
+                .await,
+            None
+        );
     }
 
     #[test]
@@ -2405,6 +2584,48 @@ mod tests {
             state,
         );
         assert_eq!(next_provider(&mut after_cooldown).as_deref(), Some("flaky"));
+    }
+
+    #[test]
+    fn non_retryable_unknown_skips_same_target_retry_and_preserves_target_within_budget() {
+        let state = RoutePolicyState::default();
+        let mut primary = target("primary", 10);
+        primary.target_retry_budget = 2;
+        primary.target_cooldown_ms = 60_000;
+        let targets = vec![primary, target("backup", 1)];
+        let mut policy = RouteAttemptPolicy::new(
+            "priority_failover",
+            &targets,
+            context(10),
+            &RouteSchedulingSnapshot::default(),
+            state.clone(),
+        );
+        let first = policy.next_healthy().expect("primary Target");
+        assert_eq!(first.provider_id().unwrap().as_str(), "primary");
+        assert_eq!(
+            policy.record_failure(
+                &first,
+                AttemptFailureSignal {
+                    kind: AiErrorKind::Unknown,
+                    client_output_committed: false,
+                    retry_after: None,
+                    now_ms: 10,
+                    jitter_sample: 0.5,
+                },
+            ),
+            AttemptFailureDisposition::TryNextTarget
+        );
+        assert_eq!(next_provider(&mut policy).as_deref(), Some("backup"));
+
+        // 单次失败未超出 retry_budget，不误冷却健康目标。
+        let mut next_req = RouteAttemptPolicy::new(
+            "priority_failover",
+            &targets,
+            context(20),
+            &RouteSchedulingSnapshot::default(),
+            state,
+        );
+        assert_eq!(next_provider(&mut next_req).as_deref(), Some("primary"));
     }
 
     #[test]
@@ -2845,8 +3066,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn completed_request_resets_shared_failures_but_cancellation_does_not() {
+    #[tokio::test]
+    async fn completed_request_resets_shared_failures_but_cancellation_does_not() {
         let state = RoutePolicyState::default();
         let mut configured = target("recovering", 1);
         configured.target_retry_budget = 1;
@@ -2864,11 +3085,13 @@ mod tests {
             next_provider(&mut successful).as_deref(),
             Some("recovering")
         );
-        state.record_success(
-            successful.context(),
-            "recovering:model",
-            successful.current_epoch(),
-        );
+        state
+            .record_success(
+                successful.context(),
+                "recovering:model",
+                successful.current_epoch(),
+            )
+            .await;
         successful.accept_current();
 
         let mut request = policy_at(&state, &targets, 0);
@@ -3041,12 +3264,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn half_open_success_restores_normal_concurrent_scheduling() {
+    #[tokio::test]
+    async fn half_open_success_restores_normal_concurrent_scheduling() {
         let (state, targets) = cooled_targets();
         let mut probe = policy_at(&state, &targets, 11_000);
         assert_eq!(next_provider(&mut probe).as_deref(), Some("recovering"));
-        state.record_success(probe.context(), "recovering:model", probe.current_epoch());
+        state
+            .record_success(probe.context(), "recovering:model", probe.current_epoch())
+            .await;
         probe.accept_current();
         assert_eq!(
             state.target_status("recovering:model").state,
@@ -3058,8 +3283,8 @@ mod tests {
         assert_eq!(next_provider(&mut second).as_deref(), Some("recovering"));
     }
 
-    #[test]
-    fn cancelled_probes_release_the_slot_and_late_outcomes_cannot_replace_the_next_probe() {
+    #[tokio::test]
+    async fn cancelled_probes_release_the_slot_and_late_outcomes_cannot_replace_the_next_probe() {
         let (state, targets) = cooled_targets();
         let mut first = policy_at(&state, &targets, 11_000);
         assert_eq!(next_provider(&mut first).as_deref(), Some("recovering"));
@@ -3082,7 +3307,9 @@ mod tests {
             next_provider(&mut replacement).as_deref(),
             Some("recovering")
         );
-        state.record_success(&old_context, "recovering:model", old_epoch);
+        state
+            .record_success(&old_context, "recovering:model", old_epoch)
+            .await;
         state.record_failure("recovering:model", old_epoch, 0, 1_000);
         assert_eq!(
             state.target_status_at("recovering:model", 11_000).state,
@@ -3103,8 +3330,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn newer_cooldown_preserves_selected_exception_and_rejects_stale_success() {
+    #[tokio::test]
+    async fn newer_cooldown_preserves_selected_exception_and_rejects_stale_success() {
         let state = RoutePolicyState::default();
         let mut recovering = target("recovering", 1);
         recovering.target_retry_budget = 1;
@@ -3123,7 +3350,9 @@ mod tests {
             AttemptFailureDisposition::TryNextTarget
         );
         assert!(old.retry_current());
-        state.record_success(old.context(), "recovering:model", original_epoch);
+        state
+            .record_success(old.context(), "recovering:model", original_epoch)
+            .await;
         assert_eq!(
             state.target_status_at("recovering:model", 10_001).state,
             TargetRuntimeState::CoolingDown
@@ -3133,7 +3362,9 @@ mod tests {
             old.record_failure(&old_target, failure_at(AiErrorKind::Timeout, 10_001)),
             AttemptFailureDisposition::TryNextTarget
         );
-        state.record_success(old.context(), "recovering:model", exception_epoch);
+        state
+            .record_success(old.context(), "recovering:model", exception_epoch)
+            .await;
         assert_eq!(
             state.target_status_at("recovering:model", 10_002).state,
             TargetRuntimeState::CoolingDown

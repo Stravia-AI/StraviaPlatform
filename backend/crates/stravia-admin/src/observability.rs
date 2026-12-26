@@ -17,6 +17,15 @@ const PERFORMANCE_ARCHIVE_TIMELINE_ENTRY: &str = "stravia-performance-trace.json
 impl AdminService {
     // ── Interaction Observation ──
 
+    pub async fn observation_target_ids(
+        &self,
+        target: stravia_core::interaction_observation::ObservationTarget,
+        project: Option<&str>,
+        after: Option<(&str, &str)>,
+    ) -> anyhow::Result<Vec<(String, String, Option<String>)>> {
+        self.gw.observation.target_ids(target, project, after).await
+    }
+
     pub async fn client_errors(&self, query: ClientErrorQuery) -> anyhow::Result<ClientErrorPage> {
         let mut page = self.gw.observation.client_errors(query).await?;
         let ids = page
@@ -180,7 +189,7 @@ impl AdminService {
             .await?;
         let digests: Vec<_> = visible.iter().map(|visible| visible.digest).collect();
         let mut contents: Vec<_> = visible.into_iter().map(|visible| visible.content).collect();
-        let owners = self.gw.observation.content_interactions(ids).await?;
+        let owners = self.gw.observation.content_interactions(ids, None).await?;
         let interactions: Vec<String> = owners.values().flatten().cloned().collect();
         let masker = self.observation_masker(interactions).await?;
         masker.mask_contents(&mut contents, &owners);
@@ -192,7 +201,20 @@ impl AdminService {
             hasher.update(digest);
         }
         let etag = stravia_core::interaction_observation::hex(&hasher.finalize());
-        Ok(ObservationContentBatch { contents, etag })
+        // 遮蔽仍覆盖所有引用主体；授权只能使用本次可见范围中的引用。
+        let owners = if project_id.is_some() && !contents.is_empty() {
+            self.gw
+                .observation
+                .content_interactions(ids, project_id)
+                .await?
+        } else {
+            owners
+        };
+        Ok(ObservationContentBatch {
+            contents,
+            etag,
+            owners,
+        })
     }
 
     /// 显式等待异步观测 writer 排空；查询接口本身不提供该保证。
@@ -289,6 +311,10 @@ impl AdminService {
 
     pub fn observation_debug(&self) -> DebugState {
         self.gw.observation.debug_state()
+    }
+
+    pub fn observation_platform_error_ids(&self) -> Vec<String> {
+        self.gw.observation.flight_recorder().platform_error_ids()
     }
 
     pub fn observation_platform_errors(

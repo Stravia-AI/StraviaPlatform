@@ -633,6 +633,11 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
             engine_params: None,
         }),
     };
+    let cancelled = reg.submit_task(&w.id, submit("it-t-cancel")).await?;
+    assert!(matches!(
+        recv_ws(&mut ws).await?,
+        PlatformToWorkerMessage::TaskSubmit(_)
+    ));
     let h_ack = reg.submit_task(&w.id, submit("it-t-ack")).await?;
     assert!(matches!(
         recv_ws(&mut ws).await?,
@@ -657,6 +662,12 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
         WorkerRuntimeConnectionState::ReconnectingGrace
     );
 
+    reg.cancel_task(
+        &w.id,
+        &cancelled.task_id,
+        stravia_worker_contract::TaskCancelReason::CallerDisconnected,
+    )
+    .await?;
     let (mut ws2, _) = ws_connect(addr, &cred2).await?;
     let mut h_re = match sample_hello("rt-full-1", 1) {
         WorkerToPlatformMessage::Hello(h) => *h,
@@ -664,6 +675,7 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
     };
     h_re.completed_unacked_task_ids
         .push(TaskId::new("it-t-ack"));
+    h_re.active_task_ids.push(cancelled.task_id.clone());
     send_ws(&mut ws2, &WorkerToPlatformMessage::Hello(Box::new(h_re))).await?;
     match recv_ws(&mut ws2).await? {
         PlatformToWorkerMessage::HelloAck(ack) => match *ack {
@@ -672,6 +684,8 @@ async fn ws_rotation_grace_ext_oversized_and_server_going_away() -> anyhow::Resu
                     reconcile.resend_completed_task_ids,
                     vec![TaskId::new("it-t-ack")]
                 );
+                assert_eq!(reconcile.cancel_task_ids, [cancelled.task_id]);
+                assert!(reconcile.retain_task_ids.is_empty());
             }
             other => panic!("expected accepted, got {other:?}"),
         },
@@ -846,6 +860,263 @@ async fn enroll_remote_worker(
         worker,
         enrolled.worker_credential.expose_secret().to_owned(),
     ))
+}
+
+#[tokio::test]
+async fn text_route_bindings_freeze_space_across_replacement_and_inventory_drift()
+-> anyhow::Result<()> {
+    use serde_json::{Value, json};
+    use stravia_worker_contract::{ENGINE_ID_LLAMA_CPP, FEATURE_TEXT_RETRIEVAL};
+
+    stravia_core::test_support::enable_shared_test_cache();
+    let tmp = tempfile::tempdir()?;
+    let gateway = GatewayBuilder::new(GatewayConfig {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    })
+    .worker_control_plane_config(WorkerControlPlaneConfig::default())
+    .build()
+    .await?;
+    let admin_auth = AdminAuth::new(gateway.storage.clone());
+    admin_auth.ensure_native_admin().await?;
+    let token = admin_auth.login_native().await?.access_token;
+    let app = build_http_app(
+        gateway.clone(),
+        HttpAppConfig {
+            admin_auth,
+            admin_mode: AdminMode::Desktop,
+            admin_entry: AdminEntryPolicy::default(),
+            desktop_cors_origins: Vec::new(),
+            proxy_cors_origins: Vec::new(),
+            serve_embedded_webui: false,
+            extensions: Default::default(),
+        },
+    );
+    let server = start_http_server("127.0.0.1:0", app).await?;
+    let addr = server.local_addr();
+    let (worker, credential) =
+        enroll_remote_worker(&gateway, "text-binding", WorkerAdminState::Active).await?;
+    let connect = async |runtime: &str, space: &str, negotiate: bool| -> anyhow::Result<_> {
+        let (mut ws, _) = ws_connect(addr, &credential).await?;
+        let WorkerToPlatformMessage::Hello(mut hello) = sample_hello(runtime, 1) else {
+            unreachable!()
+        };
+        hello.supported_features = if negotiate {
+            vec![FEATURE_TEXT_RETRIEVAL.into()]
+        } else {
+            vec![]
+        };
+        hello.snapshot.models = [
+            ("primary", space, ModelPurposeKind::Embedding),
+            ("replica", "space-a", ModelPurposeKind::Embedding),
+            ("different", "space-b", ModelPurposeKind::Embedding),
+            ("rank", "rank-a", ModelPurposeKind::Rerank),
+        ]
+        .into_iter()
+        .map(|(model, id, purpose)| {
+            let rank = purpose == ModelPurposeKind::Rerank;
+            WorkerModelSnapshot {
+                engine_id: WorkerEngineId::new(ENGINE_ID_LLAMA_CPP),
+                model_id: WorkerModelId::new(model),
+                install_state: ModelInstallState::Ready,
+                capabilities: ModelCapabilityMetadata {
+                    supported_purposes: vec![purpose],
+                    extra: Some(json!({
+                        "space_id": id, "max_input_tokens": 512,
+                        "pooling": if rank { "rank" } else { "cls" },
+                        "dimensions": (!rank).then_some(2),
+                        "score_kind": rank.then_some("logit")
+                    })),
+                    ..Default::default()
+                },
+                disk_bytes: 512,
+                shared_blob_bytes: None,
+                source: None,
+            }
+        })
+        .collect();
+        hello.snapshot.available_capabilities =
+            vec![WorkerCapability::Embedding, WorkerCapability::Rerank];
+        hello.snapshot.capability_slots = hello
+            .snapshot
+            .available_capabilities
+            .iter()
+            .map(|capability| CapabilitySlot {
+                capability: capability.clone(),
+                engine_id: Some(WorkerEngineId::new(ENGINE_ID_LLAMA_CPP)),
+                total_slots: 1,
+                used_slots: 0,
+                available_slots: 1,
+                loaded_models: Vec::new(),
+            })
+            .collect();
+        send_ws(&mut ws, &WorkerToPlatformMessage::Hello(hello)).await?;
+        assert!(
+            matches!(recv_ws(&mut ws).await?, PlatformToWorkerMessage::HelloAck(ack) if matches!(*ack, HelloAck::Accepted { .. }))
+        );
+        Ok(ws)
+    };
+    let ws = connect("first", "space-a", true).await?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let models = format!("http://{addr}/api/v1/models");
+    let admin = |request: reqwest::RequestBuilder| {
+        request.bearer_auth(&token).header("x-stravia-csrf", "1")
+    };
+    let target = |model: &str| {
+        json!({
+            "backend_kind": "worker", "worker_id": worker.id, "engine_id": ENGINE_ID_LLAMA_CPP, "model": model
+        })
+    };
+    let bind =
+        |model: &str| admin(client.post(format!("{models}/actions/bind"))).json(&target(model));
+    for (model, purpose) in [("primary", "embedding"), ("rank", "rerank")] {
+        let response: Value = bind(model).send().await?.error_for_status()?.json().await?;
+        assert_eq!(response["data"]["purpose"], purpose);
+        assert_eq!(response["data"]["context_window"], 512);
+        assert_eq!(
+            response["data"]["targets"][0]["route_purposes"],
+            json!([purpose])
+        );
+    }
+    let replace = |targets: Value| {
+        admin(client.patch(format!("{models}/primary"))).json(&json!({"targets": targets}))
+    };
+    let providers = format!("http://{addr}/api/v1/providers");
+    let provider: Value = admin(client.post(&providers)).json(&json!({
+        "name": "cloud", "source": {"type":"custom", "vendor":"custom", "channel":"default",
+            "protocol":"openai-compatible", "base_url":"https://example.test/v1"}, "proxy_mode":"none"
+    })).send().await?.error_for_status()?.json().await?;
+    let provider_id = provider["data"]["id"].as_str().unwrap();
+    admin(client.post(format!("{providers}/{provider_id}/models"))).json(&json!({
+        "model_id":"cloud", "metadata":{"id":"cloud", "name":"Cloud", "modalities":{"input":["text"], "output":["text"]}}
+    })).send().await?.error_for_status()?;
+    let cloud = json!({"backend_kind":"provider", "provider_id":provider_id, "model":"cloud"});
+    let mut primary = target("primary");
+    primary["priority"] = json!(100);
+    replace(json!([primary, target("replica")]))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut disabled = target("different");
+    disabled["enabled"] = json!(false);
+    for (invalid, code) in [
+        (json!([target("different")]), "ROUTE_SPACE_MISMATCH"),
+        (json!([target("primary"), disabled]), "ROUTE_SPACE_MISMATCH"),
+        (json!([target("rank")]), "ROUTE_PURPOSE_MISMATCH"),
+        (json!([target("primary"), cloud]), "ROUTE_PURPOSE_MISMATCH"),
+    ] {
+        let response = replace(invalid).send().await?;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await?["code"], code);
+    }
+    let mut next = connect("second", "space-b", true).await?;
+    drop(ws);
+    let statuses: Value = admin(client.get(format!("{models}/primary/target-statuses")))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let statuses = statuses["data"]["items"].as_array().unwrap();
+    assert_eq!(statuses.len(), 2);
+    for (model, ready) in [("primary", false), ("replica", true)] {
+        let status = statuses.iter().find(|s| s["model"] == model).unwrap();
+        assert_eq!(status["model_ready"], ready);
+    }
+    let drift = bind("primary").send().await?;
+    assert_eq!(drift.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(drift.json::<Value>().await?["code"], "ROUTE_SPACE_MISMATCH");
+    let key: Value = admin(client.post(format!("http://{addr}/api/v1/api-keys")))
+        .json(&json!({"name":"indexer"}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let embed = || {
+        client
+            .post(format!("http://{addr}/v1/embeddings"))
+            .bearer_auth(key["data"]["key"].as_str().unwrap())
+            .json(&json!({"model":"primary","input":"query"}))
+    };
+    // 高优先级主目标已漂移，不应收到任何原文。直接派发同空间副本。
+    let serve = async {
+        let PlatformToWorkerMessage::TaskSubmit(submit) = recv_ws(&mut next).await? else {
+            anyhow::bail!("expected an embedding task");
+        };
+        assert_eq!(submit.model_id.as_str(), "replica");
+        assert!(
+            matches!(&submit.payload, TaskPayload::Embedding(input) if input.space_id == "space-a")
+        );
+        send_ws(&mut next, &WorkerToPlatformMessage::TaskFinished(Box::new(TaskFinished {
+            task_id: submit.task_id,
+            outcome: TaskOutcome::Succeeded {
+                output: TaskResultOutput::Inline {
+                    payload: json!({"input_tokens":1,"items":[{"kind":"embedding","index":0,"embedding":[1.0,0.0]}]}),
+                    content_type: None,
+                },
+                usage: TaskUsageMetrics::default(),
+            },
+        }))).await?;
+        anyhow::Ok(())
+    };
+    let (response, ()) = tokio::try_join!(
+        async { anyhow::Ok(embed().send().await?.error_for_status()?) },
+        serve
+    )?;
+    assert_eq!(
+        response.json::<Value>().await?["data"][0]["embedding"],
+        json!([1.0, 0.0])
+    );
+    // 仍有可服务副本时也必须允许紧急停用，但停用不能解冻路由空间。
+    let toggle = |enabled: bool| {
+        admin(client.patch(format!("{models}/primary"))).json(&json!({"is_enabled": enabled}))
+    };
+    let stopped: Value = toggle(false)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(stopped["data"]["is_enabled"], false);
+    assert_eq!(stopped["data"]["targets"].as_array().unwrap().len(), 2);
+    for change in [toggle(true), replace(json!([target("different")]))] {
+        let rejected = change.send().await?;
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            rejected.json::<Value>().await?["code"],
+            "ROUTE_SPACE_MISMATCH"
+        );
+    }
+    let repaired: Value = replace(json!([target("replica")]))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(repaired["data"]["is_enabled"], false);
+    let restarted: Value = toggle(true)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(restarted["data"]["is_enabled"], true);
+    let legacy = connect("third", "space-a", false).await?;
+    drop(next);
+    let response = embed().send().await?;
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.json::<Value>().await?["error"]["code"],
+        "model_unavailable"
+    );
+    drop(legacy);
+    server.shutdown().await?;
+    gateway.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

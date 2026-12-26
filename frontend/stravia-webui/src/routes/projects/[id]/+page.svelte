@@ -130,7 +130,7 @@ const errors = createQuery(() => {
   const view = { ...range, project_id: projectId }
   return {
     queryKey: ['project-error-groups', view],
-    queryFn: () => admin.observations.clientErrorGroups(view),
+    queryFn: ({ signal }) => admin.observations.clientErrorGroups(view, signal),
     ...monitoring,
   }
 })

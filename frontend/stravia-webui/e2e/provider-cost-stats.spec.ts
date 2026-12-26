@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -77,6 +78,7 @@ test.beforeEach(async ({ page }) => {
       await route.fulfill({
         json: {
           data: {
+            ...emptyStats.overview,
             total_requests: 50,
             terminal_request_count: 50,
             failed_request_count: 0,

@@ -17,9 +17,10 @@ use stravia_worker_contract::{
     ModelProbeLocalResponse, NegotiatedProtocol, OpenStream, PlatformProcessId,
     PlatformToWorkerMessage, ProtocolVersion, ReconcileDirectives, RequestId, RuntimeId,
     RuntimeSnapshot, ServerGoingAway, StorageGcRequest, StorageGcResponse, StreamId, TaskAck,
-    TaskCancel, TaskCancelReason, TaskError, TaskErrorCode, TaskId, TaskOutcome, TaskProgress,
-    TaskSubmit, TelemetrySnapshot, WorkerAdminState, WorkerCapability, WorkerModelSnapshot,
-    WorkerToPlatformMessage, decode_worker_message, encode_platform_message, negotiate_protocol,
+    TaskCancel, TaskCancelReason, TaskError, TaskErrorCode, TaskId, TaskOutcome, TaskPayload,
+    TaskProgress, TaskSubmit, TelemetrySnapshot, WorkerAdminState, WorkerCapability,
+    WorkerEngineId, WorkerModelSnapshot, WorkerToPlatformMessage, decode_worker_message,
+    encode_platform_message, negotiate_protocol,
 };
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot, watch};
 
@@ -31,7 +32,7 @@ use crate::registry::{
     WorkerControlPlaneConfig, WorkerControlSeams, WorkerControlStream, WorkerDispatchError,
     WorkerEvent, WorkerRuntimeConnectionState, WorkerRuntimeSnapshot, WorkerTaskHandle,
 };
-use crate::seams::{WorkerAdmissionRequest, WorkerEntitlementContext};
+use crate::seams::{WorkerAdmissionPolicy, WorkerAdmissionRequest, WorkerEntitlementContext};
 use crate::store::DynWorkerStorage;
 use crate::telemetry::{
     TELEMETRY_BUCKET_MS, TELEMETRY_RING_MAX_SAMPLES, TELEMETRY_RING_WINDOW_MS,
@@ -89,6 +90,7 @@ pub struct InMemoryWorkerConnectionRegistry {
 #[derive(Default)]
 struct RegistryState {
     workers: HashMap<String, WorkerSlotState>,
+    closing: bool,
 }
 
 struct WorkerSlotState {
@@ -97,6 +99,7 @@ struct WorkerSlotState {
     connection_state: WorkerRuntimeConnectionState,
     active_conn: Option<ActiveConnectionHandle>,
     grace_state: Option<GraceState>,
+    lease: ConnectionLease,
     last_runtime_id: Option<RuntimeId>,
     worker_software_version: Option<String>,
     negotiated_protocol: Option<NegotiatedProtocol>,
@@ -141,6 +144,7 @@ impl WorkerSlotState {
             connection_state: WorkerRuntimeConnectionState::Offline,
             active_conn: None,
             grace_state: None,
+            lease: ConnectionLease::default(),
             last_runtime_id: None,
             worker_software_version: None,
             negotiated_protocol: None,
@@ -175,6 +179,56 @@ impl WorkerSlotState {
             pending_model_imports: HashMap::new(),
             pending_storage_gcs: HashMap::new(),
             pending_ext_requests: HashMap::new(),
+        }
+    }
+
+    fn require_text_retrieval(&self, code: TaskErrorCode) -> Result<(), WorkerDispatchError> {
+        if self
+            .negotiated_protocol
+            .as_ref()
+            .is_some_and(text_negotiated)
+        {
+            Ok(())
+        } else {
+            Err(WorkerDispatchError::Rejected(TaskError::new(
+                code,
+                "text retrieval was not negotiated",
+            )))
+        }
+    }
+
+    fn enqueue(&self, encoded: String, text: bool) -> Result<(), WorkerDispatchError> {
+        if self.connection_state != WorkerRuntimeConnectionState::Online {
+            return Err(err_for_state(&self.worker_id, self.connection_state));
+        }
+        let conn = self
+            .active_conn
+            .as_ref()
+            .ok_or_else(|| WorkerDispatchError::WorkerOffline {
+                worker_id: self.worker_id.clone(),
+            })?;
+        if conn.paused {
+            return Err(WorkerDispatchError::WorkerInReconnectGrace {
+                worker_id: self.worker_id.clone(),
+            });
+        }
+        if text {
+            self.require_text_retrieval(TaskErrorCode::CapabilityDisabled)?;
+        }
+        match conn.outbound_tx.try_send(OutboundCommand::Frame(encoded)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let _ = conn.close_signal_tx.send(Some((
+                    1008,
+                    "outbound control queue overflow (slow consumer)".to_owned(),
+                )));
+                Err(WorkerDispatchError::SlowConsumerDisconnected {
+                    worker_id: self.worker_id.clone(),
+                })
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(WorkerDispatchError::Disconnected {
+                worker_id: self.worker_id.clone(),
+            }),
         }
     }
 
@@ -273,17 +327,33 @@ impl WorkerSlotState {
     }
 
     fn to_snapshot(&self) -> WorkerRuntimeSnapshot {
-        let mut active_task_ids: Vec<TaskId> = self.in_flight_tasks.keys().cloned().collect();
-        active_task_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-        let mut active_component_job_ids: Vec<JobId> =
-            self.active_component_jobs.keys().cloned().collect();
-        active_component_job_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        let mut active_engine_tasks: Vec<_> = self
+            .in_flight_tasks
+            .iter()
+            .map(|(id, task)| (task.engine_id.clone(), id.clone()))
+            .collect();
+        active_engine_tasks.sort_unstable_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+        let active_task_ids = active_engine_tasks
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect();
+        let mut active_component_jobs: Vec<_> = self
+            .active_component_jobs
+            .iter()
+            .map(|(id, job)| (job.component_id.clone(), id.clone()))
+            .collect();
+        active_component_jobs.sort_unstable_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
+        let active_component_job_ids = active_component_jobs
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect();
         let mut active_download_job_ids: Vec<JobId> =
             self.active_download_jobs.iter().cloned().collect();
         active_download_job_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         WorkerRuntimeSnapshot {
             worker_id: self.worker_id.clone(),
             connection_state: self.connection_state,
+            connection_epoch: self.lease.0.as_ref().map(|r| r.connection_epoch),
             runtime_id: self.last_runtime_id.clone(),
             worker_software_version: self.worker_software_version.clone(),
             negotiated_protocol: self.negotiated_protocol.clone(),
@@ -296,7 +366,9 @@ impl WorkerSlotState {
             available_capabilities: self.available_capabilities.clone(),
             telemetry: self.telemetry.clone(),
             active_task_ids,
+            active_engine_tasks,
             active_component_job_ids,
+            active_component_jobs,
             active_download_job_ids,
             connected_at_ms: self.connected_at_ms,
             disconnected_at_ms: self.disconnected_at_ms,
@@ -329,8 +401,135 @@ impl WorkerSlotState {
     }
 }
 
+// 冻结预留时的策略和身份，避免重连、策略更换或迟到的断开回收新代次。
+struct Reservation {
+    policy: Arc<dyn WorkerAdmissionPolicy>,
+    request: WorkerAdmissionRequest,
+    connection_epoch: u64,
+    acknowledged: bool,
+}
+
+impl Reservation {
+    async fn release(&self) -> anyhow::Result<()> {
+        let result = if self.acknowledged {
+            self.policy
+                .disconnect(&self.request, self.connection_epoch)
+                .await
+        } else {
+            self.policy
+                .abort(&self.request, self.connection_epoch)
+                .await
+        };
+        if let Err(error) = &result {
+            tracing::warn!(worker_id = %self.request.worker_id, connection_epoch = self.connection_epoch, acknowledged = self.acknowledged, %error, "worker admission cleanup failed");
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct ConnectionLease(Option<Reservation>);
+
+impl ConnectionLease {
+    async fn try_release(mut self) -> anyhow::Result<()> {
+        let Some(reservation) = &self.0 else {
+            return Ok(());
+        };
+        let result = reservation.release().await;
+        // 已完成的失败由宿主对账；只有 future 被取消时才让 Drop 补做清理。
+        self.0 = None;
+        result
+    }
+
+    async fn release(self) {
+        // 后台退出没有管理请求可接收错误；Reservation 已记录代次与失败原因。
+        drop(self.try_release().await);
+    }
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        // 握手或清理 future 被取消时仍须通知原策略。正常路径显式等待清理。
+        if let Some(reservation) = self.0.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(async move { reservation.release().await });
+                }
+                Err(error) => tracing::warn!(%error, "worker admission cleanup unavailable"),
+            }
+        }
+    }
+}
+
+// 只冻结旧连接的派发，保留在途任务和返回通道。失败或取消时仅解冻原连接。
+struct DispatchPause<'a> {
+    registry: &'a InMemoryWorkerConnectionRegistry,
+    worker_id: &'a str,
+    conn_id: u64,
+}
+
+impl Drop for DispatchPause<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self
+            .registry
+            .state
+            .write()
+            .workers
+            .get_mut(self.worker_id)
+            .and_then(|slot| slot.active_conn.as_mut())
+            && conn.conn_id == self.conn_id
+        {
+            conn.paused = false;
+        }
+    }
+}
+
+// 已发布的连接如果在握手回包或读循环中被取消，不能等到下一次重连才释放代次。
+struct PublishedConnection<'a> {
+    registry: &'a InMemoryWorkerConnectionRegistry,
+    worker_id: &'a str,
+    conn_id: u64,
+}
+
+impl Drop for PublishedConnection<'_> {
+    fn drop(&mut self) {
+        if let Some(cleanup) =
+            self.registry
+                .detach_connection(self.worker_id, self.conn_id, false, None)
+        {
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    runtime.spawn(cleanup.finish());
+                }
+                Err(error) => tracing::warn!(%error, "worker disconnect cleanup unavailable"),
+            }
+        }
+    }
+}
+
+struct OfflineCleanup {
+    worker_id: String,
+    runtime_id: RuntimeId,
+    lease: ConnectionLease,
+    registry: crate::seams::WorkerExtensionRegistry,
+}
+
+impl OfflineCleanup {
+    async fn finish(self) {
+        self.lease.release().await;
+        if let Err(error) = self
+            .registry
+            .on_worker_disconnected(&self.worker_id, Some(&self.runtime_id))
+            .await
+        {
+            tracing::warn!(worker_id = %self.worker_id, %error, "extension disconnect cleanup failed");
+        }
+    }
+}
+
 struct ActiveConnectionHandle {
     conn_id: u64,
+    paused: bool,
     runtime_id: RuntimeId,
     outbound_tx: mpsc::Sender<OutboundCommand>,
     close_signal_tx: watch::Sender<Option<(u16, String)>>,
@@ -343,11 +542,14 @@ struct GraceState {
 }
 
 struct InFlightTaskEntry {
+    engine_id: WorkerEngineId,
+    cancel_requested: bool,
     progress_tx: mpsc::Sender<TaskProgress>,
     finished_tx: oneshot::Sender<TaskOutcome>,
 }
 
 struct ActiveComponentJobEntry {
+    component_id: ComponentId,
     progress_tx: mpsc::Sender<ComponentProgress>,
     finished_tx: oneshot::Sender<ComponentOutcome>,
 }
@@ -615,65 +817,42 @@ impl InMemoryWorkerConnectionRegistry {
         worker_id: &str,
         msg: &PlatformToWorkerMessage,
     ) -> Result<(), WorkerDispatchError> {
-        let (outbound_tx, close_signal_tx, conn_state, _admin_state) = {
-            let guard = self.state.read();
-            let Some(slot) = guard.workers.get(worker_id) else {
-                return Err(WorkerDispatchError::WorkerOffline {
-                    worker_id: worker_id.to_owned(),
-                });
-            };
-            match slot.connection_state {
-                WorkerRuntimeConnectionState::Offline => {
-                    return Err(WorkerDispatchError::WorkerOffline {
-                        worker_id: worker_id.to_owned(),
-                    });
-                }
-                WorkerRuntimeConnectionState::ReconnectingGrace => {
-                    return Err(WorkerDispatchError::WorkerInReconnectGrace {
-                        worker_id: worker_id.to_owned(),
-                    });
-                }
-                WorkerRuntimeConnectionState::Online => {
-                    let Some(conn) = slot.active_conn.as_ref() else {
-                        return Err(WorkerDispatchError::WorkerOffline {
-                            worker_id: worker_id.to_owned(),
-                        });
-                    };
-                    (
-                        conn.outbound_tx.clone(),
-                        conn.close_signal_tx.clone(),
-                        slot.connection_state,
-                        slot.admin_state,
-                    )
-                }
+        use stravia_worker_contract::{COMPONENT_ID_ENGINE_LLAMA, ENGINE_ID_LLAMA_CPP};
+        let text = match msg {
+            PlatformToWorkerMessage::ModelImportLocalRequest(req) => {
+                req.engine_id.as_str() == ENGINE_ID_LLAMA_CPP
             }
+            PlatformToWorkerMessage::ModelProbeLocalRequest(req) => req
+                .engine_id
+                .as_ref()
+                .is_some_and(|engine| engine.as_str() == ENGINE_ID_LLAMA_CPP),
+            PlatformToWorkerMessage::ModelDeleteRequest(req) => {
+                req.engine_id.as_str() == ENGINE_ID_LLAMA_CPP
+            }
+            PlatformToWorkerMessage::ComponentPreflight(req) => {
+                req.component_id.as_str() == COMPONENT_ID_ENGINE_LLAMA
+            }
+            _ => false,
         };
-        let _ = conn_state;
-        let encoded = encode_platform_message(msg).map_err(|err| match err {
-            stravia_worker_contract::ControlFrameError::FrameTooLarge {
-                actual_bytes,
-                max_bytes,
-            } => WorkerDispatchError::FrameTooLarge {
-                actual_bytes,
-                max_bytes,
-            },
-            other => WorkerDispatchError::Internal(other.to_string()),
-        })?;
-        match outbound_tx.try_send(OutboundCommand::Frame(encoded)) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let _ = close_signal_tx.send(Some((
-                    1008,
-                    "outbound control queue overflow (slow consumer)".to_owned(),
-                )));
-                Err(WorkerDispatchError::SlowConsumerDisconnected {
+        self.enqueue_message(worker_id, msg, text)
+    }
+
+    fn enqueue_message(
+        &self,
+        worker_id: &str,
+        msg: &PlatformToWorkerMessage,
+        text: bool,
+    ) -> Result<(), WorkerDispatchError> {
+        let encoded = encode_dispatch(msg)?;
+        let state = self.state.read();
+        let slot =
+            state
+                .workers
+                .get(worker_id)
+                .ok_or_else(|| WorkerDispatchError::WorkerOffline {
                     worker_id: worker_id.to_owned(),
-                })
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(WorkerDispatchError::Disconnected {
-                worker_id: worker_id.to_owned(),
-            }),
-        }
+                })?;
+        slot.enqueue(encoded, text)
     }
 
     async fn handle_inbound_message(
@@ -1283,162 +1462,104 @@ impl InMemoryWorkerConnectionRegistry {
         }
     }
 
-    async fn handle_connection_exit(&self, worker_id: &str, conn_id: u64) {
+    // 在第一个 await 之前完成摘除、发布状态并交出宽限定时器，取消不会留下无人回收的槽位。
+    fn detach_connection(
+        &self,
+        worker_id: &str,
+        conn_id: u64,
+        allow_grace: bool,
+        pending: Option<&mut Option<WorkerTelemetryBucketRecord>>,
+    ) -> Option<OfflineCleanup> {
         let now_ms = chrono::Utc::now().timestamp_millis();
-        enum Action {
-            EnterGrace {
-                grace_token: u64,
-                runtime_id: RuntimeId,
-                grace_rx: oneshot::Receiver<()>,
-                grace_duration: Duration,
-                admin_state: WorkerAdminState,
-                avail: Vec<WorkerCapability>,
-            },
-            FinalizeOffline {
-                runtime_id: Option<RuntimeId>,
-                drained: DrainedExecutionWaiters,
-                admin_state: WorkerAdminState,
-                avail: Vec<WorkerCapability>,
-            },
+        let mut guard = self.state.write();
+        let slot = guard.workers.get_mut(worker_id)?;
+        let conn = slot.active_conn.take_if(|c| c.conn_id == conn_id)?;
+        slot.disconnected_at_ms = Some(now_ms);
+        slot.capability_slots.clear();
+        slot.capacity_version = slot.capacity_version.wrapping_add(1);
+        slot.telemetry = None;
+        // 取消路径不能等待写入，保留未刷盘增量供后续扫描。
+        if let Some(pending) = pending {
+            *pending = slot.pending_telemetry_bucket.take();
         }
-
-        let (action, pending_telemetry) = {
-            let mut guard = self.state.write();
-            let Some(slot) = guard.workers.get_mut(worker_id) else {
-                return;
-            };
-            if slot
-                .active_conn
-                .as_ref()
-                .is_none_or(|c| c.conn_id != conn_id)
-            {
-                return;
-            }
-            let conn = slot.active_conn.take().expect("checked active_conn");
-            slot.disconnected_at_ms = Some(now_ms);
-            slot.capability_slots.clear();
-            slot.capacity_version = slot.capacity_version.wrapping_add(1);
-            slot.telemetry = None;
-            let pending_telemetry = slot.pending_telemetry_bucket.take();
-
-            let action = if !self.shutdown.is_cancelled() && !self.config.reconnect_grace.is_zero()
-            {
-                let grace_token = self.alloc_id();
-                let (cancel_tx, grace_rx) = oneshot::channel();
-                let expires_ms = now_ms.saturating_add(
-                    i64::try_from(self.config.reconnect_grace.as_millis()).unwrap_or(i64::MAX),
-                );
-                slot.connection_state = WorkerRuntimeConnectionState::ReconnectingGrace;
-                slot.grace_expires_at_ms = Some(expires_ms);
-                slot.grace_state = Some(GraceState {
-                    grace_token,
-                    runtime_id: conn.runtime_id.clone(),
-                    cancel_tx: Some(cancel_tx),
-                });
-                slot.abort_short_lived_rpcs();
-                Action::EnterGrace {
-                    grace_token,
-                    runtime_id: conn.runtime_id,
-                    grace_rx,
-                    grace_duration: self.config.reconnect_grace,
-                    admin_state: slot.admin_state,
-                    avail: slot.available_capabilities.clone(),
-                }
-            } else {
-                slot.connection_state = WorkerRuntimeConnectionState::Offline;
-                slot.grace_expires_at_ms = None;
-                if let Some(mut grace) = slot.grace_state.take()
-                    && let Some(tx) = grace.cancel_tx.take()
-                {
-                    let _ = tx.send(());
-                }
-                let drained = slot.drain_all_execution_waiters();
-                Action::FinalizeOffline {
-                    runtime_id: Some(conn.runtime_id),
-                    drained,
-                    admin_state: slot.admin_state,
-                    avail: slot.available_capabilities.clone(),
-                }
-            };
-            (action, pending_telemetry)
-        };
-
-        if let Some(bucket) = pending_telemetry {
-            self.persist_telemetry_bucket(bucket).await;
-        }
-
-        match action {
-            Action::EnterGrace {
+        let mut drained = None;
+        let cleanup = if allow_grace
+            && !self.shutdown.is_cancelled()
+            && !self.config.reconnect_grace.is_zero()
+        {
+            let grace_token = self.alloc_id();
+            let (cancel_tx, grace_rx) = oneshot::channel();
+            let duration = self.config.reconnect_grace;
+            slot.connection_state = WorkerRuntimeConnectionState::ReconnectingGrace;
+            slot.grace_expires_at_ms = Some(
+                now_ms.saturating_add(i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)),
+            );
+            slot.grace_state = Some(GraceState {
                 grace_token,
-                runtime_id,
+                runtime_id: conn.runtime_id.clone(),
+                cancel_tx: Some(cancel_tx),
+            });
+            slot.abort_short_lived_rpcs();
+            self.spawn_grace_expiry_task(
+                worker_id.to_owned(),
+                grace_token,
+                conn.runtime_id.clone(),
+                duration,
                 grace_rx,
-                grace_duration,
-                admin_state,
-                avail,
-            } => {
-                self.emit_event(WorkerEvent::WorkerState {
-                    worker_id: worker_id.to_owned(),
-                    connection_state: WorkerRuntimeConnectionState::ReconnectingGrace,
-                    admin_state: Some(admin_state),
-                    runtime_id: Some(runtime_id.clone()),
-                    timestamp_ms: now_ms,
-                });
-                self.emit_capacity_change(
-                    worker_id,
-                    WorkerRuntimeConnectionState::ReconnectingGrace,
-                    Vec::new(),
-                    avail,
-                    now_ms,
-                );
-                self.spawn_grace_expiry_task(
-                    worker_id.to_owned(),
-                    grace_token,
-                    runtime_id,
-                    grace_duration,
-                    grace_rx,
-                );
-            }
-            Action::FinalizeOffline {
-                runtime_id,
-                drained,
-                admin_state,
-                avail,
-            } => {
-                let had_tasks = !drained.tasks.is_empty();
-                let err = TaskError::new(
-                    TaskErrorCode::ExecutionFailed,
-                    "worker disconnected without reconnect grace",
-                );
-                drained.fail_all(&err, &err);
-                let registry = self.seams.extension_registry.read().clone();
-                if let Err(error) = registry
-                    .on_worker_disconnected(worker_id, runtime_id.as_ref())
-                    .await
-                {
-                    tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect cleanup failed");
-                }
-                self.emit_event(WorkerEvent::WorkerState {
-                    worker_id: worker_id.to_owned(),
-                    connection_state: WorkerRuntimeConnectionState::Offline,
-                    admin_state: Some(admin_state),
-                    runtime_id,
-                    timestamp_ms: now_ms,
-                });
-                self.emit_capacity_change(
-                    worker_id,
-                    WorkerRuntimeConnectionState::Offline,
-                    Vec::new(),
-                    avail,
-                    now_ms,
-                );
-                if had_tasks {
-                    self.emit_event(WorkerEvent::WorkerTasksChanged {
-                        worker_id: worker_id.to_owned(),
-                        active_task_ids: Vec::new(),
-                        timestamp_ms: now_ms,
-                    });
-                }
-            }
+            );
+            None
+        } else {
+            slot.connection_state = WorkerRuntimeConnectionState::Offline;
+            slot.grace_expires_at_ms = None;
+            drained = Some(slot.drain_all_execution_waiters());
+            Some(OfflineCleanup {
+                worker_id: worker_id.to_owned(),
+                runtime_id: conn.runtime_id.clone(),
+                lease: std::mem::take(&mut slot.lease),
+                registry: self.seams.extension_registry.read().clone(),
+            })
+        };
+        self.emit_event(WorkerEvent::WorkerState {
+            worker_id: worker_id.to_owned(),
+            connection_state: slot.connection_state,
+            admin_state: Some(slot.admin_state),
+            runtime_id: Some(conn.runtime_id),
+            timestamp_ms: now_ms,
+        });
+        self.emit_capacity_change(
+            worker_id,
+            slot.connection_state,
+            Vec::new(),
+            slot.available_capabilities.clone(),
+            now_ms,
+        );
+        if drained.as_ref().is_some_and(|d| !d.tasks.is_empty()) {
+            self.emit_event(WorkerEvent::WorkerTasksChanged {
+                worker_id: worker_id.to_owned(),
+                active_task_ids: Vec::new(),
+                timestamp_ms: now_ms,
+            });
+        }
+        drop(guard);
+        if let Some(drained) = drained {
+            let err = TaskError::new(
+                TaskErrorCode::ExecutionFailed,
+                "worker disconnected without reconnect grace",
+            );
+            drained.fail_all(&err, &err);
+        }
+        cleanup
+    }
+
+    async fn handle_connection_exit(&self, worker_id: &str, conn_id: u64, allow_grace: bool) {
+        let mut pending = None;
+        if let Some(cleanup) =
+            self.detach_connection(worker_id, conn_id, allow_grace, Some(&mut pending))
+        {
+            cleanup.finish().await;
+        }
+        if let Some(bucket) = pending {
+            self.persist_telemetry_bucket(bucket).await;
         }
     }
 
@@ -1454,9 +1575,11 @@ impl InMemoryWorkerConnectionRegistry {
         let seams = self.seams.clone();
         let event_tx = self.event_tx.clone();
         let capacity_tx = self.capacity_tx.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             tokio::select! {
                 _ = grace_rx => return,
+                _ = shutdown.cancelled() => {},
                 _ = tokio::time::sleep(grace_duration) => {}
             }
             let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1486,10 +1609,12 @@ impl InMemoryWorkerConnectionRegistry {
                     slot.admin_state,
                     slot.available_capabilities.clone(),
                     drained,
+                    std::mem::take(&mut slot.lease),
                 )
             };
 
-            let (admin_state, avail, drained) = extracted;
+            let (admin_state, avail, drained, lease) = extracted;
+            lease.release().await;
             let had_tasks = !drained.tasks.is_empty();
             let err = TaskError::new(
                 TaskErrorCode::ExecutionFailed,
@@ -1532,6 +1657,10 @@ impl InMemoryWorkerConnectionRegistry {
 
 #[async_trait]
 impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
+    fn admission_lock(&self) -> &AsyncMutex<()> {
+        &self.admission_lock
+    }
+
     fn platform_process_id(&self) -> &PlatformProcessId {
         &self.platform_process_id
     }
@@ -1567,8 +1696,9 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             mpsc::channel(self.config.outbound_queue_capacity.max(1));
         let (close_signal_tx, mut close_signal_rx) = watch::channel(None);
 
+        let _published;
         let admitted = {
-            let _adm_guard = self.admission_lock.lock().await;
+            let _adm_guard = self.admission_lock().lock().await;
 
             if self.shutdown.is_cancelled() {
                 drop(_adm_guard);
@@ -1666,6 +1796,21 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 return Ok(());
             }
 
+            let mut lease = match admission_policy.reserve(&adm_req).await {
+                Ok(epoch) => ConnectionLease(epoch.map(|connection_epoch| Reservation {
+                    policy: admission_policy,
+                    request: adm_req,
+                    connection_epoch,
+                    acknowledged: false,
+                })),
+                Err(rej) => {
+                    drop(_adm_guard);
+                    self.send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
+                        .await?;
+                    return Ok(());
+                }
+            };
+
             let next_generation = {
                 let guard = self.state.read();
                 guard
@@ -1686,6 +1831,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             {
                 Ok(bundle) => bundle,
                 Err(err) => {
+                    lease.release().await;
                     drop(_adm_guard);
                     let _ = self
                         .send_hello_rejection(
@@ -1699,31 +1845,63 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 }
             };
 
-            let db_downloads = self
+            let db_downloads = match self
                 .storage
                 .workers()
                 .list_download_jobs(Some(&worker_id), None)
-                .await?;
+                .await
+            {
+                Ok(jobs) => jobs,
+                Err(error) => {
+                    lease.release().await;
+                    return Err(error);
+                }
+            };
+            let pause = if lease.0.is_some() {
+                let mut guard = self.state.write();
+                guard
+                    .workers
+                    .get_mut(&worker_id)
+                    .and_then(|slot| slot.active_conn.as_mut())
+                    .map(|conn| {
+                        conn.paused = true;
+                        DispatchPause {
+                            registry: self,
+                            worker_id: &worker_id,
+                            conn_id: conn.conn_id,
+                        }
+                    })
+            } else {
+                None
+            };
+            if let Some(reservation) = &mut lease.0
+                && let Err(rej) = reservation
+                    .policy
+                    .commit(&reservation.request, reservation.connection_epoch)
+                    .await
+            {
+                lease.release().await;
+                drop(pause);
+                drop(_adm_guard);
+                self.send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
+                    .await?;
+                return Ok(());
+            }
             let now_ms = chrono::Utc::now().timestamp_millis();
 
-            // Atomically update registry slot, supersede old connection / cancel grace,
-            // and compute task + download reconciliation directives.
-            let (
-                old_conn,
-                old_grace_runtime,
-                stale_waiters,
-                mut reconcile,
-                post_hello_messages,
-                active_task_ids_snapshot,
-                hello_flush_bucket,
-            ) = {
+            // 停机与发布必须在同一把状态锁内排序；闭包外才可等待清理和网络 I/O。
+            let publish = || {
                 let mut guard = self.state.write();
+                if guard.closing || self.shutdown.is_cancelled() {
+                    return None;
+                }
                 let slot = guard
                     .workers
                     .entry(worker_id.clone())
                     .or_insert_with(|| WorkerSlotState::new(&fresh_worker));
 
                 let old_conn = slot.active_conn.take();
+                let old_lease = std::mem::replace(&mut slot.lease, std::mem::take(&mut lease));
                 let old_grace = slot.grace_state.take();
                 let old_grace_runtime = old_grace.as_ref().map(|g| g.runtime_id.clone());
                 if let Some(mut grace) = old_grace
@@ -1761,7 +1939,9 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                         }
                     }
                     for tid in &hello.active_task_ids {
-                        if slot.in_flight_tasks.contains_key(tid) {
+                        if slot.in_flight_tasks.get(tid).is_some_and(|task| {
+                            !task.cancel_requested && !task.finished_tx.is_closed()
+                        }) {
                             reconcile.retain_task_ids.push(tid.clone());
                         } else {
                             reconcile.cancel_task_ids.push(tid.clone());
@@ -1794,6 +1974,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 reconcile_downloads(
                     &hello.active_download_jobs,
                     &db_downloads,
+                    text_negotiated(&negotiated),
                     &mut reconcile,
                     &mut post_hello_messages,
                 );
@@ -1815,6 +1996,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 slot.connection_state = WorkerRuntimeConnectionState::Online;
                 slot.active_conn = Some(ActiveConnectionHandle {
                     conn_id,
+                    paused: false,
                     runtime_id: hello.runtime_id.clone(),
                     outbound_tx,
                     close_signal_tx,
@@ -1849,8 +2031,9 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 );
                 let hello_flush_bucket = slot.record_telemetry_sample(hello_sample);
 
-                (
+                Some((
                     old_conn,
+                    old_lease,
                     if !same_runtime {
                         active_prev_runtime
                     } else {
@@ -1861,7 +2044,30 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     post_hello_messages,
                     active_ids,
                     hello_flush_bucket,
-                )
+                ))
+            };
+            let Some((
+                old_conn,
+                old_lease,
+                old_grace_runtime,
+                stale_waiters,
+                mut reconcile,
+                post_hello_messages,
+                active_task_ids_snapshot,
+                hello_flush_bucket,
+            )) = publish()
+            else {
+                lease.release().await;
+                drop(pause);
+                drop(_adm_guard);
+                send_shutdown_going_away(&mut *sink).await;
+                return Ok(());
+            };
+            drop(pause);
+            _published = PublishedConnection {
+                registry: self,
+                worker_id: &worker_id,
+                conn_id,
             };
 
             if let Some(bucket) = hello_flush_bucket {
@@ -1875,6 +2081,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     "superseded by newer connection for same worker_id".to_owned(),
                 )));
             }
+            old_lease.release().await;
             let (stale_waiters_opt, missing_tasks) = stale_waiters;
             if let Some(stale) = stale_waiters_opt {
                 let crash_err = TaskError::new(
@@ -1901,7 +2108,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed on runtime change");
             }
 
-            if !hello.active_ext_sessions.is_empty() {
+            if !ext_registry.is_empty() || !hello.active_ext_sessions.is_empty() {
                 let ext_ctx = crate::seams::WorkerExtensionContext {
                     worker_id: worker_id.clone(),
                     runtime_id: hello.runtime_id.clone(),
@@ -1987,43 +2194,70 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         // Release `admission_lock` before performing WebSocket network I/O.
         if let Err(error) = sink.send(ControlFrame::Text(ack_text)).await {
             tracing::debug!(worker_id = %worker_id, error = ?error, "failed to write hello_ack");
-            self.handle_connection_exit(&worker_id, conn_id).await;
+            self.handle_connection_exit(&worker_id, conn_id, false)
+                .await;
             return Ok(());
+        }
+        {
+            let mut state = self.state.write();
+            let Some(slot) = state.workers.get_mut(&worker_id) else {
+                return Ok(());
+            };
+            if slot.active_conn.as_ref().map(|c| c.conn_id) != Some(conn_id) {
+                return Ok(());
+            }
+            if let Some(reservation) = &mut slot.lease.0 {
+                reservation.acknowledged = true;
+            }
         }
 
         for post_msg in post_hello_messages {
             if let Ok(text) = encode_platform_message(&post_msg)
                 && sink.send(ControlFrame::Text(text)).await.is_err()
             {
-                self.handle_connection_exit(&worker_id, conn_id).await;
+                self.handle_connection_exit(&worker_id, conn_id, true).await;
                 return Ok(());
             }
         }
 
-        self.emit_event(WorkerEvent::WorkerState {
-            worker_id: worker_id.clone(),
-            connection_state: WorkerRuntimeConnectionState::Online,
-            admin_state: Some(admin_state),
-            runtime_id: Some(runtime_id.clone()),
-            timestamp_ms: now_ms,
-        });
-        self.emit_event(WorkerEvent::WorkerModelsChanged {
-            worker_id: worker_id.clone(),
-            models,
-            timestamp_ms: now_ms,
-        });
-        self.emit_capacity_change(
-            &worker_id,
-            WorkerRuntimeConnectionState::Online,
-            capability_slots,
-            available_capabilities,
-            now_ms,
-        );
-        self.emit_event(WorkerEvent::WorkerTasksChanged {
-            worker_id: worker_id.clone(),
-            active_task_ids: active_task_ids_snapshot,
-            timestamp_ms: now_ms,
-        });
+        {
+            let state = self.state.read();
+            if state.closing
+                || self.shutdown.is_cancelled()
+                || state
+                    .workers
+                    .get(&worker_id)
+                    .and_then(|s| s.active_conn.as_ref())
+                    .map(|c| c.conn_id)
+                    != Some(conn_id)
+            {
+                return Ok(());
+            }
+            self.emit_event(WorkerEvent::WorkerState {
+                worker_id: worker_id.clone(),
+                connection_state: WorkerRuntimeConnectionState::Online,
+                admin_state: Some(admin_state),
+                runtime_id: Some(runtime_id.clone()),
+                timestamp_ms: now_ms,
+            });
+            self.emit_event(WorkerEvent::WorkerModelsChanged {
+                worker_id: worker_id.clone(),
+                models,
+                timestamp_ms: now_ms,
+            });
+            self.emit_capacity_change(
+                &worker_id,
+                WorkerRuntimeConnectionState::Online,
+                capability_slots,
+                available_capabilities,
+                now_ms,
+            );
+            self.emit_event(WorkerEvent::WorkerTasksChanged {
+                worker_id: worker_id.clone(),
+                active_task_ids: active_task_ids_snapshot,
+                timestamp_ms: now_ms,
+            });
+        }
 
         // Step 3: Steady-state reader + writer loop with heartbeat and close-signal handling.
         let internal_outbound_tx = close_signal_tx_clone_for_loop(&self.state, &worker_id, conn_id);
@@ -2304,7 +2538,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             }
         }
 
-        self.handle_connection_exit(&worker_id, conn_id).await;
+        self.handle_connection_exit(&worker_id, conn_id, true).await;
         Ok(())
     }
 
@@ -2395,6 +2629,11 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         submit: TaskSubmit,
     ) -> Result<WorkerTaskHandle, WorkerDispatchError> {
         let task_id = submit.task_id.clone();
+        let engine_id = submit.engine_id.clone();
+        let is_text = matches!(
+            submit.payload,
+            TaskPayload::Embedding(_) | TaskPayload::Rerank(_)
+        );
         let msg = PlatformToWorkerMessage::TaskSubmit(Box::new(submit));
         let encoded = encode_platform_message(&msg).map_err(|err| match err {
             stravia_worker_contract::ControlFrameError::FrameTooLarge {
@@ -2410,7 +2649,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         let (progress_tx, progress_rx) = mpsc::channel(TASK_PROGRESS_CHANNEL_CAPACITY);
         let (finished_tx, finished_rx) = oneshot::channel();
 
-        let (outbound_tx, close_signal_tx, runtime_id, active_task_ids) = {
+        let (runtime_id, active_task_ids) = {
             let mut guard = self.state.write();
             let Some(slot) = guard.workers.get_mut(worker_id) else {
                 return Err(WorkerDispatchError::WorkerOffline {
@@ -2446,69 +2685,43 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     worker_id: worker_id.to_owned(),
                 });
             };
+            // 选路后可能恰逢旧版节点重连；必须在与实际派发连接相同的锁内复核协商。
+            if is_text {
+                slot.require_text_retrieval(TaskErrorCode::ModelUnavailable)?;
+            }
             if slot.in_flight_tasks.contains_key(&task_id) {
                 return Err(WorkerDispatchError::InvalidInput(format!(
                     "duplicate active task_id {}",
                     task_id
                 )));
             }
+            // 派发和登记在同一锁内完成，防止接管冻结后仍向旧队列写任务。
+            slot.enqueue(encoded, false)?;
             slot.in_flight_tasks.insert(
                 task_id.clone(),
                 InFlightTaskEntry {
+                    engine_id,
+                    cancel_requested: false,
                     progress_tx,
                     finished_tx,
                 },
             );
             let mut active: Vec<TaskId> = slot.in_flight_tasks.keys().cloned().collect();
             active.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-            (
-                conn.outbound_tx.clone(),
-                conn.close_signal_tx.clone(),
-                conn.runtime_id.clone(),
-                active,
-            )
+            (conn.runtime_id.clone(), active)
         };
-
-        match outbound_tx.try_send(OutboundCommand::Frame(encoded)) {
-            Ok(()) => {
-                self.emit_event(WorkerEvent::WorkerTasksChanged {
-                    worker_id: worker_id.to_owned(),
-                    active_task_ids,
-                    timestamp_ms: chrono::Utc::now().timestamp_millis(),
-                });
-                Ok(WorkerTaskHandle {
-                    task_id,
-                    worker_id: worker_id.to_owned(),
-                    runtime_id,
-                    progress: progress_rx,
-                    finished: finished_rx,
-                })
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.state
-                    .write()
-                    .workers
-                    .get_mut(worker_id)
-                    .and_then(|s| s.in_flight_tasks.remove(&task_id));
-                let _ = close_signal_tx.send(Some((
-                    1008,
-                    "outbound control queue overflow (slow consumer)".to_owned(),
-                )));
-                Err(WorkerDispatchError::SlowConsumerDisconnected {
-                    worker_id: worker_id.to_owned(),
-                })
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.state
-                    .write()
-                    .workers
-                    .get_mut(worker_id)
-                    .and_then(|s| s.in_flight_tasks.remove(&task_id));
-                Err(WorkerDispatchError::Disconnected {
-                    worker_id: worker_id.to_owned(),
-                })
-            }
-        }
+        self.emit_event(WorkerEvent::WorkerTasksChanged {
+            worker_id: worker_id.to_owned(),
+            active_task_ids,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        });
+        Ok(WorkerTaskHandle {
+            task_id,
+            worker_id: worker_id.to_owned(),
+            runtime_id,
+            progress: progress_rx,
+            finished: finished_rx,
+        })
     }
 
     async fn cancel_task(
@@ -2517,6 +2730,18 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         task_id: &TaskId,
         reason: TaskCancelReason,
     ) -> Result<(), WorkerDispatchError> {
+        // 即使取消帧在断连期间无法送达，同一运行实例重连时也不能再保留任务。
+        {
+            let mut state = self.state.write();
+            if let Some(slot) = state.workers.get_mut(worker_id)
+                && let Some(entry) = slot.in_flight_tasks.get_mut(task_id)
+            {
+                entry.cancel_requested = true;
+                if slot.connection_state == WorkerRuntimeConnectionState::ReconnectingGrace {
+                    return Ok(());
+                }
+            }
+        }
         self.send_to_online_worker(
             worker_id,
             &PlatformToWorkerMessage::TaskCancel(TaskCancel {
@@ -2715,13 +2940,20 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         start: ModelDownloadStart,
     ) -> Result<(), WorkerDispatchError> {
         let job_id = start.job_id.clone();
-        self.send_to_online_worker(
-            worker_id,
-            &PlatformToWorkerMessage::ModelDownloadStart(Box::new(start)),
-        )?;
-        if let Some(slot) = self.state.write().workers.get_mut(worker_id) {
-            slot.active_download_jobs.insert(job_id);
-        }
+        let text = start.engine_id.as_str() == stravia_worker_contract::ENGINE_ID_LLAMA_CPP;
+        let encoded = encode_dispatch(&PlatformToWorkerMessage::ModelDownloadStart(Box::new(
+            start,
+        )))?;
+        let mut state = self.state.write();
+        let slot =
+            state
+                .workers
+                .get_mut(worker_id)
+                .ok_or_else(|| WorkerDispatchError::WorkerOffline {
+                    worker_id: worker_id.to_owned(),
+                })?;
+        slot.enqueue(encoded, text)?;
+        slot.active_download_jobs.insert(job_id);
         Ok(())
     }
 
@@ -2743,13 +2975,22 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         worker_id: &str,
         job_id: &JobId,
     ) -> Result<(), WorkerDispatchError> {
-        self.send_to_online_worker(
+        let job = self
+            .storage
+            .workers()
+            .get_download_job(job_id.as_str())
+            .await
+            .map_err(|err| WorkerDispatchError::Internal(err.to_string()))?
+            .filter(|job| job.worker_id == worker_id)
+            .ok_or_else(|| WorkerDispatchError::InvalidInput("unknown download job".to_owned()))?;
+        self.enqueue_message(
             worker_id,
             &PlatformToWorkerMessage::ModelDownloadResume(
                 stravia_worker_contract::ModelDownloadResume {
                     job_id: job_id.clone(),
                 },
             ),
+            job.engine_id == stravia_worker_contract::ENGINE_ID_LLAMA_CPP,
         )
     }
 
@@ -3010,25 +3251,52 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 .and_then(|s| s.pending_ext_requests.remove(&key));
             return Err(err);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(res)) => Ok(res),
-            Ok(Err(_)) => Err(WorkerDispatchError::Disconnected {
-                worker_id: worker_id.to_owned(),
-            }),
-            Err(_) => {
-                self.state
+        // 外层 select!/超时会直接丢弃 Future，不能只在内部计时器触发时清理等待者。
+        struct Pending<'a> {
+            registry: &'a InMemoryWorkerConnectionRegistry,
+            worker_id: &'a str,
+            key: (RequestId, String),
+            reason: Option<TaskCancelReason>,
+        }
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                let Some(reason) = self.reason.take() else {
+                    return;
+                };
+                let removed = self
+                    .registry
+                    .state
                     .write()
                     .workers
-                    .get_mut(worker_id)
-                    .and_then(|s| s.pending_ext_requests.remove(&key));
-                let _ = self.send_to_online_worker(
-                    worker_id,
-                    &PlatformToWorkerMessage::ExtCancel(ExtCancel {
-                        request_id: key.0,
-                        namespace: key.1,
-                        reason: TaskCancelReason::ExecutionTimeout,
-                    }),
-                );
+                    .get_mut(self.worker_id)
+                    .and_then(|slot| slot.pending_ext_requests.remove(&self.key));
+                if removed.is_some() {
+                    let _ = self.registry.send_to_online_worker(
+                        self.worker_id,
+                        &PlatformToWorkerMessage::ExtCancel(ExtCancel {
+                            request_id: self.key.0.clone(),
+                            namespace: self.key.1.clone(),
+                            reason,
+                        }),
+                    );
+                }
+            }
+        }
+        let mut pending = Pending {
+            registry: self,
+            worker_id,
+            key,
+            reason: Some(TaskCancelReason::CallerDisconnected),
+        };
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(result) => {
+                pending.reason = None;
+                result.map_err(|_| WorkerDispatchError::Disconnected {
+                    worker_id: worker_id.to_owned(),
+                })
+            }
+            Err(_) => {
+                pending.reason = Some(TaskCancelReason::ExecutionTimeout);
                 Err(WorkerDispatchError::Timeout {
                     worker_id: worker_id.to_owned(),
                 })
@@ -3048,6 +3316,27 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         &self,
         worker_id: &str,
     ) -> Result<EffectiveEntitlementBundle, WorkerDispatchError> {
+        // 在任何异步读取之前固定连接和当前推送版本，纯内存连接同样以 conn_id 防 ABA。
+        let stamp = |slot: &WorkerSlotState| {
+            (
+                slot.active_conn.as_ref().map(|c| c.conn_id),
+                slot.lease.0.as_ref().map(|r| r.connection_epoch),
+                slot.entitlement_generation,
+            )
+        };
+        let expected =
+            {
+                let guard = self.state.read();
+                let slot = guard.workers.get(worker_id).ok_or_else(|| {
+                    WorkerDispatchError::WorkerOffline {
+                        worker_id: worker_id.to_owned(),
+                    }
+                })?;
+                if !slot.connection_state.is_online() {
+                    return Err(err_for_state(worker_id, slot.connection_state));
+                }
+                stamp(slot)
+            };
         let worker = self
             .storage
             .workers()
@@ -3058,18 +3347,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 worker_id: worker_id.to_owned(),
             })?;
 
-        let generation = {
-            let guard = self.state.read();
-            let Some(slot) = guard.workers.get(worker_id) else {
-                return Err(WorkerDispatchError::WorkerOffline {
-                    worker_id: worker_id.to_owned(),
-                });
-            };
-            if slot.connection_state != WorkerRuntimeConnectionState::Online {
-                return Err(err_for_state(worker_id, slot.connection_state));
-            }
-            slot.entitlement_generation + 1
-        };
+        let generation = expected.2 + 1;
 
         let entitlement_provider = self.seams.entitlement_provider.read().clone();
         let ent_ctx = WorkerEntitlementContext {
@@ -3080,6 +3358,11 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .build_effective_bundle(&ent_ctx, generation)
             .await
             .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?;
+        let encoded = encode_dispatch(&PlatformToWorkerMessage::EntitlementUpdate(Box::new(
+            EntitlementUpdate {
+                entitlement: bundle.clone(),
+            },
+        )))?;
 
         {
             let mut guard = self.state.write();
@@ -3091,17 +3374,16 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             if slot.connection_state != WorkerRuntimeConnectionState::Online {
                 return Err(err_for_state(worker_id, slot.connection_state));
             }
+            if stamp(slot) != expected {
+                return Err(WorkerDispatchError::Disconnected {
+                    worker_id: worker_id.to_owned(),
+                });
+            }
+            slot.enqueue(encoded, false)?;
             slot.admin_state = worker.admin_state;
             slot.entitlement = Some(bundle.clone());
             slot.entitlement_generation = bundle.generation;
         }
-
-        self.send_to_online_worker(
-            worker_id,
-            &PlatformToWorkerMessage::EntitlementUpdate(Box::new(EntitlementUpdate {
-                entitlement: bundle.clone(),
-            })),
-        )?;
         Ok(bundle)
     }
 
@@ -3116,7 +3398,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .get_worker(worker_id)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+            .map_err(WorkerDispatchError::storage)?
             .ok_or_else(|| WorkerDispatchError::WorkerNotFound {
                 worker_id: worker_id.to_owned(),
             })?;
@@ -3150,7 +3432,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     },
                 )
                 .await
-                .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+                .map_err(WorkerDispatchError::storage)?
                 .unwrap_or(worker)
         } else {
             worker
@@ -3168,7 +3450,8 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             self.send_to_online_worker(
                 worker_id,
                 &PlatformToWorkerMessage::DrainNotice(DrainNotice { draining, reason }),
-            )?;
+            )
+            .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
         }
         Ok(())
     }
@@ -3203,6 +3486,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             let drained = slot.drain_all_execution_waiters();
             (
                 old_conn,
+                std::mem::take(&mut slot.lease),
                 runtime_id,
                 drained,
                 slot.admin_state,
@@ -3210,7 +3494,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             )
         };
 
-        let (old_conn, runtime_id, drained, admin_state, avail) = extracted;
+        let (old_conn, lease, runtime_id, drained, admin_state, avail) = extracted;
         if let Some(conn) = old_conn {
             let _ = conn.close_signal_tx.send(Some((
                 1000,
@@ -3224,6 +3508,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         );
         drained.fail_all(&err, &err);
 
+        let mut cleanup = lease.try_release().await;
         if runtime_id.is_some() {
             let registry = self.seams.extension_registry.read().clone();
             if let Err(error) = registry
@@ -3231,6 +3516,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 .await
             {
                 tracing::warn!(worker_id = %worker_id, error = ?error, "extension disconnect hook failed");
+                cleanup = Err(error);
             }
         }
 
@@ -3257,7 +3543,8 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 });
             }
         }
-        Ok(())
+        cleanup
+            .map_err(|_| WorkerDispatchError::Internal("worker disconnect cleanup failed".into()))
     }
 
     async fn rotate_worker_credential(
@@ -3270,7 +3557,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .get_worker(worker_id)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+            .map_err(WorkerDispatchError::storage)?
             .ok_or_else(|| WorkerDispatchError::WorkerNotFound {
                 worker_id: worker_id.to_owned(),
             })?;
@@ -3325,28 +3612,21 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             .workers()
             .rotate_worker_credential(worker_id, grace_ms, now_ms)
             .await
-            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?;
+            .map_err(WorkerDispatchError::storage)?;
 
         let msg = PlatformToWorkerMessage::CredentialRotate(CredentialRotate {
             new_key_id: issued.record.key_id.clone(),
             new_credential: issued.credential.clone(),
             grace_period_secs: grace_secs,
         });
-        self.send_to_online_worker(worker_id, &msg)?;
+        self.send_to_online_worker(worker_id, &msg)
+            .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
         Ok(issued)
     }
 
     fn request_shutdown(&self) {
+        let _guard = self.state.write();
         self.shutdown.cancel();
-        let mut guard = self.state.write();
-        for slot in guard.workers.values_mut() {
-            if let Some(mut grace) = slot.grace_state.take()
-                && let Some(tx) = grace.cancel_tx.take()
-            {
-                let _ = tx.send(());
-            }
-            slot.grace_expires_at_ms = None;
-        }
     }
 
     async fn broadcast_server_going_away(&self, reconnect_after_ms: u64, reason: Option<String>) {
@@ -3366,6 +3646,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
         struct ClosingWorker {
             worker_id: String,
             conn: Option<ActiveConnectionHandle>,
+            lease: ConnectionLease,
             runtime_id: Option<RuntimeId>,
             drained: DrainedExecutionWaiters,
             admin_state: WorkerAdminState,
@@ -3374,6 +3655,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         let closing: Vec<ClosingWorker> = {
             let mut guard = self.state.write();
+            guard.closing = true;
             let mut list = Vec::new();
             for slot in guard.workers.values_mut() {
                 let conn = slot.active_conn.take();
@@ -3383,7 +3665,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 {
                     let _ = tx.send(());
                 }
-                if conn.is_none() && grace.is_none() {
+                if conn.is_none() && grace.is_none() && slot.lease.0.is_none() {
                     continue;
                 }
                 let runtime_id = conn
@@ -3399,6 +3681,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                 list.push(ClosingWorker {
                     worker_id: slot.worker_id.clone(),
                     conn,
+                    lease: std::mem::take(&mut slot.lease),
                     runtime_id,
                     drained,
                     admin_state: slot.admin_state,
@@ -3443,6 +3726,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
             );
             item.drained.fail_all(&err, &err);
 
+            item.lease.release().await;
             if item.runtime_id.is_some() {
                 let registry = self.seams.extension_registry.read().clone();
                 let _ = registry
@@ -3576,7 +3860,7 @@ impl InMemoryWorkerConnectionRegistry {
         let (progress_tx, progress_rx) = mpsc::channel(COMPONENT_PROGRESS_CHANNEL_CAPACITY);
         let (finished_tx, finished_rx) = oneshot::channel();
 
-        let (outbound_tx, close_signal_tx) = {
+        {
             let mut guard = self.state.write();
             let Some(slot) = guard.workers.get_mut(worker_id) else {
                 return Err(WorkerDispatchError::WorkerOffline {
@@ -3595,59 +3879,31 @@ impl InMemoryWorkerConnectionRegistry {
             if slot.connection_state != WorkerRuntimeConnectionState::Online {
                 return Err(err_for_state(worker_id, slot.connection_state));
             }
-            let Some(conn) = slot.active_conn.as_ref() else {
-                return Err(WorkerDispatchError::WorkerOffline {
-                    worker_id: worker_id.to_owned(),
-                });
-            };
+            if component_id.as_str() == stravia_worker_contract::COMPONENT_ID_ENGINE_LLAMA {
+                slot.require_text_retrieval(TaskErrorCode::CapabilityDisabled)?;
+            }
             if slot.active_component_jobs.contains_key(&job_id) {
                 return Err(WorkerDispatchError::InvalidInput(format!(
                     "duplicate active component job_id {job_id}"
                 )));
             }
+            slot.enqueue(encoded, false)?;
             slot.active_component_jobs.insert(
                 job_id.clone(),
                 ActiveComponentJobEntry {
+                    component_id: component_id.clone(),
                     progress_tx,
                     finished_tx,
                 },
             );
-            (conn.outbound_tx.clone(), conn.close_signal_tx.clone())
-        };
-
-        match outbound_tx.try_send(OutboundCommand::Frame(encoded)) {
-            Ok(()) => Ok(WorkerComponentJobHandle {
-                job_id,
-                worker_id: worker_id.to_owned(),
-                component_id,
-                progress: progress_rx,
-                finished: finished_rx,
-            }),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.state
-                    .write()
-                    .workers
-                    .get_mut(worker_id)
-                    .and_then(|s| s.active_component_jobs.remove(&job_id));
-                let _ = close_signal_tx.send(Some((
-                    1008,
-                    "outbound control queue overflow (slow consumer)".to_owned(),
-                )));
-                Err(WorkerDispatchError::SlowConsumerDisconnected {
-                    worker_id: worker_id.to_owned(),
-                })
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.state
-                    .write()
-                    .workers
-                    .get_mut(worker_id)
-                    .and_then(|s| s.active_component_jobs.remove(&job_id));
-                Err(WorkerDispatchError::Disconnected {
-                    worker_id: worker_id.to_owned(),
-                })
-            }
         }
+        Ok(WorkerComponentJobHandle {
+            job_id,
+            worker_id: worker_id.to_owned(),
+            component_id,
+            progress: progress_rx,
+            finished: finished_rx,
+        })
     }
 }
 
@@ -3757,9 +4013,30 @@ fn map_download_stage(stage: ModelDownloadStage) -> Option<WorkerDownloadJobStag
     }
 }
 
+fn encode_dispatch(msg: &PlatformToWorkerMessage) -> Result<String, WorkerDispatchError> {
+    encode_platform_message(msg).map_err(|err| match err {
+        stravia_worker_contract::ControlFrameError::FrameTooLarge {
+            actual_bytes,
+            max_bytes,
+        } => WorkerDispatchError::FrameTooLarge {
+            actual_bytes,
+            max_bytes,
+        },
+        other => WorkerDispatchError::Internal(other.to_string()),
+    })
+}
+
+pub(crate) fn text_negotiated(protocol: &NegotiatedProtocol) -> bool {
+    protocol
+        .enabled_features
+        .iter()
+        .any(|feature| feature == stravia_worker_contract::FEATURE_TEXT_RETRIEVAL)
+}
+
 fn reconcile_downloads(
     reported: &[ActiveDownloadJobSnapshot],
     db_jobs: &[WorkerModelDownloadJobRecord],
+    text_enabled: bool,
     reconcile: &mut ReconcileDirectives,
     post_hello_messages: &mut Vec<PlatformToWorkerMessage>,
 ) {
@@ -3788,7 +4065,10 @@ fn reconcile_downloads(
                         reconcile.cancel_download_job_ids.push(item.job_id.clone());
                     }
                 }
-                WorkerDownloadJobStatus::Queued | WorkerDownloadJobStatus::Running => {
+                WorkerDownloadJobStatus::Queued | WorkerDownloadJobStatus::Running
+                    if db_job.engine_id != stravia_worker_contract::ENGINE_ID_LLAMA_CPP
+                        || text_enabled =>
+                {
                     if is_unacked_terminal {
                         reconcile
                             .resend_completed_download_job_ids
@@ -3797,7 +4077,9 @@ fn reconcile_downloads(
                         reconcile.resume_download_job_ids.push(item.job_id.clone());
                     }
                 }
-                WorkerDownloadJobStatus::Paused => {
+                WorkerDownloadJobStatus::Paused
+                | WorkerDownloadJobStatus::Queued
+                | WorkerDownloadJobStatus::Running => {
                     if is_unacked_terminal {
                         reconcile
                             .resend_completed_download_job_ids

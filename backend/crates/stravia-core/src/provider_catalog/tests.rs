@@ -137,6 +137,118 @@ fn demo_providers_body() -> String {
     .to_string()
 }
 
+#[test]
+fn catalog_toggle_keeps_off_only_for_verified_effort_models() -> anyhow::Result<()> {
+    use crate::provider_models::ProviderModelMetadata;
+    use crate::thinking::{generate_thinking_level_map, resolve_runtime_thinking_level};
+    use stravia_runtime_contract::thinking::ThinkingLevel;
+
+    for (provider, model) in [
+        ("deepseek", "deepseek-flash"),
+        ("deepseek", "deepseek-v4-flash"),
+        ("deepseek", "deepseek-v4-flash-vision-exp"),
+        ("deepseek", "deepseek-v4-pro"),
+        ("ollama-cloud", "minimax-m3"),
+        ("amazon-bedrock", "amazon.nova-2-lite-v1:0"),
+        ("amazon-bedrock", "us.amazon.nova-2-lite-v1:0"),
+        ("amazon-bedrock", "eu.amazon.nova-2-lite-v1:0"),
+        ("amazon-bedrock", "global.amazon.nova-2-lite-v1:0"),
+        ("amazon-bedrock", "jp.amazon.nova-2-lite-v1:0"),
+    ] {
+        let mut row = json!({"id":model, "name":model,"reasoning":true,
+            "reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high"]}]});
+        let scope =
+            parse::parse_scope(&serde_json::to_vec(&json!({(model):row}))?, "rev", provider)?;
+        let parsed = parse::parse_catalog_model(provider, "openai-compatible", &row)?;
+        assert_eq!(
+            parsed.reasoning_efforts,
+            Some(vec!["none".into(), "low".into(), "high".into()])
+        );
+        let metadata = ProviderModelMetadata::from_value(model, scope.models[0].metadata.clone())?;
+        let map = generate_thinking_level_map(&metadata);
+        let (_, control) =
+            resolve_runtime_thinking_level(&map, ThinkingLevel::Off, &metadata, None).unwrap();
+        assert!(control.is_off(), "{model}");
+        for explicit in [json!([]), json!(["low", "high"])] {
+            row["reasoning_efforts"] = explicit.clone();
+            let parsed = parse::parse_catalog_model(provider, "openai-compatible", &row)?;
+            assert_eq!(json!(parsed.reasoning_efforts), explicit);
+        }
+    }
+    for model in [
+        "glm-5.3",
+        "glm-5.3-flash",
+        "MiniMax-M3.1-Flash",
+        "claude-opus-5-5",
+        "unverified",
+    ] {
+        let row = json!({"id":model, "reasoning_options":[{"type":"toggle"},{"type":"effort","values":["high"]}]});
+        assert_eq!(
+            scoped_reasoning_efforts(Some("deepseek"), row.as_object().unwrap())?,
+            Some(vec!["high".into()])
+        );
+    }
+    for (options, expected) in [
+        (json!([{"type":"effort","values":["low"]}]), json!(["low"])),
+        (json!([{"type":"toggle"}]), Value::Null),
+        (
+            json!([{"type":"toggle"},{"type":"effort","values":[]}]),
+            json!([]),
+        ),
+        (
+            json!([{"type":"effort","values":["off","high"]},{"type":"toggle"}]),
+            json!(["off", "high"]),
+        ),
+    ] {
+        let row = json!({"id":"deepseek-v4-pro","reasoning_options":options});
+        assert_eq!(
+            json!(scoped_reasoning_efforts(
+                Some("deepseek"),
+                row.as_object().unwrap()
+            )?),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_toggle_requires_an_exact_provider_and_model_pair() -> anyhow::Result<()> {
+    for (provider, model) in [
+        ("auriko", "deepseek-v4-pro"),
+        ("auriko", "deepseek-v4-flash"),
+        ("tokenharbor", "deepseek-v4-pro"),
+        ("custom", "deepseek-v4-pro"),
+        ("custom", "minimax-m3"),
+        ("custom", "amazon.nova-2-lite-v1:0"),
+        ("", "deepseek-v4-pro"),
+        ("", "minimax-m3"),
+        ("", "amazon.nova-2-lite-v1:0"),
+        ("DeepSeek", "deepseek-v4-pro"),
+        ("deepseek.default", "deepseek-v4-pro"),
+        ("deepseek", "minimax-m3"),
+        ("ollama-cloud", "deepseek-v4-pro"),
+        ("deepinfra", "deepseek-ai/DeepSeek-V4-Pro"),
+        ("deepseek", "DeepSeek-V4-Pro"),
+    ] {
+        let row = json!({"id":model, "name":model, "provider_id":"deepseek", "reasoning":true,
+            "reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","max"]}]});
+        let scope =
+            parse::parse_scope(&serde_json::to_vec(&json!({(model):row}))?, "rev", provider)?;
+        assert_eq!(
+            scope.models[0].metadata["reasoning_efforts"],
+            json!(["low", "high", "max"]),
+            "{provider}/{model}"
+        );
+        let parsed = parse::parse_catalog_model(provider, "openai-compatible", &row)?;
+        assert_eq!(
+            json!(parsed.reasoning_efforts),
+            json!(["low", "high", "max"])
+        );
+    }
+    Ok(())
+}
+
 fn demo_scope_body() -> Vec<u8> {
     br#"{
       "chat": {

@@ -66,15 +66,19 @@ pub enum RoutePurpose {
     WebSearch,
     AudioSpeech,
     AudioTranscription,
+    Embedding,
+    Rerank,
 }
 
 impl RoutePurpose {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Inference,
         Self::ImageGeneration,
         Self::WebSearch,
         Self::AudioSpeech,
         Self::AudioTranscription,
+        Self::Embedding,
+        Self::Rerank,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -84,6 +88,8 @@ impl RoutePurpose {
             Self::WebSearch => "web_search",
             Self::AudioSpeech => "audio_speech",
             Self::AudioTranscription => "audio_transcription",
+            Self::Embedding => "embedding",
+            Self::Rerank => "rerank",
         }
     }
 
@@ -94,6 +100,8 @@ impl RoutePurpose {
             "web_search" => Some(Self::WebSearch),
             "audio_speech" => Some(Self::AudioSpeech),
             "audio_transcription" => Some(Self::AudioTranscription),
+            "embedding" => Some(Self::Embedding),
+            "rerank" => Some(Self::Rerank),
             _ => None,
         }
     }
@@ -102,7 +110,12 @@ impl RoutePurpose {
         matches!(self, Self::AudioSpeech | Self::AudioTranscription)
     }
 
+    /// 两种文本检索用途仅能绑定节点引擎，不进入对话模型目录。
+    pub const fn is_text_retrieval(self) -> bool {
+        matches!(self, Self::Embedding | Self::Rerank)
+    }
+
     pub const fn supports_worker_engine_phase1(self) -> bool {
-        self.is_audio()
+        self.is_audio() || self.is_text_retrieval()
     }
 }

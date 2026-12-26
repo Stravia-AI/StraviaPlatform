@@ -147,7 +147,16 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
             },
         )
         .await?;
-    let second = synthetic_oauth_provider(&gateway, vendor, false).await?;
+    let second = synthetic_oauth_connection(
+        &gateway,
+        vendor,
+        "Codex copy",
+        false,
+        Some(&first_provider.id),
+    )
+    .await?;
+    let before_copy = prepare(&second.id).await?.provider().clone();
+    gateway.admin().publish_provider_bindings().await?;
     let second_execution = prepare(&second.id).await?;
     let repeat_execution = prepare(&first_provider.id).await?;
     let key = "client_installation_id";
@@ -156,6 +165,10 @@ async fn provider_device_identity_is_stable_and_isolated() -> anyhow::Result<()>
     assert!(uuid::Uuid::parse_str(raw).is_ok());
     assert_ne!(raw, gateway.client_installation_id.as_ref());
     assert_ne!(id, &second_execution.provider().operation_metadata[key]);
+    assert_eq!(
+        before_copy.operation_metadata[key],
+        second_execution.provider().operation_metadata[key]
+    );
     assert_eq!(id, &repeat_execution.provider().operation_metadata[key]);
 
     let saved =
@@ -1157,7 +1170,33 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
     let reauth_access = jwt_with_payload(json!({
         "https://api.openai.com/auth": { "chatgpt_account_id": "acct_direct_2" }
     }));
-    let server = local_tls_server(2, move |request| {
+    let reauth_access_for_server = reauth_access.clone();
+    let server = local_tls_server(4, move |request| {
+        if request.path == "/backend-api/wham/usage" {
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some(format!("Bearer {reauth_access_for_server}").as_str())
+            );
+            return LocalResponse::json(json!({
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 10.0,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1800000000
+                    }
+                }
+            }));
+        }
+        if request.path == "/backend-api/wham/rate-limit-reset-credits" {
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some(format!("Bearer {reauth_access_for_server}").as_str())
+            );
+            return LocalResponse::json(json!({
+                "available_count": 0,
+                "credits": []
+            }));
+        }
         assert_eq!(request.path, "/oauth/token");
         let form: BTreeMap<String, String> = url::form_urlencoded::parse(&request.body)
             .into_owned()
@@ -1265,6 +1304,18 @@ async fn codex_refresh_token_login_creates_and_binds_provider() -> anyhow::Resul
     assert_eq!(updated_meta["account_id"], "acct_direct_2");
 
     gateway.shutdown().await;
-    server.task.await??;
+    let observed = server.task.await??;
+    assert_eq!(
+        observed
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "/oauth/token",
+            "/oauth/token",
+            "/backend-api/wham/usage",
+            "/backend-api/wham/rate-limit-reset-credits",
+        ]
+    );
     Ok(())
 }

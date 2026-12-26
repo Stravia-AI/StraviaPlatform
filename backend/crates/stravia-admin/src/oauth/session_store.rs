@@ -359,14 +359,59 @@ impl AdminService {
         Ok(())
     }
 
+    /// 保留会话直到事务提交。独占原 publication 的守卫在 future 被取消时自动释放，
+    /// 不用通过异步 Drop 重新插入（否则可能复活已被用户主动取消的会话）。
+    pub(super) async fn claim_new_connection_session(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<(
+        AuthSession,
+        tokio::sync::OwnedMutexGuard<Option<stravia_core::plugin::VendorPublicationFence>>,
+    )> {
+        let sessions = self.gw.auth_sessions.read().await;
+        let session = sessions.get(id).context("auth session not found")?;
+        anyhow::ensure!(
+            session.provider_id.is_none(),
+            "reauthorization session cannot create a new provider"
+        );
+        anyhow::ensure!(
+            session
+                .status
+                .eq_ignore_ascii_case(AuthSessionStatus::Ready.as_str()),
+            "auth session is not ready"
+        );
+        let runtime = session
+            .vendor_runtime
+            .as_ref()
+            .context("authentication session runtime is unavailable")?;
+        let guard = runtime
+            .publication
+            .clone()
+            .try_lock_owned()
+            .context("auth session is in use")?;
+        anyhow::ensure!(
+            guard.is_some(),
+            "authentication session publication is unavailable"
+        );
+        Ok((session.clone(), guard))
+    }
+
     pub(crate) async fn take_ready_auth_session_record(
         &self,
         id: &str,
     ) -> anyhow::Result<AuthSession> {
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions
-            .remove(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {id}"))?;
+        if let Some(runtime) = sessions.get(id).and_then(|s| s.vendor_runtime.as_ref()) {
+            let guard = runtime
+                .publication
+                .try_lock()
+                .context("auth session is in use")?;
+            anyhow::ensure!(
+                guard.is_some(),
+                "authentication session publication is unavailable"
+            );
+        }
+        let session = sessions.remove(id).context("auth session not found")?;
         if !session
             .status
             .eq_ignore_ascii_case(AuthSessionStatus::Ready.as_str())

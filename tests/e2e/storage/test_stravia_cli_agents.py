@@ -51,7 +51,7 @@ def test_agent_shortcut_follows_project_access_and_wait(cli, usage_env, stravia_
         assert not env["attempts"]
         answer = success(cli(*shortcut, "first request", "--wait"))
         assert answer["name"] == "agent_accounting" and answer["structured_content"]["output"] == "ok"
-        admin(env, "PUT", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
+        admin(env, "PATCH", f"projects/{project}", {"allow_all_models": False, "model_ids": []})
         assert "agent accounting" not in success(cli("commands"))["commands"]
         rejected(cli(*shortcut, "revoked"), 4)
         rejected(cli("tools", "call", "agent_accounting", "--args", '{"prompt":"revoked","artifacts":[]}'), 4)
@@ -195,7 +195,7 @@ def test_scope_selects_commands_and_same_named_tools_without_fallback(cli, usage
         for command in (("commands",), ("tools", "list"), ("tools", "describe", name), (*call, '{"text":"abc"}')):
             rejected(cli(*command, *scope), 4)
         assert success(cli(*call, '{"text":"ok"}'))["structured_content"] == {"characters": 2}
-        for command in (("runtime",), ("project", "get"), ("status",), ("project", "list")):
+        for command in (("system", "status"), ("project", "get"), ("status",), ("project", "list")):
             rejected(cli(*command, *scope), 2)
         for invalid in (("--scope=",), (*scope, *scope), ("--scope", "  "), ("--scope", "a\nb")):
             rejected(cli("tools", "list", *invalid), 2)

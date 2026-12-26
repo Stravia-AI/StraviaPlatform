@@ -136,11 +136,7 @@ pub fn normalize_request_tool_results(req: &mut AiRequest) {
             normalized_messages.push(AiItem {
                 role: Role::Assistant,
                 content: MessageContent::Text(String::new().into()),
-                tool_calls: Some(vec![ToolCall {
-                    id: final_id.clone(),
-                    name: synth_name,
-                    arguments: "{}".to_string(),
-                }]),
+                tool_calls: Some(vec![ToolCall::json(final_id.clone(), synth_name, "{}")]),
                 tool_call_id: None,
                 meta: None,
             });

@@ -1,3 +1,4 @@
+import { routePage } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import { prepareApp } from './prepare-app'
 
@@ -56,12 +57,14 @@ test('model allowance pauses preserve partial availability and support per-model
     const url = new URL(request.url())
     const path = url.pathname.replace('/api/v1', '')
     if (path === '/providers') {
-      await route.fulfill({ json: { data: ['partial', 'guarded'].map(provider) } })
+      await route.fulfill({ json: { data: routePage(['partial', 'guarded'].map(provider)) } })
     } else if (path === '/models') {
-      await route.fulfill({ json: { data: [] } })
+      await route.fulfill({ json: { data: { items: [], total: 0 } } })
     } else if (/^\/providers\/[^/]+\/models$/.test(path)) {
       const id = path.split('/')[2]
-      await route.fulfill({ json: { data: { models: upstreamModels(id), allowance_suspensions: activePauses(id) } } })
+      await route.fulfill({
+        json: { data: { ...routePage(upstreamModels(id)), allowance_suspensions: activePauses(id) } },
+      })
     } else if (path.endsWith('/models/sync-state')) {
       await route.fulfill({
         json: {
@@ -74,13 +77,21 @@ test('model allowance pauses preserve partial availability and support per-model
           },
         },
       })
-    } else if (path.endsWith('/model-allowance-suspension') && request.method() === 'DELETE') {
+    } else if (
+      (path.endsWith('/model-allowance-suspension') &&
+        request.method() === 'DELETE' &&
+        url.searchParams.has('model_id')) ||
+      (path.endsWith('/models/actions/unpause-all') && request.method() === 'POST')
+    ) {
       const id = path.split('/')[2]
       const modelId = url.searchParams.get('model_id')
       writes.push({ provider: id, model: modelId, query: url.search })
       if (failNextWrite) {
         failNextWrite = false
-        await route.fulfill({ status: 503, json: { error: 'Fixture resume failure' } })
+        await route.fulfill({
+          status: 400,
+          json: { code: 'HTTP_400', message: 'Fixture resume failure', commit_state: 'none', retryable: false },
+        })
         return
       }
       if (modelId !== null) {
@@ -116,7 +127,8 @@ test('model allowance pauses preserve partial availability and support per-model
   ).toBeVisible()
   await expect(pausedRow).toContainText('Paused until')
   await pausedRow.getByRole('button', { name: 'Resume model', exact: true }).click()
-  await expect(page.getByText('Request failed: Fixture resume failure', { exact: true })).toBeVisible()
+  await expect(page.locator('[data-sonner-toast]').getByText('Request failed', { exact: true })).toBeVisible()
+  await expect(page.getByText('Fixture resume failure')).toHaveCount(0)
   await expect(pausedRow.getByRole('button', { name: 'Resume model', exact: true })).toBeEnabled()
   await pausedRow.getByRole('button', { name: 'Resume model', exact: true }).click()
   await expect(pausedRow.getByRole('button', { name: 'Resume model', exact: true })).toBeDisabled()

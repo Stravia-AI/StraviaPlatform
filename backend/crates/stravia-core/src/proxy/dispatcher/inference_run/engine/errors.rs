@@ -1,11 +1,36 @@
 use super::*;
 
+pub(super) fn composition_error_response(
+    error: crate::tool_composition::CompositionError,
+    ingress: ProtocolId,
+) -> Response {
+    use crate::tool_composition::CompositionError;
+    match error {
+        CompositionError::Admission(error) => error.response(ingress.protocol.into()),
+        CompositionError::Cancelled => coded_error_response(
+            StatusCode::from_u16(499).expect("valid cancellation status"),
+            "cancelled",
+            "Request cancelled",
+        ),
+        CompositionError::Invalid(message) => {
+            coded_error_response(StatusCode::BAD_REQUEST, "invalid_child_receipts", message)
+        }
+        CompositionError::Marker(error) => coded_error_response_with_diagnostic(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "history_marker_unavailable",
+            "History marker unavailable",
+            &error.to_string(),
+        ),
+    }
+}
+
 pub(super) fn render_completion_failure(
     failure: CompletionFailure,
     ingress: ProtocolId,
     is_stream: bool,
 ) -> Response {
     match failure {
+        CompletionFailure::Composition(error) => composition_error_response(error, ingress),
         CompletionFailure::Control(control) => render_hook_control(*control, ingress, is_stream),
         CompletionFailure::Hook(message) | CompletionFailure::AfterCommit(message) => {
             hook_failure_response(message)
@@ -151,7 +176,11 @@ pub(super) fn compaction_stream_error_outcome(
     let upstream = raw
         .pointer("/response/error")
         .or_else(|| raw.get("error"))?;
+    if stravia_runtime_contract::redaction::is_canonical_redaction_error_object(upstream) {
+        return None;
+    }
     let mut body = serde_json::json!({ "error": upstream });
+    stravia_runtime_contract::redaction::strip_platform_redaction_marker_value(&mut body);
     crate::interaction_observation::redact_value(&mut body);
     let mut failure = stravia_runtime_contract::model_turn::ModelTurnError::new(
         "upstream_stream_error",
@@ -203,8 +232,24 @@ pub(super) fn model_turn_error_status(
             StatusCode::FORBIDDEN
         }
         "STRAVIA_AUTH_ERROR" => StatusCode::UNAUTHORIZED,
-        _ => StatusCode::BAD_GATEWAY,
+        code => stravia_runtime_contract::redaction::redaction_error_classification(code)
+            .and_then(|(_, status)| StatusCode::from_u16(status).ok())
+            .unwrap_or(StatusCode::BAD_GATEWAY),
     }
+}
+
+pub(super) fn model_turn_public_message(
+    error: &stravia_runtime_contract::model_turn::ModelTurnError,
+    status: StatusCode,
+) -> &str {
+    if error.code == "attachment_ingest_failed" && status.is_server_error() {
+        return crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE;
+    }
+    if error.code == "STRAVIA_FORBIDDEN" && error.message == "access to this model is not permitted"
+    {
+        return "api key not allowed for this model";
+    }
+    &error.message
 }
 
 pub(super) fn model_turn_error_response(
@@ -232,12 +277,29 @@ pub(super) fn model_turn_error_response(
             .insert(crate::model_turn::UpstreamErrorResponse);
         return response;
     }
+    if stravia_runtime_contract::redaction::canonical_redaction_error_code(&error.code).is_some() {
+        let mut response = (
+            status,
+            axum::Json(serde_json::json!({
+                "error": {
+                    "code": error.code,
+                    "message": error.message,
+                    "retryable": false,
+                }
+            })),
+        )
+            .into_response();
+        response.extensions_mut().insert(
+            crate::interaction_observation::FailureDiagnostic::platform(
+                error.code,
+                error.message,
+                status.as_u16(),
+            ),
+        );
+        return response;
+    }
     if error.code == "attachment_ingest_failed" {
-        let public_message = if status.is_server_error() {
-            crate::agent::artifact::ARTIFACT_STORAGE_FAILURE_MESSAGE
-        } else {
-            &error.message
-        };
+        let public_message = model_turn_public_message(&error, status);
         return coded_error_response_with_diagnostic(
             status,
             &error.code,
@@ -256,12 +318,7 @@ pub(super) fn model_turn_error_response(
         return response;
     }
     if error.code.starts_with("STRAVIA_") {
-        let message = match error.code.as_str() {
-            "STRAVIA_FORBIDDEN" if error.message == "access to this model is not permitted" => {
-                "api key not allowed for this model".to_owned()
-            }
-            _ => error.message,
-        };
+        let message = model_turn_public_message(&error, status).to_owned();
         let code = error.code;
         let mut response = (
             status,
@@ -290,9 +347,23 @@ pub(super) fn model_turn_error_response(
 }
 
 pub(super) fn model_turn_execute_failure(
+    ctx: &RequestContext,
     error: stravia_runtime_contract::model_turn::ModelTurnError,
-) -> RoundOutcome {
-    model_turn_error_outcome(error)
+) -> Response {
+    if let Some(rejection) = ctx
+        .extensions
+        .get::<Arc<InferenceAdmission>>()
+        .and_then(|admission| admission.rejection())
+    {
+        if let Some(observer) = ctx
+            .extensions
+            .get::<crate::interaction_observation::RunObserver>()
+        {
+            observer.mark_rejected_before_target();
+        }
+        return rejection.response(ctx.ingress_protocol.protocol.into());
+    }
+    model_turn_error_response(error)
 }
 
 #[cfg(test)]
@@ -325,5 +396,71 @@ mod tests {
             .await
             .expect("attachment error body");
         assert!(!String::from_utf8_lossy(&body).contains(secret));
+    }
+
+    #[tokio::test]
+    async fn redaction_errors_map_to_non_retryable_platform_statuses_never_502() {
+        use stravia_runtime_contract::redaction::{RedactionError, outbound_restore_error};
+
+        let cases = [
+            (
+                stravia_runtime_contract::model_turn::ModelTurnError::from(
+                    RedactionError::InvalidText,
+                ),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "redaction_invalid_text",
+            ),
+            (
+                stravia_runtime_contract::model_turn::ModelTurnError::from(
+                    RedactionError::AmbiguousToolResult,
+                ),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "redaction_ambiguous_tool_result",
+            ),
+            (
+                outbound_restore_error(RedactionError::InvalidText),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "reversible_redaction_failed",
+            ),
+            (
+                stravia_runtime_contract::model_turn::ModelTurnError::from(
+                    RedactionError::Detection,
+                ),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "redaction_engine_failed",
+            ),
+            (
+                stravia_runtime_contract::model_turn::ModelTurnError::from(RedactionError::Storage),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "redaction_storage_unavailable",
+            ),
+        ];
+
+        for (error, expected_status, expected_code) in cases {
+            assert_eq!(error.code, expected_code);
+            let response = model_turn_error_response(error);
+            assert_eq!(response.status(), expected_status);
+            assert_ne!(response.status(), StatusCode::BAD_GATEWAY);
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::model_turn::UpstreamErrorResponse>()
+                    .is_none(),
+                "{expected_code} must not be classified as upstream error"
+            );
+            let diagnostic = response
+                .extensions()
+                .get::<crate::interaction_observation::FailureDiagnostic>()
+                .expect("platform diagnostic");
+            assert_eq!(diagnostic.source.as_deref(), Some("platform"));
+            assert_eq!(diagnostic.code.as_deref(), Some(expected_code));
+            assert_eq!(diagnostic.status_code, Some(expected_status.as_u16()));
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("redaction error body");
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["error"]["code"], expected_code);
+            assert_eq!(json["error"]["retryable"], false);
+        }
     }
 }

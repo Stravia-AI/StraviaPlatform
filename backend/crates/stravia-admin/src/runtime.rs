@@ -24,6 +24,7 @@ const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct AdminRuntimeState {
+    pub(crate) copies: Arc<parking_lot::Mutex<crate::provider_connection::CopyLedger>>,
     pub(crate) connect_prompts: crate::connect_prompts::PromptStore,
     pub(crate) provider_allowance_state: ProviderAllowanceState,
     pub(crate) allowance_samples: AllowanceSampleStore,
@@ -88,13 +89,9 @@ impl AdminRuntime {
                 ),
             }
         };
-        let update_service = Arc::new(UpdateService::updater(
-            Arc::clone(&gw.storage),
-            gw.config.product_update_download_supported,
-            gw.config.update_source_url.clone(),
-            gw.config.system_proxy_source,
-        )?);
+        let update_service = Arc::new(UpdateService::updater(Arc::clone(&gw.storage), &gw.config)?);
         Ok(AdminRuntimeState {
+            copies: Default::default(),
             connect_prompts: Default::default(),
             provider_allowance_state: ProviderAllowanceState::new(gw.runtime_cache.clone()),
             allowance_samples,
@@ -128,13 +125,9 @@ impl AdminRuntime {
                 ),
             }
         };
-        let update_service = Arc::new(UpdateService::updater(
-            Arc::clone(ctx.storage),
-            ctx.config.product_update_download_supported,
-            ctx.config.update_source_url.clone(),
-            ctx.config.system_proxy_source,
-        )?);
+        let update_service = Arc::new(UpdateService::updater(Arc::clone(ctx.storage), ctx.config)?);
         Ok(AdminRuntimeState {
+            copies: Default::default(),
             connect_prompts: Default::default(),
             provider_allowance_state: ProviderAllowanceState::new(ctx.runtime_cache.clone()),
             allowance_samples,
@@ -257,7 +250,7 @@ impl AdminRuntimeSeam for AdminRuntime {
         maintenance_started_at: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         let state = self.state_for(gw);
-        {
+        if gw.config.product_updates_enabled {
             let update_service = Arc::clone(&state.update_service);
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
@@ -423,6 +416,14 @@ impl AdminRuntimeSeam for AdminRuntime {
         let _ = AdminService::new(gw.clone())
             .cancel_vendor_sessions(vendor_id)
             .await;
+    }
+
+    async fn project_public_catalog(
+        &self,
+        gw: &Gateway,
+        routes: &mut [RouteConfig],
+    ) -> anyhow::Result<stravia_core::admin_seam::RouteModelSpecs> {
+        RouteModule::new(gw).project_public_catalog(routes).await
     }
 
     async fn client_routes(

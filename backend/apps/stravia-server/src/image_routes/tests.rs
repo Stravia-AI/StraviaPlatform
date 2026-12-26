@@ -36,13 +36,7 @@ async fn setup_fixture() -> ImageRouteFixture {
     setup_fixture_at("http://127.0.0.1:9/v1").await
 }
 
-async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
-    let data_dir = tempfile::tempdir().expect("temp data dir");
-    let config = GatewayConfig {
-        data_dir: data_dir.path().to_path_buf(),
-        ..Default::default()
-    };
-    let gateway = Gateway::new(config).await.expect("gateway init");
+pub(crate) async fn seed_catalog_routes(gateway: &Gateway, base_url: &str) -> String {
     let provider = gateway
         .admin()
         .create_provider(CreateProvider {
@@ -143,6 +137,17 @@ async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
             .expect("create route");
     }
 
+    provider.id
+}
+
+async fn setup_fixture_at(base_url: &str) -> ImageRouteFixture {
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let config = GatewayConfig {
+        data_dir: data_dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let gateway = Gateway::new(config).await.expect("gateway init");
+    seed_catalog_routes(&gateway, base_url).await;
     let api_key = gateway
         .admin()
         .create_api_key(CreateApiKey {
@@ -255,7 +260,7 @@ async fn openai_images_generations_validates_auth_params_and_route_purpose() {
             .contains("expected 'image_generation'")
     );
 
-    // 4. GET /v1/models exposes img-route with stravia:purpose
+    // 4. Direct image discovery does not require the project tool switch.
     let response = fixture
         .app
         .clone()
@@ -274,7 +279,7 @@ async fn openai_images_generations_validates_auth_params_and_route_purpose() {
         .iter()
         .find(|entry| entry["id"] == "img-route")
         .expect("img-route should be listed in /v1/models");
-    assert_eq!(img_entry["stravia:purpose"], "image_generation");
+    assert_eq!(img_entry["stravia"]["purpose"], "image_generation");
 }
 
 #[tokio::test]
@@ -592,5 +597,7 @@ async fn image_reference_count_routes_only_to_compatible_targets() {
             );
         }
     }
+    let quota = fixture.gateway.instance_window_status().await.unwrap();
+    assert_eq!(quota.total, 5);
     upstream.abort();
 }

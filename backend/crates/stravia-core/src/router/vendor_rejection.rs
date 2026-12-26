@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 use crate::runtime_cache::RuntimeCache;
 use stravia_runtime_contract::Principal;
-use stravia_runtime_contract::protocol::ir::{self, AiRequest};
+use stravia_runtime_contract::protocol::ir::{self, CanonicalPrefixView};
 
 /// 单个 `(principal, route_id)` 下记录的精确请求指纹上限。
 const MAX_ENTRIES_PER_BUCKET: usize = 64;
@@ -46,7 +46,7 @@ pub(crate) enum RejectionScope {
 struct RequestFingerprintInput<'a> {
     controls: [u8; 32],
     continuation: Option<&'a stravia_runtime_contract::protocol::ir::Continuation>,
-    item_hashes: Vec<[u8; 32]>,
+    item_hashes: &'a [[u8; 32]],
 }
 
 impl VendorRejectionCache {
@@ -74,7 +74,7 @@ impl VendorRejectionCache {
         &self,
         principal: &Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
     ) -> Option<RejectionScope> {
         let key = self.bucket_key(principal, route_id);
         let entries = self
@@ -82,7 +82,7 @@ impl VendorRejectionCache {
             .get::<VecDeque<VendorRejectionEntry>>(CACHE_DOMAIN, &key)
             .await?;
         let now_ms = unix_now_ms();
-        let fingerprint = request_fingerprint(request);
+        let fingerprint = request_fingerprint(prefix);
         entries
             .iter()
             .find(|entry| entry.fingerprint == fingerprint && entry.expires_at_ms > now_ms)
@@ -94,7 +94,7 @@ impl VendorRejectionCache {
         &self,
         principal: &Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         vendor: &str,
     ) {
         let Some(vendor) = normalize_vendor(Some(vendor)) else {
@@ -103,7 +103,7 @@ impl VendorRejectionCache {
         self.record(
             principal,
             route_id,
-            request,
+            prefix,
             RejectionScope::Vendors(HashSet::from([vendor])),
         )
         .await;
@@ -114,14 +114,14 @@ impl VendorRejectionCache {
         &self,
         principal: &Principal,
         route_id: &str,
-        request: &AiRequest,
+        prefix: &CanonicalPrefixView,
         mut scope: RejectionScope,
     ) {
         if self.max_entries == 0 || self.ttl.is_zero() {
             return;
         }
         let key = self.bucket_key(principal, route_id);
-        let fingerprint = request_fingerprint(request);
+        let fingerprint = request_fingerprint(prefix);
         let ttl_ms = self.ttl.as_millis().min(u64::MAX as u128) as u64;
         let publication = async {
             let _guard = self.mutation.lock().await;
@@ -203,11 +203,11 @@ pub(crate) fn normalize_vendor(vendor: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn request_fingerprint(request: &AiRequest) -> [u8; 32] {
+fn request_fingerprint(prefix: &CanonicalPrefixView) -> [u8; 32] {
     let input = RequestFingerprintInput {
-        controls: ir::canonical::history_request_controls_hash(request),
-        continuation: request.parameters.continuation.as_ref(),
-        item_hashes: ir::canonical::item_hashes(&request.items),
+        controls: prefix.history_controls_hash(),
+        continuation: prefix.request().parameters.continuation.as_ref(),
+        item_hashes: prefix.item_hashes(),
     };
     let bytes = serde_json::to_vec(&input).expect("request fingerprint input must serialize");
     ir::canonical::hash_bytes(&bytes)
@@ -224,7 +224,9 @@ fn unix_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stravia_runtime_contract::protocol::ir::{AiItem, Continuation, MessageContent, Role};
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, Continuation, MessageContent, Role,
+    };
 
     fn text_request(items: &[&str]) -> AiRequest {
         AiRequest::new(
@@ -242,19 +244,24 @@ mod tests {
         )
     }
 
+    fn prefix(request: &AiRequest) -> CanonicalPrefixView {
+        CanonicalPrefixView::from_request(request.clone())
+    }
+
     #[tokio::test]
     async fn exact_request_fingerprint_matches_only_identical_requests() {
         let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
         let owner = Principal::new("owner");
         let other_owner = Principal::new("other");
         let req = text_request(&["hello", "bad payload"]);
+        let req_prefix = prefix(&req);
 
         cache
-            .record_rejection(&owner, "route-1", &req, "antigravity")
+            .record_rejection(&owner, "route-1", &req_prefix, "antigravity")
             .await;
 
         assert_eq!(
-            cache.lookup(&owner, "route-1", &req).await,
+            cache.lookup(&owner, "route-1", &req_prefix).await,
             Some(RejectionScope::Vendors(HashSet::from([
                 "antigravity".to_owned()
             ])))
@@ -265,26 +272,31 @@ mod tests {
                 .lookup(
                     &owner,
                     "route-1",
-                    &text_request(&["hello", "bad payload", "more"])
+                    &prefix(&text_request(&["hello", "bad payload", "more"]))
                 )
                 .await
                 .is_none()
         );
         assert!(
             cache
-                .lookup(&owner, "route-1", &text_request(&["hello"]))
+                .lookup(&owner, "route-1", &prefix(&text_request(&["hello"])))
                 .await
                 .is_none()
         );
-        assert!(cache.lookup(&other_owner, "route-1", &req).await.is_none());
-        assert!(cache.lookup(&owner, "route-2", &req).await.is_none());
+        assert!(
+            cache
+                .lookup(&other_owner, "route-1", &req_prefix)
+                .await
+                .is_none()
+        );
+        assert!(cache.lookup(&owner, "route-2", &req_prefix).await.is_none());
 
         let mut with_continuation = req.clone();
         with_continuation.parameters.continuation =
             Some(Continuation::PreviousResponse("resp_1".into()));
         assert!(
             cache
-                .lookup(&owner, "route-1", &with_continuation)
+                .lookup(&owner, "route-1", &prefix(&with_continuation))
                 .await
                 .is_none()
         );
@@ -293,7 +305,7 @@ mod tests {
         different_temp.generation.temperature = Some(0.3);
         assert!(
             cache
-                .lookup(&owner, "route-1", &different_temp)
+                .lookup(&owner, "route-1", &prefix(&different_temp))
                 .await
                 .is_none()
         );
@@ -303,7 +315,7 @@ mod tests {
     async fn content_filter_takes_precedence_over_vendor_exclusions_in_either_order() {
         let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
         let owner = Principal::new("owner");
-        let request = text_request(&["blocked"]);
+        let request = prefix(&text_request(&["blocked"]));
         cache
             .record_rejection(&owner, "route", &request, "first")
             .await;
@@ -326,7 +338,7 @@ mod tests {
             Duration::from_millis(40),
         );
         let owner = Principal::new("owner");
-        let req = text_request(&["same"]);
+        let req = prefix(&text_request(&["same"]));
 
         cache
             .record_rejection(&owner, "route-1", &req, "antigravity")
@@ -344,5 +356,28 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(cache.lookup(&owner, "route-1", &req).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_miss_keeps_prefix_view_lazy_and_hit_reuses_cached_hashes() {
+        let cache = VendorRejectionCache::new(RuntimeCache::tinyufo(1024 * 1024));
+        let owner = Principal::new("owner");
+        let req = Arc::new(text_request(&["alpha", "beta"]));
+        let view = CanonicalPrefixView::new(Arc::clone(&req));
+
+        // 未命中分桶时不应触发 item_hashes 懒计算。
+        assert!(cache.lookup(&owner, "route-miss", &view).await.is_none());
+        let debug_before = format!("{view:?}");
+        assert!(debug_before.contains("item_index_ready: false"));
+
+        cache
+            .record_rejection(&owner, "route-hit", &view, "codex")
+            .await;
+        let hashes_arc = view.item_hashes_arc();
+        assert_eq!(
+            cache.lookup(&owner, "route-hit", &view).await,
+            Some(RejectionScope::Vendors(HashSet::from(["codex".to_owned()])))
+        );
+        assert!(Arc::ptr_eq(&hashes_arc, &view.item_hashes_arc()));
     }
 }

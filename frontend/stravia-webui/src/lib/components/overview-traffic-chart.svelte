@@ -3,6 +3,7 @@ import { formatCompactCount, formatExactCount, formatMinuteTime, formatMonthDay 
 import * as m from '#lib/paraglide/messages.js'
 import {
   computeMetricAxis,
+  estimateAxisLabelWidthPx,
   tokenTotal,
   sampleSmoothCubicY,
   smoothCubicPath,
@@ -32,6 +33,17 @@ const values = $derived.by(() => {
   return buckets.map((row) => (row ? tokenTotal(row) : 0))
 })
 const axis = $derived(computeMetricAxis(values, { anchorZero: true, targetIntervals: 3 }))
+const axisTicks = $derived(
+  axis.ticks.filter((tick) => Number.isInteger(tick)).map((tick) => ({ tick, label: formatCompactCount(tick, 3) })),
+)
+const yAxisLeftPx = $derived(
+  estimateAxisLabelWidthPx(
+    axisTicks.map((item) => item.label),
+    { minWidthPx: 56, maxWidthPx: 112, gapPx: 16, fontSizePx: 13 },
+  ),
+)
+// `.plot` 字号为 `0.8125rem`（13px @ 16px 根字号），左侧留白换算为 rem 随根字号同比例缩放。
+const yAxisLeftRem = $derived(`${yAxisLeftPx / 16}rem`)
 const last = $derived(values.length - 1)
 const x = (index: number) => (last > 0 ? (width * index) / last : width / 2)
 const y = (value: number) => height * (1 - value / axis.domain[1])
@@ -63,6 +75,7 @@ const runs = $derived.by(() => {
 })
 
 let active = $state<number | null>(null)
+let bottomClipped = $state(false)
 const index = $derived(Math.min(active ?? 0, last))
 const at = $derived(time(index))
 const selectedX = $derived(x(index))
@@ -78,10 +91,11 @@ const reading = $derived(`${tokens ? m.stats_activity_token() : label}: ${format
 
 function point(event: PointerEvent & { currentTarget: HTMLDivElement }) {
   const bounds = event.currentTarget.getBoundingClientRect()
+  bottomClipped = bounds.bottom > window.innerHeight
   active = Math.round(Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) * last)
 }
 
-function keydown(event: KeyboardEvent) {
+function keydown(event: KeyboardEvent & { currentTarget: HTMLDivElement }) {
   switch (event.key) {
     case 'Home':
       active = 0
@@ -103,6 +117,7 @@ function keydown(event: KeyboardEvent) {
     default:
       return
   }
+  bottomClipped = event.currentTarget.getBoundingClientRect().bottom > window.innerHeight
   event.preventDefault()
 }
 </script>
@@ -113,6 +128,7 @@ function keydown(event: KeyboardEvent) {
     class="plot"
     bind:clientWidth={width}
     style:height="{height}px"
+    style:margin-left={yAxisLeftRem}
     role="slider"
     tabindex="0"
     aria-label={label}
@@ -138,13 +154,11 @@ function keydown(event: KeyboardEvent) {
             <stop offset="1" stop-color="currentColor" stop-opacity="0" />
           </linearGradient>
         </defs>
-        {#each axis.ticks as tick (tick)}
-          {#if Number.isInteger(tick)}
-            <line x1="0" x2="100%" y1={y(tick)} y2={y(tick)} />
-            <text x="-10" y={y(tick)} text-anchor="end" dominant-baseline="middle">
-              {formatCompactCount(tick, 3)}
-            </text>
-          {/if}
+        {#each axisTicks as item (item.tick)}
+          <line x1="0" x2="100%" y1={y(item.tick)} y2={y(item.tick)} />
+          <text x="-10" y={y(item.tick)} text-anchor="end" dominant-baseline="middle">
+            {item.label}
+          </text>
         {/each}
         {#each { length: Math.ceil(values.length / tickStep) } as _, tick (time(tick * tickStep))}
           {@const i = tick * tickStep}
@@ -174,7 +188,7 @@ function keydown(event: KeyboardEvent) {
           aria-hidden="true"
           style:left="{selectedX}px"
           style:transform="translateX(-{(selectedX / width) * 100}%)"
-          class:below={selectedY != null && selectedY < height / 2}>
+          class:below={!bottomClipped && selectedY != null && selectedY < height / 2}>
           <span>{timestamp}</span>
           <strong>{reading}</strong>
         </div>

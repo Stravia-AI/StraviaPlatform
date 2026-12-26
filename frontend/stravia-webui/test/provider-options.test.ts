@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 
-import { buildProviderOptions, optionExternalPlugin, providerOptionMatches } from '../src/lib/provider-options'
+import {
+  buildProviderOptions,
+  optionExternalPlugin,
+  providerCopyDraft,
+  providerOptionMatches,
+} from '../src/lib/provider-options'
 import type { ProviderMetadata } from '../src/lib/types'
+import { midConversationField } from './provider-mid-conversation'
 
 function metadata(pluginId: string, overrides: Partial<ProviderMetadata> = {}): ProviderMetadata {
   return {
@@ -21,6 +27,76 @@ function metadata(pluginId: string, overrides: Partial<ProviderMetadata> = {}): 
 }
 
 describe('provider options', () => {
+  test('copies only declared mid-conversation modes to a custom connection', () => {
+    const [custom, branded] = buildProviderOptions([
+      metadata('base', { provider_id: 'custom', config_fields: [midConversationField] }),
+      metadata('base'),
+    ])
+    for (const mode of ['auto', 'native', 'user_reminder', 'invalid']) {
+      const source = {
+        id: 'original',
+        name: 'Original',
+        vendor: 'custom',
+        protocol: 'openai-compatible',
+        proxy_mode: 'none',
+        base_url: 'https://fixture.invalid/v1',
+        is_enabled: true,
+        created_at: '',
+        updated_at: '',
+        vendor_options: { mid_conversation_system: mode },
+      }
+      expect(providerCopyDraft(source, custom, [source], false).fields.values).toEqual(
+        mode === 'invalid' ? {} : source.vendor_options,
+      )
+      expect(providerCopyDraft(source, branded, [source], false).fields.values).toEqual({})
+    }
+  })
+
+  test('a copy suggests a free name and only carries safe settings into the new connection', () => {
+    const [option] = buildProviderOptions([
+      metadata('command-code', {
+        config_fields: [
+          {
+            key: 'device_id',
+            label: { 'en-US': 'Device' },
+            kind: { type: 'string', multiline: false },
+            required: false,
+            secret: false,
+          },
+          {
+            key: 'api_key',
+            label: { 'en-US': 'API key' },
+            kind: { type: 'string', multiline: false },
+            required: true,
+            secret: true,
+          },
+          { key: 'stream', label: { 'en-US': 'Stream' }, kind: { type: 'bool' }, required: true, secret: false },
+        ],
+      }),
+    ])
+    const source = {
+      id: 'source',
+      name: 'Account',
+      protocol: 'openai',
+      proxy_mode: 'none',
+      is_enabled: true,
+      created_at: '',
+      updated_at: '',
+      base_url: 'https://fixture.invalid/v1?key=private',
+      vendor_options: { stream: false, device_id: 'old', api_key: 'old', token: 'old' },
+    }
+    const draft = providerCopyDraft(source, option, [source, { ...source, name: '  account_COPY ' }], false)
+    expect(draft.fields).toEqual({
+      name: 'Account_Copy2',
+      protocol: 'openai',
+      proxyMode: 'none',
+      baseUrl: '',
+      values: { stream: false },
+    })
+    expect(draft.sourceId).toBe(source.id)
+    expect(draft.copyTargets).toBe(false)
+  })
+
   test('search matches the real provider id, directory id, and source plugin', () => {
     const [option, base] = buildProviderOptions([
       metadata('command-code', { plugin: { id: 'command-code', name: 'Community CLI' } }),

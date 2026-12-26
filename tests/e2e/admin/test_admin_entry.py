@@ -122,8 +122,8 @@ def test_nonloopback_http_without_entry_configuration_supports_management(
     with _server(stravia_binary, tmp_path) as (base, token):
         first = initialize_server(base, token, {"backend": "sqlite"})
         assert first.request("GET", "/api/v1/status")[0] == 200
-        assert first.request("PUT", "/api/v1/settings/log_retention_days", {"value": "9"})[0] == 200
-        assert first.request("GET", "/api/v1/settings/log_retention_days")[1]["data"] == "9"
+        assert first.request("PUT", "/api/v1/settings/log_retention_days", {"revision":0,"setting":{"key":"log_retention_days","value":9}})[0] == 200
+        assert first.request("GET", "/api/v1/settings/log_retention_days")[1]["data"]["setting"]["value"] == 9
         second = WebSession(f"http://localhost:{urlsplit(base).port}")
         assert second.request("POST", "/api/v1/auth/login", {
             "username": "admin", "password": "correct horse battery staple",

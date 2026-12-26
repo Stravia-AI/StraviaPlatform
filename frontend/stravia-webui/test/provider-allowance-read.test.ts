@@ -497,8 +497,33 @@ describe('provider allowance reads', () => {
     }
   })
 
+  test('unknown guard write blocks another save while its readback fails', async () => {
+    let reads = 0
+    let writes = 0
+    const h = harness(['a'], {
+      get: () => {
+        if (++reads > 1) return Promise.reject(new Error('offline'))
+        return Promise.resolve(allowance('a'))
+      },
+      replaceGuards: () => {
+        writes++
+        return Promise.reject(Object.assign(new Error('write failed'), { commit_state: 'unknown' }))
+      },
+    })
+    try {
+      await h.ready()
+      await h.controller.setGuard('a', 'quota', false)
+      await h.waitFor(() => Boolean(h.entry('a').refreshError))
+      expect(h.entry('a').canSaveGuards).toBe(false)
+      await h.controller.setGuard('a', 'quota', false)
+      expect(writes).toBe(1)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('guard edits preserve missing keys and a failed save preserves confirmed guards', async () => {
-    const error = new Error('guard write rejected')
+    const error = Object.assign(new Error('guard write rejected'), { status: 400 })
     const h = harness(['a'], { replaceGuards: () => Promise.reject(error) }, 10_000)
     try {
       await h.ready()
@@ -639,7 +664,7 @@ describe('provider allowance reads', () => {
     let saves = 0
     const initialRead = Promise.withResolvers<void>()
     const resumedRead = Promise.withResolvers<void>()
-    const error = new Error('second guard write rejected')
+    const error = Object.assign(new Error('second guard write rejected'), { status: 400 })
     const final = allowance('a', 'fresh exhausted evidence')
     final.missing_guarded_keys = []
     final.allowances[0].remaining = { value: 0, unit: 'requests' }
@@ -697,7 +722,7 @@ describe('provider allowance reads', () => {
     saved.allowances[0].guarded = false
     const h = harness(['a'], {
       get: () => Promise.resolve(++reads === 1 ? allowance('a') : saved),
-      list: () => (++lists === 1 ? Promise.resolve([target('a')]) : Promise.reject(error)),
+      list: () => (++lists !== 2 ? Promise.resolve([target('a')]) : Promise.reject(error)),
     })
     try {
       await h.ready()
@@ -706,6 +731,8 @@ describe('provider allowance reads', () => {
       expect(h.entry('a').guardError).toBeUndefined()
       expect(h.entry('a').refreshError).toBe(error)
       expect(h.entry('a').snapshot?.allowances[0].guarded).toBe(false)
+      expect(h.entry('a').canSaveGuards).toBe(false)
+      await h.controller.refreshProvider('a')
       expect(h.entry('a').canSaveGuards).toBe(true)
     } finally {
       await h.cleanup()

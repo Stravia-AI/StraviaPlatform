@@ -51,10 +51,11 @@ pub use seams::{
     WorkerStreamSource,
 };
 pub use settings::{
-    INSTANCE_ID_KEY, WORKER_DOWNLOAD_SETTINGS_KEY, WORKER_HUB_CREDENTIALS_KEY,
-    WORKER_HUB_CREDENTIALS_KEY_SETTING, WorkerDownloadSettings, WorkerHubCredentialSummary,
-    WorkerHubCredentialsSummary, delete_hub_credential, get_hub_credential_secret,
-    get_hub_credential_summaries, load_instance_id, set_hub_credential,
+    INSTANCE_ID_KEY, InvalidWorkerSettings, WORKER_DOWNLOAD_SETTINGS_KEY,
+    WORKER_HUB_CREDENTIALS_KEY, WORKER_HUB_CREDENTIALS_KEY_SETTING, WorkerDownloadSettings,
+    WorkerHubCredentialSummary, WorkerHubCredentialsSummary, delete_hub_credential,
+    get_hub_credential_secret, get_hub_credential_summaries, load_instance_id,
+    preserve_hub_credential, set_hub_credential,
 };
 pub use store::{DynWorkerStorage, SettingsStore, WorkerStorage, WorkerStore};
 pub use streams::{

@@ -100,11 +100,9 @@ impl Gateway {
         &self,
         route: &RouteConfig,
         capability: Capability,
+        specs: Option<&crate::admin_seam::RouteModelSpecs>,
     ) -> anyhow::Result<bool> {
-        match self
-            .validate_vendor_route_capability(route, capability)
-            .await
-        {
+        match self.validate_vendor_targets(route, capability, specs).await {
             Ok(()) => Ok(true),
             Err(error) if error.is::<RouteLookupFailed>() => Err(error),
             Err(_) => Ok(false),
@@ -159,6 +157,15 @@ impl Gateway {
         route: &RouteConfig,
         capability: Capability,
     ) -> anyhow::Result<()> {
+        self.validate_vendor_targets(route, capability, None).await
+    }
+
+    async fn validate_vendor_targets(
+        &self,
+        route: &RouteConfig,
+        capability: Capability,
+        specs: Option<&crate::admin_seam::RouteModelSpecs>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(route.is_enabled, "Route is disabled");
         let purpose = route.purpose.ok_or_else(|| {
             anyhow::anyhow!("Route purpose is unconfigured; select and save a purpose")
@@ -179,16 +186,19 @@ impl Gateway {
             let Some((provider_id, model_id)) = target.destination.as_provider() else {
                 continue;
             };
-            let model = self
-                .storage
-                .provider_models()
-                .find(provider_id.as_str(), model_id.as_str())
-                .await
-                .map_err(|error| error.context(RouteLookupFailed))?;
-            if !model
-                .as_ref()
-                .is_some_and(|model| model.metadata.supports_route_purpose(purpose))
-            {
+            let stored;
+            let model = if let Some(specs) = specs {
+                specs.get(&(provider_id.to_string(), model_id.trim().to_owned()))
+            } else {
+                stored = self
+                    .storage
+                    .provider_models()
+                    .find(provider_id.as_str(), model_id.as_str())
+                    .await
+                    .map_err(|error| error.context(RouteLookupFailed))?;
+                stored.as_ref()
+            };
+            if !model.is_some_and(|model| model.metadata.supports_route_purpose(purpose)) {
                 continue;
             }
             matching_targets += 1;
@@ -215,12 +225,7 @@ impl Gateway {
                 .iter()
                 .find(|channel| channel.id == channel_id)
                 .ok_or_else(|| anyhow::anyhow!("Target Provider channel is unavailable"))?;
-            super::validate_target_capability(
-                channel,
-                model_id.as_str(),
-                model.as_ref(),
-                capability,
-            )?;
+            super::validate_target_capability(channel, model_id.as_str(), model, capability)?;
             active_matching_targets += 1;
         }
         anyhow::ensure!(matching_targets > 0, "Route has no purpose-matching Target");
@@ -554,7 +559,7 @@ impl Gateway {
                     });
                     attempt_context.model_turn_id = Some(capability_observation.id.clone());
                     attempt_context.attempt_id = Some(attempt.id.clone());
-                    self.execute_independent_attempt(
+                    Box::pin(self.execute_independent_attempt(
                         prepared
                             .as_mut()
                             .expect("prepared execution exists after admission"),
@@ -570,7 +575,7 @@ impl Gateway {
                                 target.target_cooldown_ms,
                             )
                         },
-                    )
+                    ))
                     .await
                 };
                 match result {
@@ -614,11 +619,14 @@ impl Gateway {
                         }
                         attempt.finish("completed", None, None, None, None);
                         let target_id = selected_target_key(&target);
-                        policy.state().record_success(
-                            policy.context(),
-                            &target_id,
-                            policy.current_epoch(),
-                        );
+                        policy
+                            .state()
+                            .record_success(
+                                policy.context(),
+                                &target_id,
+                                policy.current_epoch(),
+                            )
+                            .await;
                         policy.accept_current();
                         capability_observation.finish("completed");
                         let (provider_id, upstream_model) = target
@@ -688,7 +696,11 @@ impl Gateway {
                             )
                             .await;
                         }
-                        let diagnostic = failure.diagnostic();
+                        let secrets = context
+                            .observer
+                            .as_ref()
+                            .map(crate::interaction_observation::RunObserver::protected_secrets);
+                        let diagnostic = failure.diagnostic(secrets.as_ref());
                         attempt.finish(
                             "failed",
                             diagnostic.status_code,
@@ -865,8 +877,7 @@ impl Gateway {
             .as_ref()
             .map(|admission| admission.failure.clone());
         context.events = Some(events);
-        let execution = self.execute_prepared_vendor(prepared, request, context);
-        tokio::pin!(execution);
+        let mut execution = Box::pin(self.execute_prepared_vendor(prepared, request, context));
         let mut result = None;
         let mut upstream_started = false;
         let mut event_failure = None;
@@ -1034,7 +1045,10 @@ impl RouteFailure {
     /// 尝试行错误来源。上游可用率只统计真正由上游产生、或上游已开始后
     /// 超时的失败；本地准备失败、未发送与取消保持 platform。
     /// `retry_kind` 会过滤请求级 4xx 且不表达取消，不能作为来源判定。
-    fn diagnostic(&self) -> crate::interaction_observation::FailureDiagnostic {
+    fn diagnostic(
+        &self,
+        secrets: Option<&crate::interaction_observation::ProtectedSecrets>,
+    ) -> crate::interaction_observation::FailureDiagnostic {
         use stravia_vendor_sdk::ErrorKind;
         let runtime = self.error.downcast_ref::<RuntimeError>();
         let upstream = runtime.is_some_and(|runtime| {
@@ -1050,14 +1064,17 @@ impl RouteFailure {
                             }
                     ))
         });
+        let mut message = runtime
+            .and_then(RuntimeError::diagnostic_message)
+            .map_or_else(|| self.error.to_string(), str::to_owned);
+        if let Some(secrets) = secrets {
+            secrets.text(&mut message);
+        }
+        let message = crate::interaction_observation::redact_text(&message);
         crate::interaction_observation::FailureDiagnostic {
             source: Some(if upstream { "upstream" } else { "platform" }.into()),
             code: Some(self.code.into()),
-            message: Some(
-                runtime
-                    .and_then(RuntimeError::diagnostic_message)
-                    .map_or_else(|| self.error.to_string(), str::to_owned),
-            ),
+            message: Some(message),
             status_code: runtime.and_then(RuntimeError::upstream_status),
             upstream_code: None,
         }
@@ -1176,4 +1193,41 @@ async fn any_vendor_cancelled(vendor_leases: &BTreeMap<String, PreparedVendorExe
         .map(PreparedVendorExecution::cancelled)
         .collect::<FuturesUnordered<_>>();
     let _ = cancellations.next().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_failure_diagnostic_redacts_protected_secrets_and_standalone_keys() {
+        let secrets = crate::interaction_observation::ProtectedSecrets::default();
+        secrets.register(["PROVIDER_SECRET_9876543210"]);
+        let failure = RouteFailure {
+            error: anyhow::Error::new(RuntimeError::Plugin {
+                kind: stravia_vendor_sdk::ErrorKind::Trapped,
+                safe_summary: "upstream failed",
+                diagnostic_message:
+                    "upstream echoed PROVIDER_SECRET_9876543210 and sk-ant-api03-REALKEY1234567890 and AIzaSyREALGOOGLEKEY123456789"
+                        .into(),
+                upstream_status: Some(401),
+            }),
+            code: "upstream_error",
+            retry_kind: None,
+            retry_after: None,
+            vendor_invalid_request: false,
+            upstream_started: true,
+        };
+        let diagnostic = failure.diagnostic(Some(&secrets));
+        let message = diagnostic.message.expect("diagnostic message");
+        assert!(!message.contains("PROVIDER_SECRET_9876543210"), "{message}");
+        assert!(
+            !message.contains("sk-ant-api03-REALKEY1234567890"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("AIzaSyREALGOOGLEKEY123456789"),
+            "{message}"
+        );
+    }
 }

@@ -9,7 +9,7 @@ import {
   formatGraceRemaining,
   mibToBytesPerSec,
 } from '../src/lib/workers'
-import { buildWorkerEventsPath, parseWorkerSseMessage, subscribeWorkerEvents } from '../src/lib/workers-sse'
+import { parseWorkerSseMessage, subscribeWorkerEvents } from '../src/lib/workers-sse'
 
 describe('WorkerQuotaExceededError', () => {
   test('decodeAdmin throws typed WorkerQuotaExceededError with current_online_worker on 409 worker_quota_exceeded', async () => {
@@ -60,9 +60,25 @@ describe('WorkerQuotaExceededError', () => {
 })
 
 describe('workers-sse', () => {
-  test('builds global and per-worker SSE paths', () => {
-    expect(buildWorkerEventsPath()).toBe('/workers/events')
-    expect(buildWorkerEventsPath('wrk_abc/1')).toBe('/workers/events?worker_id=wrk_abc%2F1')
+  test('encodes worker IDs and supports unfiltered streams', async () => {
+    for (const [workerId, expected] of [
+      [undefined, '/workers/events'],
+      ['wrk_abc/1', '/workers/events?worker_id=wrk_abc%2F1'],
+    ] as const) {
+      const request = Promise.withResolvers<string>()
+      const subscription = subscribeWorkerEvents({
+        workerId,
+        fetchFn: (path) => {
+          request.resolve(path)
+          return Promise.resolve(new Response())
+        },
+      })
+      try {
+        expect(await request.promise).toBe(expected)
+      } finally {
+        subscription.close()
+      }
+    }
   })
 
   test('parses all 6 worker SSE events and rejects/ignores unknown or malformed frames', () => {
@@ -151,6 +167,62 @@ describe('workers-sse', () => {
     expect(() => parseWorkerSseMessage({ event: 'worker_state', data: '{}' })).toThrow()
   })
 
+  test('dispatches a CR-only frame without waiting for another chunk or EOF', async () => {
+    const received = Promise.withResolvers<string>()
+    const sub = subscribeWorkerEvents({
+      fetchFn: () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('event: worker_state\rdata: {"worker_id":"live"}\r\r'))
+              },
+            }),
+          ),
+        ),
+      onWorkerState: ({ worker_id }) => received.resolve(worker_id),
+    })
+    try {
+      expect(await received.promise).toBe('live')
+    } finally {
+      sub.close()
+    }
+  })
+  test('preserves the event name when CRLF spans chunks without replay', async () => {
+    const messages: string[] = []
+    const end = Promise.withResolvers<void>()
+    const encoder = new TextEncoder()
+    const sub = subscribeWorkerEvents({
+      fetchFn: () =>
+        Promise.resolve(
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                for (const chunk of [
+                  'event: worker_state\r',
+                  '\ndata: {"worker_id":"first"}\r',
+                  '\n\r',
+                  '\nevent: worker_state\ndata: {"worker_id":"last"}\n\n',
+                ])
+                  controller.enqueue(encoder.encode(chunk))
+                controller.close()
+              },
+            }),
+          ),
+        ),
+      onWorkerState: ({ worker_id }) => messages.push(worker_id),
+      onConnectionChange: (connected) => {
+        if (!connected) end.resolve()
+      },
+    })
+    try {
+      await end.promise
+      expect(messages).toEqual(['first', 'last'])
+    } finally {
+      sub.close()
+    }
+  })
+
   test('streams chunked SSE frames, dispatches typed handlers, and stops cleanly on close()', async () => {
     const received: string[] = []
     const connectionStates: boolean[] = []
@@ -215,6 +287,7 @@ describe('workers-sse', () => {
 
   test('close() never emits onConnectionChange(false) when closed mid-stream or before fetch resolves', async () => {
     const connectionStates: boolean[] = []
+    const started = Promise.withResolvers<void>()
     const fetchGate = Promise.withResolvers<Response>()
     let receivedAbortSignal: AbortSignal | null | undefined
 
@@ -222,6 +295,7 @@ describe('workers-sse', () => {
       workerId: 'wrk_2',
       fetchFn: (_path, init) => {
         receivedAbortSignal = init?.signal
+        started.resolve()
         return fetchGate.promise
       },
       onConnectionChange: (connected) => {
@@ -229,6 +303,7 @@ describe('workers-sse', () => {
       },
     })
 
+    await started.promise
     // Close before fetch resolves (simulates rapid workerId switch / unmount)
     sub.close()
     expect(receivedAbortSignal?.aborted).toBe(true)

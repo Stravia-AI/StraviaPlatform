@@ -1,4 +1,5 @@
 <script lang="ts">
+import { projectSnapshotStale } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -6,9 +7,10 @@ import PlusIcon from '@lucide/svelte/icons/plus'
 import UnlinkIcon from '@lucide/svelte/icons/unlink'
 import { toast } from 'svelte-sonner'
 
-import { admin, invalidateRouteCatalogs, isResourceConflictError } from '#lib/admin-client.js'
+import { admin, commitRoute, isResourceConflictError } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
+import { effectiveModelDisplayName, logicalModelSecondaryId, routePurposeLabels } from '#lib/logical-model.js'
+import { isTextPurpose } from '#lib/worker-text.js'
 import type { Route, WorkerTarget, WorkerTargetRuntimeStatus } from '#lib/types/route.js'
 import type { ResourceBlocker, WorkerDetailView } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -29,6 +31,7 @@ let { worker }: Props = $props()
 const queryClient = useQueryClient()
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list }))
+const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClient, ['models'], routesQuery))
 
 interface RouteReference {
   route: Route
@@ -126,24 +129,24 @@ function askUnbind(ref: RouteReference): void {
 }
 
 async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Promise<void> {
-  if (unbinding || conflictRetrying) return
+  if (stale || unbinding || conflictRetrying) return
   if (fromConflictRetry) conflictRetrying = true
   else unbinding = true
   try {
-    await admin.models.unbind({
-      backend_kind: 'worker',
-      route_id: ref.route.model_id,
-      worker_id: worker.id,
-      engine_id: ref.target.engine_id,
-      model: ref.target.model,
-    })
-    await Promise.all([
-      invalidateRouteCatalogs(queryClient),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['workers'] }),
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-    ])
-    toast.success(m.workers_routes_unbind_success({ route: ref.route.model_id }))
+    const { warning } = await commitRoute(
+      queryClient,
+      () =>
+        admin.models.unbind({
+          backend_kind: 'worker',
+          route_id: ref.route.model_id,
+          worker_id: worker.id,
+          engine_id: ref.target.engine_id,
+          model: ref.target.model,
+        }),
+      [['worker', worker.id], ['workers'], ['worker-models', worker.id]],
+    )
+    if (warning) toast.warning(warning === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
+    else toast.success(m.workers_routes_unbind_success({ route: ref.route.model_id }))
     unbindOpen = false
     conflictOpen = false
     unbindTarget = null
@@ -214,6 +217,9 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
       {#each routeReferences as ref (ref.target.id)}
         {@const runtimeStatus = targetStatusesQuery.data?.[ref.target.id]}
         {@const statusMeta = targetStatusPresentation(runtimeStatus)}
+        {@const incompatible =
+          isTextPurpose(ref.route.purpose) &&
+          (ref.target.purpose_mismatch || (runtimeStatus?.worker_online && !runtimeStatus.model_ready))}
         <div
           role="row"
           class={['grid gap-x-6 gap-y-2 py-3 not-first:border-t @min-[48rem]/worker-routes:items-center', columns]}>
@@ -225,6 +231,9 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
               class="block font-medium hover:underline"
               href={resolve(`admin/models/${encodeURIComponent(ref.route.model_id)}`)}>
               <span class="block break-words">{effectiveModelDisplayName(ref.route)}</span>
+              {#if ref.route.purpose}
+                <span class="text-xs text-muted-foreground">{routePurposeLabels[ref.route.purpose]()}</span>
+              {/if}
               {#if logicalModelSecondaryId(ref.route)}
                 <span class="block font-technical text-xs font-normal break-all text-muted-foreground">
                   {ref.route.model_id}
@@ -264,8 +273,11 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
             <div class="flex flex-wrap items-center gap-2">
               {#if !ref.target.enabled}
                 <StatusIndicator compact tone="neutral" label={m.common_disabled_status()} />
-              {:else}
+              {:else if !incompatible}
                 <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
+              {/if}
+              {#if incompatible}
+                <p class="text-xs text-warning">{m.workers_text_model_unavailable()}</p>
               {/if}
               {#if runtimeStatus && runtimeStatus.active_queue_depth > 0}
                 <Badge size="compact" variant="secondary" class="font-technical tabular-nums">
@@ -281,7 +293,7 @@ async function executeUnbind(ref: RouteReference, fromConflictRetry = false): Pr
               variant="ghost"
               size="sm"
               class="text-destructive hover:text-destructive"
-              disabled={unbinding}
+              disabled={stale || unbinding}
               onclick={() => askUnbind(ref)}>
               <UnlinkIcon data-icon="inline-start" />{m.workers_routes_unbind_action()}
             </Button>

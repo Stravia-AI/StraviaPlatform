@@ -1,9 +1,10 @@
-import type { CredentialRule, CustomCredentialRule } from '#lib/types.js'
+import type { RedactionRule } from '#lib/generated/admin/types.gen.js'
+import type { CredentialRule } from '#lib/types.js'
 
 // 内置与自定义规则共用浏览目录，编辑与保存仍由各自的接口负责。
 export type RuleRow =
   | { origin: 'builtin'; id: string; name: string; rule: CredentialRule }
-  | { origin: 'custom'; id: string; name: string; rule: CustomCredentialRule }
+  | { origin: 'custom'; id: string; name: string; rule: RedactionRule }
 
 // 自定义规则的匹配文本可能就是凭据本身，不参与搜索索引。
 export function ruleSearchText(row: RuleRow): string {

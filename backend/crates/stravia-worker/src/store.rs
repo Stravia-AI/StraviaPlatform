@@ -33,6 +33,18 @@ pub trait SettingsStore: Send + Sync {
         value: &str,
         companion: Option<(&str, Option<&str>)>,
     ) -> anyhow::Result<bool>;
+    /// 管理端组装修订快照时不得拼接本实例缓存和其他实例发布的新修订号。
+    async fn get_authoritative(&self, key: &str) -> anyhow::Result<Option<String>> {
+        self.get(key).await
+    }
+    /// 按修订号原子发布多项设置，冲突不落任何字段。
+    async fn publish_revision(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        changes: &[(&str, &str)],
+    ) -> anyhow::Result<bool>;
     /// Atomically preserve an existing setting or insert and return the supplied value.
     async fn get_or_insert(&self, key: &str, value: &str) -> anyhow::Result<String>;
     /// Atomically increment an unsigned integer setting and return the new value.
@@ -57,10 +69,26 @@ pub trait WorkerStore: Send + Sync {
     ) -> anyhow::Result<WorkerRecord>;
     async fn get_worker(&self, worker_id: &str) -> anyhow::Result<Option<WorkerRecord>>;
     async fn list_workers(&self, filter: WorkerListFilter) -> anyhow::Result<Vec<WorkerRecord>>;
+    /// 在同一写事务中校验两个远端节点和目标凭据，再停用源节点并启用目标。
+    /// 返回源、目标的新快照；任一前置条件不满足时返回 None，两个节点均不改动。
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>>;
     async fn update_worker(
         &self,
         worker_id: &str,
         input: UpdateWorker,
+    ) -> anyhow::Result<Option<WorkerRecord>>;
+    /// 在节点写事务中替换单个扩展命名空间的完整 JSON 策略，不修改其他策略。
+    /// `namespace` 去除首尾空白后不得为空。返回该次写入的节点快照，节点不存在时
+    /// 返回 `None`；输入非法、存储或解码失败时返回错误，不提交修改。
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
     ) -> anyhow::Result<Option<WorkerRecord>>;
     async fn update_worker_snapshots(
         &self,
@@ -85,6 +113,8 @@ pub trait WorkerStore: Send + Sync {
         ttl_ms: i64,
         now_ms: i64,
     ) -> anyhow::Result<IssuedEnrollmentToken>;
+    // 仅供权限投影：一次读取仍有关联节点的令牌标识，不加载节点详情。
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>>;
     async fn list_enrollment_tokens(
         &self,
         worker_id: &str,

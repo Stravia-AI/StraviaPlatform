@@ -56,6 +56,8 @@ pub enum ProviderModelField {
     Description,
     #[serde(rename = "limit.context")]
     LimitContext,
+    #[serde(rename = "limit.output")]
+    LimitOutput,
     #[serde(rename = "modalities.input")]
     ModalitiesInput,
     #[serde(rename = "modalities.output")]
@@ -75,10 +77,11 @@ pub enum ProviderModelField {
 }
 
 impl ProviderModelField {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Name,
         Self::Description,
         Self::LimitContext,
+        Self::LimitOutput,
         Self::ModalitiesInput,
         Self::ModalitiesOutput,
         Self::ReasoningEfforts,
@@ -94,6 +97,7 @@ impl ProviderModelField {
             Self::Name => "name",
             Self::Description => "description",
             Self::LimitContext => "limit.context",
+            Self::LimitOutput => "limit.output",
             Self::ModalitiesInput => "modalities.input",
             Self::ModalitiesOutput => "modalities.output",
             Self::ReasoningEfforts => "reasoning_efforts",
@@ -353,11 +357,19 @@ impl ProviderModelMetadata {
         metadata.validate()?;
         Ok(metadata)
     }
-    pub fn from_source_value(model_id: &str, mut value: Value) -> anyhow::Result<Self> {
+    pub fn from_source_value(model_id: &str, value: Value) -> anyhow::Result<Self> {
+        Self::from_scoped_source_value(None, model_id, value)
+    }
+
+    pub(crate) fn from_scoped_source_value(
+        catalog_provider: Option<&str>,
+        model_id: &str,
+        mut value: Value,
+    ) -> anyhow::Result<Self> {
         let object = value
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("Provider Model metadata must be an object"))?;
-        let efforts = crate::provider_catalog::source_reasoning_efforts(object)?;
+        let efforts = crate::provider_catalog::scoped_reasoning_efforts(catalog_provider, object)?;
         if let Some(efforts) = efforts {
             object.insert("reasoning_efforts".into(), serde_json::to_value(efforts)?);
         }
@@ -429,14 +441,36 @@ impl ProviderModelMetadata {
         self.limit.as_ref().and_then(ModelLimit::registered_context)
     }
 
+    pub fn registered_output(&self) -> Option<u32> {
+        self.limit.as_ref()?.output.filter(|v| *v > 0)
+    }
+
+    /// 生效的最大输出上限：当同时登记上下文窗口时，不超过上下文窗口；不改写原始落库元数据。
+    pub fn effective_output(&self) -> Option<u32> {
+        stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+            self.registered_output(),
+            self.registered_context(),
+        )
+    }
+
+    /// 校验手动保存的上限约束：已知上下文窗口时，最大输出不能超过上下文窗口。
+    pub fn validate_manual_limits(&self) -> anyhow::Result<()> {
+        if let (Some(output), Some(context)) = (self.registered_output(), self.registered_context())
+            && u64::from(output) > context
+        {
+            anyhow::bail!("Provider Model limit.output cannot exceed limit.context");
+        }
+        Ok(())
+    }
+
     pub fn registered_limit(&self) -> Option<ModelLimit> {
-        self.registered_context().map(|context| ModelLimit {
-            context: Some(context),
-        })
+        let context = self.registered_context();
+        let output = self.registered_output();
+        (context.is_some() || output.is_some()).then_some(ModelLimit { context, output })
     }
 
     pub fn has_specification(&self) -> bool {
-        let declared_limit = self.registered_context().is_some();
+        let declared_limit = self.registered_limit().is_some();
         let declared_modalities = self.modalities.is_some();
         declared_limit
             || declared_modalities
@@ -541,6 +575,22 @@ impl ModelModalities {
 #[serde(default)]
 pub struct ModelLimit {
     pub context: Option<u64>,
+    #[serde(
+        deserialize_with = "deserialize_output",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output: Option<u32>,
+}
+
+fn deserialize_output<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let value = Option::<i64>::deserialize(deserializer)?;
+    value
+        .filter(|n| *n > 0)
+        .map(u32::try_from)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 impl ModelLimit {
@@ -831,6 +881,7 @@ fn supports_route_purpose_fields(
         RoutePurpose::WebSearch => return declares("search"),
         RoutePurpose::AudioSpeech => return declares_explicit("audio_speech"),
         RoutePurpose::AudioTranscription => return declares_explicit("audio_transcription"),
+        RoutePurpose::Embedding | RoutePurpose::Rerank => return false,
     };
     output_modalities.is_some_and(|modalities| modalities.iter().any(|value| value == output))
 }
@@ -846,6 +897,32 @@ pub fn eligible_route_purposes(
 }
 
 impl ProviderModelRecord {
+    /// 仅在解码发现记录时补齐旧规格，只有可信的 Anthropic 来源可使用 max_tokens。
+    pub(crate) fn with_legacy_discovered_output(mut self, vendor: Option<&str>) -> Self {
+        let trusted = matches!(vendor, Some("claude-code" | "anthropic"));
+        let fill = |metadata: &mut ProviderModelMetadata| {
+            if metadata.registered_output().is_none()
+                && let Some(output) =
+                    stravia_vendor_sdk::legacy_discovered_output(&metadata.extensions, trusted)
+            {
+                metadata.limit.get_or_insert_default().output = Some(output);
+            }
+        };
+        if self.source_kind == ProviderModelSourceKind::Discovered {
+            if let Some(source) = &mut self.source_metadata {
+                fill(source);
+            }
+            if !self
+                .snapshot_state
+                .pinned()
+                .contains(&ProviderModelField::LimitOutput)
+            {
+                fill(&mut self.metadata);
+            }
+        }
+        self
+    }
+
     pub fn route_purposes(&self, search_channel: bool) -> Vec<RoutePurpose> {
         if !self.effective_available() {
             return Vec::new();
@@ -1133,6 +1210,7 @@ fn copy_pinned_field(
     match field {
         ProviderModelField::Name => copy_json_key(effective, current, "name"),
         ProviderModelField::Description => copy_json_key(effective, current, "description"),
+        ProviderModelField::LimitOutput => copy_nested_key(effective, current, "limit", "output"),
         ProviderModelField::LimitContext => copy_nested_key(effective, current, "limit", "context"),
         ProviderModelField::ModalitiesInput => {
             copy_nested_key(effective, current, "modalities", "input")
@@ -1459,6 +1537,17 @@ pub fn apply_provider_model_changes(
                     anyhow::bail!("Provider Model {key} must be a string or null");
                 }
             }
+            "limit.output" => {
+                if let Some(output) = deserialize_output(value.clone())? {
+                    ensure_json_object(&mut effective, "limit")
+                        .insert("output".into(), Value::from(output));
+                } else {
+                    if let Some(limit) = effective.get_mut("limit").and_then(Value::as_object_mut) {
+                        limit.remove("output");
+                    }
+                    prune_empty_object(&mut effective, "limit");
+                }
+            }
             "limit.context" => {
                 if value.is_null() {
                     if let Some(limit) = effective.get_mut("limit").and_then(Value::as_object_mut) {
@@ -1559,7 +1648,11 @@ pub fn apply_provider_model_changes(
         .id
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("Provider Model metadata is missing id"))?;
-    ProviderModelMetadata::from_value(model_id, Value::Object(effective))
+    let updated = ProviderModelMetadata::from_value(model_id, Value::Object(effective))?;
+    if changes.contains_key("limit.output") || changes.contains_key("limit.context") {
+        updated.validate_manual_limits()?;
+    }
+    Ok(updated)
 }
 
 #[derive(Debug, Clone)]
@@ -1597,6 +1690,27 @@ pub struct NewProviderModelRecord {
     pub presence: ProviderModelPresence,
     pub selection_policy: ProviderModelSelectionPolicy,
     pub metadata: ProviderModelMetadata,
+}
+
+impl NewProviderModelRecord {
+    pub fn into_record(self, now: String) -> ProviderModelRecord {
+        let cost_rules = self.metadata.cost_rules();
+        ProviderModelRecord {
+            provider_id: self.provider_id,
+            model_id: self.model_id,
+            source_kind: self.source_kind,
+            snapshot_state: self.snapshot_state,
+            source_metadata: self.source_metadata,
+            metadata_source_provider_id: self.metadata_source_provider_id,
+            presence: self.presence,
+            selection_policy: self.selection_policy,
+            metadata: self.metadata,
+            revision: 1,
+            created_at: now.clone(),
+            updated_at: now,
+            cost_rules,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1731,6 +1845,7 @@ pub struct ModelChangeRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ModelChangeQuery {
     pub provider_id: Option<String>,
     #[serde(rename = "type")]
@@ -1785,6 +1900,7 @@ impl Default for ProviderModelSyncState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateProviderModelSyncState {
     pub automatic_sync: bool,
 }
@@ -1997,6 +2113,14 @@ fn validate_string_values(field: &str, values: &[String]) -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+pub use crate::runtime_config::ModelIndex;
+
+/// 短名允许唯一尾段匹配；两个限定名只能在大小写上有差异。
+pub fn model_alias_allowed(left: &str, right: &str) -> bool {
+    !left.contains('/') || !right.contains('/') || left.trim().eq_ignore_ascii_case(right.trim())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -2068,7 +2192,7 @@ mod tests {
             assert!(encoded.get(key).is_none());
             assert!(metadata.extension_value().get(key).is_none());
         }
-        assert_eq!(encoded["limit"], json!({"context":8192}));
+        assert_eq!(encoded["limit"], json!({"context":8192, "output":1024}));
         assert_eq!(encoded["native_protocol_fact"], json!({"enabled":true}));
         let source = ProviderModelMetadata::from_source_value("model", json!({"reasoning_options":[{"type":"toggle"}, {"type":"effort","values":[null,"default","low","custom"]}]})).unwrap();
         assert_eq!(source.reasoning_efforts.unwrap(), ["low", "custom"]);
@@ -2181,6 +2305,30 @@ mod tests {
     }
 
     #[test]
+    fn output_limit_requires_positive_u32_and_never_invents_a_default() {
+        for (raw, expected) in [
+            (0, None),
+            (-1, None),
+            (128000, Some(128000)),
+            (i64::from(u32::MAX), Some(u32::MAX)),
+        ] {
+            let model = ProviderModelMetadata::from_value("model", json!({"limit":{"output":raw}}))
+                .unwrap();
+            assert_eq!(model.registered_output(), expected);
+            assert_eq!(
+                model.to_value().unwrap().pointer("/limit/output").cloned(),
+                expected.map(serde_json::Value::from)
+            );
+        }
+        for raw in [json!(1.1), json!(4294967296_u64), json!("42")] {
+            assert!(
+                ProviderModelMetadata::from_value("model", json!({"limit":{"output":raw}}))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn zero_context_limit_is_normalized_to_unregistered() {
         let imported = ProviderModelMetadata::from_source_value(
             "gpt-image-2",
@@ -2209,7 +2357,8 @@ mod tests {
         assert_eq!(
             positive.limit,
             Some(super::ModelLimit {
-                context: Some(272_000)
+                context: Some(272_000),
+                output: None
             })
         );
 
@@ -2248,5 +2397,99 @@ mod tests {
 
         let detail = super::ProviderModelDetail::from_record(record, false);
         assert_eq!(detail.metadata.limit, None);
+    }
+
+    #[test]
+    fn effective_output_clamps_to_context_without_mutating_source_metadata() {
+        let imported = ProviderModelMetadata::from_source_value(
+            "kimi-k2.7-code",
+            json!({
+                "limit": { "context": 262_000, "output": 262_144 },
+                "modalities": { "input": ["text"], "output": ["text"] }
+            }),
+        )
+        .unwrap();
+        // 原始上游登记值保持无损，不篡改 source_metadata_json
+        assert_eq!(imported.registered_output(), Some(262_144));
+        assert_eq!(imported.registered_context(), Some(262_000));
+        assert_eq!(
+            imported.to_value().unwrap().pointer("/limit/output"),
+            Some(&json!(262_144))
+        );
+        // 生效输出上限严格不超过上下文窗口
+        assert_eq!(imported.effective_output(), Some(262_000));
+
+        // 缺 context 时不强行钳制
+        let no_ctx = ProviderModelMetadata::from_source_value(
+            "no-ctx",
+            json!({ "limit": { "output": 128_000 } }),
+        )
+        .unwrap();
+        assert_eq!(no_ctx.effective_output(), Some(128_000));
+    }
+
+    #[test]
+    fn manual_changes_reject_output_exceeding_context_without_blocking_unrelated_edits() {
+        let upstream_dirty = ProviderModelMetadata::from_source_value(
+            "kimi-k2.7-code",
+            json!({
+                "name": "Kimi",
+                "limit": { "context": 262_000, "output": 262_144 }
+            }),
+        )
+        .unwrap();
+
+        // 编辑无关字段时不受存量上游脏数据拦截
+        let renamed = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("name".into(), json!("Kimi Code"))]),
+        )
+        .unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("Kimi Code"));
+        assert_eq!(renamed.registered_output(), Some(262_144));
+        assert_eq!(renamed.effective_output(), Some(262_000));
+
+        // 显式编辑 limit.output > limit.context 被拒绝
+        let err = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.output".into(), json!(300_000))]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("limit.output cannot exceed limit.context")
+        );
+
+        // 显式调小 limit.context 导致当前 limit.output 超出也被拒绝
+        let err = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.context".into(), json!(128_000))]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("limit.output cannot exceed limit.context")
+        );
+
+        // 同时合法调整 limit.context 与 limit.output 放行
+        let fixed = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([
+                ("limit.context".into(), json!(128_000)),
+                ("limit.output".into(), json!(128_000)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(fixed.registered_context(), Some(128_000));
+        assert_eq!(fixed.registered_output(), Some(128_000));
+        assert_eq!(fixed.effective_output(), Some(128_000));
+
+        // 清空 limit.output 或 limit.context 放行
+        let cleared = super::apply_provider_model_changes(
+            &upstream_dirty,
+            &std::collections::BTreeMap::from([("limit.output".into(), json!(null))]),
+        )
+        .unwrap();
+        assert_eq!(cleared.registered_output(), None);
     }
 }

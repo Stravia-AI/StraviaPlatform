@@ -171,15 +171,15 @@ impl<'a> Security<'a> {
         })
     }
 
-    pub(crate) async fn visible_models(
+    #[cfg(test)]
+    async fn visible_models(
         &self,
         credential: &ClientCredential,
     ) -> Result<VisibleModels, GatewayError> {
-        let (auth, key, project) = self.authenticated_key(credential).await?;
-        Self::visible_models_for_key(auth, &key, &project).await
+        Ok(self.model_catalog_access(credential).await?.visible_models)
     }
 
-    async fn cli_project(&self, id: &str) -> Result<ProjectAccessRecord, GatewayError> {
+    pub(crate) async fn cli_project(&self, id: &str) -> Result<ProjectAccessRecord, GatewayError> {
         let project = self.find_cli_project(id).await?;
         validate_project_state(&project)?;
         Ok(project)
@@ -340,6 +340,32 @@ impl<'a> Security<'a> {
         validate_project_state(&project)?;
         validate_key_state(&key)?;
         Ok(key)
+    }
+
+    /// 每次子调用派发前重读同一组权限和限额；不重复获取根请求 RPM。
+    pub(crate) async fn authorize_child(
+        &self,
+        gateway: &crate::Gateway,
+        principal: &stravia_runtime_contract::Principal,
+        project_id: &str,
+    ) -> Result<(), GatewayError> {
+        let (key, project) = self.principal_key_and_project(principal).await?;
+        validate_project_state(&project)?;
+        validate_key_state(&key)?;
+        if key.project_id != project_id {
+            return Err(GatewayError::Unauthorized {
+                reason: AuthFailure::Invalid,
+            });
+        }
+        gateway
+            .check_spend_limits(
+                key.owner_user_id.as_deref(),
+                &key.project_id,
+                project.spend_limit_nanos,
+                &key.id,
+                key.spend_limit_nanos,
+            )
+            .await
     }
 
     /// 返回当前仍有效的 Key 所属项目；用于在工具发现和执行时拒绝已失效或改绑的授权。
@@ -729,6 +755,7 @@ mod tests {
             created_at: "2000-01-01T00:00:00Z".into(),
             targets: Vec::new(),
             supported_thinking_levels: Vec::new(),
+            max_output_tokens: None,
             context_window: None,
             supports_image_input: false,
             supports_remote_compaction: false,

@@ -5,36 +5,32 @@ from providers.base import ProviderProfile
 
 
 def _fetch_catalog(timeout: float) -> dict[str, dict[str, Any]]:
-    raw_models = _catalog(timeout)["models"]
     models: dict[str, dict[str, Any]] = {}
-    for item in raw_models:
-        if not isinstance(item, dict):
-            raise RuntimeError("Invalid Stravia model")
-        model_id = item.get("id")
-        name = item.get("name")
-        inputs = item.get("input")
-        if (
-            not isinstance(model_id, str)
-            or not model_id
-            or not isinstance(name, str)
-            or not isinstance(inputs, list)
-            or "text" not in inputs
-        ):
-            raise RuntimeError("Invalid Stravia model")
+    for model_id, _, meta in _catalog("inference", timeout):
+        inputs = meta.get("input_modalities")
+        if not isinstance(inputs, list) or "text" not in inputs:
+            raise RuntimeError("Invalid Stravia model input")
 
-        context_window = item.get("contextWindow")
-        thinking = item.get("thinking")
-        efforts: tuple[str, ...] | None = None
-        if isinstance(thinking, dict) and isinstance(thinking.get("efforts"), list):
-            valid_efforts = tuple(
-                level for level in thinking["efforts"] if isinstance(level, str) and level
-            )
-            efforts = valid_efforts
-        elif item.get("reasoning") is False:
-            efforts = ()
+        context_window = meta.get("context_window")
+        output = meta.get("max_output_tokens")
+        valid_context = context_window if type(context_window) is int and context_window > 0 else None
+        valid_output = output if type(output) is int and output > 0 else None
+        if valid_output is not None and valid_context is not None:
+            valid_output = min(valid_output, valid_context)
+        thinking = meta.get("thinking")
+        levels = (
+            thinking.get("levels")
+            if isinstance(thinking, dict) and thinking.get("mode", "effort") == "effort"
+            else None
+        )
+        efforts = tuple(
+            level for level in ("minimal", "low", "medium", "high", "xhigh", "max")
+            if isinstance(levels, list) and level in levels
+        )
 
         models[model_id] = {
-            "context_window": context_window if type(context_window) is int and context_window > 0 else None,
+            "max_tokens": valid_output,
+            "context_window": valid_context,
             "efforts": efforts,
         }
     return models
@@ -86,6 +82,10 @@ class StraviaProviderProfile(ProviderProfile):
         if catalog is None or model not in catalog:
             return None
         return catalog[model].get("context_window")
+
+    def get_max_tokens(self, model: str) -> int | None:
+        catalog = self._models()
+        return catalog.get(model, {}).get("max_tokens") if catalog else None
 
     def get_model_context_length(self, model: str) -> int | None:
         catalog = self._models(cache_only=True)

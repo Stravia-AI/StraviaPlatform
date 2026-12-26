@@ -14,13 +14,56 @@ from tests.e2e.storage.test_cost_and_billing import admin, call, priced_route, w
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
 
+def test_diagnostics_use_cli_oauth_and_public_download_is_not_a_command(cli, admin_env, tmp_path):
+    authorize(cli, admin_env)
+    assert _data(cli, "logs", "debug")["always_on"]
+    assert isinstance(_data(cli, "logs", "platform-errors")["items"], list)
+    assert cli("logs", "debug-bundles").returncode == 2
+    assert cli("logs", "clear-history").returncode != 0
+    for enabled in (True, False):
+        path = _input(tmp_path, {"enabled": enabled})
+        receipt = _data(cli, "performance", "set-recording", "--input", path, "--yes")
+        assert receipt["enabled"] is enabled
+        assert _data(cli, "performance", "recording")["enabled"] is enabled
+    assert _data(cli, "performance", "export")["bytes"] > 22
+    assert _data(cli, "performance", "snapshot")["bytes"] > 0
+    assert _data(cli, "performance", "timeline")["events"] >= 0
+    assert _data(cli, "logs", "clear-debug", "--yes")["pinned_error_count"] == 0
+    assert _data(cli, "logs", "clear-history", "--yes")["deleted_interactions"] == 0
+
+
+def test_static_reports_run_through_native_cli_oauth(cli, admin_env):
+    authorize(cli, admin_env)
+    for name in ("status", "capabilities", "instance-window"):
+        assert _data(cli, "system", name) == http_request(
+            "GET", admin_env["admin"] + "/api/v1/" + name, headers=admin_env["auth"],
+        )[1]
+    for view in ("overview", "series", "models", "api-keys", "sources"):
+        assert json.loads(cli("stats", view).stdout)["project_id"] == "default"
+        assert json.loads(cli("stats", view, "--global").stdout)["project_id"] is None
+    for view in ("projects", "providers", "workers"):
+        assert cli("stats", view).returncode == 2
+        assert _data(cli, "stats", view, "--global") == admin(admin_env, "GET", "stats/" + view)
+    assert cli("stats", "runtime-resources", "--range", "hour").returncode == 0
+    assert cli("stats", "overview", "--project", "default", "--global").returncode == 2
+    assert cli("stats", "overview", "--project-ids", "default").returncode == 2
+    for flag in ("--start-at", "--end-at"):
+        assert cli("stats", "series", flag, "900000", "--dry-run").returncode == 2
+    assert cli("stats", "series", "--start-at", "900000", "--end-at", "1800000", "--dry-run").returncode == 0
+    for query in ("Bearer fixture-diagnostic", "/private/fixture-diagnostic", "fixture-diagnostic"):
+        dry = cli("stats", "overview", "--provider-ids", query, "--dry-run")
+        assert dry.returncode == 0 and "fixture-diagnostic" not in dry.stdout + dry.stderr
+    for name in ("runtime", "usage"):
+        assert cli(name).returncode != 0
+
+
 def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, admin_env, tmp_path):
     env = admin_env
     _, route, key = priced_route(env, "log-scope")
     project = key["project_id"]
     authorize(cli, env)
     call(env, key, route)
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     config = tmp_path / "repo/.stravia.toml"
     config.write_text(f'project_id = "{project}"')
     logs = "observations/interactions"
@@ -34,7 +77,21 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert report["instance"] == env["admin"] and report["project_id"] == project
     assert report["data"]["roots"][0]["interactions"] == [row]
     assert row["usage_source"] == "personal_key"
+    bundle = ("logs", "interaction-bundle", row["id"], "--input", _input(tmp_path, {}), "--yes")
+    assert cli(*bundle).returncode == 2
+    for scope in ((), ("--global",)):
+        output = tmp_path / ("global.json" if scope else "project.json")
+        issued = cli(*bundle, *scope, "--to-file", output)
+        assert issued.returncode == 0
+        assert "debug-bundles/" not in issued.stdout + issued.stderr
+        assert json.loads(output.read_text())["data"]["download_url"].startswith("/api/v1/observations/debug-bundles/")
     assert key["key"] not in result.stdout + result.stderr
+    for model in ("org//model#v1", "组织//model#v1", "Search // Docs", "basic", "工具/一"):
+        preview = cli("logs", "interactions", "--model", model, "--dry-run")
+        assert preview.returncode == 0 and ["model", model] in json.loads(preview.stdout)["query"]
+    for model in ("X-Auth-Token private", "(//host/one)two#private", "说明，//host/path//more?private"):
+        preview = cli("logs", "interactions", "--model", model, "--dry-run")
+        assert preview.returncode == 2 and "private" not in preview.stdout + preview.stderr
     detail = ("logs", "interaction", row["id"])
     assert _data(cli, *detail)["interaction"]["id"] == row["id"]
     assert _data(cli, "logs", "events", row["id"])["runs"]
@@ -50,8 +107,8 @@ def test_runtime_and_scoped_logs_remain_available_after_disabling_project(cli, a
     assert _data(cli, *detail, "--global")["interaction"]["id"] == row["id"]
     status, runtime = http_request("GET", env["admin"] + "/api/v1/status", headers=env["auth"])
     assert status == 200 and runtime["status"] == "running"
-    assert json.loads(cli("runtime").stdout) == {"instance": env["admin"], "project_id": None, "data": runtime}
-    assert cli("runtime", "--project", project).returncode == 2
+    assert json.loads(cli("system", "status").stdout) == {"instance": env["admin"], "project_id": None, "data": runtime}
+    assert cli("system", "status", "--project", project).returncode == 2
     assert http_request("POST", env["proxy"] + "/v1/chat/completions", {
         "model": route["model_id"], "messages": [{"role": "user", "content": "denied"}],
     })[0] == 401
@@ -81,7 +138,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     before = admin(env, "GET", spend)
     blocked = cli(*edit)
     assert blocked.returncode == 1 and not blocked.stdout
-    assert all(s in blocked.stderr for s in (env["admin"], "global", spend, "0.02", "interval_days", "--yes"))
+    assert all(s in blocked.stderr for s in (env["admin"], "current_user", spend, "0.02", "interval_days", "--yes"))
     assert cli(*edit, "--project", project, "--yes").returncode == 2
     assert cli("quota", "set-spend", "--input", "-").returncode == 2
     assert admin(env, "GET", spend) == before
@@ -99,7 +156,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
                 os.write(master, answer)
                 result = cli(*set_rpm, stdin=slave)
                 assert (result.returncode == 0) is (expected is not None)
-                assert all(s in result.stderr for s in (env["admin"], "global", rpm, "27"))
+                assert all(s in result.stderr for s in (env["admin"], "current_user", rpm, "27"))
                 assert admin(env, "GET", rpm) == {"rpm_limit": expected}
         finally:
             os.close(slave)
@@ -114,10 +171,10 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
         assert cli(*command, "--yes").returncode != 0
     assert admin(env, "GET", spend) == saved and admin(env, "GET", rpm) == {"rpm_limit": 27}
     config.unlink()
-    admin(env, "PUT", "projects/" + project, {"spend_limit": "0.01"})
+    admin(env, "PATCH", "projects/" + project, {"spend_limit": "0.01"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
-    assert _data(cli, "usage")["billing"]["amount"] == "0.02"
+    assert _data(cli, "stats", "overview")["billing"]["amount"] == "0.02"
     assert _data(cli, "quota", "spend")["spend"]["spent"] == "0.02"
     assert cli("quota", "reset-spend").returncode == 1
     assert admin(env, "GET", spend)["spend"]["spent"] == "0.02"
@@ -125,7 +182,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     assert reset == admin(env, "GET", spend) and reset["spend"]["spent"] == "0"
     assert reset["spend"]["reset_at"] and reset["spend_reset_policy"] == policy
     assert _data(cli, "project", "get")["spend"]["spent"] == "0.02"
-    assert _data(cli, "key", "get", key["id"])["spend"]["spent"] == "0.02"
+    assert _data(cli, "api-key", "get", key["id"])["spend"]["spent"] == "0.02"
     _input(tmp_path, {"spend_limit": None})
     assert _data(cli, *edit, "--yes")["spend_reset_policy"] is None
     assert admin(env, "GET", rpm) == {"rpm_limit": 27}

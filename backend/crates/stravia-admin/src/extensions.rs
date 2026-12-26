@@ -1,6 +1,49 @@
 use super::*;
 
+#[cfg(test)]
+#[tokio::test]
+async fn plugin_catalog_targets_follow_installation_and_removal() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = Gateway::new(stravia_core::config::GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    })
+    .await?;
+    let admin = gw.admin();
+    assert!(
+        admin
+            .plugin_source_ids()
+            .await?
+            .iter()
+            .any(|id| id == stravia_core::plugin::marketplace::OFFICIAL_SOURCE_ID)
+    );
+    let vendor =
+        stravia_core::plugin::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1")
+            .await?;
+    assert!(admin.vendor_plugin_ids().await?.contains(&vendor));
+    admin.uninstall_vendor_plugin(&vendor).await?;
+    assert!(!admin.vendor_plugin_ids().await?.contains(&vendor));
+    Ok(())
+}
+
 impl AdminService {
+    /// CLI 受限目录按实际来源与安装目标逐项授权，不把 ID 列表返回给调用方。
+    pub async fn plugin_source_ids(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .gw
+            .marketplace
+            .list_sources()
+            .await
+            .map_err(|_| anyhow::anyhow!("Plugin source list unavailable"))?
+            .into_iter()
+            .map(|source| source.id)
+            .collect())
+    }
+
+    pub async fn vendor_plugin_ids(&self) -> anyhow::Result<Vec<String>> {
+        self.gw.vendor_plugins.management_target_ids().await
+    }
+
     pub async fn list_vendor_plugins(
         &self,
     ) -> anyhow::Result<Vec<stravia_core::plugin::PluginSummary>> {
@@ -40,9 +83,14 @@ impl AdminService {
             });
         match &result {
             Ok(_) => op.finish_ok().await,
-            Err(error) => {
-                op.finish_error("plugin_preview_failed", error.to_string(), None, false)
-                    .await;
+            Err(_) => {
+                op.finish_error(
+                    "plugin_preview_failed",
+                    "Plugin operation failed.",
+                    None,
+                    false,
+                )
+                .await;
             }
         }
         result
@@ -79,9 +127,14 @@ impl AdminService {
                 self.trigger_vendor_allowance_refreshes_background(&summary.vendor_id)
                     .await;
             }
-            Err(error) => {
-                op.finish_error("plugin_confirm_failed", error.to_string(), None, false)
-                    .await;
+            Err(_) => {
+                op.finish_error(
+                    "plugin_confirm_failed",
+                    "Plugin operation failed.",
+                    None,
+                    false,
+                )
+                .await;
             }
         }
         result
@@ -91,17 +144,20 @@ impl AdminService {
         &self,
         vendor_id: &str,
     ) -> anyhow::Result<stravia_core::plugin::PluginPreview> {
-        let op = self.gw.start_platform_op(
-            "plugin_lifecycle",
-            Some(vendor_id.to_owned()),
-            Some("restore_builtin".into()),
-        );
+        let op =
+            self.gw
+                .start_platform_op("plugin_lifecycle", None, Some("restore_builtin".into()));
         let result = self.gw.vendor_plugins.restore(&self.gw, vendor_id).await;
         match &result {
             Ok(_) => op.finish_ok().await,
-            Err(error) => {
-                op.finish_error("plugin_restore_failed", error.to_string(), None, false)
-                    .await;
+            Err(_) => {
+                op.finish_error(
+                    "plugin_restore_failed",
+                    "Plugin operation failed.",
+                    None,
+                    false,
+                )
+                .await;
             }
         }
         result
@@ -114,17 +170,20 @@ impl AdminService {
     /// 随附的插件、未安装的插件，以及任务排空或存储失败均返回错误；取消不能保证
     /// 上游停止执行或计费。
     pub async fn uninstall_vendor_plugin(&self, vendor_id: &str) -> anyhow::Result<()> {
-        let op = self.gw.start_platform_op(
-            "plugin_lifecycle",
-            Some(vendor_id.to_owned()),
-            Some("uninstall".into()),
-        );
+        let op = self
+            .gw
+            .start_platform_op("plugin_lifecycle", None, Some("uninstall".into()));
         let result = self.gw.vendor_plugins.uninstall(&self.gw, vendor_id).await;
         match &result {
             Ok(()) => op.finish_ok().await,
-            Err(error) => {
-                op.finish_error("plugin_uninstall_failed", error.to_string(), None, false)
-                    .await;
+            Err(_) => {
+                op.finish_error(
+                    "plugin_uninstall_failed",
+                    "Plugin operation failed.",
+                    None,
+                    false,
+                )
+                .await;
             }
         }
         result

@@ -62,8 +62,6 @@ impl ThinkingReplay {
     }
 }
 
-const CUSTOM_TOOL_META: &str = "__devin_custom_tool";
-
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_protocol_contract::thinking::TargetThinkingControl;
 

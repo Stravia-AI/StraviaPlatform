@@ -81,6 +81,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: false,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape.json"))
@@ -316,6 +317,7 @@ fn infer(
     {
         request.model = model.to_string();
     }
+    request.generation.max_tokens = Some(provider.output_budget(request.generation.max_tokens));
     request.stream.enabled = true;
 
     let mut body = CommandCodeGenerateV1
@@ -496,16 +498,31 @@ fn client_installation_id(provider: &ProviderSnapshot) -> Result<&str, PluginErr
 }
 
 fn inference_session_id(provider: &ProviderSnapshot) -> Result<String, PluginError> {
-    let scope = common::session_affinity(provider)
-        .or_else(|| {
-            provider
-                .operation_metadata
-                .get("client_conversation_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-        })
-        .ok_or_else(|| error(ErrorKind::Invalid, "missing trusted conversation identity"))?;
-    Ok(native_session_id(scope))
+    // 优先消费宿主 session_affinity（epoch==0 保持原值、epoch>=1 已混入世代轮换），
+    // 始终喂回 native_session_id("stravia:command-code:session:v1\0", ...) 避免 epoch==0 存量改名与重发启动事件。
+    if let Some(scope) = common::session_affinity(provider) {
+        return Ok(native_session_id(scope));
+    }
+    let epoch = common::trajectory_epoch(provider);
+    let client_conv = provider
+        .operation_metadata
+        .get("client_conversation_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if epoch >= 1 {
+        if let Some(seed) = common::execution_session_id(provider) {
+            return Ok(native_session_id(seed));
+        }
+        if let Some(id) = client_conv {
+            return Ok(native_session_id(&format!("{id}:epoch:{epoch}")));
+        }
+    } else if let Some(scope) = client_conv.or_else(|| common::execution_session_id(provider)) {
+        return Ok(native_session_id(scope));
+    }
+    Err(error(
+        ErrorKind::Invalid,
+        "missing trusted conversation identity",
+    ))
 }
 
 fn ensure_initialized(
@@ -1014,6 +1031,54 @@ mod identity_tests {
         assert_ne!(
             native_session_id(&long),
             native_session_id(&format!("{long}尾"))
+        );
+    }
+
+    #[test]
+    fn execution_session_id_rotates_on_a_b_a_and_falls_back_for_legacy_host() {
+        let mut snap = provider(Some("legacy-affinity"));
+        snap.operation_metadata.insert(
+            "client_conversation_id".into(),
+            json!("00000000-0000-7000-8000-000000000009"),
+        );
+        // 兼容旧宿主：无 execution_session_id 时沿用 session_affinity。
+        assert_eq!(
+            inference_session_id(&snap).unwrap(),
+            native_session_id("legacy-affinity")
+        );
+        // epoch == 0 且携带 execution_session_id：仍优先消费 session_affinity 经 native_session_id 映射，
+        // 与原实现字节级相等，避免存量会话改名或重发 fingerprint/lifecycle-events。
+        let epoch0 = "0195c8a0-0000-4000-8000-000000000030";
+        let epoch2 = "0195c8a0-0000-4000-8000-000000000032";
+        snap.operation_metadata
+            .insert("trajectory_epoch".into(), json!(0));
+        snap.operation_metadata
+            .insert("execution_session_id".into(), json!(epoch0));
+        let first_a = inference_session_id(&snap).unwrap();
+        assert_eq!(first_a, native_session_id("legacy-affinity"));
+        assert_ne!(first_a, epoch0);
+
+        // A -> B -> A 切回（epoch 2）：宿主轮换 session_affinity，经 native_session_id 映射输出新会话 ID。
+        snap.operation_metadata
+            .insert("trajectory_epoch".into(), json!(2));
+        snap.operation_metadata
+            .insert("session_affinity".into(), json!("rotated-affinity-epoch-2"));
+        snap.operation_metadata
+            .insert("execution_session_id".into(), json!(epoch2));
+        let return_a = inference_session_id(&snap).unwrap();
+        assert_eq!(return_a, native_session_id("rotated-affinity-epoch-2"));
+        assert_ne!(return_a, first_a);
+
+        // 兜底路径：session_affinity 缺省且 epoch >= 1 时，以 execution_session_id 喂入 native_session_id，绝不直出裸 UUIDv4。
+        snap.operation_metadata.remove("session_affinity");
+        let fallback_epoch2 = inference_session_id(&snap).unwrap();
+        assert_eq!(fallback_epoch2, native_session_id(epoch2));
+        assert_ne!(fallback_epoch2, epoch2);
+        assert_eq!(
+            uuid::Uuid::parse_str(&fallback_epoch2)
+                .unwrap()
+                .get_version_num(),
+            4
         );
     }
 

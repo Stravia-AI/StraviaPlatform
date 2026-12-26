@@ -10,6 +10,7 @@ use stravia_core::db::models::{ProviderAccountHold, ProviderConnectionCheckResul
 pub use stravia_core::admin_seam::validate_account_hold_url;
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderAccountHoldResumeInput {
     /// `true`: manual reset — clear the account hold immediately without probing
     /// upstream, advancing `cleared_at_micros` so stale in-flight failures
@@ -207,7 +208,16 @@ impl AdminService {
 
         if self.supports_provider_allowance(&provider) {
             let probe = self.probe_provider_allowance(provider_id, false).await?;
-            let remaining_hold = self.get_provider_account_hold(provider_id).await?;
+            let remaining_hold =
+                self.get_provider_account_hold(provider_id)
+                    .await
+                    .map_err(|error| {
+                        if probe.is_some() {
+                            error.context(crate::OperationCommitted)
+                        } else {
+                            error
+                        }
+                    })?;
             return Ok(Some(if let Some(mut hold) = remaining_hold {
                 let (fresh_links, error) = probe
                     .map(|probe| (probe.fresh_links, probe.snapshot.error))
@@ -244,7 +254,11 @@ impl AdminService {
         }
 
         let (check, signal) = probe_saved_connection(self, provider_id, false).await?;
-        let Some(mut hold) = self.get_provider_account_hold(provider_id).await? else {
+        let Some(mut hold) = self
+            .get_provider_account_hold(provider_id)
+            .await
+            .map_err(|error| error.context(crate::OperationCommitted))?
+        else {
             return Ok(Some(ProviderAccountHoldResumeResult {
                 provider_id: provider.id,
                 status: ProviderAccountHoldResumeStatus::Resumed,

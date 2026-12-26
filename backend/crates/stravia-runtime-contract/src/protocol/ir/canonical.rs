@@ -131,6 +131,21 @@ pub fn item_hashes(items: &[AiItem]) -> Vec<[u8; 32]> {
         .collect()
 }
 
+/// 单遍计算每个 canonical history unit 的摘要，以及每个 `AiItem` 对应的 unit 偏移边界
+/// （长度为 `items.len() + 1`）。与 [`item_hashes`] 及 [`history_unit_count`] 共享同一投影。
+pub(super) fn item_hashes_and_unit_offsets(items: &[AiItem]) -> (Vec<[u8; 32]>, Vec<usize>) {
+    let mut hashes = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    offsets.push(0);
+    for item in items {
+        for unit in history_units(item) {
+            hashes.push(history_unit_hash(&unit));
+        }
+        offsets.push(hashes.len());
+    }
+    (hashes, offsets)
+}
+
 pub fn history_unit_count(items: &[AiItem]) -> usize {
     items.iter().map(|item| history_units(item).len()).sum()
 }
@@ -339,6 +354,29 @@ fn history_units(item: &AiItem) -> Vec<HistoryUnit<'_>> {
         .collect()
 }
 
+// 原始块和规范化单元共享白名单。Thinking 投影后也可能是 reasoning；
+// 直接匹配变体，避免为分类复制长摘要或密文。
+macro_rules! thinking_kinds {
+    ($($variant:ident => $tag:literal),+ $(,)?) => {
+        /// 仅分类；调用方仍须核对助手角色、附加语义和保留的密文。
+        pub fn is_thinking_block(block: &ContentBlock) -> bool {
+            matches!(block, $(ContentBlock::$variant { .. })|+)
+        }
+
+        /// 仅允许独立的助手思考单元，不穿透原生扩展字段包装。
+        pub fn is_assistant_thinking_unit(unit: &serde_json::Value) -> bool {
+            unit.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+                && matches!(unit.pointer("/content/type").and_then(serde_json::Value::as_str), Some($($tag)|+))
+        }
+    };
+}
+
+thinking_kinds! {
+    Thinking => "thinking",
+    Reasoning => "reasoning",
+    RedactedThinking => "redacted_thinking",
+}
+
 /// Canonical semantic units of one history item, in emission order. Callers
 /// that only need a digest and count should use
 /// [`append_history_context_hash_with_count`] to avoid owned text copies.
@@ -521,8 +559,12 @@ fn assistant_history_tail(
         if represented_tool_calls.contains(&call.id.as_str()) {
             continue;
         }
-        let arguments = serde_json::from_str(&call.arguments)
-            .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()));
+        let arguments = if call.format.is_plain_text() {
+            serde_json::Value::String(call.arguments.clone())
+        } else {
+            serde_json::from_str(&call.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(call.arguments.clone()))
+        };
         values.push(tool_call_value(&call.id, &call.name, arguments));
     }
 
@@ -1278,11 +1320,13 @@ mod tests {
                             id: "call_z".into(),
                             name: "z".into(),
                             arguments: "{\"z\":1,\"a\":2}".into(),
+                            format: Default::default(),
                         },
                         ToolCall {
                             id: "call_a".into(),
                             name: "a".into(),
                             arguments: "invalid\n🙂".into(),
+                            format: Default::default(),
                         },
                     ]);
                     calls.tool_call_id = Some("output".into());
@@ -1354,6 +1398,36 @@ mod tests {
             ));
             assert!(!history_items_equal(&[absent], &[referenced]));
         }
+    }
+
+    #[test]
+    fn thinking_blocks_and_projected_units_agree_only_for_assistants() {
+        for block in [
+            ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: None,
+            },
+            ContentBlock::Reasoning {
+                summary: vec![],
+                content: vec![],
+                encrypted_content: None,
+            },
+            ContentBlock::RedactedThinking {
+                data: String::new(),
+            },
+        ] {
+            assert!(is_thinking_block(&block));
+            let mut item = AiItem {
+                content: MessageContent::Blocks(vec![block]),
+                ..AiItem::output_text("")
+            };
+            assert!(is_assistant_thinking_unit(&history_item_values(&item)[0]));
+            item.role = crate::protocol::ir::Role::User;
+            assert!(!is_assistant_thinking_unit(&history_item_values(&item)[0]));
+        }
+        assert!(!is_assistant_thinking_unit(
+            &history_item_values(&AiItem::output_text(""))[0]
+        ));
     }
 
     #[test]
@@ -1562,6 +1636,7 @@ mod tests {
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: "{not-json\n🙂".into(),
+            format: Default::default(),
         });
         assert_eq!(
             history_item_values(&call),
@@ -1770,6 +1845,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             })
             .with_graph_metadata(
                 Some("fc_provider".into()),
@@ -1792,6 +1868,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }),
             AiItem::function_call_output("call_1", serde_json::Value::String("result".into())),
         ];
@@ -1818,6 +1895,7 @@ mod tests {
                     id: "call_2".into(),
                     name: "lookup".into(),
                     arguments: "{\"value\":1}".into(),
+                    format: Default::default(),
                 }),
                 replay_items[3].clone(),
             ],
@@ -1828,6 +1906,7 @@ mod tests {
                     id: "call_1".into(),
                     name: "lookup".into(),
                     arguments: "{\"value\":2}".into(),
+                    format: Default::default(),
                 }),
                 replay_items[3].clone(),
             ],
@@ -1898,6 +1977,7 @@ mod tests {
                         id: call_id.into(),
                         name: "lookup".into(),
                         arguments: "{\"value\":1}".into(),
+                        format: Default::default(),
                     }]),
                     tool_call_id: None,
                     meta: None,
@@ -1910,6 +1990,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "lookup".into(),
                 arguments: "{\"value\":1}".into(),
+                format: Default::default(),
             }),
         ];
         let anthropic = anthropic_output(

@@ -2,6 +2,8 @@
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+import { pluginNeedsReload, pluginSync } from '#lib/plugin-sync.js'
+import { SvelteMap } from 'svelte/reactivity'
 import { admin as api } from '#lib/admin-client.js'
 import { localizeMarketplaceError } from '#lib/backend-error.js'
 import { openExternalUrl } from '#lib/open-external.js'
@@ -20,7 +22,7 @@ import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
-let { open = $bindable(false), onchanged }: { open?: boolean; onchanged: () => void } = $props()
+let { open = $bindable(false) }: { open?: boolean } = $props()
 const queryClient = useQueryClient()
 const sourcesQuery = createQuery(() => ({
   queryKey: ['plugin-sources'],
@@ -35,7 +37,11 @@ let preview = $state<SourcePreview>()
 let trustSource = $state<PluginSourceSummary>()
 let deleteSource = $state<PluginSourceSummary>()
 let busy = $state(false)
-let refreshingSourceId = $state<string>()
+const sync = pluginSync(queryClient)
+type RowAction = { refreshing: boolean; failure?: string }
+const actions = new SvelteMap<string, RowAction>()
+const locked = $derived(busy || Boolean(preview && sync.sources.has(preview.id)))
+let modalGeneration = 0
 let error = $state<unknown>()
 
 function errorCode(value: unknown): string | undefined {
@@ -71,6 +77,8 @@ function releaseUrl(value: string): string | undefined {
 const guard = new DraftGuard({ dirty: () => open && adding && Boolean(url || fingerprint), busy: () => open && busy })
 
 function resetFlow() {
+  modalGeneration++
+  busy = false
   url = ''
   fingerprint = ''
   adding = false
@@ -80,75 +88,69 @@ function resetFlow() {
   error = undefined
 }
 
-async function changed() {
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['plugin-sources'] }),
-    queryClient.invalidateQueries({ queryKey: ['plugin-marketplace'] }),
-  ])
-  onchanged()
+// 列表动作只更新发起它的来源。关闭抽屉后，旧回调也不能写入新打开的列表。
+async function runRow(id: string, action: () => Promise<unknown>, refreshing = false) {
+  if (busy || sync.sources.has(id)) return
+  const request = { refreshing }
+  actions.set(id, request)
+  try {
+    await sync.write('sources', id, action)
+    if (actions.get(id) === request) actions.delete(id)
+  } catch (caught) {
+    if (actions.get(id) === request) actions.set(id, { refreshing: false, failure: errorMessage(caught) })
+  }
 }
 
-async function run(action: () => Promise<void>) {
-  if (busy) return
+async function runModal(action: () => Promise<SourcePreview> | Promise<boolean>, id?: string) {
+  if (busy || (id && sync.sources.has(id))) return
+  const generation = ++modalGeneration
   busy = true
   error = undefined
   try {
-    await action()
+    const result = await action()
+    if (generation !== modalGeneration) return
+    if (typeof result === 'boolean') resetFlow()
+    else preview = result
   } catch (caught) {
+    if (generation !== modalGeneration) return
+    if (id && pluginNeedsReload(caught)) resetFlow()
     error = caught
   } finally {
-    busy = false
+    if (generation === modalGeneration) busy = false
   }
 }
 
 function addPreview() {
-  void run(async () => {
-    preview = await api.pluginSources.preview({ url: url.trim(), fingerprint: fingerprint.trim() || undefined })
-  })
+  void runModal(() => api.pluginSources.preview({ url: url.trim(), fingerprint: fingerprint.trim() || undefined }))
 }
 function reviewKey(source: PluginSourceSummary) {
+  resetFlow()
   trustSource = source
-  void run(async () => {
-    preview = await api.pluginSources.trustPreview(source.id)
-  })
+  void runModal(() => api.pluginSources.trustPreview(source.id))
 }
 function confirmTrust() {
   if (!preview) return
-  const current = preview
-  void run(async () => {
-    if (trustSource) await api.pluginSources.trustConfirm(trustSource.id, { preview_id: current.preview_id })
-    else await api.pluginSources.confirm({ preview_id: current.preview_id })
-    resetFlow()
-    await changed()
-  })
+  const { id, preview_id } = preview
+  const trustId = trustSource?.id
+  void runModal(
+    () =>
+      sync.write('sources', id, () =>
+        trustId ? api.pluginSources.trustConfirm(trustId, { preview_id }) : api.pluginSources.confirm({ preview_id }),
+      ),
+    id,
+  )
 }
 function update(
   source: PluginSourceSummary,
   patch: { enabled?: boolean; include_prerelease?: boolean; auto_update?: boolean },
 ) {
-  void run(async () => {
-    await api.pluginSources.update(source.id, patch)
-    await changed()
-  })
+  void runRow(source.id, () => api.pluginSources.update(source.id, patch))
 }
 function refresh(source: PluginSourceSummary) {
-  if (busy || source.refreshing) return
-  refreshingSourceId = source.id
-  void run(async () => {
-    try {
-      await api.pluginMarketplace.refresh({ source_id: source.id })
-      await changed()
-    } finally {
-      if (refreshingSourceId === source.id) refreshingSourceId = undefined
-    }
-  })
+  if (!source.refreshing) void runRow(source.id, () => api.pluginMarketplace.refresh({ source_id: source.id }), true)
 }
 function remove(source: PluginSourceSummary) {
-  void run(async () => {
-    await api.pluginSources.delete(source.id)
-    resetFlow()
-    await changed()
-  })
+  void runModal(() => sync.write('sources', source.id, () => api.pluginSources.delete(source.id)), source.id)
 }
 function sourceError(value: MarketplaceError): string {
   return errorMessage(value)
@@ -163,7 +165,10 @@ function dateLabel(timestamp: number): string {
     () => open,
     guard.openChange((next) => {
       open = next
-      if (!next) resetFlow()
+      if (!next) {
+        actions.clear()
+        resetFlow()
+      }
     })
   }>
   <Sheet.Content side="right" width="36rem" locked={guard.busy} closeLabel={m.common_close()}>
@@ -172,7 +177,7 @@ function dateLabel(timestamp: number): string {
       <Sheet.Description>{m.plugin_sources_description()}</Sheet.Description>
     </Sheet.Header>
     <div class="route-overlay-body space-y-5">
-      {#if error}
+      {#if error && !deleteSource}
         <Alert.Root variant="destructive" role="alert">
           <Alert.Description>
             {errorMessage(error)}
@@ -183,6 +188,18 @@ function dateLabel(timestamp: number): string {
             {/if}
           </Alert.Description>
         </Alert.Root>
+      {/if}
+      {#if sync.failed}
+        <p role="alert">{m.vendor_plugins_load_failed()}</p>
+        <Button
+          variant="outline"
+          disabled={busy}
+          onclick={() => {
+            error = undefined
+            void sync.reload()
+          }}>
+          {m.plugin_sources_retry()}
+        </Button>
       {/if}
       {#if preview}
         <div class="space-y-4">
@@ -229,15 +246,16 @@ function dateLabel(timestamp: number): string {
           <div class="flex flex-wrap gap-2">
             <Button
               variant="outline"
-              disabled={busy}
+              disabled={locked}
               onclick={() => {
+                modalGeneration++
                 preview = undefined
                 trustSource = undefined
                 error = undefined
               }}>
               {m.plugin_sources_back()}
             </Button>
-            <Button disabled={busy} onclick={confirmTrust}>
+            <Button disabled={locked} onclick={confirmTrust}>
               {#if busy}<Spinner />{/if}{trustSource ? m.plugin_sources_confirm_retrust() : m.plugin_sources_trust()}
             </Button>
           </div>
@@ -252,7 +270,7 @@ function dateLabel(timestamp: number): string {
           <div class="space-y-2">
             <Label for="plugin-source-url">{m.plugin_sources_url()}</Label><Input
               id="plugin-source-url"
-              disabled={busy}
+              disabled={locked}
               type="url"
               bind:value={url}
               placeholder="https://github.com/owner/repo"
@@ -261,21 +279,23 @@ function dateLabel(timestamp: number): string {
           <div class="space-y-2">
             <Label for="plugin-source-fingerprint">{m.plugin_sources_fingerprint_optional()}</Label><Input
               id="plugin-source-fingerprint"
-              disabled={busy}
+              disabled={locked}
               bind:value={fingerprint}
               autocomplete="off" />
           </div>
           <div class="flex flex-wrap gap-2">
-            <Button type="button" variant="outline" disabled={busy} onclick={() => guard.request(resetFlow)}>
+            <Button type="button" variant="outline" disabled={locked} onclick={() => guard.request(resetFlow)}>
               {m.plugin_sources_cancel()}
-            </Button><Button type="submit" disabled={busy}>
+            </Button><Button type="submit" disabled={locked}>
               {#if busy}<Spinner />{/if}{m.plugin_sources_preview()}
             </Button>
           </div>
         </form>
       {:else}
         <Button
+          disabled={locked}
           onclick={() => {
+            resetFlow()
             adding = true
             error = undefined
           }}>
@@ -293,7 +313,9 @@ function dateLabel(timestamp: number): string {
         {:else}
           <div class="divide-y rounded-lg border">
             {#each sourcesQuery.data as source (source.id)}
-              {@const sourceRefreshing = Boolean(source.refreshing) || refreshingSourceId === source.id}
+              {@const sourceRefreshing = Boolean(source.refreshing) || actions.get(source.id)?.refreshing === true}
+              {@const failure = actions.get(source.id)?.failure}
+              {@const rowLocked = busy || sync.sources.has(source.id)}
               <section class="space-y-3 p-4">
                 <div class="flex flex-wrap items-center gap-2">
                   <button
@@ -331,7 +353,7 @@ function dateLabel(timestamp: number): string {
                   <label class="flex items-center gap-2">
                     <Switch
                       bind:checked={() => source.enabled, (checked: boolean) => update(source, { enabled: checked })}
-                      disabled={busy} />{m.plugin_sources_enabled()}
+                      disabled={rowLocked} />{m.plugin_sources_enabled()}
                   </label>
                   <label class="flex items-center gap-2">
                     <Switch
@@ -339,7 +361,7 @@ function dateLabel(timestamp: number): string {
                         () => source.auto_update === true,
                         (checked: boolean) => update(source, { auto_update: checked })
                       }
-                      disabled={busy} />{m.plugin_sources_auto_update()}
+                      disabled={rowLocked} />{m.plugin_sources_auto_update()}
                   </label>
                   {#if !source.official}
                     <label class="flex items-center gap-2">
@@ -348,16 +370,17 @@ function dateLabel(timestamp: number): string {
                           () => source.include_prerelease,
                           (checked: boolean) => update(source, { include_prerelease: checked })
                         }
-                        disabled={busy} />{m.plugin_sources_prerelease()}
+                        disabled={rowLocked} />{m.plugin_sources_prerelease()}
                     </label>
                   {/if}
                 </div>
+                {#if failure}<p role="alert" class="text-sm text-destructive">{failure}</p>{/if}
                 {#if source.error}<p role="alert" class="text-sm text-destructive">{sourceError(source.error)}</p>{/if}
                 <div class="flex flex-wrap gap-2">
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={busy || !source.enabled || sourceRefreshing}
+                    disabled={rowLocked || !source.enabled || sourceRefreshing}
                     aria-busy={sourceRefreshing}
                     onclick={() => refresh(source)}>
                     {#if sourceRefreshing}<Spinner data-icon="inline-start" />{/if}{m.plugin_sources_refresh()}
@@ -365,15 +388,16 @@ function dateLabel(timestamp: number): string {
                   {#if source.error?.code === 'key_changed' && !source.official}<Button
                       variant="outline"
                       size="sm"
-                      disabled={busy}
+                      disabled={rowLocked}
                       onclick={() => reviewKey(source)}>
                       {m.plugin_sources_retrust()}
                     </Button>{/if}
                   {#if !source.official}<Button
                       variant="outline"
                       size="sm"
-                      disabled={busy}
+                      disabled={rowLocked}
                       onclick={() => {
+                        resetFlow()
                         deleteSource = source
                         error = undefined
                       }}>
@@ -397,8 +421,7 @@ function dateLabel(timestamp: number): string {
     () => !!deleteSource,
     (next) => {
       if (!next && !busy) {
-        deleteSource = undefined
-        error = undefined
+        resetFlow()
       }
     }
   }>

@@ -263,17 +263,84 @@ pub fn set_desktop_silent_start(
     client_settings(&app, &store)
 }
 
+/// 仅更新已安装扩展时，由原生会话在本机核对原配置的密钥，不向 WebView 交付明文。
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum DesktopConnectRequest {
+    Upgrade {
+        tool: stravia_core::connect_client_apply::ConnectClientId,
+        host: String,
+        #[serde(rename = "projectId")]
+        project_id: String,
+        #[serde(rename = "apiKeyId")]
+        api_key_id: String,
+    },
+    Install(ConnectClientApplyInput),
+}
+
+async fn desktop_connect(
+    gateway: &Gateway,
+    session: &NativeAdminSession,
+    request: DesktopConnectRequest,
+    apply: bool,
+) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
+    let admin = gateway.admin();
+    let mut input = match request {
+        DesktopConnectRequest::Install(input) => input,
+        DesktopConnectRequest::Upgrade {
+            tool,
+            host,
+            project_id,
+            api_key_id,
+        } => {
+            let invalid = || ConnectClientApplyError {
+                code: "invalid_input",
+                message: "Check the selected project and API key.".into(),
+                path: None,
+            };
+            let principal = session.principal().await.map_err(|_| invalid())?;
+            let api_key = admin
+                .reveal_api_key(
+                    &principal,
+                    &stravia_admin::identity::SingleAdminAuthorizer,
+                    &api_key_id,
+                    Some(&project_id),
+                )
+                .await
+                .map_err(|_| invalid())?;
+            let input = ConnectClientApplyInput {
+                tool,
+                host,
+                api_key,
+                models: Vec::new(),
+                transparent_image_input_enabled: false,
+                mappings: None,
+                omp: None,
+            };
+            if !input.uses_extension() {
+                return Err(invalid());
+            }
+            input
+        }
+    };
+    // 仍需执行原有失效校验以及已安装配置的 host/key 一致性检查。
+    let upgrade = input.uses_extension() && input.omp.is_none();
+    admin.prepare_connect_client(&mut input, true).await?;
+    let mut plan = run_connect_client(&input, &std::env::vars().collect(), apply)?;
+    if upgrade {
+        plan.downloads.clear();
+    }
+    Ok(plan)
+}
+
 /// Preview user-level changes after checking all existing targets, without writing files.
 #[tauri::command]
 pub async fn plan_connect_client(
     gateway: State<'_, Gateway>,
-    mut input: ConnectClientApplyInput,
+    session: State<'_, NativeAdminSession>,
+    input: DesktopConnectRequest,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    gateway
-        .admin()
-        .prepare_connect_client(&mut input, true)
-        .await?;
-    run_connect_client(&input, &std::env::vars().collect(), false)
+    desktop_connect(&gateway, &session, input, false).await
 }
 
 /// Replan on confirmation, stage all files and restore committed changes on failure.
@@ -281,13 +348,10 @@ pub async fn plan_connect_client(
 #[tauri::command]
 pub async fn apply_connect_client(
     gateway: State<'_, Gateway>,
-    mut input: ConnectClientApplyInput,
+    session: State<'_, NativeAdminSession>,
+    input: DesktopConnectRequest,
 ) -> Result<ConnectClientApplyPlan, ConnectClientApplyError> {
-    gateway
-        .admin()
-        .prepare_connect_client(&mut input, true)
-        .await?;
-    run_connect_client(&input, &std::env::vars().collect(), true)
+    desktop_connect(&gateway, &session, input, true).await
 }
 
 fn run_connect_client(
@@ -794,9 +858,14 @@ mod tests {
             },
         );
 
-        let runtime = DesktopGatewayRuntime::start(app, Arc::new(MissingStore), Arc::new(NoOwners))
-            .await
-            .expect("desktop runtime should bind an OS-assigned port");
+        let runtime = DesktopGatewayRuntime::start(
+            &crate::DesktopHostConfig::community_default(),
+            app,
+            Arc::new(MissingStore),
+            Arc::new(NoOwners),
+        )
+        .await
+        .expect("desktop runtime should bind an OS-assigned port");
         (data, runtime, native_session)
     }
 

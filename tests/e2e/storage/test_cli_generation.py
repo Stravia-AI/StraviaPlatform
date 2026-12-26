@@ -3,6 +3,7 @@
 import pytest
 import requests
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_bytes, http_request, stop_stravia_server
 from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.test_cli_files import download, frame
@@ -42,7 +43,7 @@ def test_sqlite_cli_generation_catalog_rechecks_project_and_parameters(gateway, 
         assert ("Draw" if model == "Studio" else "Studio") not in tool["description"]
 
     describe("Studio")
-    admin(gateway, "PUT", path, {"model_ids": [tools["Draw"]], "allow_all_models": False})
+    admin(gateway, "PATCH", path, {"model_ids": [tools["Draw"]], "allow_all_models": False})
     describe("Draw")
     for model, inputs in (("Studio", {}), ("draw", {}), (tools["Draw"], {}),
                           ("Draw", {"voice": "stale"}), ("Draw", {"aspect_ratio": "bad"})):
@@ -59,7 +60,7 @@ def test_sqlite_cli_generation_catalog_rechecks_project_and_parameters(gateway, 
 def test_sqlite_cli_image_edit_uses_explicit_slots_and_bills_each_generation_once(gateway, tools, upstream):
     project = create_scoped_project(gateway["admin"], gateway["auth"], [tools["Studio"]])
     url, cli = catalog(gateway, project), login(gateway)
-    assert admin(gateway, "GET", "api-keys") == []
+    assert admin(gateway, "GET", "api-keys")["items"] == []
 
     def check_image(result):
         assert not result["is_error"], result["structured_content"].get("error")
@@ -112,10 +113,10 @@ def test_sqlite_cli_image_edit_uses_explicit_slots_and_bills_each_generation_onc
     money(row["billing"], "0.04", 2)
     admin(gateway, "PUT", "user-quota/spend", {"spend_limit": "0.04"})
     assert generate(url, cli, "Studio", prompt="blocked") == (429, {"error": "user_spend_limit"})
-    admin(gateway, "PUT", f"projects/{project}", {"spend_limit": "0.04"})
+    admin(gateway, "PATCH", f"projects/{project}", {"spend_limit": "0.04"})
     assert send(inputs, files, payload).json() == {"error": "project_spend_limit"}
     assert download(url, login(gateway, project), output) == _png(255)
-    assert len(upstream.images) == 2 and admin(gateway, "GET", "api-keys") == []
+    assert len(upstream.images) == 2 and admin(gateway, "GET", "api-keys")["items"] == []
 
 
 def test_sqlite_cli_upstream_failure_and_direct_media_authorization(gateway, tools, upstream):
@@ -126,7 +127,12 @@ def test_sqlite_cli_upstream_failure_and_direct_media_authorization(gateway, too
     assert result["structured_content"]["error"]["code"] == "invalid_generation_output"
     assert "download_url" not in result["structured_content"]
     assert [r["prompt"] for r in upstream.images] == ["empty"]
-    admin(gateway, "PUT", "media-generation/config", {"image": {"enabled": False}})
+    current = admin(gateway, "GET", "media-generation/config")
+    admin(gateway, "PUT", "media-generation/config", {
+        "revision": current["revision"],
+        "image": {"enabled": False},
+        "speech": current["config"]["speech"],
+    })
     key = admin(gateway, "POST", "api-keys", {"name": "direct", "transparent_injection_enabled": False})
     auth = {"authorization": "Bearer " + key["key"]}
     assert generate(url, auth, "Studio", prompt="wrong credential")[0] == 401
@@ -172,15 +178,14 @@ def test_sqlite_cli_image_task_rechecks_generation_access_without_rebilling(gate
         def replace_config(value):
             _run_sql(env, [("UPDATE settings SET value=? WHERE name='media_generation_config'", (value,))])
             # 直接改库绕过运行时缓存；通过正常配置写入使宿主重新读取设置。
-            assert http_request("PUT", env["admin"] + "/api/v1/settings/platform_tool_display",
-                                {"value": "auto"}, env["auth"]) == (200, {"ok": True})
+            assert save_setting(env["admin"] + "/api/v1/settings/platform_tool_display", "auto", env["auth"])[0] == 200
 
         config, = fetch_row(env, "SELECT value FROM settings WHERE name='media_generation_config'")
         replace_config("invalid private config")
         assert call(url, cli, path=path) == (503, {"error": "configuration_unavailable"})
         replace_config(config)
         assert call(url, cli, path=path) == (200, completed)
-        admin(env, "PUT", f"projects/{project}", {"is_enabled": False})
+        admin(env, "PATCH", f"projects/{project}", {"is_enabled": False})
         assert call(url, cli, path=path)[1] == completed
         admin(env, "PUT", f"projects/{project}/features/media-generation/image", {
             "mode": "override", "config": {"enabled": False},

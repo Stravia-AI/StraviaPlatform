@@ -45,6 +45,7 @@ pub(crate) struct MemoryWorkerState {
     pub(crate) credentials: HashMap<String, WorkerCredentialRecord>,
     pub(crate) enrollment_tokens: HashMap<String, WorkerEnrollmentTokenRecord>,
     pub(crate) models: BTreeMap<(String, String, String), WorkerModelRecord>,
+    pub(crate) text_route_spaces: HashMap<String, String>,
     pub(crate) transfer_grants: HashMap<String, WorkerTransferGrantRecord>,
     pub(crate) engine_spec_caches: BTreeMap<(String, String), WorkerEngineSpecCacheRecord>,
     pub(crate) license_acceptances: BTreeMap<(String, String), WorkerModelLicenseAcceptanceRecord>,
@@ -60,6 +61,51 @@ fn now_ms() -> i64 {
 }
 
 impl MemoryWorkerState {
+    fn ensure_download_slot(
+        &self,
+        worker_id: &str,
+        engine_id: &str,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(job) = self.download_jobs.values().find(|job| {
+            job.worker_id == worker_id
+                && job.engine_id == engine_id
+                && job.worker_model_id == model
+                && job.status.is_active()
+        }) {
+            return Err(super::active_download_conflict(
+                model,
+                job.id.clone(),
+                job.status.as_str().to_owned(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn freeze_text_space(
+        &mut self,
+        route_key: &str,
+        purpose: Option<crate::db::models::RoutePurpose>,
+        targets: &[crate::db::models::TargetConfig],
+    ) -> anyhow::Result<()> {
+        let Some(purpose) = purpose.filter(|p| p.is_text_retrieval()) else {
+            return Ok(());
+        };
+        let frozen = self.text_route_spaces.get(route_key).map(String::as_str);
+        let models = targets.iter().map(|target| {
+            let (worker, engine, model) = target.destination.as_worker()?;
+            let record =
+                self.models
+                    .get(&(worker.to_string(), engine.to_string(), model.to_string()))?;
+            Some((record.engine_id.as_str(), &record.capabilities))
+        });
+        if let Some(space) = super::checked_text_space(purpose, frozen, models)? {
+            self.text_route_spaces.insert(route_key.to_owned(), space);
+        }
+        Ok(())
+    }
+
     fn worker_blockers(&self, worker_id: &str) -> Vec<ResourceBlocker> {
         let mut seen = std::collections::HashSet::new();
         self.route_bindings
@@ -200,10 +246,47 @@ impl WorkerStore for MemoryStorage {
         Ok(rows)
     }
 
+    async fn switch_remote_worker(
+        &self,
+        current_id: &str,
+        target_id: &str,
+    ) -> anyhow::Result<Option<(WorkerRecord, WorkerRecord)>> {
+        use WorkerAdminState::{Active, Disabled, Draining};
+        let mut state = self.worker_state.write().await;
+        let now = now_ms();
+        if current_id == target_id
+            || !state.workers.get(current_id).is_some_and(|w| {
+                w.deployment_mode == DeploymentMode::Remote
+                    && matches!(w.admin_state, Active | Draining)
+            })
+            || !state.workers.get(target_id).is_some_and(|w| {
+                w.deployment_mode == DeploymentMode::Remote
+                    && matches!(w.admin_state, Active | Draining | Disabled)
+            })
+            || !state.credentials.values().any(|c| {
+                c.worker_id == target_id
+                    && c.status == WorkerCredentialStatus::Active
+                    && c.expires_at.is_none_or(|expires| expires > now)
+            })
+        {
+            return Ok(None);
+        }
+        let mut change = |id: &str, next| {
+            let worker = state.workers.get_mut(id).expect("checked under write lock");
+            worker.admin_state = next;
+            worker.updated_at = now;
+            worker.clone()
+        };
+        Ok(Some((
+            change(current_id, Disabled),
+            change(target_id, Active),
+        )))
+    }
+
     async fn update_worker(
         &self,
         worker_id: &str,
-        input: UpdateWorker,
+        mut input: UpdateWorker,
     ) -> anyhow::Result<Option<WorkerRecord>> {
         if let Some(name) = input.name.as_deref() {
             normalize_non_empty(name, "worker name")?;
@@ -215,6 +298,7 @@ impl WorkerStore for MemoryStorage {
         let Some(worker) = state.workers.get_mut(worker_id) else {
             return Ok(None);
         };
+        input.apply_policy(&mut worker.node_policy);
         if let Some(name) = input.name {
             worker.name = normalize_non_empty(&name, "worker name")?;
         }
@@ -227,12 +311,28 @@ impl WorkerStore for MemoryStorage {
         if let Some(admin_state) = input.admin_state {
             worker.admin_state = admin_state;
         }
-        if let Some(node_policy) = input.node_policy {
-            worker.node_policy = node_policy;
-        }
         if let Some(cost_config_json) = input.cost_config_json {
             worker.cost_config_json = cost_config_json;
         }
+        worker.updated_at = now_ms();
+        Ok(Some(worker.clone()))
+    }
+
+    async fn set_extension_policy(
+        &self,
+        worker_id: &str,
+        namespace: &str,
+        policy: serde_json::Value,
+    ) -> anyhow::Result<Option<WorkerRecord>> {
+        let namespace = normalize_non_empty(namespace, "worker extension namespace")?;
+        let mut state = self.worker_state.write().await;
+        let Some(worker) = state.workers.get_mut(worker_id) else {
+            return Ok(None);
+        };
+        worker
+            .node_policy
+            .extension_policies
+            .insert(namespace, policy);
         worker.updated_at = now_ms();
         Ok(Some(worker.clone()))
     }
@@ -372,6 +472,16 @@ impl WorkerStore for MemoryStorage {
             token: stravia_worker_contract::RedactedSecret::new(raw_token),
             record,
         })
+    }
+
+    async fn enrollment_targets(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let state = self.worker_state.read().await;
+        Ok(state
+            .enrollment_tokens
+            .values()
+            .filter(|t| state.workers.contains_key(&t.worker_id))
+            .map(|t| (t.worker_id.clone(), t.token_hash.clone()))
+            .collect())
     }
 
     async fn list_enrollment_tokens(
@@ -1123,23 +1233,7 @@ impl WorkerStore for MemoryStorage {
             state.workers.contains_key(&worker_id),
             "worker not found: {worker_id}"
         );
-        if let Some(existing) = state.download_jobs.values().find(|job| {
-            job.worker_id == worker_id
-                && job.engine_id == engine_id
-                && job.worker_model_id == worker_model_id
-                && job.status.is_active()
-        }) {
-            return Err(ResourceInUseError::new(
-                "download job already active for model",
-                vec![ResourceBlocker {
-                    kind: "model_download_job".to_owned(),
-                    id: existing.id.clone(),
-                    label: existing.worker_model_id.clone(),
-                    detail: Some(existing.status.as_str().to_owned()),
-                }],
-            )
-            .into());
-        }
+        state.ensure_download_slot(&worker_id, &engine_id, &worker_model_id)?;
         let id = new_uuid_v7();
         let record = WorkerModelDownloadJobRecord {
             id: id.clone(),
@@ -1236,9 +1330,23 @@ impl WorkerStore for MemoryStorage {
             None => None,
         };
         let mut state = self.worker_state.write().await;
+        if transition
+            .expected_statuses
+            .contains(&WorkerDownloadJobStatus::Failed)
+            && transition.next_status.is_active()
+            && let Some(job) = state.download_jobs.get(job_id)
+            && job.status == WorkerDownloadJobStatus::Failed
+        {
+            state.ensure_download_slot(&job.worker_id, &job.engine_id, &job.worker_model_id)?;
+        }
         let Some(job) = state.download_jobs.get_mut(job_id) else {
             return Ok(None);
         };
+        if transition.expected_statuses == [WorkerDownloadJobStatus::Failed]
+            && job.status != WorkerDownloadJobStatus::Failed
+        {
+            return Ok(None);
+        }
         anyhow::ensure!(
             transition.expected_statuses.contains(&job.status),
             "unexpected download job status {}; expected one of {:?}",

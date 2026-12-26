@@ -20,6 +20,7 @@ pub struct ProviderNetworkPermission {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderConfigurationPreviewInput {
     #[serde(default)]
     pub provider_id: Option<String>,

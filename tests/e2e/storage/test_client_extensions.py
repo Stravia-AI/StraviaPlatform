@@ -15,7 +15,7 @@ from tests.common.helpers import http_bytes
 from tests.e2e.storage import client_dsh, client_hermes, client_openclaw, client_opencode, client_pi
 from tests.e2e.storage.test_cost_and_billing import admin
 from tests.e2e.storage.test_omp_client import (
-    _encoded, _png, _principal, _route, _scope, _tools, gateway, tools, upstream,
+    _encoded, _png, _principal, _route, _scope, _set_image_generation, _tools, gateway, tools, upstream,
 )
 
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
@@ -52,6 +52,35 @@ def _install(env, key, tool, models, tmp_path, *, web_search=True, image_generat
 def _openclaw_models(binary, home, cwd):
     result = client_openclaw.invoke(binary, home, cwd, "models", "list", "--refresh", "--provider", "stravia", "--json")
     return {model["key"] for model in json.loads(result)["models"]}
+
+
+def test_sqlite_model_catalog_separates_direct_discovery_from_tool_eligibility(gateway, upstream, tools):
+    chat = _route(gateway, upstream, "chat")
+    key = _principal(gateway, "catalog", chat, tools["Studio"], tools["lookup"])
+
+    def discover():
+        status, headers, raw = http_bytes("GET", f"{gateway['proxy']}/v1/models", headers={
+            "Authorization": f"Bearer {key['key']}",
+        })
+        assert status == 200
+        assert {k.lower(): v for k, v in headers.items()}["cache-control"] == "private, no-store"
+        payload = json.loads(raw)
+        assert payload["object"] == "list"
+        for row in payload["data"]:
+            assert set(row) == {"id", "display_name", "object", "created", "owned_by", "stravia"}
+        return {row["id"]: row["stravia"] for row in payload["data"]}
+
+    models = discover()
+    assert models.keys() == {"chat", "Studio"}
+    assert models["Studio"] == {"purpose": "image_generation", "capabilities": {"image_generation_tool": True}}
+    assert models["chat"]["capabilities"] == {"remote_compaction": True}
+    assert models["chat"]["thinking"]["default_level"] == "high"
+    assert "off" in models["chat"]["thinking"]["levels"]
+    assert "max_output_tokens" not in models["chat"]
+    _set_image_generation(gateway, False)
+    assert discover()["Studio"] == {"purpose": "image_generation"}
+    _scope(gateway, key, chat)
+    assert discover() == {"chat": models["chat"]}
 
 
 def test_sqlite_responses_finishes_assistant_item_after_platform_tools(gateway, upstream, tools):

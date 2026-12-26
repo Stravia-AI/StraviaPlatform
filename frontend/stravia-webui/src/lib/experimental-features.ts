@@ -17,6 +17,7 @@ export interface ExperimentalFeatureDefinition {
 export const EXPERIMENTAL_FEATURE_CATALOG = [
   { id: 'workers', label: m.app_shell_nav_workers },
   { id: 'stravia-cli', label: m.connect_stravia_cli },
+  { id: 'learn-ee', label: m.settings_about_learn_ee },
 ] as const satisfies readonly ExperimentalFeatureDefinition[]
 
 export type ExperimentalFeatureId = (typeof EXPERIMENTAL_FEATURE_CATALOG)[number]['id']

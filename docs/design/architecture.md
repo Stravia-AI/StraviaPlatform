@@ -157,7 +157,9 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 
 绑定 Provider 模型到已有路由时，一键绑定或指定 `route_id` 但省略 `priority` 的请求，默认加入同类型 Provider 且上游 `model` 完全相同的已启用目标中优先级最高的一层。类型按 `vendor` 区分，自定义连接按 `custom:<protocol>` 区分。没有匹配时加入路由中优先级最高的已启用层。新建路由和 Worker 绑定的默认优先级仍为 `0`。指定 `route_id` 和 `priority` 时使用指定层。
 
-管理端 `POST /api/v1/models/bind-batch` 接收 `{"items": [...]}`，包含 1–1024 条与 `POST /api/v1/models/bind` 相同的绑定请求；超出范围返回 HTTP 400 `BATCH_BIND_INVALID_SIZE`。同一路由按输入顺序累加目标，重复绑定不改写已有目标。整批成功返回 `{"data": null}`；某项校验失败时 `params.item_index` 指向从零开始的输入位置，整批不写入。存储或 I/O 故障返回 HTTP 500，不标注问题项。若返回 HTTP 500 `BATCH_BIND_REFRESH_FAILED`，整批已保存但路由刷新失败，应重新加载后核对。
+管理端只通过 `/api/v1/models` 管理路由。`{route_id}` 使用区分大小写的对外 `model_id`；路由记录 `id` 只用于项目等内部绑定。路由和目标状态列表均返回 `data: {items, total}`。`POST /api/v1/models` 可指定 `is_enabled: false` 直接创建禁用路由；`PATCH /api/v1/models/{route_id}` 只改提交的字段。两者均可用 `snapshots: [{provider_id, model}]` 为随请求提交的目标补建缺失快照，需要对应供应商模型的写权限。快照、目标和路由同事务提交。删除成功返回 HTTP 204。
+
+管理端 `POST /api/v1/models/actions/bind-batch` 接收 `{"items": [...]}`，包含 1–1024 条与 `POST /api/v1/models/actions/bind` 相同的绑定请求；超出范围返回 HTTP 400 `BATCH_BIND_INVALID_SIZE`。同一路由按输入顺序累加目标，重复绑定不改写已有目标。整批成功返回 HTTP 204；某项校验失败时 `params.item_index` 指向从零开始的输入位置，整批不写入。存储或 I/O 故障返回 HTTP 500，不标注问题项。若返回 HTTP 500 `BATCH_BIND_REFRESH_FAILED`，整批已保存但路由刷新失败。写后失败的 `commit_state` 为 `committed`，`retryable` 为 `false`，请通过路由列表或详情核对结果，不要重复提交。
 
 ### 分层选路
 
@@ -187,12 +189,14 @@ Target 保存启用状态、signed i32 Priority、First Token Timeout、Retry Bu
 - 明确的内容策略拒绝不重试、不切换目标，也不计入目标冷却。普通推理在输出前返回 HTTP 400 `content_filtered`；Open Responses 已开始输出时以 `response.failed` 结束。与供应商参数拒绝共用 15 分钟的精确请求缓存；命中时，同一调用方在同一路由上重发相同请求会在发送前收到 HTTP 400 `invalid_request`。修改输入后重新选路。
 - 非流式生成和独立 **Responses V2 Compact** 沿用共享空闲 deadline（默认 300 秒）及取消；即使压缩由 SSE 交付也不采用 First Token Timeout。独立 Compact 不参与普通推理重试或故障转移。
 - 上游明确 `Retry-After` 位于启用的 First Token Timeout 基准值以内时，若余量和重试资格允许，同 Target 等满再重发；基准值为 0 时不加这项时长上限。等待不小于剩余 deadline 时改选合格备用，无备用返回原上游错误。
-- 上游限流或额度错误的 `Retry-After` 严格大于启用的基准值时，按完整时长暂停该 Provider 的该上游模型，跨 Route 生效；同 Provider 其他模型照常选路，已发出的请求不中断。到期立即恢复，不需要半开探测。供应商额度成功刷新时，任一可比条目的剩余比例或同币种、同单位的余额较上次成功读取提高，也可解除该供应商的模型额度暂停。管理员可在供应商列表批量解除，或在上游模型列表单条解除；与供应商级额度守护、手动禁用和账号限制互不覆盖。
+- 上游限流或额度错误的 `Retry-After` 严格大于启用的基准值时，按完整时长暂停该 Provider 的该上游模型，跨 Route 生效；同 Provider 其他模型照常选路，已发出的请求不中断。到期立即恢复，不需要半开探测。供应商额度成功刷新时，若任一未耗尽条目较上次成功读取的剩余比例严格提高，或同单位、同币种的余额严格增加，可提前解除该供应商在刷新开始时已有的模型额度暂停。只比较同一连接身份、同一范围（账户或同一模型）下键和类型都相同的条目；`reset_at` 漂移或跨周期本身不算恢复。管理员可在供应商列表批量解除，或在上游模型列表单条解除；与供应商级额度守护、手动禁用和账号限制互不覆盖。
+  - 比较优先使用缓存中的上次成功读数。缓存失效时只取最近一批成功样本。样本按连接、账号和工作区隔离，改名或原样保存不切断历史；无法确认身份的旧样本不参与比较或预测。
+  - 成功刷新时先比较上次读数，再写入最新样本。仅当样本提交成功且确认额度增加时，才在写事务内核对供应商修订号、凭据状态、OAuth 连接及版本并尝试解除暂停。基线查询、样本写入或清除失败时维持暂停，不重试本次解除；可由管理员解除，也可等待下次真实恢复或暂停到期。只有最新样本成功提交后，重启时才能避免沿用更早的读数。
 - 其他超过启用基准值的 `Retry-After` 仍立即改选，原 Target 冷却 `min(target_cooldown_ms, Retry-After)`。冷却为 0 仍跳过本次 Target，不建共享等待。
 - 冷却结束不主动探测；下一次实际选中只原子发放一个半开名额。半开无额外预算重试，真实上游失败重新冷却；本地失败或取消只释放名额。明确未执行的续接恢复仍受其单次契约限制。
 
 共享失败计数、冷却、半开和运行预留仅存在于一个 Gateway 进程，重启不从诊断历史恢复；持久的禁用、凭据失效或额度暂停不因此解除。
-具体选路层次见 [ADR-0034](../adr/0034-layer-route-target-selection.md)。
+具体选路层次见 [ADR-0034](../adr/0034-layer-route-target-selection.md)；前缀视图、执行轨迹、有界亲和存储与观测单向接缝的演进边界见 [ADR-0119](../adr/0119-prefix-trajectory-affinity-and-observation-seams.md)。
 
 ### API Key 与 Root RPM
 

@@ -29,26 +29,30 @@ async fn route_fixture_with_protocol(
     Ok((data_dir, gateway, provider))
 }
 
+fn route_provider_input(name: &str, protocol: &str) -> CreateProvider {
+    CreateProvider {
+        name: Some(name.into()),
+        source: ProviderSourceInput::Custom {
+            vendor: "custom".into(),
+            channel: "default".into(),
+            protocol: Some(protocol.into()),
+            base_url: "http://127.0.0.1:9".into(),
+            models_source: None,
+            static_models: None,
+        },
+        credential: ProviderCredentialInput::None,
+        vendor_options: Default::default(),
+        proxy_mode: "none".into(),
+    }
+}
+
 async fn create_route_provider(
     admin: &AdminService,
     name: &str,
     protocol: &str,
 ) -> anyhow::Result<Provider> {
     let provider = admin
-        .create_provider(CreateProvider {
-            name: Some(name.into()),
-            source: ProviderSourceInput::Custom {
-                vendor: "custom".into(),
-                channel: "default".into(),
-                protocol: Some(protocol.into()),
-                base_url: "http://127.0.0.1:9".into(),
-                models_source: None,
-                static_models: None,
-            },
-            credential: ProviderCredentialInput::None,
-            vendor_options: Default::default(),
-            proxy_mode: "none".into(),
-        })
+        .create_provider(route_provider_input(name, protocol))
         .await?;
     admin
         .create_manual_provider_model(
@@ -128,7 +132,7 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
             })
             .await?;
         register_output_model(&admin, &other.id, "upstream-model", json!({
-            "limit":{"context":if native {128000} else {64000}},
+            "limit":{"context":if native {128000} else {256000}, "output": if native {None} else {Some(128000)}},
             "modalities":{"input":if native {vec!["text","image"]} else {vec!["text"]},"output":["text"]}
         })).await?;
         targets.push(json!({"backend_kind":"provider","provider_id":other.id,"model":"upstream-model","enabled":native}));
@@ -153,7 +157,27 @@ async fn remote_compaction_requires_every_configured_target() -> anyhow::Result<
         "disabled unsupported Target must still veto the flag"
     );
     assert_eq!(mixed.context_window, Some(128000));
+    assert_eq!(mixed.max_output_tokens, Some(32000));
+    let mut all_enabled = mixed.clone();
+    all_enabled.targets[2].enabled = true;
+    RouteModule::new(&gateway)
+        .refresh_route_target_projections(std::slice::from_mut(&mut all_enabled))
+        .await?;
+    assert_eq!(all_enabled.max_output_tokens, Some(128000));
     assert!(mixed.supports_image_input);
+    let mut catalog = [eligible.clone(), mixed.clone()];
+    for model in &mut catalog {
+        model.supports_remote_compaction = !model.supports_remote_compaction;
+        model.context_window = None;
+        model.max_output_tokens = None;
+    }
+    RouteModule::new(&gateway)
+        .project_public_catalog(&mut catalog)
+        .await?;
+    assert!(catalog[0].supports_remote_compaction);
+    assert!(!catalog[1].supports_remote_compaction);
+    assert_eq!(catalog[1].context_window, Some(128000));
+    assert_eq!(catalog[1].max_output_tokens, Some(32000));
     let listed = serde_json::to_value(admin.list_models().await?)?;
     assert_eq!(listed[0]["supports_remote_compaction"], json!(false));
 
@@ -438,6 +462,520 @@ async fn route_modality_switch_validates_disabled_targets_and_is_atomic() -> any
             .id,
         retained_dual_id
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_provider_targets_resolves_aliases_and_rejects_partial_inventory() -> anyhow::Result<()>
+{
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    let request_id = uuid::Uuid::new_v4();
+    let connect = || {
+        admin.connect_provider_copy(
+            &source.id,
+            request_id,
+            true,
+            route_provider_input("New account", &source.protocol),
+            None,
+        )
+    };
+    for id in ["zhipuai/glm-4.6", "blocked"] {
+        register_output_model(
+            &admin,
+            &source.id,
+            id,
+            json!({"modalities":{"output":["image"]}}),
+        )
+        .await?;
+    }
+    admin
+        .create_model(modality_route_input(
+            "images",
+            &source.id,
+            RoutePurpose::ImageGeneration,
+            &[("GLM-4.6", true), ("blocked", true)],
+        ))
+        .await?;
+    let blocked = admin.get_provider_model(&source.id, "blocked").await?;
+    let change = async |policy, revision| {
+        admin
+            .update_provider_model_selection(
+                &source.id,
+                "blocked",
+                UpdateProviderModelSelection { policy, revision },
+            )
+            .await
+    };
+    change(
+        ProviderModelSelectionPolicy::ForceDisabled,
+        blocked.revision,
+    )
+    .await?;
+    let error = connect().await.unwrap_err();
+    assert!(
+        error.to_string().contains("PROVIDER_MODEL_UNAVAILABLE"),
+        "{error}"
+    );
+    assert_eq!(admin.list_providers().await?.len(), 1);
+    assert_eq!(admin.get_model("images").await?.targets.len(), 2);
+    let blocked = admin.get_provider_model(&source.id, "blocked").await?;
+    change(ProviderModelSelectionPolicy::Auto, blocked.revision).await?;
+    let (destination, published) = connect().await?;
+    assert!(published);
+    assert_eq!(connect().await?.0.id, destination.id);
+    let route = admin.get_model("images").await?;
+    assert_eq!(route.targets.len(), 4);
+    assert!(route.targets.iter().any(|target| {
+        target
+            .provider_id()
+            .is_some_and(|id| id.as_str() == destination.id)
+            && target.model().unwrap().as_str() == "zhipuai/glm-4.6"
+    }));
+    assert!(
+        gateway
+            .storage
+            .provider_models()
+            .get(&destination.id, "GLM-4.6")
+            .await?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_provider_targets_does_not_collapse_exact_namespaces() -> anyhow::Result<()> {
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    let request_id = uuid::Uuid::new_v4();
+    let connect = || {
+        admin.connect_provider_copy(
+            &source.id,
+            request_id,
+            true,
+            route_provider_input("New account", &source.protocol),
+            None,
+        )
+    };
+    for id in ["a/model", "b/model"] {
+        register_output_model(
+            &admin,
+            &source.id,
+            id,
+            json!({"modalities":{"output":["text"]}}),
+        )
+        .await?;
+    }
+    admin
+        .create_model(modality_route_input(
+            "namespaced",
+            &source.id,
+            RoutePurpose::Inference,
+            &[("a/model", true), ("b/model", true)],
+        ))
+        .await?;
+    let (destination, published) = connect().await?;
+    assert!(published);
+    assert_eq!(connect().await?.0.id, destination.id);
+    let route = admin.get_model("namespaced").await?;
+    let mut models = route
+        .targets
+        .iter()
+        .filter(|target| {
+            target
+                .provider_id()
+                .is_some_and(|id| id.as_str() == destination.id)
+        })
+        .map(|t| t.model_str())
+        .collect::<Vec<_>>();
+    models.sort_unstable();
+    assert_eq!(models, ["a/model", "b/model"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_provider_targets_disabled_sibling_and_exact_unbind() -> anyhow::Result<()> {
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    let dest = create_route_provider(&admin, "Sibling", &source.protocol).await?;
+    for provider in [&source, &dest] {
+        for model in ["a/model", "b/model"] {
+            register_output_model(
+                &admin,
+                &provider.id,
+                model,
+                json!({"modalities":{"output":["text"]}}),
+            )
+            .await?;
+        }
+    }
+    let mut route = modality_route_input(
+        "siblings",
+        &source.id,
+        RoutePurpose::Inference,
+        &[("a/model", true), ("b/model", true)],
+    );
+    route.targets[1].provider_id = dest.id.clone();
+    admin.create_model(route).await?;
+    let set = async |policy| {
+        let model = admin.get_provider_model(&dest.id, "a/model").await?;
+        admin
+            .update_provider_model_selection(
+                &dest.id,
+                "a/model",
+                UpdateProviderModelSelection {
+                    policy,
+                    revision: model.revision,
+                },
+            )
+            .await
+    };
+    set(ProviderModelSelectionPolicy::ForceDisabled).await?;
+    let bind = || {
+        admin.bind_route(serde_json::from_value(json!({"backend_kind":"provider","route_id":"siblings","provider_id":dest.id,"model":"a/model"})).unwrap())
+    };
+    let error = bind().await.unwrap_err();
+    assert!(
+        error.to_string().contains("PROVIDER_MODEL_UNAVAILABLE"),
+        "{error}"
+    );
+    set(ProviderModelSelectionPolicy::Auto).await?;
+    bind().await?;
+    let remaining = RouteModule::new(&gateway)
+        .unbind(RouteUnbind {
+            route_id: "siblings".into(),
+            target: RouteUnbindTarget::Provider {
+                provider_id: dest.id.clone(),
+                model: "a/model".into(),
+            },
+        })
+        .await?
+        .unwrap();
+    assert_eq!(remaining.targets.len(), 2);
+    assert!(remaining.targets.iter().any(|target| {
+        target.provider_id().is_some_and(|p| p.as_str() == dest.id)
+            && target.model_str() == "b/model"
+    }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_provider_targets_rejects_missing_namespace_and_preserves_only_target()
+-> anyhow::Result<()> {
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    register_output_model(
+        &admin,
+        &source.id,
+        "b/model",
+        json!({"modalities":{"output":["text"]}}),
+    )
+    .await?;
+    admin
+        .create_model(modality_route_input(
+            "only-b",
+            &source.id,
+            RoutePurpose::Inference,
+            &[("b/model", true)],
+        ))
+        .await?;
+    let remaining = admin
+        .unbind_route(UnbindRouteInput::Provider {
+            route_id: "only-b".into(),
+            provider_id: source.id.clone(),
+            model: "a/model".into(),
+        })
+        .await?
+        .unwrap();
+    assert_eq!(remaining.targets[0].model_str(), "b/model");
+    assert!(admin.bind_route(serde_json::from_value(json!({"backend_kind":"provider","provider_id":source.id,"route_id":"only-b","model":"a/model"}))?).await.is_err());
+    let mut legacy = remaining
+        .targets
+        .iter()
+        .map(CreateTarget::from_target_config)
+        .collect::<Vec<_>>();
+    legacy[0].model = "a/model".into();
+    let record = RouteModule::new(&gateway).update_record(
+        remaining,
+        UpdateRoute {
+            targets: Some(legacy),
+            ..Default::default()
+        },
+    )?;
+    gateway.storage.routes().put(record).await?;
+    let error = admin
+        .connect_provider_copy(
+            &source.id,
+            uuid::Uuid::new_v4(),
+            true,
+            route_provider_input("Missing", &source.protocol),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("PROVIDER_MODEL_NOT_FOUND"),
+        "{error}"
+    );
+    assert_eq!(admin.list_providers().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_copy_and_deletion_take_routes_before_vendor_configuration() -> anyhow::Result<()>
+{
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    let vendor = gateway.vendor_plugins.configuration_guard("custom").await;
+    let copy = admin.connect_provider_copy(
+        &source.id,
+        uuid::Uuid::new_v4(),
+        true,
+        route_provider_input("Race", &source.protocol),
+        None,
+    );
+    tokio::pin!(copy);
+    let delete = admin.delete_provider(&source.id);
+    tokio::pin!(delete);
+    // 复制必须在等待配置锁时已经持有路由锁，此时删除排队而不能反向抢占。
+    let (saved, deleted) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            assert!(copy.as_mut().poll(cx).is_pending());
+            if gateway.route_media_mutation.try_lock().is_err() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        assert!(futures::poll!(&mut delete).is_pending());
+        drop(vendor);
+        tokio::join!(copy, delete)
+    })
+    .await?;
+    let (saved, published) = saved?;
+    assert!(published);
+    deleted?;
+    assert_eq!(admin.list_providers().await?[0].id, saved.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = stravia_core::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+    let gateway = Gateway::from_storage(
+        GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        },
+        std::sync::Arc::new(stravia_core::storage::SqliteStorage::from_pool(
+            pool.clone(),
+        )),
+    )
+    .await?;
+    let admin = gateway.admin();
+    let source = create_route_provider(&admin, "Original", "openai-compatible").await?;
+    let route = |name: &str| {
+        modality_route_input(
+            name,
+            &source.id,
+            RoutePurpose::Inference,
+            &[("upstream-model", true)],
+        )
+    };
+    admin.create_model(route("before")).await?;
+    let request_id = uuid::Uuid::new_v4();
+    let connect = || {
+        admin.connect_provider_copy(
+            &source.id,
+            request_id,
+            true,
+            route_provider_input("Atomic", &source.protocol),
+            None,
+        )
+    };
+    let set = async |policy| {
+        let model = admin
+            .get_provider_model(&source.id, "upstream-model")
+            .await?;
+        admin
+            .update_provider_model_selection(
+                &source.id,
+                "upstream-model",
+                UpdateProviderModelSelection {
+                    policy,
+                    revision: model.revision,
+                },
+            )
+            .await
+    };
+    // 预留后等待配置锁期间取消，不得把操作号留给一个不存在的连接。
+    let vendor = gateway.vendor_plugins.configuration_guard("custom").await;
+    {
+        let pending = connect();
+        tokio::pin!(pending);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            std::future::poll_fn(|cx| {
+                use std::future::Future;
+                assert!(pending.as_mut().poll(cx).is_pending());
+                if gateway.route_media_mutation.try_lock().is_err() {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await?;
+    }
+    drop(vendor);
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE providers RENAME TO unavailable_providers")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert!(crate::is_storage_error(&connect().await.unwrap_err()));
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE unavailable_providers RENAME TO providers")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    set(ProviderModelSelectionPolicy::ForceDisabled).await?;
+    assert!(
+        connect()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("PROVIDER_MODEL_UNAVAILABLE")
+    );
+    assert_eq!(admin.list_providers().await?.len(), 1);
+    assert_eq!(admin.get_model("before").await?.targets.len(), 1);
+    set(ProviderModelSelectionPolicy::Auto).await?;
+    // 丢弃 HTTP 调用后不再重提，完成屏障是提交任务释放路由锁。
+    let (entered, observed) = tokio::sync::oneshot::channel();
+    let (release, paused) = tokio::sync::oneshot::channel();
+    crate::runtime::runtime_state_from_gateway(&gateway, |state| {
+        state.copies.lock().lose_ack = Some((entered, paused))
+    });
+    let committed = {
+        let pending = connect();
+        tokio::pin!(pending);
+        tokio::select! {
+            result=&mut pending=>panic!("unexpected early response: {}",result.is_ok()),
+            id=tokio::time::timeout(std::time::Duration::from_secs(10),observed)=>id??,
+        }
+    };
+    release.send(()).unwrap();
+    drop(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            gateway.route_media_mutation.lock(),
+        )
+        .await?,
+    );
+    assert!(
+        gateway
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .any(|route| route.model_id == "before"
+                && route.targets.iter().any(|target| target
+                    .provider_id()
+                    .is_some_and(|id| id.as_str() == committed)))
+    );
+    assert_eq!(
+        committed,
+        admin.provider_copy_status(&source.id, request_id).await?.id
+    );
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE model_backends RENAME TO temporarily_unavailable")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let failed = admin.publish_provider_bindings().await.unwrap_err();
+    assert!(failed.to_string().contains("BATCH_BIND_REFRESH_FAILED"));
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("ALTER TABLE temporarily_unavailable RENAME TO model_backends")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let late = RouteModule::new(&gateway)
+        .prepare_create(route("after"))
+        .await?;
+    gateway.storage.routes().put(late).await?;
+    assert!(
+        !gateway
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .any(|r| r.model_id == "after")
+    );
+    admin.publish_provider_bindings().await?;
+    assert!(
+        gateway
+            .model_cache
+            .read()
+            .await
+            .models
+            .iter()
+            .any(|r| r.model_id == "after" && r.targets.len() == 1)
+    );
+    assert_eq!(admin.get_model("before").await?.targets.len(), 2);
+    assert_eq!(admin.get_model("after").await?.targets.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_provider_targets_requires_distinct_compatible_connections() -> anyhow::Result<()> {
+    let (_dir, gateway, source) = route_fixture().await?;
+    let admin = gateway.admin();
+    assert!(
+        admin
+            .ensure_copy_source(&source.id, &source)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("same provider")
+    );
+    for (vendor, channel, protocol) in [
+        ("custom", "default", "open-responses"),
+        ("custom", "other", "openai-compatible"),
+        ("openai", "default", "openai-compatible"),
+    ] {
+        let destination = gateway
+            .storage
+            .providers()
+            .create(CreateProviderRecord {
+                name: format!("{vendor}-{channel}-{protocol}"),
+                vendor: Some(vendor.into()),
+                channel: Some(channel.into()),
+                protocol: protocol.into(),
+                base_url: source.base_url.clone(),
+                preset_key: None,
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: source.auth_mode.clone(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        assert!(
+            admin
+                .ensure_copy_source(&source.id, &destination)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("must match")
+        );
+    }
     Ok(())
 }
 
@@ -4597,13 +5135,19 @@ async fn legacy_non_inference_thinking_map_does_not_block_bind_unbind_or_copy() 
     assert_eq!(after_unbind.targets.len(), 1);
     assert!(after_unbind.targets[0].thinking_level_map.is_empty());
 
-    // 3. Re-seed legacy thinking_level_map on provider_a, then copy_provider_targets into provider_b.
+    // 3. Re-seed legacy thinking_level_map on provider_a, then connect a fresh copy.
     let mut dirty_single = seed_legacy(&[&provider_a.id]);
     dirty_single.id = Some(bound.id);
     gateway.storage.routes().put(dirty_single).await?;
 
-    RouteModule::new(&admin.gw)
-        .copy_provider_targets(&provider_a.id, &provider_b.id)
+    admin
+        .connect_provider_copy(
+            &provider_a.id,
+            uuid::Uuid::new_v4(),
+            true,
+            route_provider_input("Legacy copy", &provider_a.protocol),
+            None,
+        )
         .await?;
     let after_copy = admin.get_model("legacy-img").await?;
     assert_eq!(after_copy.targets.len(), 2);
@@ -4731,6 +5275,199 @@ async fn bind_route_respects_explicit_purpose_for_multi_purpose_models() -> anyh
         .await
         .expect_err("unsupported explicit purpose must be rejected");
     assert!(unsupported.to_string().contains("ROUTE_PURPOSE_MISMATCH"));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_projection_clamps_max_output_to_context_window_and_preserves_source_metadata()
+-> anyhow::Result<()> {
+    use stravia_core::provider_models::{
+        NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+        ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState, SourceStamp,
+        UpdateProviderModel,
+    };
+
+    let (_dir, gateway, provider) = route_fixture_with_protocol("open-responses").await?;
+    let admin = gateway.admin();
+
+    // 通过存储写入模拟上游同步数据（含单目标 output > context 脏数据），确保 source_metadata_json 原样保留
+    for (model_id, limit) in [
+        (
+            "deepseek-v4.1-flash",
+            json!({ "context": 1_000_000, "output": 393_216 }),
+        ),
+        (
+            "gpt-6.3-astra",
+            json!({ "context": 272_000, "output": 128_000 }),
+        ),
+        (
+            "mid-target",
+            json!({ "context": 512_000, "output": 262_144 }),
+        ),
+        (
+            "near-limit",
+            json!({ "context": 272_000, "output": 262_144 }),
+        ),
+        (
+            "kimi-k2.7-code",
+            json!({ "context": 262_000, "output": 262_144 }),
+        ),
+        ("no-ctx-target", json!({ "output": 128_000 })),
+        (
+            "disabled-tiny-ctx",
+            json!({ "context": 16_384, "output": 500_000 }),
+        ),
+    ] {
+        let metadata = ProviderModelMetadata::from_source_value(
+            model_id,
+            json!({
+                "id": model_id,
+                "name": model_id,
+                "limit": limit,
+                "modalities": { "input": ["text"], "output": ["text"] }
+            }),
+        )?;
+        gateway
+            .storage
+            .provider_models()
+            .create(
+                NewProviderModelRecord {
+                    provider_id: provider.id.clone(),
+                    model_id: model_id.into(),
+                    source_kind: ProviderModelSourceKind::Discovered,
+                    snapshot_state: SnapshotState::Imported {
+                        source: SourceStamp::Discovery,
+                        pinned: Default::default(),
+                    },
+                    source_metadata: Some(metadata.clone()),
+                    metadata_source_provider_id: None,
+                    presence: ProviderModelPresence::Present,
+                    selection_policy: ProviderModelSelectionPolicy::Auto,
+                    metadata,
+                },
+                None,
+            )
+            .await?;
+    }
+
+    // 1. 复现 lead 混配：1M/393216 + 272k/128k + 512k/262144 + 禁用小窗口目标
+    let lead = admin
+        .create_model(modality_route_input(
+            "lead",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[
+                ("deepseek-v4.1-flash", true),
+                ("gpt-6.3-astra", true),
+                ("mid-target", true),
+                ("disabled-tiny-ctx", false),
+            ],
+        ))
+        .await?;
+    assert_eq!(lead.context_window, Some(272_000));
+    assert_eq!(lead.max_output_tokens, Some(272_000));
+
+    // 2. 单目标 ctx=272k, out=262144 与另一目标 ctx=1M, out=393216 混配：
+    //    先单目标钳制后 max 得 393216，最终仍须按 route.context_window=272000 再钳制为 272000
+    let mixed_near = admin
+        .create_model(modality_route_input(
+            "mixed-near",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("near-limit", true), ("deepseek-v4.1-flash", true)],
+        ))
+        .await?;
+    assert_eq!(mixed_near.context_window, Some(272_000));
+    assert_eq!(mixed_near.max_output_tokens, Some(272_000));
+
+    // 3. 单目标自身 output > context（262000 / 262144）：投影为 262000，原始 source_metadata 保持 262144
+    let kimi_route = admin
+        .create_model(modality_route_input(
+            "kimi-single",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("kimi-k2.7-code", true)],
+        ))
+        .await?;
+    assert_eq!(kimi_route.context_window, Some(262_000));
+    assert_eq!(kimi_route.max_output_tokens, Some(262_000));
+
+    let stored_kimi = gateway
+        .storage
+        .provider_models()
+        .get(&provider.id, "kimi-k2.7-code")
+        .await?
+        .expect("stored kimi");
+    assert_eq!(stored_kimi.metadata.registered_output(), Some(262_144));
+    assert_eq!(
+        stored_kimi
+            .source_metadata
+            .as_ref()
+            .and_then(|meta| meta.registered_output()),
+        Some(262_144)
+    );
+
+    let caps = admin
+        .get_model_capabilities(&provider.id, "kimi-k2.7-code")
+        .await?;
+    assert_eq!(caps.context_window, 262_000);
+    assert_eq!(caps.max_output_tokens, Some(262_000));
+
+    // 4. 有启用目标缺 context：route.context_window 为 None，各单目标已各自钳制后取 max，不捏造 route.context_window
+    let partial_ctx = admin
+        .create_model(modality_route_input(
+            "partial-ctx",
+            &provider.id,
+            stravia_core::db::models::RoutePurpose::Inference,
+            &[("kimi-k2.7-code", true), ("no-ctx-target", true)],
+        ))
+        .await?;
+    assert_eq!(partial_ctx.context_window, None);
+    assert_eq!(partial_ctx.max_output_tokens, Some(262_000));
+
+    // 5. 手动新建与手动编辑 limit.output > limit.context 返回明确校验错误
+    let create_err = register_output_model(
+        &admin,
+        &provider.id,
+        "manual-invalid",
+        json!({
+            "limit": { "context": 64_000, "output": 128_000 },
+            "modalities": { "input": ["text"], "output": ["text"] }
+        }),
+    )
+    .await
+    .expect_err("manual create with output > context must fail");
+    assert!(
+        create_err
+            .to_string()
+            .contains("PROVIDER_MODEL_INVALID_CHANGES"),
+        "unexpected error: {create_err}"
+    );
+
+    let gpt_detail = admin
+        .get_provider_model(&provider.id, "gpt-6.3-astra")
+        .await?;
+    let update_err = admin
+        .update_provider_model(
+            &provider.id,
+            "gpt-6.3-astra",
+            UpdateProviderModel {
+                revision: gpt_detail.revision,
+                changes: std::collections::BTreeMap::from([(
+                    "limit.output".into(),
+                    json!(300_000),
+                )]),
+            },
+        )
+        .await
+        .expect_err("manual update with output > context must fail");
+    assert!(
+        update_err
+            .to_string()
+            .contains("PROVIDER_MODEL_INVALID_CHANGES"),
+        "unexpected error: {update_err}"
+    );
 
     Ok(())
 }

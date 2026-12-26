@@ -7,6 +7,102 @@ pub(super) struct PostgresProviderStore {
     pub(super) plugin_store: PluginStore,
 }
 
+async fn ensure_unique_name(
+    tx: &mut sqlx::PgConnection<'_>,
+    name: &str,
+    exclude: Option<&str>,
+) -> anyhow::Result<()> {
+    use futures::TryStreamExt;
+    let normalized = name.trim().to_lowercase();
+    // 同名写入跨实例串行；锁在事务结束时释放，等待后再读已提交行。
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&normalized)
+        .execute(&mut *tx)
+        .await?;
+    let mut names = sqlx::query_scalar::<_, String>(
+        "SELECT name FROM providers WHERE $1::text IS NULL OR id <> $1",
+    )
+    .bind(exclude)
+    .fetch(&mut *tx);
+    while let Some(saved) = names.try_next().await? {
+        anyhow::ensure!(
+            saved.trim().to_lowercase() != normalized,
+            "Provider name already exists"
+        );
+    }
+    Ok(())
+}
+
+pub(super) async fn insert_provider(
+    tx: &mut sqlx::PgConnection<'_>,
+    input: &Provider,
+) -> anyhow::Result<()> {
+    ensure_unique_name(tx, &input.name, None).await?;
+    let vendor = normalize_provider_vendor(input.vendor.as_deref());
+    let models_source = input
+        .models_source
+        .as_deref()
+        .filter(|v| !v.trim().is_empty());
+    if !is_valid_provider_auth_mode(&input.auth_mode) {
+        anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
+    }
+    sqlx::query(
+    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+            )
+            .bind(&input.id)
+            .bind(input.name.trim())
+            .bind(vendor)
+            .bind(input.protocol.trim())
+            .bind(input.base_url.trim())
+            .bind(&input.preset_key)
+            .bind(&input.channel)
+            .bind(models_source)
+            .bind(&input.static_models)
+            .bind(&input.api_key)
+            .bind(&input.adapter_credentials)
+            .bind(&input.vendor_options)
+            .bind(&input.auth_mode)
+            .bind(&input.proxy_mode)
+            .execute(&mut *tx)
+            .await?;
+    Ok(())
+}
+
+async fn clear_replaced_account_hold(
+    tx: &mut sqlx::PgConnection<'_>,
+    id: &str,
+    credentials_changed: bool,
+) -> anyhow::Result<()> {
+    let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_micros = chrono::Utc::now().timestamp_micros();
+    sqlx::query(
+                "UPDATE provider_account_holds
+                 SET held = FALSE,
+                     reason = NULL,
+                     source_operation = NULL,
+                     account_label = NULL,
+                     action_url = NULL,
+                     learn_more_url = NULL,
+                     held_at = NULL,
+                     updated_at = $1,
+                     cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
+                 WHERE provider_id = $3 AND held
+                   AND (reason <> 'appeal_required' OR $4 OR EXISTS (
+                       SELECT 1 FROM provider_oauth_credentials AS oauth
+                       WHERE oauth.provider_id = provider_account_holds.provider_id
+                         AND oauth.connection_id IS DISTINCT FROM provider_account_holds.evidence_oauth_connection_id
+                   ))",
+            )
+            .bind(&now_iso)
+            .bind(now_micros)
+            .bind(id)
+            .bind(credentials_changed)
+            .execute(&mut *tx)
+            .await?;
+
+    Ok(())
+}
+
 #[async_trait]
 impl ProviderStore for PostgresProviderStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
@@ -33,33 +129,17 @@ impl ProviderStore for PostgresProviderStore {
         let id = stravia_runtime_contract::identifier::new_type_id(
             stravia_runtime_contract::identifier::prefix::PRV,
         );
-        let vendor = normalize_provider_vendor(input.vendor.as_deref());
-        let models_source = input.effective_models_source().map(ToString::to_string);
-        if !is_valid_provider_auth_mode(&input.auth_mode) {
-            anyhow::bail!("unsupported provider auth_mode: {}", input.auth_mode);
-        }
-        sqlx::query(
-    "INSERT INTO providers (id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials, vendor_options, auth_mode, proxy_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
-            )
-            .bind(&id)
-            .bind(input.name.trim())
-            .bind(vendor)
-            .bind(input.protocol.trim())
-            .bind(input.base_url.trim())
-            .bind(input.preset_key)
-            .bind(input.channel)
-            .bind(models_source)
-            .bind(input.static_models)
-            .bind(input.api_key)
-            .bind(input.adapter_credentials)
-            .bind(input.vendor_options)
-            .bind(input.auth_mode)
-            .bind(input.proxy_mode)
-            .execute(&self.pool)
-            .await?;
-        self.get(&id)
-            .await?
-            .context("provider missing after create")
+        let mut tx = self.pool.begin().await?;
+        insert_provider(&mut tx, &input.into_provider(id.clone())).await?;
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
+        tx.commit().await?;
+        Ok(saved)
     }
 
     async fn update(&self, id: &str, input: UpdateProvider) -> anyhow::Result<Provider> {
@@ -71,6 +151,11 @@ impl ProviderStore for PostgresProviderStore {
         .fetch_optional(&mut *tx)
         .await?
         .context("provider not found for update")?;
+        if let Some(name) = input.name.as_deref()
+            && name != current.name
+        {
+            ensure_unique_name(&mut tx, name, Some(id)).await?;
+        }
         // ADR-0073：黑名单字段之外的写入视为新凭据证据，恢复 ok。不能无条件
         // 回写 credential_status——并发 mark 可能在本 UPDATE 之间落库。
         let reset_credential_status =
@@ -145,35 +230,44 @@ impl ProviderStore for PostgresProviderStore {
             .execute(&mut *tx)
             .await?;
         if reset_credential_status {
-            let now_iso = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let now_micros = chrono::Utc::now().timestamp_micros();
-            sqlx::query(
-                "UPDATE provider_account_holds
-                 SET held = FALSE,
-                     reason = NULL,
-                     source_operation = NULL,
-                     account_label = NULL,
-                     action_url = NULL,
-                     learn_more_url = NULL,
-                     held_at = NULL,
-                     updated_at = $1,
-                     cleared_at_micros = GREATEST(cleared_at_micros, evidence_at_micros, $2)
-                 WHERE provider_id = $3 AND held
-                   AND (reason <> 'appeal_required' OR $4 OR EXISTS (
-                       SELECT 1 FROM provider_oauth_credentials AS oauth
-                       WHERE oauth.provider_id = provider_account_holds.provider_id
-                         AND oauth.connection_id IS DISTINCT FROM provider_account_holds.evidence_oauth_connection_id
-                   ))",
-            )
-            .bind(&now_iso)
-            .bind(now_micros)
-            .bind(id)
-            .bind(credentials_changed)
-            .execute(&mut *tx)
-            .await?;
+            clear_replaced_account_hold(&mut tx, id, credentials_changed).await?;
         }
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
         tx.commit().await?;
-        self.get(id).await?.context("provider missing after update")
+        Ok(saved)
+    }
+
+    async fn bind_oauth(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        input: UpsertOAuthCredential,
+    ) -> anyhow::Result<Provider> {
+        let mut tx = self.pool.begin().await?;
+        let result=sqlx::query("UPDATE providers SET auth_mode='oauth', api_key='', adapter_credentials='{}', credential_status='ok', credential_invalid_at=NULL, revision=revision+1, updated_at=CURRENT_TIMESTAMP WHERE id=$1 AND revision=$2").bind(id).bind(expected_revision).execute(&mut *tx).await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "provider changed while binding authentication credentials"
+        );
+        super::oauth::write_oauth(&mut tx, id, input).await?;
+        clear_replaced_account_hold(&mut tx, id, false).await?;
+        let saved = sqlx::query_as::<_, ProviderWithBasis>(sqlx::AssertSqlSafe(provider_select(
+            Some("WHERE id = $1"),
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        .decode()?;
+        tx.commit()
+            .await
+            .context(crate::storage::traits::BindingCommitUnknown)?;
+        Ok(saved)
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -525,6 +619,53 @@ impl ProviderStore for PostgresProviderStore {
             "INSERT INTO provider_model_allowance_suspensions (provider_id, model_id, observed_at_micros, until_ms) VALUES ($1, $2, $3, $4) ON CONFLICT (provider_id, model_id) DO UPDATE SET observed_at_micros = GREATEST(provider_model_allowance_suspensions.observed_at_micros, excluded.observed_at_micros), until_ms = GREATEST(provider_model_allowance_suspensions.until_ms, excluded.until_ms)",
         ).bind(provider_id).bind(model_id).bind(observed_at_micros).bind(until_ms).execute(&self.pool).await?;
         Ok(())
+    }
+
+    async fn allowance_credentials_current(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar(crate::storage::sql::ALLOWANCE_CREDENTIALS_CURRENT)
+                .bind(provider_id)
+                .bind(expected.provider_revision)
+                .bind(expected.oauth_status_version)
+                .bind(connection_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn resume_model_allowance_suspensions(
+        &self,
+        provider_id: &str,
+        expected: ProviderCredentialVersion,
+        connection_id: Option<&str>,
+        observed_through_micros: i64,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT id FROM providers WHERE id = $1 FOR UPDATE")
+            .bind(provider_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT provider_id FROM provider_oauth_credentials WHERE provider_id = $1 FOR UPDATE",
+        )
+        .bind(provider_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let result = sqlx::query(crate::storage::sql::RESUME_MODEL_ALLOWANCE)
+            .bind(provider_id)
+            .bind(expected.provider_revision)
+            .bind(expected.oauth_status_version)
+            .bind(connection_id)
+            .bind(observed_through_micros)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn clear_model_allowance_suspensions(
@@ -966,6 +1107,24 @@ mod tests {
                 pool,
             },
         )))
+    }
+
+    #[tokio::test]
+    async fn oauth_binding_generation() -> anyhow::Result<()> {
+        let Some((isolated, store)) = store().await? else {
+            return Ok(());
+        };
+        let result = async {
+            let provider = create_provider(&store, "oauth-recovery").await?;
+            let oauth = PostgresOAuthCredentialStore {
+                pool: store.pool.clone(),
+            };
+            crate::storage::traits::verify_oauth_binding_generation(&store, &oauth, &provider.id)
+                .await
+        }
+        .await;
+        cleanup(isolated, store).await?;
+        result
     }
 
     #[tokio::test]

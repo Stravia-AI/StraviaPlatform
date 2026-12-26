@@ -142,6 +142,8 @@ define_open_string_enum! {
     pub enum ModelPurposeKind {
         AudioSpeech => "audio_speech",
         AudioTranscription => "audio_transcription",
+        Embedding => "embedding",
+        Rerank => "rerank",
         ImageGeneration => "image_generation",
         MediaPreprocess => "media_preprocess",
     }

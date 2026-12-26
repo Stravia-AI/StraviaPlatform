@@ -6,21 +6,103 @@ use serde::Deserialize;
 use stravia_admin::GatewayAdminExt;
 use stravia_core::Gateway;
 
-#[derive(Debug, Deserialize)]
-pub(super) struct PerformanceRecordingUpdate {
+use super::{cli::catalog::DiagnosticAccess, observations::schema};
+use crate::operations::OperationRegistry;
+use stravia_api_contract::{Action, ErrorEnvelope, Guard, Idempotency, OperationMeta, Permission};
+use utoipa_axum::routes;
+
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default();
+    macro_rules! diagnostic {
+        ($handler:ident,$id:literal,$command:literal,$action:ident,$guard:ident,$idem:ident,$secret:literal) => {{
+            registry = registry
+                .routes(routes!($handler))
+                .expect("invalid diagnostic route");
+            registry.operations.push(OperationMeta {
+                operation_id: $id,
+                command: &["performance", $command],
+                permissions: &[Permission {
+                    resource: "performance",
+                    action: Action::$action,
+                }],
+                guard: Guard::$guard,
+                secret_output: $secret,
+                idempotency: Idempotency::$idem,
+                dry_run: false,
+                sources: &[],
+            });
+        }};
+    }
+    diagnostic!(
+        recording_state,
+        "performance_recording",
+        "recording",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        update_recording_state,
+        "performance_recording_update",
+        "set-recording",
+        ManageSecurity,
+        Confirm,
+        None,
+        false
+    );
+    diagnostic!(
+        metrics,
+        "performance_snapshot",
+        "snapshot",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        timeline,
+        "performance_timeline",
+        "timeline",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    diagnostic!(
+        export,
+        "performance_export",
+        "export",
+        Read,
+        Direct,
+        Idempotent,
+        false
+    );
+    registry
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+struct PerformanceRecordingUpdate {
     enabled: bool,
     #[serde(default)]
     duration_secs: Option<u64>,
 }
 
 /// 查询按需性能录制状态（独立于常驻飞行记录器）。
-pub(super) async fn recording_state(State(gateway): State<Gateway>) -> Response {
+#[utoipa::path(get,path="/performance/recording",operation_id="performance_recording",tag="performance",
+responses((status=200,description="recording",body=schema::ObservationResult<schema::PerformanceRecordingState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn recording_state(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     Json(serde_json::json!({ "data": gateway.admin().performance_recording_state() }))
         .into_response()
 }
 
 /// 开启或停止按需性能录制，最长 15 分钟自动停止。
-pub(super) async fn update_recording_state(
+#[utoipa::path(put,path="/performance/recording",operation_id="performance_recording_update",tag="performance",
+request_body=PerformanceRecordingUpdate,
+responses((status=200,description="set-recording",body=schema::ObservationResult<schema::PerformanceRecordingState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn update_recording_state(
+    _access: DiagnosticAccess,
     State(gateway): State<Gateway>,
     Json(update): Json<PerformanceRecordingUpdate>,
 ) -> Response {
@@ -31,7 +113,9 @@ pub(super) async fn update_recording_state(
 }
 
 /// Authenticated admin export: Prometheus text exposition format version 0.0.4.
-pub(super) async fn metrics(State(gateway): State<Gateway>) -> Response {
+#[utoipa::path(get,path="/performance/snapshot",operation_id="performance_snapshot",tag="performance",
+responses((status=200,description="snapshot",body=String,content_type="text/plain"),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn metrics(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let mut response = match gateway.admin().performance_metrics() {
         Some(body) => (StatusCode::OK, body).into_response(),
         None => (
@@ -50,7 +134,9 @@ pub(super) async fn metrics(State(gateway): State<Gateway>) -> Response {
 }
 
 /// 管理员导出本轮 Chrome Trace；磁盘历史读取不占用异步执行线程。
-pub(super) async fn timeline(State(gateway): State<Gateway>) -> Response {
+#[utoipa::path(get,path="/performance/timeline",operation_id="performance_timeline",tag="performance",
+responses((status=200,description="timeline",body=schema::PerformanceTimeline),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn timeline(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let snapshot =
         tokio::task::spawn_blocking(move || gateway.admin().performance_timeline()).await;
     let response = match snapshot {
@@ -68,7 +154,9 @@ pub(super) async fn timeline(State(gateway): State<Gateway>) -> Response {
 }
 
 /// 管理员一次下载指标与时间线的 zip；读取磁盘历史、序列化与压缩均在阻塞线程完成。
-pub(super) async fn export(State(gateway): State<Gateway>) -> Response {
+#[utoipa::path(get,path="/performance/export",operation_id="performance_export",tag="performance",
+responses((status=200,description="export",body=inline(schema::DiagnosticArchive),content_type="application/zip"),(status="default",description="Request failed",body=ErrorEnvelope)))]
+async fn export(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let archive = tokio::task::spawn_blocking(move || gateway.admin().performance_archive()).await;
     let response = match archive {
         Ok(Ok(Some(bytes))) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),

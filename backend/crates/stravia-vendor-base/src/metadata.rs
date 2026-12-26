@@ -553,6 +553,33 @@ fn custom_standard() -> (
             label: label(),
         })
         .collect();
+    let mut instructions = string_field(
+        "mid_conversation_system",
+        crate::messages::mid_conversation_system(),
+        false,
+        false,
+    );
+    instructions.kind = ConfigFieldKind::Enum {
+        options: [
+            ("auto", crate::messages::mid_conversation_auto()),
+            ("native", crate::messages::mid_conversation_native()),
+            (
+                "user_reminder",
+                crate::messages::mid_conversation_reminder(),
+            ),
+        ]
+        .into_iter()
+        .map(|(value, label)| stravia_vendor_sdk::EnumOption {
+            value: value.into(),
+            label,
+        })
+        .collect(),
+    };
+    instructions.description = Some(crate::messages::mid_conversation_description());
+    instructions.group = Some("advanced".into());
+    instructions.max_length = None;
+    instructions.default_json = Some(Value::String("auto".into()));
+    descriptor.2.push(instructions);
     let mut reasoning_field = string_field(
         "reasoning_field",
         crate::messages::reasoning_field(),

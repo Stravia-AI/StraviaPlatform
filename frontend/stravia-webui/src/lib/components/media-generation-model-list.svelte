@@ -1,6 +1,6 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { localizeMediaGenerationError } from '#lib/media-generation.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -37,7 +37,7 @@ const sortedRoutes = $derived(
       title={kind === 'image'
         ? m.media_generation_image_routes_not_loaded()
         : m.media_generation_speech_routes_not_loaded()}
-      message={localizeBackendErrorMessage(error)}
+      message={localizeMediaGenerationError(kind, error)}
       {retry}
       {retrying} />
   </div>

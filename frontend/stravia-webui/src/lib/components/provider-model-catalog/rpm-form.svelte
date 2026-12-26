@@ -34,6 +34,7 @@ let {
 
 const id = $props.id()
 const write = createRpmWriter()
+let original: typeof query.data
 const embedded = $derived(Boolean(onSubmitDetail))
 let form: HTMLFormElement
 let draft = $state({ providerId: '', modelId: '', limit: '', baseline: '', initialized: false })
@@ -54,6 +55,7 @@ $effect(() => {
     // 缓存刷新只同步未编辑表单，不能覆盖用户正在输入的草稿。
     if (data && draft.limit === draft.baseline) {
       const destination = data.destinations.find((item) => item.provider_id === provider && item.model === model)
+      original = data
       draft.limit = destination?.rpm_limit ? String(destination.rpm_limit) : ''
       draft.baseline = draft.limit
       draft.initialized = true
@@ -63,7 +65,7 @@ $effect(() => {
 
 /** Save only this destination, retaining the editable value and field error on failure. */
 export async function save(): Promise<void> {
-  if (saving || !ready || query.error || !form.reportValidity()) return
+  if (saving || !ready || !original || query.error || !form.reportValidity()) return
   const provider = providerId
   const model = modelId
   const submitted = draft
@@ -72,14 +74,13 @@ export async function save(): Promise<void> {
   onSavingChange?.(true)
   error = ''
   try {
-    await write((latest) => {
-      const destinations = latest.destinations.filter(
-        (item) => !(item.provider_id === provider && item.model === model),
-      )
-      if (rpmLimit !== null) destinations.push({ provider_id: provider, model, rpm_limit: rpmLimit })
-      return { ...latest, destinations }
-    })
+    const destinations = original.destinations.filter(
+      (item) => !(item.provider_id === provider && item.model === model),
+    )
+    if (rpmLimit !== null) destinations.push({ provider_id: provider, model, rpm_limit: rpmLimit })
+    const saved = await write({ ...original, destinations })
     if (draft === submitted) {
+      original = saved
       draft.baseline = draft.limit
       onDirtyChange?.(false)
     }

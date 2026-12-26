@@ -8,11 +8,19 @@ import ImportIcon from '@lucide/svelte/icons/import'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { isDesktopWorkerAvailable, pickDesktopWorkerPath } from '#lib/desktop-worker.js'
 import { localizeDesktopWorkerError } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
+import {
+  AUDIO_ENGINE,
+  TEXT_ENGINE,
+  supportsTextRetrieval,
+  textCapabilityLabels,
+  textErrorHint,
+} from '#lib/worker-text.js'
+import WorkerEnginePicker from './worker-engine-picker.svelte'
 import type { LocalModelCandidate, WorkerDetailView } from '#lib/types/worker.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -31,6 +39,8 @@ interface Props {
 let { open = $bindable(false), worker, onImported }: Props = $props()
 
 const queryClient = useQueryClient()
+const modelLocked = workerWriteGuard(queryClient, 'worker-models')
+const verifying = $derived(modelLocked(worker.id))
 const isOnline = $derived(worker.connection_state === 'online' && worker.admin_state !== 'revoked')
 const canPickLocalPath = $derived(isDesktopWorkerAvailable() && worker.deployment_mode === 'managed_sidecar')
 
@@ -41,7 +51,8 @@ interface CandidateDraft {
 }
 
 let pathInput = $state('')
-let engineIdInput = $state('audio.cpp')
+let engineIdInput = $state<string>(AUDIO_ENGINE)
+const engineAvailable = $derived(engineIdInput !== TEXT_ENGINE || supportsTextRetrieval(worker))
 let copyIntoPool = $state(true)
 let pickingMode = $state<'directory' | 'file' | null>(null)
 let probing = $state(false)
@@ -53,14 +64,23 @@ let candidateDrafts = $state<CandidateDraft[]>([])
 
 const selectedDrafts = $derived(candidateDrafts.filter((d) => d.selected))
 
-function resetState(): void {
-  pathInput = ''
-  engineIdInput = 'audio.cpp'
-  copyIntoPool = true
+function clearProbe(): void {
   probeError = ''
   importError = ''
   probedOnce = false
   candidateDrafts = []
+}
+
+function resetState(): void {
+  pathInput = ''
+  engineIdInput = AUDIO_ENGINE
+  copyIntoPool = true
+  clearProbe()
+}
+
+function changePath(path: string): void {
+  pathInput = path
+  clearProbe()
 }
 
 function handleOpenChange(nextOpen: boolean): void {
@@ -79,7 +99,7 @@ async function handlePickPath(mode: 'directory' | 'file'): Promise<void> {
       title: mode === 'directory' ? m.workers_import_pick_folder_title() : m.workers_import_pick_file_title(),
     })
     if (picked) {
-      pathInput = picked
+      changePath(picked)
     }
   } catch (error) {
     probeError = localizeDesktopWorkerError(error)
@@ -88,22 +108,27 @@ async function handlePickPath(mode: 'directory' | 'file'): Promise<void> {
   }
 }
 
+function localModelError(error: { code: string; message: string }): string {
+  if (engineIdInput === TEXT_ENGINE) {
+    const hint = error.code === 'invalid_input' ? m.workers_text_model_invalid() : textErrorHint(error.code)
+    if (hint) return `${hint} ${error.message}`
+  }
+  return localizeBackendErrorMessage(error)
+}
+
 async function handleProbe(event: SubmitEvent): Promise<void> {
   event.preventDefault()
   const trimmed = pathInput.trim()
-  if (!trimmed || probing || importing) return
+  if (!trimmed || probing || importing || !engineAvailable || !isOnline) return
 
   probing = true
-  probeError = ''
-  importError = ''
+  clearProbe()
   try {
-    const resp = await admin.workers.models.probeLocal(worker.id, {
-      path: trimmed,
-      engine_id: engineIdInput.trim() || undefined,
-    })
+    const resp = await admin.workers.models.probeLocal(worker.id, { path: trimmed, engine_id: engineIdInput })
     if (resp.error) {
-      probeError = resp.error.message
-      candidateDrafts = []
+      probeError = localModelError(resp.error)
+    } else if (resp.candidates.some((candidate) => candidate.engine_id !== engineIdInput)) {
+      probeError = m.route_purpose_mismatch()
     } else {
       candidateDrafts = resp.candidates.map((candidate) => ({
         candidate,
@@ -121,7 +146,7 @@ async function handleProbe(event: SubmitEvent): Promise<void> {
 }
 
 async function handleImport(): Promise<void> {
-  if (importing || probing || selectedDrafts.length === 0) return
+  if (verifying || importing || probing || !engineAvailable || !isOnline || selectedDrafts.length === 0) return
   for (const draft of selectedDrafts) {
     if (!draft.modelId.trim()) {
       importError = m.workers_import_model_id_required()
@@ -133,29 +158,29 @@ async function handleImport(): Promise<void> {
   importError = ''
   let importedCount = 0
   try {
-    for (const draft of selectedDrafts) {
-      const resp = await admin.workers.models.importLocal(worker.id, {
-        engine_id: draft.candidate.engine_id,
-        worker_model_id: draft.modelId.trim(),
-        source_paths: draft.candidate.files,
-        copy_into_pool: copyIntoPool,
-      })
-      if (resp.error) {
-        throw new Error(resp.error.message)
+    await runWorkerWrite(queryClient, 'worker-models', worker.id, async () => {
+      for (const draft of selectedDrafts) {
+        const resp = await admin.workers.models.importLocal(worker.id, {
+          engine_id: draft.candidate.engine_id,
+          worker_model_id: draft.modelId.trim(),
+          source_paths: draft.candidate.files,
+          copy_into_pool: copyIntoPool,
+        })
+        if (resp.error) {
+          throw new Error(localModelError(resp.error))
+        }
+        draft.selected = false
+        importedCount += 1
       }
-      importedCount += 1
-    }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] }),
-      queryClient.invalidateQueries({ queryKey: ['worker', worker.id] }),
-    ])
+    })
+    void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
     toast.success(m.workers_import_success({ count: importedCount }))
     open = false
     resetState()
     onImported?.()
   } catch (error) {
     importError = localizeBackendErrorMessage(error)
-    if (importedCount > 0) {
+    if (importedCount > 0 && !verifying) {
       await queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })
     }
   } finally {
@@ -170,6 +195,12 @@ async function handleImport(): Promise<void> {
     class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-lg"
     showCloseButton={!probing && !importing}>
     <Dialog.Header>
+      {#if verifying && !importing}<Button
+          type="button"
+          variant="outline"
+          onclick={() => queryClient.invalidateQueries({ queryKey: ['worker-models', worker.id] })}>
+          {m.workers_switch_refresh()}
+        </Button>{/if}
       <Dialog.Title>{m.workers_import_dialog_title()}</Dialog.Title>
       <Dialog.Description>{m.workers_import_dialog_desc()}</Dialog.Description>
     </Dialog.Header>
@@ -179,7 +210,7 @@ async function handleImport(): Promise<void> {
     {/if}
 
     <form class="flex flex-col gap-3" onsubmit={handleProbe}>
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_9rem]">
+      <Field.Group class="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto]">
         <Field.Field>
           <Field.Label for="worker-import-path">{m.workers_import_path_label()}</Field.Label>
           {#if canPickLocalPath}
@@ -188,8 +219,8 @@ async function handleImport(): Promise<void> {
                 id="worker-import-path"
                 class="min-w-0 flex-1 font-technical text-xs"
                 disabled={!isOnline || probing || importing || pickingMode !== null}
-                bind:value={pathInput}
-                placeholder="/models/kokoro-v1.0.gguf" />
+                bind:value={() => pathInput, changePath}
+                placeholder="/models/model.gguf" />
               <Button
                 type="button"
                 variant="outline"
@@ -223,27 +254,26 @@ async function handleImport(): Promise<void> {
               id="worker-import-path"
               class="font-technical text-xs"
               disabled={!isOnline || probing || importing}
-              bind:value={pathInput}
-              placeholder="/models/kokoro-v1.0.gguf" />
+              bind:value={() => pathInput, changePath}
+              placeholder="/models/model.gguf" />
           {/if}
         </Field.Field>
-        <Field.Field>
-          <Field.Label for="worker-import-engine">{m.workers_import_engine_label()}</Field.Label>
-          <Input
-            id="worker-import-engine"
-            class="font-technical text-xs"
-            disabled={!isOnline || probing || importing}
-            bind:value={engineIdInput}
-            placeholder="audio.cpp" />
-        </Field.Field>
-      </div>
+        <WorkerEnginePicker
+          {worker}
+          value={engineIdInput}
+          disabled={!isOnline || probing || importing || pickingMode !== null}
+          onValueChange={(value: string) => {
+            engineIdInput = value
+            clearProbe()
+          }} />
+      </Field.Group>
 
       <div class="flex items-center justify-end">
         <Button
           type="submit"
           variant="outline"
           size="sm"
-          disabled={!isOnline || probing || importing || !pathInput.trim()}>
+          disabled={!isOnline || !engineAvailable || probing || importing || !pathInput.trim()}>
           {#if probing}
             <Spinner data-icon="inline-start" />
           {:else}
@@ -258,10 +288,10 @@ async function handleImport(): Promise<void> {
       <p class="text-sm text-destructive" role="alert">{probeError}</p>
     {/if}
 
-    {#if probedOnce && !probing && !probeError}
+    {#if engineAvailable && probedOnce && !probing && !probeError}
       {#if candidateDrafts.length === 0}
         <div class="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground">
-          {m.workers_import_no_candidates()}
+          {engineIdInput === TEXT_ENGINE ? m.workers_text_model_invalid() : m.workers_import_no_candidates()}
         </div>
       {:else}
         <div class="flex flex-col gap-3" data-slot="worker-import-candidates">
@@ -290,6 +320,13 @@ async function handleImport(): Promise<void> {
                       aria-label={m.workers_import_model_id_label()}
                       disabled={importing || !draft.selected}
                       bind:value={draft.modelId} />
+                    {#if draft.candidate.capabilities}
+                      <div class="flex flex-wrap gap-1">
+                        {#each textCapabilityLabels(draft.candidate.capabilities) as label (label)}
+                          <Badge size="compact" variant="outline">{label}</Badge>
+                        {/each}
+                      </div>
+                    {/if}
                     <ul class="space-y-0.5 font-technical text-[11px] text-muted-foreground">
                       {#each draft.candidate.files as file (file)}
                         <li class="truncate">{file}</li>
@@ -329,7 +366,7 @@ async function handleImport(): Promise<void> {
       </Button>
       <Button
         type="button"
-        disabled={!isOnline || probing || importing || selectedDrafts.length === 0}
+        disabled={verifying || !isOnline || !engineAvailable || probing || importing || selectedDrafts.length === 0}
         onclick={() => void handleImport()}>
         {#if importing}
           <Spinner data-icon="inline-start" />

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 pub use antigravity::antigravity_catalog;
 pub use codex::codex_catalog;
 pub use omp_catalog::omp_catalog;
+pub(crate) use support::input_modalities;
 use support::{ConfigPaths, error};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -59,6 +60,23 @@ pub struct ConnectClientModel {
     #[serde(default)]
     pub supports_remote_compaction: bool,
     pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u32>,
+}
+
+impl ConnectClientModel {
+    pub(crate) fn effective_max_output_tokens(&self) -> Option<u32> {
+        stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+            self.max_output_tokens,
+            self.context_window,
+        )
+    }
+
+    fn output_limit(&self) -> u32 {
+        stravia_runtime_contract::protocol::ir::default_max_output_tokens(
+            self.max_output_tokens,
+            self.context_window,
+        )
+    }
 }
 
 /// 与管理面 `defineClientModel` 保持同一映射：Route 投影为 Connect Client 的模型定义。
@@ -77,6 +95,10 @@ impl From<&crate::db::models::RouteConfig> for ConnectClientModel {
             supports_image_input: route.supports_image_input,
             supports_remote_compaction: route.supports_remote_compaction,
             context_window: route.context_window,
+            max_output_tokens: stravia_runtime_contract::protocol::ir::clamp_max_output_tokens(
+                route.max_output_tokens,
+                route.context_window,
+            ),
         }
     }
 }
@@ -249,7 +271,7 @@ pub fn agent_connect_client_files(
         input
             .models
             .iter()
-            .filter(|model| !is_web_search(model))
+            .filter(|model| !excluded_from_client_config(model))
             .count()
     } else {
         1
@@ -281,8 +303,11 @@ pub fn agent_connect_client_files(
     Ok((configs, plan.downloads))
 }
 
-fn is_web_search(model: &ConnectClientModel) -> bool {
-    model.purpose == Some(crate::db::models::RoutePurpose::WebSearch)
+fn excluded_from_client_config(model: &ConnectClientModel) -> bool {
+    use crate::db::models::RoutePurpose;
+    model
+        .purpose
+        .is_some_and(|purpose| purpose == RoutePurpose::WebSearch || purpose.is_text_retrieval())
 }
 
 fn plan_client_config(
@@ -293,9 +318,11 @@ fn plan_client_config(
     let extension = input.uses_extension();
     let mut filtered_input;
     let template = !extension && matches!(paths, ConfigPaths::Agent);
-    let input = if template || input.models.iter().any(is_web_search) {
+    let input = if template || input.models.iter().any(excluded_from_client_config) {
         filtered_input = input.clone();
-        filtered_input.models.retain(|model| !is_web_search(model));
+        filtered_input
+            .models
+            .retain(|model| !excluded_from_client_config(model));
         if template {
             AGENT_KEY_PLACEHOLDER.clone_into(&mut filtered_input.api_key);
         }

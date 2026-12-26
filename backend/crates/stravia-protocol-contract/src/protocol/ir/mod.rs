@@ -16,7 +16,75 @@ pub mod content;
 pub mod envelope;
 pub mod error;
 mod ext;
+pub mod instructions;
 pub mod native_tools;
+
+/// 仅在上游协议要求显式输出预算时使用，不属于模型规格。
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
+
+/// 将已知的正数最大输出上限约束到已知上下文窗口内；未知输出上限返回 `None`。
+pub fn clamp_max_output_tokens(output: Option<u32>, context: Option<u64>) -> Option<u32> {
+    let output = output.filter(|&n| n > 0)?;
+    match context.filter(|&n| n > 0) {
+        Some(context) => Some(output.min(u32::try_from(context).unwrap_or(u32::MAX))),
+        None => Some(output),
+    }
+}
+
+pub fn default_max_output_tokens(output: Option<u32>, context: Option<u64>) -> u32 {
+    clamp_max_output_tokens(output, context).unwrap_or_else(|| {
+        clamp_max_output_tokens(Some(DEFAULT_MAX_OUTPUT_TOKENS), context)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    })
+}
+
+#[test]
+fn clamp_max_output_tokens_never_exceeds_known_context_window() {
+    assert_eq!(
+        clamp_max_output_tokens(Some(128_000), Some(200_000)),
+        Some(128_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(200_000), Some(200_000)),
+        Some(200_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(393_216), Some(272_000)),
+        Some(272_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(262_144), Some(262_000)),
+        Some(262_000)
+    );
+    assert_eq!(clamp_max_output_tokens(Some(96_000), None), Some(96_000));
+    assert_eq!(clamp_max_output_tokens(Some(96_000), Some(0)), Some(96_000));
+    assert_eq!(
+        clamp_max_output_tokens(Some(96_000), Some(u64::MAX)),
+        Some(96_000)
+    );
+    assert_eq!(
+        clamp_max_output_tokens(Some(u32::MAX), Some(u64::from(u32::MAX) + 1)),
+        Some(u32::MAX)
+    );
+    assert_eq!(clamp_max_output_tokens(None, Some(8_192)), None);
+    assert_eq!(clamp_max_output_tokens(Some(0), Some(8_192)), None);
+    assert_eq!(clamp_max_output_tokens(None, None), None);
+}
+
+#[test]
+fn output_defaults_clamp_known_and_fallback_values_to_context_window() {
+    assert_eq!(
+        default_max_output_tokens(Some(128_000), Some(200_000)),
+        128_000
+    );
+    assert_eq!(default_max_output_tokens(Some(128_000), Some(8_192)), 8_192);
+    assert_eq!(default_max_output_tokens(Some(128_000), None), 128_000);
+    assert_eq!(default_max_output_tokens(Some(128_000), Some(0)), 128_000);
+    assert_eq!(default_max_output_tokens(None, Some(8_192)), 8_192);
+    assert_eq!(default_max_output_tokens(Some(0), Some(u64::MAX)), 64_000);
+    assert_eq!(default_max_output_tokens(None, Some(0)), 64_000);
+    assert_eq!(default_max_output_tokens(None, None), 64_000);
+}
 pub mod parameters;
 pub mod platform_tool_activity;
 pub mod repair;
@@ -65,13 +133,14 @@ pub use platform_tool_activity::{
 };
 
 // ── Request ───────────────────────────────────────────────────────────────────
-pub use request::TOOL_RESULT_CONTENT_KIND_META;
 pub use request::{
-    AiItem, AiItemAudience, AiItemMetadata, AiItemProvenance, AiItemStatus, AiRequest,
-    CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource, GenerationConfig,
-    ItemReference, MediaSource, MessageContent, ReasoningConfig, ReasoningSummary, RequestMetadata,
-    ResponseFormat, Role, StreamConfig, ToolCall, ToolCallId, ToolChoice, ToolResultContentKind,
-    ToolSpec,
+    AiItem, AiItemAudience, AiItemInternalMeta, AiItemMetadata, AiItemProvenance, AiItemStatus,
+    AiRequest, CanonicalItemId, ConfigurationUpdate, ContentBlock, DocumentSource,
+    GOOGLE_MEDIA_PART_META, GenerationConfig, ItemReference, MediaSource, MessageContent,
+    OPEN_RESPONSES_CONTENT_META, OPEN_RESPONSES_ITEM_FIELDS_META, OPEN_RESPONSES_ITEM_META,
+    ProtocolNativeItemMeta, ReasoningConfig, ReasoningSummary, RequestMetadata, ResponseFormat,
+    Role, StreamConfig, TOOL_RESULT_CONTENT_KIND_META, ToolArgumentsFormat, ToolCall, ToolCallId,
+    ToolChoice, ToolOutputKind, ToolResultContentKind, ToolSpec,
 };
 
 // ── Response ──────────────────────────────────────────────────────────────────

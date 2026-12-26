@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import create_scoped_project, http_request
 from tests.e2e.admin.test_cli_oauth import approve, exchange
 from tests.e2e.admin.test_observations import _finished_detail, _forest, _wait_for
@@ -25,7 +26,7 @@ def set_fetch(env, project, enabled):
 
 def test_project_can_enable_cli_fetch_without_search_or_models(usage_env):
     project = create_scoped_project(usage_env["admin"], usage_env["auth"], [])
-    path = f"projects/{project}/effective-config"
+    path = f"projects/{project}/capabilities"
     initial = admin(usage_env, "GET", path)
     assert initial["web_fetch"]["mode"] == "inherit"
     assert initial["web_fetch"]["effective"]["enabled"] is False
@@ -33,7 +34,7 @@ def test_project_can_enable_cli_fetch_without_search_or_models(usage_env):
     updated = admin(usage_env, "GET", path)
     assert updated["web_fetch"]["effective"]["enabled"] is True
     assert updated["web_search"] == initial["web_search"]
-    assert admin(usage_env, "GET", "projects/default/effective-config")["web_fetch"]["effective"]["enabled"] is False
+    assert admin(usage_env, "GET", "projects/default/capabilities")["web_fetch"]["effective"]["enabled"] is False
     assert set_fetch(usage_env, project, None)["web_fetch"] == initial["web_fetch"]
 
 
@@ -41,6 +42,10 @@ def login(env, project="default"):
     response = exchange(env["admin"], approve(env["admin"], env["auth"], project))
     assert response.status_code == 200
     return {"authorization": "Bearer " + response.json()["access_token"]}
+
+
+def cli_runs(env):
+    return fetch_row(env, "SELECT COUNT(*) FROM inference_run_observations WHERE ingress_protocol='cli'")[0]
 
 
 def tools(env, project):
@@ -84,7 +89,7 @@ def test_cli_directory_requires_current_grant_project_and_fetch_permission(usage
     assert call(url, cli, path="stravia://history/")[1]["is_error"] is False
     assert call(url, cli, path="http://127.0.0.1/")[0] == 403
     set_fetch(env, project, True)
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     assert call(url, cli, path="http://127.0.0.1/")[0] == 403
     admin(env, "DELETE", "projects/" + project)
     assert http_request("GET", url, headers=cli)[0] == 403
@@ -104,7 +109,7 @@ def test_cli_and_personal_key_share_root_admission_across_projects(usage_env):
     cli = login(env)
     url = tools(env, project)
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
-    admin(env, "PUT", f"projects/{project}", {"rpm_limit": 2})
+    admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 2})
     assert http_request("GET", url, headers=cli)[0] == 200
     assert http_request("GET", url + "/StraviaRead", headers=cli)[0] == 200
     # 被内置抓取器拒绝的本地地址仍是一次新执行，不依赖外部网络。
@@ -145,7 +150,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         user = "user-quota/spend"
         project = f"projects/{second}"
         owner = admin(env, "PUT", user, {"spend_limit": "0.04"})["user_id"]
-        admin(env, "PUT", project, {"spend_limit": "0.02"})
+        admin(env, "PATCH", project, {"spend_limit": "0.02"})
         def restart():
             stop_stravia_server(env["process"], [])
             base = f"http://127.0.0.1:{find_free_port()}"
@@ -203,10 +208,10 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
             return sources if any(row["usage_source"] == "cli" and row["request_count"] == 3 for row in sources) else None
 
         sources = _wait_for("three CLI root requests recorded", settled_sources)
-        reports = env["admin"] + "/api/v1/cli/admin"
-        assert http_request("GET", reports + "/stats/sources", headers=cli)[0] == 400
-        assert http_request("GET", reports + "/global/stats/sources", headers=cli)[1]["data"] == sources
-        assert http_request("GET", reports + "/stats/sources?project_id=" + second, headers=cli)[1]["data"] == stats(
+        reports = env["admin"] + "/api/v1/stats/sources"
+        assert http_request("GET", reports + "?project_id=", headers=cli)[0] == 400
+        assert http_request("GET", reports, headers=cli)[1]["data"] == sources
+        assert http_request("GET", reports + "?project_id=" + second, headers=cli)[1]["data"] == stats(
             env, "sources", project_id=second,
         )
         rows = {row["usage_source"]: row for row in sources}
@@ -220,19 +225,19 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         money(stats(env)["billing"], "0.10", 5)
         # CLI 默认取登录项目；同一笔消费在来源、项目、密钥中可见，但不能跨视图相加。
         for view in ("overview", "sources", "api-keys", "series", "models"):
-            assert _data(native_cli, "usage", view) == stats(env, view, project_id=second)
-            assert _data(native_cli, "usage", view, "--project", first) == stats(env, view, project_id=first)
-        assert _data(native_cli, "usage", "api-keys") == []
-        assert native_cli("usage", "projects").returncode == 2
-        assert native_cli("usage", "sources", "--global", "--project", first).returncode == 2
-        assert native_cli("usage", "sources", "--project", "unknown").returncode == 4
+            assert _data(native_cli, "stats", view) == stats(env, view, project_id=second)
+            assert _data(native_cli, "stats", view, "--project", first) == stats(env, view, project_id=first)
+        assert _data(native_cli, "stats", "api-keys") == []
+        assert native_cli("stats", "projects").returncode == 2
+        assert native_cli("stats", "sources", "--global", "--project", first).returncode == 2
+        assert native_cli("stats", "sources", "--project", "unknown").returncode == 4
         (tmp_path / "repo/.stravia.toml").write_text("[invalid")
-        assert native_cli("usage", "sources").returncode == 1
+        assert native_cli("stats", "sources").returncode == 1
         for view in ("overview", "sources", "api-keys", "projects", "providers", "workers"):
-            assert _data(native_cli, "usage", view, "--global") == stats(env, view)
-        money(_data(native_cli, "usage", "--global")["billing"], "0.10", 5)
+            assert _data(native_cli, "stats", view, "--global") == stats(env, view)
+        money(_data(native_cli, "stats", "overview", "--global")["billing"], "0.10", 5)
         window = ("--start-at", "900000", "--end-at", "1800000")
-        assert _data(native_cli, "usage", "sources", "--global", *window) == []
+        assert _data(native_cli, "stats", "sources", "--global", *window) == []
         assert sum(env["attempts"].values()) == 5
         restart()
         assert spent(user) == spent(project) == "0.02"
@@ -258,10 +263,10 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
 
 
 def set_fetch_proxy(env, url):
-    status, saved = http_request("PUT", env["admin"] + "/api/v1/settings/outbound_proxy", {"value": json.dumps({"proxies": [
+    status, saved = save_setting(env["admin"] + "/api/v1/settings/outbound_proxy", {"proxies": [
         {"id": "fixture", "name": "Fixture", "url": url},
-    ]})}, env["auth"])
-    assert status == 200 and saved == {"ok": True}, saved
+    ]}, env["auth"])
+    assert status == 200 and saved["data"]["setting"]["key"] == "outbound_proxy", saved
     admin(env, "PUT", "web-access/settings", {
         "search_provider_ids": [], "fetch_provider_ids": [], "fetch_proxy_mode": "fixture",
     })
@@ -319,7 +324,7 @@ def test_cli_web_pages_are_private_and_survive_login(usage_env):
     assert first["content"] == "".join(lines[1:101] + lines[110:210])
     assert first["returned_ranges"][1]["end_line"] == 210 and first["has_more"]
     cursor = first["next_path"]
-    assert admin(env, "GET", "api-keys") == []
+    assert admin(env, "GET", "api-keys")["items"] == []
     assert not env["attempts"]
     observed = _wait_for("completed CLI read", lambda: next((
         item for root in _forest(env, project_id=project)["roots"] for item in root["interactions"]
@@ -355,7 +360,7 @@ def test_cli_web_pages_are_private_and_survive_login(usage_env):
 
     before = _wait_for("four CLI reads recorded in the project", settled_sources)
     assert call(url, cli, path=cursor)[1]["structured_content"]["content"] == "".join(lines[210:219])
-    admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+    admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
     status, result = call(url, cli, path=cursor)
     assert status == 200 and not result["is_error"], result
     last = result["structured_content"]

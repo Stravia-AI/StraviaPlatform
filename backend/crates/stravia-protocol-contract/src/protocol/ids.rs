@@ -327,6 +327,16 @@ impl StreamCaps {
     };
 }
 
+/// 已解析的出口能力；仅支持内联角色不代表也支持 Anthropic 的生命周期控制。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidConversationSystem {
+    #[default]
+    UserReminder,
+    Native,
+    NativeWithClearAt,
+}
+
 /// Extended static capabilities of a protocol adapter.
 ///
 /// Describes what a specific `ProtocolEndpoint` can represent.
@@ -360,6 +370,7 @@ pub struct EndpointCapabilities {
     pub stream: StreamCaps,
     /// Default policy for unrecognised vendor fields in the egress body.
     pub unknown_field_policy: VendorFieldPolicy,
+    pub mid_conversation_system: MidConversationSystem,
 }
 
 impl EndpointCapabilities {
@@ -377,6 +388,7 @@ impl EndpointCapabilities {
         deterministic_seed: false,
         stream: StreamCaps::DEFAULT,
         unknown_field_policy: VendorFieldPolicy::Drop,
+        mid_conversation_system: MidConversationSystem::UserReminder,
     };
 
     /// The standard set of capabilities for a typical chat-completions endpoint.
@@ -398,6 +410,7 @@ impl EndpointCapabilities {
             requires_stream_flag: true,
         },
         unknown_field_policy: VendorFieldPolicy::Drop,
+        mid_conversation_system: MidConversationSystem::UserReminder,
     };
 }
 

@@ -148,6 +148,44 @@ pub trait WorkerAdmissionPolicy: Send + Sync {
         request: &WorkerAdmissionRequest,
     ) -> Result<(), WorkerAdmissionRejection>;
 
+    /// `evaluate_connect` 通过后预留连接，返回由宿主分配的唯一代次。拒绝或取消时
+    /// 实现自行撤销未返回的预留。默认 None 仅沿用内存准入，不调用后续钩子。
+    async fn reserve(
+        &self,
+        _request: &WorkerAdmissionRequest,
+    ) -> Result<Option<u64>, WorkerAdmissionRejection> {
+        Ok(None)
+    }
+
+    /// 在替换旧连接、允许派发之前提交预留。拒绝时保留旧连接并调用 `abort`。
+    async fn commit(
+        &self,
+        _request: &WorkerAdmissionRequest,
+        _connection_epoch: u64,
+    ) -> Result<(), WorkerAdmissionRejection> {
+        Ok(())
+    }
+
+    /// 幂等撤销未完成握手的代次，包括提交中断或已提交但 HelloAck 写失败的预留。
+    /// 不得影响后继代次；失败记录日志，由宿主对账。
+    async fn abort(
+        &self,
+        _request: &WorkerAdmissionRequest,
+        _connection_epoch: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// 替换、下线或重连宽限到期后幂等释放指定代次。清理中断后可能重复调用，
+    /// 已释放或已被后继连接替换时须返回成功，不得释放后继连接；失败由宿主对账。
+    async fn disconnect(
+        &self,
+        _request: &WorkerAdmissionRequest,
+        _connection_epoch: u64,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     fn max_online_workers(&self) -> Option<usize> {
         None
     }
@@ -464,6 +502,10 @@ impl WorkerExtensionRegistry {
         sessions: &[ActiveExtSessionSummary],
     ) -> anyhow::Result<WorkerExtensionReconcileDecision> {
         let mut grouped: BTreeMap<&str, Vec<ActiveExtSessionSummary>> = BTreeMap::new();
+        // 空清单也有意义：通知已注册扩展清除仅在本端还存在的旧等待者。
+        for namespace in self.handlers.keys() {
+            grouped.entry(namespace).or_default();
+        }
         for session in sessions {
             grouped
                 .entry(session.namespace.as_str())

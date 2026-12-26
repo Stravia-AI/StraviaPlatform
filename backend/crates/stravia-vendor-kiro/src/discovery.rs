@@ -35,6 +35,7 @@ struct Model {
 #[serde(rename_all = "camelCase")]
 struct Limits {
     max_input_tokens: Option<u64>,
+    max_output_tokens: Option<serde_json::Value>,
 }
 
 pub(super) fn page(
@@ -138,12 +139,22 @@ fn decode(bytes: &[u8]) -> Result<DiscoverResponse, PluginError> {
                     metadata.insert("reasoning_efforts".into(), serde_json::json!(efforts));
                 }
             }
-            if let Some(context) = m
-                .token_limits
-                .and_then(|limits| limits.max_input_tokens)
-                .filter(|&n| n > 0)
-            {
-                metadata.insert("limit".into(), serde_json::json!({ "context": context }));
+            if let Some(limits) = m.token_limits {
+                let mut limit = serde_json::Map::new();
+                if let Some(context) = limits.max_input_tokens.filter(|&n| n > 0) {
+                    limit.insert("context".into(), context.into());
+                }
+                if let Some(raw) = limits.max_output_tokens {
+                    let output = raw
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&n| n > 0);
+                    // 显式 0 表示撤销旧上限，与本次未返回这个字段不同。
+                    limit.insert("output".into(), output.into());
+                }
+                if !limit.is_empty() {
+                    metadata.insert("limit".into(), limit.into());
+                }
             }
             Ok(DiscoveredModel {
                 display_name: m
@@ -167,6 +178,20 @@ fn decode(bytes: &[u8]) -> Result<DiscoverResponse, PluginError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserves_zero_output_as_a_withdrawal_not_id_only_discovery() {
+        let page = decode(br#"{"models":[{"modelId":"positive","tokenLimits":{"maxOutputTokens":8192}},{"modelId":"withdrawn","tokenLimits":{"maxOutputTokens":0}},{"modelId":"absent"}]}"#).unwrap();
+        assert_eq!(
+            page.models[0].metadata["limit"],
+            serde_json::json!({"output":8192})
+        );
+        assert_eq!(
+            page.models[1].metadata["limit"],
+            serde_json::json!({"output":null})
+        );
+        assert!(!page.models[2].metadata.contains_key("limit"));
+    }
+
     #[test]
     fn maps_declared_input_types_and_effort_schema_without_inventing_output() {
         let page = decode(br#"{"models":[
@@ -273,11 +298,14 @@ mod tests {
         assert_eq!(page.models[0].display_name, "plan-model");
         assert_eq!(
             page.models[0].metadata["limit"],
-            serde_json::json!({"context": 4096})
+            serde_json::json!({"context": 4096,"output":64000})
         );
         assert!(!page.models[0].metadata.contains_key("max_input_tokens"));
         assert!(!page.models[0].metadata.contains_key("max_output_tokens"));
-        assert!(!page.models[1].metadata.contains_key("limit"));
+        assert_eq!(
+            page.models[1].metadata["limit"],
+            serde_json::json!({"output":64000})
+        );
         assert!(decode(br#"{"error":"denied"}"#).is_err());
     }
 }

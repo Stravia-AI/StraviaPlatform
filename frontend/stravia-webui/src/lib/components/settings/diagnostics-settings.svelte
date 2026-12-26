@@ -6,7 +6,8 @@ import DownloadIcon from '@lucide/svelte/icons/download'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { listen } from '@tauri-apps/api/event'
 import { toast } from 'svelte-sonner'
-import { onDestroy } from 'svelte'
+import { onDestroy, onMount } from 'svelte'
+import { bindDiagnosticVisibility, observationRequests } from '#lib/observation-session-visibility.js'
 
 import { adminPath } from '#lib/admin-workspace.js'
 import { admin, isTauri } from '#lib/admin-client.js'
@@ -22,18 +23,42 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
+const requests = observationRequests()
+let visible = $state(false)
+onMount(() =>
+  bindDiagnosticVisibility(requests, (ready) => {
+    visible = ready
+  }),
+)
+function conflict(error: unknown) {
+  return (
+    error &&
+    typeof error === 'object' &&
+    'status' in error &&
+    error.status === 409 &&
+    'commit_state' in error &&
+    error.commit_state === 'none'
+  )
+}
 const debugKey = ['observation-debug'] as const
 const recordingKey = ['performance-recording'] as const
 const clearDebug = createSettingWrite(debugKey, (_input: void) => admin.observations.clearDebug())
 const saveRecording = createSettingWrite(recordingKey, (enabled: boolean) => admin.performance.setRecording(enabled))
-const debugQuery = createQuery(() => ({ queryKey: debugKey, queryFn: admin.observations.debug }))
+const debugQuery = createQuery(() => ({
+  queryKey: debugKey,
+  enabled: visible,
+  queryFn: ({ signal }) => admin.observations.debug(AbortSignal.any([signal, requests.signal])),
+}))
 const recordingQuery = createQuery(() => ({
   queryKey: recordingKey,
-  queryFn: admin.performance.recordingState,
+  enabled: visible,
+  queryFn: ({ signal }) => admin.performance.recordingState(AbortSignal.any([signal, requests.signal])),
   refetchInterval: (query) => (query.state.data?.enabled ? 5000 : false),
 }))
 let changingRecording = $state(false)
 let clearingDebug = $state(false)
+let verifyingDebug = $state(false)
+let verifyingRecording = $state(false)
 let clearConfirmOpen = $state(false)
 let clearError = $state('')
 let downloadingPerformance = $state(false)
@@ -67,7 +92,7 @@ function formatRemaining(ms: number | null | undefined): string {
 }
 
 async function clearDebugData(): Promise<void> {
-  if (clearingDebug) return
+  if (clearingDebug || verifyingDebug) return
   clearingDebug = true
   clearError = ''
   try {
@@ -75,18 +100,30 @@ async function clearDebugData(): Promise<void> {
     clearConfirmOpen = false
   } catch (error) {
     clearError = localizeBackendErrorMessage(error)
+    if (visible && conflict(error)) {
+      verifyingDebug = true
+      void debugQuery.refetch().finally(() => {
+        verifyingDebug = false
+      })
+    }
   } finally {
     clearingDebug = false
   }
 }
 
 async function setRecording(enabled: boolean): Promise<void> {
-  if (changingRecording) return
+  if (changingRecording || verifyingRecording) return
   changingRecording = true
   try {
     await saveRecording(enabled)
   } catch (error) {
     toast.error(localizeBackendErrorMessage(error))
+    if (visible && conflict(error)) {
+      verifyingRecording = true
+      void recordingQuery.refetch().finally(() => {
+        verifyingRecording = false
+      })
+    }
   } finally {
     changingRecording = false
   }
@@ -96,8 +133,9 @@ async function downloadPerformance(): Promise<void> {
   if (downloadingPerformance) return
   downloadingPerformance = true
   try {
-    const blob = await admin.performance.export()
-    if (performanceDownloadDisposed) return
+    const signal = requests.signal
+    const blob = await admin.performance.export(signal)
+    if (signal.aborted || performanceDownloadDisposed) return
     if (performanceDownloadHref) URL.revokeObjectURL(performanceDownloadHref)
     const href = URL.createObjectURL(blob)
     performanceDownloadHref = href
@@ -198,8 +236,8 @@ async function downloadPerformance(): Promise<void> {
       <Button
         variant="outline"
         size="sm"
-        disabled={clearingDebug}
-        aria-busy={clearingDebug}
+        disabled={clearingDebug || verifyingDebug}
+        aria-busy={clearingDebug || verifyingDebug}
         onclick={() => {
           clearError = ''
           clearConfirmOpen = true
@@ -228,8 +266,8 @@ async function downloadPerformance(): Promise<void> {
       {#if changingRecording}<Spinner aria-label={m.settings_saving()} />{/if}
       <Switch
         id="diagnostics-performance-recording"
-        disabled={changingRecording}
-        aria-busy={changingRecording}
+        disabled={changingRecording || verifyingRecording}
+        aria-busy={changingRecording || verifyingRecording}
         bind:checked={() => recording.enabled, (enabled: boolean) => void setRecording(enabled)} />
     </SettingRow>
   {:else}
@@ -265,7 +303,7 @@ async function downloadPerformance(): Promise<void> {
     {#if clearError}<Field.Error>{clearError}</Field.Error>{/if}
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" onclick={() => void clearDebugData()}>
+      <AlertDialog.Action disabled={verifyingDebug} variant="destructive" onclick={() => void clearDebugData()}>
         {m.observation_clear_debug()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

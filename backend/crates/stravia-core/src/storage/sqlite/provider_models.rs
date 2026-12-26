@@ -22,6 +22,7 @@ use crate::storage::traits::ProviderModelStore;
 
 #[derive(sqlx::FromRow)]
 struct ProviderModelRow {
+    vendor: Option<String>,
     provider_id: String,
     model_id: String,
     source_kind: String,
@@ -59,6 +60,7 @@ impl ProviderModelStore for SqliteStorage {
         let rows = sqlx::query_as::<_, ProviderModelRow>(
     r#"SELECT provider_id, model_id, source_kind, snapshot_state, source_metadata_json, metadata_source_provider_id,
               presence, selection_policy, metadata_json, revision,
+              (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
               created_at, updated_at
        FROM provider_models
        WHERE provider_id = ?
@@ -74,6 +76,34 @@ impl ProviderModelStore for SqliteStorage {
                 decode_record(row, cost_rules)
             })
             .collect()
+    }
+
+    async fn route_model_specs(
+        &self,
+        targets: &std::collections::HashSet<(String, String)>,
+    ) -> anyhow::Result<HashMap<(String, String), ProviderModelRecord>> {
+        let rows = sqlx::query_as::<_, ProviderModelRow>(
+            r#"WITH wanted(p, m) AS (
+                   SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+               )
+               SELECT provider_id, model_id, source_kind, snapshot_state, source_metadata_json, metadata_source_provider_id,
+                      (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
+                      presence, selection_policy, metadata_json, revision, created_at, updated_at
+               FROM provider_models
+               WHERE (provider_id, model_id) IN (SELECT p, m FROM wanted)
+                  OR provider_id IN (SELECT p FROM wanted WHERE NOT EXISTS (
+                      SELECT 1 FROM provider_models WHERE provider_id = p AND model_id = m
+                  ))"#,
+        )
+        .bind(serde_json::to_string(targets)?)
+        .fetch_all(&self.pool)
+        .await?;
+        crate::provider_models::ModelIndex::project_rows(
+            targets,
+            rows,
+            |row| (&row.provider_id, &row.model_id),
+            |row| decode_record(row, Vec::new()),
+        )
     }
 
     async fn count_by_provider(&self) -> anyhow::Result<HashMap<String, ProviderModelCounts>> {
@@ -657,7 +687,7 @@ async fn save_summary(
     Ok(())
 }
 
-async fn insert_change(
+pub(super) async fn insert_change(
     connection: &mut SqliteConnection<'_>,
     record: &ModelChangeRecord,
 ) -> anyhow::Result<()> {
@@ -691,6 +721,7 @@ async fn get_record(
     let row = sqlx::query_as::<_, ProviderModelRow>(
         r#"SELECT provider_id, model_id, source_kind, snapshot_state, source_metadata_json, metadata_source_provider_id,
                   presence, selection_policy, metadata_json, revision,
+                  (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
                   created_at, updated_at
            FROM provider_models
            WHERE provider_id = ? AND model_id = ?"#,
@@ -776,7 +807,8 @@ fn decode_record(
         created_at: row.created_at,
         updated_at: row.updated_at,
         cost_rules,
-    })
+    }
+    .with_legacy_discovered_output(row.vendor.as_deref()))
 }
 
 fn decode_rule(row: CostRuleRow) -> anyhow::Result<ProviderModelCostRule> {
@@ -864,7 +896,7 @@ async fn apply_discovered_metadata_update(
     .await
 }
 
-async fn insert_record(
+pub(super) async fn insert_record(
     connection: &mut SqliteConnection<'_>,
     input: NewProviderModelRecord,
 ) -> anyhow::Result<()> {
@@ -1003,7 +1035,7 @@ async fn model_exists(
 /// Persist the configuration-change notification inside the caller's
 /// transaction so other replicas reload their runtime snapshot together with
 /// the configuration it announces. A missing or unparsable epoch counts as 0.
-async fn bump_config_epoch(connection: &mut SqliteConnection<'_>) -> anyhow::Result<()> {
+pub(super) async fn bump_config_epoch(connection: &mut SqliteConnection<'_>) -> anyhow::Result<()> {
     let current: i64 = sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE name = ?")
         .bind(CONFIG_EPOCH_KEY)
         .fetch_optional(&mut *connection)
@@ -1666,6 +1698,54 @@ mod tests {
             .unwrap();
         assert!(matches!(mutation, ProviderModelMutation::Applied(_)));
         (data_dir, storage)
+    }
+
+    #[tokio::test]
+    async fn legacy_discovered_output_respects_pinned_null_on_get_and_list() {
+        let (_dir, storage) = restore_fixture().await;
+        for (vendor, native, explicit, pinned, source) in [
+            ("claude-code", 8192, None, false, Some(8192)),
+            ("claude-code", 128000, None, false, Some(128000)),
+            ("claude-code", 8192, None, true, Some(8192)),
+            ("claude-code", 0, None, false, None),
+            ("custom", 128000, Some(8192), false, Some(8192)),
+            ("custom", 128000, None, false, None),
+            ("claude-code", 128000, Some(0), false, None),
+        ] {
+            let expected = if pinned { None } else { source };
+            let state = SnapshotState::Imported {
+                source: SourceStamp::Discovery,
+                pinned: pinned
+                    .then_some(crate::provider_models::ProviderModelField::LimitOutput)
+                    .into_iter()
+                    .collect(),
+            };
+            let mut metadata =
+                serde_json::json!({"id":"model", "max_tokens":native, "limit":{"context":200000}});
+            if let Some(output) = explicit {
+                metadata["max_output_tokens"] = serde_json::json!(output);
+            }
+            let metadata = metadata.to_string();
+            let mut writer = storage.pool().begin_write().await.unwrap();
+            sqlx::query("UPDATE providers SET vendor = ? WHERE id = 'provider'")
+                .bind(vendor)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE provider_models SET metadata_json = ?, source_metadata_json = ?, snapshot_state = ? WHERE model_id = 'model'")
+                .bind(&metadata).bind(&metadata).bind(serde_json::to_string(&state).unwrap()).execute(&mut *writer).await.unwrap();
+            writer.commit().await.unwrap();
+            let row = storage.get("provider", "model").await.unwrap().unwrap();
+            assert_eq!(row.metadata.registered_output(), expected);
+            assert_eq!(row.metadata.registered_context(), Some(200_000));
+            assert_eq!(row.source_metadata.unwrap().registered_output(), source);
+            assert_eq!(
+                storage.list_for_provider("provider").await.unwrap()[0]
+                    .metadata
+                    .registered_output(),
+                expected
+            );
+        }
     }
 
     fn all_hidden_map() -> Vec<ThinkingLevelMapping> {

@@ -1,4 +1,6 @@
 <script lang="ts">
+import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
+import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
@@ -6,7 +8,8 @@ import PuzzleIcon from '@lucide/svelte/icons/puzzle'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { onDestroy, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
-import { admin } from '#lib/admin-client.js'
+import { admin, invalidateRouteCatalogs } from '#lib/admin-client.js'
+import { createUuid } from '#lib/uuid.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import { localeState } from '#lib/localization.svelte.js'
@@ -21,8 +24,8 @@ import {
   optionExternalPlugin,
   optionLabel,
   optionPluginSource,
-  providerNameAfterOptionChange,
   providerOptionMatches,
+  type ProviderCopyDraft,
   type ProviderOption,
 } from '#lib/provider-options.js'
 
@@ -47,13 +50,20 @@ import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 interface Props {
   open?: boolean
+  copyDraft?: ProviderCopyDraft
   onSaved?: (provider: Provider) => void
 }
 
-let { open = $bindable(false), onSaved }: Props = $props()
+let { open = $bindable(false), copyDraft, onSaved }: Props = $props()
+type Recovery =
+  | { kind: 'unknown' | 'committed'; name: string; requestId: string }
+  | { kind: 'publish' | 'refresh'; provider: Provider }
+let recovery = $state.raw<Recovery>()
+let retrying = $state(false)
+let disposed = false
 let step = $state<'select' | 'configure'>('select')
 let search = $state('')
-let selectedOptionKey = $state('')
+let lastOptionKey = $state('')
 let refreshingServices = $state(false)
 
 let oauthAuthorization = $state<{
@@ -67,14 +77,18 @@ const providerDescriptorsQuery = createQuery(() => ({
   queryKey: ['provider-descriptors', 'selectable'],
   queryFn: admin.providers.choices,
 }))
+const staleDescriptors = $derived.by(() =>
+  projectSnapshotStale(queryClient, ['provider-descriptors', 'selectable'], providerDescriptorsQuery),
+)
 const options = $derived(buildProviderOptions(providerDescriptorsQuery.data ?? []))
-const selectedOption = $derived(options.find((option) => option.key === selectedOptionKey))
+const lastOption = $derived(copyDraft?.option ?? options.find((option) => option.key === lastOptionKey))
+const selectedOption = $derived(step === 'configure' ? lastOption : undefined)
 const configFields = $derived(selectedOption?.metadata.config_fields ?? [])
 const supportsConfigValidation = $derived(selectedOption?.channel.capabilities.includes('config_validation') ?? false)
 const oauthProvider = $derived(Boolean(selectedOption?.channel.auth))
 const providerOptions = $derived(options.filter((option) => providerOptionMatches(option, search, localeState.current)))
 
-function writeProvider(submission: ProviderConnectionSubmission): Promise<Provider> {
+async function writeProvider(submission: ProviderConnectionSubmission): Promise<Provider> {
   const { target } = submission
   const credential: CreateProvider['credential'] = oauthProvider
     ? { type: 'none' }
@@ -94,9 +108,74 @@ function writeProvider(submission: ProviderConnectionSubmission): Promise<Provid
     vendor_options: submission.options,
     proxy_mode: submission.proxyMode,
   }
+  if (copyDraft) {
+    const requestId = createUuid()
+    try {
+      const result = await admin.providers.connectCopy(
+        copyDraft.sourceId,
+        requestId,
+        copyDraft.copyTargets,
+        input,
+        submission.sessionId || undefined,
+      )
+      return result.provider
+    } catch (error) {
+      const outcome = providerWriteOutcome(error)
+      if (!disposed && outcome !== 'none') {
+        recovery = { kind: outcome, name: submission.name, requestId }
+      }
+      throw error
+    }
+  }
   return oauthProvider && submission.sessionId
     ? admin.providers.createOAuth(submission.sessionId, input)
     : admin.providers.create(input)
+}
+
+async function finishConnection(provider: Provider): Promise<void> {
+  baseline.reset()
+  let refreshFailed = false
+  try {
+    const [result] = await Promise.all([
+      refreshSnapshots(queryClient, [['providers']]),
+      invalidateRouteCatalogs(queryClient, { throwOnError: true }),
+    ])
+    refreshFailed = result === 'stale'
+  } catch (error) {
+    refreshFailed = true
+    toast.error(localizeBackendErrorMessage(error))
+  }
+  if (disposed) return
+  if (refreshFailed) {
+    recovery = { kind: 'refresh', provider }
+    return
+  }
+  toast.success(m.provider_editor_service_connected())
+  open = false
+  onSaved?.(provider)
+}
+
+async function refreshConnection(): Promise<void> {
+  if (!recovery || retrying || draft.submitting) return
+  retrying = true
+  try {
+    if ('requestId' in recovery) {
+      if (!copyDraft) return
+      const provider = await admin.providers.copyStatus(copyDraft.sourceId, recovery.requestId)
+      if (disposed) return
+      oauthAuthorization?.consume()
+      recovery = { kind: copyDraft.copyTargets ? 'publish' : 'refresh', provider }
+    }
+    if (recovery.kind === 'publish') {
+      await admin.providers.publishBindings()
+      recovery = { kind: 'refresh', provider: recovery.provider }
+    }
+    await finishConnection(recovery.provider)
+  } catch (error) {
+    toast.error(recovery?.kind === 'unknown' ? m.providers_copy_unknown() : localizeBackendErrorMessage(error))
+  } finally {
+    retrying = false
+  }
 }
 
 const draft = new ProviderConnectionDraft({
@@ -112,16 +191,9 @@ const draft = new ProviderConnectionDraft({
     updateProxy: (proxyMode: string) => oauthAuthorization?.updateProxy(proxyMode) ?? Promise.resolve(),
   },
   hooks: {
-    onSaved: async (savedProvider) => {
-      baseline.reset()
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ['providers'] }),
-        queryClient.invalidateQueries({ queryKey: ['models'] }),
-      ])
-
-      toast.success(m.provider_editor_service_connected())
-      onSaved?.(savedProvider)
-      open = false
+    onSaved: finishConnection,
+    onWriteUncertain: async () => {
+      await refreshSnapshots(queryClient, [['providers']])
     },
   },
 })
@@ -138,66 +210,76 @@ const previewIssueError = $derived(
     .join(' ') || (previewIssues.length > 0 ? m.provider_config_fix_issues_before_save() : ''),
 )
 
-// 草稿离开保护：选定服务后的字段（或已开始的 OAuth 授权）是草稿；提交期间（preview → write → bind）锁定一切出口。
+// 草稿离开保护：选定服务后的字段（或已开始的 OAuth 授权）是草稿；提交期间（preview → write → refresh）锁定一切出口。
 const baseline = new DraftBaseline(() => draft.fields)
 const guard = new DraftGuard({
   dirty: () =>
-    open && step === 'configure' && Boolean(selectedOption) && (baseline.dirty || Boolean(draft.oauthSessionId)),
-  busy: () => draft.submitting,
+    open &&
+    !recovery &&
+    step === 'configure' &&
+    Boolean(selectedOption) &&
+    (baseline.dirty || Boolean(draft.oauthSessionId)),
+  busy: () => open && (draft.submitting || retrying),
 })
 
-// 每次打开都从选择服务开始，并以当前字段为基线，避免上一次遗留的步骤造成误判。
+// 副本固定源服务和通道，直接配置新连接。
 $effect(() => {
   if (!open) return
   untrack(() => {
     step = 'select'
-    selectedOptionKey = ''
+    lastOptionKey = ''
     baseline.reset()
+    recovery = undefined
+    if (copyDraft) chooseOption(copyDraft.option)
   })
 })
 
-onDestroy(() => draft.dispose())
+onDestroy(() => {
+  disposed = true
+  draft.dispose()
+})
 
 $effect(() => {
   const error = draft.submitError
 
-  if (error !== undefined) toast.error(localizeBackendErrorMessage(error))
+  if (error !== undefined && !recovery)
+    toast.error(draft.locked ? m.provider_reload_before_write() : localizeBackendErrorMessage(error))
 })
 
 function handleOpenChange(nextOpen: boolean): void {
   open = nextOpen
-  if (!nextOpen) void draft.resetConnection()
+  if (!nextOpen) draft.resetConnection()
 }
 
-async function chooseOption(option: ProviderOption): Promise<void> {
-  const name = providerNameAfterOptionChange(draft.fields.name, selectedOption, option)
+function chooseOption(option: ProviderOption): void {
   const values: Record<string, unknown> = {}
   for (const field of option.metadata.config_fields) {
     if (!field.secret && field.default_json != null) values[field.key] = field.default_json
     else if (!field.secret && field.required && field.kind.type === 'bool') values[field.key] = false
   }
   const fields = {
-    name,
+    name: defaultProviderName(option),
     baseUrl: option.channel.default_base_url ?? '',
     protocol: option.channel.protocol ?? option.channel.protocols?.[0]?.value ?? '',
-    proxyMode: draft.fields.proxyMode,
-    values,
+    proxyMode: 'system',
+    ...copyDraft?.fields,
+    values: Object.assign(values, copyDraft?.fields.values),
   }
 
-  selectedOptionKey = option.key
-  await draft.resetConnection(fields)
+  lastOptionKey = option.key
+  draft.resetConnection(fields)
   baseline.reset()
   step = 'configure'
 }
 
-async function goBack(): Promise<void> {
-  await draft.resetConnection()
+function goBack(): void {
+  draft.resetConnection()
   step = 'select'
 }
 
 function changeStep(value: string): void {
   if (value === 'select') guard.request(goBack)
-  else if (selectedOption) step = 'configure'
+  else if (step === 'select' && lastOption) chooseOption(lastOption)
 }
 
 async function refreshServices(): Promise<void> {
@@ -231,7 +313,7 @@ function handleProviderOptionKeydown(event: KeyboardEvent): void {
 }
 
 function saveProvider(): void {
-  void draft.submit()
+  if (!staleDescriptors) void draft.submit()
 }
 </script>
 
@@ -251,7 +333,7 @@ function saveProvider(): void {
     data-provider-option
     class="flex min-h-14 min-w-0 items-center gap-3 rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-primary/45 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     onkeydown={handleProviderOptionKeydown}
-    onclick={() => void chooseOption(option)}>
+    onclick={() => chooseOption(option)}>
     <!-- 自定义入口固定用 Plug：目录里同名的 logo 是通用图形，不代表任何服务。 -->
     <ProviderMark
       icon={directoryId}
@@ -289,8 +371,10 @@ function saveProvider(): void {
       <Sheet.Title>{step === 'select' ? m.providers_add() : m.provider_editor_connection_details()}</Sheet.Title>
       <Tabs.Root value={step} onValueChange={changeStep} class="mt-3">
         <Tabs.List aria-label={m.provider_editor_connection_setup_steps()}>
-          <Tabs.Trigger value="select" disabled={draft.submitting}>{m.provider_editor_choose_service()}</Tabs.Trigger>
-          <Tabs.Trigger value="configure" disabled={!selectedOption || draft.submitting}>
+          <Tabs.Trigger value="select" disabled={draft.submitting || !!copyDraft}>
+            {m.provider_editor_choose_service()}
+          </Tabs.Trigger>
+          <Tabs.Trigger value="configure" disabled={!lastOption || draft.submitting}>
             {m.provider_editor_connection_details()}
           </Tabs.Trigger>
         </Tabs.List>
@@ -367,6 +451,28 @@ function saveProvider(): void {
           {m.common_cancel()}
         </Sheet.Close>
       </Sheet.Footer>
+    {:else if recovery}
+      <div class="route-overlay-body">
+        <Alert.Root variant="destructive" role="alert">
+          <Alert.Title>{'name' in recovery ? recovery.name : recovery.provider.name}</Alert.Title>
+          <Alert.Description>
+            {recovery.kind === 'unknown'
+              ? m.providers_copy_unknown()
+              : copyDraft
+                ? m.providers_copy_refresh_failed()
+                : m.provider_reload_before_write()}
+          </Alert.Description>
+        </Alert.Root>
+      </div>
+      <Sheet.Footer>
+        <Sheet.Close type="button" class={buttonVariants({ variant: 'outline' })} disabled={guard.busy}>
+          {m.common_close()}
+        </Sheet.Close>
+        <Button disabled={guard.busy} onclick={refreshConnection}>
+          {#if retrying}<Spinner data-icon="inline-start" />{/if}
+          {m.common_refresh()}
+        </Button>
+      </Sheet.Footer>
     {:else if selectedOption}
       <form
         class="route-overlay-form"
@@ -408,7 +514,7 @@ function saveProvider(): void {
                 <Select.Root
                   type="single"
                   value={draft.fields.protocol}
-                  disabled={draft.submitting}
+                  disabled={draft.submitting || !!copyDraft}
                   onValueChange={(value: string) => {
                     draft.fields.protocol = value
                     draft.configurationChanged()
@@ -487,14 +593,16 @@ function saveProvider(): void {
         </div>
 
         <Sheet.Footer class="justify-between">
-          <Button type="button" variant="outline" disabled={draft.submitting} onclick={() => guard.request(goBack)}>
-            {m.provider_editor_back()}
-          </Button>
-          <div class="flex items-center gap-2">
+          {#if !copyDraft}
+            <Button type="button" variant="outline" disabled={draft.submitting} onclick={() => guard.request(goBack)}>
+              {m.provider_editor_back()}
+            </Button>
+          {/if}
+          <div class="ms-auto flex items-center gap-2">
             <Sheet.Close type="button" class={buttonVariants({ variant: 'outline' })} disabled={draft.submitting}>
               {m.common_cancel()}
             </Sheet.Close>
-            <Button type="submit" disabled={draft.submitting || !draft.submittable}>
+            <Button type="submit" disabled={draft.submitting || staleDescriptors || !draft.submittable}>
               {#if draft.submitting}<Spinner data-icon="inline-start" />{/if}
               {m.provider_editor_connect()}
             </Button>

@@ -343,7 +343,7 @@ def test_task_scope_survives_new_login_but_not_revocation_or_expiry(cli, usage_e
 
 
 def test_media_wait_keeps_files_and_never_charges_again_when_limited_or_disabled(cli, usage_env, stravia_binary, tmp_path):
-    project, _ = configure_media_task(usage_env)
+    project, _, _ = configure_media_task(usage_env)
     stop_stravia_server(usage_env["process"], [])
     with restarted(usage_env, stravia_binary) as env:
         authorize(cli, env, project)
@@ -373,14 +373,14 @@ def test_media_wait_keeps_files_and_never_charges_again_when_limited_or_disabled
         assert task["result"]["report"]["artifacts"] == [{"path": file["path"]}]
         assert file["size"] == source.stat().st_size and delivery["project_id"] == project
         _wait_for("media charge", lambda: admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.03")
-        for scope in ("user-quota/spend", "projects/" + project):
-            admin(env, "PUT", scope, {"spend_limit": "0.03"})
+        for method, scope in (("PUT", "user-quota/spend"), ("PATCH", "projects/" + project)):
+            admin(env, method, scope, {"spend_limit": "0.03"})
             blocked = cli("read", file["path"], "--wait")
             rejected(blocked, 1)
             assert "limit" in blocked.stderr and "unknown" not in blocked.stderr
             assert success(cli("tasks", task["path"], "--wait"))["structured_content"] == task
-            admin(env, "PUT", scope, {"spend_limit": None})
-        admin(env, "PUT", "projects/" + project, {"is_enabled": False})
+            admin(env, method, scope, {"spend_limit": None})
+        admin(env, "PATCH", "projects/" + project, {"is_enabled": False})
         rejected(cli(*call(file["path"])), 4)
         assert success(cli(*call(task["path"])))["structured_content"] == task
         assert sum(env["attempts"].values()) == 1

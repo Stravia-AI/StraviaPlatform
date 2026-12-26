@@ -63,11 +63,16 @@ def test_signed_marketplace_install_update_and_removed_source_preserve_origin(
         source_preview = body["data"]
         assert source_preview["repository_id"] == 424242
         assert source_preview["repository"] == REPOSITORY
+        status, body = session.request("POST", "/api/v1/plugin-sources/preview", {"url": f"https://github.com/{REPOSITORY}"})
+        assert status == 200, body
+        duplicate = body["data"]["preview_id"]
         status, body = other_session.request("POST", "/api/v1/plugin-sources", {"preview_id": source_preview["preview_id"]})
         assert status >= 400, body
         status, body = session.request("POST", "/api/v1/plugin-sources", {"preview_id": source_preview["preview_id"]})
         assert status == 200, body
         source_id = body["data"]["id"]
+        status, body = session.request("POST", "/api/v1/plugin-sources", {"preview_id": duplicate})
+        assert status == 409 and body["code"] == "source_identity_changed" and body["commit_state"] == "none", body
 
         status, body = session.request("POST", "/api/v1/plugin-marketplace/refresh", {"source_id": source_id})
         assert status == 200, body
@@ -100,7 +105,7 @@ def test_signed_marketplace_install_update_and_removed_source_preserve_origin(
 
         upstream.corrupt_artifact = True
         status, body = session.request("POST", "/api/v1/plugin-marketplace/preview-install", request, timeout=120)
-        assert status == 400 and body["error"]["code"] == "artifact_corrupt", body
+        assert status == 400 and body["code"] == "artifact_corrupt" and body["commit_state"] == "none", body
         upstream.corrupt_artifact = False
         status, body = session.request("GET", "/api/v1/vendor-plugins")
         assert status == 200, body
@@ -203,7 +208,7 @@ def test_postgres_key_retrust_on_another_instance_invalidates_pending_installati
         status, body = second.request("POST", f"/api/v1/plugin-sources/{source_id}/trust-confirm", {"preview_id": trust["preview_id"]})
         assert status == 200, body
         status, body = first.request("POST", "/api/v1/vendor-plugins/confirm", {"preview_id": pending, "allow_data_discard": False})
-        assert status == 400, body
+        assert status == 409 and body["code"] == "HTTP_409" and body["commit_state"] == "none", body
         status, body = first.request("GET", "/api/v1/vendor-plugins")
         assert status == 200 and all(plugin["vendor_id"] != "fixture.lifecycle" for plugin in body["data"]), body
 

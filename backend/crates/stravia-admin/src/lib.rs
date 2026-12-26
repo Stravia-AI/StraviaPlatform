@@ -1,3 +1,6 @@
+// 测试网关的异步布局查询深度超过默认的 128。
+#![cfg_attr(test, recursion_limit = "256")]
+
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 
@@ -9,7 +12,7 @@ use stravia_core::auth::types::{
     AuthBindingStatus, AuthCompletionInput, AuthCompletionValue, AuthScheme, AuthSession,
     AuthSessionCandidate, AuthSessionInitData, AuthSessionReadyData, AuthSessionStatus,
     AuthSessionStatusData, CredentialBundle, OAuthCallbackMode, OAuthSessionStartOptions,
-    StoredCredential, UpdateAuthSession,
+    UpdateAuthSession,
 };
 use stravia_core::db::models::*;
 
@@ -44,23 +47,27 @@ pub mod runtime;
 pub mod settings;
 pub mod updates;
 mod web_access;
+pub use web_access::{WebProviderError, WebWriteUnknown};
 mod web_search;
 pub mod worker_components;
+pub mod worker_events;
 pub mod worker_models;
 pub mod workers;
 
 pub use runtime::{AdminRuntime, GatewayAdminExt, GatewayBuilderAdminExt, PreparedGatewayAdminExt};
 
-pub use api_keys::{CreateManagedApiKey, KeyOwnership};
+pub use api_keys::{CreateManagedApiKey, KeyOwnership, OperationCommitted};
 pub use money::{ProviderCostPlanInput, provider_cost_plan_value};
-pub use projects::ProjectModel;
+pub use oauth::ProviderOAuthSave;
+pub use projects::{ProjectCommitted, ProjectModel};
+pub use provider_connection::ProviderAllowanceRefreshFailed;
 pub use provider_connection::{
     ProviderConfigurationPreview, ProviderConfigurationPreviewInput, ProviderConnectionCheckInput,
     ProviderNetworkPermission,
 };
 pub use routes::{
-    BindRouteInput, RouteTargetStatus, TargetGroupThinkingRegenerateInput,
-    TargetGroupThinkingResetInput, UnbindRouteInput,
+    BatchBindRefreshFailed, BindRouteInput, RouteEdit, RouteSnapshot, RouteTargetStatus,
+    TargetGroupThinkingRegenerateInput, TargetGroupThinkingResetInput, UnbindRouteInput,
 };
 pub use stravia_core::flight_recorder::{
     PlatformErrorDetail, PlatformErrorPage, PlatformErrorQuery, PlatformErrorSummary,
@@ -96,12 +103,6 @@ mod session_tests;
 #[cfg(test)]
 #[path = "../../../tests/vendor-acceptance/gateway.rs"]
 mod vendor_auxiliary_tests;
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct CopyProviderOptions {
-    #[serde(default)]
-    pub append_targets: bool,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderOAuthStatusData {
@@ -147,9 +148,10 @@ impl AdminService {
 
 /// 判断完整错误链中是否有数据库或 I/O 故障，供管理服务与 HTTP 适配层区分输入错误。
 pub fn is_storage_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
+    error.is::<api_keys::RevealReadFailed>()
+        || error
+            .chain()
+            .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
 }
 
 pub(crate) fn coded_error(code: &str, message: &str, params: Value) -> anyhow::Error {

@@ -1,11 +1,12 @@
 <script lang="ts">
+import type { RedactionRule } from '#lib/generated/admin/types.gen.js'
 import * as m from '#lib/paraglide/messages.js'
 import { toast } from 'svelte-sonner'
 import TypeIcon from '@lucide/svelte/icons/case-sensitive'
 import RegexIcon from '@lucide/svelte/icons/regex'
 import TrashIcon from '@lucide/svelte/icons/trash-2'
 
-import { localizeBackendErrorMessage } from '#lib/backend-error.js'
+import { redactionError } from '#lib/backend-error.js'
 import {
   customRuleFieldError,
   draftFromRule,
@@ -26,35 +27,50 @@ import { Input } from '#lib/components/ui/input/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import * as Tabs from '#lib/components/ui/tabs/index.js'
 
+type Rule = RedactionRule | CustomCredentialRule
 interface Props {
   createTitle: string
   /** 按调用方所在范围写入并刷新规则；新建时 id 为 null，失败时抛出原始后端错误。 */
-  onsave: (id: string | null, input: CustomCredentialRuleInput) => Promise<void>
+  onsave: (id: string | null, input: CustomCredentialRuleInput) => Promise<void | 'warned'>
   /** 仅全局规则从编辑器发起删除，项目规则从列表操作。 */
-  ondelete?: (id: string) => Promise<void>
+  ondelete?: (id: string) => Promise<void | 'warned'>
+  locked?: (id: string) => boolean
   focusAfterDelete?: () => void
 }
 
-let { createTitle, onsave, ondelete, focusAfterDelete }: Props = $props()
+let { createTitle, onsave, ondelete, locked, focusAfterDelete }: Props = $props()
 const id = $props.id()
 
 let open = $state(false)
-let rule = $state.raw<CustomCredentialRule | null>(null)
+let rule = $state.raw<Rule | null>(null)
 let draft = $state(emptyDraft())
 let fieldError = $state.raw<CustomRuleFieldError | null>(null)
 let formError = $state('')
 let saving = $state(false)
-let deleteTarget = $state.raw<CustomCredentialRule | null>(null)
+let deleteTarget = $state.raw<Rule | null>(null)
 let deleting = $state(false)
 let advanced = $state('')
 // 每次打开都重新遮蔽敏感文本。
 let session = $state(0)
 const busy = $derived(saving || deleting)
+const verifying = $derived(locked?.(rule?.id ?? 'create') ?? false)
 
 /** 传入规则进入编辑；传 null 新建。草稿在打开时一次性建立，关闭后丢弃。 */
-export function show(target: CustomCredentialRule | null): void {
+export function show(target: Rule | null): void {
+  if (busy) return
+  deleteTarget = null
   rule = target
-  draft = target ? draftFromRule(target) : emptyDraft()
+  draft = !target
+    ? emptyDraft()
+    : 'spec' in target
+      ? draftFromRule(target)
+      : {
+          ...emptyDraft(),
+          name: target.name,
+          description: target.description,
+          enabled: target.enabled,
+          mode: target.mode,
+        }
   advanced = draft.minEntropy ? 'advanced' : ''
   fieldError = null
   formError = ''
@@ -86,13 +102,13 @@ async function save(): Promise<void> {
   saving = true
   fieldError = null
   try {
-    await onsave(rule?.id ?? null, input)
-    toast.success(m.credential_custom_saved())
+    const outcome = await onsave(rule?.id ?? null, input)
+    if (outcome !== 'warned') toast.success(m.credential_custom_saved())
     open = false
   } catch (error) {
     const invalid = customRuleFieldError(error)
     if (invalid) return showInvalid(invalid)
-    formError = localizeBackendErrorMessage(error)
+    formError = redactionError(error)
   } finally {
     saving = false
   }
@@ -110,8 +126,10 @@ async function save(): Promise<void> {
   width="36rem"
   title={rule ? m.credential_custom_edit() : createTitle}
   submitLabel={rule ? m.credential_custom_save() : m.credential_custom_create()}
+  description={rule && 'mode' in rule ? m.credential_custom_keep_definition() : undefined}
   draft={() => draft}
   saving={busy}
+  submitDisabled={verifying}
   error={formError}
   onsubmit={save}>
   <Field.Group>
@@ -225,7 +243,7 @@ async function save(): Promise<void> {
   </Field.Group>
   {#snippet actions()}
     {#if rule && ondelete}
-      <Button variant="outline" class="me-auto" disabled={busy} onclick={() => (deleteTarget = rule)}>
+      <Button variant="outline" class="me-auto" disabled={busy || verifying} onclick={() => (deleteTarget = rule)}>
         <TrashIcon data-icon="inline-start" />{m.credential_custom_delete()}
       </Button>
     {/if}
@@ -237,9 +255,11 @@ async function save(): Promise<void> {
   <CustomRuleDeleteDialog
     bind:target={deleteTarget}
     bind:pending={deleting}
+    disabled={verifying}
     {focusAfterDelete}
     ondelete={async (id: string) => {
-      await remove(id)
+      const outcome = await remove(id)
       open = false
+      return outcome
     }} />
 {/if}

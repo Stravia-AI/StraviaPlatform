@@ -34,16 +34,25 @@ const MAX_TRANSCRIPT_DERIVATIVE_BYTES: usize = 2 * 1024 * 1024;
 const SNIFF_HEAD_BYTES: usize = 64 * 1024;
 
 pub async fn load_audio_config(storage: &DynStorage) -> anyhow::Result<AudioUnderstandingConfig> {
+    Ok(read_audio_config(storage).await?.unwrap_or_default())
+}
+
+// 未配置可使用默认值；准入方还须区分解析失败，不能将损坏的桥接配置降级为原生推理。
+pub(crate) async fn read_audio_config(
+    storage: &DynStorage,
+) -> anyhow::Result<serde_json::Result<AudioUnderstandingConfig>> {
     let raw = storage
         .settings()
         .get(AUDIO_UNDERSTANDING_CONFIG_SETTINGS_KEY)
         .await?;
-    let Some(raw) = raw else {
-        return Ok(AudioUnderstandingConfig::default());
-    };
-    Ok(serde_json::from_str(&raw).unwrap_or_default())
+    Ok(raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map(Option::unwrap_or_default))
 }
 
+#[cfg(test)]
 pub(crate) async fn save_audio_config(
     storage: &DynStorage,
     config: &AudioUnderstandingConfig,

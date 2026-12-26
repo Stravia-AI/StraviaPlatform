@@ -207,7 +207,7 @@ impl WorkerDownloadSettings {
     pub async fn save(settings: &dyn SettingsStore, config: &Self) -> anyhow::Result<Self> {
         let mut normalized = config.clone();
         normalized.normalize();
-        normalized.validate()?;
+        normalized.validate().context(InvalidWorkerSettings)?;
         let serialized = serde_json::to_string(&normalized)?;
         settings
             .set(WORKER_DOWNLOAD_SETTINGS_KEY, &serialized)
@@ -347,6 +347,26 @@ async fn load_envelope(
     Ok(envelope)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid worker settings")]
+pub struct InvalidWorkerSettings;
+
+/// Read under the same lock as clear/replace, without decrypting or rewriting the token.
+pub async fn preserve_hub_credential(
+    settings: &dyn SettingsStore,
+    hub: HubKind,
+) -> anyhow::Result<WorkerHubCredentialSummary> {
+    let hub_key = ensure_supported_hub(hub)?;
+    let _guard = HUB_CREDENTIALS_WRITE_LOCK.lock().await;
+    let envelope = load_envelope(settings).await?;
+    let updated_at = envelope.entries.get(hub_key).map(|entry| entry.updated_at);
+    Ok(WorkerHubCredentialSummary {
+        hub,
+        configured: updated_at.is_some(),
+        updated_at,
+    })
+}
+
 /// Encrypt and store a gated/private hub token (`huggingface` or `modelscope`).
 /// Never writes plaintext to storage and never includes secrets in errors/logs.
 pub async fn set_hub_credential(
@@ -357,16 +377,14 @@ pub async fn set_hub_credential(
 ) -> anyhow::Result<WorkerHubCredentialSummary> {
     let hub_key = ensure_supported_hub(hub)?;
     let trimmed = token.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty(),
-        "hub credential token must not be empty"
-    );
-    anyhow::ensure!(
-        !trimmed
+    if trimmed.is_empty()
+        || trimmed
             .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control()),
-        "hub credential token must not contain whitespace or control characters"
-    );
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        || trimmed == stravia_worker_contract::REDACTED_PLACEHOLDER
+    {
+        return Err(InvalidWorkerSettings.into());
+    }
 
     let _guard = HUB_CREDENTIALS_WRITE_LOCK.lock().await;
     let key = load_or_create_master_key(settings).await?;

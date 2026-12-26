@@ -78,15 +78,6 @@ jobs:
             exit 1
           }
 
-      - name: Require bundled plugin catalog public key
-        if: github.event_name == 'push'
-        shell: bash
-        run: |
-          [[ -s backend/crates/stravia-core/assets/stravia-plugin-catalog.pub ]] || {
-            echo 'Missing bundled plugin catalog public key' >&2
-            exit 1
-          }
-
       - name: Fetch main branch
         if: github.event_name == 'push'
         run: git fetch --no-tags origin main:refs/remotes/origin/main
@@ -315,250 +306,8 @@ jobs:
           # Forgejo upload-artifact@v4 写入的 expires_at 比 retention-days 少 1 天，设为 1 会立即过期。
           retention-days: 2
 
-  build-vendor-plugins:
-    name: Standalone vendor plugins (wasm32-wasip2)
-    needs:
-      - prepare
-      - build-shared-assets
-    runs-on: ubuntu-latest
-    container:
-      image: git.stravia.cn/stravia/stravia-ci:x64
-      credentials:
-        username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
-        password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
-    outputs:
-      has_plugins: ${{ steps.select.outputs.has_plugins }}
-      selected: ${{ steps.select.outputs.selected }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-
-      - name: Select changed plugins
-        id: select
-        env:
-          FORGEJO_API_URL: ""
-          FORGEJO_REPOSITORY: ""
-          FORGEJO_TOKEN: ""
-          GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
-          GITHUB_REPOSITORY: ${{ env.GITHUB_RELEASE_REPOSITORY }}
-          GITHUB_TOKEN: ${{ secrets.RELEASE_GITHUB_TOKEN }}
-          PUBLISH: ${{ needs.prepare.outputs.publish }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: python3 .github/scripts/select_vendor_plugins.py
-
-      - name: Upload selection marker
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: vendor-plugin-selection
-          path: stravia-plugin-selection-v1.json
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Download shared bundled base vendor
-        if: steps.select.outputs.has_plugins == 'true'
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: release-shared-assets
-          path: .
-
-      - name: Bootstrap Linux x64 toolchain
-        id: bootstrap
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          NEED_MINISIGN: "1"
-          RUST_TARGETS: "wasm32-wasip2"
-        run: bash .github/scripts/bootstrap_toolchain.sh
-
-      - name: Cache Cargo registry and patched crates
-        id: cargo-cache
-        if: steps.select.outputs.has_plugins == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target/patch
-            .task/checksum/prepare-crates
-          key: deps-cargo-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'patches/*+*.patch') }}
-          restore-keys: |
-            deps-cargo-v2-
-
-      - name: Restore Linux x64 wasm sccache (rolling)
-        id: sccache-cache
-        if: steps.select.outputs.has_plugins == 'true' && steps.bootstrap.outputs.sccache_remote != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.cache/sccache
-          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-plugins
-          restore-keys: |
-            sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
-            sccache-linux-x64-wasm-
-
-      - name: Restore vendor plugins Cargo target cache
-        id: target-cache
-        if: steps.select.outputs.has_plugins == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/wasm32-wasip2/wasm-release/deps
-            target/wasm32-wasip2/wasm-release/build
-            target/wasm32-wasip2/wasm-release/.fingerprint
-          key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
-          restore-keys: |
-            cargo-target-v1-release-vendor-plugins-
-
-      - name: Prepare patched crates
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
-        run: bash .github/scripts/prepare_cargo_deps.sh
-
-      - name: Build standalone plugins
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          SELECTED: ${{ steps.select.outputs.selected }}
-        run: cargo run --locked -p stravia-devtools --no-default-features --bin stravia-build-vendors -- "--only=${SELECTED}"
-
-      - name: Prepare plugin declarations
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          SELECTED: ${{ steps.select.outputs.selected }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          python3 <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          directory = Path("target/vendor-plugins-all")
-          records = json.loads((directory / "manifest.json").read_text())
-          names = {
-              "openai-codex": "OpenAI Codex",
-              "xai-grok": "xAI Grok",
-              "command-code": "Command Code",
-              "devin": "Devin",
-              "opencode-free": "OpenCode Zen Free",
-              "claude-code": "Claude Code",
-              "antigravity": "Antigravity",
-              "kiro": "Kiro",
-          }
-          dedicated = [record for record in records if record["vendor_id"] != "base"]
-          selected = set(os.environ["SELECTED"].split(","))
-          if not selected <= set(names) or len(dedicated) != len(selected) or {record["vendor_id"] for record in dedicated} != selected:
-              raise SystemExit("Selected plugin release inventory is incomplete")
-          declarations = []
-          for record in dedicated:
-              if record["version"] != os.environ["RELEASE_VERSION"]:
-                  raise SystemExit("Plugin version does not match the release")
-              source = directory / record["file"]
-              if hashlib.sha256(source.read_bytes()).hexdigest() != record["sha256"]:
-                  raise SystemExit(f"Plugin digest mismatch: {record['vendor_id']}")
-              declarations.append({
-                  "file": str(source),
-                  "vendor_id": record["vendor_id"],
-                  "version": record["version"],
-                  "display_name": names[record["vendor_id"]],
-              })
-          Path("plugin-input.json").write_text(json.dumps(declarations))
-          PY
-
-      - name: Verify prebuilt bundled base vendor exists
-        if: steps.select.outputs.has_plugins == 'true'
-        run: test -s target/vendor-plugins/manifest.json
-
-      - name: Generate catalog and compressed assets
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          MINIMUM_HOST: ${{ steps.select.outputs.minimum_host }}
-          PUBLISHED_AT: ${{ needs.prepare.outputs.published_at }}
-          REPOSITORY_ID: ${{ vars.OFFICIAL_REPOSITORY_ID || '1350654373' }}
-        run: |
-          # Use dev profile (dependencies stay opt-level=3 per Cargo.toml, workspace avoids thin-LTO/CGU=1
-          # rebuilds and reuses warm CI dev sccache).
-          cargo run --locked -p stravia-devtools --bin stravia-tools -- plugin-catalog \
-            --repository-id "${REPOSITORY_ID}" --release-tag "${RELEASE_TAG}" \
-            --host-version-req ">=${MINIMUM_HOST}" --published-at "${PUBLISHED_AT}" \
-            --input plugin-input.json --output dist
-
-      - name: Sign and verify catalog against pinned identity
-        if: steps.select.outputs.has_plugins == 'true'
-        env:
-          SIGNING_KEY: ${{ secrets.STRAVIA_PLUGIN_CATALOG_SIGNING_KEY }}
-          SIGNING_PASSWORD: ${{ secrets.STRAVIA_PLUGIN_CATALOG_SIGNING_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ -n "${SIGNING_KEY}" && -n "${SIGNING_PASSWORD}" ]] || { echo 'Missing plugin catalog signing configuration' >&2; exit 1; }
-          key_file=$(mktemp)
-          trap 'rm -f "${key_file}"' EXIT
-          chmod 600 "${key_file}"
-          printf '%s\n' "${SIGNING_KEY}" > "${key_file}"
-          cp backend/crates/stravia-core/assets/stravia-plugin-catalog.pub dist/stravia-plugin-catalog.pub
-          printf '%s\n' "${SIGNING_PASSWORD}" | minisign -S -s "${key_file}" -m dist/stravia-plugin-catalog.json -x dist/stravia-plugin-catalog.json.minisig
-          minisign -V -p dist/stravia-plugin-catalog.pub -m dist/stravia-plugin-catalog.json -x dist/stravia-plugin-catalog.json.minisig
-
-      - name: Upload dedicated plugin assets
-        if: steps.select.outputs.has_plugins == 'true'
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: vendor-plugins
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Prune vendor plugins Cargo target cache
-        id: target-cache-prune
-        if: always() && steps.select.outputs.has_plugins == 'true'
-        env:
-          TARGET_CACHE_HIT: ${{ steps.target-cache.outputs.cache-hit }}
-        run: |
-          python3 .github/scripts/cargo_target_cache.py prune \
-            --profile-dir target/debug \
-            --profile-dir target/wasm32-wasip2/wasm-release
-
-      - name: Save vendor plugins Cargo target cache
-        if: always() && steps.select.outputs.has_plugins == 'true' && steps.target-cache-prune.outputs.should_save == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        continue-on-error: true
-        with:
-          path: |
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            target/wasm32-wasip2/wasm-release/deps
-            target/wasm32-wasip2/wasm-release/build
-            target/wasm32-wasip2/wasm-release/.fingerprint
-          key: cargo-target-v1-release-vendor-plugins-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'backend/**/Cargo.toml', '.cargo/config.toml', 'rust-toolchain.toml', 'patches/*+*.patch') }}
-
-      - name: Show sccache stats
-        id: sccache-stats
-        if: always() && steps.select.outputs.has_plugins == 'true'
-        env:
-          CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}
-          EXPECTED_KEY_PREFIX: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-
-        run: bash .github/scripts/sccache_check_save.sh
-
-      - name: Save Linux x64 wasm sccache (rolling)
-        if: always() && steps.select.outputs.has_plugins == 'true' && steps.sccache-stats.outputs.should_save == 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        continue-on-error: true
-        with:
-          path: ~/.cache/sccache
-          key: sccache-linux-x64-wasm-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}-plugins
-
-  # Combined Linux x64 build: compiles stravia-server (x64) and stravia-desktop AppImage (x64)
-  # in one container to reuse stravia-core, target/release, sccache, and WebUI dist.
-  # Linux arm64 server runs in its own parallel job (`build-linux-arm64-server`) to shorten critical path.
   build-linux-x64:
-    name: Linux builds (x64 server + desktop + CLI)
+    name: Linux builds (x64 server + desktop)
     needs:
       - prepare
       - build-shared-assets
@@ -652,23 +401,6 @@ jobs:
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
-
-      - name: Build, package and run Linux x86_64 CLI
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          cargo build --locked -p stravia-cli --release --target x86_64-unknown-linux-gnu
-          python3 .github/scripts/package_cli.py pack --target x86_64-unknown-linux-gnu --version "${VERSION}"
-          python3 .github/scripts/package_cli.py smoke --target x86_64-unknown-linux-gnu --version "${VERSION}"
-
-      - name: Upload Linux x86_64 CLI asset
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: cli-linux-x86_64-gnu
-          path: target/cli-dist/*
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Build & package Linux x86_64 server
         env:
@@ -781,7 +513,7 @@ jobs:
           key: sccache-linux-x64-release-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
 
   build-linux-arm64-server:
-    name: Linux server + CLI cross-build (aarch64)
+    name: Linux server cross-build (aarch64)
     needs:
       - prepare
       - build-shared-assets
@@ -855,7 +587,7 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
-      - name: Build & package Linux aarch64 server and CLI (cross)
+      - name: Build & package Linux aarch64 server (cross)
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
@@ -864,8 +596,6 @@ jobs:
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           set -euo pipefail
-          cargo build --locked -p stravia-cli --release --target aarch64-unknown-linux-gnu
-          python3 .github/scripts/package_cli.py pack --target aarch64-unknown-linux-gnu --version "${VERSION}"
           cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
           asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
           mkdir -p "package/${asset}" dist-server-arm64
@@ -876,14 +606,6 @@ jobs:
           else
             tar -C package -czf "dist-server-arm64/${asset}.tar.gz" "${asset}"
           fi
-
-      - name: Upload Linux aarch64 CLI asset
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: cli-linux-aarch64-gnu
-          path: target/cli-dist/*
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Upload Linux aarch64 server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -936,7 +658,7 @@ jobs:
   # Combined Windows MSVC cross-build per arch: compiles server + desktop NSIS in one container
   # sharing cargo-xwin SDK, target/<triple>/release/, sccache, and prebuilt WebUI dist.
   build-windows:
-    name: Windows builds (${{ matrix.suffix }} server + desktop + CLI)
+    name: Windows builds (${{ matrix.suffix }} server + desktop)
     needs:
       - prepare
       - build-shared-assets
@@ -1046,7 +768,7 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
-      - name: Build & package Windows CLI + server + desktop NSIS (shared target/)
+      - name: Build & package Windows server + desktop NSIS (shared target/)
         shell: bash
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
@@ -1067,16 +789,6 @@ jobs:
             chmod +x "${shim_dir}/clang"
             export PATH="${shim_dir}:${PATH}"
           fi
-
-          # 独立 CLI 不经 NSIS 安装，不能依赖用户已安装 Visual C++ Redistributable。
-          RUSTFLAGS="-C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C target-feature=+crt-static" \
-            cargo xwin build --locked -p stravia-cli --release --target "${TARGET_TRIPLE}"
-          imports="$(llvm-readobj --coff-imports "target/${TARGET_TRIPLE}/release/stravia.exe")"
-          if grep -Eiq 'Name: (vcruntime|msvcp)[0-9]' <<<"${imports}"; then
-            echo "Unexpected Visual C++ runtime dependency in ${TARGET_TRIPLE} CLI" >&2
-            exit 1
-          fi
-          python3 .github/scripts/package_cli.py pack --target "${TARGET_TRIPLE}" --version "${VERSION}"
 
           cargo xwin build --locked -p stravia-server --release --target "${TARGET_TRIPLE}"
           server_asset="stravia-server-v${VERSION}-${SUFFIX}"
@@ -1103,14 +815,6 @@ jobs:
           desktop_asset="stravia-desktop-v${VERSION}-${SUFFIX}-setup.exe"
           cp "${bundles[0]}" "dist-desktop/${desktop_asset}"
           cp "${bundles[0]}.sig" "dist-desktop/${desktop_asset}.sig"
-
-      - name: Upload Windows CLI asset
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: cli-${{ matrix.suffix }}
-          path: target/cli-dist/*
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Upload Windows server asset
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -1453,7 +1157,7 @@ jobs:
           key: sccache-linux-arm64-${{ hashFiles('Cargo.lock', '.cargo/config.toml', 'rust-toolchain.toml') }}-${{ github.run_id }}
 
   build-macos-cross:
-    name: Desktop + CLI cross-build (${{ matrix.suffix }}, osxcross)
+    name: Desktop cross-build (${{ matrix.suffix }}, osxcross)
     needs:
       - prepare
       - build-shared-assets
@@ -1564,22 +1268,6 @@ jobs:
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
-
-      - name: Cross-compile and package macOS CLI via osxcross
-        env:
-          CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/${{ matrix.cmake_file }}
-        run: |
-          set -euo pipefail
-          cargo build --locked -p stravia-cli --release --target ${{ matrix.target }}
-          python3 .github/scripts/package_cli.py pack --target ${{ matrix.target }} --version "${{ needs.prepare.outputs.version }}"
-
-      - name: Upload macOS CLI asset
-        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
-        with:
-          name: cli-${{ matrix.suffix }}
-          path: target/cli-dist/*
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Cross-compile macOS desktop binary via osxcross
         env:
@@ -1704,51 +1392,11 @@ jobs:
       - build-linux-arm64-desktop
       - build-windows
       - build-macos-cross
-      - build-vendor-plugins
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64-server.result == 'success' && needs.build-linux-arm64-desktop.result == 'success' && needs.build-windows.result == 'success' && needs.build-vendor-plugins.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build-linux-x64.result == 'success' && needs.build-linux-arm64-server.result == 'success' && needs.build-linux-arm64-desktop.result == 'success' && needs.build-windows.result == 'success' && (needs.build-macos-cross.result == 'success' || needs.build-macos-cross.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout manifest generator
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Download CLI linux-x86_64-gnu
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-linux-x86_64-gnu
-          path: release-assets
-
-      - name: Download CLI linux-aarch64-gnu
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-linux-aarch64-gnu
-          path: release-assets
-
-      - name: Download CLI windows-x86_64
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-windows-x86_64
-          path: release-assets
-
-      - name: Download CLI windows-aarch64
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-windows-aarch64
-          path: release-assets
-
-      - name: Download CLI darwin-x86_64
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-darwin-x86_64
-          path: release-assets
-
-      - name: Download CLI darwin-aarch64
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: cli-darwin-aarch64
-          path: release-assets
-
-      - name: Check all six CLI archives before checksumming
-        run: python3 .github/scripts/package_cli.py check --version "${{ needs.prepare.outputs.version }}" --output-dir release-assets
 
       - name: Download server linux-x86_64-gnu
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
@@ -1810,19 +1458,6 @@ jobs:
         uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
         with:
           name: desktop-darwin-x86_64
-          path: release-assets
-
-      - name: Download selection marker
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: vendor-plugin-selection
-          path: release-assets
-
-      - name: Download dedicated plugin assets
-        if: needs.build-vendor-plugins.outputs.has_plugins == 'true'
-        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
-        with:
-          name: vendor-plugins
           path: release-assets
 
       - name: Generate updater manifest and SHA256SUMS
@@ -1888,7 +1523,6 @@ jobs:
     if: needs.prepare.outputs.publish == 'true'
     needs:
       - prepare
-      - build-vendor-plugins
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
@@ -1932,7 +1566,6 @@ jobs:
           TAG_NAME: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           BASE_TAG: ${{ needs.prepare.outputs.base_tag }}
-          SELECTED_PLUGINS: ${{ needs.build-vendor-plugins.outputs.selected }}
           REPOSITORY_URL: ${{ env.GITHUB_RELEASE_SERVER_URL }}/${{ env.GITHUB_RELEASE_REPOSITORY }}
         run: |
           set -euo pipefail
@@ -1949,7 +1582,6 @@ jobs:
             --tag "${TAG_NAME}" \
             --version "${VERSION}" \
             --base-tag "${BASE_TAG}" \
-            --selected-plugins "${SELECTED_PLUGINS}" \
             --output "${RUNNER_TEMP}/release-context.md"
           python3 .github/scripts/release_notes.py generate \
             --context "${RUNNER_TEMP}/release-context.md" \
@@ -2445,6 +2077,12 @@ jobs:
       - name: Checkout release helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Download expected release assets for final verification
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: release-assets
+          path: release-assets
+
       - name: Publish completed draft
         env:
           GITHUB_API_URL: ${{ env.GITHUB_RELEASE_API_URL }}
@@ -2454,6 +2092,7 @@ jobs:
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           python3 .github/scripts/release_api.py publish \
+            --assets-dir release-assets \
             --platform github \
             --tag "${TAG_NAME}" \
             --prerelease "${IS_PRERELEASE}"

@@ -11,6 +11,7 @@ export interface ConsoleChatError {
   status?: number
   code?: string
   params?: Record<string, unknown>
+  source?: 'stream'
 }
 
 export interface ConsoleImageAttachment {
@@ -93,6 +94,8 @@ export type ConsoleModel = Pick<
   | 'id'
   | 'purpose'
   | 'model_id'
+  | 'max_output_tokens'
+  | 'context_window'
   | 'display_name'
   | 'is_enabled'
   | 'supports_image_input'
@@ -106,6 +109,7 @@ export interface ConsoleAdminCatalog {
 }
 
 export interface ConsoleResponsesRequest {
+  max_output_tokens: number
   model: string
   stream: true
   input: unknown[]

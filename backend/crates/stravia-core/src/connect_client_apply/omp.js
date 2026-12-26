@@ -31,6 +31,13 @@ function ompResponses(searchTool, imageTool) {
 async function fetchOmpCatalog(config) {
   const catalog = await fetchStraviaCatalog(config);
   for (const model of catalog.models) {
+    model.maxTokens = resolveDefaultMaxOutputTokens(model.maxOutputTokens, model.contextWindow);
+    delete model.maxOutputTokens;
+    delete model.thinkingLevels;
+    model.preferWebsockets = true;
+    // Retain up to 20 images so omp's default pruning does not break Responses history.
+    if (model.input.includes('image')) model.imageCountBudget = 20;
+    if (model.remoteCompaction) model.remoteCompaction = { enabled: true, v2StreamingEnabled: true };
     // Model headers prevent omp 19.5.1 from restoring another key's provider-only SQLite cache.
     model.headers = { 'X-Stravia-Client': 'omp' };
     if (config.compactionModel) model.compactionModel = 'stravia/' + config.compactionModel;

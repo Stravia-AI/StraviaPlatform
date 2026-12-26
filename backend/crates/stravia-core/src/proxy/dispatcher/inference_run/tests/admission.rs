@@ -77,6 +77,61 @@ impl stravia_runtime_contract::hook::HookSession for RejectFirstTwoSession {
 }
 
 #[tokio::test]
+async fn instance_window_full_skips_hooks_and_downgrade_blocks_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = Arc::new(AtomicUsize::new(2));
+    let mut gateway = Gateway::builder(crate::config::GatewayConfig {
+        test_instance_window_mode: Some("enforce"),
+        data_dir: dir.path().into(),
+        ..Default::default()
+    })
+    .hook(Arc::new(RejectFirstTwoRequests(Arc::clone(&calls))))
+    .hook(Arc::new(RuntimeShortCircuitHook))
+    .build()
+    .await
+    .unwrap();
+    let (url, upstream) = serve_openai_response(200, openai_response("not delivered")).await;
+    configure_route(&gateway, "real", &[url]).await;
+    let mut tx = gateway.sqlite_pool().unwrap().begin_write().await.unwrap();
+    sqlx::query("INSERT INTO instance_window_counts SELECT value, $1, 10000 FROM settings WHERE name='instance_id'")
+        .bind(chrono::Utc::now().timestamp_millis() - 1000)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let headers = authorized_headers(&gateway).await;
+    let response = execute(admission_run(gateway.clone(), headers.clone(), "real")).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    for model in ["real", "__lifecycle_short_circuit__"] {
+        // 首轮 Hook 开始前不限，执行后降为免费，不能沿用准备期的权益。
+        let before = calls.load(Ordering::SeqCst);
+        let hooks = Arc::clone(&calls);
+        gateway.set_instance_window_policy(move |_, _| hooks.load(Ordering::SeqCst) > before);
+        let response = execute(admission_run(gateway.clone(), headers.clone(), model)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().contains_key(header::RETRY_AFTER));
+        let diagnostic = response
+            .extensions()
+            .get::<crate::interaction_observation::FailureDiagnostic>()
+            .unwrap();
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some("instance_window_exhausted")
+        );
+        assert_eq!(diagnostic.status_code, Some(429));
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], "instance_window_exhausted");
+        assert!(value["error"]["earliest_release_at_ms"].is_number());
+        assert_eq!(gateway.instance_window_status().await.unwrap().total, 10000);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(upstream.load(Ordering::SeqCst), 0);
+    close_test_gateway(gateway, dir).await;
+}
+
+#[tokio::test]
 async fn ambiguous_failed_admissions_reach_ordinary_http_upstream() {
     let (base_url, calls) = serve_openai_response(200, openai_response("upstream answer")).await;
     let data_dir = tempfile::tempdir().unwrap();
@@ -110,6 +165,7 @@ async fn ambiguous_failed_admissions_reach_ordinary_http_upstream() {
         if index < 2 {
             assert_eq!(response.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(gateway.instance_window_status().await.unwrap().total, 0);
             continue;
         }
         assert_eq!(response.status(), StatusCode::OK);

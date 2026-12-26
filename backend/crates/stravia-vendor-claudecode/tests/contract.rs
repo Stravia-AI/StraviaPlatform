@@ -862,8 +862,7 @@ async fn always_on_summary_preserves_explicit_display_intent() {
 #[tokio::test(flavor = "current_thread")]
 async fn required_output_limit_prefers_explicit_then_discovered_then_fallback() {
     let (runtime, plugin) = load_plugin().await;
-    // 发现数据里的原生 `max_tokens` 是该型号的输出上限，进入模型元数据扩展；
-    // 已退休的 `limit.output` 不恢复。
+    // 发现数据里的原生 `max_tokens` 同时保留在扩展和通用规格中。
     let discovery = Arc::new(MockServices {
         routes: vec![(
             "https://api.anthropic.com/v1/models",
@@ -906,7 +905,7 @@ async fn required_output_limit_prefers_explicit_then_discovered_then_fallback() 
         .find(|model| model.id == "claude-sonnet-4-5")
         .expect("discovered model");
     assert_eq!(discovered.metadata["max_tokens"], 32_000);
-    assert!(discovered.metadata["limit"].get("output").is_none());
+    assert_eq!(discovered.metadata["limit"]["output"], 32_000);
     let discovered_extensions = discovered.metadata.clone();
     let invalid_extensions = BTreeMap::from([("max_tokens".into(), json!(0))]);
 
@@ -918,6 +917,13 @@ async fn required_output_limit_prefers_explicit_then_discovered_then_fallback() 
             Some(&discovered_extensions),
             24_000,
             16_384,
+        ),
+        (
+            Some(32_000),
+            "max",
+            Some(&discovered_extensions),
+            32_000,
+            28_000,
         ),
         // 无显式上限：使用发现到的型号上限。
         (None, "high", Some(&discovered_extensions), 32_000, 16_384),
@@ -1309,7 +1315,10 @@ async fn discovered_capabilities_can_disable_cli_defaults() {
     let request = anthropic_client_request(json!({
         "model": "claude-haiku-5-5", "max_tokens": 128000,
         "tools": [{"name": "read", "input_schema": {"type": "object"}}],
-        "messages": [{"role": "user", "content": "Read a."}]
+        "messages": [
+            {"role": "user", "content": [{"type":"text", "text":"Read a.", "cache_control":{"type":"ephemeral"}}]},
+            {"role":"system", "content":"hook", "clear_at":"next_user_message"}
+        ]
     }));
     run(
         runtime,
@@ -1322,6 +1331,13 @@ async fn discovered_capabilities_can_disable_cli_defaults() {
     let requests = services.requests.lock();
     let sent = &requests[0];
     let body: Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert!(
+        body["messages"][1]
+            .to_string()
+            .contains("<system-reminder>hook</system-reminder>")
+    );
+    assert!(body["messages"][1].get("clear_at").is_none());
     assert!(body.get("output_config").is_none());
     assert!(body.get("context_management").is_none());
     let betas: Vec<_> = wire_header(sent, "anthropic-beta").split(',').collect();

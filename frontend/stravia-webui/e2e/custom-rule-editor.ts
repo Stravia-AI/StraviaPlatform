@@ -108,7 +108,13 @@ export async function exerciseRuleSave(page: Page, trigger: Locator, endpoint: s
     spec: { mode: 'pattern', regex: 'internal-(.+)', secret_group: 0, keywords: [], min_entropy: 3.5 },
   })
   await trigger.click()
-  await expect(expression).toHaveValue('internal-(.+)')
-  await expect(entropy).toHaveValue('3.5')
+  if (endpoint.startsWith('/api/v1/reversible-redaction/')) {
+    await expect(expression).toHaveValue('')
+    await advanced.click()
+    await expect(entropy).toHaveValue('')
+  } else {
+    await expect(expression).toHaveValue('internal-(.+)')
+    await expect(entropy).toHaveValue('3.5')
+  }
   await expect(enabled).not.toBeChecked()
 }

@@ -146,6 +146,35 @@ impl AgentDefinitionRegistry {
             .ok_or(AgentDefinitionError::NotFound)
     }
 
+    pub(crate) async fn media_snapshot(
+        &self,
+        id: &AgentDefinitionId,
+        audio: Option<&dyn crate::storage::SettingsStore>,
+    ) -> Result<(AgentDefinitionConfig, i64, Option<String>), AgentDefinitionError> {
+        let mut current = self.current.write().await;
+        let record = current.get_mut(id).ok_or(AgentDefinitionError::NotFound)?;
+        let (config, version, raw) = self.store.media_snapshot(id, audio).await?;
+        record.config = config.clone();
+        Ok((config, version, raw))
+    }
+    pub(crate) async fn replace_media(
+        &self,
+        id: &AgentDefinitionId,
+        revision: i64,
+        config: &AgentDefinitionConfig,
+        audio: Option<(&str, &dyn crate::storage::traits::SettingsStore)>,
+    ) -> Result<Option<i64>, AgentDefinitionError> {
+        let mut current = self.current.write().await;
+        let record = current.get_mut(id).ok_or(AgentDefinitionError::NotFound)?;
+        let matched = self
+            .store
+            .replace_media(id, revision, config, audio)
+            .await?;
+        if matched.is_some() {
+            record.config = config.clone();
+        }
+        Ok(matched)
+    }
     pub async fn patch_config(
         &self,
         id: &AgentDefinitionId,

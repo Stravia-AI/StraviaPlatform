@@ -469,6 +469,7 @@ pub(super) enum WriterCommand {
         rejection_id: Option<String>,
         trace: Option<crate::flight_recorder::FlightTraceHandle>,
         pending_finish: Option<(RunOutcome, i64, bool)>,
+        credential_events: i64,
         gap: bool,
         occurred_at: i64,
     },
@@ -858,6 +859,7 @@ fn metadata_bytes(metadata: &super::RequestMetadata) -> usize {
 }
 
 pub(super) struct WriterDeps {
+    pub attempt_usage_sink: super::attempt_usage::SinkSlot,
     pub model_rollup: Arc<tokio::sync::Notify>,
     pub store: ObservationStore,
     pub flight_recorder: crate::flight_recorder::FlightRecorderEngine,
@@ -871,7 +873,7 @@ pub(super) struct WriterDeps {
 
 /// 一批保留期清理的进展：本批移除的交互与拒绝记录数，以及是否还有后续批。
 pub(super) struct PurgeProgress {
-    pub removed: u64,
+    pub counts: ClearHistoryResult,
     pub has_more: bool,
 }
 
@@ -902,6 +904,7 @@ struct PendingTurnFinish {
     attempt_id: Option<String>,
     attempt: RunEvent,
     at: i64,
+    confirmed_at: i64,
 }
 
 impl PendingTurnFinish {
@@ -963,8 +966,11 @@ impl PendingTurnFinish {
         trace_sequence: &AtomicI64,
     ) -> anyhow::Result<Vec<ObservationEvent>> {
         let batch = [(self.attempt, None, self.at)];
-        let result = store
-            .persist_run_events(interaction, &self.run_id, &batch)
+        let result = super::attempt_usage::CONFIRMED_AT
+            .scope(
+                self.confirmed_at,
+                store.persist_run_events(interaction, &self.run_id, &batch),
+            )
             .await;
         if result.is_err() {
             Box::pin(Self::preserve_usage(
@@ -972,7 +978,7 @@ impl PendingTurnFinish {
                 interaction,
                 &self.run_id,
                 &batch[0].0,
-                self.at,
+                self.confirmed_at,
                 updates,
                 trace_sequence,
             ))
@@ -1028,14 +1034,15 @@ async fn persist_turn_finish_phase(
     turn: &RunEvent,
     at: i64,
 ) -> anyhow::Result<Option<ObservationEvent>> {
-    store
-        .persist_turn_finish(
-            interaction,
-            &pending.run_id,
-            turn,
-            at,
-            Some((&pending.attempt, pending.at)),
-        )
+    let write = store.persist_turn_finish(
+        interaction,
+        &pending.run_id,
+        turn,
+        at,
+        Some((&pending.attempt, pending.at)),
+    );
+    super::attempt_usage::CONFIRMED_AT
+        .scope(pending.confirmed_at, write)
         .await
 }
 
@@ -1225,7 +1232,7 @@ async fn finalize_and_maybe_pin(
             reason: promo.reason,
             pinned_at: promo.occurred_at,
             expires_at: None,
-            runtime_snapshot: crate::flight_recorder::RuntimeSnapshot::current(),
+            runtime_snapshot: trace.runtime_snapshot(),
             error_fingerprint: Some(error_fingerprint),
             error_chain: Vec::new(),
             linked_ops,
@@ -1288,6 +1295,7 @@ async fn run_deferred_trace_actions(
 
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
+        attempt_usage_sink,
         model_rollup,
         store,
         flight_recorder,
@@ -1310,7 +1318,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
     let mut queue_hold = TestQueueHold::new();
     let (tx, mut rx) = WriterSender::channel(capacity);
     let queued = tx.usage.clone();
-    let handle = tokio::spawn(async move {
+    let run = async move {
         let mut attribution =
             RunAttribution::new(ObservationEvidence::new(store.clone(), generation_chains));
         // Volatile previews may be coalesced for live subscribers only. Durable
@@ -1743,6 +1751,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             attempt_id, usage, ..
                         } if finish.attempt_id.as_deref() == Some(attempt_id.as_str()) => {
                             finish.merge_usage(&usage);
+                            finish.confirmed_at = finish.confirmed_at.max(occurred_at);
                             phases.finishes.insert(run_id.clone(), finish);
                             return false;
                         }
@@ -1766,7 +1775,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                     }
                                     Ok(None) => {}
                                     Err(error) => {
-                                        Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.at, &updates, &trace_sequence)).await;
+                                        Box::pin(PendingTurnFinish::preserve_usage(&store, &interaction, &run_id, &finish.attempt, finish.confirmed_at, &updates, &trace_sequence)).await;
                                         failures.lose_usage(interaction, occurred_at);
                                         tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "turn finish persistence failed");
                                     }
@@ -1866,6 +1875,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         attempt_id,
                         attempt: event,
                         at: occurred_at,
+                        confirmed_at: occurred_at,
                     });
                     return false;
                 }
@@ -2005,12 +2015,20 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         return false;
                     }
                     let result = async {
-                        let (removed, rejections, has_more) = match expired_before {
+                        let (removed, counts, has_more) = match expired_before {
                             Some(at) => {
                                 let batch = store.purge_expired_batch(at).await?;
-                                (batch.removed_interactions, batch.removed_rejections, batch.has_more)
+                                let counts = ClearHistoryResult {
+                                    deleted_interactions: batch.removed_interactions.len() as u64,
+                                    deleted_rejections: batch.removed_rejections,
+                                    skipped_active: 0,
+                                };
+                                (batch.removed_interactions, counts, batch.has_more)
                             }
-                            None => (store.purge_clear_rows().await?, 0, false),
+                            None => {
+                                let (removed, counts) = store.purge_clear_rows().await?;
+                                (removed, counts, false)
+                            }
                         };
                         // 每批提交后立即失效；续批由调用方重新排队，不能独占 writer。
                         live.invalidate(&removed);
@@ -2033,7 +2051,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             store.remove_orphan_manifests().await?;
                         }
                         Ok::<_, anyhow::Error>(PurgeProgress {
-                            removed: u64::try_from(removed.len()).unwrap_or(u64::MAX).saturating_add(rejections),
+                            counts,
                             has_more,
                         })
                     }
@@ -2558,6 +2576,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     rejection_id,
                     trace,
                     pending_finish,
+                    credential_events,
                     gap,
                     occurred_at,
                 }) => {
@@ -2643,6 +2662,15 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             let at = occurred_at;
                             match store.finalize_activity(interaction, run_id, at).await {
                                 Ok(Some(event)) => publish(&updates, &trace_sequence, event),
+                                Ok(None) if credential_events > 0 && !gap && !failures.run_has_gap.contains(run_id) && !failures.gaps.contains_key(interaction) => {
+                                    match store.seal_credential_publication(interaction, run_id, credential_events, at).await {
+                                        Ok(event) => publish(&updates, &trace_sequence, event),
+                                        Err(error) => {
+                                        failures.gaps.insert(interaction.to_owned(), at);
+                                        tracing::warn!(%run_id, cause=%redacted_persist_cause(&error), "credential publication finalization failed");
+                                        }
+                                    }
+                                }
                                 Ok(None) => {}
                                 Err(error) => {
                                     failures.gaps.insert(interaction.to_owned(), at);
@@ -2650,6 +2678,11 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 }
                             }
                         }
+                        super::attempt_usage::SINK.with(|slot| {
+                            if let Some(sink) = slot.get() {
+                                sink.forget(run_id);
+                            }
+                        });
                     }
                     let interaction_id = run_id
                         .as_deref()
@@ -2893,6 +2926,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 should_stop
             };
+            // debug 构建不会消去嵌套任务作用域的 Future 副本；让批事务只移动指针，
+            // 为 SQL 驱动和宿主回调保留栈空间。发布构建不增加每批分配。
+            #[cfg(debug_assertions)]
+            let run_batch = Box::pin(run_batch);
             let stop = if in_batch {
                 let ((should_stop, post), commit_result) = store
                     .with_batch(
@@ -2997,7 +3034,8 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 break;
             }
         }
-    });
+    };
+    let handle = tokio::spawn(super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)));
     (tx, handle)
 }
 

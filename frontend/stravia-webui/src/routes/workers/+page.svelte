@@ -18,6 +18,9 @@ import {
   capabilitiesQueryOptions,
   isResourceConflictError,
   isWorkerQuotaExceededError,
+  workerSwitchPending,
+  workerSlotPending,
+  verifyWorkerFailure,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -44,6 +47,7 @@ import {
 } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
 import type {
+  CreateWorkerResponse,
   OnlineWorkerRef,
   ResourceBlocker,
   WorkerAdminState,
@@ -72,6 +76,7 @@ import StatusIndicator from '#lib/components/status-indicator.svelte'
 import WorkerCreateDialog from '#lib/components/workers/worker-create-dialog.svelte'
 import WorkerDownloadSettingsSheet from '#lib/components/workers/worker-download-settings-sheet.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
+import WorkerSwitchVerification from '#lib/components/workers/worker-switch-verification.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -96,6 +101,7 @@ const desktopWorkerQuery = createQuery(() => desktopWorkerStateQueryOptions())
 
 let createOpen = $state(false)
 let createQuotaWarningCleared = $state(false)
+let createQuotaSourceId = $state<string>()
 let downloadSettingsOpen = $state(false)
 let table = $state<DataTableController<WorkerSummaryView>>()
 let actingWorkerId = $state<string>()
@@ -324,7 +330,7 @@ function resolveOnlineWorkerMode(workerId: string): WorkerDeploymentMode | undef
 }
 
 async function handleEnableLocalWorker(): Promise<void> {
-  if (!desktopAvailable || desktopHostAction || desktopOperationProgress) return
+  if (!desktopAvailable || desktopHostAction || desktopOperationProgress || workerSlotPending(queryClient)) return
   if (isCeEdition && onlineRemoteWorker) {
     quotaTargetKind = 'local_sidecar'
     quotaActivateTarget = true
@@ -405,13 +411,14 @@ function handleQuotaSwitched(): void {
 }
 
 async function handleDrain(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.drain(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_drained({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     actingWorkerId = undefined
@@ -419,13 +426,14 @@ async function handleDrain(worker: WorkerSummaryView): Promise<void> {
 }
 
 async function handleActivate(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.activate(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_activated({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     if (isWorkerQuotaExceededError(error)) {
       quotaTargetKind = 'remote'
       quotaActivateTarget = true
@@ -446,13 +454,14 @@ async function handleActivate(worker: WorkerSummaryView): Promise<void> {
 }
 
 async function handleDisable(worker: WorkerSummaryView): Promise<void> {
-  if (actingWorkerId) return
+  if (actingWorkerId || workerSwitchPending(queryClient, worker.id)) return
   actingWorkerId = worker.id
   try {
     await admin.workers.disable(worker.id)
     await queryClient.invalidateQueries({ queryKey: ['workers'] })
     toast.success(m.workers_action_disabled({ name: workerDisplayName(worker) }))
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     actingWorkerId = undefined
@@ -466,7 +475,7 @@ function askDelete(worker: WorkerSummaryView): void {
 }
 
 async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = false): Promise<void> {
-  if (deleting || conflictRetrying) return
+  if (deleting || conflictRetrying || workerSwitchPending(queryClient, worker.id)) return
   if (fromConflictRetry) conflictRetrying = true
   else deleting = true
   actingWorkerId = worker.id
@@ -483,6 +492,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
     conflictTarget = null
     conflictBlockers = []
   } catch (error) {
+    await verifyWorkerFailure(queryClient, error, worker.id)
     if (isResourceConflictError(error)) {
       deleteConfirmOpen = false
       conflictTarget = worker
@@ -513,7 +523,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
   </Button>
   {#if showDesktopEnableCta}
     <Button
-      disabled={desktopHostAction !== null || Boolean(desktopOperationProgress)}
+      disabled={desktopHostAction !== null || Boolean(desktopOperationProgress) || workerSlotPending(queryClient)}
       onclick={() => void handleEnableLocalWorker()}>
       {#if desktopHostAction === 'enable'}
         <Spinner data-icon="inline-start" />
@@ -557,7 +567,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 {/snippet}
 
 {#snippet workerActions(worker: WorkerSummaryView)}
-  {@const isBusy = actingWorkerId === worker.id}
+  {@const isBusy = actingWorkerId === worker.id || workerSwitchPending(queryClient, worker.id)}
   {@const isDesktopSidecarRow =
     desktopAvailable &&
     worker.deployment_mode === 'managed_sidecar' &&
@@ -734,6 +744,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 
 <RoutePage resource="list" empty={workersEmpty}>
   <PageHeader title={m.workers_title()} meta={pageMeta} actions={pageActions} />
+  <WorkerSwitchVerification />
 
   <section class="route-section flex flex-col gap-4" aria-labelledby="workers-table-title">
     <h2 id="workers-table-title" class="sr-only">{m.workers_list_heading()}</h2>
@@ -824,7 +835,12 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
 <WorkerCreateDialog
   bind:open={createOpen}
   quotaSwitchActionLabel={createQuotaSwitchLabel}
-  quotaWarningCleared={createQuotaWarningCleared}
+  onCreated={(created: CreateWorkerResponse) => {
+    createQuotaSourceId = created.quota_warning?.active_online_worker.id
+  }}
+  quotaWarningCleared={createQuotaWarningCleared ||
+    (createQuotaSourceId != null &&
+      workers.some((row) => row.id === createQuotaSourceId && row.admin_state === 'disabled'))}
   onRequestQuotaSwitch={handleCreateQuotaSwitchRequest} />
 
 <WorkerDownloadSettingsSheet bind:open={downloadSettingsOpen} />

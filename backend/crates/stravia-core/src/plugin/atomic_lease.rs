@@ -224,6 +224,15 @@ impl AtomicLeaseGuard {
         }
     }
 
+    /// 结合持久化游标与当前租约内存待刷盘队列，只读投影生效连接与轨迹世代（不触发落盘）。
+    pub(crate) fn project_effective_state(
+        &self,
+        persisted: Option<&super::store::ModelTurnCursor>,
+    ) -> (Option<super::store::EffectiveProvider>, u64) {
+        let pending = self.inner.pending_model_turns.lock();
+        super::store::ModelTurnCursor::project_effective_state(persisted, &pending)
+    }
+
     /// 与延迟登记按顺序写入同一游标；下次派发或 checkpoint 前统一落盘。
     pub(crate) fn complete_model_turn(&self, provider: super::store::EffectiveProvider) {
         self.inner

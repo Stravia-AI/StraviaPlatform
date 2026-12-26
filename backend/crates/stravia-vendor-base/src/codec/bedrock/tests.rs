@@ -1,5 +1,153 @@
 use super::*;
 
+fn inline_request(name: &str) -> AiRequest {
+    let fixtures: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../stravia-protocol-codec/tests/fixtures/inline-instructions.json"
+    )))
+    .unwrap();
+    stravia_protocol_codec::registry::ProtocolRegistry::global()
+        .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+        .unwrap()
+        .decode_request(fixtures[name].clone())
+        .unwrap()
+}
+
+#[test]
+fn validates_inline_instructions_before_bedrock_pruning() {
+    let mut req = inline_request("consecutive");
+    req.items[1].content = MessageContent::Blocks(vec![ContentBlock::Document {
+        source: DocumentSource::PlainText {
+            data: "hidden".into(),
+        },
+        title: None,
+        context: None,
+        cache_control: None,
+    }]);
+    assert!(crate::encode_inference_request("bedrock", req, None).is_err());
+
+    let mut req = inline_request("parallel_interrupted");
+    req.items[1].tool_calls.as_mut().unwrap()[1].arguments = "null".into();
+    let MessageContent::Blocks(blocks) = &mut req.items[1].content else {
+        unreachable!()
+    };
+    let ContentBlock::ToolUse { input, .. } = &mut blocks[1] else {
+        unreachable!()
+    };
+    *input = Value::Null;
+    assert!(crate::encode_inference_request("bedrock", req, None).is_err());
+
+    let mut req = inline_request("consecutive");
+    req.items[0] = AiItem::unknown(json!({"type":"unsupported"}));
+    let body = crate::encode_inference_request("bedrock", req, None)
+        .unwrap()
+        .body;
+    assert!(body.get("system").is_none());
+    assert_eq!(
+        body["messages"][0]["content"][0]["text"],
+        "<system-reminder>context</system-reminder>"
+    );
+}
+
+#[test]
+fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
+    let encode =
+        |req| crate::encode_inference_request("bedrock", req, None).map(|encoded| encoded.body);
+    for content in [
+        MessageContent::Text(String::new().into()),
+        MessageContent::Blocks(Vec::new()),
+        MessageContent::Blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "a".into(),
+            content: serde_json::json!([]),
+            content_kind: Some(
+                stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+            ),
+            is_error: None,
+            cache_control: None,
+        }]),
+    ] {
+        let mut req = inline_request("parallel_complete");
+        req.items[2].content = content;
+        let body = encode(req).unwrap();
+        let messages = &body["messages"];
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[2]["content"][0]["toolResult"]["toolUseId"], "a");
+        assert_eq!(
+            messages[2]["content"][0]["toolResult"]["content"],
+            json!([{"text":""}])
+        );
+        assert_eq!(messages[3]["content"][0]["toolResult"]["toolUseId"], "b");
+        assert_eq!(
+            messages[5]["content"][0]["text"],
+            "<system-reminder>review</system-reminder>"
+        );
+    }
+    let mut unsupported = inline_request("result");
+    unsupported.items[2].content = MessageContent::Blocks(vec![ContentBlock::ToolResult {
+        tool_use_id: "a".into(),
+        content: json!([{"type": "redacted_thinking", "data": "hidden"}]),
+        content_kind: Some(
+            stravia_protocol_contract::protocol::ir::ToolResultContentKind::ContentBlocks,
+        ),
+        is_error: None,
+        cache_control: None,
+    }]);
+    assert!(encode(unsupported).is_err());
+    let mut req = inline_request("result");
+    // 即使没有内联指令，出口也不能吞掉同条重复调用。
+    req.items.pop();
+    let calls = req.items[1].tool_calls.as_mut().unwrap();
+    calls.push(calls[0].clone());
+    assert!(encode(req).is_err());
+}
+
+#[test]
+fn inline_instructions_keep_order_and_tool_boundaries() {
+    let encode = |request| {
+        crate::encode_inference_request("bedrock", request, None).map(|encoded| encoded.body)
+    };
+    let mut request = inline_request("tail");
+    request.items[2].role = Role::Developer;
+    let body = encode(request).unwrap();
+    assert_eq!(body["system"].as_array().unwrap().len(), 1);
+    assert_eq!(body["system"][0]["text"], "base\npolicy");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["text"], "question");
+    for (index, text) in [(1, "hook"), (2, "skill")] {
+        assert_eq!(messages[index]["role"], "user");
+        assert_eq!(
+            messages[index]["content"][0]["text"],
+            format!("<system-reminder>{text}</system-reminder>")
+        );
+    }
+    let mut request = inline_request("consecutive");
+    request.items.insert(
+        0,
+        serde_json::from_value(json!({"role":"developer","content":"leading"})).unwrap(),
+    );
+    let body = encode(request).unwrap();
+    assert_eq!(body["system"][0]["text"], "leading");
+    let messages = &body["messages"];
+    assert_eq!(messages[0]["content"][0]["text"], "first");
+    assert_eq!(
+        messages[1]["content"][0]["text"],
+        "<system-reminder>context</system-reminder>"
+    );
+    assert_eq!(messages[2]["content"][0]["text"], "second");
+    let body = encode(inline_request("result")).unwrap();
+    let messages = &body["messages"];
+    assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(messages[1]["content"][0]["toolUse"]["toolUseId"], "a");
+    assert_eq!(messages[2]["content"][0]["toolResult"]["toolUseId"], "a");
+    assert_eq!(
+        messages[3]["content"][0]["text"],
+        "<system-reminder>review</system-reminder>"
+    );
+    for name in ["parallel_interrupted", "mixed"] {
+        assert!(encode(inline_request(name)).is_err(), "{name}");
+    }
+}
+
 #[test]
 fn claude_native_thinking_has_model_and_output_cap_gates() {
     use stravia_runtime_contract::thinking::{TargetThinkingControl, ThinkingLevel};
@@ -812,6 +960,7 @@ fn skips_empty_assistant_without_breaking_tool_pairing() {
             id: "call_1".into(),
             name: "weather".into(),
             arguments: "{}".into(),
+            format: Default::default(),
         }]),
         tool_call_id: None,
         meta: None,
@@ -947,6 +1096,7 @@ fn drops_malformed_and_nonobject_calls_with_their_results() {
             id: "bad".into(),
             name: "weather".into(),
             arguments: arguments.into(),
+            format: Default::default(),
         }]);
         let request = AiRequest::new(
             "model",
@@ -956,7 +1106,7 @@ fn drops_malformed_and_nonobject_calls_with_their_results() {
                 user_item("keep"),
             ],
         );
-        let body = crate::encode_inference_request("bedrock", request)
+        let body = crate::encode_inference_request("bedrock", request, None)
             .unwrap()
             .body;
         assert_eq!(
@@ -986,7 +1136,7 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
         },
     );
 
-    let body = crate::encode_inference_request("bedrock", request)
+    let body = crate::encode_inference_request("bedrock", request, None)
         .expect("encode")
         .body;
     assert_eq!(
@@ -1004,7 +1154,7 @@ fn bedrock_legacy_claude_budget_reserves_output_buffer_below_max_tokens() {
             value: "low".into(),
         },
     );
-    assert!(crate::encode_inference_request("bedrock", too_small).is_err());
+    assert!(crate::encode_inference_request("bedrock", too_small, None).is_err());
 }
 
 #[test]
@@ -1032,4 +1182,45 @@ fn bedrock_always_on_and_between_tools_off_downgrades_strip_sampling_parameters(
                 .is_some()
         );
     }
+}
+
+#[test]
+fn bedrock_egress_wraps_plain_text_tool_calls_and_never_leaks_private_meta() {
+    use stravia_protocol_contract::protocol::ir::{AiItemMetadata, ToolCall};
+
+    let mut call_item = AiItem::function_call(ToolCall::plain_text(
+        "call_br_1",
+        "exec",
+        "node \"\\${p}view.cjs\"",
+    ));
+    let mut meta = AiItemMetadata::default();
+    meta.insert_extension("__stravia_verified_history_replay", json!(true))
+        .unwrap();
+    meta.insert_extension("__open_responses_item_fields", json!({"note": "private"}))
+        .unwrap();
+    call_item.meta = Some(Box::new(meta));
+
+    let request = AiRequest::new(
+        "anthropic.claude-sonnet-4-5-20250929-v1:0",
+        vec![
+            user_item("run"),
+            call_item,
+            AiItem::function_call_output("call_br_1", json!("ok")),
+        ],
+    );
+    let (body, _) = BedrockConverseV1.encode_request(request).expect("encode");
+    let serialized = serde_json::to_string(&body).unwrap();
+    let tool_input = body["messages"][1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|part| part.pointer("/toolUse/input"))
+        .cloned();
+    assert_eq!(
+        tool_input,
+        Some(json!({"input": "node \"\\${p}view.cjs\""}))
+    );
+    assert!(!serialized.contains("__stravia_"));
+    assert!(!serialized.contains("__open_responses_"));
+    assert!(!serialized.contains("__devin_"));
 }

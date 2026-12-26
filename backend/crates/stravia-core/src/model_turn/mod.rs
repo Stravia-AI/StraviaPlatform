@@ -7,6 +7,7 @@
 
 mod capability;
 mod live;
+pub(crate) mod preparer;
 pub(crate) mod provider;
 pub(crate) mod support;
 
@@ -91,13 +92,9 @@ pub(crate) fn route_purpose_supports_capability(
     match capability {
         Capability::Search => purpose == RoutePurpose::WebSearch,
         Capability::MediaImage => purpose == RoutePurpose::ImageGeneration,
-        Capability::Infer | Capability::Compact => matches!(
+        _ => matches!(
             purpose,
             RoutePurpose::Inference | RoutePurpose::ImageGeneration
-        ),
-        _ => !matches!(
-            purpose,
-            RoutePurpose::WebSearch | RoutePurpose::AudioSpeech | RoutePurpose::AudioTranscription
         ),
     }
 }
@@ -320,6 +317,7 @@ pub struct TurnInput {
     /// `None` triggers independent admission inside `LiveModelTurnExecutor`.
     pub(crate) lineage: Option<crate::generation_chain::TurnLineage>,
     pub(crate) root_request: crate::rpm::RootRequest,
+    pub(crate) inference_admission: Option<Arc<crate::instance_window::InferenceAdmission>>,
 }
 
 impl TurnInput {
@@ -342,6 +340,7 @@ impl TurnInput {
             compaction_records: Arc::default(),
             lineage: None,
             root_request: crate::rpm::RootRequest::default(),
+            inference_admission: None,
         }
     }
 
@@ -530,8 +529,10 @@ impl TargetIdentity {
         (!self.protocol_hint.is_empty()).then(|| self.protocol_hint.clone().into())
     }
 
-    pub(crate) fn thinking_source(&self) -> crate::history_marker::ThinkingSource {
-        crate::history_marker::ThinkingSource {
+    pub(crate) fn thinking_source(
+        &self,
+    ) -> stravia_runtime_contract::thinking_provenance::ThinkingSource {
+        stravia_runtime_contract::thinking_provenance::ThinkingSource {
             namespace: self.namespace.clone(),
             protocol: self.protocol_identity(),
             actual_model: self.actual_model.clone(),

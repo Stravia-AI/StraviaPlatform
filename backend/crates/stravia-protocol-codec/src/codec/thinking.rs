@@ -18,6 +18,7 @@ pub const ANTHROPIC_OUTPUT_BUFFER: u32 = 4000;
 /// was filled automatically from discovered model metadata rather than supplied
 /// explicitly by the client.
 pub const ANTHROPIC_AUTO_OUTPUT_LIMIT_EGRESS_KEY: &str = "__stravia_anthropic_auto_output_limit";
+pub const ANTHROPIC_HARD_OUTPUT_LIMIT_EGRESS_KEY: &str = "__stravia_anthropic_hard_output_limit";
 /// Ephemeral egress-only metadata key carrying discovered Anthropic `/v1/models`
 /// capability metadata (`capabilities` JSON object) into the shared encoder.
 pub const ANTHROPIC_CAPABILITIES_EGRESS_KEY: &str = "__stravia_anthropic_capabilities";
@@ -67,6 +68,21 @@ pub fn fit_budget_within_auto_limit(limit: u32, budget: u32) -> Option<u32> {
             .max(MIN_THINKING_BUDGET)
             .min(limit - 1),
     )
+}
+
+/// 显式请求可为思考抬高 max_tokens，但不得超过当前 Target 的硬上限。
+pub fn manual_thinking_limits(
+    current: u32,
+    budget: u32,
+    automatic: bool,
+    hard_limit: Option<u32>,
+) -> Option<(u32, u32)> {
+    let raised = raise_explicit_max_tokens(current, budget);
+    if !automatic && hard_limit.is_none_or(|limit| raised <= limit) {
+        return Some((raised, budget));
+    }
+    let limit = if automatic { current } else { raised }.min(hard_limit.unwrap_or(u32::MAX));
+    Some((limit, fit_budget_within_auto_limit(limit, budget)?))
 }
 
 // ── Shared Anthropic model thinking profile ──────────────────────────────────

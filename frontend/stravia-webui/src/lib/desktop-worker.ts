@@ -14,6 +14,7 @@ export type DesktopWorkerProcessState =
 export interface DiskUsageBreakdown {
   worker_core: number
   engine_audio: number
+  engine_llama?: number
   iris_bundle: number
   models: number
   worker_state: number
@@ -84,7 +85,7 @@ export interface DesktopWorkerCoreInstallResult {
   old_version_cleaned: boolean
 }
 
-export type OfflinePackageKind = 'worker_core' | 'iris_bundle' | 'engine_audio'
+export type OfflinePackageKind = 'worker_core' | 'iris_bundle' | 'engine_audio' | 'engine_llama'
 
 export interface OfflinePackageImportRequest {
   package_kind: OfflinePackageKind
@@ -161,11 +162,12 @@ export function pickDesktopWorkerPath(options?: PickWorkerPathOptions): Promise<
   return invokeDesktopWorker<string | null>('pick_desktop_worker_path', options ? { options } : undefined)
 }
 
-export type WorkerStoragePurgeScope = 'worker_core' | 'engine_audio' | 'iris_bundle' | 'models' | 'worker_state'
+export type WorkerStoragePurgeScope = OfflinePackageKind | 'models' | 'worker_state'
 
 export const WORKER_STORAGE_PURGE_SCOPES: readonly WorkerStoragePurgeScope[] = [
   'worker_core',
   'engine_audio',
+  'engine_llama',
   'iris_bundle',
   'models',
   'worker_state',
@@ -328,6 +330,7 @@ export function totalDiskUsageBytes(breakdown: DiskUsageBreakdown | null | undef
   return (
     Math.max(0, breakdown.worker_core) +
     Math.max(0, breakdown.engine_audio) +
+    Math.max(0, breakdown.engine_llama ?? 0) +
     Math.max(0, breakdown.iris_bundle) +
     Math.max(0, breakdown.models) +
     Math.max(0, breakdown.worker_state)

@@ -168,6 +168,37 @@ impl ReferenceScanner {
         }
         Ok(())
     }
+
+    /// Read-only verification against known references: returns `Err(InvalidText)`
+    /// as soon as a complete active reference is observed in the backslash-dropped
+    /// view after a non-`\u` illegal escape.
+    fn check_char(
+        &mut self,
+        ch: char,
+        rearm_on_lt: bool,
+        mappings: &[Mapping],
+    ) -> Result<(), RedactionError> {
+        self.pending.push(ch);
+        match marker::check_prefix(&self.pending) {
+            marker::PrefixState::Continue => {}
+            marker::PrefixState::Complete => {
+                if mappings
+                    .iter()
+                    .any(|mapping| mapping.reference == self.pending && text::active(mapping))
+                {
+                    return Err(RedactionError::InvalidText);
+                }
+                self.pending.clear();
+            }
+            marker::PrefixState::Invalid => {
+                self.pending.clear();
+                if rearm_on_lt && ch == '<' {
+                    self.pending.push(ch);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -179,6 +210,10 @@ struct JsonScanner {
     objects: Vec<bool>,
     escape: String,
     references: ReferenceScanner,
+    // Read-only dual-view verifier activated when a non-`\u` illegal escape is
+    // seen inside the current string so obfuscated references fail closed
+    // consistently with non-streaming `rewrite_lenient_json_content`.
+    drop_references: ReferenceScanner,
 }
 
 impl JsonScanner {
@@ -195,6 +230,7 @@ impl JsonScanner {
                     '"' => {
                         self.inside = true;
                         self.key = self.expect_key;
+                        self.drop_references.pending.clear();
                     }
                     '{' | '[' => {
                         if self.objects.len() >= 128 {
@@ -215,26 +251,103 @@ impl JsonScanner {
                 continue;
             }
             if !self.escape.is_empty() {
+                if (ch as u32) < 0x20 {
+                    return Err(RedactionError::InvalidText);
+                }
+                if self.escape.len() == 1 {
+                    match ch {
+                        'u' => {
+                            self.escape.push('u');
+                            continue;
+                        }
+                        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                            self.escape.push(ch);
+                            let decoded = match ch {
+                                '"' => '"',
+                                '\\' => '\\',
+                                '/' => '/',
+                                'b' => '\x08',
+                                'f' => '\x0c',
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                _ => unreachable!(),
+                            };
+                            if !self.drop_references.pending.is_empty() {
+                                self.drop_references.check_char(decoded, false, mappings)?;
+                            }
+                            if self.key {
+                                output.push_str(&self.escape);
+                            } else {
+                                self.references.push(
+                                    decoded,
+                                    &self.escape,
+                                    true,
+                                    mappings,
+                                    used,
+                                    &mut output,
+                                )?;
+                            }
+                            self.escape.clear();
+                            continue;
+                        }
+                        _ => {
+                            // Non-`\u` illegal escape (e.g. `\d`, `\s`, `\U`, `\$`, `\<`):
+                            // seed the backslash-dropped reference verifier from any
+                            // unfinished prefix, flush the primary reference scanner,
+                            // emit verbatim, and fail closed if the dropped view forms
+                            // a known active reference.
+                            if self.drop_references.pending.is_empty() {
+                                self.drop_references
+                                    .pending
+                                    .push_str(&self.references.pending);
+                            }
+                            self.references.flush(&mut output);
+                            output.push('\\');
+                            output.push(ch);
+                            self.escape.clear();
+                            self.drop_references.check_char(ch, true, mappings)?;
+                            continue;
+                        }
+                    }
+                }
+                // Inside `\uXXXX` (or UTF-16 surrogate pair `\uD800\uDC00`): strict fail-closed.
                 if !ch.is_ascii() {
                     return Err(RedactionError::InvalidText);
                 }
+                let next_pos = self.escape.len();
+                match next_pos {
+                    2..=5 | 8..=11 if !ch.is_ascii_hexdigit() => {
+                        return Err(RedactionError::InvalidText);
+                    }
+                    6 if ch != '\\' => return Err(RedactionError::InvalidText),
+                    7 if ch != 'u' => return Err(RedactionError::InvalidText),
+                    _ => {}
+                }
                 self.escape.push(ch);
                 let bytes = self.escape.as_bytes();
-                let expected = if bytes.get(1) == Some(&b'u') { 6 } else { 2 };
-                if bytes.len() < expected {
+                if bytes.len() < 6 {
                     continue;
                 }
-                if expected == 6 {
+                if bytes.len() == 6 {
                     let high = u16::from_str_radix(&self.escape[2..6], 16)
                         .map_err(|_| RedactionError::InvalidText)?;
-                    if (0xd800..=0xdbff).contains(&high) && bytes.len() < 12 {
+                    if (0xdc00..=0xdfff).contains(&high) {
+                        return Err(RedactionError::InvalidText);
+                    }
+                    if (0xd800..=0xdbff).contains(&high) {
                         continue;
                     }
+                } else if bytes.len() < 12 {
+                    continue;
                 }
                 let token = format!("\"{}\"", self.escape);
                 let decoded: String =
                     serde_json::from_str(&token).map_err(|_| RedactionError::InvalidText)?;
                 let decoded = decoded.chars().next().ok_or(RedactionError::InvalidText)?;
+                if !self.drop_references.pending.is_empty() {
+                    self.drop_references.check_char(decoded, false, mappings)?;
+                }
                 if self.key {
                     output.push_str(&self.escape);
                 } else {
@@ -254,12 +367,18 @@ impl JsonScanner {
                 '\\' => self.escape.push(ch),
                 '"' => {
                     self.references.flush(&mut output);
+                    self.drop_references.pending.clear();
                     self.inside = false;
                     output.push(ch);
                 }
                 _ => {
-                    if ch.is_control() {
+                    // RFC 8259 forbids only unescaped C0 control characters (< 0x20);
+                    // U+007F and C1 controls (e.g. U+0085 NEL) are valid JSON string chars.
+                    if (ch as u32) < 0x20 {
                         return Err(RedactionError::InvalidText);
+                    }
+                    if !self.drop_references.pending.is_empty() {
+                        self.drop_references.check_char(ch, false, mappings)?;
                     }
                     if self.key {
                         output.push(ch);
@@ -279,15 +398,18 @@ impl JsonScanner {
         Ok(output.finish())
     }
 
-    fn finish(&mut self) -> String {
+    fn finish(&mut self) -> Result<String, RedactionError> {
+        if self.escape.starts_with("\\u") {
+            return Err(RedactionError::InvalidText);
+        }
         self.references.pending.clear();
         let mut output = std::mem::take(&mut self.references.spelling);
         if output.is_empty() {
-            return std::mem::take(&mut self.escape);
+            return Ok(std::mem::take(&mut self.escape));
         }
         output.push_str(&self.escape);
         self.escape.clear();
-        output
+        Ok(output)
     }
 }
 
@@ -312,18 +434,18 @@ struct PendingField {
 }
 
 impl PendingField {
-    fn finish(mut self) -> Option<AiStreamDelta> {
+    fn finish(mut self) -> Result<Option<AiStreamDelta>, RedactionError> {
         let output =
             if matches!(self.template, AiStreamDelta::ToolCallDelta { .. }) && !self.plain_tool {
-                self.json.finish()
+                self.json.finish()?
             } else {
                 std::mem::take(&mut self.plain.spelling)
             };
         if output.is_empty() {
-            return None;
+            return Ok(None);
         }
         *delta_text(&mut self.template).expect("readable template") = output;
-        Some(self.template)
+        Ok(Some(self.template))
     }
 }
 
@@ -437,6 +559,7 @@ pub struct StreamRestorer {
     used: BTreeSet<String>,
     tool_ids: BTreeMap<usize, String>,
     custom_tool_indices: BTreeSet<usize>,
+    custom_tool_ids: BTreeSet<String>,
 }
 
 impl StreamRestorer {
@@ -448,7 +571,11 @@ impl StreamRestorer {
         std::mem::take(&mut self.used).into_iter().collect()
     }
 
-    fn flush_where(&mut self, predicate: impl Fn(Field) -> bool, output: &mut Vec<AiStreamDelta>) {
+    fn flush_where(
+        &mut self,
+        predicate: impl Fn(Field) -> bool,
+        output: &mut Vec<AiStreamDelta>,
+    ) -> Result<(), RedactionError> {
         let keys: Vec<_> = self
             .fields
             .keys()
@@ -456,13 +583,16 @@ impl StreamRestorer {
             .filter(|key| predicate(*key))
             .collect();
         for key in keys {
-            if let Some(pending) = self.fields.remove(&key).and_then(PendingField::finish) {
-                output.push(pending);
+            if let Some(pending) = self.fields.remove(&key)
+                && let Some(flushed) = pending.finish()?
+            {
+                output.push(flushed);
             }
             if self.unindexed == Some(key) {
                 self.unindexed = None;
             }
         }
+        Ok(())
     }
 
     pub fn push(
@@ -476,7 +606,7 @@ impl StreamRestorer {
             if let Some(previous) = self.unindexed
                 && previous != key
             {
-                self.flush_where(|field| field == previous, &mut output);
+                self.flush_where(|field| field == previous, &mut output)?;
             }
             if key.unindexed() {
                 self.unindexed = Some(key);
@@ -504,37 +634,65 @@ impl StreamRestorer {
             return Ok(output);
         }
         match &mut delta {
-            AiStreamDelta::ToolCallStart { index, id, .. } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
-                if self
-                    .tool_ids
-                    .get(index)
-                    .is_some_and(|previous| !id.is_empty() && previous != id)
+            AiStreamDelta::ToolCallStart {
+                index, id, format, ..
+            } => {
+                self.flush_where(|key| key.unindexed(), &mut output)?;
+                let format_changed = self
+                    .fields
+                    .get(&Field {
+                        kind: 5,
+                        output: Some(*index),
+                        content: None,
+                    })
+                    .is_some_and(|pending| pending.plain_tool != format.is_plain_text());
+                if format_changed
+                    || self
+                        .tool_ids
+                        .get(index)
+                        .is_some_and(|previous| !id.is_empty() && previous != id)
                 {
                     self.flush_where(
                         |key| key.kind == 5 && key.output == Some(*index),
                         &mut output,
-                    );
+                    )?;
                 }
                 if !id.is_empty() {
                     self.tool_ids.insert(*index, id.clone());
                 }
-            }
-            AiStreamDelta::ToolCallCustom { index } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
-                self.custom_tool_indices.insert(*index);
+                if format.is_plain_text() {
+                    self.custom_tool_indices.insert(*index);
+                    if !id.is_empty() {
+                        self.custom_tool_ids.insert(id.clone());
+                    }
+                } else {
+                    self.custom_tool_indices.remove(index);
+                    if !id.is_empty() {
+                        self.custom_tool_ids.remove(id.as_str());
+                    }
+                }
             }
             AiStreamDelta::ToolCallComplete { index, tool_call } => {
                 self.flush_where(
                     |key| key.kind == 5 && key.output == Some(*index),
                     &mut output,
-                );
-                if self.custom_tool_indices.remove(index) {
+                )?;
+                let is_plain = tool_call.format.is_plain_text()
+                    || self.custom_tool_indices.contains(index)
+                    || self.custom_tool_ids.contains(tool_call.id.as_str());
+                if is_plain {
+                    tool_call.format =
+                        stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText;
+                    if !tool_call.id.is_empty() {
+                        self.custom_tool_ids
+                            .insert(tool_call.id.as_str().to_owned());
+                    }
                     text::restore_plain_text(&mut tool_call.arguments, mappings, &mut self.used);
                 } else {
                     text::restore_arguments(&mut tool_call.arguments, mappings, &mut self.used)?;
                 }
                 self.tool_ids.remove(index);
+                self.custom_tool_indices.remove(index);
             }
             AiStreamDelta::ItemDone { index, item } => {
                 let calls: BTreeSet<_> = item
@@ -546,7 +704,9 @@ impl StreamRestorer {
                 let tool_indices: BTreeSet<_> = self
                     .tool_ids
                     .iter()
-                    .filter_map(|(index, id)| calls.contains(id.as_str()).then_some(*index))
+                    .filter_map(|(tool_index, id)| {
+                        calls.contains(id.as_str()).then_some(*tool_index)
+                    })
                     .collect();
                 self.flush_where(
                     |key| {
@@ -555,24 +715,42 @@ impl StreamRestorer {
                             || (key.kind == 5
                                 && key
                                     .output
-                                    .is_some_and(|index| tool_indices.contains(&index)))
+                                    .is_some_and(|tool_index| tool_indices.contains(&tool_index)))
                     },
                     &mut output,
-                );
-                for index in tool_indices {
-                    self.tool_ids.remove(&index);
+                )?;
+                if let Some(tool_calls) = item.tool_calls.as_mut() {
+                    for call in tool_calls {
+                        let matched_custom_index = self
+                            .tool_ids
+                            .iter()
+                            .find_map(|(tool_index, id)| {
+                                (id == call.id.as_str()).then_some(*tool_index)
+                            })
+                            .is_some_and(|tool_index| {
+                                self.custom_tool_indices.contains(&tool_index)
+                            });
+                        if self.custom_tool_ids.remove(call.id.as_str()) || matched_custom_index {
+                            call.format =
+                                stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText;
+                        }
+                    }
+                }
+                for tool_index in tool_indices {
+                    self.tool_ids.remove(&tool_index);
+                    self.custom_tool_indices.remove(&tool_index);
                 }
                 text::restore_item(item, mappings, &mut self.used)?;
             }
             AiStreamDelta::Unknown { raw } => {
                 if text::restore_unknown(raw, mappings, &mut self.used)? {
-                    self.flush_where(|key| key.unindexed(), &mut output);
+                    self.flush_where(|key| key.unindexed(), &mut output)?;
                 }
             }
             AiStreamDelta::PlatformToolActivityStart {
                 title, query, url, ..
             } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
+                self.flush_where(|key| key.unindexed(), &mut output)?;
                 text::restore_plain_text(title, mappings, &mut self.used);
                 if let Some(query) = query {
                     text::restore_plain_text(query, mappings, &mut self.used);
@@ -582,14 +760,14 @@ impl StreamRestorer {
                 }
             }
             AiStreamDelta::PlatformToolActivityProgress { phase, message, .. } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
+                self.flush_where(|key| key.unindexed(), &mut output)?;
                 text::restore_plain_text(phase, mappings, &mut self.used);
                 if let Some(message) = message {
                     text::restore_plain_text(message, mappings, &mut self.used);
                 }
             }
             AiStreamDelta::PlatformToolActivityDone { title, result, .. } => {
-                self.flush_where(|key| key.unindexed(), &mut output);
+                self.flush_where(|key| key.unindexed(), &mut output)?;
                 if let Some(title) = title {
                     text::restore_plain_text(title, mappings, &mut self.used);
                 }
@@ -600,16 +778,17 @@ impl StreamRestorer {
             AiStreamDelta::ThinkingSignature(_)
             | AiStreamDelta::ProtectedThinkingStart { .. }
             | AiStreamDelta::ToolCallNamespace { .. } => {
-                self.flush_where(|key| key.unindexed(), &mut output)
+                self.flush_where(|key| key.unindexed(), &mut output)?;
             }
             AiStreamDelta::Done { .. }
             | AiStreamDelta::ResponseTerminal { .. }
             | AiStreamDelta::StreamError { .. }
             | AiStreamDelta::UnexpectedEof
             | AiStreamDelta::MessageStart { .. } => {
-                self.flush_where(|_| true, &mut output);
+                self.flush_where(|_| true, &mut output)?;
                 self.tool_ids.clear();
                 self.custom_tool_indices.clear();
+                self.custom_tool_ids.clear();
             }
             _ => {}
         }
@@ -619,8 +798,10 @@ impl StreamRestorer {
 
     pub fn finish(&mut self, _mappings: &[Mapping]) -> Result<Vec<AiStreamDelta>, RedactionError> {
         let mut output = Vec::new();
-        self.flush_where(|_| true, &mut output);
+        self.flush_where(|_| true, &mut output)?;
         self.tool_ids.clear();
+        self.custom_tool_indices.clear();
+        self.custom_tool_ids.clear();
         Ok(output)
     }
 }
@@ -658,7 +839,7 @@ mod tests {
             for chunk in [&input[..split], &input[split..]] {
                 output.push_str(&scanner.push(chunk, &mappings, &mut used).unwrap());
             }
-            output.push_str(&scanner.finish());
+            output.push_str(&scanner.finish().unwrap());
             assert_eq!(output, expected, "split at {split}");
             assert_eq!(used, BTreeSet::from([reference.to_owned()]));
         }
@@ -844,7 +1025,7 @@ mod tests {
             for chunk in [&json_input[..split], &json_input[split..]] {
                 output.push_str(&scanner.push(chunk, &mappings, &mut used).unwrap());
             }
-            output.push_str(&scanner.finish());
+            output.push_str(&scanner.finish().unwrap());
             assert_eq!(output, expected_json, "json split at {split}");
             assert_eq!(used, BTreeSet::from([fresh.clone()]));
         }
@@ -862,11 +1043,11 @@ mod tests {
         let mut restorer = StreamRestorer::new();
         let mut output = String::new();
         for delta in [
-            AiStreamDelta::ToolCallCustom { index: 0 },
             AiStreamDelta::ToolCallStart {
                 index: 0,
                 id: "call_1".into(),
                 name: "apply_patch".into(),
+                format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::PlainText,
             },
             AiStreamDelta::ToolCallDelta {
                 index: 0,
@@ -893,5 +1074,395 @@ mod tests {
             "*** Begin Patch\n+TOKEN=sk-live-\"quoted\"\nline\n*** End Patch"
         );
         assert_eq!(restorer.take_restored_references(), [reference]);
+    }
+
+    #[test]
+    fn custom_tool_complete_followed_by_item_done_preserves_plain_text_without_race() {
+        use stravia_runtime_contract::protocol::ir::{AiItem, ToolArgumentsFormat, ToolCall};
+
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: "sk-live-secret".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+        let raw_bash = format!("echo \"\\${{p}}view.cjs\" && token={reference}");
+        let expected = "echo \"\\${p}view.cjs\" && token=sk-live-secret";
+
+        let mut restorer = StreamRestorer::new();
+        restorer
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "call_custom".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let completed = restorer
+            .push(
+                AiStreamDelta::ToolCallComplete {
+                    index: 0,
+                    tool_call: ToolCall::plain_text("call_custom", "exec", raw_bash.clone()),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            completed.last(),
+            Some(AiStreamDelta::ToolCallComplete { tool_call, .. }) if tool_call.arguments == expected
+        ));
+
+        // Even if a subsequent ItemDone arrives after ToolCallComplete (and even if
+        // its ToolCall had default format), StreamRestorer still restores it as PlainText.
+        let done = restorer
+            .push(
+                AiStreamDelta::ItemDone {
+                    index: 0,
+                    item: AiItem::function_call(ToolCall {
+                        id: "call_custom".into(),
+                        name: "exec".into(),
+                        arguments: raw_bash,
+                        format: ToolArgumentsFormat::Json,
+                    }),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            done.last(),
+            Some(AiStreamDelta::ItemDone { item, .. })
+                if item.tool_calls.as_ref().unwrap()[0].arguments == expected
+                    && item.tool_calls.as_ref().unwrap()[0].format.is_plain_text()
+        ));
+    }
+
+    #[test]
+    fn json_scanner_allows_non_unicode_illegal_escapes_but_fails_closed_on_broken_unicode() {
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: "sk-live-secret".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // Non-`\u` illegal escapes (`\$`, `\d`) pass through while restoring references.
+        let mut scanner = JsonScanner::default();
+        let mut used = BTreeSet::new();
+        let input = format!("{{\"cmd\":\"echo \\${{p}} && rg \\d+ {reference}\"}}");
+        let out = scanner.push(&input, &mappings, &mut used).unwrap();
+        assert_eq!(out, "{\"cmd\":\"echo \\${p} && rg \\d+ sk-live-secret\"}");
+        assert!(used.contains(reference));
+
+        // Broken `\u`, lone surrogate, unclosed `\u` at EOF, and control char fail closed.
+        for bad in [
+            "{\"k\":\"\\u002\"}",
+            "{\"k\":\"\\uZZZZ\"}",
+            "{\"k\":\"\\uD800\"}",
+            "{\"k\":\"\\uD800\\u0041\"}",
+            "{\"k\":\"a\x00b\"}",
+        ] {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            assert!(
+                matches!(
+                    scanner.push(bad, &mappings, &mut used),
+                    Err(RedactionError::InvalidText)
+                ),
+                "expected InvalidText for {bad:?}"
+            );
+        }
+
+        // Unclosed `\u00` at stream EOF must fail closed on finish().
+        let mut scanner = JsonScanner::default();
+        let mut used = BTreeSet::new();
+        scanner
+            .push("{\"k\":\"\\u00", &mappings, &mut used)
+            .unwrap();
+        assert!(matches!(scanner.finish(), Err(RedactionError::InvalidText)));
+    }
+
+    #[test]
+    fn stream_restorer_isolates_parallel_mixed_tools_item_done_index_and_format_upgrade() {
+        use stravia_runtime_contract::protocol::ir::{AiItem, ToolArgumentsFormat, ToolCall};
+
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let secret = "sec-\"q\"\\s\nline";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: secret.into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // 1. Concurrent PlainText (tool index 0) + Json (tool index 1), with a text
+        // ItemDone { index: 0 } arriving mid-stream before the custom tool finishes.
+        let mut restorer = StreamRestorer::default();
+        let _ = restorer
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_custom".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let _ = restorer
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 1,
+                    id: "c_fn".into(),
+                    name: "run_cmd".into(),
+                    format: ToolArgumentsFormat::Json,
+                },
+                &mappings,
+            )
+            .unwrap();
+        // Text ItemDone with output index 0 must NOT remove custom tool index 0.
+        let _ = restorer
+            .push(
+                AiStreamDelta::ItemDone {
+                    index: 0,
+                    item: AiItem::output_text("hello"),
+                },
+                &mappings,
+            )
+            .unwrap();
+        let plain_delta = restorer
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: format!("echo {reference}"),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            plain_delta.as_slice(),
+            [AiStreamDelta::ToolCallDelta { index: 0, arguments }] if arguments == &format!("echo {secret}")
+        ));
+
+        // Parallel mixed ItemDone containing BOTH c_custom and c_fn: c_fn MUST stay Json!
+        let mut mixed_item = AiItem::function_call(ToolCall::plain_text(
+            "c_custom",
+            "exec",
+            format!("echo {reference}"),
+        ));
+        mixed_item.tool_calls.as_mut().unwrap().push(ToolCall {
+            id: "c_fn".into(),
+            name: "run_cmd".into(),
+            arguments: format!(r#"{{"cmd":"{reference}"}}"#),
+            format: ToolArgumentsFormat::Json,
+        });
+        let done = restorer
+            .push(
+                AiStreamDelta::ItemDone {
+                    index: 1,
+                    item: mixed_item,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let item = done
+            .into_iter()
+            .find_map(|d| match d {
+                AiStreamDelta::ItemDone { item, .. } => Some(item),
+                _ => None,
+            })
+            .expect("ItemDone emitted");
+        let calls = item.tool_calls.unwrap();
+        assert!(calls[0].format.is_plain_text());
+        assert_eq!(calls[0].arguments, format!("echo {secret}"));
+        assert!(!calls[1].format.is_plain_text());
+        let parsed: serde_json::Value = serde_json::from_str(&calls[1].arguments)
+            .expect("Json tool call in mixed ItemDone must remain valid JSON");
+        assert_eq!(parsed["cmd"], secret);
+
+        // 2. Repeated ToolCallStart upgrading Json -> PlainText flushes PendingField cleanly.
+        let mut upgrader = StreamRestorer::default();
+        let _ = upgrader
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_up".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::Json,
+                },
+                &mappings,
+            )
+            .unwrap();
+        let _ = upgrader
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: r#"{"a":"<!--sr"#.into(),
+                },
+                &mappings,
+            )
+            .unwrap();
+        let upgraded = upgrader
+            .push(
+                AiStreamDelta::ToolCallStart {
+                    index: 0,
+                    id: "c_up".into(),
+                    name: "exec".into(),
+                    format: ToolArgumentsFormat::PlainText,
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(upgraded.iter().any(|d| matches!(
+            d,
+            AiStreamDelta::ToolCallDelta { index: 0, arguments } if arguments == "<!--sr"
+        )));
+        let after = upgrader
+            .push(
+                AiStreamDelta::ToolCallDelta {
+                    index: 0,
+                    arguments: reference.into(),
+                },
+                &mappings,
+            )
+            .unwrap();
+        assert!(matches!(
+            after.as_slice(),
+            [AiStreamDelta::ToolCallDelta { index: 0, arguments }] if arguments == secret
+        ));
+    }
+
+    #[test]
+    fn json_scanner_matches_rfc8259_c1_and_dual_view_illegal_escape_boundaries() {
+        let reference = "<!--sr:abcdefghijklmnopqrstuvwxyzab-->";
+        let mappings = [Mapping {
+            reference: reference.into(),
+            secret: "sk-live-secret".into(),
+            rule_ids: Default::default(),
+            last_detected_at: 0,
+        }];
+
+        // Legal RFC 8259 C1 characters (U+0085 NEL, U+007F DEL) must pass.
+        for ch in ['\u{007f}', '\u{0085}'] {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let input = format!("{{\"k\":\"a{ch}b {reference}\"}}");
+            let out = scanner.push(&input, &mappings, &mut used).unwrap();
+            assert_eq!(out, format!("{{\"k\":\"a{ch}b sk-live-secret\"}}"));
+        }
+
+        // Obfuscated reference hidden via non-`\u` illegal escape must fail closed,
+        // including when preceded by a partial `<!--sr:` prefix before `\<`.
+        for obfuscated in [
+            format!("{{\"k\":\"\\{reference}\"}}"),
+            format!("{{\"k\":\"<!--sr\\:{}\"}}", &reference[7..]),
+            format!("{{\"cmd\":\"<!--sr:\\{reference}\"}}"),
+        ] {
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let mut saw_err = false;
+            for ch in obfuscated.chars() {
+                if let Err(err) = scanner.push(&ch.to_string(), &mappings, &mut used) {
+                    assert!(matches!(err, RedactionError::InvalidText));
+                    saw_err = true;
+                    break;
+                }
+            }
+            if !saw_err {
+                assert!(
+                    matches!(scanner.finish(), Err(RedactionError::InvalidText)),
+                    "obfuscated streaming reference must fail closed: {obfuscated:?}"
+                );
+            }
+
+            // Non-streaming restore must match and also fail closed.
+            let mut non_stream_resp =
+                stravia_runtime_contract::protocol::ir::AiResponse::new("r_obf", "m1");
+            non_stream_resp.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call(
+                    stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: "c_obf".into(),
+                        name: "run_cmd".into(),
+                        arguments: obfuscated.clone(),
+                        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
+                    },
+                ),
+            );
+            assert!(
+                matches!(
+                    text::restore_response(&mut non_stream_resp, &mappings),
+                    Err(RedactionError::InvalidText)
+                ),
+                "non-streaming must also fail closed for {obfuscated:?}"
+            );
+        }
+
+        // Clean reference immediately following a benign illegal escape (`\<` or `<!--sr:\d`)
+        // must NOT trigger false-positive 500s and must match non-streaming restore exactly.
+        for (input, expected) in [
+            (
+                format!("{{\"cmd\":\"\\<{reference}\"}}"),
+                r#"{"cmd":"\<sk-live-secret"}"#,
+            ),
+            (
+                format!("{{\"cmd\":\"<!--sr:\\d{reference}\"}}"),
+                r#"{"cmd":"<!--sr:\dsk-live-secret"}"#,
+            ),
+        ] {
+            // Single-shot streaming
+            let mut scanner = JsonScanner::default();
+            let mut used = BTreeSet::new();
+            let mut out = scanner
+                .push(&input, &mappings, &mut used)
+                .unwrap()
+                .into_owned();
+            out.push_str(&scanner.finish().unwrap());
+            assert_eq!(
+                out, expected,
+                "single-shot streaming mismatch for {input:?}"
+            );
+            assert!(used.contains(reference));
+
+            // Char-by-char streaming
+            let mut char_scanner = JsonScanner::default();
+            let mut char_used = BTreeSet::new();
+            let mut char_out = String::new();
+            for ch in input.chars() {
+                char_out.push_str(
+                    &char_scanner
+                        .push(&ch.to_string(), &mappings, &mut char_used)
+                        .unwrap(),
+                );
+            }
+            char_out.push_str(&char_scanner.finish().unwrap());
+            assert_eq!(
+                char_out, expected,
+                "char-by-char streaming mismatch for {input:?}"
+            );
+            assert!(char_used.contains(reference));
+
+            // Non-streaming parity check
+            let mut resp = stravia_runtime_contract::protocol::ir::AiResponse::new("r_clean", "m1");
+            resp.items.push(
+                stravia_runtime_contract::protocol::ir::AiItem::function_call(
+                    stravia_runtime_contract::protocol::ir::ToolCall {
+                        id: "c_clean".into(),
+                        name: "run_cmd".into(),
+                        arguments: input.clone(),
+                        format: stravia_runtime_contract::protocol::ir::ToolArgumentsFormat::Json,
+                    },
+                ),
+            );
+            text::restore_response(&mut resp, &mappings).unwrap();
+            assert_eq!(
+                resp.items[0].tool_calls.as_ref().unwrap()[0].arguments,
+                expected,
+                "non-streaming mismatch for {input:?}"
+            );
+        }
     }
 }

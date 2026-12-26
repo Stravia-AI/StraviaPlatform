@@ -34,6 +34,22 @@ pub(super) fn merge_limit(
 }
 
 impl UserSpend {
+    // 配置更新保留并发入账；清零还必须确认消费快照未变。
+    pub(super) fn apply_checked(
+        &mut self,
+        change: UserSpendChange,
+        expected: &UserSpend,
+    ) -> Result<()> {
+        let now = Utc::now().timestamp();
+        self.spend.advance(now)?;
+        ensure!(
+            self.spend_limit_nanos == expected.spend_limit_nanos
+                && self.spend.reset_policy == expected.spend.reset_policy
+                && (!matches!(change, UserSpendChange::Reset) || self.spend == expected.spend),
+            "spend write conflict"
+        );
+        self.apply(change, now)
+    }
     pub(super) fn apply(&mut self, change: UserSpendChange, now: i64) -> Result<()> {
         match change {
             UserSpendChange::Reset => self.spend.apply_change(SpendChange::Reset, now),
@@ -158,11 +174,11 @@ macro_rules! store {
                 Ok(row)
             }
 
-            pub(in crate::storage) async fn change_user(tx: &mut $conn, id: &str, change: UserSpendChange) -> Result<UserSpend> {
+            pub(in crate::storage) async fn change_user(tx: &mut $conn, id: &str, change: UserSpendChange, expected:&UserSpend) -> Result<UserSpend> {
                 let mut row = sqlx::query_as::<_, UserSpend>("INSERT INTO user_spend(user_id) VALUES ($1)
                     ON CONFLICT(user_id) DO UPDATE SET user_id=excluded.user_id RETURNING *")
                     .bind(id).fetch_one(&mut *tx).await?;
-                row.apply(change, Utc::now().timestamp())?;
+                row.apply_checked(change,expected)?;
                 sqlx::query("UPDATE user_spend SET spend_limit_nanos=$1, spent_custom_nanos=$2,
                     spent_usd_unconverted_nanos=$3, reset_at=$4, reset_policy=$5, next_reset_at=$6 WHERE user_id=$7")
                     .bind(row.spend_limit_nanos).bind(row.spend.spent_custom_nanos)
@@ -231,3 +247,88 @@ macro_rules! store {
 
 store!(sqlite, sqlx::SqlitePool, sqlx::SqliteConnection<'_>);
 store!(postgres, sqlx::PgPool, sqlx::PgConnection<'_>);
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::storage::{PostgresStorage, SqliteStorage, Storage};
+    async fn concurrent(a: &dyn Storage, b: &dyn Storage) -> Result<()> {
+        let (x, y) = tokio::join!(
+            a.money().save_custom_currency("A", 1.into(), None),
+            b.money().save_custom_currency("B", 2.into(), None)
+        );
+        fn winner<T>(x: Result<T>, y: Result<T>) -> T {
+            match (x, y) {
+                (Ok(value), Err(e)) | (Err(e), Ok(value)) => {
+                    assert!(e.to_string().contains("conflict"));
+                    value
+                }
+                _ => panic!("expected exactly one committed write"),
+            }
+        }
+        let saved = winner(x, y);
+        assert_eq!(Some(saved), a.money().custom_currency().await?);
+        let id = "user";
+        let (left, right) = (a.api_keys().unwrap(), b.api_keys().unwrap());
+        let (x, y) = tokio::join!(
+            left.set_user_rpm_limit(id, Some(3), None),
+            right.set_user_rpm_limit(id, Some(5), None)
+        );
+        winner(x, y);
+        let rpm = left.user_rpm_limit(id).await?;
+        assert!(matches!(rpm, Some(3 | 5)));
+        left.set_user_rpm_limit(id, None, rpm).await?;
+        assert_eq!(right.user_rpm_limit(id).await?, None);
+        let update = |amount: &str| {
+            UserSpendChange::Update(crate::db::models::UpdateUserSpend {
+                spend_limit: Some(Some(amount.into())),
+                spend_reset_policy: None,
+            })
+        };
+        let before = a.money().user_spend(id).await?;
+        let (x, y) = tokio::join!(
+            a.money().change_user_spend(id, update("4"), &before),
+            b.money().change_user_spend(id, update("7"), &before)
+        );
+        let spent = winner(x, y);
+        assert!(
+            b.money()
+                .change_user_spend(id, UserSpendChange::Reset, &before)
+                .await
+                .is_err()
+        );
+        let reset = b
+            .money()
+            .change_user_spend(id, UserSpendChange::Reset, &spent)
+            .await?;
+        assert!(reset.spend.reset_at.is_some());
+        assert_eq!(reset.spend_limit_nanos, spent.spend_limit_nanos);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn sqlite_account_conflicts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = crate::test_support::migrated_sqlite_file_pool(dir.path()).await?;
+        concurrent(
+            &SqliteStorage::from_pool(pool.clone()),
+            &SqliteStorage::from_pool(pool),
+        )
+        .await
+    }
+    #[tokio::test]
+    async fn postgres_account_conflicts() -> Result<()> {
+        let Ok(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL") else {
+            return Ok(());
+        };
+        let isolated =
+            crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_quota", 10)
+                .await?;
+        let result = concurrent(
+            &PostgresStorage::from_pool(isolated.pool.clone()),
+            &PostgresStorage::from_pool(isolated.pool.clone()),
+        )
+        .await;
+        isolated.close().await?;
+        result
+    }
+}

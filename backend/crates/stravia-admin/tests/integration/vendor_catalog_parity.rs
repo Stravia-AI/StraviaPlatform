@@ -473,7 +473,9 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             }
         });
         state.inventory = json!({"data": [
-            {"id": "glm-5.3"}, {"id": "glm-4.6v"}, {"id": "new-source"}
+            {"id": "glm-5.3"}, {"id": "glm-4.6v"}, {"id": "new-source", "limit":{"output":128000}},
+            // 显式无推理声明，避免 Zhipu 的默认开关把仅 ID 的行补成有规格的行。
+            {"id":"id-only", "reasoning_efforts":null}
         ]});
     }
     catalog
@@ -510,7 +512,7 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             model_id,
             json!({
                 "id": model_id, "name": format!("Preserved {model_id}"),
-                "limit": {"context": 131072},
+                "limit": {"context": 131072, "output":128000},
                 "modalities": {"input": ["text", "image"], "output": ["text"]},
                 "reasoning_efforts": ["high"],
                 "cost": {"input": 12, "output": 24}, "status": "deprecated"
@@ -552,7 +554,7 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
         );
     }
     let summary = gw.admin().sync_provider_models(&provider.id).await?;
-    assert_eq!(summary.added, 1);
+    assert_eq!(summary.added, 2);
     assert_eq!(summary.restored, 2);
     assert_eq!(summary.deprecation_cleared, 0);
     assert_eq!(summary.specification_updated, 0);
@@ -583,13 +585,86 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             .await?
             .available
     );
+    use stravia_core::provider_models::{RestoreProviderModelSync, UpdateProviderModel};
+    for id in ["glm-4.6v", "new-source"] {
+        let before = gw.admin().get_provider_model(&provider.id, id).await?;
+        assert_eq!(before.metadata.registered_output(), Some(128_000));
+        gw.admin()
+            .update_provider_model(
+                &provider.id,
+                id,
+                UpdateProviderModel {
+                    revision: before.revision,
+                    changes: std::collections::BTreeMap::from([(
+                        "limit.output".into(),
+                        json!(4096),
+                    )]),
+                },
+            )
+            .await?;
+    }
+    let bare = gw
+        .admin()
+        .get_provider_model(&provider.id, "id-only")
+        .await?;
+    assert_eq!(bare.snapshot_state, SnapshotState::Unregistered);
+    gw.admin()
+        .update_provider_model(
+            &provider.id,
+            "id-only",
+            UpdateProviderModel {
+                revision: bare.revision,
+                changes: std::collections::BTreeMap::from([("limit.context".into(), json!(65536))]),
+            },
+        )
+        .await?;
     catalog.state.write().await.inventory = json!({"data": [
-        {"id": "glm-5.3", "status": null},
-        {"id": "glm-4.6v", "status": "beta"},
-        {"id": "new-source"}
+        {"id":"id-only","reasoning_efforts":null,"limit":{"output":0}},
+        {"id": "glm-5.3", "status": null, "limit":{"output":8192}},
+        {"id": "glm-4.6v", "status": "beta", "limit":{"output":8192}},
+        {"id": "new-source", "limit":{"output":0}}
     ]});
     let summary = gw.admin().sync_provider_models(&provider.id).await?;
     assert_eq!(summary.deprecation_cleared, 2);
+    let latest = gw
+        .admin()
+        .get_provider_model(&provider.id, "glm-5.3")
+        .await?;
+    assert_eq!(latest.metadata.registered_output(), Some(8192));
+    assert_eq!(latest.metadata.registered_context(), Some(131072));
+    let pinned = gw
+        .admin()
+        .get_provider_model(&provider.id, "id-only")
+        .await?;
+    assert_eq!(pinned.metadata.registered_context(), Some(65536));
+    let restored = gw
+        .admin()
+        .restore_provider_model_sync(
+            &provider.id,
+            "id-only",
+            RestoreProviderModelSync {
+                revision: pinned.revision,
+                fields: vec!["limit.context".into()],
+            },
+        )
+        .await?;
+    assert_eq!(restored.metadata.registered_context(), None);
+    for (id, expected) in [("glm-4.6v", Some(8192)), ("new-source", None)] {
+        let model = gw.admin().get_provider_model(&provider.id, id).await?;
+        assert_eq!(model.metadata.registered_output(), Some(4096));
+        let restored = gw
+            .admin()
+            .restore_provider_model_sync(
+                &provider.id,
+                id,
+                RestoreProviderModelSync {
+                    revision: model.revision,
+                    fields: vec!["limit.output".into()],
+                },
+            )
+            .await?;
+        assert_eq!(restored.metadata.registered_output(), expected);
+    }
     for model_id in ["glm-5.3", "glm-4.6v"] {
         let model = gw
             .admin()
@@ -601,6 +676,25 @@ async fn failed_catalog_enrichment_preserves_specs_lifecycle_and_restore_source(
             SnapshotState::Imported { .. }
         ));
     }
+    // 目录恢复后不再包含旧条目。明确撤销不能被上次的目录来源遮蔽。
+    catalog
+        .set_scope("zhipuai-coding-plan", 200, scope_body())
+        .await;
+    catalog.state.write().await.inventory = json!({"data": [
+        {"id":"glm-4.6v","reasoning_efforts":null,"limit":{"output":0}}, {"id":"zen-1"}
+    ]});
+    gw.admin().sync_provider_models(&provider.id).await?;
+    let withdrawn = gw
+        .storage
+        .provider_models()
+        .get(&provider.id, "glm-4.6v")
+        .await?
+        .unwrap();
+    assert_eq!(withdrawn.metadata.registered_output(), None);
+    assert_eq!(withdrawn.source_metadata.unwrap().registered_output(), None);
+    assert_eq!(withdrawn.metadata.registered_context(), Some(131072));
+    let current = gw.admin().get_provider_model(&provider.id, "zen-1").await?;
+    assert_eq!(current.metadata.registered_output(), Some(8192));
     gw.shutdown().await;
     Ok(())
 }

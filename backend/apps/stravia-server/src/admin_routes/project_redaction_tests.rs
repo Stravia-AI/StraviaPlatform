@@ -29,6 +29,7 @@ async fn sqlite_app_fixture() -> anyhow::Result<(tempfile::TempDir, Gateway, axu
         Arc::new(crate::CeCapabilityProvider),
         None,
         None,
+        None,
     );
     let tokens = auth.login_native().await?;
     Ok((dir, gateway, app, tokens.access_token))
@@ -304,6 +305,46 @@ async fn project_reversible_redaction_overrides_custom_rules_and_dry_run_test_ht
     assert!(matched_b.contains(&"github-pat"));
     assert!(!matched_b.contains(&g_disabled_id.as_str()));
     assert!(!matched_b.contains(&p_a_rule_id.as_str()));
+
+    let rules = format!("/api/v1/projects/{proj_a_id}/redaction/custom-rules");
+    let payload =
+        json!({"name":"Temporary", "spec":{"mode":"simple","text":"ALPHA_TEMPORARY_SECRET"}});
+    let (status, created) = send_json(&app, &token, Method::POST, &rules, Some(payload.clone()))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let item = format!(
+        "{rules}/{}",
+        created
+            .pointer("/data/id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap()
+    );
+    let mut update = payload;
+    *update.get_mut("name").unwrap() = json!("Updated");
+    let (status, updated) = send_json(&app, &token, Method::PUT, &item, Some(update))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated.pointer("/data/name"), Some(&json!("Updated")));
+    let (status, _) = send_json(&app, &token, Method::DELETE, &item, None)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let (_, invalid) = send_json(
+        &app,
+        &token,
+        Method::POST,
+        &rules,
+        Some(json!({"name":"", "spec":{"mode":"simple","text":"not-returned"}})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        invalid.get("params"),
+        Some(&json!({"field":"name","reason":"required"}))
+    );
+    assert!(!invalid.to_string().contains("not-returned"));
 
     // Restore Project A to inherit mode.
     let (status, inherit_resp) = send_json(

@@ -56,14 +56,9 @@ pub(super) fn plan(
         .models
         .iter()
         .filter(|model| {
-            !matches!(
+            matches!(
                 model.purpose,
-                Some(
-                    crate::db::models::RoutePurpose::ImageGeneration
-                        | crate::db::models::RoutePurpose::WebSearch
-                        | crate::db::models::RoutePurpose::AudioSpeech
-                        | crate::db::models::RoutePurpose::AudioTranscription
-                )
+                None | Some(crate::db::models::RoutePurpose::Inference)
             )
         })
         .peekable();
@@ -177,17 +172,7 @@ pub fn codex_catalog(
 ) -> JsonValue {
     let models = models
         .iter()
-        .filter(|model| {
-            !matches!(
-                model.purpose,
-                Some(
-                    crate::db::models::RoutePurpose::ImageGeneration
-                        | crate::db::models::RoutePurpose::WebSearch
-                        | crate::db::models::RoutePurpose::AudioSpeech
-                        | crate::db::models::RoutePurpose::AudioTranscription
-                )
-            )
-        })
+        .filter(|model| matches!(model.purpose, None | Some(crate::db::models::RoutePurpose::Inference)))
         .enumerate()
         .map(|(priority, model)| {
             let levels = model
@@ -238,6 +223,7 @@ pub fn codex_catalog(
                     json!(input_modalities(model, transparent_image_input_enabled)),
                 ),
             ]);
+            // Codex / ChatGPT Desktop 的 ModelInfo 和 ResponsesApiRequest 无逐模型输出字段。
             if let Some(context_window) = model.context_window {
                 entry.insert("context_window".to_owned(), json!(context_window));
             }

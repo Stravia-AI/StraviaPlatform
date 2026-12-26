@@ -178,6 +178,7 @@ pub fn descriptor() -> VendorDescriptor {
 
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: false,
         forwards_responses_image_generation: Some(true),
         egress_shapes: Vec::new(),
         vendor_id: "base".into(),
@@ -433,6 +434,7 @@ pub fn sync_catalog(
 pub(crate) fn encode_inference_request(
     protocol: &str,
     mut request: AiRequest,
+    metadata: Option<&stravia_vendor_sdk::ModelMetadata>,
 ) -> Result<EncodedRequest, PluginError> {
     stravia_vendor_common::ensure_native_platform();
     request.normalize_parameters();
@@ -440,6 +442,10 @@ pub(crate) fn encode_inference_request(
         return common::encode_inference_request(protocol, request);
     };
     let endpoint = adapter.id();
+    if endpoint == stravia_protocol_contract::protocol::ids::BEDROCK_CONVERSE_V1 {
+        codec::bedrock::prepare_history(&mut request)
+            .map_err(|error| common::plugin_error(ErrorKind::Invalid, error))?;
+    }
     stravia_vendor_sdk::codec::prune_request(
         &endpoint.to_string(),
         adapter.capabilities(),
@@ -447,12 +453,14 @@ pub(crate) fn encode_inference_request(
     )
     .map_err(|err| err.into_request_plugin_error())?;
     let path = adapter.request_path(&request.model, request.stream.enabled);
-    let (body, headers) = adapter.encode_request(request).map_err(|source| {
-        common::plugin_error(
-            ErrorKind::Invalid,
-            format!("failed to encode {endpoint} request: {source}"),
-        )
-    })?;
+    let (body, headers) = adapter
+        .encode_request_with_metadata(request, metadata)
+        .map_err(|source| {
+            common::plugin_error(
+                ErrorKind::Invalid,
+                format!("failed to encode {endpoint} request: {source}"),
+            )
+        })?;
     Ok(EncodedRequest {
         path,
         headers,

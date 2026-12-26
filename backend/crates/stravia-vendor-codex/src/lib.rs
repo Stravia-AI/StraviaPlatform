@@ -4,6 +4,7 @@ mod codex;
 mod compaction;
 mod lite_history;
 mod media_generation;
+mod siwc;
 mod messages {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
@@ -50,6 +51,7 @@ pub fn descriptor() -> VendorDescriptor {
     ]);
     VendorDescriptor {
         supports_tool_feedback: false,
+        native_custom_tool: true,
         forwards_responses_image_generation: Some(false),
         egress_shapes: vec![
             serde_json::from_str(include_str!("../egress-shape-http.json"))
@@ -84,45 +86,49 @@ pub fn descriptor() -> VendorDescriptor {
                 "ChatGPT OAuth channel using Open Responses, hosted search, and image generation."
                     .into(),
             ),
-            channels: vec![ChannelDescriptor {
-                id: CHANNEL.into(),
-                catalog_id: None,
-                name: crate::messages::channel_codex(),
-                description: Some(crate::messages::channel_description()),
-                auth: Some(AuthDescriptor {
-                    flow: AuthFlow::AuthorizationCode,
-                    callback: Some(AuthCallback {
-                        bind_host: "127.0.0.1".into(),
-                        redirect_host: "localhost".into(),
-                        path: "/auth/callback".into(),
-                        port: AuthCallbackPort::Fixed {
-                            primary: 1455,
-                            fallback: Some(1456),
-                        },
-                        manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
-                        cancel_path: Some("/cancel".into()),
+            channels: vec![
+                ChannelDescriptor {
+                    id: CHANNEL.into(),
+                    catalog_id: None,
+                    name: crate::messages::channel_codex(),
+                    description: Some(crate::messages::channel_description()),
+                    auth: Some(AuthDescriptor {
+                        flow: AuthFlow::AuthorizationCode,
+                        callback: Some(AuthCallback {
+                            bind_host: "127.0.0.1".into(),
+                            redirect_host: "localhost".into(),
+                            path: "/auth/callback".into(),
+                            port: AuthCallbackPort::Fixed {
+                                primary: 1455,
+                                fallback: Some(1456),
+                            },
+                            manual_redirect_uri: Some("http://localhost:1457/auth/callback".into()),
+                            cancel_path: Some("/cancel".into()),
+                        }),
+                        manual_input: Some(AuthManualInput {
+                            input_type: AuthManualInputType::CallbackUrl,
+                            label: crate::messages::callback_url(),
+                            description: Some(crate::messages::callback_description()),
+                            secret: false,
+                        }),
+                        supports_refresh_token: true,
                     }),
-                    manual_input: Some(AuthManualInput {
-                        input_type: AuthManualInputType::CallbackUrl,
-                        label: crate::messages::callback_url(),
-                        description: Some(crate::messages::callback_description()),
-                        secret: false,
-                    }),
-                    supports_refresh_token: true,
-                }),
-                protocol: Some("open-responses".into()),
-                protocols: Vec::new(),
-                static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
-                    stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24.to_string(),
-                )),
-                default_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
-                default_models_source: None,
-                consumes_catalog_models: false,
-                capabilities: capabilities.clone(),
-                // 会话头已由宿主归一为统一 session 字段，安装与 turn 身份由插件私有状态生成。
-                client_header_names: BTreeSet::new(),
-                model_capabilities: BTreeSet::new(),
-            }],
+                    protocol: Some("open-responses".into()),
+                    protocols: Vec::new(),
+                    static_protocol: Some(stravia_vendor_sdk::StaticProtocol::Fixed(
+                        stravia_protocol_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
+                            .to_string(),
+                    )),
+                    default_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
+                    default_models_source: None,
+                    consumes_catalog_models: false,
+                    capabilities: capabilities.clone(),
+                    // 会话头已由宿主归一为统一 session 字段，安装与 turn 身份由插件私有状态生成。
+                    client_header_names: BTreeSet::new(),
+                    model_capabilities: BTreeSet::new(),
+                },
+                siwc::channel(),
+            ],
             capabilities,
             website: None,
             implementation: None,
@@ -209,6 +215,9 @@ pub fn check_connection(
     provider: ProviderSnapshot,
 ) -> Result<stravia_vendor_sdk::ConnectionCheckResponse, PluginError> {
     require_route(channel, &provider)?;
+    if channel == siwc::CHANNEL {
+        return Err(unsupported("No read-only connection probe"));
+    }
     allowance::connection_check(host, &provider)
 }
 
@@ -222,6 +231,9 @@ pub fn execute(
         return Err(invalid("operation input does not match operation"));
     }
     require_route(channel, input.provider())?;
+    if channel == siwc::CHANNEL {
+        return siwc::execute(host, input);
+    }
     match input {
         OperationInput::Infer { provider, request } => {
             infer(host, provider, request, Operation::Infer)
@@ -267,10 +279,8 @@ fn require_route(channel: &str, provider: &ProviderSnapshot) -> Result<(), Plugi
             provider.provider_id
         )));
     }
-    if channel != CHANNEL || provider.channel != CHANNEL {
-        return Err(unsupported(format!(
-            "{VENDOR_ID} only supports the `{CHANNEL}` channel"
-        )));
+    if !matches!(channel, CHANNEL | siwc::CHANNEL) || provider.channel != channel {
+        return Err(unsupported("Unsupported or mismatched channel"));
     }
     Ok(())
 }
@@ -429,14 +439,24 @@ fn prepare_attempt(
     // 原生工具只编码一次；通用 codec 仍负责历史与统一控制的协议投影。
     request.tools = None;
     request.parameters.native_tools.clear();
+    use stravia_protocol_contract::protocol::ids::MidConversationSystem;
+    stravia_vendor_common::ensure_native_platform();
+    let capability = if session.supports_inline_instructions(provider) {
+        MidConversationSystem::Native
+    } else {
+        MidConversationSystem::UserReminder
+    };
     let encoded = if session.uses_lite_history() {
-        stravia_vendor_common::ensure_native_platform();
-        let (encoded, gaps) = stravia_vendor_sdk::codec::encode_open_responses_with_gaps(&request)
-            .map_err(|err| err.into_request_plugin_error())?;
+        let (encoded, gaps) =
+            stravia_vendor_sdk::codec::encode_open_responses_with_gaps(&request, capability)
+                .map_err(|err| err.into_request_plugin_error())?;
         session.history_boundaries = lite_history::project_boundaries(provider, session, &gaps)?;
         encoded
     } else {
-        common::encode_inference_request(protocol, request)?
+        stravia_vendor_sdk::codec::encode_with_instruction_capability(
+            protocol, &request, capability,
+        )
+        .map_err(|err| err.into_request_plugin_error())?
     };
     let mut body = encoded.body;
     body["tools"] = native_tools.into();
@@ -452,7 +472,7 @@ fn discover(
     provider: ProviderSnapshot,
     request: DiscoverRequest,
 ) -> Result<OperationOutput, PluginError> {
-    if let Some(response) = explicit_discovery(&provider)? {
+    if let Some(response) = explicit_discovery(&provider, decorate_discovered_model)? {
         return Ok(OperationOutput::Discover(response));
     }
     if request.cursor.is_some() {
@@ -533,6 +553,7 @@ fn codex_image_model() -> DiscoveredModel {
 
 fn explicit_discovery(
     provider: &ProviderSnapshot,
+    decorate: fn(&mut DiscoveredModel),
 ) -> Result<Option<DiscoverResponse>, PluginError> {
     let Some(static_models) = provider.operation_metadata.get("static_models") else {
         return Ok(None);
@@ -559,7 +580,7 @@ fn explicit_discovery(
             capabilities: Vec::new(),
             metadata: BTreeMap::new(),
         };
-        decorate_discovered_model(&mut model);
+        decorate(&mut model);
         models.entry(id.to_owned()).or_insert(model);
     }
     Ok(Some(DiscoverResponse {
@@ -1311,6 +1332,7 @@ mod tests {
             "capabilities": ["infer", "media_image", "search"],
             "input_modalities": ["text", "image"],
             "context_window": 272000,
+            "max_output_tokens": 128000,
             "supported_reasoning_levels": [
                 {"effort": "low", "description": "Fast responses with lighter reasoning"},
                 {"effort": "medium", "description": "Balances speed and reasoning depth"},
@@ -1327,6 +1349,7 @@ mod tests {
             json!({"input": ["text", "image"], "output": ["text", "image"]})
         );
         assert_eq!(model.metadata["context_window"], json!(272000));
+        assert_eq!(model.metadata["limit"]["output"], 128000);
         assert_eq!(
             model.metadata["reasoning_efforts"],
             json!(["low", "medium", "high", "xhigh", "max"])

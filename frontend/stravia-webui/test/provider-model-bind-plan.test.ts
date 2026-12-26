@@ -4,6 +4,7 @@ import {
   buildProviderBindInput,
   compatibleRoutesForPurpose,
   initialBindSelection,
+  modelResolver,
   needsBindConfirmation,
   suggestedRouteIdForPurpose,
   unusedPurposesForProviderModel,
@@ -80,7 +81,26 @@ const account: Provider = {
 }
 
 describe('batch binding', () => {
-  test('deduplicates normalized destinations within a route without collapsing peer aliases', () => {
+  test('qualified aliases only use their own namespace in single and batch plans', () => {
+    const models = ['a/model', 'b/model'].map((id) => makeModel(id, ['inference', 'web_search']))
+    const resolve = modelResolver(models)
+    const routes = [makeRoute('shared', 'inference', [{ providerId: account.id, model: 'B/MODEL' }])]
+    expect(compatibleRoutesForPurpose(routes, account.id, 'a/model', 'inference', resolve)).toEqual(routes)
+    expect(compatibleRoutesForPurpose(routes, account.id, 'b/model', 'inference', resolve)).toEqual([])
+    expect(unusedPurposesForProviderModel(models[0], routes, account.id, resolve)).toEqual(['inference', 'web_search'])
+    expect(batchBindRows(account, [account], models, routes).map((row) => [row.model.id, row.purpose])).toEqual([
+      ['a/model', 'inference'],
+      ['a/model', 'web_search'],
+      ['b/model', 'web_search'],
+    ])
+    expect(resolve('model')).toBeUndefined()
+    expect(resolve('other/model')).toBeUndefined()
+    expect(resolve('A/MODEL')).toBe('a/model')
+    expect(modelResolver([{ id: 'Model' }, { id: 'vendor/model' }])('other/model')).toBeUndefined()
+    expect(modelResolver([{ id: 'vendor/model' }])('MODEL')).toBe('vendor/model')
+  })
+
+  test('preserves separate inventory identities within a route and across peer aliases', () => {
     const peer = { ...account, id: 'peer' }
     const route = makeRoute('main', 'inference', [
       { providerId: peer.id, model: 'one/Chat' },
@@ -92,6 +112,7 @@ describe('batch binding', () => {
       batchBindRows(account, [account, peer], models, [route, alias]).map((row) => [row.routeId, row.model.id]),
     ).toEqual([
       ['main', 'one/Chat'],
+      ['main', 'two/chat'],
       ['alias', 'two/chat'],
     ])
   })
@@ -205,7 +226,7 @@ describe('provider model catalog bind plan', () => {
     const existingWebSearch = makeRoute('gpt-5.4', 'web_search', [{ providerId: 'p1', model: 'gpt-5.4' }])
 
     // Another provider adding gpt-5.4 defaults to existing gpt-5.4 (web_search)
-    const selectionForP2 = initialBindSelection(gpt, [existingWebSearch], 'p2')
+    const selectionForP2 = initialBindSelection(gpt, [existingWebSearch], 'p2', modelResolver([gpt]))
     expect(selectionForP2).toEqual({
       purpose: 'web_search',
       mode: 'existing',
@@ -214,8 +235,8 @@ describe('provider model catalog bind plan', () => {
     })
 
     // Same provider p1 (already bound to web_search) defaults to unused inference with non-colliding ID
-    expect(unusedPurposesForProviderModel(gpt, [existingWebSearch], 'p1')).toEqual(['inference'])
-    const selectionForP1 = initialBindSelection(gpt, [existingWebSearch], 'p1')
+    expect(unusedPurposesForProviderModel(gpt, [existingWebSearch], 'p1', modelResolver([gpt]))).toEqual(['inference'])
+    const selectionForP1 = initialBindSelection(gpt, [existingWebSearch], 'p1', modelResolver([gpt]))
     expect(selectionForP1).toEqual({
       purpose: 'inference',
       mode: 'create',
@@ -234,13 +255,16 @@ describe('provider model catalog bind plan', () => {
     expect(suggestedRouteIdForPurpose('gpt-5.4', 'web_search', new Set(routes.map((r) => r.model_id)))).toBe(
       'gpt-5.4-web-search-2',
     )
-    expect(compatibleRoutesForPurpose(routes, 'p2', 'gpt-5.4', 'web_search').map((route) => route.model_id)).toEqual([
-      'gpt-5.4-web-search',
-      'alpha-search',
-    ])
-    expect(compatibleRoutesForPurpose(routes, 'p1', 'gpt-5.4', 'web_search').map((route) => route.model_id)).toEqual([
-      'alpha-search',
-    ])
+    expect(
+      compatibleRoutesForPurpose(routes, 'p2', 'gpt-5.4', 'web_search', modelResolver([{ id: 'gpt-5.4' }])).map(
+        (route) => route.model_id,
+      ),
+    ).toEqual(['gpt-5.4-web-search', 'alpha-search'])
+    expect(
+      compatibleRoutesForPurpose(routes, 'p1', 'gpt-5.4', 'web_search', modelResolver([{ id: 'gpt-5.4' }])).map(
+        (route) => route.model_id,
+      ),
+    ).toEqual(['alpha-search'])
   })
 
   test('omits route_id when binding to the default model ID so OneClick peer inheritance applies', () => {

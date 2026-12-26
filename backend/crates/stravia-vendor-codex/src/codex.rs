@@ -172,6 +172,14 @@ impl ModelProfile {
 }
 
 impl NativeSession {
+    pub(super) fn supports_inline_instructions(&self, provider: &ProviderSnapshot) -> bool {
+        self.official_destination
+            && provider.base_url.trim_end_matches('/') == "https://chatgpt.com/backend-api/codex"
+            && (self.operation != BodyOperation::WebSocket
+                || configured_websocket_url(provider)
+                    .is_none_or(|url| url == "wss://chatgpt.com/backend-api/codex/responses"))
+    }
+
     pub(super) fn uses_lite_history(&self) -> bool {
         self.model.responses_lite
     }
@@ -192,13 +200,35 @@ impl NativeSession {
     }
 
     pub(super) fn new(provider: &ProviderSnapshot, operation: BodyOperation) -> Self {
-        let thread_id = scoped_affinity(provider, "client_conversation_id")
-            .map(|id| native_uuid("openai-codex:conversation", id))
-            .or_else(|| {
-                scoped_affinity(provider, "transport_affinity")
-                    .map(|affinity| native_uuid("openai-codex", affinity))
-            })
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let epoch = stravia_vendor_common::common::trajectory_epoch(provider);
+        // epoch == 0 严格保留原 client_conversation_id 派生路径，保护存量 lite_history 与 WS tip；
+        // epoch >= 1 将宿主轮换种子喂回 native_uuid("openai-codex:conversation", ...)，
+        // 保证始终输出 Codex 规范的 UUIDv7（0x70/0x80）。
+        let thread_id = if epoch >= 1 {
+            stravia_vendor_common::common::execution_session_id(provider)
+                .map(|seed| native_uuid("openai-codex:conversation", seed))
+                .or_else(|| {
+                    scoped_affinity(provider, "client_conversation_id").map(|id| {
+                        derived_uuid(&[
+                            b"openai-codex:conversation",
+                            id.as_bytes(),
+                            &epoch.to_be_bytes(),
+                        ])
+                    })
+                })
+                .or_else(|| {
+                    scoped_affinity(provider, "transport_affinity")
+                        .map(|affinity| native_uuid("openai-codex", affinity))
+                })
+        } else {
+            scoped_affinity(provider, "client_conversation_id")
+                .map(|id| native_uuid("openai-codex:conversation", id))
+                .or_else(|| {
+                    scoped_affinity(provider, "transport_affinity")
+                        .map(|affinity| native_uuid("openai-codex", affinity))
+                })
+        }
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         let window_number = provider
             .operation_metadata
             .get("context_window_index")
@@ -1229,10 +1259,20 @@ fn sticky_turn_key(
         return Ok(None);
     };
     let token = secret(provider, "access_token")?;
+    let epoch = stravia_vendor_common::common::trajectory_epoch(provider);
+    if epoch == 0 {
+        return Ok(Some(derived_uuid(&[
+            b"codex-turn-state",
+            turn.as_bytes(),
+            token.as_bytes(),
+        ])));
+    }
+    let epoch_bytes = epoch.to_be_bytes();
     Ok(Some(derived_uuid(&[
         b"codex-turn-state",
         turn.as_bytes(),
         token.as_bytes(),
+        &epoch_bytes,
     ])))
 }
 
@@ -2159,7 +2199,7 @@ mod tests {
     #[test]
     fn native_operation_allowlists_ignore_unknown_controls_without_touching_business_json() {
         let original = json!({
-            "model":"gpt-5.4", "instructions":"native",
+            "model":"gpt-5.4", "instructions":"native", "max_output_tokens":128000,
             "input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}],
             "tools":[{"type":"function","name":"business","parameters":{
                 "type":"object","properties":{"private_parameter":{"type":"string"}}
@@ -2190,6 +2230,7 @@ mod tests {
             // are session-owned.
             for absent in [
                 "private_parameter",
+                "max_output_tokens",
                 "metadata",
                 "prompt_cache_retention",
                 "prompt_cache_options",
@@ -2255,6 +2296,69 @@ mod tests {
                 ("context_window_index".into(), json!(0)),
                 ("thread_id".into(), "not-a-scoped-key".into()),
             ]),
+        }
+    }
+
+    #[test]
+    fn mid_conversation_system_follows_responses_destination() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, AiRequest, Role};
+        let official = "https://chatgpt.com/backend-api/codex";
+        for (base, operation, ws, native) in [
+            (official, BodyOperation::Http, None, true),
+            ("https://proxy.example", BodyOperation::Http, None, false),
+            (
+                official,
+                BodyOperation::Http,
+                Some("wss://proxy.example"),
+                true,
+            ),
+            (official, BodyOperation::WebSocket, None, true),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/backend-api/codex/responses"),
+                true,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/backend-api/codex/responses?proxy=1"),
+                false,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/custom"),
+                false,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com:8443/backend-api/codex/responses"),
+                false,
+            ),
+        ] {
+            let mut target = provider();
+            target.base_url = base.into();
+            if let Some(ws) = ws {
+                target.options.insert("websocket_url".into(), json!(ws));
+            }
+            let mut session = NativeSession::new(&target, operation);
+            let mut first = AiItem::output_text("first");
+            first.role = Role::User;
+            let mut instruction = AiItem::output_text("context");
+            instruction.role = Role::System;
+            let request = AiRequest::new("gpt-6-astra", vec![first, instruction]);
+            let attempt =
+                crate::prepare_attempt("open-responses", request, &mut session, &target).unwrap();
+            let input = attempt.body["input"].as_array().unwrap();
+            let last = input.last().unwrap();
+            assert_eq!(last["role"], if native { "developer" } else { "user" });
+            assert_eq!(
+                last.to_string()
+                    .contains("<system-reminder>context</system-reminder>"),
+                !native
+            );
         }
     }
 
@@ -3091,6 +3195,111 @@ mod tests {
         provider.operation_metadata.remove("context_window_index");
         let mut missing = NativeSession::new(&provider, BodyOperation::Http);
         assert!(missing.apply_host_identity(&provider).is_err());
+    }
+
+    #[test]
+    fn execution_session_id_rotates_thread_and_window_on_a_b_a_with_legacy_fallback() {
+        let mut provider = provider();
+        let conv = "00000000-0000-7000-8000-000000000004";
+        provider
+            .operation_metadata
+            .insert("client_conversation_id".into(), json!(conv));
+        provider
+            .operation_metadata
+            .insert("context_window_index".into(), json!(1));
+        let expected_v7_epoch0 = native_uuid("openai-codex:conversation", conv);
+        // 缺省 execution_session_id（兼容旧宿主）：按 client_conversation_id 派生 UUIDv7。
+        let legacy = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        assert_eq!(legacy["thread_id"], expected_v7_epoch0);
+        assert_eq!(
+            uuid::Uuid::parse_str(legacy["thread_id"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+
+        // 宿主注入 epoch == 0 与 execution_session_id：字节级保持原有 UUIDv7 不变，绝不破坏存量 lite_history / WS tip。
+        let epoch0_seed = "0195c8a0-0000-4000-8000-000000000010";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(0));
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(epoch0_seed));
+        let first_a = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        assert_eq!(first_a["thread_id"], expected_v7_epoch0);
+        assert_eq!(
+            first_a["x-codex-window-id"],
+            format!("{expected_v7_epoch0}:1")
+        );
+        assert_eq!(
+            uuid::Uuid::parse_str(first_a["thread_id"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+
+        // A -> B -> A 切回（epoch == 2）：client_conversation_id 保持稳定，轮换种子经 native_uuid 映射为规范 UUIDv7。
+        let epoch2_seed = "0195c8a0-0000-4000-8000-000000000012";
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(2));
+        provider
+            .operation_metadata
+            .insert("execution_session_id".into(), json!(epoch2_seed));
+        let return_a = client_metadata(&NativeSession::new(&provider, BodyOperation::Http));
+        let expected_v7_epoch2 = native_uuid("openai-codex:conversation", epoch2_seed);
+        assert_eq!(return_a["thread_id"], expected_v7_epoch2);
+        assert_eq!(
+            return_a["x-codex-window-id"],
+            format!("{expected_v7_epoch2}:1")
+        );
+        assert_ne!(return_a["thread_id"], epoch2_seed);
+        assert_ne!(return_a["thread_id"], first_a["thread_id"]);
+        assert_ne!(return_a["x-codex-window-id"], first_a["x-codex-window-id"]);
+        assert_eq!(
+            uuid::Uuid::parse_str(return_a["thread_id"].as_str().unwrap())
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+    }
+
+    #[test]
+    fn sticky_turn_key_preserves_epoch_zero_and_isolates_epoch_switches() {
+        let mut provider = provider();
+        let turn_id = "00000000-0000-4000-8000-000000000099";
+        provider
+            .operation_metadata
+            .insert("logical_turn_id".into(), json!(turn_id));
+        let legacy_key = sticky_turn_key(&provider).unwrap().unwrap();
+        let expected_legacy =
+            derived_uuid(&[b"codex-turn-state", turn_id.as_bytes(), b"test-token"]);
+        assert_eq!(legacy_key, expected_legacy);
+
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(0));
+        assert_eq!(
+            sticky_turn_key(&provider).unwrap().unwrap(),
+            expected_legacy
+        );
+
+        // 同一多步工具循环内 A -> B -> A 切回（epoch 2）：logical_turn_id 与 access_token 均不变，
+        // 但 sticky_turn_key 必须隔离 epoch 0 的 x-codex-turn-state。
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(2));
+        let epoch2_key = sticky_turn_key(&provider).unwrap().unwrap();
+        assert_ne!(epoch2_key, expected_legacy);
+        assert_eq!(
+            uuid::Uuid::parse_str(&epoch2_key)
+                .unwrap()
+                .get_version_num(),
+            7
+        );
+        // 切回后同世代连续工具步保持同一 sticky_turn_key。
+        assert_eq!(sticky_turn_key(&provider).unwrap().unwrap(), epoch2_key);
     }
 
     #[test]

@@ -130,7 +130,15 @@ pub(super) fn validate_static_models(
         .collect();
     for model in models {
         let id = model["id"].as_str().ok_or_else(|| conflict(path))?;
-        if authorized.remove(id) != Some(model) {
+        // 旧版静态条目没有输出上限。只允许缺少新字段，不接受自定义值。
+        let mut expected = authorized.remove(id).ok_or_else(|| conflict(path))?.clone();
+        if model.get("maxTokens").is_none() {
+            expected
+                .as_object_mut()
+                .expect("generated model")
+                .remove("maxTokens");
+        }
+        if expected != *model {
             return Err(conflict(path));
         }
     }

@@ -79,6 +79,7 @@ export interface ClientModelDefinition {
   supportsImageInput: boolean
   supportsRemoteCompaction: boolean
   contextWindow?: number
+  maxOutputTokens?: number
 }
 
 export type OmpWebSearchStatus = 'available' | 'disabled' | 'unbound'
@@ -92,9 +93,13 @@ export interface OmpOptions {
   webSearch: OmpWebSearchStatus
 }
 
+// 桌面写入无法中止。隐藏或变更输入后丢弃旧回执，错误状态也不持有带密钥的请求。
+export function currentApplyFailure(signal: AbortSignal, error: { message: string; path?: string }) {
+  return signal.aborted ? undefined : { message: error.message, path: error.path }
+}
+
 const extensionClients = ['omp', 'pi', 'opencode', 'openclaw', 'deepseek-harness', 'hermes-agent'] as const
 type ExtensionClient = (typeof extensionClients)[number]
-
 /** These clients discover models at runtime and can use Stravia tools without a Stravia chat model. */
 export function isExtensionClient(tool: CliToolId): tool is ExtensionClient {
   return extensionClients.some((client) => client === tool)
@@ -111,7 +116,7 @@ export interface OmpSettings {
 export type ConnectClientApplyRequest =
   | { tool: ExtensionClient; host: string; apiKey: string; models: OmpOptions['models']; omp: OmpSettings }
   // Desktop extension-only update: preserve the installed configuration for the same host and Key.
-  | { tool: ExtensionClient; host: string; apiKey: string; models: []; omp?: never }
+  | { tool: ExtensionClient; host: string; projectId: string; apiKeyId: string; models?: never; omp?: never }
   | {
       tool: 'claude-code'
       host: string
@@ -179,6 +184,16 @@ export function cliToolSupportsModel(tool: CliToolId, purpose: ProjectModel['pur
 
 /** Project only client-facing capabilities into the preview and desktop write payload. */
 export function defineClientModel(model: Route | ProjectModel): ClientModelDefinition {
+  const contextWindow =
+    model.context_window && model.context_window > 0 && Number.isSafeInteger(model.context_window)
+      ? model.context_window
+      : undefined
+  const maxOutputTokens =
+    model.max_output_tokens && model.max_output_tokens > 0 && Number.isSafeInteger(model.max_output_tokens)
+      ? contextWindow != null
+        ? Math.min(model.max_output_tokens, contextWindow)
+        : model.max_output_tokens
+      : undefined
   return {
     modelId: model.model_id,
     purpose: model.purpose,
@@ -187,7 +202,8 @@ export function defineClientModel(model: Route | ProjectModel): ClientModelDefin
     ...(model.default_thinking_level ? { defaultThinkingLevel: model.default_thinking_level } : {}),
     supportsImageInput: model.supports_image_input ?? false,
     supportsRemoteCompaction: model.supports_remote_compaction,
-    ...(model.context_window ? { contextWindow: model.context_window } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
   }
 }
 

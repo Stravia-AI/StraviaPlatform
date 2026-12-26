@@ -52,7 +52,7 @@ def test_user_rpm_is_atomic_across_projects_and_excludes_shared_keys(usage_env):
     assert infer(first, "still full") == "STRAVIA_USER_RPM_LIMIT"
     assert env["attempts"] == {"recovered": 2, "team": 1, "personal": 1}
 
-    admin(env, "PUT", f"projects/{project['id']}", {"rpm_limit": None})
+    admin(env, "PATCH", f"projects/{project['id']}", {"rpm_limit": None})
     concurrent = key("Concurrent", "personal")
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": None})
     assert infer(first, "unlimited") == "accepted"

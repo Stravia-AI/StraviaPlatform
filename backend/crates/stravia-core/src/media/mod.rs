@@ -171,16 +171,11 @@ impl MediaHost for GatewayHost {
         Ok(Some(route_metadata(&self.0, &route).await))
     }
     async fn active_route(&self, id: &str) -> Option<MediaRoute> {
-        let route = self
-            .0
-            .storage
-            .routes()
-            .list_active()
-            .await
-            .ok()?
-            .into_iter()
-            .find(|route| route.id == id || route.model_id == id)?;
-        Some(route_metadata(&self.0, &route).await)
+        let Ok(routes) = self.0.storage.routes().list_active().await else {
+            tracing::warn!("Media Understanding route lookup failed");
+            return None;
+        };
+        Some(route_metadata(&self.0, active_model(&routes, id)?).await)
     }
     async fn audio_config(&self) -> stravia_media::host::SttBridgeAudioConfig {
         match stt_bridge::load_audio_config(&self.0.storage).await {
@@ -249,10 +244,82 @@ impl MediaHost for GatewayHost {
     }
 }
 
+fn active_model<'a>(
+    routes: &'a [crate::db::models::RouteConfig],
+    id: &str,
+) -> Option<&'a crate::db::models::RouteConfig> {
+    routes
+        .iter()
+        .find(|route| route.id == id || route.model_id == id)
+}
+
+/// 准入需要区分模型未配置和读取失败；主模型与可选转写模型共用一次活跃路由查询。
+pub(crate) async fn cli_media_available(
+    gateway: &crate::Gateway,
+    project: &crate::storage::traits::ProjectAccessRecord,
+    kind: stravia_media::MediaKind,
+) -> anyhow::Result<bool> {
+    use stravia_media::platform::{UnderstandingRoute, model_is_stt_eligible};
+    let (config, audio) = gateway
+        .effective_project_config()
+        .cli_media_config(project, kind)
+        .await?;
+    let Some(id) = config
+        .model_id
+        .filter(|_| config.enabled && config.thinking_level.is_some())
+    else {
+        return Ok(false);
+    };
+    let routes = gateway.storage.routes().list_active().await?;
+    let Some(route) = active_model(&routes, &id) else {
+        return Ok(false);
+    };
+    let model = load_route_metadata(gateway, route).await.complete()?;
+    match UnderstandingRoute::check(&model, kind, &audio.into()) {
+        UnderstandingRoute::Unavailable => Ok(false),
+        UnderstandingRoute::Ready => Ok(true),
+        UnderstandingRoute::NeedsStt(id) => {
+            let Some(route) = active_model(&routes, id) else {
+                return Ok(false);
+            };
+            Ok(model_is_stt_eligible(
+                &load_route_metadata(gateway, route).await.complete()?,
+            ))
+        }
+    }
+}
+
+// 旧的模型目录允许跳过无法读取的 Target；执行准入必须得到完整结果。
+struct LoadedRoute {
+    route: MediaRoute,
+    failure: Option<anyhow::Error>,
+}
+
+impl LoadedRoute {
+    fn complete(self) -> anyhow::Result<MediaRoute> {
+        match self.failure {
+            Some(error) => Err(error),
+            None => Ok(self.route),
+        }
+    }
+}
+
 pub(crate) async fn route_metadata(
     gateway: &crate::Gateway,
     route: &crate::db::models::RouteConfig,
 ) -> MediaRoute {
+    let loaded = load_route_metadata(gateway, route).await;
+    if loaded.failure.is_some() {
+        tracing::warn!("Media Understanding target metadata unavailable");
+    }
+    loaded.route
+}
+
+async fn load_route_metadata(
+    gateway: &crate::Gateway,
+    route: &crate::db::models::RouteConfig,
+) -> LoadedRoute {
+    let mut failure = None;
     let mut targets = Vec::with_capacity(route.targets.len());
     for target in route.targets.iter().filter(|target| target.enabled) {
         if let Some((provider_id, model)) = target.destination.as_provider() {
@@ -261,8 +328,10 @@ pub(crate) async fn route_metadata(
                 .provider_models()
                 .find(provider_id.as_str(), model.as_str())
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or_else(|error| {
+                    failure = Some(error);
+                    None
+                })
                 .map(|record| record.metadata);
             if let Some(modality) = route.purpose
                 && !metadata
@@ -289,14 +358,15 @@ pub(crate) async fn route_metadata(
             });
         }
     }
-    MediaRoute {
+    let route = MediaRoute {
         id: route.id.clone().into(),
         is_enabled: route.is_enabled,
         text_output: route.purpose == Some(crate::db::models::RoutePurpose::Inference),
         audio_transcription: route.purpose
             == Some(crate::db::models::RoutePurpose::AudioTranscription),
         targets,
-    }
+    };
+    LoadedRoute { route, failure }
 }
 
 pub(crate) fn runtime(gateway: &crate::Gateway) -> MediaRuntime {

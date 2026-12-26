@@ -627,6 +627,8 @@ pub struct CredentialDiscoveryField {
 /// 命中正文的返回形态：默认遮蔽，只有明确请求且获准时才返回明文。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialVisibility {
+    /// 不读取命中正文或映射。
+    Metadata,
     Masked,
     Revealed,
 }
@@ -1084,6 +1086,15 @@ pub struct ForestQuery {
     pub min_runs: Option<i64>,
 }
 
+/// 授权发现只需要目标标识，不应加载正文、调试轨迹或受列表的时间窗口限制。
+#[derive(Clone, Copy)]
+pub enum ObservationTarget {
+    Interaction,
+    Rejection,
+    ClientError,
+    UpstreamError,
+}
+
 /// 一个有序正文引用：内容 id 与原始字节数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentRef {
@@ -1111,6 +1122,8 @@ pub const MAX_OBSERVATION_CONTENT_IDS: usize = 256;
 
 /// 内容端点的结果：遮蔽后的正文与供条件请求使用的 ETag（不含引号）。
 pub struct ObservationContentBatch {
+    /// 仅供对象授权，不能把跨项目引用作为本项目的读取凭据。
+    pub owners: std::collections::HashMap<i64, Vec<String>>,
     pub contents: Vec<ObservationContent>,
     pub etag: String,
 }
@@ -1193,6 +1206,12 @@ pub struct InteractionSummary {
     /// Any run in this interaction committed client-visible output, i.e. the client
     /// received at least one visible byte (text, public tool call, or thinking preview).
     pub client_output_delivered: bool,
+    /// 去重后的逻辑工具调用数（聚合 `client_tool_handoff` 与 `platform_tool_started`，不含 delta 或结束事件）。
+    #[serde(default)]
+    pub tool_call_count: u64,
+    /// 去重后的逻辑思考块数（仅统计引用了非空正文的规范思考块 `model_thinking`，不含 `model_thinking_delta`）。
+    #[serde(default)]
+    pub thinking_count: u64,
     pub usage: ConfirmedUsage,
     pub debug_status: String,
     pub observation_gap: bool,
@@ -1290,6 +1309,8 @@ pub struct RunDetail {
     pub trace: Option<TraceManifest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_ops: Vec<crate::flight_recorder::LinkedPlatformOpRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix_diagnostics: Vec<crate::flight_recorder::DecisionCheckpoint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

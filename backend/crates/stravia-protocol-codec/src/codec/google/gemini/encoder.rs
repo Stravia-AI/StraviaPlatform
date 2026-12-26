@@ -20,6 +20,7 @@ pub struct GoogleEncoder;
 impl GoogleEncoder {
     pub(crate) fn encode_request(&self, mut req: AiRequest) -> Result<(Value, HeaderMap)> {
         req.normalize_parameters();
+        let leading = crate::codec::project_inline_text(&mut req.items, false)?;
         let ingress = &mut req.meta.vendor.ingress;
 
         // ── System instruction ────────────────────────────────────────────────
@@ -60,17 +61,18 @@ impl GoogleEncoder {
         let mut contents: Vec<Value> = Vec::new();
         let mut previous_was_assistant = false;
         let mut previous_was_tool = false;
-        for msg in req.items {
-            if matches!(msg.role, Role::System | Role::Developer) {
+        for (index, mut msg) in req.items.into_iter().enumerate() {
+            if index < leading {
                 if raw_system.is_none() {
                     system_parts.push(object([(
                         "text",
                         Value::String(content_into_text(msg.content)),
                     )]));
                 }
-                previous_was_assistant = false;
-                previous_was_tool = false;
                 continue;
+            }
+            if matches!(msg.role, Role::System | Role::Developer) {
+                msg.role = Role::User;
             }
             let is_assistant = msg.role == Role::Assistant;
             let is_tool = msg.role == Role::Tool;
@@ -252,7 +254,8 @@ impl GoogleEncoder {
                         }
                     } else {
                         thinking_config["thinkingLevel"] = match level {
-                            ThinkingLevel::Xhigh | ThinkingLevel::Max => "HIGH".into(),
+                            // generateContent 已有 XHIGH 档；未声明 MAX 时保留原有兜底。
+                            ThinkingLevel::Max => "HIGH".into(),
                             _ => level.as_str().to_ascii_uppercase().into(),
                         };
                     }
@@ -440,7 +443,12 @@ fn encode_content(msg: AiItem, call_names: &HashMap<String, String>) -> Result<V
                     parts.push(object([("text", Value::String(Arc::unwrap_or_clone(t)))]));
                 }
                 for tc in tcs {
-                    let Ok(args @ Value::Object(_)) = serde_json::from_str(&tc.arguments) else {
+                    let args = if tc.format.is_plain_text() {
+                        serde_json::json!({ "input": tc.arguments })
+                    } else if let Ok(args @ Value::Object(_)) = serde_json::from_str(&tc.arguments)
+                    {
+                        args
+                    } else {
                         continue;
                     };
                     parts.push(function_call(tc.id.into_string(), tc.name, args));
@@ -545,7 +553,11 @@ fn encode_content(msg: AiItem, call_names: &HashMap<String, String>) -> Result<V
             if block_call_ids.contains(call.id.as_str()) {
                 continue;
             }
-            let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
+            let args = if call.format.is_plain_text() {
+                serde_json::json!({ "input": call.arguments })
+            } else if let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) {
+                args
+            } else {
                 continue;
             };
             parts.push(function_call(call.id.into_string(), call.name, args));

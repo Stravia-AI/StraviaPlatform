@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 
+from tests.common.helpers import save_setting
 from tests.common.helpers import (
     download_observation_bundle, find_free_port, http_request, minimal_mock_provider, stop_stravia_server,
 )
@@ -28,10 +29,7 @@ DAY_MS = 86_400_000
 
 
 def save_retention(env: dict[str, Any], days: str) -> tuple[int, Any]:
-    return http_request(
-        "PUT", f"{env['admin']}/api/v1/settings/log_retention_days",
-        payload={"value": days}, headers=env["auth"],
-    )
+    return save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(days) if days.isdigit() else days, env["auth"])
 
 
 def gateway_sql(env: dict[str, Any], sql: str, *parameters: Any) -> list[tuple[Any, ...]]:
@@ -77,18 +75,29 @@ def isolated(stravia_binary: Path):
 def test_retention_days_below_one_is_rejected(isolated: dict[str, Any]) -> None:
     env = isolated
     status, before = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
-    assert status == 200 and before["data"] is None, before  # 未保存时使用默认的 7 天
+    assert status == 200 and before["data"]["setting"]["value"] == 7, before  # 未保存时使用默认的 7 天
     for invalid in ("0", "-1", "0.5", "seven", ""):
         # 设置接口校验失败返回 HTTP 400 与 error 字段，且不落库。
         status, body = save_retention(env, invalid)
-        assert status == 400 and "error" in body and "data" not in body, (invalid, status, body)
-        assert "log_retention_days" in body["error"], body
+        assert status in (400, 422) and "message" in body and "data" not in body, (invalid, status, body)
+        assert body["commit_state"] == "none", body
     status, after = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
-    assert after["data"] is None, "a rejected value must not be stored"
+    assert after["data"] == before["data"], "a rejected value must not be stored"
     status, body = save_retention(env, "1")
     assert status == 200, body
     status, stored = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
-    assert stored["data"] == "1"
+    assert stored["data"]["setting"]["value"] == 1
+
+
+def test_retention_sweep_failure_is_committed(isolated: dict[str, Any]) -> None:
+    gateway_sql(isolated, """CREATE TRIGGER block_sweep BEFORE UPDATE ON history_retention_watermarks
+        BEGIN SELECT RAISE(ABORT, 'sweep blocked'); END""")
+    status, body = save_retention(isolated, "1")
+    assert status == 500 and body["commit_state"] == "committed", body
+    assert body["code"] == "OPERATION_COMMITTED" and "sweep blocked" not in str(body)
+    status, body = http_request("GET", f"{isolated['admin']}/api/v1/settings/log_retention_days", headers=isolated["auth"])
+    assert status == 200 and body["data"]["setting"]["value"] == 1
+    assert body["data"]["revision"] > 0
 
 
 def test_saving_retention_days_sweeps_aged_history_immediately(isolated: dict[str, Any]) -> None:

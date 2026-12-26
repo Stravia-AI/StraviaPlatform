@@ -1,3 +1,4 @@
+use crate::storage::VersionedSetting;
 use serde::{Deserialize, Serialize};
 
 use super::GenerationError;
@@ -70,6 +71,7 @@ pub struct MediaGenerationValidationView {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MediaGenerationConfigView {
+    pub revision: u64,
     pub config: MediaGenerationConfig,
     pub validation: MediaGenerationValidationView,
 }
@@ -81,10 +83,14 @@ pub struct EligibleGenerationRoute {
 }
 
 pub async fn load(gateway: &Gateway) -> Result<MediaGenerationConfig, GenerationError> {
-    let Some(raw) = gateway.storage.settings().get(SETTINGS_KEY).await? else {
-        return Ok(MediaGenerationConfig::default());
-    };
-    serde_json::from_str(&raw).map_err(|_| {
+    Ok(decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?.value)
+}
+pub async fn admin_view(gateway: &Gateway) -> Result<MediaGenerationConfigView, GenerationError> {
+    let current = decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?;
+    view(gateway, current.value, current.revision).await
+}
+fn decode(raw: Option<&str>) -> Result<VersionedSetting<MediaGenerationConfig>, GenerationError> {
+    VersionedSetting::read(raw).map_err(|_| {
         GenerationError::new(
             "media_generation_config_invalid",
             "Media generation configuration could not be read",
@@ -102,7 +108,9 @@ async fn validate_image_targets(
             RoutePurpose::Inference
             | RoutePurpose::WebSearch
             | RoutePurpose::AudioSpeech
-            | RoutePurpose::AudioTranscription,
+            | RoutePurpose::AudioTranscription
+            | RoutePurpose::Embedding
+            | RoutePurpose::Rerank,
         ) => {
             return Err(GenerationError::new(
                 "media_generation_route_purpose_mismatch",
@@ -128,6 +136,19 @@ async fn validate_image_targets(
             "The selected Route needs an enabled Target",
         ));
     }
+    // 目录资格按路由隔离：损坏的单行规格不能授予工具资格，也不能拖垮其他路由。
+    // 存储不可用等基础设施错误仍须向上传播。
+    let lookup_error = |error: anyhow::Error| {
+        if error.is::<serde_json::Error>() {
+            tracing::warn!(route = %route.model_id, "Invalid image target metadata");
+            GenerationError::new(
+                "media_generation_target_incompatible",
+                "Invalid image target metadata",
+            )
+        } else {
+            GenerationError::from(error)
+        }
+    };
     let mut matching = false;
     for target in route.targets.iter().filter(|target| target.enabled) {
         let Some((provider_id, model)) = target.destination.as_provider() else {
@@ -137,7 +158,8 @@ async fn validate_image_targets(
             .storage
             .provider_models()
             .find(provider_id.as_str(), model.as_str())
-            .await?
+            .await
+            .map_err(lookup_error)?
             .is_some_and(|model| {
                 model
                     .metadata
@@ -155,8 +177,9 @@ async fn validate_image_targets(
         ));
     }
     if !gateway
-        .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage)
-        .await?
+        .vendor_route_eligible(route, stravia_vendor_sdk::Capability::MediaImage, None)
+        .await
+        .map_err(lookup_error)?
     {
         return Err(GenerationError::new(
             "media_generation_target_incompatible",
@@ -176,7 +199,9 @@ async fn validate_speech_targets(
             RoutePurpose::Inference
             | RoutePurpose::WebSearch
             | RoutePurpose::ImageGeneration
-            | RoutePurpose::AudioTranscription,
+            | RoutePurpose::AudioTranscription
+            | RoutePurpose::Embedding
+            | RoutePurpose::Rerank,
         ) => {
             return Err(GenerationError::new(
                 "media_generation_route_purpose_mismatch",
@@ -286,13 +311,15 @@ pub(crate) async fn validation_for_speech(
     ))
 }
 
-pub async fn view(
+async fn view(
     gateway: &Gateway,
     config: MediaGenerationConfig,
+    revision: u64,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
     let image = validation_for_image(gateway, &config.image).await?;
     let speech = validation_for_speech(gateway, &config.speech).await?;
     Ok(MediaGenerationConfigView {
+        revision,
         config,
         validation: MediaGenerationValidationView { image, speech },
     })
@@ -302,9 +329,41 @@ pub async fn save(
     gateway: &Gateway,
     config: MediaGenerationConfig,
 ) -> Result<MediaGenerationConfigView, GenerationError> {
-    let value = serde_json::to_string(&config).map_err(anyhow::Error::from)?;
-    gateway.storage.settings().set(SETTINGS_KEY, &value).await?;
-    view(gateway, config).await
+    let current = decode(gateway.media_admin_setting(SETTINGS_KEY).await?.as_deref())?;
+    compare_and_save(gateway, config, current.revision).await
+}
+pub async fn compare_and_save(
+    gateway: &Gateway,
+    config: MediaGenerationConfig,
+    revision: u64,
+) -> Result<MediaGenerationConfigView, GenerationError> {
+    let settings = gateway.storage.settings();
+    let expected = gateway.media_admin_setting(SETTINGS_KEY).await?;
+    if decode(expected.as_deref())?.revision != revision {
+        return Err(GenerationError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    let revision = revision.checked_add(1).ok_or_else(|| {
+        GenerationError::new("media_generation_config_invalid", "Invalid revision")
+    })?;
+    let value = serde_json::to_string(&VersionedSetting {
+        revision,
+        value: &config,
+    })
+    .map_err(anyhow::Error::from)?;
+    let result = view(gateway, config, revision).await?;
+    if !settings
+        .compare_and_set(SETTINGS_KEY, expected.as_deref(), &value, None)
+        .await?
+    {
+        return Err(GenerationError::new(
+            "CONFIG_CONFLICT",
+            "Configuration changed. Reload before saving.",
+        ));
+    }
+    Ok(result)
 }
 
 async fn validate_route_targets(
@@ -346,6 +405,40 @@ pub async fn eligible_routes_in_scope(
         }
     }
     Ok(result)
+}
+
+pub(crate) async fn catalog_image_tools(
+    gateway: &Gateway,
+    access: &crate::proxy::security::ModelCatalogAccess,
+    routes: &[RouteConfig],
+    specs: &crate::admin_seam::RouteModelSpecs,
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    let mut tools = std::collections::HashSet::new();
+    if routes
+        .iter()
+        .any(|route| route.purpose == Some(RoutePurpose::ImageGeneration))
+        && gateway
+            .effective_project_config()
+            .resolve_media_generation(&access.project_id)
+            .await?
+            .image
+            .enabled
+    {
+        for route in routes {
+            if route.purpose == Some(RoutePurpose::ImageGeneration)
+                && gateway
+                    .vendor_route_eligible(
+                        route,
+                        stravia_vendor_sdk::Capability::MediaImage,
+                        Some(specs),
+                    )
+                    .await?
+            {
+                tools.insert(route.model_id.to_string());
+            }
+        }
+    }
+    Ok(tools)
 }
 
 /// 按项目媒体生成图片开关及当前 Key 授权范围返回可用于 omp 的生图 Route 清单。

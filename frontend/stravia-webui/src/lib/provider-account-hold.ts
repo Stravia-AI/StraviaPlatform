@@ -1,3 +1,4 @@
+import { verifyProviderSnapshot } from './admin-client'
 import type { QueryClient } from '@tanstack/svelte-query'
 import * as m from '#lib/paraglide/messages.js'
 import type {
@@ -117,7 +118,7 @@ export async function syncAccountHoldResolution(
   queryClient: QueryClient,
   providerId: string,
   result: ProviderAccountHoldResumeResult,
-): Promise<void> {
+): Promise<'refreshed' | 'stale'> {
   const nextHold: ProviderAccountHold | null = result.status === 'still_held' ? (result.account_hold ?? null) : null
 
   if (queryClient.getQueryData<Provider[]>(['providers']) !== undefined) {
@@ -152,10 +153,9 @@ export async function syncAccountHoldResolution(
     )
   }
 
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: ['providers'] }),
-    queryClient.invalidateQueries({ queryKey: ['provider', providerId] }),
-    queryClient.invalidateQueries({ queryKey: ['provider-allowances'] }),
-    queryClient.invalidateQueries({ queryKey: ['provider-allowance', providerId] }),
+  return verifyProviderSnapshot(queryClient, 'providers', providerId, [
+    ['provider', providerId],
+    ['provider-allowances'],
+    ['provider-allowance', providerId],
   ])
 }

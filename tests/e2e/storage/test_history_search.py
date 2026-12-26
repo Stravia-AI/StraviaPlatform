@@ -379,6 +379,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
     0103 的用户消费触发器、归属视图和累计表须在移除密钥所有者之前清理。
     0104 的独立用户 RPM 配置表由升级重新创建。
     0105 的续期摘要、活动时间与部分唯一索引随 cli_grants 一并移除。
+    0107–0108 新增的实例请求窗口表、0109–0110 新增的文本路由空间和工具子交付表与 0111 新增的活动计数部分索引由升级重新创建。
     """
     migrations_dir = Path(__file__).resolve().parents[3] / "backend/crates/stravia-core/migrations"
 
@@ -425,6 +426,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
                 SELECT sequence,ordinal,content_id,tool_id,is_error
                 FROM observation_event_contents WHERE tool_id IS NOT NULL;
             DELETE FROM observation_event_contents WHERE tool_id IS NOT NULL;
+            DROP INDEX observation_events_activity_counts_idx;
             DROP INDEX observation_events_visible_idx;
             DROP INDEX observation_event_contents_tool_idx;
             ALTER TABLE observation_event_contents DROP COLUMN is_error;
@@ -506,6 +508,11 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.execute(
+                "DROP TABLE tool_child_deliveries, worker_text_route_spaces,"
+                " instance_window_counts, instance_window_publications,"
+                " instance_window_requests, instance_window_clock"
+            )
             connection.execute("DROP TABLE stats_usage_batch_sources, stats_usage_batch")
             connection.execute("DROP FUNCTION stats_usage_queue_source() CASCADE")
             connection.execute("DROP FUNCTION stats_usage_close_batch(), stats_usage_flush_batch()")
@@ -699,6 +706,14 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             assert connection.execute("SELECT COUNT(*) FROM reversible_redaction_mappings").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM web_providers").fetchone() == (0,)
             assert connection.execute("SELECT COUNT(*) FROM media_derivatives").fetchone() == (0,)
+            connection.executescript(
+                "DROP TABLE tool_child_deliveries;"
+                " DROP TABLE worker_text_route_spaces;"
+                " DROP TABLE instance_window_counts;"
+                " DROP TABLE instance_window_publications;"
+                " DROP TABLE instance_window_requests;"
+                " DROP TABLE instance_window_clock;"
+            )
             connection.executescript(pre_observation_facts("sqlite"))
             connection.executescript(target_schema)
             connection.executescript(
@@ -968,10 +983,10 @@ def test_history_search_preserves_but_hides_pre_project_history(
         assert detail and f"remember {phrase}" in json.dumps(detail)
         status, body = http_request("GET", f"{server.base}/api/v1/api-keys", headers=env["auth"])
         assert status == 200, body
-        [migrated] = [item for item in body["data"] if item["name"] == f"backfill-{tag}"]
+        [migrated] = [item for item in body["data"]["items"] if item["name"] == f"backfill-{tag}"]
         assert migrated["history_recall_enabled"] is False
         status, body = http_request(
-            "PUT", f"{server.base}/api/v1/api-keys/{migrated['id']}",
+            "PATCH", f"{server.base}/api/v1/api-keys/{migrated['id']}",
             payload={"history_recall_enabled": True}, headers=env["auth"],
         )
         assert status == 200 and body["data"]["history_recall_enabled"] is True, body

@@ -2,6 +2,8 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   ProviderConnectionDraftController,
+  retainProviderInputs,
+  savedProviderOptions,
   visibleProviderConfigFields,
   type ProviderConnectionDraftFields,
   type ProviderConnectionDraftTarget,
@@ -114,25 +116,28 @@ const savedProvider: Provider = { ...existingProvider, name: 'Saved Name', base_
 function createController(
   init: {
     edit?: boolean
+    oauth?: boolean
+    cancel?: () => Promise<void>
+    refresh?: () => Promise<void>
     fields?: Partial<ProviderConnectionDraftFields>
     preview?: (input: ProviderConfigurationPreviewInput) => Promise<ProviderConfigurationPreview>
     write?: (submission: ProviderConnectionSubmission) => Promise<Provider>
-    bind?: (provider: Provider, sessionId: string) => Promise<void>
+    partial?: boolean
   } = {},
 ) {
   const target: ProviderConnectionDraftTarget = init.edit
     ? { kind: 'edit', provider: existingProvider, descriptor, channel }
-    : { kind: 'create', descriptor, channel }
+    : { kind: 'create', descriptor, channel: init.oauth ? channel : { ...channel, auth: null } }
   const savedSignal = Promise.withResolvers<Provider>()
   const calls = {
     previews: [] as ProviderConfigurationPreviewInput[],
     writes: [] as ProviderConnectionSubmission[],
-    binds: [] as { provider: Provider; sessionId: string }[],
     cancels: 0,
     consumes: 0,
     proxyUpdates: [] as string[],
     saved: [] as Provider[],
     savedWhileSubmitting: [] as boolean[],
+    invalidations: 0,
     partials: [] as { provider: Provider; error: unknown }[],
   }
   const controller = new ProviderConnectionDraftController({
@@ -156,19 +161,20 @@ function createController(
     writer: {
       write: (submission) => {
         calls.writes.push(submission)
+        if (init.partial)
+          return Promise.resolve({
+            provider: savedProvider,
+            commit_state: 'partial' as const,
+            provider_id: savedProvider.id,
+            session_id: submission.sessionId!,
+          })
         return init.write ? init.write(submission) : Promise.resolve(savedProvider)
       },
-      bind: init.bind
-        ? (provider, sessionId) => {
-            calls.binds.push({ provider, sessionId })
-            return init.bind!(provider, sessionId)
-          }
-        : undefined,
     },
     oauth: {
       cancel: () => {
         calls.cancels += 1
-        return Promise.resolve()
+        return init.cancel?.() ?? Promise.resolve()
       },
       consume: () => {
         calls.consumes += 1
@@ -183,6 +189,11 @@ function createController(
         calls.savedWhileSubmitting.push(controller.snapshot.submitting)
         calls.saved.push(provider)
         savedSignal.resolve(provider)
+        return init.refresh?.()
+      },
+      onWriteUncertain: () => {
+        calls.invalidations++
+        return Promise.resolve()
       },
       onPartialSave: (provider, error) => {
         calls.partials.push({ provider, error })
@@ -193,6 +204,75 @@ function createController(
 }
 
 describe('provider connection draft', () => {
+  test('discard clears the shared draft and blocks submitting the previous selection', async () => {
+    const { controller, calls } = createController({ fields: { protocol: 'openai' } })
+    const fields = controller.fields
+    controller.resetConnection()
+    expect(fields).toEqual({ name: '', baseUrl: '', protocol: '', proxyMode: 'system', values: {} })
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.previews).toEqual([])
+    expect(calls.writes).toEqual([])
+  })
+
+  test('connection checks and OAuth never treat saved options as credentials', () => {
+    const provider = {
+      ...existingProvider,
+      vendor_options: { region: 'us', mid_conversation_system: 'native', api_key: 'legacy-option' },
+    }
+    const target = { kind: 'edit', provider, descriptor, channel } as const
+    const values = savedProviderOptions(provider, descriptor.config_fields)
+    expect(values).toEqual({ region: 'us' })
+    const { controller } = createController({ edit: true, fields: { values } })
+    expect(controller.unknownOptionKeys(target)).toEqual(['mid_conversation_system', 'api_key'])
+    expect(controller.submittable(controller.fields, target)).toBe(false)
+    const check = () => controller.connectionCheckInput(target).configuration
+    const oauth = () => controller.oauthConfiguration(controller.fields, target)
+    for (const input of [check(), oauth()]) {
+      expect(input?.provider_id).toBe(provider.id)
+      expect(input?.options).toEqual({ region: 'us' })
+      expect(input?.credentials).toEqual({})
+    }
+    controller.fields.values = { region: 'eu', api_key: 'new-input', undeclared: true }
+    controller.configurationChanged(['region', 'api_key'])
+    for (const input of [check(), oauth()]) {
+      expect(input?.options).toEqual({ region: 'eu' })
+      expect(input?.credentials).toEqual({ api_key: 'new-input' })
+    }
+  })
+
+  test('descriptor refresh cannot turn options into credentials or expose former secrets as options', () => {
+    const refreshed = {
+      ...descriptor,
+      config_fields: descriptor.config_fields.map((field) => ({ ...field, secret: !field.secret })),
+    }
+    const target = { kind: 'edit', provider: existingProvider, descriptor: refreshed, channel } as const
+    const { controller } = createController({ edit: true })
+    controller.fields.values = retainProviderInputs(
+      controller.fields.values,
+      descriptor.config_fields,
+      refreshed.config_fields,
+    )
+    expect(controller.fields.values).toEqual({})
+    expect(controller.unknownOptionKeys(target)).toEqual(['region'])
+    expect(controller.submittable(controller.fields, target)).toBe(false)
+    for (const input of [
+      controller.connectionCheckInput(target).configuration,
+      controller.oauthConfiguration(controller.fields, target),
+    ]) {
+      expect(input?.options).toEqual({})
+      expect(input?.credentials).toEqual({})
+    }
+    controller.fields.values.region = 'new-input'
+    expect(controller.connectionCheckInput(target).configuration?.credentials).toEqual({ region: 'new-input' })
+    expect(controller.oauthConfiguration(controller.fields, target).credentials).toEqual({ region: 'new-input' })
+    const remaining = retainProviderInputs(
+      { ...controller.fields.values, api_key: 'edited-option' },
+      refreshed.config_fields,
+      refreshed.config_fields.filter((field) => !field.secret),
+    )
+    expect(remaining).toEqual({ api_key: 'edited-option' })
+  })
+
   test('discards a stale preview response and never writes', async () => {
     const previewRequest = Promise.withResolvers<ProviderConfigurationPreview>()
     const { controller, calls } = createController({ preview: () => previewRequest.promise })
@@ -208,10 +288,29 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
+  test('a late cancellation cannot erase the new OAuth session or its renamed draft', async () => {
+    const cancel = Promise.withResolvers<void>()
+    const { controller, calls } = createController({ oauth: true, cancel: () => cancel.promise })
+    controller.oauthStateChanged('old', true)
+    controller.resetConnection()
+    expect(await controller.submit()).toBe('ignored')
+    controller.oauthStateChanged('new', false)
+    expect(await controller.submit()).toBe('ignored')
+    controller.oauthStateChanged('new', true)
+    controller.fields.name = 'Renamed'
+    controller.nameChanged()
+    cancel.resolve()
+    await cancel.promise
+    expect(await controller.submit()).toBe('saved')
+    expect(calls.writes).toHaveLength(1)
+    expect(calls.writes[0]).toMatchObject({ name: 'Renamed', sessionId: 'new' })
+  })
+
   test('ready records oauth session without auto-submitting until explicit submit', async () => {
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
     const { controller, calls, savedSignal } = createController({
+      oauth: true,
       write: () => {
         writeInvoked.resolve()
         return writeRequest.promise
@@ -240,30 +339,19 @@ describe('provider connection draft', () => {
   })
 
   test('write succeeded but bind failed is partial success and keeps the raw draft', async () => {
-    const bindRequest = Promise.withResolvers<void>()
-    const bindInvoked = Promise.withResolvers<void>()
-    const bindError = new Error('bind exploded')
     const { controller, calls } = createController({
       edit: true,
+      partial: true,
       fields: { baseUrl: ' https://edited.example.com ' },
-      bind: () => {
-        bindInvoked.resolve()
-        return bindRequest.promise
-      },
     })
-
-    const submit = controller.submit()
-    // ready 在提交期间到达：只记录 session，不触发第二次提交。
     controller.oauthStateChanged('oauth-7', true)
-    await bindInvoked.promise
-    expect(calls.binds).toHaveLength(1)
-    expect(calls.binds[0].sessionId).toBe('oauth-7')
-    bindRequest.reject(bindError)
-
-    expect(await submit).toBe('partial')
+    expect(await controller.submit()).toBe('partial')
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.writes).toHaveLength(1)
+    expect(calls.writes[0].sessionId).toBe('oauth-7')
     expect(calls.partials).toHaveLength(1)
     expect(calls.partials[0].provider.id).toBe('provider-1')
-    expect(controller.snapshot.partialSaveError).toBe(bindError)
+    expect(controller.snapshot.partialSaveError).toMatchObject({ commit_state: 'partial', session_id: 'oauth-7' })
     expect(controller.snapshot.submitError).toBeUndefined()
     expect(controller.fields.baseUrl).toBe(' https://edited.example.com ')
     expect(controller.fields.name).toBe('Draft Name')
@@ -272,10 +360,12 @@ describe('provider connection draft', () => {
     expect(controller.snapshot.submitting).toBe(false)
   })
 
-  test('submit lock covers preview through write and releases before onSaved', async () => {
+  test('submit lock covers preview, write and asynchronous refresh', async () => {
+    const refresh = Promise.withResolvers<void>()
     const writeRequest = Promise.withResolvers<Provider>()
     const writeInvoked = Promise.withResolvers<void>()
-    const { controller, calls } = createController({
+    const { controller, calls, savedSignal } = createController({
+      refresh: () => refresh.promise,
       write: () => {
         writeInvoked.resolve()
         return writeRequest.promise
@@ -288,8 +378,12 @@ describe('provider connection draft', () => {
     expect(await controller.submit()).toBe('ignored')
     writeRequest.resolve(savedProvider)
 
+    await savedSignal.promise
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.writes).toHaveLength(1)
+    refresh.resolve()
     expect(await submit).toBe('saved')
-    expect(calls.savedWhileSubmitting).toEqual([false])
+    expect(calls.savedWhileSubmitting).toEqual([true])
     expect(controller.snapshot.submitting).toBe(false)
   })
 
@@ -303,16 +397,30 @@ describe('provider connection draft', () => {
   })
 
   test('edit save with a pending session skips bind and keeps the session alive', async () => {
-    const { controller, calls } = createController({ edit: true, bind: () => Promise.resolve() })
+    const { controller, calls } = createController({ edit: true })
 
     controller.oauthStateChanged('oauth-3', false)
     expect(await controller.submit()).toBe('saved')
 
-    expect(calls.binds).toHaveLength(0)
+    expect(calls.writes[0].sessionId).toBeUndefined()
     expect(calls.consumes).toBe(0)
     expect(controller.snapshot.oauthSessionId).toBe('oauth-3')
     expect(controller.fields.baseUrl).toBe('https://normalized.example.com')
     expect(controller.fields.name).toBe('Saved Name')
+  })
+
+  test('verified partial save advances the baseline without dropping the unbound OAuth session', async () => {
+    const { controller, calls } = createController({ edit: true, partial: true })
+    controller.oauthStateChanged('unbound', true)
+    expect(await controller.submit()).toBe('partial')
+    controller.applyVerifiedProvider(savedProvider)
+    expect(controller.snapshot.locked).toBe(false)
+    expect(controller.fields.name).toBe(savedProvider.name)
+    expect(controller.snapshot.oauthSessionId).toBe('unbound')
+    expect(controller.snapshot.oauthReady).toBe(true)
+    expect(calls.cancels).toBe(0)
+    expect(calls.consumes).toBe(0)
+    expect(calls.writes).toHaveLength(1)
   })
 
   test('dispose ignores late oauth readiness and refuses further submit', async () => {
@@ -336,7 +444,7 @@ describe('provider connection draft', () => {
     })
 
     const submit = controller.submit()
-    // ready 在提交期间到达：记录最新 session 供 write/bind 使用。
+    // ready 在提交期间到达：记录最新 session 供 write 使用。
     controller.oauthStateChanged('oauth-1', true)
     await writeInvoked.promise
     writeRequest.reject(new Error('write exploded'))
@@ -347,6 +455,30 @@ describe('provider connection draft', () => {
     controller.oauthStateChanged('oauth-1', true)
     expect(calls.writes).toHaveLength(1)
     expect(controller.snapshot.submitting).toBe(false)
+  })
+
+  for (const state of ['committed', 'unknown']) {
+    test(`${state} writes cannot be submitted again even after editing`, async () => {
+      const { controller, calls } = createController({
+        edit: true,
+        write: () => Promise.reject(Object.assign(new Error('write outcome'), { status: 500, commit_state: state })),
+      })
+      expect(await controller.submit()).toBe('failed')
+      expect(calls.invalidations).toBe(1)
+      controller.resetConnection()
+      expect(controller.snapshot.locked).toBe(true)
+      expect(controller.fields.name).toBe('Draft Name')
+      controller.nameChanged()
+      expect(await controller.submit()).toBe('ignored')
+      expect(calls.writes).toHaveLength(1)
+    })
+  }
+
+  test('a failed refresh never replays a committed write', async () => {
+    const { controller, calls } = createController({ refresh: () => Promise.reject(new Error('read failed')) })
+    expect(await controller.submit()).toBe('failed')
+    expect(await controller.submit()).toBe('ignored')
+    expect(calls.writes).toHaveLength(1)
   })
 
   test('dispose during an in-flight write aborts without firing onSaved', async () => {

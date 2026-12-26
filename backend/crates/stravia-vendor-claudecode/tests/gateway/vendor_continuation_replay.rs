@@ -144,11 +144,27 @@ impl Harness {
             axum::serve(listener, router).await.expect("serve upstream");
         });
 
+        let provider = Self::connect(&gateway, base_url, "Claude replay fixture").await?;
+        let token = Self::create_route(&gateway, &provider).await?;
+        Ok(Self {
+            gateway,
+            upstream,
+            token,
+            _directory: directory,
+            _server: server,
+        })
+    }
+
+    async fn connect(
+        gateway: &Gateway,
+        base_url: String,
+        name: &str,
+    ) -> anyhow::Result<stravia_core::db::models::Provider> {
         let provider = gateway
             .storage
             .providers()
             .create(CreateProviderRecord {
-                name: "Claude replay fixture".into(),
+                name: name.into(),
                 vendor: Some("claude-code".into()),
                 protocol: "anthropic-messages".into(),
                 base_url,
@@ -183,6 +199,13 @@ impl Harness {
                 },
             )
             .await?;
+        Ok(provider)
+    }
+
+    async fn register_model(
+        gateway: &Gateway,
+        provider: &stravia_core::db::models::Provider,
+    ) -> anyhow::Result<()> {
         gateway
             .admin()
             .create_manual_provider_model(
@@ -198,7 +221,14 @@ impl Harness {
                 },
             )
             .await?;
-        // 重试预算为 0：任何一次被记录的上游失败都会立即让 Target 进入冷却。
+        Ok(())
+    }
+
+    async fn create_route(
+        gateway: &Gateway,
+        provider: &stravia_core::db::models::Provider,
+    ) -> anyhow::Result<String> {
+        Self::register_model(gateway, provider).await?;
         let route = gateway
             .admin()
             .create_model(CreateRoute {
@@ -224,15 +254,8 @@ impl Harness {
                 billing: None,
             })
             .await?;
-        let project_id = replay_project(&gateway, &route.id).await?;
-        let token = replay_token(&gateway, &project_id, "Claude replay key").await?;
-        Ok(Self {
-            gateway,
-            upstream,
-            token,
-            _directory: directory,
-            _server: server,
-        })
+        let project_id = replay_project(gateway, &route.id).await?;
+        replay_token(gateway, &project_id, "Claude replay key").await
     }
 
     fn script(&self, replies: impl IntoIterator<Item = (u16, Value)>) {
@@ -296,6 +319,65 @@ impl Harness {
 
 fn completed(count: usize) -> Vec<(String, Option<String>)> {
     vec![("completed".to_owned(), None); count]
+}
+
+#[tokio::test]
+async fn connected_copy_sends_a_distinct_stable_device_id() -> anyhow::Result<()> {
+    let harness = Harness::start().await?;
+    let admin = harness.gateway.admin();
+    let original = admin
+        .list_providers()
+        .await?
+        .into_iter()
+        .find(|p| p.name == "Claude replay fixture")
+        .unwrap();
+    harness.script([
+        message("msg_1"),
+        message("msg_2"),
+        message("msg_3"),
+        message("msg_4"),
+    ]);
+    assert_eq!(harness.turn(0).await.0, StatusCode::OK);
+    assert_eq!(harness.turn(1).await.0, StatusCode::OK);
+    let copy = Harness::connect(&harness.gateway, original.base_url, "Renamed copy").await?;
+    Harness::register_model(&harness.gateway, &copy).await?;
+    admin
+        .bind_route(stravia_admin::BindRouteInput::Provider {
+            route_id: Some(ROUTE.into()),
+            purpose: None,
+            provider_id: copy.id.clone(),
+            model: MODEL.into(),
+            priority: None,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+        })
+        .await?;
+    admin
+        .update_provider(
+            &original.id,
+            stravia_core::db::models::UpdateProvider {
+                is_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(harness.turn(0).await.0, StatusCode::OK);
+    assert_eq!(harness.turn(1).await.0, StatusCode::OK);
+    let bodies = harness.upstream.bodies.lock();
+    let devices = bodies
+        .iter()
+        .map(|body| {
+            let identity: Value =
+                serde_json::from_str(body["metadata"]["user_id"].as_str().unwrap()).unwrap();
+            identity["device_id"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(devices.len(), 4);
+    assert_ne!(devices[0], devices[2]);
+    assert_eq!(devices[0], devices[1]);
+    assert_eq!(devices[2], devices[3]);
+    Ok(())
 }
 
 /// 创建、增量续接后线程失效，宿主在同一 attempt 完整重放含图工具结果。

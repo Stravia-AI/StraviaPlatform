@@ -1,3 +1,4 @@
+import { emptyStats } from './stats-fixtures'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 
 import { prepareApp } from './prepare-app'
@@ -22,6 +23,7 @@ const buckets = [
 ]
 
 const overview = {
+  ...emptyStats.overview,
   total_requests: 100,
   terminal_request_count: 40,
   failed_request_count: 4,
@@ -43,6 +45,7 @@ const overview = {
 
 const providerRows = [
   {
+    ...emptyStats.provider,
     provider_id: 'provider-1',
     provider: 'Service 01',
     deleted: false,
@@ -67,6 +70,7 @@ type Counts = {
 
 function seriesRow(start: number, counts: Counts) {
   return {
+    ...emptyStats.series,
     bucket_ms: HOUR,
     bucket_start: start,
     request_count: counts.terminal,
@@ -485,7 +489,7 @@ test.describe('statistics request success chart', () => {
     })
     await page.goto('/stats')
     const region = page.getByRole('region', { name: 'Request success', exact: true })
-    await expect(region.getByRole('alert')).toContainText('Availability unavailable')
+    await expect(region.getByRole('alert')).toContainText('Request failed')
     await expect(region.getByRole('button', { name: 'Retry', exact: true })).toBeVisible()
     // 其余数据仍然可用：指标条与供应商表保留，页面级提示说明哪部分没有刷新。
     await expect(page.locator('.route-metric-strip__item').filter({ hasText: 'Total Requests' })).toContainText('100')

@@ -24,57 +24,108 @@ use crate::proxy::security::{ClientCredential, Security};
 
 pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Response {
     let credential = ClientCredential::from_inference_headers(&headers);
-    let visible_models = match Security::new(gw.storage.auth())
-        .visible_models(&credential)
+    let access = match Security::new(gw.storage.auth())
+        .model_catalog_access(&credential)
         .await
     {
         Ok(visible) => visible,
         Err(error) => return error.render(None),
     };
 
-    let cache = gw.model_cache.read().await;
-    let mut models = cache
+    // 缓存保存路由配置，不包含模型规格。只投影当前 Key 可见的路由，查询前释放读锁。
+    let mut routes = gw
+        .model_cache
+        .read()
+        .await
         .models
         .iter()
-        .filter(|model| visible_models.allows(model.id.as_str()))
+        .filter(|model| access.allows(model.id.as_str()))
         .filter(|model| !matches!(model.purpose, Some(RoutePurpose::WebSearch)))
         .filter(|model| !model.model_id.trim().is_empty())
-        .map(|model| {
-            (
-                model.model_id.trim().to_string(),
-                model.effective_display_name().to_string(),
-                model.supported_thinking_levels.clone(),
-                model.purpose,
-            )
-        })
+        .cloned()
         .collect::<Vec<_>>();
-    models.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+    let specs = match gw
+        .admin_runtime()
+        .project_public_catalog(&gw, &mut routes)
+        .await
+    {
+        Ok(specs) => specs,
+        Err(error) => return GatewayError::internal(error).render(None),
+    };
+    // 直连发现不依赖工具开关；资格验证只使用本次可见路由和同一批规格。
+    let image_tools =
+        match crate::media_generation::config::catalog_image_tools(&gw, &access, &routes, &specs)
+            .await
+        {
+            Ok(images) => images,
+            Err(error) => return GatewayError::internal(error).render(None),
+        };
+    routes.sort_by(|left, right| {
+        left.effective_display_name()
+            .cmp(right.effective_display_name())
+            .then_with(|| left.model_id.trim().cmp(right.model_id.trim()))
+    });
 
-    let data = models
+    let data = routes
         .into_iter()
-        .map(|(model_id, display_name, thinking_levels, purpose)| {
-            let mut value = serde_json::json!({
-                "id": model_id,
-                "display_name": display_name,
+        .map(|model| {
+            serde_json::json!({
+                "id": model.model_id.trim(),
+                "display_name": model.effective_display_name(),
                 "object": "model",
                 "created": 0,
-                "owned_by": "Stravia"
-            });
-            if let Some(purpose) = purpose {
-                value["stravia:purpose"] = serde_json::json!(purpose.as_str());
-            }
-            if !thinking_levels.is_empty() {
-                value["stravia:thinking_levels"] = serde_json::json!(thinking_levels);
-            }
-            value
+                "owned_by": "Stravia",
+                "stravia": catalog_metadata(&ConnectClientModel::from(&model), access.media_understanding(), image_tools.contains(model.model_id.trim()))
+            })
         })
         .collect::<Vec<_>>();
 
-    Json(serde_json::json!({
-        "object": "list",
-        "data": data
-    }))
-    .into_response()
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(serde_json::json!({"object": "list", "data": data})),
+    )
+        .into_response()
+}
+
+fn catalog_metadata(
+    model: &ConnectClientModel,
+    transparent_images: bool,
+    image_tool: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+    let mut meta = json!({});
+    if let Some(purpose) = model.purpose {
+        meta["purpose"] = json!(purpose.as_str());
+    }
+    if let Some(context) = model.context_window.filter(|v| *v > 0) {
+        meta["context_window"] = context.into();
+    }
+    if let Some(limit) = model.effective_max_output_tokens() {
+        meta["max_output_tokens"] = limit.into();
+    }
+    if model.purpose == Some(RoutePurpose::Inference) {
+        meta["input_modalities"] = json!(crate::connect_client_apply::input_modalities(
+            model,
+            transparent_images
+        ));
+        let levels = &model.supported_thinking_levels;
+        if !levels.is_empty() {
+            meta["thinking"] = json!({"levels": levels});
+            if let Some(default) = model
+                .default_thinking_level
+                .as_ref()
+                .filter(|level| level.as_str() != "off" && levels.contains(level))
+            {
+                meta["thinking"]["default_level"] = json!(default);
+            }
+        }
+        if model.supports_remote_compaction {
+            meta["capabilities"] = json!({"remote_compaction": true});
+        }
+    } else if model.purpose == Some(RoutePurpose::ImageGeneration) && image_tool {
+        meta["capabilities"] = json!({"image_generation_tool": true});
+    }
+    meta
 }
 
 async fn load_catalog_models(
@@ -178,6 +229,42 @@ mod tests {
     };
     use crate::provider_models::CreateManualProviderModel;
 
+    #[test]
+    fn catalog_metadata_keeps_exact_thinking_levels_and_only_known_capabilities() {
+        let mut model = ConnectClientModel {
+            model_id: "chat".into(),
+            display_name: "Chat".into(),
+            purpose: Some(RoutePurpose::Inference),
+            supported_thinking_levels: vec!["off".into(), "high".into(), "max".into()],
+            default_thinking_level: Some("high".into()),
+            supports_image_input: false,
+            supports_remote_compaction: true,
+            context_window: None,
+            max_output_tokens: Some(0),
+        };
+        assert_eq!(
+            catalog_metadata(&model, false, true),
+            serde_json::json!({
+                "purpose":"inference", "input_modalities":["text"],
+                "thinking":{"levels":["off","high","max"],"default_level":"high"},
+                "capabilities":{"remote_compaction":true}
+            })
+        );
+        model.supported_thinking_levels.remove(0);
+        model.default_thinking_level = Some("off".into());
+        assert_eq!(
+            catalog_metadata(&model, false, false)["thinking"],
+            serde_json::json!({"levels":["high","max"]})
+        );
+        model.purpose = Some(RoutePurpose::ImageGeneration);
+        assert_eq!(
+            catalog_metadata(&model, true, true),
+            serde_json::json!({
+                "purpose":"image_generation", "capabilities":{"image_generation_tool":true}
+            })
+        );
+    }
+
     async fn listed_model_ids(response: Response) -> Vec<String> {
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
@@ -192,10 +279,16 @@ mod tests {
     }
 
     async fn listed_models(response: Response) -> Vec<serde_json::Value> {
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CACHE_CONTROL],
+            "private, no-store"
+        );
         let body = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("models response body");
         let value: serde_json::Value = serde_json::from_slice(&body).expect("models response JSON");
+        assert_eq!(value["object"], "list");
         value["data"].as_array().expect("models data").clone()
     }
 
@@ -421,7 +514,16 @@ mod tests {
             .expect("close every Thinking Level");
         let listed =
             listed_models(models_list(State(gateway.clone()), valid_headers.clone()).await).await;
-        assert!(listed[0].get("stravia:thinking_levels").is_none());
+        assert_eq!(listed[0]["stravia"]["purpose"], "inference");
+        assert!(listed[0]["stravia"].get("max_output_tokens").is_none());
+        assert!(listed[0]["stravia"].get("thinking").is_none());
+        assert!(
+            !listed[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|key| key.starts_with("stravia:"))
+        );
 
         gateway
             .admin()
@@ -484,6 +586,7 @@ mod tests {
                 created_at: "2000-01-01T00:00:00Z".into(),
                 supported_thinking_levels: Vec::new(),
                 context_window: None,
+                max_output_tokens: None,
                 supports_image_input: false,
                 supports_remote_compaction: false,
                 targets: Vec::new(),
@@ -694,6 +797,31 @@ mod tests {
             axum::http::StatusCode::UNAUTHORIZED
         );
 
+        let listed =
+            listed_models(models_list(State(gateway.clone()), headers_for(&plain_key.token)).await)
+                .await;
+        let vision = &listed[0]["stravia"];
+        assert_eq!(vision["max_output_tokens"], 8_000);
+        assert_eq!(vision["context_window"], 200_000);
+        assert_eq!(
+            vision["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+        let image = &listed[1]["stravia"];
+        assert_eq!(image["purpose"], "image_generation");
+        assert!(image.get("input_modalities").is_none());
+        assert!(image.get("capabilities").is_none());
+        assert_eq!(
+            listed[2]["stravia"]["input_modalities"],
+            serde_json::json!(["text"])
+        );
+        let bridged =
+            listed_models(models_list(State(gateway.clone()), headers_for(&media_key.token)).await)
+                .await;
+        assert_eq!(
+            bridged[2]["stravia"]["input_modalities"],
+            vision["input_modalities"]
+        );
         let models = catalog_models(
             codex_models_list(State(gateway.clone()), headers_for(&plain_key.token)).await,
         )
@@ -760,10 +888,10 @@ mod tests {
         );
         assert_eq!(agy_models[0]["displayName"], "Vision");
         assert_eq!(agy_models[0]["maxTokens"], 200_000);
-        assert!(agy_models[0].get("maxOutputTokens").is_none());
+        assert_eq!(agy_models[0]["maxOutputTokens"], 8_000);
         assert_eq!(agy_models[0]["supportsImages"], true);
         assert_eq!(agy_models[1]["maxTokens"], 64_000);
-        assert_eq!(agy_models[1]["maxOutputTokens"], 8_192);
+        assert_eq!(agy_models[1]["maxOutputTokens"], 8_000);
         assert_eq!(agy_models[1]["supportsImages"], false);
 
         let agy_media_body = to_bytes(
@@ -792,12 +920,45 @@ mod tests {
             ["vision-route", "text-route"]
         );
         assert_eq!(models[0]["contextWindow"], 200_000);
+        assert_eq!(models[0]["maxTokens"], 8_000);
+        assert_eq!(models[0]["maxOutputTokens"], 8_000);
         assert_eq!(models[0]["imageCountBudget"], 20);
         assert!(models[1].get("imageCountBudget").is_none());
         assert_eq!(
             catalog_models(catalog(&media_key.token).await).await[1]["imageCountBudget"],
             20
         );
+        // 启用目标通过别名命中。同一 Provider 的停用模型故意留下不可解码的规格，
+        // 无条件解码整家清单会导致列表失败。
+        let mut writer = gateway.sqlite_pool().unwrap().begin_write().await.unwrap();
+        sqlx::query("INSERT INTO provider_models (provider_id, model_id, source_kind, presence, metadata_json) VALUES (?, 'disabled', 'manual', 'present', ?), (?, 'larger', 'manual', 'present', ?)")
+            .bind(&provider.id).bind(serde_json::json!({"id":1}).to_string()).bind(&provider.id)
+            .bind(serde_json::json!({"id":"larger","limit":{"output":32000}}).to_string())
+            .execute(&mut *writer).await.unwrap();
+        writer.commit().await.unwrap();
+        {
+            let mut cache = gateway.model_cache.write().await;
+            let route = cache
+                .models
+                .iter_mut()
+                .find(|r| r.model_id.as_str() == "vision-route")
+                .unwrap();
+            for (model, enabled) in [("disabled", false), ("LARGER", true)] {
+                let mut target = route.targets[0].clone();
+                target.destination = crate::db::identity::TargetDestination::new(
+                    provider.id.clone().into(),
+                    model.into(),
+                );
+                target.enabled = enabled;
+                route.targets.push(target);
+            }
+        }
+        let listed =
+            listed_models(models_list(State(gateway.clone()), headers_for(&plain_key.token)).await)
+                .await;
+        assert!(listed.iter().any(
+            |row| row["id"] == "vision-route" && row["stravia"]["max_output_tokens"] == 32_000
+        ));
         gateway
             .admin()
             .update_project(
@@ -1104,7 +1265,7 @@ mod tests {
             v1_ids,
             vec!["chat-route", "img-route", "stt-route", "tts-route"]
         );
-        assert_eq!(v1_models[1]["stravia:purpose"], "image_generation");
+        assert_eq!(v1_models[1]["stravia"]["purpose"], "image_generation");
 
         let codex_models = catalog_models(codex_models_list(State(gateway), headers).await).await;
         let codex_slugs: Vec<&str> = codex_models
@@ -1112,5 +1273,154 @@ mod tests {
             .map(|m| m["slug"].as_str().expect("slug"))
             .collect();
         assert_eq!(codex_slugs, vec!["chat-route"]);
+    }
+
+    #[tokio::test]
+    async fn v1_models_clamps_max_output_tokens_to_context_window_for_mixed_and_single_targets() {
+        let model = ConnectClientModel {
+            model_id: "direct".into(),
+            display_name: "Direct".into(),
+            purpose: Some(RoutePurpose::Inference),
+            supported_thinking_levels: Vec::new(),
+            default_thinking_level: None,
+            supports_image_input: false,
+            supports_remote_compaction: false,
+            context_window: Some(272_000),
+            max_output_tokens: Some(393_216),
+        };
+        assert_eq!(
+            catalog_metadata(&model, false, false)["max_output_tokens"],
+            272_000
+        );
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let gateway = Gateway::new(crate::config::GatewayConfig {
+            data_dir: data_dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .await
+        .expect("gateway init");
+        let provider = gateway
+            .admin()
+            .create_provider(CreateProvider {
+                name: Some("Clamp Provider".into()),
+                source: ProviderSourceInput::Custom {
+                    vendor: "custom".into(),
+                    channel: "default".into(),
+                    protocol: Some("open-responses".into()),
+                    base_url: "https://clamp.example/v1".into(),
+                    models_source: None,
+                    static_models: None,
+                },
+                credential: ProviderCredentialInput::None,
+                vendor_options: Default::default(),
+                proxy_mode: "none".into(),
+            })
+            .await
+            .expect("provider");
+
+        // 直接写入 provider_models 以模拟上游同步导入（包含单目标 output > context 脏数据）
+        let mut writer = gateway.sqlite_pool().unwrap().begin_write().await.unwrap();
+        for (model_id, context, output) in [
+            ("deepseek-v4.1-flash", 1_000_000_i64, 393_216_i64),
+            ("gpt-6.3-astra", 272_000_i64, 128_000_i64),
+            ("kimi-k2.7-code", 262_000_i64, 262_144_i64),
+        ] {
+            let meta = serde_json::json!({
+                "id": model_id,
+                "name": model_id,
+                "limit": { "context": context, "output": output },
+                "modalities": { "input": ["text"], "output": ["text"] }
+            })
+            .to_string();
+            sqlx::query(
+                "INSERT INTO provider_models (provider_id, model_id, source_kind, presence, metadata_json, source_metadata_json) VALUES (?, ?, 'discovered', 'present', ?, ?)",
+            )
+            .bind(&provider.id)
+            .bind(model_id)
+            .bind(&meta)
+            .bind(&meta)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        }
+        writer.commit().await.unwrap();
+
+        let make_target = |model: &str| CreateTarget {
+            provider_id: provider.id.clone(),
+            worker_id: None,
+            worker_engine_id: None,
+            model: model.into(),
+            priority: Some(1),
+            enabled: true,
+            first_token_timeout_ms: None,
+            target_retry_budget: None,
+            target_cooldown_ms: None,
+            max_queue_wait_ms: None,
+            config_mode: None,
+            thinking_level_map: Vec::new(),
+        };
+        gateway
+            .admin()
+            .create_model(CreateRoute {
+                purpose: RoutePurpose::Inference,
+                model_id: "lead".into(),
+                display_name: Some("Lead".into()),
+                balance: Some("traffic_equalization".into()),
+                targets: vec![
+                    make_target("deepseek-v4.1-flash"),
+                    make_target("gpt-6.3-astra"),
+                ],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .expect("lead route");
+        gateway
+            .admin()
+            .create_model(CreateRoute {
+                purpose: RoutePurpose::Inference,
+                model_id: "kimi-single".into(),
+                display_name: Some("Kimi".into()),
+                balance: Some("traffic_equalization".into()),
+                targets: vec![make_target("kimi-k2.7-code")],
+                default_thinking_level: None,
+                billing: None,
+            })
+            .await
+            .expect("single route");
+
+        let api_key = gateway
+            .admin()
+            .create_api_key(crate::db::models::CreateApiKey {
+                project_id: None,
+                key: None,
+                name: "Clamp test key".into(),
+                rpm_limit: None,
+                expires_at: None,
+                history_recall_enabled: false,
+                transparent_injection_enabled: false,
+                spend_reset_policy: None,
+                spend_limit: None,
+            })
+            .await
+            .expect("api key");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", api_key.token)).expect("auth header"),
+        );
+
+        let listed = listed_models(models_list(State(gateway), headers).await).await;
+        let lead = listed.iter().find(|row| row["id"] == "lead").expect("lead");
+        assert_eq!(lead["stravia"]["context_window"], 272_000);
+        assert_eq!(lead["stravia"]["max_output_tokens"], 272_000);
+
+        let kimi = listed
+            .iter()
+            .find(|row| row["id"] == "kimi-single")
+            .expect("kimi-single");
+        assert_eq!(kimi["stravia"]["context_window"], 262_000);
+        assert_eq!(kimi["stravia"]["max_output_tokens"], 262_000);
     }
 }

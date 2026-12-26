@@ -3,6 +3,7 @@ dist/
 dist-desktop-e2e/
 node_modules/
 src/lib/paraglide/
+src/lib/generated/admin/
 test-results/
 project.inlang/.lix/
 project.inlang/.meta.json

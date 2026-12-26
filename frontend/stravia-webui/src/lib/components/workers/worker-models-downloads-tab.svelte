@@ -1,5 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
+import { useQueryClient } from '@tanstack/svelte-query'
+import { onDestroy } from 'svelte'
 import PauseIcon from '@lucide/svelte/icons/pause'
 import PlayIcon from '@lucide/svelte/icons/play'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
@@ -8,12 +10,14 @@ import Settings2Icon from '@lucide/svelte/icons/settings-2'
 import XIcon from '@lucide/svelte/icons/x'
 import { toast } from 'svelte-sonner'
 
-import { admin } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
+import { TEXT_ENGINE, textErrorHint, workerBindingBlocker } from '#lib/worker-text.js'
 import type { WorkerDetailView, WorkerModelInventoryItem } from '#lib/types/worker.js'
 import {
   downloadProgressPercent,
+  isActiveDownloadStatus,
   downloadStageLabel,
   downloadStatusPresentation,
   type LiveDownloadJob,
@@ -37,7 +41,6 @@ interface Props {
   isError: boolean
   error: unknown
   onRefetch: () => void | Promise<unknown>
-  onJobUpdated: (job: LiveDownloadJob) => void
   onOpenDownloadSettings: () => void
   onOpenBindRoute: (model: WorkerModelInventoryItem) => void
   onGoToDiscover: () => void
@@ -52,7 +55,6 @@ let {
   isError,
   error,
   onRefetch,
-  onJobUpdated,
   onOpenDownloadSettings,
   onOpenBindRoute,
   onGoToDiscover,
@@ -100,50 +102,67 @@ function findInstalledForJob(job: LiveDownloadJob): WorkerModelInventoryItem | n
   )
 }
 
-async function runJobControl(job: LiveDownloadJob, action: 'pause' | 'resume' | 'retry'): Promise<void> {
-  if (busyJobAction) return
-  busyJobAction = `${job.id}:${action}`
-  try {
-    const updated =
-      action === 'pause'
-        ? await admin.workers.downloads.pause(worker.id, job.id)
-        : action === 'resume'
-          ? await admin.workers.downloads.resume(worker.id, job.id)
-          : await admin.workers.downloads.retry(worker.id, job.id)
-    onJobUpdated(updated)
-    toast.success(
-      action === 'pause'
-        ? m.workers_downloads_paused_toast({ model: job.worker_model_id })
-        : action === 'resume'
-          ? m.workers_downloads_resumed_toast({ model: job.worker_model_id })
-          : m.workers_downloads_retried_toast({ model: job.worker_model_id }),
-    )
-  } catch (err) {
-    toast.error(localizeBackendErrorMessage(err))
-  } finally {
-    busyJobAction = null
+const client = useQueryClient()
+const locked = workerWriteGuard(client, 'worker-downloads')
+const verifying = $derived(locked(worker.id))
+let activeJob: string | null = null
+let disposed = false
+onDestroy(() => {
+  disposed = true
+})
+function closeCancel() {
+  cancelTarget = null
+  cancelDialogOpen = false
+}
+export function downloadFinished(jobId: string) {
+  if (cancelTarget?.id === jobId) closeCancel()
+  if (activeJob === jobId) activeJob = null
+}
+
+// 其他任务的终帧也会触发整页回读；本任务可能在自己的终帧到达前就已结束。
+$effect(() => {
+  const target = cancelTarget
+  if (!target) return
+  const latest = jobs.find((job) => job.id === target.id && job.worker_id === target.worker_id)
+  if (latest && !isActiveDownloadStatus(latest.status) && latest.status !== target.status) {
+    downloadFinished(target.id)
   }
-}
+})
 
-function askCancel(job: LiveDownloadJob): void {
-  cancelTarget = job
-  cancelDialogOpen = true
-}
-
-async function confirmCancel(): Promise<void> {
-  if (!cancelTarget || cancelling) return
-  cancelling = true
+async function runJobControl(job: LiveDownloadJob, action: 'pause' | 'resume' | 'retry' | 'cancel') {
+  if (busyJobAction || verifying) return
+  const id = job.id
+  if (action !== 'cancel') closeCancel()
+  activeJob = id
+  busyJobAction = `${id}:${action}`
+  cancelling = action === 'cancel'
   try {
-    const updated = await admin.workers.downloads.cancel(worker.id, cancelTarget.id)
-    onJobUpdated(updated)
-    toast.success(m.workers_downloads_cancelled_toast({ model: cancelTarget.worker_model_id }))
-    cancelDialogOpen = false
-    cancelTarget = null
-  } catch (err) {
-    toast.error(localizeBackendErrorMessage(err))
+    await runWorkerWrite(client, 'worker-downloads', worker.id, async () => {
+      await admin.workers.downloads[action](worker.id, id)
+      if (disposed || activeJob !== id) return
+      closeCancel()
+      const message = {
+        pause: m.workers_downloads_paused_toast,
+        resume: m.workers_downloads_resumed_toast,
+        retry: m.workers_downloads_retried_toast,
+        cancel: m.workers_downloads_cancelled_toast,
+      }[action]
+      toast.success(message({ model: job.worker_model_id }))
+    })
+  } catch (error) {
+    if (disposed || activeJob !== id) return
+    if (workerNeedsVerification(error)) closeCancel()
+    toast.error(localizeBackendErrorMessage(error))
   } finally {
+    activeJob = null
+    busyJobAction = null
     cancelling = false
   }
+}
+function askCancel(job: LiveDownloadJob) {
+  if (verifying || busyJobAction) return
+  cancelTarget = job
+  cancelDialogOpen = true
 }
 </script>
 
@@ -239,7 +258,7 @@ async function confirmCancel(): Promise<void> {
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={!isOnline || busyJobAction !== null}
+                  disabled={verifying || !isOnline || busyJobAction !== null}
                   onclick={() => void runJobControl(job, 'pause')}>
                   {#if busyJobAction === `${job.id}:pause`}
                     <Spinner data-icon="inline-start" />
@@ -262,7 +281,7 @@ async function confirmCancel(): Promise<void> {
                   type="button"
                   variant="default"
                   size="xs"
-                  disabled={!isOnline || busyJobAction !== null}
+                  disabled={verifying || !isOnline || busyJobAction !== null}
                   onclick={() => void runJobControl(job, 'resume')}>
                   {#if busyJobAction === `${job.id}:resume`}
                     <Spinner data-icon="inline-start" />
@@ -285,7 +304,7 @@ async function confirmCancel(): Promise<void> {
                   type="button"
                   variant="outline"
                   size="xs"
-                  disabled={!isOnline || busyJobAction !== null}
+                  disabled={verifying || !isOnline || busyJobAction !== null}
                   onclick={() => void runJobControl(job, 'retry')}>
                   {#if busyJobAction === `${job.id}:retry`}
                     <Spinner data-icon="inline-start" />
@@ -304,7 +323,12 @@ async function confirmCancel(): Promise<void> {
                   <XIcon data-icon="inline-start" />{m.workers_downloads_action_cancel()}
                 </Button>
               {:else if job.status === 'completed' && installedMatch}
-                <Button type="button" variant="outline" size="xs" onclick={() => onOpenBindRoute(installedMatch)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  disabled={!!workerBindingBlocker(worker, installedMatch)}
+                  onclick={() => onOpenBindRoute(installedMatch)}>
                   {m.workers_models_action_bind()}
                 </Button>
               {/if}
@@ -317,6 +341,13 @@ async function confirmCancel(): Promise<void> {
 
           {#if job.status === 'failed' && job.error_message}
             <div class="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs">
+              {#if job.engine_id === TEXT_ENGINE}
+                <p>
+                  {job.error_code === 'invalid_input'
+                    ? m.workers_text_model_invalid()
+                    : (textErrorHint(job.error_code) ?? '')}
+                </p>
+              {/if}
               <p class="font-medium text-destructive">{job.error_message}</p>
               <p class="mt-0.5 text-muted-foreground">{m.workers_downloads_failed_part_preserved()}</p>
             </div>
@@ -328,7 +359,14 @@ async function confirmCancel(): Promise<void> {
 </div>
 
 <!-- Cancel Download Confirmation AlertDialog -->
-<AlertDialog.Root bind:open={cancelDialogOpen} pending={cancelling}>
+<AlertDialog.Root
+  bind:open={
+    () => cancelDialogOpen,
+    (value) => {
+      if (!value) closeCancel()
+    }
+  }
+  pending={cancelling}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>
@@ -338,7 +376,10 @@ async function confirmCancel(): Promise<void> {
     </AlertDialog.Header>
     <AlertDialog.Footer>
       <AlertDialog.Cancel>{m.common_cancel()}</AlertDialog.Cancel>
-      <AlertDialog.Action variant="destructive" onclick={() => void confirmCancel()}>
+      <AlertDialog.Action
+        variant="destructive"
+        disabled={!cancelTarget || verifying}
+        onclick={() => cancelTarget && void runJobControl(cancelTarget, 'cancel')}>
         {m.workers_downloads_action_cancel()}
       </AlertDialog.Action>
     </AlertDialog.Footer>

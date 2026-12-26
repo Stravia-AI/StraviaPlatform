@@ -7,12 +7,16 @@ import DownloadIcon from '@lucide/svelte/icons/download'
 import XIcon from '@lucide/svelte/icons/x'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 
+import { createQuery } from '@tanstack/svelte-query'
+import { capabilitiesQueryOptions } from '#lib/admin-client.js'
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import type { CredentialHitHighlight } from '#lib/credential-hit-highlights.js'
 import { formatLatency, formatLogTime, formatExactCount, formatCompactCount, formatTps } from '#lib/format.js'
 import UsageCount from './usage-count.svelte'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
 import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
+import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
 import VirtualLog from '#lib/components/virtual-log.svelte'
 import type { VirtualRow } from '#lib/virtual-list.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -29,6 +33,7 @@ import {
 } from '#lib/observation-labels.js'
 import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
 import { observationEventSummary, observationStatusTone } from '#lib/observation-event-summary.js'
+import { extractRunPrefixDiagnostics, parsePrefixDiagnostics } from '#lib/observation-prefix-diagnostics.js'
 import { parsePlatformToolDiagnostics, resolveExecutionBackend } from '#lib/observation-worker.js'
 import {
   formatAudioDuration,
@@ -109,6 +114,7 @@ let {
 // 折叠的 Run 摘要加行间距的大致高度，只用于尚未测量的行。
 const DIAGNOSTIC_RUN_HEIGHT = 72
 
+const capabilities = createQuery(() => capabilitiesQueryOptions())
 const timeline = $derived(deriveTimeline(interaction, clientError))
 // 行滚出虚拟列表窗口会被回收，展开状态不能留在行里；按所属对象分区，切换对象不会串用。
 const openRows = new SvelteSet<string>()
@@ -162,6 +168,7 @@ async function showRunInDiagnostics(runId: string) {
   {@const stored = event.stored ?? event}
   {@const toolDiagnostics =
     event.kind === 'platform_tool_finished' ? parsePlatformToolDiagnostics(event.payload) : null}
+  {@const prefixDiagnostics = event.kind === 'checkpoint' ? parsePrefixDiagnostics(event.payload) : null}
   <li class="stream-item">
     <Collapsible.Root {...rowDisclosure('event', eventKey(event))}>
       <Collapsible.Trigger
@@ -217,6 +224,9 @@ async function showRunInDiagnostics(runId: string) {
                     <dd>{formatLogTime(stored.occurred_at)}</dd>
                   </div>
                 </dl>
+                {#if prefixDiagnostics}
+                  <PrefixDiagnosticsPanel diagnostics={prefixDiagnostics} class="mb-2" />
+                {/if}
                 <pre>{JSON.stringify(stored.payload, null, 2)}</pre>
               </div>
             {/if}
@@ -271,6 +281,13 @@ async function showRunInDiagnostics(runId: string) {
   {/if}
 {/snippet}
 
+{#snippet requestActions(requestId: string)}
+  <ExtensionSlot
+    slot="request-history:detail-actions"
+    capabilities={capabilities.data?.capabilities ?? []}
+    props={{ requestId }} />
+{/snippet}
+
 {#snippet runBlock(run: RunDetail)}
   {@const ordinal = timeline.runIndex.get(run.id)}
   {@const items = timeline.streams.get(run.id) ?? []}
@@ -278,6 +295,7 @@ async function showRunInDiagnostics(runId: string) {
   <!-- 父 Run 仍在未加载的更早区间时只显示编号，不提供跳转。 -->
   {@const parentShown = parentIndex !== null && parentIndex > timeline.orderedRuns.length - timeline.visibleRuns.length}
   {@const metrics = timeline.metrics.get(run.id)}
+  {@const runPrefixDiagnostics = extractRunPrefixDiagnostics(run)}
   {@const usage = [
     [m.observation_usage_input(), separateInputTokens(run.usage.input_tokens, run.usage.cache_write_tokens)],
     [m.observation_usage_output(), run.usage.output_tokens],
@@ -418,6 +436,43 @@ async function showRunInDiagnostics(runId: string) {
                   </div>
                 {/if}
               </dl>
+              <!-- 网关接纳请求时以请求标识作为观测 Run 的标识，不使用交互或尝试标识。 -->
+              {@render requestActions(run.id)}
+              {#if runPrefixDiagnostics.length}
+                <div class="prefix-diag-stack">
+                  {#if runPrefixDiagnostics.length > 1}
+                    <section class="prefix-diag-run-cache" data-prefix-run-cache-summary="">
+                      <div class="prefix-diag-run-cache-head">
+                        <span class="prefix-diag-run-cache-title">
+                          {m.observation_prefix_diagnostics_run_cache_total()}
+                        </span>
+                        <span class="prefix-diag-run-cache-note">
+                          {m.observation_prefix_diagnostics_run_cache_total_note()}
+                        </span>
+                      </div>
+                      <dl class="prefix-diag-run-cache-grid">
+                        <div>
+                          <dt>{m.observation_usage_cache_read()}</dt>
+                          <dd><UsageCount value={run.usage.cache_read_tokens} /></dd>
+                        </div>
+                        <div>
+                          <dt>{m.observation_usage_cache_write()}</dt>
+                          <dd><UsageCount value={run.usage.cache_write_tokens} /></dd>
+                        </div>
+                      </dl>
+                    </section>
+                  {/if}
+                  {#each runPrefixDiagnostics as diag, idx (`${run.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
+                    <PrefixDiagnosticsPanel
+                      diagnostics={diag}
+                      cacheReadTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_read_tokens : undefined}
+                      cacheWriteTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_write_tokens : undefined}
+                      attemptLabel={runPrefixDiagnostics.length > 1
+                        ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
+                        : undefined} />
+                  {/each}
+                </div>
+              {/if}
               {#if items.length}
                 <ol class="branch">
                   {#each items as item (itemKey(item))}
@@ -584,6 +639,7 @@ async function showRunInDiagnostics(runId: string) {
         <dd>{observationDebugStatusLabel(upstreamError.error.debug_status)}</dd>
       </div>
     </dl>
+    {@render requestActions(upstreamError.error.request_id)}
     {#if upstreamError.error.observation_gap}
       <p role="status">{m.observation_failure_diagnostic_missing()}</p>
     {/if}
@@ -692,6 +748,7 @@ async function showRunInDiagnostics(runId: string) {
         <dd>{observationDebugStatusLabel(clientError.request.debug_status)}</dd>
       </div>
     </dl>
+    {@render requestActions(clientError.request.request_id)}
     {#if clientError.request.observation_gap}
       <p role="status">{m.observation_failure_diagnostic_missing()}</p>
     {/if}
@@ -798,6 +855,57 @@ async function showRunInDiagnostics(runId: string) {
 <style>
 :global(.event-diagnostics) {
   margin: 0.125rem 0 0.25rem;
+}
+.prefix-diag-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-block: 0.5rem;
+}
+.prefix-diag-run-cache {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in oklch, var(--muted) 22%, var(--background));
+  padding: 0.5rem 0.75rem;
+  font-size: 0.75rem;
+}
+.prefix-diag-run-cache-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 0.75rem;
+}
+.prefix-diag-run-cache-title {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--foreground);
+}
+.prefix-diag-run-cache-note {
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+.prefix-diag-run-cache-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 0.375rem 0.75rem;
+  margin: 0;
+}
+.prefix-diag-run-cache-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+.prefix-diag-run-cache-grid dt {
+  font-size: 0.6875rem;
+  color: var(--muted-foreground);
+}
+.prefix-diag-run-cache-grid dd {
+  margin: 0;
+  font-weight: 500;
 }
 .diagnostic-overview {
   display: grid;

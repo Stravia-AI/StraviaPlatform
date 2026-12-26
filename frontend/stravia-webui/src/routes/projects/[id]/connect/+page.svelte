@@ -9,7 +9,7 @@ import { afterNavigate, goto, snapshot } from '$app/navigation'
 import { page } from '$app/state'
 import { untrack } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
-import { createQuery, skipToken } from '@tanstack/svelte-query'
+import { createQuery, skipToken, useQueryClient } from '@tanstack/svelte-query'
 import ClipboardCopyIcon from '@lucide/svelte/icons/clipboard-copy'
 import CheckIcon from '@lucide/svelte/icons/check'
 import Code2Icon from '@lucide/svelte/icons/code-2'
@@ -41,7 +41,6 @@ import {
   eligibleConnectKeys,
   isExtensionClient,
   isImageCodeProtocol,
-  maskApiKey,
   projectAllowsModel,
   projectReadOnlyReason,
   type ClaudeModelMappings,
@@ -49,6 +48,7 @@ import {
   type CodeImageOptions,
   type CodeLanguage,
   type CodeProtocol,
+  currentApplyFailure,
   type ConnectClientApplyRequest,
   type GeminiImageAspectRatio,
   type GeminiImageMode,
@@ -129,7 +129,8 @@ let cliToolId = $state<CliToolId>(initial?.cliToolId ?? 'codex-cli')
 let cliKeyId = $state(initial?.cliKeyId ?? '')
 let applyingClient = $state(false)
 let agentPrompt = $state.raw<{ cancelCopy(): void }>()
-let applyFailure = $state.raw<{ input: ConnectClientApplyRequest; message: string; path?: string }>()
+let applyFailure = $state.raw<{ message: string; path?: string }>()
+let applyController: AbortController | undefined
 let ompSelection = $state(0)
 let updateExtensionOnly = $state(false)
 let claudeModelIds = $state<Record<keyof ClaudeModelMappings, string>>(
@@ -256,18 +257,96 @@ const webSearchQuery = createQuery(() => ({
   enabled: tab === 'cli' && needsWebSearchConfig,
 }))
 const webSearchStatus = $derived(capabilityStatus(webSearchQuery, (config) => config.web_search.effective.enabled))
-const codeApiKey = $derived(selectedCodeKey?.key ?? emptyKey)
+// 明文仅驻留于当前接入页；切换项目、密钥或版本时立即失效，过期请求不得回填。
+const selectedKey = $derived(tab === 'cli' ? selectedCliKey : tab === 'code' ? selectedCodeKey : undefined)
+let revealed = $state.raw<{ id: string; project: string; revision: string; secret: string }>()
+let revealError = $state.raw<unknown>()
+let revealAttempt = $state(0)
+const client = useQueryClient()
+let hidden = $state(false)
+let revealController: AbortController | undefined
+function clearSecrets() {
+  applyController?.abort()
+  revealController?.abort()
+  revealing = false
+  revealError = undefined
+  revealed = undefined
+  applyFailure = undefined
+  agentPrompt?.cancelCopy()
+  for (const name of ['connect-omp-options', 'connect-client-plan']) {
+    void client.cancelQueries({ queryKey: [name] })
+    client.removeQueries({ queryKey: [name] })
+  }
+}
+$effect(() => {
+  function visibility() {
+    hidden = document.hidden
+    if (hidden) clearSecrets()
+  }
+  visibility()
+  document.addEventListener('visibilitychange', visibility)
+  return () => {
+    document.removeEventListener('visibilitychange', visibility)
+    clearSecrets()
+  }
+})
+let revealing = $state(false)
+const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
+const secret = $derived(
+  selectedKey &&
+    revealed?.id === selectedKey.id &&
+    revealed.project === projectId &&
+    revealed.revision === selectedKey.updated_at
+    ? revealed.secret
+    : undefined,
+)
+$effect(() => {
+  if (hidden) return
+  const attempt = revealAttempt
+  const key = selectedKey
+  const project = projectId
+  revealed = undefined
+  revealing = false
+  if (!attempt || !key || resourcesPending || blockingResourceError || (tab === 'cli' && ompUpgrade))
+    revealError = undefined
+  if (!key || resourcesPending || blockingResourceError || (tab === 'cli' && ompUpgrade)) return
+  revealing = true
+  const controller = new AbortController()
+  revealController = controller
+  admin.apiKeys.reveal(key.id, project, controller.signal).then(
+    (value) => {
+      if (!controller.signal.aborted) {
+        revealing = false
+        revealError = undefined
+        revealed = { id: key.id, project, revision: key.updated_at, secret: value }
+      }
+    },
+    (error: unknown) => {
+      if (!controller.signal.aborted) {
+        revealing = false
+        if (error && typeof error === 'object' && 'status' in error && error.status === 403) clearSecrets()
+        revealError = error
+      }
+    },
+  )
+  return () => {
+    controller.abort()
+  }
+})
+const codeApiKey = $derived(tab === 'code' && secret ? secret : emptyKey)
 // Cache keys identify the credential revision, never the secret. A late response belongs only to its own selection.
 const ompKey = $derived(
   tab === 'cli' && usesExtension && !resourcesPending && !blockingResourceError ? selectedCliKey : undefined,
 )
-const ompUpgrade = $derived(isTauri && usesExtension && updateExtensionOnly)
+function loadOptions(credential: string, { signal }: { signal: AbortSignal }) {
+  return admin.connectClients.ompOptions(credential, signal)
+}
 const ompQuery = createQuery(() => {
   const key = ompKey
   return {
     queryKey: ['connect-omp-options', cliToolId, host, key?.id, key?.project_id, key?.updated_at, ompSelection],
-    queryFn: key ? admin.connectClients.ompOptions.bind(null, key.key) : skipToken,
-    enabled: !!key && !ompUpgrade,
+    queryFn: key && secret ? loadOptions.bind(null, secret) : skipToken,
+    enabled: !!key && !!secret && !ompUpgrade,
     retry: false,
     gcTime: 0,
   }
@@ -300,24 +379,35 @@ const claudeMappings = $derived.by((): ClaudeModelMappings | undefined => {
   return mappings as ClaudeModelMappings
 })
 const connectClientInput = $derived.by((): ConnectClientApplyRequest | undefined => {
-  if (tab !== 'cli' || resourcesPending || blockingResourceError || !selectedCliKey) return undefined
+  if (hidden || tab !== 'cli' || resourcesPending || blockingResourceError || !selectedCliKey) return undefined
+  if (ompUpgrade && isExtensionClient(cliToolId))
+    return { tool: cliToolId, host, projectId, apiKeyId: selectedCliKey.id }
+  if (!secret) return undefined
   if (isExtensionClient(cliToolId)) {
-    if (ompUpgrade) return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: [] }
     if (!ompOptions || !ompSettings) return undefined
     if (!ompOptions.models.length && !ompSettings.webSearch && !ompSettings.imageGeneration) return undefined
-    return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: ompOptions.models, omp: ompSettings }
+    return { tool: cliToolId, host, apiKey: secret, models: ompOptions.models, omp: ompSettings }
   }
   if (clientConfigModels.length === 0) return undefined
   if (cliToolId === 'claude-code') {
     if (!claudeMappings) return undefined
-    return { tool: cliToolId, host, apiKey: selectedCliKey.key, models: clientConfigModels, mappings: claudeMappings }
+    return { tool: cliToolId, host, apiKey: secret, models: clientConfigModels, mappings: claudeMappings }
   }
   return {
     tool: cliToolId,
     host,
-    apiKey: selectedCliKey.key,
+    apiKey: secret,
     models: clientConfigModels,
     transparentImageInputEnabled: selectedCliKey.transparent_injection_enabled,
+  }
+})
+$effect.pre(() => {
+  const input = connectClientInput
+  return () => {
+    if (input) {
+      applyController?.abort()
+      applyFailure = undefined
+    }
   }
 })
 const connectPlanQuery = createQuery(() => {
@@ -335,7 +425,7 @@ const connectPlanQuery = createQuery(() => {
       input && 'omp' in input ? input.omp : claudeMappings,
       selectedCliKey?.transparent_injection_enabled,
     ],
-    queryFn: input ? planConnectClient.bind(null, input) : skipToken,
+    queryFn: input ? ({ signal }) => planConnectClient(input, signal) : skipToken,
     gcTime: 0,
     retry: false,
   }
@@ -352,6 +442,18 @@ const generatedCode = $derived(
   }),
 )
 const generatedCliConfig = $derived(connectPlan?.preview ?? '')
+function onForbidden(error: unknown) {
+  clearSecrets()
+  revealError = error
+}
+$effect(() => {
+  for (const error of [ompQuery.error, connectPlanQuery.error, blockingResourceError]) {
+    if (error && 'status' in error && error.status === 403) {
+      onForbidden(error)
+      break
+    }
+  }
+})
 
 const chatCodeProtocols = [
   { id: 'openai-compatible' as const, name: () => 'OpenAI Compatible', path: () => '/v1/chat/completions' },
@@ -440,12 +542,16 @@ async function copyOutput(value: string, trigger: HTMLElement): Promise<void> {
 
 async function applySelectedClient(): Promise<void> {
   if (!isTauri || !connectClientInput || !connectPlan || applyingClient) return
+  if (hidden) return
   const input = connectClientInput
+  const controller = new AbortController()
+  applyController = controller
   const client = selectedTool.name
   applyingClient = true
   applyFailure = undefined
   try {
     await applyConnectClient(input)
+    if (controller.signal.aborted || hidden || input !== connectClientInput) return
     toast.success(
       isExtensionClient(input.tool) && !('omp' in input)
         ? m.connect_omp_upgrade_done({ client: extensionName })
@@ -453,15 +559,21 @@ async function applySelectedClient(): Promise<void> {
     )
     if (input === connectClientInput) await connectPlanQuery.refetch()
   } catch (error) {
+    if (hidden || input !== connectClientInput || controller.signal.aborted) return
     const applyError = asConnectClientApplyError(error)
-    if (isExtensionClient(input.tool)) applyFailure = { input, ...applyError }
+    if (isExtensionClient(input.tool)) applyFailure = currentApplyFailure(controller.signal, applyError)
     else toast.error(m.connect_apply_failed({ message: applyError.message }), { description: applyError.path })
   } finally {
+    applyController = undefined
     applyingClient = false
   }
 }
 
 function retryResources(): void {
+  if (revealError) {
+    revealAttempt++
+    return
+  }
   if (tab === 'stravia-cli') {
     void proxyQuery.refetch()
     return
@@ -624,14 +736,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   <Select.Trigger id="cli-key" class="w-full min-w-0">
                     <span class="truncate">
                       {selectedCliKey
-                        ? `${selectedCliKey.name} · ${maskApiKey(selectedCliKey.key)}`
+                        ? `${selectedCliKey.name} · ${selectedCliKey.key_preview}`
                         : m.connect_select_api_key()}
                     </span>
                   </Select.Trigger>
                   <Select.Content>
                     <Select.Group>
                       {#each cliKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
-                          {key.name} · {maskApiKey(key.key)}
+                          {key.name} · {key.key_preview}
                         </Select.Item>{/each}
                     </Select.Group>
                   </Select.Content>
@@ -701,6 +813,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   {#key connectClientInput}
                     <ConnectAgentPrompt
                       bind:this={agentPrompt}
+                      {onForbidden}
                       {projectId}
                       keyId={selectedCliKey?.id}
                       input={connectClientInput}
@@ -724,9 +837,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                 </div>
               </div>
             {/if}
-            {#if usesExtension && connectPlan}
+            {#if revealError && !ompUpgrade}
+              <RequestFailure
+                message={localizeBackendErrorMessage(revealError)}
+                retry={retryResources}
+                retrying={revealing} />
+            {:else if usesExtension && connectPlan}
               {@const failure = applyFailure}
-              {#if failure && failure.input === connectClientInput}
+              {#if failure}
                 <RequestFailure
                   class="mb-4"
                   message={ompUpgrade
@@ -900,14 +1018,14 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   <Select.Trigger id="code-key" class="w-full min-w-0">
                     <span class="truncate">
                       {selectedCodeKey
-                        ? `${selectedCodeKey.name} · ${maskApiKey(selectedCodeKey.key)}`
+                        ? `${selectedCodeKey.name} · ${selectedCodeKey.key_preview}`
                         : m.connect_select_api_key()}
                     </span>
                   </Select.Trigger>
                   <Select.Content>
                     <Select.Group>
                       {#each codeKeys as key (key.id)}<Select.Item value={key.id} label={key.name}>
-                          {key.name} · {maskApiKey(key.key)}
+                          {key.name} · {key.key_preview}
                         </Select.Item>{/each}
                     </Select.Group>
                   </Select.Content>
@@ -1169,7 +1287,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               <h2 id="code-output-title" class="route-section-title">
                 {m.connect_generated_request()}
               </h2>
-              <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey}>
+              <Button onclick={copyGeneratedCode} disabled={!codeModel || !selectedCodeKey || !secret}>
                 <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
               </Button>
             </div>
@@ -1180,7 +1298,12 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
                   </Tabs.Trigger>{/each}
               </Tabs.List>
               <Tabs.Content value={codeLanguage} class="mt-3 min-h-0 data-active:flex data-active:flex-col">
-                {#if codeModel}
+                {#if revealError}
+                  <RequestFailure
+                    message={localizeBackendErrorMessage(revealError)}
+                    retry={retryResources}
+                    retrying={revealing} />
+                {:else if codeModel}
                   <pre class="route-code-plane min-h-96 flex-1">{generatedCode}</pre>
                   {#if !selectedCodeKey}
                     <Alert.Root class="mt-3 shrink-0" variant="warning" role="status">

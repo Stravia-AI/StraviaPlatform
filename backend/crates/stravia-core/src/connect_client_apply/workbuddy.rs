@@ -35,6 +35,7 @@ pub(super) fn plan(
     )
 }
 
+// 旧版 models.json 数组未确认支持逐模型输出上限，不套用新版格式。
 fn workbuddy_models(input: &ConnectClientApplyInput) -> Vec<JsonValue> {
     input
         .models

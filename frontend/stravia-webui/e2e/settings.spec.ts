@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test, type Page } from '@playwright/test'
 
 import type {
@@ -9,7 +10,11 @@ import type {
 } from '../src/lib/types'
 import { defaultImageCompressionSettings, prepareApp } from './prepare-app'
 
-const disabledAudio: MediaUnderstandingKindConfig = {
+const disabledAudio: MediaUnderstandingKindConfig & { revision: number } = {
+  revision: 1,
+  mode: 'native_inference',
+  eligible_text_models: [],
+  eligible_stt_routes: [],
   enabled: false,
   model_id: null,
   thinking_level: null,
@@ -36,10 +41,10 @@ test('file settings save switches immediately and keep an unsaved address draft 
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'File settings unavailable' } })
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const section = page.locator('#artifacts')
@@ -60,14 +65,14 @@ test('file settings save switches immediately and keep an unsaved address draft 
   // A failed switch returns to the confirmed value and offers a retry; the address draft survives.
   rejectSave = true
   await compression.click()
-  await expect(section.getByRole('alert').filter({ hasText: 'File settings unavailable' })).toBeVisible()
+  await expect(section.getByRole('alert').filter({ hasText: 'Request failed' })).toBeVisible()
   await expect(compression).toBeChecked()
   expect(saved.image_compression.enabled).toBe(true)
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
 
   // The address saves only on Enter or Save, and keeps the draft when the save fails.
   await client.press('Enter')
-  await expect(section.locator('p[role="alert"]')).toContainText('File settings unavailable')
+  await expect(section.locator('p[role="alert"]')).toContainText('Request failed')
   await expect(client).toHaveValue('https://edited.example:9443/deployment')
   rejectSave = false
   await section.getByRole('button', { name: 'Save', exact: true }).click()
@@ -92,19 +97,22 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   const failure = Promise.withResolvers<void>()
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       writes.push(value)
       if (writes.length === 1) await first.promise
       else if (writes.length === 3) {
         await failure.promise
-        return route.fulfill({ status: 503, json: { error: 'Compression setting unavailable' } })
+        return route.fulfill({
+          status: 503,
+          json: { code: 'unavailable', message: 'Compression setting unavailable', commit_state: 'none' },
+        })
       }
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.route('**/api/v1/settings/log_retention_days', (route) =>
-    route.fulfill({ json: { data: route.request().method() === 'PUT' ? null : '7' } }),
+    route.fulfill({ json: { data: settingResponse(route, 7) } }),
   )
   await page.goto('/settings?view=data')
   const client = page.locator('#artifact-client-base-url')
@@ -141,7 +149,7 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   await expect(discardDialog(page)).toHaveCount(0)
   failure.resolve()
   await expect(client).toBeEnabled()
-  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).toHaveAccessibleDescription(/Request failed/)
   await expect(compression).not.toBeChecked()
   expect(writes[3]).toMatchObject({
     client_base_url: 'https://edited.example',
@@ -151,10 +159,10 @@ test('file edits merge in order, isolate failures and do not block unrelated set
   await external.click()
   await page.getByRole('dialog').getByRole('button', { name: 'Enable external signed downloads' }).click()
   await expect(external).toBeChecked()
-  await expect(compression).toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).toHaveAccessibleDescription(/Request failed/)
   await compression.click()
   await expect(compression).toBeChecked()
-  await expect(compression).not.toHaveAccessibleDescription(/Compression setting unavailable/)
+  await expect(compression).not.toHaveAccessibleDescription(/Request failed/)
   await page.reload()
   await expect(client).toHaveValue('https://edited.example')
   await expect(compression).toBeChecked()
@@ -171,10 +179,10 @@ test('external signed downloads and S3 storage take effect only after their shee
   const writes: (typeof saved)[] = []
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const external = page.locator('#artifact-external-downloads')
@@ -242,10 +250,10 @@ test('inline image compression defaults to enabled, toggles immediately, and sav
   const writes: (typeof saved)[] = []
   await page.route('**/api/v1/settings/artifact_settings', async (route) => {
     if (route.request().method() === 'PUT') {
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
       writes.push(saved)
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
 
   await page.goto('/settings?view=data')
@@ -359,7 +367,7 @@ for (const locale of ['en-US', 'zh-CN']) {
           ? { status: 503, json: { error: 'File baseline unavailable' } }
           : {
               json: {
-                data: JSON.stringify({
+                data: settingResponse(route, {
                   client_base_url: 'https://saved.example/path',
                   external_signed_downloads: false,
                   file_public_base_url: null,
@@ -394,13 +402,13 @@ test('inline settings commit only on Enter or Save, revert on Escape, and keep t
   const writes: string[] = []
   await page.route('**/api/v1/settings/log_retention_days', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = route.request().postDataJSON().value as string
+      const value = String(route.request().postDataJSON().setting.value)
       writes.push(value)
       if (reject) return route.fulfill({ status: 503, json: { error: 'Retention storage unavailable' } })
       saved = value
-      return route.fulfill({ json: { data: null } })
+      return route.fulfill({ json: { data: settingResponse(route) } })
     }
-    await route.fulfill({ json: { data: saved } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=data')
   const retention = page.getByRole('spinbutton', { name: 'Retention period (days)', exact: true })
@@ -430,7 +438,7 @@ test('inline settings commit only on Enter or Save, revert on Escape, and keep t
   reject = true
   await retention.fill('30')
   await retention.press('Enter')
-  await expect(section.getByRole('alert')).toContainText('Retention storage unavailable')
+  await expect(section.getByRole('alert')).toContainText('Request failed')
   await expect(retention).toHaveValue('30')
   await expect(save).toBeEnabled()
   expect(saved).toBe('7')
@@ -549,7 +557,9 @@ test('settings fields align in wide containers and stack in narrow containers', 
   )
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.goto('/settings?view=network')
@@ -719,7 +729,11 @@ test('settings groups are links with history, current state, and a General fallb
   await expect(page).toHaveTitle('Network · System settings · Stravia')
   await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Proxy'])
   await nav.getByRole('link', { name: 'Advanced' }).click()
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText(['Rate-limit queueing (RPM)', 'Diagnostics'])
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([
+    'Rate-limit queueing (RPM)',
+    'Diagnostics',
+    'OpenAPI documentation',
+  ])
   await page.goBack()
   await expect(page).toHaveURL(/view=network$/)
   await expect(page.getByRole('heading', { level: 2, name: 'Proxy' })).toBeVisible()
@@ -814,7 +828,16 @@ test('an old preference read cannot undo local writes or swallow a newer sync re
       palette = route.request().postDataJSON().palette
       return route.fulfill({ json: { ok: true } })
     }
-    const data = { owner: 'playwright-admin', palette, background, custom: null }
+    const data = {
+      owner: 'playwright-admin',
+      palette,
+      background,
+      custom: null,
+      theme: null,
+      locale: null,
+      number_scale: null,
+      experimental: null,
+    }
     if (holdRead) {
       holdRead = false
       readStarted.resolve()
@@ -863,7 +886,7 @@ test('personal limits show the amount without guessing an unavailable currency',
           spend_limit: '38.45',
           spend_available: '16.00',
           spend_reset_policy: null,
-          spend: { spent: '22.45', reset_at: null },
+          spend: { spent: '22.45', reset_at: null, next_reset_at: null },
         },
       },
     }),
@@ -1064,6 +1087,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
   const searchSaves: unknown[] = []
   const mediaConfig = {
     image: {
+      revision: 1,
       enabled: true,
       model_id: 'model-media',
       thinking_level: 'high',
@@ -1078,6 +1102,7 @@ test('advanced features keep separate media and web search surfaces', async ({ p
       ],
     },
     audio: {
+      ...disabledAudio,
       enabled: false,
       model_id: null,
       thinking_level: null,
@@ -1179,7 +1204,8 @@ test('media settings can repair an unavailable binding and preserve the draft af
   page,
 }) => {
   let rejectSave = true
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1217,7 +1243,8 @@ test('media settings can repair an unavailable binding and preserve the draft af
   const save = sheet.getByRole('button', { name: 'Save image understanding model', exact: true })
   await expect(save).toBeEnabled()
   await save.click()
-  await expect(sheet.getByRole('alert').filter({ hasText: 'Fixture media save unavailable' })).toBeVisible()
+  await expect(sheet.getByRole('alert').filter({ hasText: 'Request failed' })).toBeVisible()
+  await expect(sheet).not.toContainText('Fixture media save unavailable')
   await expect(sheet.locator('#media-model-image')).toHaveValue('Fixture vision')
   await expect(sheet.locator('#media-thinking-level-image')).toHaveText('medium')
   await expect(unavailable).toBeVisible()
@@ -1227,13 +1254,14 @@ test('media settings can repair an unavailable binding and preserve the draft af
   await expect(unavailable).toHaveCount(0)
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
   expect(submitted).toEqual([
-    { enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
-    { enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
+    { revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
+    { revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' },
   ])
 })
 
 test('media activation saves only confirmed configuration without discarding the model draft', async ({ page }) => {
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1280,7 +1308,7 @@ test('media activation saves only confirmed configuration without discarding the
   expect(submitted).toEqual([])
   await sheet.getByRole('button', { name: 'Save image understanding model', exact: true }).click()
   await expect(sheet).toHaveCount(0)
-  expect(submitted).toEqual([{ enabled: true, model_id: 'media-fixture', thinking_level: 'medium' }])
+  expect(submitted).toEqual([{ revision: 1, enabled: true, model_id: 'media-fixture', thinking_level: 'medium' }])
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
 
   // 独立启停只提交服务器确认的配置。
@@ -1288,14 +1316,15 @@ test('media activation saves only confirmed configuration without discarding the
   await toggle.click()
   await expect(toggle).not.toBeChecked()
   await expect(toggle).toBeEnabled()
-  expect(submitted.at(-1)).toEqual({ enabled: false, model_id: 'media-fixture', thinking_level: 'medium' })
+  expect(submitted.at(-1)).toEqual({ revision: 1, enabled: false, model_id: 'media-fixture', thinking_level: 'medium' })
   await page.reload()
   await expect(toggle).not.toBeChecked()
   await expect(page.getByText('Fixture vision · medium', { exact: true })).toBeVisible()
 })
 
 test('audio understanding saves to its own endpoint without touching the image binding', async ({ page }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1309,11 +1338,9 @@ test('audio understanding saves to its own endpoint without touching the image b
       },
     ],
   }
-  let audio: MediaUnderstandingKindConfig = {
-    enabled: false,
-    model_id: null,
-    thinking_level: null,
-    state: 'disabled',
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
+    ...disabledAudio,
     eligible_models: [
       {
         id: 'audio-fixture',
@@ -1340,21 +1367,24 @@ test('audio understanding saves to its own endpoint without touching the image b
   await page.getByRole('option', { name: 'Listener model' }).click()
   await expect(audioSection.locator('#media-thinking-level-audio')).toHaveText('medium')
   await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
-  expect(submitted).toEqual([
-    {
-      path: '/api/v1/media-understanding/audio',
-      body: {
-        enabled: false,
-        mode: 'native_inference',
-        model_id: 'audio-fixture',
-        thinking_level: 'medium',
-        stt_route_id: null,
-        default_language: null,
-        default_prompt: null,
-        max_audio_duration_sec: null,
+  await expect
+    .poll(() => submitted)
+    .toEqual([
+      {
+        path: '/api/v1/media-understanding/audio',
+        body: {
+          revision: 1,
+          enabled: false,
+          mode: 'native_inference',
+          model_id: 'audio-fixture',
+          thinking_level: 'medium',
+          stt_route_id: null,
+          default_language: null,
+          default_prompt: null,
+          max_audio_duration_sec: null,
+        },
       },
-    },
-  ])
+    ])
   await expect(audioSection.locator('#media-model-audio')).toHaveValue('Listener model')
   await expect(audioToggle).toBeEnabled()
   await audioToggle.click()
@@ -1362,6 +1392,7 @@ test('audio understanding saves to its own endpoint without touching the image b
   expect(submitted.at(-1)).toEqual({
     path: '/api/v1/media-understanding/audio',
     body: {
+      revision: 1,
       enabled: true,
       mode: 'native_inference',
       model_id: 'audio-fixture',
@@ -1379,14 +1410,16 @@ test('audio understanding saves to its own endpoint without touching the image b
 test('audio understanding switches to stt_bridge with advanced STT parameters and handles empty routes', async ({
   page,
 }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
     state: 'disabled',
     eligible_models: [],
   }
-  let audio: MediaUnderstandingKindConfig = {
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
@@ -1444,18 +1477,21 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
   await audioSection.locator('#media-audio-default-prompt').fill('Stravia gateway terms')
 
   await audioSection.getByRole('button', { name: 'Save audio settings', exact: true }).click()
-  expect(submitted).toEqual([
-    {
-      enabled: false,
-      mode: 'stt_bridge',
-      model_id: 'text-analyzer',
-      thinking_level: 'medium',
-      stt_route_id: 'stt-whisper',
-      default_language: 'zh',
-      default_prompt: 'Stravia gateway terms',
-      max_audio_duration_sec: 300,
-    },
-  ])
+  await expect
+    .poll(() => submitted)
+    .toEqual([
+      {
+        revision: 1,
+        enabled: false,
+        mode: 'stt_bridge',
+        model_id: 'text-analyzer',
+        thinking_level: 'medium',
+        stt_route_id: 'stt-whisper',
+        default_language: 'zh',
+        default_prompt: 'Stravia gateway terms',
+        max_audio_duration_sec: 300,
+      },
+    ])
   await expect(audioSection.getByRole('button', { name: 'Save audio settings', exact: true })).toHaveCount(0)
 
   // Enabling saved stt_bridge config updates status badge to Available.
@@ -1469,14 +1505,16 @@ test('audio understanding switches to stt_bridge with advanced STT parameters an
 test('audio understanding stt_bridge shows empty-route guidance and preserves draft on backend error', async ({
   page,
 }) => {
-  const image: MediaUnderstandingKindConfig = {
+  const image: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: null,
     thinking_level: null,
     state: 'disabled',
     eligible_models: [],
   }
-  let audio: MediaUnderstandingKindConfig = {
+  let audio: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'removed-text',
     thinking_level: 'medium',
@@ -1534,7 +1572,8 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
       supported_thinking_levels: ['medium'] as const,
     },
   ]
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: false,
     model_id: 'removed-model',
     thinking_level: 'high',
@@ -1552,6 +1591,7 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
   })
   for (const width of [390, 320]) {
     config = {
+      revision: 1,
       enabled: false,
       model_id: 'removed-model',
       thinking_level: 'high',
@@ -1574,10 +1614,62 @@ test('an ineligible saved understanding binding stays visible and clearable at 3
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await save.click()
     await expect(sheet).toHaveCount(0)
-    expect(submitted.at(-1)).toEqual({ enabled: false, model_id: null, thinking_level: null })
+    expect(submitted.at(-1)).toEqual({ revision: 1, enabled: false, model_id: null, thinking_level: null })
     await expect(page.getByText('Not configured', { exact: true })).toBeVisible()
   }
   expect(submitted).toHaveLength(2)
+})
+
+test('media understanding verification allows closing and retains the other draft on failed read', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  let verifying = false
+  const model = {
+    id: 'fixture',
+    model_id: 'fixture',
+    display_name: 'Selected model',
+    supported_thinking_levels: ['medium', 'high'],
+  }
+  await page.route('**/api/v1/media-understanding**', async (route) => {
+    if (route.request().method() === 'PUT') {
+      verifying = true
+      return route.fulfill({ status: 409, json: { code: 'CONFIG_CONFLICT', commit_state: 'none' } })
+    }
+    if (verifying) {
+      await gate.promise
+      return route.fulfill({ status: 503, json: { code: 'STORAGE_ERROR' } })
+    }
+    return route.fulfill({
+      json: {
+        data: {
+          image: {
+            revision: 1,
+            model_id: 'fixture',
+            enabled: true,
+            thinking_level: 'high',
+            state: 'available',
+            eligible_models: [model],
+          },
+          audio: { ...disabledAudio, eligible_models: [model] },
+        },
+      },
+    })
+  })
+  await page.goto('/media-understanding')
+  const audio = page.locator('#media-model-audio')
+  await audio.click()
+  await page.getByRole('option', { name: /Selected model/ }).click()
+  await page.getByRole('button', { name: 'Edit Image understanding model' }).click()
+  const sheet = page.locator('[data-slot="sheet-content"]')
+  await sheet.locator('#media-thinking-level-image').click()
+  await page.getByRole('option', { name: 'medium', exact: true }).click()
+  const save = sheet.getByRole('button', { name: /Save image understanding model/ })
+  await save.click()
+  await expect(sheet.getByRole('alert')).toBeVisible()
+  await expect(save).toBeDisabled()
+  await expect(sheet.getByRole('button', { name: 'Close', exact: true })).toBeEnabled()
+  gate.resolve()
+  await expect(page.getByRole('button', { name: /Retry/ })).toBeAttached()
+  await expect(audio).toHaveValue('Selected model')
 })
 
 test('media understanding Sheet locks submit, cancel and close while saving', async ({ page }) => {
@@ -1585,7 +1677,8 @@ test('media understanding Sheet locks submit, cancel and close while saving', as
   const gate = new Promise<void>((resolve) => {
     release = resolve
   })
-  let config: MediaUnderstandingKindConfig = {
+  let config: MediaUnderstandingKindConfig & { revision: number } = {
+    revision: 1,
     enabled: true,
     model_id: 'media-fixture',
     thinking_level: 'high',
@@ -1635,7 +1728,9 @@ test('unloaded settings stay non-editable until a failed baseline is recovered',
         ? { status: 503, json: { error: 'Fixture settings unavailable' } }
         : {
             json: {
-              data: JSON.stringify({ proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+              data: settingResponse(route, {
+                proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }],
+              }),
             },
           },
     )
@@ -1656,6 +1751,47 @@ test('unloaded settings stay non-editable until a failed baseline is recovered',
   await expect(page.locator('#proxy-url')).toHaveValue('http://127.0.0.1:7890')
 })
 
+test('proxy URL verification does not hold the editor or retry a rejected read', async ({ page }) => {
+  const gate = Promise.withResolvers<void>()
+  const started = Promise.withResolvers<void>()
+  let writes = 0,
+    systemReads = 0
+  await page.route('**/api/v1/settings/outbound-proxy/system', (route) => {
+    systemReads++
+    return route.fulfill({ status: 401, json: { code: 'unauthorized', commit_state: 'none' } })
+  })
+  await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
+    if (route.request().method() === 'PUT') {
+      writes++
+      return route.fulfill({ status: 409, json: { code: 'CONFIG_CONFLICT', commit_state: 'none' } })
+    }
+    if (writes) {
+      started.resolve()
+      await gate.promise
+    }
+    return route.fulfill({
+      json: { data: settingResponse(route, { proxies: [{ id: 'p', name: 'Tokyo', url: 'http://localhost:7890' }] }) },
+    })
+  })
+  try {
+    await page.goto('/settings?view=network')
+    await page.locator('#proxy').getByRole('button', { name: 'More actions', exact: true }).click()
+    await page.getByRole('menuitem', { name: 'Edit', exact: true }).click()
+    const sheet = page.getByRole('dialog', { name: 'Edit proxy' })
+    await sheet.locator('#proxy-name').fill('Osaka')
+    await sheet.getByRole('button', { name: 'Save proxy', exact: true }).click()
+    await started.promise
+    await expect(sheet.getByRole('alert')).toBeVisible()
+    await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+    await discardDialog(page).getByRole('button', { name: 'Discard changes' }).click()
+    await expect(sheet).toHaveCount(0)
+    expect(writes).toBe(1)
+    expect(systemReads).toBe(1)
+  } finally {
+    gate.resolve()
+  }
+})
+
 test('proxy URL saves one complete snapshot from its sheet and retains the draft after failure', async ({ page }) => {
   let saved = { proxies: [{ id: 'proxy-1', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }
   const submitted: (typeof saved)[] = []
@@ -1666,7 +1802,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       submitted.push(value)
       const deferred = Promise.withResolvers<void>()
       releaseSave = deferred.resolve
@@ -1674,7 +1810,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'Proxy storage unavailable' } })
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -1692,7 +1828,7 @@ test('proxy URL saves one complete snapshot from its sheet and retains the draft
   await expect.poll(() => submitted.length).toBe(1)
   expect(submitted).toEqual([{ proxies: [{ id: 'proxy-1', name: 'Osaka', url: 'socks5h://127.0.0.1:1080' }] }])
   releaseSave?.()
-  await expect(sheet.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(sheet.getByRole('alert')).toContainText('Request failed')
   await expect(name).toHaveValue('Osaka')
   await expect(url).toHaveValue('socks5h://127.0.0.1:1080')
   expect(saved.proxies[0].url).toBe('http://127.0.0.1:7890')
@@ -1722,13 +1858,13 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = JSON.parse(route.request().postDataJSON().value) as typeof saved
+      const value = route.request().postDataJSON().setting.value as typeof saved
       submitted.push(value)
       if (value.proxies.length === 0) await deletion.promise
       if (rejectSave) return route.fulfill({ status: 503, json: { error: 'Proxy storage unavailable' } })
       saved = value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -1745,7 +1881,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   expect(submitted).toHaveLength(0)
 
   await submit.click()
-  await expect(sheet.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(sheet.getByRole('alert')).toContainText('Request failed')
   await expect(name).toHaveValue('Tokyo')
   await expect(url).toHaveValue('http://127.0.0.1:7890')
   expect(submitted).toHaveLength(1)
@@ -1773,7 +1909,7 @@ test('named proxy list adds and deletes entries while keeping a failed add draft
   await page.keyboard.press('Escape')
   await expect(confirmDelete).toBeVisible()
   deletion.resolve()
-  await expect(confirmDelete.getByRole('alert')).toContainText('Proxy storage unavailable')
+  await expect(confirmDelete.getByRole('alert')).toContainText('Request failed')
   await expect(confirmDelete).toContainText('Tokyo')
   expect(submitted).toHaveLength(3)
   rejectSave = false
@@ -1795,16 +1931,16 @@ test('update proxy preference uses saved configuration without submitting the pr
   )
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') configWrites++
-    await route.fulfill({ json: { data: JSON.stringify(savedProxy) } })
+    await route.fulfill({ json: { data: settingResponse(route, savedProxy) } })
   })
   await page.route('**/api/v1/settings/update_proxy_mode', async (route) => {
     if (route.request().method() === 'PUT') {
-      const value = route.request().postDataJSON().value as string
+      const value = String(route.request().postDataJSON().setting.value)
       preferences.push(value)
       if (rejectPreference) return route.fulfill({ status: 503, json: { error: 'Preference unavailable' } })
       preference = value
     }
-    await route.fulfill({ json: { data: preference } })
+    await route.fulfill({ json: { data: settingResponse(route, preference) } })
   })
   await page.goto('/settings')
   const selector = page.locator('#update-proxy-mode')
@@ -1830,12 +1966,16 @@ test('update proxy preference recovers loading failures without displaying an un
   )
   await page.route('**/api/v1/settings/outbound_proxy', (route) =>
     route.fulfill({
-      json: { data: JSON.stringify({ proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }) },
+      json: {
+        data: settingResponse(route, { proxies: [{ id: 'proxy-tokyo', name: 'Tokyo', url: 'http://127.0.0.1:7890' }] }),
+      },
     }),
   )
   await page.route('**/api/v1/settings/update_proxy_mode', (route) =>
     route.fulfill(
-      unavailable ? { status: 503, json: { error: 'Preference unavailable' } } : { json: { data: 'proxy-tokyo' } },
+      unavailable
+        ? { status: 503, json: { error: 'Preference unavailable' } }
+        : { json: { data: settingResponse(route, 'proxy-tokyo') } },
     ),
   )
   await page.goto('/settings')
@@ -1924,7 +2064,7 @@ test('search route selection recovers from revision conflicts after refreshing s
   server = { ...server, revision: 4 }
   await routePicker.click()
   await page.getByRole('option', { name: 'Second search' }).click()
-  await expect(page.getByRole('alert')).toContainText('Fixture revision conflict')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(routePicker).toHaveValue('External search')
   expect(accepted).toHaveLength(0)
 
@@ -1994,7 +2134,7 @@ test('search route immediate save and unlink confirmation lock controls while sa
   await expect(unlinkButton).toBeDisabled()
   await expect(enableSwitch).toBeDisabled()
   releaseSave?.()
-  await expect(page.getByRole('alert')).toContainText('Fixture search save unavailable')
+  await expect(page.getByRole('alert')).toContainText('Request failed')
   await expect(routePicker).toHaveValue('External search')
 
   // 解除确认抽屉保存中锁定关闭与取消；失败保留抽屉并可重试。
@@ -2007,7 +2147,7 @@ test('search route immediate save and unlink confirmation lock controls while sa
   await page.keyboard.press('Escape')
   await expect(unlinkSheet).toBeVisible()
   releaseSave?.()
-  await expect(unlinkSheet.getByRole('alert')).toContainText('Fixture search save unavailable')
+  await expect(unlinkSheet.getByRole('alert')).toContainText('Request failed')
 
   saveStatus = 200
   await confirmUnlink.click()
@@ -2084,6 +2224,7 @@ test('server update notification skips one version without hiding Settings or ex
       return null
     }
   })
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const pathname = new URL(route.request().url()).pathname
     if (pathname.endsWith('/updates/notes')) {
@@ -2114,6 +2255,7 @@ test('server update notification skips one version without hiding Settings or ex
       return
     }
     if (route.request().method() === 'PUT') {
+      revision++
       skippedVersion = route.request().postDataJSON()?.version ?? null
     }
     await route.fulfill({
@@ -2121,6 +2263,7 @@ test('server update notification skips one version without hiding Settings or ex
         data: {
           current_version: '1.0.0',
           channel: 'release',
+          revision,
           check_status: 'available',
           last_success_at: '2026-09-05T00:00:00Z',
           last_failure: null,
@@ -2199,6 +2342,7 @@ test('cached update remains actionable when the latest automatic check fails', a
   const status = {
     current_version: '1.0.0',
     channel: 'release',
+    revision: 0,
     check_status: 'error',
     last_success_at: '2026-09-04T00:00:00Z',
     last_failure: {
@@ -2240,6 +2384,7 @@ for (const locale of ['en-US', 'zh-CN']) {
           data: {
             current_version: '0.1.5',
             channel: 'release',
+            revision: 0,
             check_status: 'error',
             last_success_at: null,
             last_failure: {
@@ -2276,6 +2421,7 @@ test('switching update channel persists choice, refreshes silently, and retries 
   const channelPutBodies: Array<{ channel: string }> = []
   let checkCount = 0
 
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -2296,12 +2442,14 @@ test('switching update channel persists choice, refreshes silently, and retries 
         await route.fulfill({ status: 500, json: { code: 'UPDATE_STATE_UNAVAILABLE', error: 'storage busy' } })
         return
       }
+      revision++
       channel = nextChannel
       await route.fulfill({
         json: {
           data: {
             current_version: '0.7.6',
             channel,
+            revision,
             check_status: 'idle',
             last_success_at: null,
             last_failure: null,
@@ -2319,6 +2467,7 @@ test('switching update channel persists choice, refreshes silently, and retries 
         data: {
           current_version: '0.7.6',
           channel,
+          revision,
           check_status: channel === 'beta' ? 'available' : 'up-to-date',
           last_success_at: '2026-11-25T00:00:00Z',
           last_failure: null,
@@ -2375,6 +2524,7 @@ test('switching a prerelease installation to Release explains waiting for next s
   await prepareApp(page)
   let channel: 'release' | 'beta' = 'beta'
 
+  let revision = 0
   await page.route('**/api/v1/updates**', async (route) => {
     const request = route.request()
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
@@ -2386,6 +2536,7 @@ test('switching a prerelease installation to Release explains waiting for next s
         'channel' in payload &&
         (payload.channel === 'release' || payload.channel === 'beta')
       ) {
+        revision++
         channel = payload.channel
       }
     }
@@ -2394,6 +2545,7 @@ test('switching a prerelease installation to Release explains waiting for next s
         data: {
           current_version: '0.8.0-beta.1',
           channel,
+          revision,
           check_status: 'up-to-date',
           last_success_at: '2026-11-25T00:00:00Z',
           last_failure: null,
@@ -2704,9 +2856,9 @@ test('credential protection distinguishes failed saves, unavailable observations
         await route.fulfill({ status: 503, json: { error: 'Fixture save unavailable' } })
         return
       }
-      saved = route.request().postDataJSON().value
+      saved = String(route.request().postDataJSON().setting.value)
     }
-    await route.fulfill({ json: { data: saved } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.route('**/api/v1/reversible-redaction/**', async (route) => {
     const path = new URL(route.request().url()).pathname
@@ -2734,7 +2886,7 @@ test('credential protection distinguishes failed saves, unavailable observations
   await toggle.click({ force: true })
   expect(saveAttempts).toBe(1)
   releaseSave()
-  const saveError = page.getByRole('alert').filter({ hasText: 'Fixture save unavailable' })
+  const saveError = page.getByRole('alert').filter({ hasText: 'The request failed.' })
   await expect(saveError).toBeVisible()
   await expect(toggle).not.toBeChecked()
   await expect(toggle).toBeEnabled()
@@ -2755,11 +2907,12 @@ test('credential protection distinguishes failed saves, unavailable observations
   await catalog.getByRole('button', { name: 'Retry', exact: true }).click()
   await expect(page.locator('#credential-rule-search')).toBeVisible()
   await page.getByRole('tab', { name: 'Hit records', exact: true }).click()
-  await expect(timeline.getByRole('alert')).toContainText('Hit records are unavailable.')
+  await expect(timeline.getByRole('alert').filter({ hasText: 'Hit records are unavailable.' })).toBeVisible()
   await expect(timeline.getByText('No credential mappings were created in this period.', { exact: false })).toHaveCount(
     0,
   )
-  await timeline.getByRole('button', { name: 'Retry', exact: true }).click()
+  for (const button of (await timeline.getByRole('button', { name: 'Retry', exact: true }).all()).reverse())
+    await button.click()
   await expect(
     timeline.getByText('No credential mappings were created in this period.', { exact: false }),
   ).toBeVisible()
@@ -2777,13 +2930,15 @@ test('credential protection distinguishes failed saves, unavailable observations
   expect(saveAttempts).toBe(2)
 })
 
-test('credential protection separates setting load failure from empty rules and observations', async ({ page }) => {
+test('credential protection separates setting load failure from invalid rules and empty observations', async ({
+  page,
+}) => {
   let settingsUnavailable = true
   await page.route('**/api/v1/settings/reversible_redaction_enabled', async (route) => {
     await route.fulfill(
       settingsUnavailable
         ? { status: 503, json: { error: 'Fixture settings unavailable' } }
-        : { json: { data: 'false' } },
+        : { json: { data: settingResponse(route, 'false') } },
     )
   })
   await page.route('**/api/v1/reversible-redaction/**', async (route) => {
@@ -2806,9 +2961,13 @@ test('credential protection separates setting load failure from empty rules and 
   await expect(page.getByRole('switch')).toBeDisabled()
   await expect(page.getByText('No credential mappings were created in this period.', { exact: false })).toBeVisible()
   await page.getByRole('tab', { name: /Current rules/ }).click()
-  await expect(page.getByText('No rules are bundled with this instance.', { exact: true })).toBeVisible()
+  await expect(page.getByRole('tabpanel').getByRole('alert')).toContainText('Rules could not be loaded.')
   settingsUnavailable = false
-  await page.getByRole('button', { name: 'Retry', exact: true }).click()
+  await page
+    .getByRole('region')
+    .filter({ hasText: 'Credential protection settings could not be loaded.' })
+    .getByRole('button', { name: 'Retry', exact: true })
+    .click()
   await expect(page.getByRole('switch')).toBeEnabled()
   await expect(page.getByRole('switch')).not.toBeChecked()
 })
@@ -2824,9 +2983,9 @@ test('a settings Sheet closes freely when clean and confirms before discarding a
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
       writes.push(route.request().postDataJSON())
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const proxySection = page.locator('#proxy')
@@ -2882,9 +3041,9 @@ test('a settings Sheet is locked while saving and closes without asking after a 
       const deferred = Promise.withResolvers<void>()
       release = deferred.resolve
       await deferred.promise
-      saved = JSON.parse(route.request().postDataJSON().value)
+      saved = route.request().postDataJSON().setting.value
     }
-    await route.fulfill({ json: { data: JSON.stringify(saved) } })
+    await route.fulfill({ json: { data: settingResponse(route, saved) } })
   })
   await page.goto('/settings?view=network')
   const sheet = page.getByRole('dialog', { name: 'Edit proxy' })
@@ -2907,10 +3066,10 @@ test('switching settings groups with a dirty inline input asks first and stays q
   let savedRetention = '7'
   await page.route('**/api/v1/settings/log_retention_days', async (route) => {
     if (route.request().method() === 'PUT') {
-      savedRetention = route.request().postDataJSON().value as string
-      return route.fulfill({ json: { data: null } })
+      savedRetention = String(route.request().postDataJSON().setting.value)
+      return route.fulfill({ json: { data: settingResponse(route) } })
     }
-    await route.fulfill({ json: { data: savedRetention } })
+    await route.fulfill({ json: { data: settingResponse(route, savedRetention) } })
   })
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
@@ -2992,7 +3151,7 @@ test('platform task model setting supports configure, unavailable recovery, clea
         ? { route_id: matched.id, status: 'available', route: matched, eligible_routes: routes }
         : { route_id: null, status: 'unset', route: null, eligible_routes: routes }
     }
-    await route.fulfill({ json: { data: current } })
+    await route.fulfill({ json: { data: { revision: 1, ...current } } })
   })
 
   await page.goto('/settings?view=general')
@@ -3007,7 +3166,7 @@ test('platform task model setting supports configure, unavailable recovery, clea
 
   rejectNextSave = true
   await dialog.getByRole('button', { name: 'Save' }).click()
-  await expect(dialog).toContainText('Selected route is no longer eligible')
+  await expect(dialog).toContainText('The configured platform task model is currently unavailable')
   await expect(dialog).toBeVisible()
 
   await dialog.getByRole('button', { name: 'Save' }).click()
@@ -3083,6 +3242,7 @@ test('in-app bilingual release notes switch locale without refetching and mark E
         data: {
           current_version: '0.7.8',
           channel: 'release',
+          revision: 0,
           check_status: 'available',
           last_success_at: '2026-12-01T00:00:00Z',
           last_failure: null,
@@ -3170,6 +3330,7 @@ test('signing in via /login loads current version before navigating to Settings'
           data: {
             current_version: '0.7.9',
             channel: 'release',
+            revision: 0,
             check_status: 'up-to-date',
             last_success_at: '2026-12-01T00:00:00Z',
             last_failure: null,
@@ -3186,6 +3347,7 @@ test('signing in via /login loads current version before navigating to Settings'
         data: {
           current_version: '0.7.9',
           channel: 'release',
+          revision: 0,
           check_status: 'idle',
           last_success_at: null,
           last_failure: null,

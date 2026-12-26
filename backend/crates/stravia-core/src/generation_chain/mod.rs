@@ -36,6 +36,7 @@ mod materialize;
 pub(crate) use materialize::PrefixRebuild;
 mod pending;
 mod project;
+mod replay;
 mod soft_lineage;
 mod store;
 mod turn_lineage;
@@ -275,16 +276,28 @@ pub struct GenerationChain {
     soft_lineage: soft_lineage::SoftLineageIndex,
 }
 
-/// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，避免
-/// `admit_user_prompt` 再次从第 0 条重算整段历史与 controls 指纹。
+/// 发现阶段对不可变 `admission_input` 算出的 canonical 前缀摘要，包装
+/// `CanonicalPrefixView` 以复用 `history_controls_hash` 与快照绑定校验，避免
+/// `admit_user_prompt` 及后续路由再次从第 0 条重算整段历史与 controls 指纹。
 #[derive(Clone)]
 pub(super) struct DiscoveryHashCache {
-    pub(super) request_ptr: usize,
-    pub(super) controls_hash: [u8; 32],
+    pub(super) prefix_view: stravia_runtime_contract::protocol::ir::CanonicalPrefixView,
     pub(super) hashed_items: usize,
     pub(super) tail_hash: [u8; 32],
     pub(super) tail_units: usize,
     pub(super) prefixes: Vec<(i64, String)>,
+}
+
+impl DiscoveryHashCache {
+    #[inline]
+    pub(super) fn matches_request(&self, request: &Arc<AiRequest>) -> bool {
+        self.prefix_view.matches_request(request)
+    }
+
+    #[inline]
+    pub(super) fn controls_hash(&self) -> [u8; 32] {
+        self.prefix_view.history_controls_hash()
+    }
 }
 
 /// 准入阶段对不可变 `admission_input` 全量 `items` 算出的 canonical 摘要，供
@@ -302,8 +315,11 @@ pub(crate) struct GenerationChainWrite {
     // Legs share immutable ancestry and input snapshots; execution edits detach
     // only their effective request, never the client delta or another leg.
     parent: Arc<ActiveGenerationChain>,
+    /// 客户端有损回传时，会话状态改由更近的节点提供；准入时取用。
+    replayed: Option<replay::ReplayedParent>,
     request_delta: Arc<AiRequest>,
     admission_input: Arc<AiRequest>,
+    prefix_view: Option<stravia_runtime_contract::protocol::ir::CanonicalPrefixView>,
     discovery_hash_cache: Option<DiscoveryHashCache>,
     admission_hash_cache: Option<AdmissionHashCache>,
     prompt_admission: Option<crate::storage::PromptAdmission>,
@@ -337,8 +353,10 @@ impl Clone for GenerationChainWrite {
             chain: self.chain.clone(),
             principal: self.principal.clone(),
             parent: Arc::clone(&self.parent),
+            replayed: self.replayed.clone(),
             request_delta: Arc::clone(&self.request_delta),
             admission_input: Arc::clone(&self.admission_input),
+            prefix_view: self.prefix_view.clone(),
             discovery_hash_cache: self.discovery_hash_cache.clone(),
             admission_hash_cache: self.admission_hash_cache,
             prompt_admission: self.prompt_admission.clone(),
@@ -365,13 +383,15 @@ const RESPONSES_WARMUP_NAMESPACE: &str = "responses:warmup";
 
 #[derive(Clone)]
 pub(crate) enum GenerationSource {
-    Target(crate::history_marker::ThinkingSource),
+    Target(stravia_runtime_contract::thinking_provenance::ThinkingSource),
     Hook { protocol: ProtocolId },
     Warmup,
 }
 
 impl GenerationSource {
-    pub(crate) fn thinking_source(&self) -> Option<crate::history_marker::ThinkingSource> {
+    pub(crate) fn thinking_source(
+        &self,
+    ) -> Option<stravia_runtime_contract::thinking_provenance::ThinkingSource> {
         match self {
             Self::Target(source) => Some(source.clone()),
             Self::Hook { .. } | Self::Warmup => None,
@@ -381,6 +401,7 @@ impl GenerationSource {
 
 #[derive(Clone)]
 struct StagedGeneration {
+    child_marker: Option<String>,
     response: AiResponse,
     upstream_response_id: Option<String>,
     effective_state: GenerationChainState,
@@ -991,6 +1012,7 @@ impl GenerationChain {
             .await;
         let mut workspace = DiscoveryWorkspace::new(&principal, false);
         let mut write = self.begin_ready(principal, request, &mut workspace).await?;
+        write.replayed = self.replayed_parent(&write, &mut workspace).await;
         write.finish_discovery(workspace);
         Ok(write)
     }
@@ -1080,8 +1102,7 @@ impl GenerationChain {
                 if let Some(source) = native.source_generation_id.as_deref() {
                     self.require_ancestor(&principal, parent_id, source).await?;
                 }
-                let delta_items = request_delta.items[discovered.matched_items..].to_vec();
-                Arc::make_mut(&mut request_delta).items = delta_items;
+                project::retain_discovered_delta(&mut request_delta, discovered.matched_items);
                 request = discovered_request;
                 let mut active = discovered.active;
                 active.compaction_input_range = Some(native_range);
@@ -1146,9 +1167,7 @@ impl GenerationChain {
                 parent.replacement_client_items = Some(replacement_client_items);
                 parent.compaction_input_range = Some(native_range.clone());
                 if let Some((count, _)) = source_prefix {
-                    Arc::make_mut(&mut request_delta)
-                        .items
-                        .drain(..leading_controls + count);
+                    project::retain_discovered_delta(&mut request_delta, leading_controls + count);
                 } else if native.user_prompt_metadata.is_some() || native.logical_turn.is_some() {
                     // Only a proved source prefix before the native window is
                     // old. A matching suffix remains newly admitted input.
@@ -1168,9 +1187,7 @@ impl GenerationChain {
                         if native_range.start > leading_controls {
                             parent.ordinal_delta_unproven = true;
                         }
-                        Arc::make_mut(&mut request_delta)
-                            .items
-                            .drain(..native_range.end);
+                        project::retain_discovered_delta(&mut request_delta, native_range.end);
                     }
                 } else {
                     parent.ordinal_delta_unproven = true;
@@ -1197,8 +1214,7 @@ impl GenerationChain {
                 .await
             {
                 Ok(Some(discovered)) => {
-                    let delta_items = request_delta.items[discovered.matched_items..].to_vec();
-                    Arc::make_mut(&mut request_delta).items = delta_items;
+                    project::retain_discovered_delta(&mut request_delta, discovered.matched_items);
                     discovered.active
                 }
                 Ok(None) | Err(_) => ActiveGenerationChain::default(),
@@ -1249,13 +1265,18 @@ impl GenerationChain {
         }
 
         let discovery_hash_cache = workspace.clone_hash_cache_for(&admission_input);
+        let prefix_view = discovery_hash_cache
+            .as_ref()
+            .map(|cache| cache.prefix_view.clone());
 
         Ok(GenerationChainWrite {
             chain: self.clone(),
             principal,
             parent: Arc::new(parent),
+            replayed: None,
             request_delta,
             admission_input,
+            prefix_view,
             discovery_hash_cache,
             admission_hash_cache: None,
             prompt_admission: None,
@@ -1326,6 +1347,9 @@ impl GenerationChain {
         let source_prefix = self
             .compaction_source_prefix(&principal, &source_request_arc, false, workspace)
             .await?;
+        // 释放 discovery 在 workspace 中对临时 `source_request_arc` 持有的哈希缓存强引用，
+        // 使下方 `Arc::unwrap_or_clone` 恢复零拷贝解包，且不影响随后 `begin_ready` 对原始 `request` 的探索。
+        workspace.clear_hash_cache_for(&source_request_arc);
         let mut source_request = Arc::unwrap_or_clone(source_request_arc);
         let mut write = self.begin_ready(principal, request, workspace).await?;
         let Some((matched_items, source_id)) = source_prefix else {

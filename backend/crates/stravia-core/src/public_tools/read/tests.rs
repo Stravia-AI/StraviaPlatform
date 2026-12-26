@@ -109,6 +109,7 @@ async fn document_fixture() -> (
     let context = ToolExecutionContext {
         request_id: "doc".into(),
         run_id: "doc".into(),
+        tool_call_id: None,
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::FULL,
@@ -322,6 +323,7 @@ async fn search_report_delivery_keeps_sources_and_continues_only_the_answer() {
     let context = ToolExecutionContext {
         request_id: "delivery".into(),
         run_id: "delivery".into(),
+        tool_call_id: None,
         interaction_id: None,
         principal: Principal::new("owner"),
         read_scope: ReadExposureScope::FULL,
@@ -718,6 +720,7 @@ async fn search_source_path_resolves_turn_url_follows_final_url_and_applies_sele
     let context = ToolExecutionContext {
         request_id: "source-read".into(),
         run_id: "source-read".into(),
+        tool_call_id: None,
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::new(true, false),
@@ -1025,7 +1028,45 @@ impl stravia_web_access::WebProviderAdapter for WorkerFetchAdapter {
     }
 }
 
-async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
+#[derive(Default)]
+pub(crate) struct FetchProjects {
+    pub(crate) keys: parking_lot::Mutex<Vec<(String, String)>>,
+    pub(crate) users: parking_lot::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl crate::web_access::PublicReadFetchPolicyHook for FetchProjects {
+    async fn evaluate(
+        &self,
+        request: &crate::web_access::PublicReadFetchPolicyRequest<'_>,
+    ) -> crate::web_access::PublicReadFetchPolicyDecision {
+        self.keys
+            .lock()
+            .push((request.api_key_id.into(), request.project_id.into()));
+        crate::web_access::PublicReadFetchPolicyDecision::FailClosed {
+            public_message: "host policy reached".into(),
+            fallback_reason: None,
+            metadata: Default::default(),
+        }
+    }
+
+    async fn evaluate_cli(
+        &self,
+        _url: &str,
+        user: &str,
+        project: &str,
+    ) -> crate::web_access::PublicReadFetchPolicyDecision {
+        self.users.lock().push((user.into(), project.into()));
+        crate::web_access::PublicReadFetchPolicyDecision::DirectStage2 {
+            provider_kind_or_id: None,
+            fail_closed: true,
+            fallback_reason: "forbidden for CLI".into(),
+            metadata: Default::default(),
+        }
+    }
+}
+
+pub(crate) async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
     enable_web_search_gate(gateway, true).await;
     let key = gateway
         .admin()
@@ -1045,6 +1086,7 @@ async fn web_read_context(gateway: &crate::Gateway) -> ToolExecutionContext {
     ToolExecutionContext {
         request_id: "web-read-req".into(),
         run_id: "web-read-run".into(),
+        tool_call_id: None,
         interaction_id: None,
         principal: Principal::new(key.id),
         read_scope: ReadExposureScope::new(true, false),

@@ -25,7 +25,7 @@ from tests.common.observation_contents import (
     ref_ids,
     scan_contents,
 )
-from tests.e2e.admin.test_credential_protection import MASK_TOKEN, discovery_hit, key_discoveries
+from tests.e2e.admin.test_credential_protection import discovery_hit, key_discoveries
 from tests.e2e.admin.test_reversible_redaction import SECRET, REFERENCE, age_out_mapping, echo_provider, set_enabled
 from tests.e2e.admin.test_observations import (
     _create_route,
@@ -285,12 +285,10 @@ def test_contents_and_detail_mask_credentials_and_hit_detail_degrades_after_mapp
 
             age_out_mapping(env, reference.group())
 
-            # 映射回收后命中详情走既有退化路径：正文仍可取、仍被遮蔽，但依据由映射退化为规则。
+            # 无法用映射核对字段覆盖收据时，不再依靠规则猜测命中位置。
             after = discovery_hit(env, row["id"])
-            assert after["state"] == "available" and after["masked"] is True
-            assert after["hit_basis"] == "rule"
-            assert SECRET not in json.dumps(after) and after["text"] == "token " + MASK_TOKEN
-            assert any(match["hit"] and match["rule_id"] == "github-pat" for match in after["matches"])
+            assert after == {"state": "unavailable", "field": before["field"], "reason": "missing"}
+            assert SECRET not in json.dumps(after)
             # 主体已没有有效映射，内容端点不再扫描（遮蔽以现有映射为准），ETag 随正文变化而变化。
             assert etag_of(fetch_contents_raw(env, ids)[1]) != first_etag
         finally:

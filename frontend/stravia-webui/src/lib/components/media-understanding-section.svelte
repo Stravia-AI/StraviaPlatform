@@ -1,7 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
-import { createSnapshotWriter } from '#lib/snapshot-writer.js'
+import { useQueryClient } from '@tanstack/svelte-query'
+import { webWriter } from '#lib/admin-client.js'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -17,16 +18,17 @@ import * as Field from '#lib/components/ui/field/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
-import type { MediaUnderstandingConfigView, MediaUnderstandingKindConfig, ThinkingLevel } from '#lib/types.js'
+import type { MediaUnderstandingConfigView, ThinkingLevel } from '#lib/types.js'
 
 interface Props {
   kind: 'image'
-  config: MediaUnderstandingKindConfig
+  config: MediaUnderstandingConfigView['image']
 }
 
 let { kind, config }: Props = $props()
 
-const write = createSnapshotWriter<MediaUnderstandingConfigView>(() => ['media-understanding-config'])
+const writer = webWriter(useQueryClient(), 'media-understanding-config')
+const write = (action: () => Promise<MediaUnderstandingConfigView>) => writer.save('', action)
 
 const labels = {
   title: () => m.media_understanding_image_title(),
@@ -69,7 +71,9 @@ const savedBindingReady = $derived(
   Boolean(savedModel && config.thinking_level && savedModel.supported_thinking_levels.includes(config.thinking_level)),
 )
 
+let revision = 0
 function openEditor(): void {
+  revision = config.revision
   modelId = savedModel?.id ?? ''
   thinkingLevel = supportedThinkingLevel(savedModel, config.thinking_level)
   saveError = ''
@@ -77,11 +81,16 @@ function openEditor(): void {
 }
 
 async function toggleEnabled(enabled: boolean): Promise<void> {
-  if (saving || toggleSaving || enabled === config.enabled || (enabled && !savedBindingReady)) return
+  if (writer.locked() || saving || toggleSaving || enabled === config.enabled || (enabled && !savedBindingReady)) return
   toggleSaving = true
   toggleError = ''
   try {
-    const input = { enabled, model_id: config.model_id, thinking_level: config.thinking_level }
+    const input = {
+      revision: config.revision,
+      enabled,
+      model_id: config.model_id,
+      thinking_level: config.thinking_level,
+    }
     await write(() => admin.mediaUnderstanding.update(kind, input))
   } catch (error) {
     toggleError = localizeBackendErrorMessage(error)
@@ -91,11 +100,16 @@ async function toggleEnabled(enabled: boolean): Promise<void> {
 }
 
 async function save(): Promise<void> {
-  if (saving || toggleSaving || !canSaveDraft) return
+  if (writer.locked() || saving || toggleSaving || !canSaveDraft) return
   saving = true
   saveError = ''
   try {
-    const input = { enabled: config.enabled, model_id: modelId || null, thinking_level: thinkingLevel || null }
+    const input = {
+      revision,
+      enabled: config.enabled,
+      model_id: modelId || null,
+      thinking_level: thinkingLevel || null,
+    }
     await write(() => admin.mediaUnderstanding.update(kind, input))
     editorOpen = false
     toast.success(m.media_understanding_settings_saved())
@@ -129,7 +143,7 @@ function selectThinkingLevel(value?: string): void {
       {#if toggleSaving}<Spinner />{/if}
       <Switch
         bind:checked={() => config.enabled, (value: boolean) => void toggleEnabled(value)}
-        disabled={saving || toggleSaving || (!config.enabled && !savedBindingReady)}
+        disabled={writer.locked() || saving || toggleSaving || (!config.enabled && !savedBindingReady)}
         aria-busy={toggleSaving}
         aria-labelledby={titleId}
         aria-describedby={descriptionId} />
@@ -167,7 +181,7 @@ function selectThinkingLevel(value?: string): void {
   bind:open={editorOpen}
   title={labels.editBinding()}
   submitLabel={labels.saveBinding()}
-  submitDisabled={toggleSaving || !canSaveDraft}
+  submitDisabled={writer.locked() || toggleSaving || !canSaveDraft}
   {saving}
   error={saveError}
   draft={() => ({ modelId, thinkingLevel })}

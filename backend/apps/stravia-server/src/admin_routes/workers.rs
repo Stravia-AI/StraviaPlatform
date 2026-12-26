@@ -1,59 +1,480 @@
-use std::collections::HashMap;
-use std::convert::Infallible;
-use std::time::{Duration, Instant};
-use stravia_admin::GatewayAdminExt;
+mod components;
+mod events;
+mod model_schema;
+mod models;
+mod nodes;
+mod schema;
+#[cfg(test)]
+mod tests;
+use super::worker_redaction;
 
+use axum::Extension;
 use axum::Json;
-use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use futures::stream;
-use serde::Deserialize;
-use stravia_admin::worker_components::{
-    ComponentInstallApiRequest, ComponentPreflightApiRequest, ComponentUninstallApiRequest,
+use stravia_admin::identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
 };
-use stravia_admin::worker_models::{
-    DeleteWorkerModelQuery, EnqueueModelDownloadRequest, HubResolveApiRequest,
-    ImportLocalModelsApiRequest, ModelCardApiRequest, ProbeLocalModelsApiRequest,
-    RecordLicenseAcceptanceRequest, StorageGcApiRequest, UpdateWorkerModelRequest,
-    WorkerModelDiscoverQuery,
+use stravia_admin::workers::WorkerAdminError;
+use stravia_api_contract::{
+    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
 };
-use stravia_admin::workers::{
-    CreateWorkerRequest, DrainWorkerRequest, IssueEnrollmentTokenRequest, PutHubCredentialRequest,
-    UpdateWorkerRequest, WorkerAdminError,
-};
-use stravia_core::Gateway;
-use stravia_worker::{WorkerDownloadSettings, WorkerEvent};
-use stravia_worker_contract::ModelDownloadStage;
-use tokio::sync::broadcast;
 
 use super::status::{err, resource_in_use_response};
+use crate::operations::OperationRegistry;
+use components::*;
+use events::*;
+use models::*;
+use nodes::*;
 
-const TELEMETRY_THROTTLE_INTERVAL: Duration = Duration::from_secs(2);
-const MODEL_DOWNLOAD_THROTTLE_INTERVAL: Duration = Duration::from_millis(500);
-
-#[derive(Debug, Deserialize)]
-pub(super) struct WorkerTasksQuery {
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    limit: Option<usize>,
+macro_rules! worker_meta {
+ ($id:literal,[$($cmd:literal),+],$action:ident,$guard:ident,$secret:literal)=>{ OperationMeta{operation_id:$id,command:&[$($cmd),+],permissions:&[Permission{resource:"worker",action:Action::$action}],guard:Guard::$guard,secret_output:$secret,idempotency:Idempotency::None,dry_run:false,sources:&[]}};
 }
 
-#[derive(Debug, Deserialize)]
-pub(super) struct WorkerEventsQuery {
-    #[serde(default)]
-    worker_id: Option<String>,
+pub(super) fn operations() -> OperationRegistry {
+    let mut registry = OperationRegistry::default()
+        .routes(utoipa_axum::routes!(list_worker_models_handler))
+        .expect("invalid worker_model_list route")
+        .routes(utoipa_axum::routes!(discover_worker_models_handler))
+        .expect("invalid worker_model_discover route")
+        .routes(utoipa_axum::routes!(hub_resolve_worker_models_handler))
+        .expect("invalid worker_model_hub_resolve route")
+        .routes(utoipa_axum::routes!(fetch_worker_model_card_handler))
+        .expect("invalid worker_model_card route")
+        .routes(utoipa_axum::routes!(
+            record_worker_model_license_acceptance_handler
+        ))
+        .expect("invalid worker_model_accept_license route")
+        .routes(utoipa_axum::routes!(probe_local_worker_models_handler))
+        .expect("invalid worker_model_probe_local route")
+        .routes(utoipa_axum::routes!(import_local_worker_models_handler))
+        .expect("invalid worker_model_import_local route")
+        .routes(utoipa_axum::routes!(update_worker_model_handler))
+        .expect("invalid worker_model_update route")
+        .routes(utoipa_axum::routes!(delete_worker_model_handler))
+        .expect("invalid worker_model_delete route")
+        .routes(utoipa_axum::routes!(check_worker_model_update_handler))
+        .expect("invalid worker_model_check_update route")
+        .routes(utoipa_axum::routes!(list_worker_model_downloads_handler))
+        .expect("invalid worker_download_list route")
+        .routes(utoipa_axum::routes!(enqueue_worker_model_download_handler))
+        .expect("invalid worker_download_enqueue route")
+        .routes(utoipa_axum::routes!(pause_worker_model_download_handler))
+        .expect("invalid worker_download_pause route")
+        .routes(utoipa_axum::routes!(resume_worker_model_download_handler))
+        .expect("invalid worker_download_resume route")
+        .routes(utoipa_axum::routes!(retry_worker_model_download_handler))
+        .expect("invalid worker_download_retry route")
+        .routes(utoipa_axum::routes!(cancel_worker_model_download_handler))
+        .expect("invalid worker_download_cancel route")
+        .routes(utoipa_axum::routes!(gc_worker_storage_handler))
+        .expect("invalid worker_storage_gc route")
+        .routes(utoipa_axum::routes!(worker_events_handler))
+        .expect("invalid worker_events route")
+        .routes(utoipa_axum::routes!(get_worker_download_settings_handler))
+        .expect("invalid worker_download_settings_get route")
+        .routes(utoipa_axum::routes!(
+            update_worker_download_settings_handler
+        ))
+        .expect("invalid worker_download_settings_update route")
+        .routes(utoipa_axum::routes!(get_worker_hub_credentials_handler))
+        .expect("invalid worker_hub_credentials_get route")
+        .routes(utoipa_axum::routes!(put_worker_hub_credential_handler))
+        .expect("invalid worker_hub_credentials_put route")
+        .routes(utoipa_axum::routes!(delete_worker_hub_credential_handler))
+        .expect("invalid worker_hub_credentials_delete route")
+        .routes(utoipa_axum::routes!(list_worker_components_handler))
+        .expect("invalid worker_component_list route")
+        .routes(utoipa_axum::routes!(uninstall_worker_component_handler))
+        .expect("invalid worker_component_uninstall route")
+        .routes(utoipa_axum::routes!(preflight_worker_component_handler))
+        .expect("invalid worker_component_preflight route")
+        .routes(utoipa_axum::routes!(install_worker_component_handler))
+        .expect("invalid worker_component_install route")
+        .routes(utoipa_axum::routes!(list_workers_handler))
+        .expect("invalid worker_list route")
+        .routes(utoipa_axum::routes!(create_worker_handler))
+        .expect("invalid worker_create route")
+        .routes(utoipa_axum::routes!(get_worker_handler))
+        .expect("invalid worker_get route")
+        .routes(utoipa_axum::routes!(update_worker_handler))
+        .expect("invalid worker_update route")
+        .routes(utoipa_axum::routes!(delete_worker_handler))
+        .expect("invalid worker_delete route")
+        .routes(utoipa_axum::routes!(drain_worker_handler))
+        .expect("invalid worker_drain route")
+        .routes(utoipa_axum::routes!(activate_worker_handler))
+        .expect("invalid worker_activate route")
+        .routes(utoipa_axum::routes!(disable_worker_handler))
+        .expect("invalid worker_disable route")
+        .routes(utoipa_axum::routes!(revoke_worker_handler))
+        .expect("invalid worker_revoke route")
+        .routes(utoipa_axum::routes!(list_enrollment_tokens_handler))
+        .expect("invalid worker_enrollment_list route")
+        .routes(utoipa_axum::routes!(issue_enrollment_token_handler))
+        .expect("invalid worker_enrollment_issue route")
+        .routes(utoipa_axum::routes!(revoke_enrollment_token_handler))
+        .expect("invalid worker_enrollment_revoke route")
+        .routes(utoipa_axum::routes!(rotate_worker_credentials_handler))
+        .expect("invalid worker_credentials_rotate route")
+        .routes(utoipa_axum::routes!(list_worker_tasks_handler))
+        .expect("invalid worker_tasks route")
+        .routes(utoipa_axum::routes!(get_worker_telemetry_history_handler))
+        .expect("invalid worker_telemetry route")
+        .routes(utoipa_axum::routes!(switch_remote_worker))
+        .expect("invalid remote worker switch route");
+    registry.operations.extend([
+        worker_meta!(
+            "worker_model_list",
+            ["worker", "model", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_discover",
+            ["worker", "model", "discover"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_hub_resolve",
+            ["worker", "model", "hub-resolve"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_card",
+            ["worker", "model", "card"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_accept_license",
+            ["worker", "model", "accept-license"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_probe_local",
+            ["worker", "model", "probe-local"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_model_import_local",
+            ["worker", "model", "import-local"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_update",
+            ["worker", "model", "update"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_delete",
+            ["worker", "model", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_model_check_update",
+            ["worker", "model", "check-update"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_list",
+            ["worker", "download", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_enqueue",
+            ["worker", "download", "enqueue"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_pause",
+            ["worker", "download", "pause"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_resume",
+            ["worker", "download", "resume"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_retry",
+            ["worker", "download", "retry"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_download_cancel",
+            ["worker", "download", "cancel"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_storage_gc",
+            ["worker", "storage", "gc"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_events", ["worker", "events"], Read, Direct, false),
+        worker_meta!(
+            "worker_download_settings_get",
+            ["worker", "download-settings", "get"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_download_settings_update",
+            ["worker", "download-settings", "update"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_get",
+            ["worker", "hub-credentials", "get"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_put",
+            ["worker", "hub-credentials", "put"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_hub_credentials_delete",
+            ["worker", "hub-credentials", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_component_list",
+            ["worker", "component", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_component_uninstall",
+            ["worker", "component", "uninstall"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_component_preflight",
+            ["worker", "component", "preflight"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_component_install",
+            ["worker", "component", "install"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_list", ["worker", "list"], Read, Direct, false),
+        worker_meta!("worker_create", ["worker", "create"], Write, Confirm, true),
+        worker_meta!("worker_get", ["worker", "get"], Read, Direct, false),
+        worker_meta!("worker_update", ["worker", "update"], Write, Confirm, false),
+        worker_meta!(
+            "worker_delete",
+            ["worker", "delete"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_drain", ["worker", "drain"], Write, Confirm, false),
+        worker_meta!(
+            "worker_activate",
+            ["worker", "activate"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_disable",
+            ["worker", "disable"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_revoke", ["worker", "revoke"], Write, Confirm, false),
+        worker_meta!(
+            "worker_enrollment_list",
+            ["worker", "enrollment", "list"],
+            Read,
+            Direct,
+            false
+        ),
+        worker_meta!(
+            "worker_enrollment_issue",
+            ["worker", "enrollment", "issue"],
+            Write,
+            Confirm,
+            true
+        ),
+        worker_meta!(
+            "worker_enrollment_revoke",
+            ["worker", "enrollment", "revoke"],
+            Delete,
+            Confirm,
+            false
+        ),
+        worker_meta!(
+            "worker_credentials_rotate",
+            ["worker", "credentials", "rotate"],
+            Write,
+            Confirm,
+            false
+        ),
+        worker_meta!("worker_tasks", ["worker", "tasks"], Read, Direct, false),
+        worker_meta!(
+            "worker_telemetry",
+            ["worker", "telemetry"],
+            Read,
+            Direct,
+            false
+        ),
+    ]);
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+        command: &["worker", "inspect"],
+        operations: &[
+            "worker_get",
+            "worker_tasks",
+            "worker_telemetry",
+            "worker_enrollment_list",
+        ],
+    }));
+    registry.operations.push(OperationMeta {
+        operation_id: "worker_switch_remote",
+        command: &["worker", "switch-remote"],
+        permissions: &[Permission {
+            resource: "worker",
+            action: Action::Write,
+        }],
+        guard: Guard::Confirm,
+        secret_output: false,
+        idempotency: Idempotency::None,
+        dry_run: false,
+        sources: &[],
+    });
+    registry.tasks.push(TaskSpec::Executable(ExecutableTask {
+        command: &["worker", "transfer-slot"],
+        operations: &["worker_switch_remote"],
+    }));
+    registry.tasks.extend([
+        TaskSpec::Executable(ExecutableTask {
+            command: &["worker", "manage-models"],
+            operations: &[
+                "worker_model_list",
+                "worker_model_discover",
+                "worker_model_hub_resolve",
+                "worker_model_card",
+                "worker_model_accept_license",
+                "worker_model_probe_local",
+                "worker_model_import_local",
+                "worker_model_update",
+                "worker_model_delete",
+                "worker_model_check_update",
+            ],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["worker", "manage-downloads"],
+            operations: &[
+                "worker_download_list",
+                "worker_download_enqueue",
+                "worker_download_pause",
+                "worker_download_resume",
+                "worker_download_retry",
+                "worker_download_cancel",
+            ],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["worker", "clean-storage"],
+            operations: &["worker_storage_gc"],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["worker", "configure-downloads"],
+            operations: &[
+                "worker_download_settings_get",
+                "worker_download_settings_update",
+                "worker_hub_credentials_get",
+                "worker_hub_credentials_put",
+                "worker_hub_credentials_delete",
+            ],
+        }),
+        TaskSpec::Executable(ExecutableTask {
+            command: &["worker", "manage-components"],
+            operations: &[
+                "worker_events",
+                "worker_component_list",
+                "worker_component_uninstall",
+                "worker_component_preflight",
+                "worker_component_install",
+            ],
+        }),
+    ]);
+    registry
+}
+
+type Access = (
+    Extension<AdminPrincipal>,
+    Extension<std::sync::Arc<dyn AdminAuthorizer>>,
+);
+
+async fn authorize_worker(
+    (Extension(user), Extension(auth)): &Access,
+    action: AdminAction,
+    id: Option<&str>,
+) -> anyhow::Result<()> {
+    if user.project_scopes.is_some() {
+        return Err(AuthorizationDenied::forbidden("forbidden", "Global access required").into());
+    }
+    auth.authorize(user, action, &AdminResourceRef::new("worker", id))
+        .await?;
+    Ok(())
 }
 
 fn worker_err(error: anyhow::Error) -> Response {
-    if let Some(in_use) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
-    {
-        return resource_in_use_response(in_use);
+    if error.is::<stravia_admin::OperationCommitted>() {
+        return err(error);
     }
+
     if let Some(admin_err) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<WorkerAdminError>())
@@ -104,12 +525,36 @@ fn worker_err(error: anyhow::Error) -> Response {
                 })),
             )
                 .into_response(),
+            // 组件发行包在入队前解析；入队后错误由上方 OperationCommitted 优先处理。
+            WorkerAdminError::UpstreamUnavailable {
+                code: "upstream_unavailable",
+                ..
+            } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"code":admin_err.code(),"commit_state":"none"})),
+            )
+                .into_response(),
             WorkerAdminError::UpstreamUnavailable { code, message } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
                     "code": code,
                     "error": message,
                 })),
+            )
+                .into_response(),
+            // 节点记录未删除，但连接已摘除，在途任务也已取消，不能盲目重试。
+            WorkerAdminError::DeleteDisconnectFailed(_)
+            | WorkerAdminError::DeleteAfterDisconnect(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorEnvelope {
+                    code: admin_err.code().into(),
+                    message: admin_err.to_string(),
+                    field: None,
+                    params: None,
+                    blockers: None,
+                    commit_state: stravia_api_contract::CommitState::Partial,
+                    retryable: false,
+                }),
             )
                 .into_response(),
             WorkerAdminError::InvalidInput(message) => (
@@ -122,3093 +567,11 @@ fn worker_err(error: anyhow::Error) -> Response {
                 .into_response(),
         };
     }
+    if let Some(in_use) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
+    {
+        return resource_in_use_response(in_use);
+    }
     err(error)
-}
-
-// ── Worker Node Governance ──
-
-pub(super) async fn list_workers_handler(State(gw): State<Gateway>) -> Response {
-    match gw.admin().list_workers().await {
-        Ok(workers) => Json(serde_json::json!({ "data": workers })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn create_worker_handler(
-    State(gw): State<Gateway>,
-    Json(req): Json<CreateWorkerRequest>,
-) -> Response {
-    match gw.admin().create_worker(req).await {
-        Ok(created) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": created })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn get_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().get_worker(&id).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct WorkerTelemetryHistoryQuery {
-    #[serde(default)]
-    pub window: Option<String>,
-}
-
-pub(super) async fn get_worker_telemetry_history_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Query(query): Query<WorkerTelemetryHistoryQuery>,
-) -> Response {
-    match gw
-        .admin()
-        .get_worker_telemetry_history(&id, query.window.as_deref())
-        .await
-    {
-        Ok(history) => Json(serde_json::json!({ "data": history })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn update_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateWorkerRequest>,
-) -> Response {
-    match gw.admin().update_worker(&id, req).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn delete_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().delete_worker(&id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Admin State Transitions ──
-
-pub(super) async fn drain_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    body: Option<Json<DrainWorkerRequest>>,
-) -> Response {
-    let reason = body.and_then(|Json(req)| req.reason);
-    match gw.admin().drain_worker(&id, reason).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn activate_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().activate_worker(&id).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn disable_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().disable_worker(&id).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn revoke_worker_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().revoke_worker(&id).await {
-        Ok(worker) => Json(serde_json::json!({ "data": worker })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Enrollment Tokens & Credential Rotation ──
-
-pub(super) async fn list_enrollment_tokens_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().list_enrollment_tokens(&id).await {
-        Ok(tokens) => Json(serde_json::json!({ "data": tokens })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn issue_enrollment_token_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    body: Option<Json<IssueEnrollmentTokenRequest>>,
-) -> Response {
-    let req = body.map(|Json(req)| req).unwrap_or_default();
-    match gw.admin().issue_enrollment_token(&id, req).await {
-        Ok(issued) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": issued })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn revoke_enrollment_token_handler(
-    State(gw): State<Gateway>,
-    Path((id, token_id)): Path<(String, String)>,
-) -> Response {
-    match gw.admin().revoke_enrollment_token(&id, &token_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn rotate_worker_credentials_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().rotate_worker_credentials(&id).await {
-        Ok(rotated) => Json(serde_json::json!({ "data": rotated })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Instance Download Settings & Hub Credentials ──
-
-pub(super) async fn get_worker_download_settings_handler(State(gw): State<Gateway>) -> Response {
-    match gw.admin().get_worker_download_settings().await {
-        Ok(settings) => Json(serde_json::json!({ "data": settings })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn update_worker_download_settings_handler(
-    State(gw): State<Gateway>,
-    Json(input): Json<WorkerDownloadSettings>,
-) -> Response {
-    match gw.admin().update_worker_download_settings(input).await {
-        Ok(settings) => Json(serde_json::json!({ "data": settings })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn get_worker_hub_credentials_handler(State(gw): State<Gateway>) -> Response {
-    match gw.admin().get_worker_hub_credentials().await {
-        Ok(summary) => Json(serde_json::json!({ "data": summary })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn put_worker_hub_credential_handler(
-    State(gw): State<Gateway>,
-    Json(req): Json<PutHubCredentialRequest>,
-) -> Response {
-    match gw.admin().put_worker_hub_credential(req).await {
-        Ok(summary) => Json(serde_json::json!({ "data": summary })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn delete_worker_hub_credential_handler(
-    State(gw): State<Gateway>,
-    Path(hub): Path<String>,
-) -> Response {
-    match gw.admin().delete_worker_hub_credential(&hub).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Read-Only Model Inventory & Paginated Tasks ──
-
-pub(super) async fn list_worker_models_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().list_worker_models(&id).await {
-        Ok(models) => Json(serde_json::json!({ "data": models })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn list_worker_tasks_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Query(query): Query<WorkerTasksQuery>,
-) -> Response {
-    match gw
-        .admin()
-        .list_worker_tasks(&id, query.cursor.as_deref(), query.limit)
-        .await
-    {
-        Ok(page) => Json(serde_json::json!({ "data": page })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Online Component Management & Preflight Doctor ──
-
-pub(super) async fn list_worker_components_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().list_worker_components(&id).await {
-        Ok(view) => Json(serde_json::json!({ "data": view })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn preflight_worker_component_handler(
-    State(gw): State<Gateway>,
-    Path((id, component_id)): Path<(String, String)>,
-    body: Option<Json<ComponentPreflightApiRequest>>,
-) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
-    match gw
-        .admin()
-        .preflight_worker_component(&id, &component_id, req)
-        .await
-    {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn install_worker_component_handler(
-    State(gw): State<Gateway>,
-    Path((id, component_id)): Path<(String, String)>,
-    body: Option<Json<ComponentInstallApiRequest>>,
-) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
-    match gw
-        .admin()
-        .install_worker_component(&id, &component_id, req)
-        .await
-    {
-        Ok(accepted) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "data": accepted })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn uninstall_worker_component_handler(
-    State(gw): State<Gateway>,
-    Path((id, component_id)): Path<(String, String)>,
-    Query(query): Query<ComponentUninstallApiRequest>,
-    body: Option<Json<ComponentUninstallApiRequest>>,
-) -> Response {
-    let mut req = body.map(|Json(v)| v).unwrap_or(query.clone());
-    if query.force {
-        req.force = true;
-    }
-    if req.drain_mode.is_none() {
-        req.drain_mode = query.drain_mode;
-    }
-    match gw
-        .admin()
-        .uninstall_worker_component(&id, &component_id, req)
-        .await
-    {
-        Ok(accepted) => (
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "data": accepted })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Installed Model Operations, Local Import & Storage GC ──
-
-pub(super) async fn update_worker_model_handler(
-    State(gw): State<Gateway>,
-    Path((id, engine_id, model_id)): Path<(String, String, String)>,
-    Json(req): Json<UpdateWorkerModelRequest>,
-) -> Response {
-    match gw
-        .admin()
-        .update_worker_model(&id, &engine_id, &model_id, req)
-        .await
-    {
-        Ok(item) => Json(serde_json::json!({ "data": item })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn delete_worker_model_handler(
-    State(gw): State<Gateway>,
-    Path((id, engine_id, model_id)): Path<(String, String, String)>,
-    Query(query): Query<DeleteWorkerModelQuery>,
-) -> Response {
-    match gw
-        .admin()
-        .delete_worker_model(&id, &engine_id, &model_id, query.run_gc)
-        .await
-    {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn check_worker_model_update_handler(
-    State(gw): State<Gateway>,
-    Path((id, engine_id, model_id)): Path<(String, String, String)>,
-) -> Response {
-    match gw
-        .admin()
-        .check_worker_model_update(&id, &engine_id, &model_id)
-        .await
-    {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn probe_local_worker_models_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<ProbeLocalModelsApiRequest>,
-) -> Response {
-    match gw.admin().probe_local_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn import_local_worker_models_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<ImportLocalModelsApiRequest>,
-) -> Response {
-    match gw.admin().import_local_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn gc_worker_storage_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    body: Option<Json<StorageGcApiRequest>>,
-) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_default();
-    match gw.admin().gc_worker_storage(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Zero-Catalog Model Discovery, Hub Resolve, Model Card & License Gate ──
-
-pub(super) async fn discover_worker_models_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Query(query): Query<WorkerModelDiscoverQuery>,
-) -> Response {
-    match gw.admin().discover_worker_models(&id, query).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn hub_resolve_worker_models_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<HubResolveApiRequest>,
-) -> Response {
-    match gw.admin().hub_resolve_worker_models(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn fetch_worker_model_card_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<ModelCardApiRequest>,
-) -> Response {
-    match gw.admin().fetch_worker_model_card(&id, req).await {
-        Ok(result) => Json(serde_json::json!({ "data": result })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn record_worker_model_license_acceptance_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<RecordLicenseAcceptanceRequest>,
-) -> Response {
-    match gw
-        .admin()
-        .record_worker_model_license_acceptance(&id, req)
-        .await
-    {
-        Ok(record) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": record })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Persistent Model Download Queue ──
-
-pub(super) async fn list_worker_model_downloads_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-) -> Response {
-    match gw.admin().list_worker_model_downloads(&id).await {
-        Ok(jobs) => Json(serde_json::json!({ "data": jobs })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn enqueue_worker_model_download_handler(
-    State(gw): State<Gateway>,
-    Path(id): Path<String>,
-    Json(req): Json<EnqueueModelDownloadRequest>,
-) -> Response {
-    match gw.admin().enqueue_worker_model_download(&id, req).await {
-        Ok(job) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "data": job })),
-        )
-            .into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn pause_worker_model_download_handler(
-    State(gw): State<Gateway>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Response {
-    match gw.admin().pause_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn resume_worker_model_download_handler(
-    State(gw): State<Gateway>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Response {
-    match gw.admin().resume_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn retry_worker_model_download_handler(
-    State(gw): State<Gateway>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Response {
-    match gw.admin().retry_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-pub(super) async fn cancel_worker_model_download_handler(
-    State(gw): State<Gateway>,
-    Path((id, job_id)): Path<(String, String)>,
-) -> Response {
-    match gw.admin().cancel_worker_model_download(&id, &job_id).await {
-        Ok(job) => Json(serde_json::json!({ "data": job })).into_response(),
-        Err(e) => worker_err(e),
-    }
-}
-
-// ── Single Admin SSE Stream (`GET /api/v1/workers/events`) ──
-
-#[derive(Debug, Clone)]
-struct DownloadThrottleEntry {
-    at: Instant,
-    downloaded_bytes: u64,
-    total_bytes: u64,
-    stage: ModelDownloadStage,
-}
-
-#[derive(Debug)]
-struct WorkerEventThrottleState {
-    telemetry_interval: Duration,
-    download_interval: Duration,
-    last_telemetry_emitted: HashMap<String, Instant>,
-    last_download_emitted: HashMap<(String, String), DownloadThrottleEntry>,
-}
-
-impl Default for WorkerEventThrottleState {
-    fn default() -> Self {
-        Self::new(
-            TELEMETRY_THROTTLE_INTERVAL,
-            MODEL_DOWNLOAD_THROTTLE_INTERVAL,
-        )
-    }
-}
-
-impl WorkerEventThrottleState {
-    fn new(telemetry_interval: Duration, download_interval: Duration) -> Self {
-        Self {
-            telemetry_interval,
-            download_interval,
-            last_telemetry_emitted: HashMap::new(),
-            last_download_emitted: HashMap::new(),
-        }
-    }
-
-    fn should_emit(&mut self, event: &WorkerEvent, now: Instant) -> bool {
-        match event {
-            WorkerEvent::WorkerState { .. }
-            | WorkerEvent::ComponentJob { .. }
-            | WorkerEvent::WorkerModelsChanged { .. }
-            | WorkerEvent::WorkerTasksChanged { .. } => true,
-            WorkerEvent::WorkerTelemetry { worker_id, .. } => {
-                if let Some(last) = self.last_telemetry_emitted.get(worker_id)
-                    && now.duration_since(*last) < self.telemetry_interval
-                {
-                    return false;
-                }
-                self.last_telemetry_emitted.insert(worker_id.clone(), now);
-                true
-            }
-            WorkerEvent::ModelDownload {
-                worker_id,
-                job_id,
-                progress,
-                finished,
-                ..
-            } => {
-                let key = (worker_id.clone(), job_id.as_str().to_owned());
-                if finished.is_some() {
-                    // Always emit terminal states immediately and clear per-job throttle state.
-                    self.last_download_emitted.remove(&key);
-                    return true;
-                }
-                let Some(prog) = progress else {
-                    return true;
-                };
-                if let Some(prev) = self.last_download_emitted.get(&key) {
-                    let stage_changed = prog.stage != prev.stage;
-                    let interval_elapsed = now.duration_since(prev.at) >= self.download_interval;
-                    let percent_delta_met = prog.total_bytes > 0
-                        && (prog
-                            .downloaded_bytes
-                            .saturating_sub(prev.downloaded_bytes)
-                            .saturating_mul(100)
-                            >= prog.total_bytes
-                            || (prog.downloaded_bytes >= prog.total_bytes
-                                && prev.downloaded_bytes < prev.total_bytes));
-                    if !stage_changed && !interval_elapsed && !percent_delta_met {
-                        return false;
-                    }
-                }
-                self.last_download_emitted.insert(
-                    key,
-                    DownloadThrottleEntry {
-                        at: now,
-                        downloaded_bytes: prog.downloaded_bytes,
-                        total_bytes: prog.total_bytes,
-                        stage: prog.stage,
-                    },
-                );
-                true
-            }
-        }
-    }
-}
-
-fn event_worker_id(event: &WorkerEvent) -> &str {
-    match event {
-        WorkerEvent::WorkerState { worker_id, .. }
-        | WorkerEvent::WorkerTelemetry { worker_id, .. }
-        | WorkerEvent::ComponentJob { worker_id, .. }
-        | WorkerEvent::ModelDownload { worker_id, .. }
-        | WorkerEvent::WorkerModelsChanged { worker_id, .. }
-        | WorkerEvent::WorkerTasksChanged { worker_id, .. } => worker_id,
-    }
-}
-
-fn encode_worker_sse_event(event: WorkerEvent) -> Event {
-    match event {
-        WorkerEvent::WorkerState {
-            worker_id,
-            connection_state,
-            admin_state,
-            runtime_id,
-            timestamp_ms,
-        } => Event::default().event("worker_state").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "connection_state": connection_state,
-                "admin_state": admin_state,
-                "runtime_id": runtime_id,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-        WorkerEvent::WorkerTelemetry {
-            worker_id,
-            telemetry,
-            capability_slots,
-            timestamp_ms,
-        } => Event::default().event("worker_telemetry").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "telemetry": telemetry,
-                "capability_slots": capability_slots,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-        WorkerEvent::ComponentJob {
-            worker_id,
-            job_id,
-            component_id,
-            progress,
-            finished,
-            timestamp_ms,
-        } => Event::default().event("component_job").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "job_id": job_id,
-                "component_id": component_id,
-                "progress": progress,
-                "finished": finished,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-        WorkerEvent::ModelDownload {
-            worker_id,
-            job_id,
-            progress,
-            finished,
-            timestamp_ms,
-        } => Event::default().event("model_download").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "job_id": job_id,
-                "progress": progress,
-                "finished": finished,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-        WorkerEvent::WorkerModelsChanged {
-            worker_id,
-            models,
-            timestamp_ms,
-        } => Event::default().event("worker_models_changed").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "models": models,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-        WorkerEvent::WorkerTasksChanged {
-            worker_id,
-            active_task_ids,
-            timestamp_ms,
-        } => Event::default().event("worker_tasks_changed").data(
-            serde_json::json!({
-                "worker_id": worker_id,
-                "active_task_ids": active_task_ids,
-                "timestamp_ms": timestamp_ms,
-            })
-            .to_string(),
-        ),
-    }
-}
-
-pub(super) async fn worker_events_handler(
-    State(gw): State<Gateway>,
-    Query(query): Query<WorkerEventsQuery>,
-) -> Response {
-    let filter_worker_id = query
-        .worker_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let rx = gw.worker_connection_registry().subscribe_events();
-    let shutdown = gw.shutdown_token();
-    let throttle = WorkerEventThrottleState::default();
-
-    let sse_stream = stream::unfold(
-        (rx, shutdown, filter_worker_id, throttle),
-        |(mut rx, shutdown, filter_worker_id, mut throttle)| async move {
-            loop {
-                if shutdown.is_cancelled() {
-                    return None;
-                }
-                let recv = tokio::select! {
-                    biased;
-                    _ = shutdown.cancelled() => return None,
-                    recv = rx.recv() => recv,
-                };
-                match recv {
-                    Ok(event) => {
-                        if let Some(target_id) = &filter_worker_id
-                            && event_worker_id(&event) != target_id.as_str()
-                        {
-                            continue;
-                        }
-                        if !throttle.should_emit(&event, Instant::now()) {
-                            continue;
-                        }
-                        let sse_event = encode_worker_sse_event(event);
-                        return Some((
-                            Ok::<Event, Infallible>(sse_event),
-                            (rx, shutdown, filter_worker_id, throttle),
-                        ));
-                    }
-                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(
-                            skipped,
-                            "worker events SSE subscriber lagged; continuing stream"
-                        );
-                        continue;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        return None;
-                    }
-                }
-            }
-        },
-    );
-
-    Sse::new(sse_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    use async_trait::async_trait;
-    use axum::body::{Body, to_bytes};
-    use axum::http::{Request, StatusCode};
-    use futures::StreamExt;
-    use stravia_admin::identity::AdminAuth;
-    use stravia_core::Gateway;
-    use stravia_core::config::GatewayConfig;
-    use stravia_core::db::identity::RouteId;
-    use stravia_core::db::models::{CreateTarget, PutRoute, RoutePurpose, TargetConfigMode};
-    use stravia_core::error::ResourceBlocker;
-    use stravia_worker::{
-        ControlFrame, CreateWorkerModelDownloadJob, WorkerControlStream, WorkerDeleteGuard,
-        WorkerEvent, WorkerRuntimeConnectionState,
-    };
-    use stravia_worker_contract::{
-        AcceleratorBackend, CapabilitySlot, ComponentId, DeviceId, GpuDeviceSnapshot,
-        HardwareSnapshot, Hello, InstalledComponentSnapshot, JobId, ModelCapabilityMetadata,
-        ModelDownloadFinished, ModelDownloadOutcome, ModelDownloadProgress, ModelDownloadStage,
-        ModelInstallState, ModelLicenseClass, ModelSourceKind, ModelSourceMetadata, NodeSnapshot,
-        PlatformToWorkerMessage, ProtocolVersion, RuntimeId, RuntimeSnapshot, StorageSnapshot,
-        WorkerAdminState, WorkerCapability, WorkerEngineId, WorkerModelId, WorkerModelSnapshot,
-        WorkerToPlatformMessage,
-    };
-    use tower::ServiceExt;
-
-    use super::*;
-    use crate::AdminMode;
-    use crate::admin_routes::{AdminHttpState, create_router};
-
-    struct MockDeleteGuard {
-        blockers: Vec<ResourceBlocker>,
-    }
-
-    #[async_trait]
-    impl WorkerDeleteGuard for MockDeleteGuard {
-        async fn check_delete(&self, _worker_id: &str) -> anyhow::Result<Vec<ResourceBlocker>> {
-            Ok(self.blockers.clone())
-        }
-    }
-
-    async fn http_fixture(
-        dir: &std::path::Path,
-        guard: Option<Arc<dyn WorkerDeleteGuard>>,
-    ) -> anyhow::Result<(Gateway, axum::Router, String)> {
-        stravia_core::test_support::enable_shared_test_cache();
-        let mut builder = Gateway::builder(GatewayConfig {
-            data_dir: dir.to_path_buf(),
-            ..Default::default()
-        });
-        if let Some(g) = guard {
-            builder = builder.worker_delete_guard(g);
-        }
-        let gateway = builder.build().await?;
-        let auth = AdminAuth::new(gateway.storage.clone());
-        auth.ensure_native_admin().await?;
-        let tokens = auth.login_native().await?;
-        let app = create_router(
-            gateway.clone(),
-            AdminHttpState::single_admin(auth, AdminMode::Desktop),
-            Arc::new(crate::CeCapabilityProvider),
-            None,
-            None,
-        );
-        Ok((gateway, app, tokens.access_token))
-    }
-
-    async fn send_json(
-        app: &axum::Router,
-        token: &str,
-        method: &str,
-        uri: &str,
-        payload: Option<serde_json::Value>,
-    ) -> anyhow::Result<(StatusCode, serde_json::Value)> {
-        let mut req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("authorization", format!("Bearer {token}"));
-        let body = if let Some(val) = payload {
-            req = req.header("content-type", "application/json");
-            Body::from(serde_json::to_vec(&val)?)
-        } else {
-            Body::empty()
-        };
-        let resp = app.clone().oneshot(req.body(body)?).await?;
-        let status = resp.status();
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await?;
-        let json = if bytes.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::from_slice(&bytes)?
-        };
-        Ok((status, json))
-    }
-
-    async fn enroll_and_connect(
-        gw: &Gateway,
-        raw_enrollment_token: &str,
-        runtime_id: &str,
-    ) -> anyhow::Result<(
-        WorkerControlStream,
-        tokio::task::JoinHandle<anyhow::Result<()>>,
-    )> {
-        let enrolled = gw
-            .worker_auth()
-            .enroll_worker(raw_enrollment_token, None)
-            .await?;
-        let auth = gw
-            .worker_auth()
-            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
-            .await?;
-
-        let (mut client_stream, server_stream) = WorkerControlStream::duplex(32);
-        let registry = gw.worker_connection_registry().clone();
-        let handle =
-            tokio::spawn(async move { registry.serve_connection(auth, server_stream).await });
-
-        let hello = WorkerToPlatformMessage::Hello(Box::new(Hello {
-            runtime_id: RuntimeId::new(runtime_id),
-            protocol_version: ProtocolVersion::new(1, 0),
-            worker_software_version: "0.2.0-test".to_owned(),
-            supported_features: vec![],
-            snapshot: NodeSnapshot {
-                hardware: HardwareSnapshot {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
-                    hostname: Some("node-http".to_owned()),
-                    cpu_model: "Ryzen".to_owned(),
-                    cpu_cores: 8,
-                    total_memory_bytes: 32 * 1024 * 1024 * 1024,
-                    available_memory_bytes: 24 * 1024 * 1024 * 1024,
-                    gpu_devices: vec![GpuDeviceSnapshot {
-                        device_id: DeviceId::new("gpu-0"),
-                        vendor: "NVIDIA".to_owned(),
-                        name: "RTX 4080".to_owned(),
-                        backend: AcceleratorBackend::Cuda,
-                        total_vram_bytes: 16 * 1024 * 1024 * 1024,
-                        free_vram_bytes: 12 * 1024 * 1024 * 1024,
-                        driver_version: Some("550.1".to_owned()),
-                        unified_memory: false,
-                    }],
-                    storage: StorageSnapshot {
-                        runtime_root_total_bytes: 500_000_000_000,
-                        runtime_root_available_bytes: 400_000_000_000,
-                        state_dir_available_bytes: None,
-                    },
-                },
-                runtime: RuntimeSnapshot {
-                    worker_software_version: "0.2.0-test".to_owned(),
-                    protocol_version: ProtocolVersion::new(1, 0),
-                    supported_features: vec![],
-                    installed_components: vec![InstalledComponentSnapshot {
-                        component_id: ComponentId::new("engine-audio"),
-                        version: "1.0.0".to_owned(),
-                        variant: Some("cuda".to_owned()),
-                        active: true,
-                        disk_bytes: Some(40_000_000),
-                    }],
-                    installed_engines: vec![],
-                },
-                models: vec![WorkerModelSnapshot {
-                    engine_id: WorkerEngineId::new("audio.cpp"),
-                    model_id: WorkerModelId::new("kokoro-82m"),
-                    install_state: ModelInstallState::Ready,
-                    capabilities: ModelCapabilityMetadata::default(),
-                    disk_bytes: 320_000_000,
-                    shared_blob_bytes: Some(32_000_000),
-                    source: Some(ModelSourceMetadata {
-                        source_kind: ModelSourceKind::HuggingFace,
-                        source_repo: Some("hexgrad/Kokoro-82M".to_owned()),
-                        source_revision: Some("main".to_owned()),
-                        license_id: Some("Apache-2.0".to_owned()),
-                        license_class: Some(ModelLicenseClass::CommercialAllowed),
-                        gated: false,
-                        manifest_digest: None,
-                    }),
-                }],
-                capability_slots: vec![CapabilitySlot {
-                    capability: WorkerCapability::Tts,
-                    engine_id: Some(WorkerEngineId::new("audio.cpp")),
-                    total_slots: 2,
-                    used_slots: 0,
-                    available_slots: 2,
-                    loaded_models: vec![WorkerModelId::new("kokoro-82m")],
-                }],
-                available_capabilities: vec![WorkerCapability::Tts],
-            },
-            active_task_ids: vec![],
-            completed_unacked_task_ids: vec![],
-            active_ext_sessions: vec![],
-            active_download_jobs: vec![],
-        }));
-
-        client_stream
-            .sink
-            .send(ControlFrame::Text(serde_json::to_string(&hello)?))
-            .await?;
-        let ack = tokio::time::timeout(Duration::from_secs(3), client_stream.source.recv())
-            .await??
-            .expect("expected HelloAck");
-        let ControlFrame::Text(ack_txt) = ack else {
-            panic!("expected HelloAck text frame");
-        };
-        let msg: PlatformToWorkerMessage = serde_json::from_str(&ack_txt)?;
-        assert!(matches!(msg, PlatformToWorkerMessage::HelloAck(_)));
-
-        Ok((client_stream, handle))
-    }
-
-    #[tokio::test]
-    async fn http_full_worker_lifecycle_and_ce_quota_conflict() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (gw, app, token) = http_fixture(dir.path(), None).await?;
-
-        // 1. Pre-register worker 1
-        let (status, created1) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({
-                "name": "worker-alpha",
-                "notes": "primary gpu",
-                "tags": ["gpu", "tts"]
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let worker1_id = created1["data"]["worker"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let raw_token = created1["data"]["enrollment_token"]["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(raw_token.starts_with("swe_"));
-        assert_eq!(created1["data"]["worker"]["admin_state"], "pending");
-
-        // Enrollment token listing MUST NEVER leak plaintext token
-        let (status, tokens_resp) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker1_id}/enrollment-tokens"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert!(!tokens_resp.to_string().contains(&raw_token));
-        assert_eq!(tokens_resp["data"].as_array().unwrap().len(), 1);
-        assert_eq!(tokens_resp["data"][0]["status"], "active");
-
-        // 2. Enroll & connect WS
-        let (_stream1, _h1) = enroll_and_connect(&gw, &raw_token, "rt-alpha").await?;
-
-        // 3. GET /api/v1/workers merged view & GET /api/v1/workers/{id} detail
-        let (status, list_resp) = send_json(&app, &token, "GET", "/api/v1/workers", None).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(list_resp["data"].as_array().unwrap().len(), 1);
-        assert_eq!(list_resp["data"][0]["connection_state"], "online");
-        assert_eq!(list_resp["data"][0]["installed_model_count"], 1);
-        assert_eq!(
-            list_resp["data"][0]["gpu_summary"]["primary_name"],
-            "RTX 4080"
-        );
-
-        let (status, detail_resp) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker1_id}"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(detail_resp["data"]["connection_state"], "online");
-        assert!(
-            detail_resp["data"]["credentials"][0]
-                .get("secret_hash")
-                .is_none()
-        );
-
-        // 4. CE quota conflict on activate of worker 2
-        let (status, created2) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "worker-beta" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(
-            created2["data"]["quota_warning"]["active_online_worker"]["id"],
-            worker1_id
-        );
-        let worker2_id = created2["data"]["worker"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        let (status, conflict_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker2_id}/activate"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(conflict_resp["code"], "worker_quota_exceeded");
-        assert_eq!(
-            conflict_resp["params"]["current_online_worker"]["id"],
-            worker1_id
-        );
-        assert_eq!(conflict_resp["params"]["max_online_workers"], 1);
-
-        // 5. Rotate credentials -> Drain -> Activate -> Disable -> Revoke
-        let (status, rot_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker1_id}/credentials/rotate"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(rot_resp["data"]["credential"]["status"], "active");
-        assert!(rot_resp["data"]["credential"].get("secret_hash").is_none());
-
-        let (status, drain_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker1_id}/drain"),
-            Some(serde_json::json!({ "reason": "upgrade" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(drain_resp["data"]["admin_state"], "draining");
-
-        let (status, act_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker1_id}/activate"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(act_resp["data"]["admin_state"], "active");
-
-        let (status, dis_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker1_id}/disable"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(dis_resp["data"]["admin_state"], "disabled");
-        assert_eq!(dis_resp["data"]["connection_state"], "offline");
-
-        let (status, rev_resp) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker1_id}/revoke"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(rev_resp["data"]["admin_state"], "revoked");
-        assert!(
-            rev_resp["data"]["credentials"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|c| c["status"] == "revoked")
-        );
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_delete_worker_returns_409_merged_blockers_then_204() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let guard = Arc::new(MockDeleteGuard {
-            blockers: vec![ResourceBlocker {
-                kind: "extension_profile".to_owned(),
-                id: "prof-99".to_owned(),
-                label: "named-profile".to_owned(),
-                detail: Some("Pinned to worker".to_owned()),
-            }],
-        });
-        let (gw, app, token) = http_fixture(dir.path(), Some(guard)).await?;
-
-        let (status, created) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "guarded-worker" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let worker_id = created["data"]["worker"]["id"].as_str().unwrap().to_owned();
-
-        let (_, other_created) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "backup-worker" })),
-        )
-        .await?;
-        let other_worker_id = other_created["data"]["worker"]["id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-
-        // Bind a DISABLED worker target to this worker (alongside an enabled target on backup-worker)
-        gw.storage
-            .routes()
-            .put(PutRoute {
-                id: None,
-                model_id: RouteId::from("tts-route"),
-                display_name: None,
-                purpose: Some(RoutePurpose::AudioSpeech),
-                default_thinking_level: None,
-                billing: None,
-                selection_strategy: "traffic_equalization".to_owned(),
-                is_enabled: true,
-                targets: Some(vec![
-                    CreateTarget {
-                        provider_id: String::new(),
-                        worker_id: Some(other_worker_id),
-                        worker_engine_id: Some("audio.cpp".to_owned()),
-                        model: "kokoro-82m".to_owned(),
-                        enabled: true,
-                        priority: Some(2),
-                        first_token_timeout_ms: Some(30_000),
-                        target_retry_budget: Some(0),
-                        target_cooldown_ms: Some(0),
-                        max_queue_wait_ms: None,
-                        config_mode: Some(TargetConfigMode::Shared),
-                        thinking_level_map: vec![],
-                    },
-                    CreateTarget {
-                        provider_id: String::new(),
-                        worker_id: Some(worker_id.clone()),
-                        worker_engine_id: Some("audio.cpp".to_owned()),
-                        model: "kokoro-82m".to_owned(),
-                        enabled: false,
-                        priority: Some(1),
-                        first_token_timeout_ms: Some(30_000),
-                        target_retry_budget: Some(0),
-                        target_cooldown_ms: Some(0),
-                        max_queue_wait_ms: None,
-                        config_mode: Some(TargetConfigMode::Shared),
-                        thinking_level_map: vec![],
-                    },
-                ]),
-            })
-            .await?;
-
-        let (status, conflict) = send_json(
-            &app,
-            &token,
-            "DELETE",
-            &format!("/api/v1/workers/{worker_id}"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(conflict["code"], "resource_in_use");
-        let blockers = conflict["params"]["blockers"].as_array().unwrap();
-        assert_eq!(blockers.len(), 2);
-        assert!(blockers.iter().any(|b| b["kind"] == "route"));
-        assert!(
-            blockers
-                .iter()
-                .any(|b| b["kind"] == "extension_profile" && b["id"] == "prof-99")
-        );
-
-        // Now test deletion on a clean gateway without blockers -> 204
-        let dir2 = tempfile::tempdir()?;
-        let (_gw2, app2, token2) = http_fixture(dir2.path(), None).await?;
-        let (_, created2) = send_json(
-            &app2,
-            &token2,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "clean-worker" })),
-        )
-        .await?;
-        let wid2 = created2["data"]["worker"]["id"].as_str().unwrap();
-        let (status, _) = send_json(
-            &app2,
-            &token2,
-            "DELETE",
-            &format!("/api/v1/workers/{wid2}"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_hub_credentials_models_and_tasks_pagination() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (gw, app, token) = http_fixture(dir.path(), None).await?;
-
-        // Hub credentials write-only redaction
-        let (status, put_resp) = send_json(
-            &app,
-            &token,
-            "PUT",
-            "/api/v1/workers/hub-credentials",
-            Some(serde_json::json!({
-                "hub": "huggingface",
-                "token": "hf_secret_never_leak_999"
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(put_resp["data"]["configured"], true);
-        assert!(!put_resp.to_string().contains("hf_secret_never_leak_999"));
-
-        let (status, get_resp) =
-            send_json(&app, &token, "GET", "/api/v1/workers/hub-credentials", None).await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(get_resp["data"]["huggingface"]["configured"], true);
-        assert!(!get_resp.to_string().contains("hf_secret_never_leak_999"));
-
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "DELETE",
-            "/api/v1/workers/hub-credentials/huggingface",
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::NO_CONTENT);
-
-        let (_, after_del) =
-            send_json(&app, &token, "GET", "/api/v1/workers/hub-credentials", None).await?;
-        assert_eq!(after_del["data"]["huggingface"]["configured"], false);
-
-        // Models + route_count + loaded/idle & Tasks pagination
-        let (_, created) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "models-worker" })),
-        )
-        .await?;
-        let wid = created["data"]["worker"]["id"].as_str().unwrap().to_owned();
-        let raw_tok = created["data"]["enrollment_token"]["token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let (_stream, _h) = enroll_and_connect(&gw, &raw_tok, "rt-models").await?;
-
-        gw.storage
-            .routes()
-            .put(PutRoute {
-                id: None,
-                model_id: RouteId::from("tts-kokoro"),
-                display_name: None,
-                purpose: Some(RoutePurpose::AudioSpeech),
-                default_thinking_level: None,
-                billing: None,
-                selection_strategy: "traffic_equalization".to_owned(),
-                is_enabled: true,
-                targets: Some(vec![CreateTarget {
-                    provider_id: String::new(),
-                    worker_id: Some(wid.clone()),
-                    worker_engine_id: Some("audio.cpp".to_owned()),
-                    model: "kokoro-82m".to_owned(),
-                    enabled: true,
-                    priority: Some(1),
-                    first_token_timeout_ms: Some(30_000),
-                    target_retry_budget: Some(0),
-                    target_cooldown_ms: Some(0),
-                    max_queue_wait_ms: None,
-                    config_mode: Some(TargetConfigMode::Shared),
-                    thinking_level_map: vec![],
-                }]),
-            })
-            .await?;
-
-        let (status, models_resp) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{wid}/models"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(models_resp["data"][0]["model_id"], "kokoro-82m");
-        assert_eq!(models_resp["data"][0]["vram_state"], "loaded");
-        assert_eq!(models_resp["data"][0]["route_count"], 1);
-
-        // Seed 3 download jobs and paginate with limit=2
-        for idx in 0..3 {
-            gw.storage
-                .workers()
-                .create_download_job(
-                    CreateWorkerModelDownloadJob {
-                        worker_id: wid.clone(),
-                        engine_id: "audio.cpp".to_owned(),
-                        worker_model_id: format!("m-{idx}"),
-                        request_spec_json: serde_json::json!({ "repo": format!("org/m-{idx}") }),
-                        total_bytes: 1000,
-                        selected_mirror: None,
-                    },
-                    20_000 + idx,
-                )
-                .await?;
-        }
-        let (status, page1) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{wid}/tasks?limit=2"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(page1["data"]["items"].as_array().unwrap().len(), 2);
-        assert_eq!(page1["data"]["has_more"], true);
-        let cursor = page1["data"]["next_cursor"].as_str().unwrap();
-
-        let (status, page2) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{wid}/tasks?limit=2&cursor={cursor}"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(page2["data"]["items"].as_array().unwrap().len(), 1);
-        assert_eq!(page2["data"]["has_more"], false);
-
-        Ok(())
-    }
-
-    #[test]
-    fn sse_throttle_rules_for_telemetry_and_model_download() {
-        let mut state = WorkerEventThrottleState::default();
-        let t0 = Instant::now();
-
-        // Telemetry: first passes, <2s dropped, >=2s passes, other worker passes independently
-        let tel_a = WorkerEvent::WorkerTelemetry {
-            worker_id: "w1".to_owned(),
-            telemetry: None,
-            capability_slots: vec![],
-            timestamp_ms: 1,
-        };
-        let tel_b = WorkerEvent::WorkerTelemetry {
-            worker_id: "w2".to_owned(),
-            telemetry: None,
-            capability_slots: vec![],
-            timestamp_ms: 1,
-        };
-        assert!(state.should_emit(&tel_a, t0));
-        assert!(!state.should_emit(&tel_a, t0 + Duration::from_millis(1500)));
-        assert!(state.should_emit(&tel_b, t0 + Duration::from_millis(100)));
-        assert!(state.should_emit(&tel_a, t0 + Duration::from_secs(2)));
-
-        // Model download: 500ms OR >=1% delta; terminal always passes immediately
-        let dl_event =
-            |downloaded: u64, total: u64, stage: ModelDownloadStage| WorkerEvent::ModelDownload {
-                worker_id: "w1".to_owned(),
-                job_id: JobId::new("job-1"),
-                progress: Some(ModelDownloadProgress {
-                    job_id: JobId::new("job-1"),
-                    stage,
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    bytes_per_sec: None,
-                    selected_mirror: None,
-                    completed_files: None,
-                    total_files: None,
-                    current_file: None,
-                }),
-                finished: None,
-                timestamp_ms: 10,
-            };
-        // First progress passes
-        assert!(state.should_emit(&dl_event(0, 1000, ModelDownloadStage::Downloading), t0));
-        // +0.5% after 100ms -> throttled
-        assert!(!state.should_emit(
-            &dl_event(5, 1000, ModelDownloadStage::Downloading),
-            t0 + Duration::from_millis(100)
-        ));
-        // +1% after 150ms -> passes immediately!
-        assert!(state.should_emit(
-            &dl_event(10, 1000, ModelDownloadStage::Downloading),
-            t0 + Duration::from_millis(150)
-        ));
-        // +0% after 500ms -> passes!
-        assert!(state.should_emit(
-            &dl_event(10, 1000, ModelDownloadStage::Downloading),
-            t0 + Duration::from_millis(650)
-        ));
-        // Terminal event after 10ms -> ALWAYS passes immediately!
-        let terminal = WorkerEvent::ModelDownload {
-            worker_id: "w1".to_owned(),
-            job_id: JobId::new("job-1"),
-            progress: None,
-            finished: Some(ModelDownloadFinished {
-                job_id: JobId::new("job-1"),
-                outcome: ModelDownloadOutcome::Cancelled,
-            }),
-            timestamp_ms: 20,
-        };
-        assert!(state.should_emit(&terminal, t0 + Duration::from_millis(660)));
-
-        // Non-throttled events always pass immediately
-        let state_ev = WorkerEvent::WorkerState {
-            worker_id: "w1".to_owned(),
-            connection_state: WorkerRuntimeConnectionState::Online,
-            admin_state: Some(WorkerAdminState::Active),
-            runtime_id: None,
-            timestamp_ms: 30,
-        };
-        assert!(state.should_emit(&state_ev, t0));
-    }
-
-    #[tokio::test]
-    async fn http_worker_events_sse_filters_by_worker_id() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (gw, app, token) = http_fixture(dir.path(), None).await?;
-
-        // Create two workers
-        let (_, c1) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "sse-w1" })),
-        )
-        .await?;
-        let (_, c2) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "sse-w2" })),
-        )
-        .await?;
-        let w1_id = c1["data"]["worker"]["id"].as_str().unwrap().to_owned();
-        let w2_id = c2["data"]["worker"]["id"].as_str().unwrap().to_owned();
-
-        // Open SSE stream filtered to w1_id
-        let resp = app
-            .clone()
-            .oneshot(
-                Request::get(format!("/api/v1/workers/events?worker_id={w1_id}"))
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(
-            resp.headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.contains("text/event-stream"))
-        );
-
-        let mut body_stream = resp.into_body().into_data_stream();
-
-        // Trigger state change on w2 (should be filtered out) then w1 (should be received)
-        let _ = gw.admin().disable_worker(&w2_id).await?;
-        let _ = gw.admin().disable_worker(&w1_id).await?;
-
-        let chunk = tokio::time::timeout(Duration::from_secs(3), body_stream.next())
-            .await?
-            .expect("expected SSE chunk")?;
-        let text = String::from_utf8_lossy(&chunk);
-        assert!(text.contains("event: worker_state"), "chunk was: {text}");
-        assert!(text.contains(&w1_id), "expected w1_id in chunk: {text}");
-        assert!(
-            !text.contains(&w2_id),
-            "w2_id should be filtered out: {text}"
-        );
-
-        Ok(())
-    }
-
-    // ── Ticket 13 Integration Tests (Mock Upstream + Real Axum HTTP + Mock WS Worker) ──
-
-    struct StubUpstreamSource {
-        fail_upstream: std::sync::atomic::AtomicBool,
-        release: stravia_worker::UpstreamEngineRelease,
-        specs_bundle: stravia_worker::UpstreamEngineSpecsBundle,
-        hub_repos: Vec<stravia_worker_contract::HubRepoSummary>,
-    }
-
-    impl StubUpstreamSource {
-        fn sample() -> Self {
-            use stravia_worker::{
-                EngineSpecSourceKind, UpstreamEngineRelease, UpstreamEngineSpecsBundle,
-                UpstreamReleaseAsset,
-            };
-            use stravia_worker_contract::{FileChecksum, HubFileEntry, HubRepoSummary};
-
-            Self {
-                fail_upstream: std::sync::atomic::AtomicBool::new(false),
-                release: UpstreamEngineRelease {
-                    engine_id: "audio.cpp".to_owned(),
-                    tag: "v0.9.8".to_owned(),
-                    published_at: Some("2026-11-01T00:00:00Z".to_owned()),
-                    html_url: Some("https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8".to_owned()),
-                    source_kind: EngineSpecSourceKind::GithubUpstream,
-                    assets: vec![
-                        UpstreamReleaseAsset {
-                            name: "audio-v0.9.8-lib-linux-x86_64-cuda.tar.gz".to_owned(),
-                            download_url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-lib-linux-x86_64-cuda.tar.gz".to_owned(),
-                            sha256: Some("aaaa1111".to_owned()),
-                            size_bytes: Some(50_000_000),
-                            os: Some("linux".to_owned()),
-                            arch: Some("x86_64".to_owned()),
-                            variant: Some("cuda".to_owned()),
-                            is_companion: false,
-                        },
-                        UpstreamReleaseAsset {
-                            name: "audio-v0.9.8-cudart-linux-x86_64.tar.gz".to_owned(),
-                            download_url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-cudart-linux-x86_64.tar.gz".to_owned(),
-                            sha256: Some("bbbb2222".to_owned()),
-                            size_bytes: Some(600_000_000),
-                            os: Some("linux".to_owned()),
-                            arch: Some("x86_64".to_owned()),
-                            variant: Some("cuda".to_owned()),
-                            is_companion: true,
-                        },
-                        UpstreamReleaseAsset {
-                            name: "audio-v0.9.8-lib-linux-x86_64-cpu.tar.gz".to_owned(),
-                            download_url: "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8/audio-v0.9.8-lib-linux-x86_64-cpu.tar.gz".to_owned(),
-                            sha256: Some("cccc3333".to_owned()),
-                            size_bytes: Some(25_000_000),
-                            os: Some("linux".to_owned()),
-                            arch: Some("x86_64".to_owned()),
-                            variant: Some("cpu".to_owned()),
-                            is_companion: false,
-                        },
-                    ],
-                },
-                specs_bundle: UpstreamEngineSpecsBundle {
-                    engine_id: "audio.cpp".to_owned(),
-                    engine_tag: "v0.9.8".to_owned(),
-                    specs_json: serde_json::json!([
-                        {
-                            "family": "kokoro",
-                            "display_name": "Kokoro 82M",
-                            "description": "Fast open TTS",
-                            "tasks": ["tts"],
-                            "languages": ["en", "zh"],
-                            "modes": ["streaming"],
-                            "ui": {
-                                "builtin_voices": ["af_heart", "zm_yunjian"],
-                                "default_voice": "af_heart"
-                            },
-                            "source_repo": "audio-cpp/audio.cpp-gguf",
-                            "graph_arena_mb": 256,
-                            "packages": [
-                                {
-                                    "id": "kokoro_82m_q8_0",
-                                    "label": "Q8_0",
-                                    "quant": "q8_0",
-                                    "weight_bytes": 100_000_000
-                                }
-                            ]
-                        },
-                        {
-                            "family": "whisper_large_v3",
-                            "display_name": "Whisper Large v3",
-                            "description": "Multilingual ASR",
-                            "tasks": ["asr"],
-                            "languages": ["en", "zh", "ja"],
-                            "modes": ["batch"],
-                            "source_repo": "openai/whisper-large-v3",
-                            "graph_arena_mb": 512,
-                            "packages": [
-                                {
-                                    "id": "whisper_large_v3_f16",
-                                    "label": "F16",
-                                    "quant": "f16",
-                                    "weight_bytes": 30_000_000_000u64
-                                }
-                            ]
-                        }
-                    ]),
-                    licenses_json: serde_json::json!({
-                        "kokoro": {
-                            "license_id": "Apache-2.0",
-                            "commercial_use": "Yes",
-                            "license_url": "https://www.apache.org/licenses/LICENSE-2.0"
-                        },
-                        "whisper_large_v3": {
-                            "license_id": "CC-BY-NC-4.0",
-                            "commercial_use": "No",
-                            "license_url": "https://creativecommons.org/licenses/by-nc/4.0/"
-                        }
-                    }),
-                    etag: Some("\"etag-v0.9.8\"".to_owned()),
-                    source_kind: EngineSpecSourceKind::GithubUpstream,
-                },
-                hub_repos: vec![HubRepoSummary {
-                    repo_id: "audio-cpp/audio.cpp-gguf".to_owned(),
-                    revision: Some("rev-2".to_owned()),
-                    license_id: Some("Apache-2.0".to_owned()),
-                    gated: false,
-                    tags: vec!["tts".to_owned()],
-                    downloads: Some(1000),
-                    likes: Some(42),
-                    files: vec![
-                        HubFileEntry {
-                            path: "kokoro-q8_0.gguf".to_owned(),
-                            size_bytes: 100_000_000,
-                            checksum: Some(FileChecksum::Sha256 {
-                                sha256: "same-blob-hash".to_owned(),
-                            }),
-                            lfs: true,
-                        },
-                        HubFileEntry {
-                            path: "tokenizer.json".to_owned(),
-                            size_bytes: 2048,
-                            checksum: Some(FileChecksum::GitBlobSha1 {
-                                oid: "new-tokenizer-oid".to_owned(),
-                                size: 2048,
-                            }),
-                            lfs: false,
-                        },
-                    ],
-                    readme_markdown: Some(
-                        "# Kokoro Card\n\n<script>alert('xss')</script>\n<img src=x onerror=alert(1)>\n![tracker](https://evil.example/track.png)\n[bad](javascript:alert(2))\n[ok](https://huggingface.co/audio-cpp/audio.cpp-gguf)\n"
-                            .to_owned(),
-                    ),
-                }],
-            }
-        }
-    }
-
-    #[async_trait]
-    impl stravia_worker::WorkerEngineUpstreamSource for StubUpstreamSource {
-        async fn fetch_release(
-            &self,
-            _engine_id: &str,
-            _version: Option<&str>,
-        ) -> anyhow::Result<stravia_worker::UpstreamEngineRelease> {
-            if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
-                anyhow::bail!("simulated GitHub outage");
-            }
-            Ok(self.release.clone())
-        }
-
-        async fn fetch_engine_specs(
-            &self,
-            _engine_id: &str,
-            _engine_tag: &str,
-            _if_none_match: Option<&str>,
-        ) -> anyhow::Result<Option<stravia_worker::UpstreamEngineSpecsBundle>> {
-            if self.fail_upstream.load(std::sync::atomic::Ordering::SeqCst) {
-                anyhow::bail!("simulated GitHub outage");
-            }
-            Ok(Some(self.specs_bundle.clone()))
-        }
-
-        async fn resolve_hub(
-            &self,
-            _hub: stravia_worker_contract::HubKind,
-            _endpoint_base_url: Option<&str>,
-            _query: &stravia_worker_contract::HubResolveQuery,
-            _gated_token: Option<&str>,
-        ) -> anyhow::Result<Vec<stravia_worker_contract::HubRepoSummary>> {
-            Ok(self.hub_repos.clone())
-        }
-    }
-
-    async fn http_fixture_with_upstream(
-        dir: &std::path::Path,
-        upstream: Arc<dyn stravia_worker::WorkerEngineUpstreamSource>,
-    ) -> anyhow::Result<(Gateway, axum::Router, String)> {
-        stravia_core::test_support::enable_shared_test_cache();
-        let gateway = Gateway::builder(GatewayConfig {
-            data_dir: dir.to_path_buf(),
-            ..Default::default()
-        })
-        .worker_engine_upstream_source(upstream)
-        .build()
-        .await?;
-        let auth = AdminAuth::new(gateway.storage.clone());
-        auth.ensure_native_admin().await?;
-        let tokens = auth.login_native().await?;
-        let app = create_router(
-            gateway.clone(),
-            AdminHttpState::single_admin(auth, AdminMode::Desktop),
-            Arc::new(crate::CeCapabilityProvider),
-            None,
-            None,
-        );
-        Ok((gateway, app, tokens.access_token))
-    }
-
-    async fn connect_mock_worker_session(
-        gw: &Gateway,
-        auth: stravia_worker::AuthenticatedWorker,
-        name: &str,
-        with_audio_engine: bool,
-        runtime_id: &str,
-    ) -> anyhow::Result<WorkerControlStream> {
-        let (mut client_stream, server_stream) = WorkerControlStream::duplex(64);
-        let reg = Arc::clone(gw.worker_connection_registry());
-        tokio::spawn(async move {
-            let _ = reg.serve_connection(auth, server_stream).await;
-        });
-
-        let installed_engines = if with_audio_engine {
-            vec![stravia_worker_contract::InstalledEngineRuntimeSnapshot {
-                engine_id: WorkerEngineId::new("audio.cpp"),
-                version: "v0.9.8".to_owned(),
-                variant: "cuda".to_owned(),
-                abi_version: Some("1.0".to_owned()),
-                source_sha256: None,
-                supported_backends: vec![AcceleratorBackend::Cuda],
-                disk_bytes: Some(50_000_000),
-            }]
-        } else {
-            Vec::new()
-        };
-        let installed_components = if with_audio_engine {
-            vec![InstalledComponentSnapshot {
-                component_id: ComponentId::new("engine-audio"),
-                version: "v0.9.8".to_owned(),
-                variant: Some("cuda".to_owned()),
-                active: true,
-                disk_bytes: Some(50_000_000),
-            }]
-        } else {
-            Vec::new()
-        };
-
-        let hello = WorkerToPlatformMessage::Hello(Box::new(Hello {
-            runtime_id: RuntimeId::new(runtime_id),
-            protocol_version: ProtocolVersion::new(1, 0),
-            worker_software_version: "0.1.0".to_owned(),
-            supported_features: Vec::new(),
-            snapshot: NodeSnapshot {
-                hardware: HardwareSnapshot {
-                    os: "linux".to_owned(),
-                    arch: "x86_64".to_owned(),
-                    hostname: Some(format!("host-{name}")),
-                    cpu_model: "EPYC".to_owned(),
-                    cpu_cores: 8,
-                    total_memory_bytes: 32 * 1024 * 1024 * 1024,
-                    available_memory_bytes: 28 * 1024 * 1024 * 1024,
-                    gpu_devices: vec![GpuDeviceSnapshot {
-                        device_id: DeviceId::new("cuda:0"),
-                        name: "RTX 4090".to_owned(),
-                        vendor: "nvidia".to_owned(),
-                        backend: AcceleratorBackend::Cuda,
-                        total_vram_bytes: 24 * 1024 * 1024 * 1024,
-                        free_vram_bytes: 22 * 1024 * 1024 * 1024,
-                        unified_memory: false,
-                        driver_version: Some("550.0".to_owned()),
-                    }],
-                    storage: StorageSnapshot {
-                        runtime_root_total_bytes: 500 * 1024 * 1024 * 1024,
-                        runtime_root_available_bytes: 200 * 1024 * 1024 * 1024,
-                        state_dir_available_bytes: None,
-                    },
-                },
-                runtime: RuntimeSnapshot {
-                    worker_software_version: "0.1.0".to_owned(),
-                    protocol_version: ProtocolVersion::new(1, 0),
-                    supported_features: Vec::new(),
-                    installed_components,
-                    installed_engines,
-                },
-                models: vec![WorkerModelSnapshot {
-                    engine_id: WorkerEngineId::new("audio.cpp"),
-                    model_id: WorkerModelId::new("kokoro_82m_q8_0"),
-                    install_state: ModelInstallState::Ready,
-                    capabilities: ModelCapabilityMetadata {
-                        extra: Some(serde_json::json!({
-                            "installed_files": [
-                                { "path": "kokoro-q8_0.gguf", "sha256": "same-blob-hash" }
-                            ]
-                        })),
-                        ..Default::default()
-                    },
-                    disk_bytes: 100_000_000,
-                    shared_blob_bytes: Some(10_000_000),
-                    source: Some(ModelSourceMetadata {
-                        source_kind: ModelSourceKind::HuggingFace,
-                        source_repo: Some("audio-cpp/audio.cpp-gguf".to_owned()),
-                        source_revision: Some("rev-1".to_owned()),
-                        license_id: Some("Apache-2.0".to_owned()),
-                        license_class: Some(ModelLicenseClass::CommercialAllowed),
-                        gated: false,
-                        manifest_digest: Some("same-blob-hash".to_owned()),
-                    }),
-                }],
-                capability_slots: vec![CapabilitySlot {
-                    capability: WorkerCapability::Tts,
-                    engine_id: Some(WorkerEngineId::new("audio.cpp")),
-                    total_slots: 2,
-                    used_slots: 0,
-                    available_slots: 2,
-                    loaded_models: Vec::new(),
-                }],
-                available_capabilities: vec![WorkerCapability::Tts],
-            },
-            active_task_ids: Vec::new(),
-            completed_unacked_task_ids: Vec::new(),
-            active_download_jobs: Vec::new(),
-            active_ext_sessions: Vec::new(),
-        }));
-        client_stream
-            .sink
-            .send(ControlFrame::Text(serde_json::to_string(&hello)?))
-            .await?;
-
-        // Drain HelloAck
-        let ack_frame = tokio::time::timeout(Duration::from_secs(3), client_stream.source.recv())
-            .await??
-            .expect("expected HelloAck");
-        let ControlFrame::Text(ack_txt) = ack_frame else {
-            anyhow::bail!("expected text HelloAck");
-        };
-        let ack_msg: PlatformToWorkerMessage = serde_json::from_str(&ack_txt)?;
-        assert!(matches!(ack_msg, PlatformToWorkerMessage::HelloAck(_)));
-
-        Ok(client_stream)
-    }
-
-    async fn enroll_and_connect_mock_worker_with_auth(
-        gw: &Gateway,
-        name: &str,
-        with_audio_engine: bool,
-    ) -> anyhow::Result<(
-        String,
-        stravia_worker::AuthenticatedWorker,
-        WorkerControlStream,
-    )> {
-        let created = gw
-            .admin()
-            .create_worker(CreateWorkerRequest {
-                name: name.to_owned(),
-                notes: None,
-                tags: Some(Vec::new()),
-                node_policy: None,
-            })
-            .await?;
-        let worker_id = created.worker.id.clone();
-        let enrolled = gw
-            .worker_auth()
-            .enroll_worker(&created.enrollment_token.token, None)
-            .await?;
-        let auth = gw
-            .worker_auth()
-            .authenticate_worker_bearer(enrolled.worker_credential.expose_secret())
-            .await?;
-        let client_stream = connect_mock_worker_session(
-            gw,
-            auth.clone(),
-            name,
-            with_audio_engine,
-            &format!("rt-{name}"),
-        )
-        .await?;
-        Ok((worker_id, auth, client_stream))
-    }
-
-    async fn enroll_and_connect_mock_worker(
-        gw: &Gateway,
-        name: &str,
-        with_audio_engine: bool,
-    ) -> anyhow::Result<(String, WorkerControlStream)> {
-        let (worker_id, _auth, client_stream) =
-            enroll_and_connect_mock_worker_with_auth(gw, name, with_audio_engine).await?;
-        Ok((worker_id, client_stream))
-    }
-
-    #[tokio::test]
-    async fn http_ce_components_preflight_install_uninstall_and_degraded_mode() -> anyhow::Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let upstream = Arc::new(StubUpstreamSource::sample());
-        let (gw, app, token) = http_fixture_with_upstream(dir.path(), upstream.clone()).await?;
-        let (worker_id, mut client_stream) =
-            enroll_and_connect_mock_worker(&gw, "comp-w1", true).await?;
-
-        // 1. GET /components: CE exposes ONLY engine-audio, ZERO iris-bundle
-        let (status, body) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/components"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        let comps = body["data"]["components"].as_array().unwrap();
-        assert_eq!(comps.len(), 1);
-        assert_eq!(comps[0]["component_id"], "engine-audio");
-        assert!(!comps.iter().any(|c| c["component_id"] == "iris-bundle"));
-        assert_eq!(comps[0]["installed"], true);
-        assert_eq!(comps[0]["latest_version"], "v0.9.8");
-        assert_eq!(body["data"]["upstream_degraded"], false);
-
-        // 2. Requesting iris-bundle in CE returns 404
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/components/iris-bundle/preflight"),
-            Some(serde_json::json!({})),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // 3. Preflight round-trip
-        let responder = tokio::spawn(async move {
-            while let Ok(Some(ControlFrame::Text(txt))) = client_stream.source.recv().await {
-                let msg: PlatformToWorkerMessage = serde_json::from_str(&txt).unwrap();
-                match msg {
-                    PlatformToWorkerMessage::ComponentPreflight(req) => {
-                        let resp = WorkerToPlatformMessage::ComponentPreflightResult(Box::new(
-                            stravia_worker_contract::ComponentPreflightResult {
-                                request_id: req.request_id,
-                                component_id: req.component_id,
-                                passed: true,
-                                os: "linux".to_owned(),
-                                arch: "x86_64".to_owned(),
-                                available_disk_bytes: 100_000_000_000,
-                                detected_backends: vec![AcceleratorBackend::Cuda],
-                                recommended_variant: Some("cuda".to_owned()),
-                                checks: vec![stravia_worker_contract::PreflightCheck {
-                                    code: "cuda_driver".to_owned(),
-                                    severity: stravia_worker_contract::PreflightSeverity::Ok,
-                                    message: "CUDA 12 ready".to_owned(),
-                                    remediation: None,
-                                }],
-                            },
-                        ));
-                        let _ = client_stream
-                            .sink
-                            .send(ControlFrame::Text(serde_json::to_string(&resp).unwrap()))
-                            .await;
-                    }
-                    PlatformToWorkerMessage::ComponentInstall(inst) => {
-                        assert_eq!(inst.component_id.as_str(), "engine-audio");
-                        assert_eq!(inst.variant.as_deref(), Some("cuda"));
-                        match inst.source {
-                            stravia_worker_contract::ComponentInstallSource::UpstreamRelease {
-                                companion,
-                                ..
-                            } => {
-                                assert!(
-                                    companion.is_some(),
-                                    "CUDA variant must include cudart companion"
-                                );
-                            }
-                            other => panic!("unexpected install source: {other:?}"),
-                        }
-                    }
-                    PlatformToWorkerMessage::ComponentUninstall(uninst) => {
-                        assert_eq!(uninst.component_id.as_str(), "engine-audio");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        let (status, pf_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/components/engine-audio/preflight"),
-            Some(serde_json::json!({ "variant": "cuda" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(pf_body["data"]["passed"], true);
-        assert_eq!(pf_body["data"]["recommended_variant"], "cuda");
-
-        // 4. Install returns 202 Accepted
-        let (status, inst_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/components/engine-audio/install"),
-            Some(serde_json::json!({ "variant": "cuda", "drain_mode": "graceful" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(inst_body["data"]["component_id"], "engine-audio");
-
-        // 5. Uninstall returns 202 Accepted when unblocked
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "DELETE",
-            &format!("/api/v1/workers/{worker_id}/components/engine-audio"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::ACCEPTED);
-
-        // 6. Graceful degradation when GitHub is unreachable
-        upstream
-            .fail_upstream
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let (status, deg_body) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/components"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(deg_body["data"]["upstream_degraded"], true);
-        assert_eq!(
-            deg_body["data"]["components"][0]["component_id"],
-            "engine-audio"
-        );
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), responder).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_discover_hub_resolve_and_sanitized_model_card() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let upstream = Arc::new(StubUpstreamSource::sample());
-        let (gw, app, token) = http_fixture_with_upstream(dir.path(), upstream.clone()).await?;
-        let (worker_id, _client_stream) =
-            enroll_and_connect_mock_worker(&gw, "disc-w1", true).await?;
-
-        // 1. Discover fetches & caches specs, returns 4-tier hardware fit
-        let (status, disc) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/models/discover"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(disc["data"]["source_degraded"], false);
-        let items = disc["data"]["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
-        let kokoro = items.iter().find(|i| i["family"] == "kokoro").unwrap();
-        assert_eq!(kokoro["hardware_fit"]["tier"], "recommended");
-        let whisper = items
-            .iter()
-            .find(|i| i["family"] == "whisper_large_v3")
-            .unwrap();
-        assert_eq!(whisper["hardware_fit"]["tier"], "insufficient_memory");
-        assert_eq!(whisper["license_accepted"], false);
-
-        // Filter by task=tts&streaming=true
-        let (status, filtered) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/models/discover?task=tts&streaming=true"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(filtered["data"]["items"].as_array().unwrap().len(), 1);
-
-        // 2. Hub resolve
-        let (status, hub_res) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/models/hub-resolve"),
-            Some(serde_json::json!({
-                "query": "https://huggingface.co/audio-cpp/audio.cpp-gguf"
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            hub_res["data"]["repos"][0]["repo_id"],
-            "audio-cpp/audio.cpp-gguf"
-        );
-        assert_eq!(
-            hub_res["data"]["repos"][0]["variants"][0]["filename"],
-            "kokoro-q8_0.gguf"
-        );
-
-        // 3. Sanitized Model Card strips XSS/raw HTML and blocks external images
-        let (status, card) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/models/card"),
-            Some(serde_json::json!({
-                "repo_id": "audio-cpp/audio.cpp-gguf",
-                "engine_family": "kokoro"
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        let md = card["data"]["sanitized_markdown"].as_str().unwrap();
-        assert!(!md.contains("<script"));
-        assert!(!md.contains("<img"));
-        assert!(!md.contains("onerror"));
-        assert!(!md.contains("javascript:"));
-        assert!(!md.contains("https://evil.example/track.png"));
-        assert!(md.contains("[External image blocked: tracker]"));
-        assert!(md.contains("[ok](https://huggingface.co/audio-cpp/audio.cpp-gguf)"));
-        assert_eq!(card["data"]["blocked_external_images"], 1);
-        assert!(card["data"]["stripped_html_tags"].as_u64().unwrap() >= 2);
-        assert_eq!(card["data"]["default_voice"], "af_heart");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_model_ops_delete_blockers_check_update_local_import_and_gc() -> anyhow::Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let upstream = Arc::new(StubUpstreamSource::sample());
-        let (gw, app, token) = http_fixture_with_upstream(dir.path(), upstream).await?;
-        let (worker_id, mut client_stream) =
-            enroll_and_connect_mock_worker(&gw, "ops-w1", true).await?;
-
-        // 1. PUT rejects force_enabled with 400
-        let (status, bad_body) = send_json(
-            &app,
-            &token,
-            "PUT",
-            &format!("/api/v1/workers/{worker_id}/models/audio.cpp/kokoro_82m_q8_0"),
-            Some(serde_json::json!({ "selection_policy": "force_enabled" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(bad_body["code"], "invalid_input");
-
-        // 2. PUT accepts force_disabled + voice aliases defaults_json
-        let (status, ok_body) = send_json(
-            &app,
-            &token,
-            "PUT",
-            &format!("/api/v1/workers/{worker_id}/models/audio.cpp/kokoro_82m_q8_0"),
-            Some(serde_json::json!({
-                "selection_policy": "force_disabled",
-                "display_name": "Kokoro Local",
-                "defaults_json": {
-                    "default_voice": "af_heart",
-                    "voice_aliases": { "alloy": "af_heart" },
-                    "fallback_unknown_voice_to_default": true
-                }
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(ok_body["data"]["selection_policy"], "force_disabled");
-        assert_eq!(ok_body["data"]["display_name"], "Kokoro Local");
-        assert_eq!(
-            ok_body["data"]["defaults_json"]["default_voice"],
-            "af_heart"
-        );
-
-        // 3. Check-update deducts already-present local blob (`same-blob-hash`) -> only tokenizer.json (2048 bytes)
-        let (status, upd_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/models/audio.cpp/kokoro_82m_q8_0/check-update"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(upd_body["data"]["has_update"], true);
-        assert_eq!(upd_body["data"]["net_download_bytes"], 2048);
-        assert_eq!(
-            upd_body["data"]["changed_files"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            upd_body["data"]["changed_files"][0]["path"],
-            "tokenizer.json"
-        );
-
-        // 4. DELETE blocked by a DISABLED route target -> 409 resource_in_use with blockers[]
-        gw.storage
-            .routes()
-            .put(PutRoute {
-                id: None,
-                model_id: RouteId::from("tts-local"),
-                display_name: Some("TTS Local".to_owned()),
-                purpose: Some(RoutePurpose::AudioSpeech),
-                default_thinking_level: None,
-                billing: None,
-                selection_strategy: "traffic_equalization".to_owned(),
-                is_enabled: true,
-                targets: Some(vec![
-                    CreateTarget {
-                        provider_id: String::new(),
-                        worker_id: Some(worker_id.clone()),
-                        worker_engine_id: Some("audio.cpp".to_owned()),
-                        model: "kokoro_82m_q8_0".to_owned(),
-                        enabled: false, // DISABLED target must STILL block uninstall!
-                        priority: Some(1),
-                        first_token_timeout_ms: Some(30_000),
-                        target_retry_budget: Some(0),
-                        target_cooldown_ms: Some(0),
-                        max_queue_wait_ms: None,
-                        config_mode: Some(TargetConfigMode::Shared),
-                        thinking_level_map: vec![],
-                    },
-                    CreateTarget {
-                        provider_id: String::new(),
-                        worker_id: Some(worker_id.clone()),
-                        worker_engine_id: Some("audio.cpp".to_owned()),
-                        model: "fallback_model".to_owned(),
-                        enabled: true,
-                        priority: Some(2),
-                        first_token_timeout_ms: Some(30_000),
-                        target_retry_budget: Some(0),
-                        target_cooldown_ms: Some(0),
-                        max_queue_wait_ms: None,
-                        config_mode: Some(TargetConfigMode::Shared),
-                        thinking_level_map: vec![],
-                    },
-                ]),
-            })
-            .await?;
-        let (status, conflict) = send_json(
-            &app,
-            &token,
-            "DELETE",
-            &format!("/api/v1/workers/{worker_id}/models/audio.cpp/kokoro_82m_q8_0"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(conflict["code"], "resource_in_use");
-        assert!(
-            !conflict["params"]["blockers"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-
-        // Remove route so DELETE can proceed; spawn mock worker responder for delete/probe/import/gc
-        gw.storage.routes().delete("tts-local").await?;
-        let responder = tokio::spawn(async move {
-            while let Ok(Some(ControlFrame::Text(txt))) = client_stream.source.recv().await {
-                let msg: PlatformToWorkerMessage = serde_json::from_str(&txt).unwrap();
-                match msg {
-                    PlatformToWorkerMessage::ModelDeleteRequest(req) => {
-                        let resp = WorkerToPlatformMessage::ModelDeleteResponse(
-                            stravia_worker_contract::ModelDeleteResponse {
-                                request_id: req.request_id,
-                                deleted: true,
-                                reclaimed_bytes: 100_000_000,
-                                error: None,
-                            },
-                        );
-                        let _ = client_stream
-                            .sink
-                            .send(ControlFrame::Text(serde_json::to_string(&resp).unwrap()))
-                            .await;
-                    }
-                    PlatformToWorkerMessage::ModelProbeLocalRequest(req) => {
-                        let resp = WorkerToPlatformMessage::ModelProbeLocalResponse(
-                            stravia_worker_contract::ModelProbeLocalResponse {
-                                request_id: req.request_id,
-                                candidates: vec![stravia_worker_contract::LocalModelCandidate {
-                                    engine_id: WorkerEngineId::new("audio.cpp"),
-                                    suggested_model_id: WorkerModelId::new("local/custom_tts"),
-                                    files: vec!["/tmp/custom.gguf".to_owned()],
-                                    total_bytes: 42_000_000,
-                                    capabilities: None,
-                                    warnings: Vec::new(),
-                                }],
-                                error: None,
-                            },
-                        );
-                        let _ = client_stream
-                            .sink
-                            .send(ControlFrame::Text(serde_json::to_string(&resp).unwrap()))
-                            .await;
-                    }
-                    PlatformToWorkerMessage::ModelImportLocalRequest(req) => {
-                        let resp = WorkerToPlatformMessage::ModelImportLocalResponse(
-                            stravia_worker_contract::ModelImportLocalResponse {
-                                request_id: req.request_id,
-                                model: Some(Box::new(WorkerModelSnapshot {
-                                    engine_id: req.engine_id,
-                                    model_id: req.worker_model_id,
-                                    install_state: ModelInstallState::Ready,
-                                    capabilities: ModelCapabilityMetadata::default(),
-                                    disk_bytes: 42_000_000,
-                                    shared_blob_bytes: Some(0),
-                                    source: Some(ModelSourceMetadata {
-                                        source_kind: ModelSourceKind::Local,
-                                        source_repo: None,
-                                        source_revision: None,
-                                        license_id: None,
-                                        license_class: None,
-                                        gated: false,
-                                        manifest_digest: None,
-                                    }),
-                                })),
-                                error: None,
-                            },
-                        );
-                        let _ = client_stream
-                            .sink
-                            .send(ControlFrame::Text(serde_json::to_string(&resp).unwrap()))
-                            .await;
-                    }
-                    PlatformToWorkerMessage::StorageGcRequest(req) => {
-                        let resp = WorkerToPlatformMessage::StorageGcResponse(
-                            stravia_worker_contract::StorageGcResponse {
-                                request_id: req.request_id,
-                                reclaimed_bytes: 55_000_000,
-                                removed_blob_count: 3,
-                                removed_staging_dirs: 1,
-                                error: None,
-                            },
-                        );
-                        let _ = client_stream
-                            .sink
-                            .send(ControlFrame::Text(serde_json::to_string(&resp).unwrap()))
-                            .await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        let (status, del_body) = send_json(
-            &app,
-            &token,
-            "DELETE",
-            &format!("/api/v1/workers/{worker_id}/models/audio.cpp/kokoro_82m_q8_0?run_gc=true"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(del_body["data"]["deleted"], true);
-        assert_eq!(del_body["data"]["reclaimed_bytes"], 100_000_000);
-        // Operational overrides preserved while install_state becomes unavailable
-        let after_del = gw
-            .storage
-            .workers()
-            .get_worker_model(&worker_id, "audio.cpp", "kokoro_82m_q8_0")
-            .await?
-            .unwrap();
-        assert_eq!(after_del.install_state, ModelInstallState::Unavailable);
-        assert_eq!(
-            after_del.selection_policy,
-            stravia_worker::WorkerModelSelectionPolicy::ForceDisabled
-        );
-
-        // 5. Probe-local, import-local, storage/gc round-trips
-        let (status, probe_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/models/probe-local"),
-            Some(serde_json::json!({ "path": "/tmp/custom.gguf" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            probe_body["data"]["candidates"][0]["suggested_model_id"],
-            "local/custom_tts"
-        );
-
-        let (status, import_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/models/import-local"),
-            Some(serde_json::json!({
-                "engine_id": "audio.cpp",
-                "worker_model_id": "local/custom_tts",
-                "source_paths": ["/tmp/custom.gguf"]
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(import_body["data"]["model"]["model_id"], "local/custom_tts");
-
-        let (status, gc_body) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{worker_id}/storage/gc"),
-            Some(serde_json::json!({ "prune_stale_staging": true })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(gc_body["data"]["reclaimed_bytes"], 55_000_000);
-
-        let _ = tokio::time::timeout(Duration::from_secs(2), responder).await;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_license_gate_secret_hygiene_serial_queue_and_reconnect_retry_cap()
-    -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let upstream = Arc::new(StubUpstreamSource::sample());
-        let (gw, app, token) = http_fixture_with_upstream(dir.path(), upstream).await?;
-
-        // Store a gated HF token in encrypted hub credentials
-        let secret_hf_token = "hf_super_secret_do_not_persist_998877";
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "PUT",
-            "/api/v1/workers/hub-credentials",
-            Some(serde_json::json!({
-                "hub": "huggingface",
-                "token": secret_hf_token
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-
-        // Create two workers (w1 online, w2 pending) to verify cross-worker license sharing
-        let (w1_id, w1_auth, mut w1_stream) =
-            enroll_and_connect_mock_worker_with_auth(&gw, "dl-w1", true).await?;
-        let (_, c2) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "dl-w2" })),
-        )
-        .await?;
-        let w2_id = c2["data"]["worker"]["id"].as_str().unwrap().to_owned();
-
-        let gated_download_payload = serde_json::json!({
-            "engine_id": "audio.cpp",
-            "worker_model_id": "audiocpp/gated_nc_model",
-            "model_source_key": "huggingface:org/gated-nc-model",
-            "license_id": "CC-BY-NC-4.0",
-            "license_class": "non_commercial",
-            "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
-            "gated": true,
-            "hub": "huggingface",
-            "files": [
-                {
-                    "file_key": "model.gguf",
-                    "size_bytes": 5000000,
-                    "checksum": { "kind": "sha256", "sha256": "deadbeef" },
-                    "candidate_urls": ["https://huggingface.co/org/gated-nc-model/resolve/main/model.gguf"]
-                }
-            ]
-        });
-
-        // 1. Blocked by license gate -> 412 license_acceptance_required
-        let (status, gate_err) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads"),
-            Some(gated_download_payload.clone()),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
-        assert_eq!(gate_err["code"], "license_acceptance_required");
-        assert_eq!(gate_err["params"]["gated_token_configured"], true);
-
-        // 2. Accept license on w1 -> unlocks BOTH w1 and w2 (instance-wide!)
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/models/license-acceptances"),
-            Some(serde_json::json!({
-                "model_source_key": "huggingface:org/gated-nc-model",
-                "license_id": "CC-BY-NC-4.0"
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-
-        // w2 (different worker, offline) can enqueue immediately -> queued
-        let (status, w2_job) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w2_id}/model-downloads"),
-            Some(gated_download_payload.clone()),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(w2_job["data"]["status"], "queued");
-
-        // 3. w1 (online) enqueues Job 1 -> immediately transitions to `running` & dispatches ModelDownloadStart with transient gated token!
-        let (status, job1) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads"),
-            Some(gated_download_payload.clone()),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let job1_id = job1["data"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(job1["data"]["status"], "running");
-
-        // CRITICAL SECRET HYGIENE: inspect DB row `request_spec_json` -> ZERO secret token!
-        let db_job1 = gw
-            .storage
-            .workers()
-            .get_download_job(&job1_id)
-            .await?
-            .unwrap();
-        let spec_str = serde_json::to_string(&db_job1.request_spec_json)?;
-        assert!(!spec_str.contains(secret_hf_token));
-        assert!(!spec_str.contains("gated_credential"));
-        assert!(!spec_str.contains("hf_token"));
-
-        // Verify WS frame received by w1 HAS transient gated_credential!
-        let frame1 = tokio::time::timeout(Duration::from_secs(3), w1_stream.source.recv())
-            .await??
-            .expect("expected ModelDownloadStart frame");
-        let ControlFrame::Text(txt1) = frame1 else {
-            anyhow::bail!("expected text frame");
-        };
-        let msg1: PlatformToWorkerMessage = serde_json::from_str(&txt1)?;
-        match msg1 {
-            PlatformToWorkerMessage::ModelDownloadStart(start) => {
-                assert_eq!(start.job_id.as_str(), job1_id);
-                let cred = start
-                    .gated_credential
-                    .expect("gated repo must receive transient gated_credential");
-                assert_eq!(cred.token.expose_secret(), secret_hf_token);
-                assert_eq!(cred.allowed_official_hosts, vec!["huggingface.co"]);
-            }
-            other => anyhow::bail!("expected ModelDownloadStart, got {other:?}"),
-        }
-
-        // 4. Active download deduplication -> 409 resource_in_use
-        let (status, dup_err) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads"),
-            Some(gated_download_payload),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(dup_err["code"], "resource_in_use");
-
-        // 5. Enqueue Job 2 (commercial model) on w1 -> stays `queued` while Job 1 is `running`!
-        let (status, job2) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads"),
-            Some(serde_json::json!({
-                "engine_id": "audio.cpp",
-                "worker_model_id": "audiocpp/kokoro_second",
-                "license_id": "Apache-2.0",
-                "license_class": "commercial_allowed",
-                "files": [
-                    {
-                        "file_key": "kokoro.gguf",
-                        "size_bytes": 1000000,
-                        "checksum": { "kind": "sha256", "sha256": "cafebabe" }
-                    }
-                ]
-            })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let job2_id = job2["data"]["id"].as_str().unwrap().to_owned();
-        assert_eq!(job2["data"]["status"], "queued");
-
-        // 6. Pause Job 1 -> Job 1 becomes `paused` AND Job 2 auto-starts (`running`)!
-        let (status, paused1) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads/{job1_id}/pause"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(paused1["data"]["status"], "paused");
-
-        let db_job2 = gw
-            .storage
-            .workers()
-            .get_download_job(&job2_id)
-            .await?
-            .unwrap();
-        assert_eq!(
-            db_job2.status,
-            stravia_worker::WorkerDownloadJobStatus::Running
-        );
-
-        // Drain ModelDownloadPause(job1) and ModelDownloadStart(job2)
-        let _ = tokio::time::timeout(Duration::from_secs(2), w1_stream.source.recv()).await??;
-        let frame2 = tokio::time::timeout(Duration::from_secs(2), w1_stream.source.recv())
-            .await??
-            .expect("expected ModelDownloadStart for job2");
-        if let ControlFrame::Text(txt2) = frame2 {
-            let msg2: PlatformToWorkerMessage = serde_json::from_str(&txt2)?;
-            match msg2 {
-                PlatformToWorkerMessage::ModelDownloadStart(start) => {
-                    assert_eq!(start.job_id.as_str(), job2_id);
-                    assert!(
-                        start.gated_credential.is_none(),
-                        "non-gated repo must NOT receive gated_credential"
-                    );
-                }
-                other => anyhow::bail!("expected ModelDownloadStart(job2), got {other:?}"),
-            }
-        }
-
-        // 7. Reconnect deduplication + crash-restart auto-resume + 5-failure retry cap on Job 2
-        // While Worker still reports job2 active, online reconciliation must NOT burn a retry.
-        gw.worker_download_scheduler()
-            .handle_worker_online(&w1_id)
-            .await?;
-        let unchanged = gw
-            .storage
-            .workers()
-            .get_download_job(&job2_id)
-            .await?
-            .unwrap();
-        assert_eq!(unchanged.retry_count, 0);
-
-        // Now simulate 4 real Worker restarts where `Hello.active_download_jobs` is empty.
-        for expected_retry in 1..=4u32 {
-            drop(w1_stream);
-            w1_stream = connect_mock_worker_session(
-                &gw,
-                w1_auth.clone(),
-                "dl-w1",
-                true,
-                &format!("rt-dl-w1-restart-{expected_retry}"),
-            )
-            .await?;
-            // Worker receives auto-resume ModelDownloadStart from the scheduler event loop
-            let resumed_frame =
-                tokio::time::timeout(Duration::from_secs(3), w1_stream.source.recv())
-                    .await??
-                    .expect("expected auto-resume ModelDownloadStart for job2");
-            let ControlFrame::Text(resumed_txt) = resumed_frame else {
-                anyhow::bail!("expected text ModelDownloadStart on reconnect {expected_retry}");
-            };
-            let resumed_msg: PlatformToWorkerMessage = serde_json::from_str(&resumed_txt)?;
-            match resumed_msg {
-                PlatformToWorkerMessage::ModelDownloadStart(start) => {
-                    assert_eq!(start.job_id.as_str(), job2_id);
-                }
-                other => anyhow::bail!("expected ModelDownloadStart(job2), got {other:?}"),
-            }
-            let j = gw
-                .storage
-                .workers()
-                .get_download_job(&job2_id)
-                .await?
-                .unwrap();
-            assert_eq!(j.status, stravia_worker::WorkerDownloadJobStatus::Running);
-            assert_eq!(j.retry_count, expected_retry);
-        }
-
-        // 5th consecutive crash-restart -> transitions to `failed` (preserving .part for manual retry)
-        drop(w1_stream);
-        let _w1_stream_final =
-            connect_mock_worker_session(&gw, w1_auth.clone(), "dl-w1", true, "rt-dl-w1-restart-5")
-                .await?;
-        let failed_j2 = tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let job = gw
-                    .storage
-                    .workers()
-                    .get_download_job(&job2_id)
-                    .await?
-                    .unwrap();
-                if job.status == stravia_worker::WorkerDownloadJobStatus::Failed {
-                    return anyhow::Ok(job);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
-        assert_eq!(
-            failed_j2.status,
-            stravia_worker::WorkerDownloadJobStatus::Failed
-        );
-        assert_eq!(failed_j2.retry_count, 5);
-        assert_eq!(
-            failed_j2.error_code.as_deref(),
-            Some("max_retries_exceeded")
-        );
-
-        // 8. Manual retry re-enqueues & starts Job 2 again!
-        let (status, retried) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads/{job2_id}/retry"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(retried["data"]["status"], "running");
-
-        // 9. Cancel Job 2 -> cancelled, then Resume Job 1 -> running
-        let (status, cancelled2) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads/{job2_id}/cancel"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(cancelled2["data"]["status"], "cancelled");
-
-        let (status, resumed1) = send_json(
-            &app,
-            &token,
-            "POST",
-            &format!("/api/v1/workers/{w1_id}/model-downloads/{job1_id}/resume"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(resumed1["data"]["status"], "running");
-
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn http_worker_telemetry_history_windows_stitching_and_retention() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (gw, app, token) = http_fixture(dir.path(), None).await?;
-
-        // Create worker and enroll + connect (Hello records an initial sample into memory ring & pending bucket).
-        let (status, created) = send_json(
-            &app,
-            &token,
-            "POST",
-            "/api/v1/workers",
-            Some(serde_json::json!({ "name": "gpu-telemetry-node" })),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let worker_id = created["data"]["worker"]["id"]
-            .as_str()
-            .expect("worker id")
-            .to_owned();
-        let enroll_token = created["data"]["enrollment_token"]["token"]
-            .as_str()
-            .expect("enrollment token")
-            .to_owned();
-
-        let (mut client_stream, server_handle) =
-            enroll_and_connect(&gw, &enroll_token, "rt-telemetry-1").await?;
-
-        let gib = 1024 * 1024 * 1024_u64;
-        // Send a Heartbeat with concrete GPU telemetry and a subsequent CapacityUpdate burst peak.
-        let hb = WorkerToPlatformMessage::Heartbeat(stravia_worker_contract::Heartbeat {
-            seq: 1,
-            telemetry: Some(stravia_worker_contract::TelemetrySnapshot {
-                gpu_devices: vec![stravia_worker_contract::GpuDeviceTelemetry {
-                    device_id: DeviceId::new("gpu-0"),
-                    used_vram_bytes: 10 * gib,
-                    free_vram_bytes: 6 * gib,
-                    utilization_percent: Some(72),
-                    temperature_celsius: Some(68),
-                }],
-                available_memory_bytes: Some(12 * gib),
-                runtime_root_available_bytes: Some(200 * gib),
-                active_tasks: 1,
-                queued_tasks: 0,
-                active_downloads: 0,
-            }),
-        });
-        client_stream
-            .sink
-            .send(ControlFrame::Text(serde_json::to_string(&hb)?))
-            .await?;
-
-        let cap =
-            WorkerToPlatformMessage::CapacityUpdate(stravia_worker_contract::CapacityUpdate {
-                seq: 1,
-                capability_slots: vec![CapabilitySlot {
-                    capability: WorkerCapability::Tts,
-                    engine_id: None,
-                    total_slots: 4,
-                    used_slots: 4,
-                    available_slots: 0,
-                    loaded_models: vec![],
-                }],
-            });
-        client_stream
-            .sink
-            .send(ControlFrame::Text(serde_json::to_string(&cap)?))
-            .await?;
-
-        // Wait until registry observes both heartbeat and capacity peak.
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let mem = gw
-                    .worker_connection_registry()
-                    .worker_telemetry_memory_state(&worker_id);
-                if mem
-                    .pending_bucket
-                    .as_ref()
-                    .is_some_and(|b| b.gpu_utilization_sample_count >= 1 && b.slots_used_max == 4)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-
-        // Seed older persisted DB buckets:
-        // - 20m ago (inside 1h window, before ring)
-        // - 3h ago (outside 1h, inside 6h)
-        // - 8d ago (older than 7d + 1h grace -> swept by retention)
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let current_min_ms =
-            stravia_worker::floor_bucket_start_ms(now_ms, stravia_worker::TELEMETRY_BUCKET_MS);
-        let b_20m = stravia_worker::WorkerTelemetryBucketRecord {
-            worker_id: worker_id.clone(),
-            bucket_start_ms: current_min_ms - 20 * 60_000,
-            sample_count: 4,
-            vram_total_bytes: Some(16 * gib),
-            vram_used_bytes_sum: Some(32 * gib),
-            vram_used_bytes_max: Some(9 * gib),
-            vram_sample_count: 4,
-            gpu_utilization_percent_sum: Some(200.0),
-            gpu_utilization_percent_max: Some(65.0),
-            gpu_utilization_sample_count: 4,
-            gpu_temperature_celsius_sum: Some(240.0),
-            gpu_temperature_celsius_max: Some(63.0),
-            gpu_temperature_sample_count: 4,
-            ram_total_bytes: Some(32 * gib),
-            ram_used_bytes_sum: Some(48 * gib),
-            ram_used_bytes_max: Some(14 * gib),
-            ram_sample_count: 4,
-            cpu_utilization_percent_sum: None,
-            cpu_utilization_percent_max: None,
-            cpu_utilization_sample_count: 0,
-            disk_total_bytes: Some(500 * gib),
-            disk_available_bytes_min: Some(250 * gib),
-            slots_total_max: 4,
-            slots_used_sum: 4,
-            slots_used_max: 2,
-            active_tasks_sum: 4,
-            active_tasks_max: 2,
-            queued_tasks_sum: 0,
-            queued_tasks_max: 0,
-            active_downloads_max: 0,
-            updated_at: current_min_ms - 20 * 60_000 + 45_000,
-            gpu_devices: Vec::new(),
-        };
-        let b_3h = stravia_worker::WorkerTelemetryBucketRecord {
-            bucket_start_ms: current_min_ms - 180 * 60_000,
-            updated_at: current_min_ms - 180 * 60_000 + 45_000,
-            ..b_20m.clone()
-        };
-        let b_8d = stravia_worker::WorkerTelemetryBucketRecord {
-            bucket_start_ms: current_min_ms - 8 * 24 * 3_600_000,
-            updated_at: current_min_ms - 8 * 24 * 3_600_000 + 45_000,
-            ..b_20m.clone()
-        };
-        for bucket in [&b_20m, &b_3h, &b_8d] {
-            gw.storage
-                .workers()
-                .upsert_worker_telemetry_bucket(bucket)
-                .await?;
-        }
-
-        // Default window = 1h -> stitches DB 20m-ago bucket + live ring samples; excludes 3h-ago bucket.
-        let (status, h1) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/telemetry/history"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        let d1 = &h1["data"];
-        assert_eq!(d1["window"], "1h");
-        assert_eq!(d1["has_gpu"], true);
-        assert_eq!(d1["gpu_count"], 1);
-        assert_eq!(d1["has_cpu_utilization"], false);
-        assert_eq!(d1["retention_days"], 7);
-        let p1 = d1["points"].as_array().expect("1h points array");
-        assert!(
-            p1.len() >= 3,
-            "expected stitched DB + Hello + Heartbeat points, got {p1:?}"
-        );
-        assert_eq!(p1[0]["resolution"], "1m");
-        assert_eq!(p1[0]["timestamp_ms"], b_20m.bucket_start_ms);
-        assert_eq!(p1.last().unwrap()["resolution"], "15s");
-        assert_eq!(p1.last().unwrap()["gpu_utilization_percent_avg"], 72.0);
-        assert_eq!(p1.last().unwrap()["slots_used_max"], 4);
-
-        // 6h window -> includes 3h-ago bucket + 20m-ago bucket + live pending minute rolled into 5m buckets.
-        let (status, h6) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/telemetry/history?window=6h"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::OK);
-        let p6 = h6["data"]["points"].as_array().expect("6h points");
-        assert_eq!(p6.len(), 3);
-        assert!(p6.iter().all(|p| p["resolution"] == "5m"));
-        // Latest bucket preserved CapacityUpdate peak (slots_used_max = 4) without skewing GPU avg (72%).
-        let latest6 = p6.last().unwrap();
-        assert_eq!(latest6["slots_used_max"], 4);
-        assert_eq!(latest6["gpu_utilization_percent_avg"], 72.0);
-
-        // Invalid window -> 400; missing worker -> 404.
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "GET",
-            &format!("/api/v1/workers/{worker_id}/telemetry/history?window=90d"),
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        let (status, _) = send_json(
-            &app,
-            &token,
-            "GET",
-            "/api/v1/workers/wrk_missing/telemetry/history?window=1h",
-            None,
-        )
-        .await?;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        // Retention sweep removes the 8-day-old bucket while preserving 3h and 20m buckets.
-        gw.run_retention_worker_sweep_at(now_ms).await?;
-        let remaining = gw
-            .storage
-            .workers()
-            .list_worker_telemetry_buckets(&worker_id, 0, i64::MAX)
-            .await?;
-        assert!(
-            remaining
-                .iter()
-                .all(|b| b.bucket_start_ms != b_8d.bucket_start_ms)
-        );
-        assert!(
-            remaining
-                .iter()
-                .any(|b| b.bucket_start_ms == b_3h.bucket_start_ms)
-        );
-
-        // Clean disconnect flushes pending bucket to DB.
-        drop(client_stream);
-        let _ = server_handle.await;
-        let after_disconnect = gw
-            .storage
-            .workers()
-            .list_worker_telemetry_buckets(
-                &worker_id,
-                current_min_ms - 60_000,
-                current_min_ms + 60_000,
-            )
-            .await?;
-        assert!(
-            !after_disconnect.is_empty(),
-            "disconnect must flush active pending telemetry bucket to storage"
-        );
-
-        Ok(())
-    }
 }

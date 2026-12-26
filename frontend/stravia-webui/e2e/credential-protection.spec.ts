@@ -1,3 +1,4 @@
+import { settingResponse } from './prepare-app'
 import { expect, test } from '@playwright/test'
 import type { Locator, Page, Route } from '@playwright/test'
 
@@ -7,9 +8,9 @@ import type {
   CredentialHitReuse,
   CredentialHitReuses,
   CredentialRule,
-  CustomCredentialRule,
   CustomCredentialRuleInput,
 } from '../src/lib/types'
+import type { RedactionRule } from '../src/lib/generated/admin/types.gen'
 import { prepareApp } from './prepare-app'
 import { exerciseRuleDismissal, exerciseRuleSave } from './custom-rule-editor'
 
@@ -32,12 +33,12 @@ function builtin(index: number): CredentialRule {
   }
 }
 
-const savedRule: CustomCredentialRule = {
+const savedRule: RedactionRule = {
   id: 'custom-1',
   name: 'Internal token',
   description: '',
   enabled: true,
-  spec: { mode: 'simple', text: 'internal-secret-value' },
+  mode: 'simple',
   created_at: 1,
   updated_at: 1,
 }
@@ -72,7 +73,7 @@ type DetailReply = CredentialHitDetail | FailureReply
 type ReusesReply = CredentialHitReuses | FailureReply
 
 interface Mock {
-  customRules: CustomCredentialRule[]
+  customRules: RedactionRule[]
   writes: Array<{ method: string; path: string; body: unknown }>
   failNextWrite: { status: number; json: unknown } | null
   testText: string[]
@@ -89,7 +90,7 @@ interface ReuseQuery {
 
 interface MockOptions {
   rules?: number
-  custom?: CustomCredentialRule[]
+  custom?: RedactionRule[]
   discoveries?: CredentialDiscoveryRecord[]
   /** 按请求顺序给出每一页；`call` 从 1 开始，便于模拟某一次请求失败。 */
   discoveryPage?: (query: DiscoveryQuery, call: number) => DiscoveryReply
@@ -271,7 +272,7 @@ async function mockRedaction(page: Page, options: MockOptions = {}) {
   }
   const rules = Array.from({ length: options.rules ?? 35 }, (_, index) => builtin(index))
   await page.route('**/api/v1/settings/reversible_redaction_enabled', (route) =>
-    route.fulfill({ json: { data: 'false' } }),
+    route.fulfill({ json: { data: settingResponse(route, 'false') } }),
   )
   await page.route('**/api/v1/reversible-redaction/**', async (route: Route) => {
     const request = route.request()
@@ -359,11 +360,18 @@ async function mockRedaction(page: Page, options: MockOptions = {}) {
     }
     if (method === 'DELETE') {
       state.customRules = state.customRules.filter((rule) => !pathname.endsWith(`/${rule.id}`))
-      return route.fulfill({ json: { data: null } })
+      return route.fulfill({ json: { ok: true } })
     }
     const input = request.postDataJSON() as CustomCredentialRuleInput
     const id = method === 'PUT' ? (pathname.split('/').pop() as string) : `custom-${state.customRules.length + 1}`
-    const rule: CustomCredentialRule = { ...input, id, created_at: 1, updated_at: 2 }
+    const { spec, ...metadata } = input
+    const rule: RedactionRule = {
+      ...metadata,
+      mode: spec?.mode ?? state.customRules.find((r) => r.id === id)!.mode,
+      id,
+      created_at: 1,
+      updated_at: 2,
+    }
     state.customRules =
       method === 'PUT' ? state.customRules.map((r) => (r.id === id ? rule : r)) : [...state.customRules, rule]
     return route.fulfill({ json: { data: rule } })
@@ -399,6 +407,14 @@ async function scrollHits(page: Page, to: 'top' | 'bottom' | number) {
   await hitViewport(page).evaluate((element, target) => {
     element.scrollTop = target === 'top' ? 0 : target === 'bottom' ? element.scrollHeight : target
   }, to)
+}
+
+async function refreshStaleMask(page: Page) {
+  await page.clock.fastForward(11_000)
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event('offline'))
+    window.dispatchEvent(new Event('online'))
+  })
 }
 
 async function openRow(page: Page, apiKey = 'omp-key') {
@@ -824,6 +840,102 @@ test.describe('hit records', () => {
     await expect(reopened.locator('[data-slot="credential-entry"]')).not.toContainText('test_credential')
     await expect(reopened.getByRole('button', { name: 'Show plaintext' })).toHaveAttribute('aria-pressed', 'false')
     expect(state.detailRequests.filter((request) => request.reveal)).toHaveLength(1)
+  })
+
+  test('discards plaintext when a masked refresh loses permission and retry succeeds', async ({ page }) => {
+    await page.clock.install()
+    let allowed = true
+    const state = await mockRedaction(page, {
+      discoveries: [discovery(0)],
+      detail: (_id, _index, reveal) =>
+        !reveal && !allowed ? { status: 403, code: 'credential_reveal_forbidden' } : availableDetail(),
+    })
+    await page.goto('/reversible-redaction')
+    const dialog = await openRow(page)
+    const entry = dialog.locator('[data-slot="credential-entry"]')
+    const show = dialog.getByRole('button', { name: 'Show plaintext' })
+    await show.click()
+    await expect(entry).toContainText('test_credential')
+    allowed = false
+    await refreshStaleMask(page)
+    const retry = dialog.getByRole('button', { name: 'Retry', exact: true })
+    await expect(retry).toBeVisible()
+    await expect(dialog).not.toContainText('test_credential')
+    allowed = true
+    await retry.click()
+    await expect(entry).toContainText(MASK_TOKEN)
+    await expect(dialog).not.toContainText('test_credential')
+    expect(state.detailRequests.filter((request) => request.reveal)).toHaveLength(1)
+    await show.click()
+    await expect(entry).toContainText('test_credential')
+    expect(state.detailRequests.filter((request) => request.reveal)).toHaveLength(2)
+  })
+
+  test('an unavailable masked refresh clears visible plaintext and cancels an outstanding reveal', async ({ page }) => {
+    await page.clock.install()
+    let available = true
+    await mockRedaction(page, {
+      discoveries: [discovery(0)],
+      detail: (_id, _index, reveal) =>
+        reveal || available
+          ? availableDetail()
+          : { state: 'unavailable', field: { source_type: 'tool_result' }, reason: 'missing' },
+    })
+    await page.goto('/reversible-redaction')
+    const dialog = await openRow(page)
+    const entry = dialog.locator('[data-slot="credential-entry"]')
+    const show = dialog.getByRole('button', { name: 'Show plaintext' })
+    const unavailable = dialog.getByText('Entry text unavailable', { exact: true })
+    await show.click()
+    await expect(entry).toContainText('test_credential')
+    available = false
+    await refreshStaleMask(page)
+    await expect(unavailable).toBeVisible()
+    await expect(dialog).not.toContainText('test_credential')
+    available = true
+    await refreshStaleMask(page)
+    await expect(entry).toContainText(MASK_TOKEN)
+
+    const pending = Promise.withResolvers<Route>()
+    await page.route('**/discoveries/*/hits/*?reveal=true', (route) => pending.resolve(route), { times: 1 })
+    await show.click()
+    const route = await pending.promise
+    const cancelled = page.waitForEvent('requestfailed', (request) => request === route.request())
+    available = false
+    await refreshStaleMask(page)
+    await expect(unavailable).toBeVisible()
+    await route.fulfill({ json: { data: availableDetail() } })
+    await cancelled
+    available = true
+    await refreshStaleMask(page)
+    await expect(entry).toContainText(MASK_TOKEN)
+    await expect(dialog).not.toContainText('test_credential')
+    await expect(show).toBeEnabled()
+  })
+
+  test('checks authorization again immediately after hiding plaintext', async ({ page }) => {
+    let allowed = true
+    const state = await mockRedaction(page, {
+      discoveries: [discovery(0)],
+      detail: (_id, _index, reveal) =>
+        reveal && !allowed ? { status: 403, code: 'credential_reveal_forbidden' } : availableDetail(),
+    })
+    await page.goto('/reversible-redaction')
+    const dialog = await openRow(page)
+    const entry = dialog.locator('[data-slot="credential-entry"]')
+    await dialog.getByRole('button', { name: 'Show plaintext' }).click()
+    await expect(entry).toContainText('test_credential')
+    const match = dialog.getByRole('button', { name: /\(fixture-rule-1\)/ })
+    await match.click()
+    await expect(match).toHaveAttribute('aria-current', 'true')
+    await dialog.getByRole('button', { name: 'Hide plaintext' }).click()
+    await expect(match).not.toHaveAttribute('aria-current', 'true')
+    await expect(entry).not.toContainText('test_credential')
+    allowed = false
+    await dialog.getByRole('button', { name: 'Show plaintext' }).click()
+    await expect(dialog.getByRole('alert')).toContainText('You do not have permission')
+    await expect(entry).not.toContainText('test_credential')
+    expect(state.detailRequests.filter((request) => request.reveal)).toHaveLength(2)
   })
 
   test('shows a permission message and keeps the masked entry when plaintext reveal is forbidden', async ({ page }) => {
@@ -1691,8 +1803,9 @@ test.describe('custom rule Sheet', () => {
     expect(state.writes[0]).toMatchObject({
       method: 'PUT',
       path: '/api/v1/reversible-redaction/custom-rules/custom-1',
-      body: { enabled: false, spec: { mode: 'simple', text: 'internal-secret-value' } },
+      body: { enabled: false },
     })
+    expect(state.writes[0].body).not.toHaveProperty('spec')
     await expect(page.getByRole('row').filter({ hasText: 'Internal token' })).toContainText('Disabled')
   })
 
@@ -1739,9 +1852,13 @@ test.describe('custom rule Sheet', () => {
     await secret.fill('staging-secret-xyz')
     await expect(secret).toHaveAttribute('data-revealed', 'true')
 
+    state.failNextWrite = { status: 200, json: { data: state.customRules[0], error: 'Fixture write failure' } }
+    await sheet.getByRole('button', { name: 'Add rule' }).click()
+    await expect(sheet.getByRole('alert')).toContainText('The request failed.')
+    await expect(sheet).not.toContainText('Fixture write failure')
     state.failNextWrite = { status: 503, json: { error: 'Fixture save unavailable' } }
     await sheet.getByRole('button', { name: 'Add rule' }).click()
-    await expect(sheet.getByRole('alert').filter({ hasText: 'Fixture save unavailable' })).toBeVisible()
+    await expect(sheet.getByRole('alert').filter({ hasText: 'The request failed.' })).toBeVisible()
     await expect(sheet).toBeVisible()
     await expect(secret).toHaveValue('staging-secret-xyz')
     await expect(sheet.getByLabel('Rule name')).toHaveValue('Staging token')
@@ -1767,6 +1884,7 @@ test.describe('custom rule Sheet', () => {
 
     await page.getByRole('button', { name: /Staging token/ }).click()
     const reopened = sheet.getByLabel('Text to protect')
+    await expect(reopened).toHaveValue('')
     await expect(reopened).toHaveAttribute('data-revealed', 'false')
     await expect(sheet.getByRole('button', { name: 'Show secret' })).toHaveAttribute('aria-pressed', 'false')
     await sheet.getByRole('button', { name: 'Show secret' }).click()
@@ -1792,7 +1910,7 @@ test.describe('custom rule Sheet', () => {
 
     state.failNextWrite = { status: 503, json: { error: 'Fixture edit unavailable' } }
     await sheet.getByRole('button', { name: 'Save rule' }).click()
-    await expect(sheet.getByRole('alert').filter({ hasText: 'Fixture edit unavailable' })).toBeVisible()
+    await expect(sheet.getByRole('alert').filter({ hasText: 'The request failed.' })).toBeVisible()
     await expect(sheet).toBeVisible()
     await expect(sheet.getByLabel('Rule name')).toHaveValue('Renamed token')
     await expect(secret).toHaveValue('renamed-secret-value')
@@ -1819,7 +1937,7 @@ test.describe('custom rule Sheet', () => {
     await expect(confirm).toBeVisible()
     state.failNextWrite = { status: 503, json: { error: 'Fixture delete unavailable' } }
     await confirm.getByRole('button', { name: 'Delete rule' }).click()
-    await expect(confirm.getByRole('alert')).toContainText('Fixture delete unavailable')
+    await expect(confirm.getByRole('alert')).toContainText('The request failed.')
     await confirm.getByRole('button', { name: 'Cancel' }).click()
     await expect(sheet.getByLabel('Rule name')).toHaveValue('Internal token')
     await sheet.getByRole('button', { name: 'Delete rule' }).click()
@@ -1833,7 +1951,7 @@ test.describe('custom rule Sheet', () => {
   test('asks before leaving the page with an unsaved draft', async ({ page }) => {
     const state = await mockRedaction(page, { custom: [savedRule] })
     await page.setViewportSize({ width: 1280, height: 800 })
-    await page.route('**/api/v1/providers**', (route) => route.fulfill({ json: { data: [] } }))
+    await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: { items: [], total: 0 } } }))
     await page.goto('/reversible-redaction')
     await openRules(page)
     await page.getByRole('button', { name: 'Internal token' }).click()
