@@ -1127,7 +1127,11 @@ fn stamp_canonical_item_metadata(context: &CompletionContext, response: &mut AiR
 fn stamp_canonical_item_metadata_with_id(response_id: &str, response: &mut AiResponse) {
     let terminal_item_status = response_item_default_status(response);
     for (index, item) in response.items.iter_mut().enumerate() {
-        if item.is_compaction() || item.is_compaction_trigger() || item.is_configuration_update() {
+        if item.agent_message_ref().is_some()
+            || item.is_compaction()
+            || item.is_compaction_trigger()
+            || item.is_configuration_update()
+        {
             continue;
         }
         if item.platform_tool_activity_ref().is_some() {
@@ -1564,6 +1568,19 @@ mod tests {
             Vec::new(),
         );
         assert!(request.items.is_empty());
+    }
+
+    #[test]
+    fn generation_chain_keeps_agent_message_graph_identity() {
+        let wire = serde_json::json!({"type":"agent_message","id":"amsg_fixture","content":[{"type":"input_text","text":"hello"}]});
+        let mut response = AiResponse::new("response", "model");
+        response.items =
+            stravia_protocol_codec::codec::open_responses::parser::decode_compaction_window(&[
+                wire,
+            ])
+            .unwrap();
+        stamp_canonical_item_metadata_with_id("resp_fixture", &mut response);
+        assert_eq!(response.items[0].id_ref(), Some("amsg_fixture"));
     }
 
     #[test]

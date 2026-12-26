@@ -341,7 +341,7 @@ async fn serve(
                             "client_to_platform",
                             "text",
                             super::responses::observed_input(
-                                parsed.as_ref().unwrap_or(&Value::Null),
+                                parsed.as_ref().ok(),
                                 text.clone().into(),
                             ),
                         )

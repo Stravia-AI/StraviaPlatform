@@ -2477,6 +2477,51 @@ mod profile_admission_tests {
     }
 
     #[test]
+    fn guest_custom_tool_output_joins_only_for_non_responses_protocols() {
+        use stravia_protocol_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
+        let mut item = AiItem {
+            role: Role::Tool,
+            content: MessageContent::Blocks(
+                ["abc", "def"]
+                    .into_iter()
+                    .map(|text| ContentBlock::Text {
+                        text: text.to_owned().into(),
+                        cache_control: None,
+                    })
+                    .collect(),
+            ),
+            tool_calls: None,
+            tool_call_id: Some("call_test".into()),
+            meta: None,
+        };
+        item.set_custom_tool_output(true);
+        let request = AiRequest::new("model", vec![item]);
+        let mut provider = snapshot("alpha");
+        for protocol in [
+            "devin-connect",
+            "xai-grok",
+            "google-interactions",
+            "command-code",
+            "open-responses",
+            "open-responses/responses/2026-04-24",
+        ] {
+            provider.protocol = protocol.into();
+            let projected =
+                crate::project_guest_request(&descriptor(), &provider, &request).unwrap();
+            if protocol.starts_with("open-responses") {
+                assert!(
+                    matches!(&projected.items[0].content,MessageContent::Blocks(parts) if parts.len()==2)
+                );
+            } else {
+                assert!(
+                    matches!(&projected.items[0].content,MessageContent::Text(text) if text.as_str()=="abcdef"),
+                    "{protocol}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn agent_message_projection_defaults_to_user_for_old_guest() {
         use stravia_protocol_contract::protocol::ir::{
             AgentMessageBlock, AgentMessagePart, AiItem, ContentBlock, MessageContent, Role,

@@ -22,6 +22,81 @@ async fn protect(redaction: &ReversibleRedaction, owner: &Principal) -> String {
 }
 
 #[tokio::test]
+async fn agent_message_generated_header_cannot_bypass_credential_protection() {
+    use stravia_runtime_contract::protocol::ir::{
+        AgentMessageBlock, AgentMessagePart, AiItem, ContentBlock, MessageContent, Role,
+    };
+    let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
+    let storage: crate::storage::DynStorage =
+        Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+    storage
+        .settings()
+        .set(stravia_credential_protection::SETTING_KEY, "true")
+        .await
+        .unwrap();
+    let store = Arc::new(SqlMappingStore::sqlite(pool.clone()));
+    let custom = Arc::new(SqlCustomRuleStore::sqlite(pool));
+    custom.create(serde_json::from_value::<CustomRuleInput>(serde_json::json!({"name":"Header", "spec":{"mode":"simple","text":"synthetic-sensitive-label"}})).unwrap()).await.unwrap();
+    let redaction = ReversibleRedaction::new(
+        storage,
+        HistoryRetention::new(7),
+        store.clone(),
+        custom,
+        RuntimeCache::tinyufo(1024 * 1024),
+    );
+    let owner = Principal::new("agent-header-owner");
+    store
+        .intern(
+            &owner,
+            &[DetectedSecret {
+                secret: "known-label".into(),
+                rule_ids: vec!["generic-api-key".into()],
+            }],
+        )
+        .await
+        .unwrap();
+    for (author, body, rejected) in [
+        ("agent", "body", false),
+        ("synthetic-sensitive-label", "body", true),
+        ("known-label", "body", true),
+        (
+            "synthetic-sensitive-label",
+            "From: a\nTo: b\nPayload: hi",
+            false,
+        ),
+    ] {
+        let agent = AgentMessageBlock {
+            id: None,
+            author: Some(author.into()),
+            recipient: Some("b".into()),
+            content: vec![AgentMessagePart::Text(body.into())],
+        };
+        let mut request = Arc::new(AiRequest::new(
+            "model",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    agent.clone(),
+                ))]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        ));
+        let result = redaction.protect(&owner, &mut request, None).await;
+        if rejected {
+            assert!(matches!(
+                result,
+                Err(stravia_runtime_contract::redaction::RedactionError::InvalidText)
+            ));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(request.items[0].agent_message_ref(), Some(&agent));
+    }
+}
+
+#[tokio::test]
 async fn expiry_stops_cached_replacement_but_preserves_restoration_until_redetection() {
     let pool = crate::test_support::migrated_sqlite_pool().await.unwrap();
     let store = Arc::new(SqlMappingStore::sqlite(pool.clone()));

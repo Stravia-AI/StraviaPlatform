@@ -1190,7 +1190,7 @@ fn prune_item(
 ) {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
     {
-        if target != Protocol::OpenResponses {
+        if !output && target != Protocol::OpenResponses {
             // 非校验型裁剪不能把密文变成可发送的空消息；留给编码边界拒绝。
             if item.project_agent_message().is_err() {
                 return;
@@ -1781,7 +1781,10 @@ fn response_item_representable(
     if target == Protocol::OpenResponses {
         open_responses_output_item_representable(item)
     } else {
-        !item.is_compaction() && !item.is_compaction_trigger() && item.unknown_ref().is_none()
+        item.agent_message_ref().is_none()
+            && !item.is_compaction()
+            && !item.is_compaction_trigger()
+            && item.unknown_ref().is_none()
     }
 }
 

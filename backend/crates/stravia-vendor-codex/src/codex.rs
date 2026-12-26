@@ -180,6 +180,10 @@ impl NativeSession {
                     .is_none_or(|url| url == "wss://chatgpt.com/backend-api/codex/responses"))
     }
 
+    pub(super) fn supports_native_agent_message(&self) -> bool {
+        self.official_destination
+    }
+
     pub(super) fn uses_lite_history(&self) -> bool {
         self.model.responses_lite
     }
@@ -2297,6 +2301,56 @@ mod tests {
                 ("context_window_index".into(), json!(0)),
                 ("thread_id".into(), "not-a-scoped-key".into()),
             ]),
+        }
+    }
+
+    #[test]
+    fn agent_message_follows_actual_responses_destination() {
+        use stravia_protocol_codec::codec::open_responses::decoder::ResponsesDecoder;
+        let official = "https://chatgpt.com/backend-api/codex";
+        let agent = json!({"type":"agent_message","id":"amsg_fixture","author":"a","recipient":"b","content":[{"type":"input_text","text":"hello"}]});
+        for (base, operation, ws, native) in [
+            (official, BodyOperation::Http, None, true),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://chatgpt.com/backend-api/codex/responses"),
+                true,
+            ),
+            (
+                official,
+                BodyOperation::WebSocket,
+                Some("wss://proxy.invalid/responses"),
+                false,
+            ),
+            ("https://proxy.invalid", BodyOperation::Http, None, false),
+            (
+                "https://proxy.invalid",
+                BodyOperation::Compaction,
+                None,
+                false,
+            ),
+        ] {
+            let mut target = provider();
+            target.base_url = base.into();
+            if let Some(ws) = ws {
+                target.options.insert("websocket_url".into(), json!(ws));
+            }
+            let mut session = NativeSession::new(&target, operation);
+            let request = ResponsesDecoder
+                .decode_request(json!({"model":"gpt-6-astra","input":[agent]}))
+                .unwrap();
+            let attempt =
+                crate::prepare_attempt("open-responses", request, &mut session, &target).unwrap();
+            let last = attempt.body["input"].as_array().unwrap().last().unwrap();
+            if native {
+                assert_eq!(last, &agent);
+            } else {
+                assert_eq!(
+                    last,
+                    &json!({"type":"message","role":"user","content":[{"type":"input_text","text":"[agent_message from=a to=b]\nhello"}]})
+                );
+            }
         }
     }
 

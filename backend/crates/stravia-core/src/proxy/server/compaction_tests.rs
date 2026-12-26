@@ -929,6 +929,82 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn restored_sealed_agent_message_rejected_before_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(GatewayConfig {
+        data_dir: directory.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let (requests, mut received) = mpsc::channel::<ProviderRequest>(2);
+    let harness = Harness::start_with_gateway(
+        "open-responses",
+        Router::new().route("/v1/responses", post(responses).with_state(requests)),
+        gateway,
+        directory,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let send = |body: Value| {
+        client
+            .post(harness.url("/v1/responses"))
+            .bearer_auth(&harness.token)
+            .json(&body)
+            .send()
+    };
+    let agent = json!({"type":"agent_message","id":"amsg_fixture","author":"a","recipient":"b","content":[{"type":"encrypted_content","encrypted_content":"synthetic-opaque-part"}]});
+    let initial = exchange(
+        send(json!({"model":"cross","input":"first","store":true})),
+        async {
+            let request = received.recv().await.unwrap();
+            request
+                .respond
+                .send(completed("resp_first", json!([agent])))
+                .unwrap();
+        },
+    )
+    .await;
+    let body: Value = initial.json().await.unwrap();
+    assert_eq!(body["output"][0]["id"], "amsg_fixture", "{body}");
+    let id = body["id"].as_str().unwrap();
+    let previous = harness
+        .gateway
+        .instance_window_status()
+        .await
+        .unwrap()
+        .total;
+    for followup in [
+        json!({"model":"cross","previous_response_id":id,"input":"next"}),
+        json!({"model":"cross","previous_response_id":id,"input":[{"type":"compaction_trigger"}],"stream":true}),
+        json!({"model":"cross","previous_response_id":id,"input":[{"type":"item_reference","id":"amsg_fixture"}]}),
+    ] {
+        let response = tokio::select! {
+            response = send(followup) => response.unwrap(),
+            _ = received.recv() => panic!("sealed history reached upstream"),
+        };
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["code"], "sealed_agent_message_unsupported",
+            "{body}"
+        );
+        assert!(!body.to_string().contains("synthetic-opaque-part"));
+    }
+    assert_eq!(
+        harness
+            .gateway
+            .instance_window_status()
+            .await
+            .unwrap()
+            .total,
+        previous
+    );
+    harness.finish().await;
+}
+
+#[tokio::test]
 async fn sealed_agent_message_rejected_before_routing() {
     use std::sync::{
         Arc,

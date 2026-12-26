@@ -1720,6 +1720,16 @@ pub fn redact_request(
             Ok(replaced)
         },
     )?;
+    // 使用正文改写后的实际降级头和同一组出站映射，包括本轮新检出的秘密。
+    for item in &value.items {
+        if let Some(message) = item.agent_message_ref()
+            && !message.is_sealed()
+            && let Some(header) = message.projection_header()
+            && matches!(replace(&header, &candidates, &mut used), Cow::Owned(_))
+        {
+            return Err(RedactionError::InvalidText);
+        }
+    }
     if mappings
         .iter()
         .any(|mapping| used.contains(&mapping.reference) && !active(mapping))

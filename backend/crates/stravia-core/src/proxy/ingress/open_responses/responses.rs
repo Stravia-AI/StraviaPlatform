@@ -18,9 +18,12 @@ use stravia_runtime_contract::protocol::ir::RawEnvelope;
 
 /// 只决定原始 Wire 能否进入诊断队列。是否允许回放由解码后的 IR 统一裁决。
 pub(super) fn observed_input(
-    body: &Value,
+    body: Option<&Value>,
     raw: bytes::Bytes,
 ) -> crate::interaction_observation::WirePayload {
+    let Some(body) = body else {
+        return serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"invalid_json"}).into();
+    };
     if body
         .get("input")
         .and_then(Value::as_array)
@@ -48,24 +51,6 @@ pub async fn handler(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     ctx.ingress_protocol = OPEN_RESPONSES_2026_04_24;
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(rejection) => {
-            let observer = observation::begin(
-                &gw,
-                &ctx,
-                "POST",
-                "/v1/responses",
-                OPEN_RESPONSES_2026_04_24,
-            );
-            return observation::reject(
-                observer,
-                "decode",
-                "invalid_json",
-                json_rejection(rejection),
-            );
-        }
-    };
     let mut observer = observation::begin(
         &gw,
         &ctx,
@@ -73,10 +58,10 @@ pub async fn handler(
         "/v1/responses",
         OPEN_RESPONSES_2026_04_24,
     );
-    if let Some(raw) = ctx
+    let raw = ctx
         .extensions
-        .take::<crate::proxy::server::ResponsesCapture>()
-    {
+        .take::<crate::proxy::server::ResponsesCapture>();
+    if raw.is_some() || body.is_err() {
         observer.record_debug(|| crate::interaction_observation::RunEvent::Wire {
             direction: "client_to_platform".into(),
             transport: "http".into(),
@@ -87,9 +72,23 @@ pub async fn handler(
             status_code: None,
             url: None,
             headers: crate::flight_recorder::WireHeaders::Empty,
-            payload: observed_input(&body, raw.0),
+            payload: observed_input(
+                body.as_ref().ok().map(|json| &json.0),
+                raw.map(|capture| capture.0).unwrap_or_default(),
+            ),
         });
     }
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => {
+            return observation::reject(
+                observer,
+                "decode",
+                "invalid_json",
+                json_rejection(rejection),
+            );
+        }
+    };
     observation::record_unknown_fields(&mut observer, OPEN_RESPONSES_2026_04_24, &body);
     if !has_unambiguous_bearer(&headers) {
         return observation::reject(
@@ -454,14 +453,23 @@ mod tests {
         let raw = bytes::Bytes::from_static(b"synthetic-opaque-part");
         let body = serde_json::json!({"input":[{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"synthetic-opaque-part"}]}]});
         let crate::interaction_observation::WirePayload::Json(observed) =
-            observed_input(&body, raw.clone())
+            observed_input(Some(&body), raw.clone())
         else {
             panic!("sealed input bytes must not enter the trace")
         };
         assert_eq!(observed["reason"], "sealed_agent_message_unsupported");
         assert!(!observed.to_string().contains("synthetic-opaque-part"));
+        let crate::interaction_observation::WirePayload::Json(invalid) =
+            observed_input(None, raw.clone())
+        else {
+            panic!("malformed input must not enter the trace")
+        };
+        assert_eq!(
+            invalid,
+            serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"invalid_json"})
+        );
         assert!(
-            matches!(observed_input(&serde_json::json!({"input":"gAAAAABsynthetic"}), raw.clone()), crate::interaction_observation::WirePayload::Bytes(bytes) if bytes == raw)
+            matches!(observed_input(Some(&serde_json::json!({"input":"gAAAAABsynthetic"})), raw.clone()), crate::interaction_observation::WirePayload::Bytes(bytes) if bytes == raw)
         );
     }
 

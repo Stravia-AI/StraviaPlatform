@@ -219,26 +219,31 @@ pub fn project_guest_request<'a>(
         });
     }
     let mut projected = std::borrow::Cow::Borrowed(request);
-    if request
-        .items
-        .iter()
-        .any(|item| item.agent_message_ref().is_some())
-        && !descriptor
-            .provider(&provider.provider_id)
-            .and_then(|profile| {
-                profile
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == provider.channel)
-            })
-            .is_some_and(|channel| channel.supports_native_agent_message)
-    {
-        for item in &mut projected.to_mut().items {
-            item.project_agent_message().map_err(|code| PluginError {
-                kind: stravia_vendor_sdk::ErrorKind::Invalid,
-                message: code.into(),
-                upstream_status: None,
-            })?;
+    let join_results =
+        Protocol::from_identifier(&provider.protocol) != Some(Protocol::OpenResponses);
+    let project_agents = !descriptor
+        .provider(&provider.provider_id)
+        .and_then(|profile| {
+            profile
+                .channels
+                .iter()
+                .find(|channel| channel.id == provider.channel)
+        })
+        .is_some_and(|channel| channel.supports_native_agent_message);
+    for (index, item) in request.items.iter().enumerate() {
+        if project_agents && item.agent_message_ref().is_some() {
+            projected.to_mut().items[index]
+                .project_agent_message()
+                .map_err(|code| PluginError {
+                    kind: stravia_vendor_sdk::ErrorKind::Invalid,
+                    message: code.into(),
+                    upstream_status: None,
+                })?;
+        } else if join_results
+            && item.is_custom_tool_output()
+            && matches!(&item.content, ir::MessageContent::Blocks(parts) if parts.len() > 1)
+        {
+            projected.to_mut().items[index].join_custom_tool_text();
         }
     }
     Ok(projected)

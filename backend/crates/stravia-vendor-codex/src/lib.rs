@@ -434,6 +434,12 @@ fn prepare_attempt(
     session: &mut codex::NativeSession,
     provider: &ProviderSnapshot,
 ) -> Result<Attempt, PluginError> {
+    // NativeSession 已按本次实际 HTTP / WebSocket 目的地址判定官方源。
+    if !session.supports_native_agent_message() {
+        for item in &mut request.items {
+            item.project_agent_message().map_err(unsupported)?;
+        }
+    }
     session.summary_auto_requested = request.reasoning.summary
         == Some(stravia_protocol_contract::protocol::ir::ReasoningSummary::Auto);
     let native_tools = codex::encode_tools(&request, codex::BodyOperation::Http);

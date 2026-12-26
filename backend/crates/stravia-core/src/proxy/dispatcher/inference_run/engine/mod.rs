@@ -100,6 +100,20 @@ pub(super) fn live_response(response: Response) -> RoundOutcome {
     }
 }
 
+fn reject_sealed_agent_message(observer: IngressObserver) -> OrchestrationPreparation {
+    const CODE: &str = "sealed_agent_message_unsupported";
+    OrchestrationPreparation::Finished(reject_before_admission(
+        &mut Some(observer),
+        "protocol",
+        CODE,
+        coded_error_response(
+            StatusCode::BAD_REQUEST,
+            CODE,
+            "This request contains a sealed sub-agent message bound to its original upstream. Tool argument encryption is disabled and the gateway cannot decrypt or replay this message. Start a new conversation to continue.",
+        ),
+    ))
+}
+
 fn reject_before_admission(
     observer: &mut Option<IngressObserver>,
     stage: &str,
@@ -694,17 +708,7 @@ fn prepare_orchestration<'a>(
         ingress_observer.set_authenticated_source(key_id, &api_key_name);
         ingress_observer.set_authenticated_project(&project_id, &project_name);
         if request.has_sealed_agent_message() {
-            const CODE: &str = "sealed_agent_message_unsupported";
-            return OrchestrationPreparation::Finished(reject_before_admission(
-                &mut Some(ingress_observer),
-                "protocol",
-                CODE,
-                coded_error_response(
-                    StatusCode::BAD_REQUEST,
-                    CODE,
-                    "This request contains a sealed sub-agent message bound to its original upstream. Tool argument encryption is disabled and the gateway cannot decrypt or replay this message. Start a new conversation to continue.",
-                ),
-            ));
+            return reject_sealed_agent_message(ingress_observer);
         }
         let execution_policy = match gw
             .policy_resolver
@@ -942,6 +946,10 @@ fn prepare_orchestration<'a>(
                     .and_then(|write| write.take_discovery_workspace()),
             )
         };
+        // 普通续接与独立压缩都可能从父节点或引用中恢复客户端本轮未直传的密封项。
+        if request.has_sealed_agent_message() {
+            return reject_sealed_agent_message(ingress_observer);
+        }
         let compaction_source_generation_id = if compact && compact_parent_id.is_some() {
             compact_parent_id.clone()
         } else if !compact

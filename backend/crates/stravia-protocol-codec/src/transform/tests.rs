@@ -101,6 +101,42 @@ fn agent_message_history_projection_and_sealed_boundary() {
 }
 
 #[test]
+fn agent_message_is_not_cross_protocol_response_content() {
+    for target in [
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        ANTHROPIC_MESSAGES_2023_06_01,
+        GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    ] {
+        let pair = ProtocolTransform::global()
+            .bind(target, OPEN_RESPONSES_2026_04_24)
+            .unwrap();
+        for part in [
+            json!({"type":"input_text","text":"private-agent-text"}),
+            json!({"type":"encrypted_content","encrypted_content":"private-agent-text"}),
+        ] {
+            let mut response = pair.decode_response(dated_response("resp_1","completed",json!([{"type":"agent_message","id":"amsg_fixture","author":"a","content":[part]}]), Value::Null)).unwrap();
+            let delta = AiStreamDelta::ItemDone {
+                index: 0,
+                item: response.items[0].clone(),
+            };
+            response.items.push(AiItem::output_text("visible"));
+            assert_eq!(super::prune_response(pair, &response).items.len(), 1);
+            let wire = pair.encode_response(&response).unwrap().to_string();
+            assert!(wire.contains("visible") && !wire.contains("private-agent-text"));
+            assert!(super::prune_delta(pair, &delta).is_none());
+            let (_, mut stream) = pair.stream().unwrap().into_parts();
+            assert!(
+                stream
+                    .encode_deltas(&[delta])
+                    .unwrap()
+                    .iter()
+                    .all(|frame| !frame.data.contains("private-agent-text"))
+            );
+        }
+    }
+}
+
+#[test]
 fn agent_message_response_and_sse_roundtrip() {
     let source = OPEN_RESPONSES_2026_04_24;
     let native = ProtocolTransform::global().bind(source, source).unwrap();

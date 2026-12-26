@@ -324,14 +324,30 @@ impl ReversibleRedaction {
         let enabled = policy.enabled;
         let mut mappings = self.mappings.active(principal).await?;
         if enabled {
-            let (texts, origins) = text::request_text_origins(request, true)?;
+            let (mut texts, origins) = text::request_text_origins(request, true)?;
             let custom = self.custom_rules.compiled_for_policy(&policy).await?;
             let scope = policy.rule_scope(custom.ids().map(str::to_owned));
             let rules = detection::Rules {
                 custom,
                 disabled: policy.disabled_rules,
             };
+            // 目的地址可能到 guest 内部才确定。预检可能追加到正文的路由头，
+            // 不改写原生身份，也不把头部命中登记为可恢复的用户输入。
+            let header_start = texts.len();
+            texts.extend(
+                request
+                    .items
+                    .iter()
+                    .filter_map(|item| item.agent_message_ref()?.projection_header()),
+            );
             let found = detection::detect(texts, rules).await?;
+            if found
+                .iter()
+                .flat_map(|credential| &credential.findings)
+                .any(|finding| finding.source_index >= header_start)
+            {
+                return Err(RedactionError::InvalidText);
+            }
             // 本次被启用规则检出的秘密一律替换，哪怕它的映射是被现已禁用的规则创建的。
             let mut detected_references = BTreeSet::new();
             // 本次请求新建的映射；其余被替换的映射都是复用。
