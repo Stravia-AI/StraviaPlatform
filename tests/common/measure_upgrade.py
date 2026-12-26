@@ -1,9 +1,11 @@
-"""ADR-0089 升级成本实测：新二进制在放大的升级前数据库上完成迁移（setup/complete 内执行 0037+）。
+"""ADR-0089 升级成本实测：新二进制在放大的升级前数据库上完成迁移。
+
+SQLite 在启动时迁移，计时从启动进程到完成设置；PostgreSQL 仍在 setup/complete 请求内迁移并计时。
 
 `scale_upgrade_fixture.py` 生成的源库保持不动；每次运行先复制一份（SQLite：复制 data-dir；
 PostgreSQL：`CREATE DATABASE … TEMPLATE 源库`），在副本上计时。复制不计入升级耗时。
 
-记录：升级请求墙钟时间、服务端进程 CPU（utime+stime 差值）与峰值 RSS（`/proc/<pid>/status`
+记录：升级墙钟时间、服务端进程 CPU（utime+stime 差值）与峰值 RSS（`/proc/<pid>/status`
 的 VmHWM 与 20Hz 采样）、`resource.getrusage(RUSAGE_CHILDREN)`（等价于 `time -v` 的
 Maximum resident set size / user / system，本机没有 `/usr/bin/time`，故在专用子进程内取）、
 峰值磁盘占用：SQLite 为 data-dir 递归字节数（主库+WAL+SHM），PostgreSQL 为
@@ -28,7 +30,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from tests.common.helpers import (
     WebSession, find_free_port, start_stravia_server, stop_stravia_server,
-    wait_for_setup_token, wait_until_ready,
+    configure_sqlite_upgrade, wait_for_setup_token, wait_until_ready,
 )
 from tests.common.protocol_storage_inventory import read_storage_inventory
 
@@ -110,6 +112,7 @@ def main() -> None:
         t = time.monotonic()
         shutil.copytree(source, work_dir)
         result["copy_seconds"] = round(time.monotonic() - t, 2)
+        configure_sqlite_upgrade(work_dir)
         database = {"backend": "sqlite"}
         inventory_args = Namespace(backend="sqlite", database_url=None)
         disk = lambda: tree_bytes(work_dir)  # noqa: E731
@@ -161,6 +164,7 @@ def main() -> None:
 
     port = find_free_port()
     base = f"http://127.0.0.1:{port}"
+    started = time.perf_counter()
     process, logs = start_stravia_server(
         stravia_binary=args.binary,
         args=["--data-dir", str(work_dir), "--host", "127.0.0.1", "--port", str(port), *server_extra],
@@ -168,16 +172,22 @@ def main() -> None:
     )
     sampler = None
     try:
-        wait_until_ready(f"{base}/api/v1/auth/state")
-        token = wait_for_setup_token(logs, process)
+        sampler = Sampler(process.pid, disk, args.sample_interval)
+        if args.backend == "sqlite":
+            cpu_before = 0.0
+            sampler.start()
+            token = wait_for_setup_token(logs, process, timeout=args.upgrade_timeout)
+        else:
+            wait_until_ready(f"{base}/api/v1/auth/state")
+            token = wait_for_setup_token(logs, process)
         session = WebSession(base)
         status, body = session.request("POST", "/api/v1/setup/claim", {"token": token})
         assert status == 204, (status, body)
         result["idle_rss_kb"] = proc_status_kb(process.pid, "VmRSS")
-        cpu_before = cpu_seconds(process.pid)
-        sampler = Sampler(process.pid, disk, args.sample_interval)
-        sampler.start()
-        started = time.perf_counter()
+        if args.backend == "postgres":
+            cpu_before = cpu_seconds(process.pid)
+            sampler.start()
+            started = time.perf_counter()
         status, body = session.request(
             "POST", "/api/v1/setup/complete",
             {"database": database, "username": "admin", "password": "correct horse battery staple", "client_base_url": base},

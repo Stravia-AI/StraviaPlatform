@@ -24,7 +24,9 @@ Desktop 不设默认密码，也不开放密码登录。将数据库交给 Serve
 
 ## 启动与迁移进度
 
-Server 完成参数、入口策略和数据目录检查后先监听，再准备数据库与 Gateway。准备期间提供内嵌 WebUI、`GET /api/v1/startup` 快照和 `GET /api/v1/startup/events`；业务 API、`/healthz` 和 `/readyz` 返回 `503`。
+Server 完成参数、入口策略和数据目录检查后先监听，再准备数据库与 Gateway。准备期间提供内嵌 WebUI、`GET /api/v1/startup` 快照和 `GET /api/v1/startup/events`。业务 API 和就绪探针 `/readyz` 返回 `503`，存活探针 `/healthz` 返回 `200`。两项探针均报告 `status`（`starting` 或 `migrating`）和阶段码 `phase`；启动失败时均返回 `503` 和 `{"status":"failed"}`。
+
+首次设置期间 `/healthz` 返回 `200`，`/readyz` 仍返回 `503`。自动化初始化可等待 `GET /api/v1/auth/state` 报告 `setup`；反向代理应等待 `/readyz` 返回 `200` 再转发业务请求。
 已配置实例用同一次存储准备检查管理员并启动 Gateway，首次设置同样复用准备结果；普通启动不做全库审计。迁移约束见[数据布局](data-layout-performance.md#升级迁移原则与约束)。
 
 - Core 报告 `starting`、`ready`、`failed`。`startup` SSE 先发当前快照，只保留最新状态并在终态后结束；接口禁止缓存，不返回 SQL、路径、凭据或原始异常，也不授予管理权限。
@@ -38,7 +40,8 @@ Server 完成参数、入口策略和数据目录检查后先监听，再准备�
 
 ### 准入与 Setup Token
 
-数据库中是否已有管理员是唯一完成依据。没有数据库配置时允许选择数据库；已配置且可读但无管理员时允许设置；已有管理员时仅正常登录。
+数据库中是否已有管理员是唯一完成依据。没有数据库配置且未发现本地 SQLite 数据时允许选择数据库；已配置且可读但无管理员时允许设置；已有管理员时仅正常登录。
+如果缺少数据库配置，但发现 `db/gateway.db` 或其 `-wal`、`-journal` 文件，Server 会拒绝首次设置。请恢复原配置或配置已迁移数据所在的外部 PostgreSQL 18 实例，再重启服务。
 配置损坏、连接失败或 schema 不兼容明确报错，不当作全新安装，也不创建替代库。设置完成前不提供推理或 CLI 工具调用。
 
 - 启动时向控制台输出一次性 Setup Token。`POST /api/v1/setup/claim` 首次成功即消费，最多一个请求领取。

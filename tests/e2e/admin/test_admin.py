@@ -726,7 +726,7 @@ def test_setup_mode_is_live_but_not_ready(
         base = f"http://127.0.0.1:{port}"
 
         try:
-            wait_until_ready(f"{base}/healthz")
+            wait_until_ready(f"{base}/api/v1/auth/state")
             status, body = http_request("GET", f"{base}/healthz")
             assert status == 200
             assert body == {"status": "ok"}

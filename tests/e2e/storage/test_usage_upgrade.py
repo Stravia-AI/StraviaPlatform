@@ -14,7 +14,7 @@ import pytest
 
 from tests.common.helpers import (
     WebSession, find_free_port, http_request, initialize_server, start_stravia_server,
-    stop_stravia_server, wait_for_setup_token, wait_until_ready,
+    configure_sqlite_upgrade, stop_stravia_server, wait_for_setup_token, wait_until_ready,
 )
 from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.storage.conftest import REPO_ROOT, storage_harness_binary
@@ -165,6 +165,7 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
             database = {"backend": "postgres", "url": dsn}
             prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
         else:
+            configure_sqlite_upgrade(tmp_path)
             sqlite_path = tmp_path / "db" / "gateway.db"
             sqlite_path.parent.mkdir(parents=True)
             prepare_env["STRAVIA_STORAGE_SQLITE_PATH"] = str(sqlite_path)
@@ -427,6 +428,7 @@ def test_supported0025_upgrade_backfills_request_classification_counters(
             prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
             sqlite_path = None
         else:
+            configure_sqlite_upgrade(tmp_path)
             sqlite_path = tmp_path / "db" / "gateway.db"
             sqlite_path.parent.mkdir(parents=True)
             prepare_env["STRAVIA_STORAGE_SQLITE_PATH"] = str(sqlite_path)

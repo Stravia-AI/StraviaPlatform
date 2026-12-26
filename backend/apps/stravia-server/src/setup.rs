@@ -224,7 +224,7 @@ struct MissingDatabaseConfig;
 impl std::fmt::Display for MissingDatabaseConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "Existing local SQLite data detected but server.toml has no database configuration. \
+            "Existing local SQLite data detected but the server configuration file has no database configuration. \
              Restore the original configuration or configure the external PostgreSQL 18 connection \
              for your migrated data, then restart the server.",
         )
@@ -870,12 +870,13 @@ mod tests {
             std::fs::create_dir_all(paths.database_dir())?;
             let file = sqlite_sidecar(&paths.database(), suffix);
             std::fs::write(&file, b"existing data")?;
-            for completed in [false, true] {
-                if completed {
-                    std::fs::write(
-                        config.gateway.data_dir.join("pg-state.json"),
-                        r#"{"migration_from_sqlite":{"status":"completed"}}"#,
-                    )?;
+            for state in [
+                None,
+                Some("{invalid"),
+                Some(r#"{"migration_from_sqlite":{"status":"completed"}}"#),
+            ] {
+                if let Some(state) = state {
+                    std::fs::write(config.gateway.data_dir.join("pg-state.json"), state)?;
                 }
                 let error = prepare_server_app(config.clone())
                     .await
@@ -893,6 +894,52 @@ mod tests {
                 .err()
                 .context("empty configuration accepted")?;
             assert!(error.is::<MissingDatabaseConfig>());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn linked_database_directory_blocks_setup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = startup(directory.path());
+        std::fs::create_dir_all(&config.gateway.data_dir)?;
+        let target = tempfile::tempdir()?;
+        let paths = DataPaths::new(&config.gateway.data_dir);
+        std::os::unix::fs::symlink(target.path(), paths.database_dir())?;
+        let error = prepare_server_app(config)
+            .await
+            .err()
+            .context("linked database directory accepted")?;
+        assert!(error.to_string().contains("symbolic link"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inaccessible_database_directory_blocks_setup() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir()?;
+        let config = startup(directory.path());
+        let paths = DataPaths::new(&config.gateway.data_dir);
+        let db = paths.database_dir();
+        std::fs::create_dir_all(&db)?;
+        std::fs::write(paths.database(), b"existing data")?;
+        let permissions = std::fs::metadata(&db)?.permissions();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))?;
+        // root 等特权用户可能绕过目录权限，无法构造 PermissionDenied。
+        let accessible = std::fs::symlink_metadata(paths.database()).is_ok();
+        let result = prepare_server_app(config).await;
+        std::fs::set_permissions(&db, permissions)?;
+        let error = result.err().context("inaccessible database accepted")?;
+        if accessible {
+            assert!(error.is::<MissingDatabaseConfig>());
+        } else {
+            let cause = error
+                .downcast_ref::<std::io::Error>()
+                .context("missing I/O error")?;
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
         }
         Ok(())
     }

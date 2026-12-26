@@ -14,7 +14,7 @@ import pytest
 
 from tests.common.helpers import (
     create_scoped_project, find_free_port, http_request, initialize_server, start_stravia_server,
-    stop_stravia_server, wait_for_setup_token, wait_until_ready,
+    configure_sqlite_upgrade, stop_stravia_server, wait_for_setup_token, wait_until_ready,
 )
 from tests.e2e.admin.test_cli_device import poll, start
 from tests.e2e.admin.test_cli_oauth import approve, bearer, exchange, refresh
@@ -84,6 +84,7 @@ def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary,
         database["url"] = pg_url + ("&" if "?" in pg_url else "?") + f"options=-csearch_path%3D{schema}"
         env["STRAVIA_STORAGE_PG_URL"] = database["url"]
     else:
+        configure_sqlite_upgrade(tmp_path)
         (tmp_path / "db").mkdir()
         env["STRAVIA_STORAGE_SQLITE_PATH"] = str(tmp_path / "db" / "gateway.db")
     try:

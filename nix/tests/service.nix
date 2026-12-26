@@ -220,7 +220,8 @@ pkgs.testers.runNixOSTest {
         import shlex
         machine.wait_for_unit("stravia.service")
         machine.succeed("test $(systemctl show stravia.service -p NRestarts --value) = 0")
-        machine.wait_until_succeeds(f"curl -fsS http://127.0.0.1:{port}/healthz")
+        # First setup is live but /readyz stays at 503 until an administrator exists.
+        machine.wait_until_succeeds(f"curl -fsS http://127.0.0.1:{port}/api/v1/auth/state")
         machine.succeed(f"python3 ${consumer} initialize {port}")
         machine.succeed(f"test $(stat -c %a {shlex.quote(root)}) = 700")
         machine.succeed(f"test $(stat -c %U:%G {shlex.quote(root)}) = {owner}:{owner}")

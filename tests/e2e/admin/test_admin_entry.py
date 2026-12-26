@@ -302,7 +302,7 @@ def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_ap
         cwd=tmp_path,
     )
     try:
-        wait_until_ready(f"{base}/healthz")
+        wait_until_ready(f"{base}/readyz")
         for path in ["/", "/login", "/media-understanding", "/api/v1/auth/state", "/api/v1/status"]:
             assert _request(base, path)[0] == 403, path
         allowed = [("Host", "entry.test"), ("Origin", "http://entry.test"), ("X-Stravia-CSRF", "1")]
@@ -325,7 +325,7 @@ def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_ap
         cwd=tmp_path,
     )
     try:
-        wait_until_ready(f"{base}/healthz")
+        wait_until_ready(f"{base}/readyz")
         session = WebSession(base)
         assert session.request("POST", "/api/v1/auth/login", {
             "username": "admin", "password": "correct horse battery staple",

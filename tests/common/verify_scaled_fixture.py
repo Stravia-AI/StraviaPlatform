@@ -17,7 +17,7 @@ from pathlib import Path
 
 from tests.common.helpers import (
     WebSession, find_free_port, start_stravia_server, stop_stravia_server,
-    wait_for_setup_token, wait_until_ready,
+    configure_sqlite_upgrade, wait_for_setup_token,
 )
 
 
@@ -30,6 +30,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
     shutil.copytree(args.source, args.work)
+    configure_sqlite_upgrade(args.work)
     with closing(sqlite3.connect(args.work / "db" / "gateway.db")) as connection:
         expected = dict(connection.execute(
             "SELECT interaction_id, COUNT(*) FROM inference_run_observations GROUP BY interaction_id").fetchall())
@@ -42,9 +43,9 @@ def main() -> None:
         args=["--data-dir", str(args.work), "--host", "127.0.0.1", "--port", str(port)])
     failures: list[str] = []
     try:
-        wait_until_ready(f"{base}/api/v1/auth/state")
+        token = wait_for_setup_token(logs, process, timeout=3600)
         session = WebSession(base)
-        status, body = session.request("POST", "/api/v1/setup/claim", {"token": wait_for_setup_token(logs, process)})
+        status, body = session.request("POST", "/api/v1/setup/claim", {"token": token})
         assert status == 204, (status, body)
         status, body = session.request(
             "POST", "/api/v1/setup/complete",

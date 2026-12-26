@@ -12,7 +12,7 @@ import pytest
 
 from tests.common.helpers import (
     find_free_port, http_request, initialize_server, start_stravia_server,
-    stop_stravia_server, wait_for_setup_token, wait_until_ready,
+    configure_sqlite_upgrade, stop_stravia_server, wait_for_setup_token, wait_until_ready,
 )
 from tests.e2e.admin.test_observations import _create_route, _proxy
 from tests.e2e.admin.test_reversible_redaction import echo_provider, set_enabled
@@ -52,6 +52,7 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
             prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
             database["url"] = dsn
         else:
+            configure_sqlite_upgrade(tmp_path)
             prepare_env["STRAVIA_STORAGE_SQLITE_PATH"] = str(sqlite_path)
         prepared = subprocess.run(
             [str(storage_harness_binary())], env=prepare_env, cwd=REPO_ROOT,

@@ -326,6 +326,12 @@ class WebSession:
         }
 
 
+def configure_sqlite_upgrade(data_dir: Path) -> None:
+    """Explicitly select the seeded database in a fresh upgrade fixture or working copy."""
+    with (data_dir / "server.toml").open("x", encoding="utf-8") as config:
+        config.write('[database]\nbackend = "sqlite"\n')
+
+
 def wait_for_setup_token(
     logs: list[str], proc: subprocess.Popen[str], timeout: float = 30.0
 ) -> str:
