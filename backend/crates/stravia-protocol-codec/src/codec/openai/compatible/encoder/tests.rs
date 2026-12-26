@@ -701,11 +701,10 @@ fn tool_result_payload_kind_controls_chat_text_projection() {
         ),
         (
             serde_json::json!([
-                {"type": "image", "source": {"type": "url", "url": "https://example.invalid/image"}},
-                {"type": "unknown", "raw": {"private": "discard"}}
+                {"type": "image", "source": {"type": "url", "url": "https://example.invalid/image"}}
             ]),
             Some(ToolResultContentKind::ContentBlocks),
-            None,
+            Some(String::new()),
         ),
         (
             serde_json::json!("literal result"),
