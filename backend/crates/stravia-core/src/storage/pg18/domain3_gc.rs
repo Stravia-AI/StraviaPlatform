@@ -4,6 +4,7 @@ use super::{Connection, Pg18DomainStore};
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, Connection as _};
 use std::time::Duration;
+use stravia_credential_protection::store::RENEWAL_GRANULARITY;
 
 #[derive(Default, Debug)]
 pub struct GcStats {
@@ -14,6 +15,35 @@ pub struct GcStats {
     pub blocked: usize,
     /// 数据库不负责删除对象存储中的字节。仅返回已成功删除元数据的对象。
     pub external_keys: Vec<String>,
+}
+
+impl GcStats {
+    /// 排空循环仅在取得进展时继续；全批受阻时等待下一轮维护调度。
+    pub fn made_progress(&self) -> bool {
+        self.deleted + self.referenced + self.deferred > 0
+    }
+}
+
+// 仅复查本批释放的 scope。锁定和判空必须分语句，以观察刚提交的新引用。
+async fn prune_scopes(conn: &mut Connection, scopes: &[i64]) -> sqlx::Result<()> {
+    if scopes.is_empty() {
+        return Ok(());
+    }
+    let locked: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM content_scopes WHERE id=ANY($1) ORDER BY id FOR UPDATE SKIP LOCKED",
+    )
+    .bind(scopes)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM content_scopes s WHERE s.id=ANY($1)
+         AND NOT EXISTS (SELECT FROM turn_nodes WHERE scope_id=s.id)
+         AND NOT EXISTS (SELECT FROM contents WHERE scope_id=s.id)",
+    )
+    .bind(&locked)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 // 全部 SQL 片段均为静态 schema 常量；候选键和保留时间只通过绑定参数传入。
@@ -31,7 +61,7 @@ const ENTITIES: &[Entity] = &[
         table:"turn_nodes",key:"node_pk",id_type:"bigint",
         referenced:"EXISTS(SELECT FROM turn_nodes WHERE parent_pk=e.node_pk)
                  OR EXISTS(SELECT FROM native_compactions WHERE source_generation_id=e.id)",
-        deadline:"e.created_at + $2::bigint * interval '1 millisecond'",
+        deadline:"CASE WHEN e.deleting THEN e.gc_candidate_at ELSE e.created_at + $2::bigint * interval '1 millisecond' END",
         releases:&[
             ("turn_nodes","node_pk","SELECT parent_pk FROM turn_nodes WHERE node_pk=$1::text::bigint"),
             ("native_compactions","id","SELECT record_id FROM turn_node_compactions WHERE node_pk=$1::text::bigint"),
@@ -82,7 +112,7 @@ impl Entity {
         id: &str,
         retention_ms: i64,
         stats: &mut GcStats,
-    ) -> sqlx::Result<()> {
+    ) -> sqlx::Result<Option<i64>> {
         let filter = format!("{}=$1::text::{}", self.key, self.id_type);
         let check = format!(
             "SELECT ({}),({}),clock_timestamp() FROM {} e WHERE {filter}",
@@ -111,14 +141,14 @@ impl Entity {
             } else {
                 stats.deferred += 1;
             }
-            return Ok(());
+            return Ok(None);
         }
 
-        // 仅在同一保存点内补标即将释放的引用。与别批次相遇时不等待，
+        // 仅在同一保存点内补标即将释放的引用。与别批次相遇时不等待,
         // 不能跳过补标直接删边，否则另一个事务可能已按旧引用清空标记。
         for &(table, key, targets) in self.releases {
             let mark=format!("WITH locked AS MATERIALIZED (
-                SELECT {key} FROM {table} WHERE {key} IN ({targets}) ORDER BY {key} FOR UPDATE NOWAIT
+                SELECT {key} FROM {table} WHERE {key} IN ({targets}) ORDER BY {key} FOR NO KEY UPDATE NOWAIT
             ) UPDATE {table} SET gc_candidate_at=coalesce(gc_candidate_at,clock_timestamp())
               WHERE {key} IN (SELECT {key} FROM locked)");
             sqlx::query(AssertSqlSafe(mark.as_str()))
@@ -131,19 +161,24 @@ impl Entity {
         } else {
             "NULL::text"
         };
+        let scope = match self.table {
+            "turn_nodes" | "contents" => "scope_id",
+            _ => "NULL::bigint",
+        };
         let delete = format!(
-            "DELETE FROM {} WHERE {filter} RETURNING {external}",
+            "DELETE FROM {} WHERE {filter} RETURNING {external},{scope}",
             self.table
         );
-        let key: Option<String> = sqlx::query_scalar(AssertSqlSafe(delete.as_str()))
-            .bind(id)
-            .fetch_one(conn)
-            .await?;
+        let (key, scope): (Option<String>, Option<i64>) =
+            sqlx::query_as(AssertSqlSafe(delete.as_str()))
+                .bind(id)
+                .fetch_one(conn)
+                .await?;
         if let Some(key) = key {
             stats.external_keys.push(key);
         }
         stats.deleted += 1;
-        Ok(())
+        Ok(scope)
     }
 }
 
@@ -154,10 +189,21 @@ impl Pg18DomainStore {
         limit: u32,
         retention: Duration,
     ) -> anyhow::Result<GcStats> {
-        let retention_ms = i64::try_from(retention.as_millis())?;
         let mut stats = GcStats::default();
         for entity in ENTITIES {
+            // 与凭据保护的 expiry_cutoff 共用检出续期节流宽限窗。
+            let floor = if entity.table == "reversible_redaction_mappings" {
+                retention.saturating_add(RENEWAL_GRANULARITY)
+            } else {
+                retention
+            };
+            let retention_ms = i64::try_from(floor.as_millis())?;
             let mut tx = self.pool.primary().begin().await?;
+            // 让延迟外键也在 DELETE 的保存点内报错，而不是等外层提交。
+            sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
+                .execute(&mut *tx)
+                .await?;
+            let mut scopes = Vec::new();
             // statement_timestamp 是稳定的索引上界；clock_timestamp 再核实时钟。
             let claim = format!(
                 "SELECT {key}::text FROM {table} WHERE gc_candidate_at <= clock_timestamp()
@@ -177,18 +223,27 @@ impl Pg18DomainStore {
                     .collect(&mut row, &id, retention_ms, &mut stats)
                     .await
                 {
-                    Ok(()) => row.commit().await?,
+                    Ok(scope) => {
+                        row.commit().await?;
+                        scopes.extend(scope);
+                    }
                     Err(sqlx::Error::Database(error))
                         if matches!(error.code().as_deref(), Some("23001" | "23503" | "55P03")) =>
                     {
                         row.rollback().await?;
-                        // 未知扩展外键或繁忙的下游行：移到队尾，保留重试机会。
+                        // 锁争用短退避，外键钉住时降低重试频率，避免排空循环空转。
+                        let seconds = if error.code().as_deref() == Some("55P03") {
+                            5
+                        } else {
+                            60
+                        };
                         let defer = format!(
-                            "UPDATE {} SET gc_candidate_at=clock_timestamp() WHERE {}=$1::text::{}",
+                            "UPDATE {} SET gc_candidate_at=clock_timestamp()+$2::integer*interval '1 second' WHERE {}=$1::text::{}",
                             entity.table, entity.key, entity.id_type
                         );
                         sqlx::query(AssertSqlSafe(defer.as_str()))
                             .bind(id)
+                            .bind(seconds)
                             .execute(&mut *tx)
                             .await?;
                         stats.blocked += 1;
@@ -196,6 +251,7 @@ impl Pg18DomainStore {
                     Err(error) => return Err(error.into()),
                 }
             }
+            prune_scopes(&mut tx, &scopes).await?;
             tx.commit().await?;
         }
         Ok(stats)

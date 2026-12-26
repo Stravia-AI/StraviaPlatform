@@ -6,7 +6,7 @@ use stravia_core::{
     storage::pg18::{
         Pg18DomainStore,
         artifact_derivatives::Derivative,
-        native_compactions::{NativeState, NewCompaction},
+        native_compactions::{ConfirmationClaim, NativeState, NewCompaction},
         turn_nodes::{NewTurn, Prefix, Projection},
     },
     test_support::Pg18V2TestDb,
@@ -120,6 +120,14 @@ async fn immutable_turn_branches_prefix_checkpoint_and_retention() -> anyhow::Re
         store.turn(&p, "a").await?.context("child")?.parent_pk,
         Some(left.0)
     );
+    let version = async || {
+        sqlx::query_scalar::<_, String>("SELECT xmin::text FROM turn_nodes WHERE id='root'")
+            .fetch_one(pool)
+            .await
+    };
+    let before = version().await?;
+    assert!(!store.cas_turn_checkpoint(&p, "root", None, None).await?);
+    assert_eq!(version().await?, before);
     let cas = async |id: &str| {
         barrier.wait().await;
         store.cas_turn_checkpoint(&p, "root", None, Some(id)).await
@@ -152,14 +160,22 @@ async fn immutable_turn_branches_prefix_checkpoint_and_retention() -> anyhow::Re
         .unwrap_err();
     assert_eq!(missing.to_string(), "atomic checkpoint unavailable");
     assert!(store.retain_turn_until(&p, "root", Utc::now()).await?);
-    assert!(!store.retire_turn(&p, "root").await?);
+    assert!(!store.retire_turn(&p, "root", Duration::ZERO).await?);
     assert_eq!(
         store.collect_domain3(10, Duration::ZERO).await?.referenced,
         1
     );
+    assert!(!store.append_turn(&p, &root).await?.1);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT gc_candidate_at IS NULL FROM turn_nodes WHERE id='root'"
+        )
+        .fetch_one(pool)
+        .await?
+    );
     for id in ["a", "b"] {
         assert!(store.retain_turn_until(&p, id, Utc::now()).await?);
-        assert!(store.retire_turn(&p, id).await?);
+        assert!(store.retire_turn(&p, id, Duration::ZERO).await?);
         assert!(store.turn(&p, id).await?.is_none());
     }
     let rejected = store
@@ -222,14 +238,31 @@ async fn compaction_atomic_confirmation_and_source_release() -> anyhow::Result<(
         fk.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("23001" | "23503")
     ));
+    let mut reader = db.pool().primary().begin().await?;
+    sqlx::query("SELECT id FROM native_compactions WHERE id='record' FOR KEY SHARE")
+        .fetch_one(&mut *reader)
+        .await?;
     let barrier = Barrier::new(2);
     let claim = async || {
         barrier.wait().await;
         store.claim_confirmation(&p, "record").await
     };
     let (a, b) = tokio::try_join!(claim(), claim())?;
-    assert_ne!(a.is_some(), b.is_some());
-    a.or(b).context("one winner")?.fail().await?;
+    reader.commit().await?;
+    let winner = match (a, b) {
+        (ConfirmationClaim::Claimed(winner), ConfirmationClaim::Busy)
+        | (ConfirmationClaim::Busy, ConfirmationClaim::Claimed(winner)) => winner,
+        _ => anyhow::bail!("expected one winner and one busy claim"),
+    };
+    winner.fail().await?;
+    assert!(matches!(
+        store.claim_confirmation(&scope("other"), "record").await?,
+        ConfirmationClaim::Unavailable
+    ));
+    assert!(matches!(
+        store.claim_confirmation(&p, "missing").await?,
+        ConfirmationClaim::Unavailable
+    ));
     assert_eq!(
         store
             .compaction(&p, "record")
@@ -238,13 +271,14 @@ async fn compaction_atomic_confirmation_and_source_release() -> anyhow::Result<(
             .pending_until,
         before.pending_until
     );
-    let confirmed = store
-        .claim_confirmation(&p, "record")
-        .await?
-        .context("retry")?
-        .complete(Utc::now())
-        .await?;
-    assert!(store.claim_confirmation(&p, "record").await?.is_none());
+    let ConfirmationClaim::Claimed(retry) = store.claim_confirmation(&p, "record").await? else {
+        anyhow::bail!("expected retry claim");
+    };
+    let confirmed = retry.complete(Utc::now()).await?;
+    assert!(matches!(
+        store.claim_confirmation(&p, "record").await?,
+        ConfirmationClaim::AlreadyConfirmed
+    ));
     let after = store.compaction(&p, "record").await?.context("confirmed")?;
     assert_eq!(
         (after.pending_until, after.confirmed_at),
@@ -279,7 +313,12 @@ async fn derivatives_are_scoped_and_follow_live_artifacts() -> anyhow::Result<()
         .publish_derivative(&p, "staged", media, "media", None)
         .await
         .unwrap_err();
-    assert_eq!(invalid.to_string(), "distinct live artifacts required");
+    assert_eq!(invalid.to_string(), "live artifacts required");
+    let same = store
+        .publish_derivative(&p, "src", audio, "src", None)
+        .await
+        .unwrap_err();
+    assert_eq!(same.to_string(), "live artifacts required");
     assert!(
         store
             .publish_derivative(&p, "src", media, "media", None)
@@ -325,6 +364,40 @@ async fn derivatives_are_scoped_and_follow_live_artifacts() -> anyhow::Result<()
             .derivative(&p, "src", audio)
             .await?
             .context("transcript")?
+            .audio_duration_ms,
+        Some(31)
+    );
+    let alternate = Derivative::AudioTranscript {
+        route: "second",
+        params_hash: "params",
+    };
+    assert!(
+        store
+            .publish_derivative(&p, "src", alternate, "media", Some(55))
+            .await?
+    );
+    let latest = store
+        .find_latest_for_source(&p, "src")
+        .await?
+        .context("latest transcript")?;
+    assert_eq!(
+        (latest.stt_route_id.as_deref(), latest.audio_duration_ms),
+        (Some("second"), Some(55))
+    );
+    assert!(
+        store
+            .find_latest_for_source(&scope("other"), "src")
+            .await?
+            .is_none()
+    );
+    sqlx::query("UPDATE artifacts SET expires_at=now() WHERE id='media'")
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        store
+            .find_latest_for_source(&p, "src")
+            .await?
+            .context("previous live transcript")?
             .audio_duration_ms,
         Some(31)
     );
@@ -387,7 +460,12 @@ async fn gc_workers_skip_locked_recheck_references_and_isolate_fk_errors() -> an
     store.retain_turn_until(&p, "holder", Utc::now()).await?;
     let blocked = store.collect_domain3(10, Duration::ZERO).await?;
     assert_eq!((blocked.deleted, blocked.blocked), (1, 1));
+    assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.claimed, 0);
     sqlx::query("DELETE FROM test_pin").execute(pool).await?;
+    sqlx::query("UPDATE contents SET gc_candidate_at=now() WHERE id=$1")
+        .bind(pinned)
+        .execute(pool)
+        .await?;
     assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.deleted, 1);
     assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.claimed, 0);
     db.cleanup().await
@@ -401,16 +479,318 @@ async fn gc_pending_and_renewed_rows_keep_their_retention_floor() -> anyhow::Res
     sqlx::query("INSERT INTO history_markers(reference,principal,kind,activity,pending_until,segment_payload,gc_candidate_at,created_at,updated_at)
         VALUES('ref','owner','thinking','activity',now()+interval '1 day','',now(),now(),now())").execute(pool).await?;
     sqlx::query("INSERT INTO reversible_redaction_mappings(reference,principal,secret,published_at,created_at,last_detected_at,gc_candidate_at)
-        VALUES('map','owner','',now(),now(),now(),now())").execute(pool).await?;
+        VALUES('map','owner','',now(),now(),now()-interval '90 minutes',now())").execute(pool).await?;
     let stats = store.collect_domain3(10, Duration::from_secs(3600)).await?;
     assert_eq!((stats.claimed, stats.deferred), (2, 2));
     assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.claimed, 0);
     sqlx::query("UPDATE history_markers SET pending_until=now(),gc_candidate_at=now()")
         .execute(pool)
         .await?;
-    sqlx::query("UPDATE reversible_redaction_mappings SET gc_candidate_at=now()")
+    sqlx::query("UPDATE reversible_redaction_mappings SET last_detected_at=now()-interval '121 minutes',gc_candidate_at=now()")
         .execute(pool)
         .await?;
+    assert_eq!(
+        store
+            .collect_domain3(10, Duration::from_secs(3600))
+            .await?
+            .deleted,
+        2
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn retirement_survives_policy_change_and_prunes_scope() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let p = scope("owner");
+    store.append_turn(&p, &turn("old", None)).await?;
+    store.retain_turn_until(&p, "old", Utc::now()).await?;
+    assert!(
+        !store
+            .retire_turn(&p, "old", Duration::from_secs(3600))
+            .await?
+    );
+    assert!(store.retire_turn(&p, "old", Duration::ZERO).await?);
+    assert_eq!(
+        store
+            .collect_domain3(10, Duration::from_secs(3600))
+            .await?
+            .deleted,
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM content_scopes")
+            .fetch_one(db.pool().primary())
+            .await?,
+        0
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn release_is_compatible_with_fk_readers_and_respects_parent_floor() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let p = scope("owner");
+    let pool = db.pool().primary();
+    store.append_turn(&p, &turn("parent", None)).await?;
+    let (child, _) = store
+        .append_turn(&p, &turn("child", Some("parent")))
+        .await?;
+    store
+        .retain_turn_until(&p, "parent", Utc::now() + TimeDelta::days(30))
+        .await?;
+    store.retain_turn_until(&p, "child", Utc::now()).await?;
+    sqlx::query("WITH body AS (INSERT INTO contents(scope_id,digest,format,raw_len,body)
+        SELECT scope_id,sha256(''::bytea),0,0,'' FROM turn_nodes WHERE node_pk=$1 RETURNING scope_id,id)
+        INSERT INTO turn_node_contents SELECT $1,scope_id,0,id FROM body").bind(child).execute(pool).await?;
+    let mut reader = pool.begin().await?;
+    sqlx::query("SELECT id FROM turn_nodes WHERE id='parent' FOR KEY SHARE")
+        .fetch_one(&mut *reader)
+        .await?;
+    sqlx::query("SELECT id FROM contents FOR KEY SHARE")
+        .fetch_one(&mut *reader)
+        .await?;
+    let stats = store.collect_domain3(10, Duration::ZERO).await?;
+    assert_eq!((stats.deleted, stats.blocked), (1, 0));
+    reader.commit().await?;
+    assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.deleted, 1);
+    assert!(store.turn(&p, "parent").await?.is_some());
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn deferred_fk_rolls_back_only_pinned_external_key() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let pool = db.pool().primary();
+    sqlx::query(
+        "CREATE TABLE delayed_pin(id bigint REFERENCES contents(id) DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("WITH s AS (INSERT INTO content_scopes(principal) VALUES('owner') RETURNING id)
+        INSERT INTO contents(scope_id,digest,format,raw_len,storage_kind,external_key,gc_candidate_at)
+        SELECT s.id,sha256(k::bytea),0,0,1,k,now() FROM s CROSS JOIN unnest(ARRAY['held','free']) k").execute(pool).await?;
+    sqlx::query("INSERT INTO delayed_pin SELECT id FROM contents WHERE external_key='held'")
+        .execute(pool)
+        .await?;
+    let stats = store.collect_domain3(10, Duration::ZERO).await?;
+    assert_eq!((stats.deleted, stats.blocked), (1, 1));
+    assert_eq!(stats.external_keys, ["free"]);
+    assert!(stats.made_progress());
+    assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.claimed, 0);
+    sqlx::query("UPDATE contents SET gc_candidate_at=now()")
+        .execute(pool)
+        .await?;
+    let pinned = store.collect_domain3(10, Duration::ZERO).await?;
+    assert_eq!(pinned.blocked, 1);
+    assert!(!pinned.made_progress());
+    assert!(pinned.external_keys.is_empty());
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn media_keep_original_and_expired_slot_replacement() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let p = scope("owner");
+    let pool = db.pool().primary();
+    sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at)
+        SELECT id,$1,'image/png',1,id,'ready',now()+interval '1 hour' FROM unnest(ARRAY['src','old','new','other']) id")
+        .bind(p.canonical_storage_key()).execute(pool).await?;
+    let media = Derivative::Media { profile: "resize" };
+    assert!(
+        store
+            .publish_derivative(&p, "src", media, "old", None)
+            .await?
+    );
+    sqlx::query("UPDATE artifacts SET expires_at=now() WHERE id='old'")
+        .execute(pool)
+        .await?;
+    assert!(store.derivative(&p, "src", media).await?.is_none());
+    let barrier = Barrier::new(2);
+    let publish = async |target: &str| {
+        barrier.wait().await;
+        store
+            .publish_derivative(&p, "src", media, target, None)
+            .await
+    };
+    let (a, b) = tokio::try_join!(publish("new"), publish("other"))?;
+    assert_ne!(a, b);
+    assert_eq!(
+        store
+            .derivative(&p, "src", media)
+            .await?
+            .context("winner")?
+            .derivative_artifact_id,
+        if a { "new" } else { "other" }
+    );
+    let keep = Derivative::Media { profile: "keep" };
+    assert!(
+        store
+            .publish_derivative(&p, "src", keep, "src", None)
+            .await?
+    );
+    assert_eq!(
+        store
+            .derivative(&p, "src", keep)
+            .await?
+            .context("original")?
+            .derivative_artifact_id,
+        "src"
+    );
+    assert!(store.invalidate_derivative(&p, "src", keep, "src").await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM artifacts")
+            .fetch_one(pool)
+            .await?,
+        4
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn retire_and_append_serialize_and_scope_creation_survives_pruning() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let p = scope("owner");
+    let barrier = Barrier::new(2);
+    store.append_turn(&p, &turn("parent", None)).await?;
+    store.retain_turn_until(&p, "parent", Utc::now()).await?;
+    let (retired, appended) = tokio::join!(
+        async {
+            barrier.wait().await;
+            store.retire_turn(&p, "parent", Duration::ZERO).await
+        },
+        async {
+            barrier.wait().await;
+            store.append_turn(&p, &turn("child", Some("parent"))).await
+        }
+    );
+    if retired? {
+        assert_eq!(appended.unwrap_err().to_string(), "turn parent unavailable");
+    } else {
+        assert!(appended?.1);
+        assert!(store.turn(&p, "parent").await?.is_some());
+    }
+    let other = scope("other");
+    store.append_turn(&other, &turn("old", None)).await?;
+    store.retain_turn_until(&other, "old", Utc::now()).await?;
+    let (gc, new) = tokio::try_join!(
+        async {
+            barrier.wait().await;
+            store.collect_domain3(10, Duration::ZERO).await
+        },
+        async {
+            barrier.wait().await;
+            store.append_turn(&other, &turn("new", None)).await
+        }
+    )?;
+    assert!(gc.deleted >= 1 && new.1);
+    assert!(store.turn(&other, "new").await?.is_some());
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn compaction_multiple_sources_and_state_identity() -> anyhow::Result<()> {
+    let (db, store) = setup().await?;
+    let p = scope("owner");
+    let base = NewCompaction {
+        id: "first",
+        generation: None,
+        operation: "op",
+        sources: &[],
+        payload: &json!(1),
+        pending_until: Utc::now(),
+        checkpoint: None,
+        states: &[],
+    };
+    store.insert_compaction(&p, &base).await?;
+    store
+        .insert_compaction(
+            &p,
+            &NewCompaction {
+                id: "second",
+                ..base
+            },
+        )
+        .await?;
+    let states = [
+        NativeState {
+            identity: None,
+            fingerprint: "f1",
+            payload: &json!(2),
+        },
+        NativeState {
+            identity: Some("i"),
+            fingerprint: "f2",
+            payload: &json!(3),
+        },
+    ];
+    let duplicate = store
+        .insert_compaction(
+            &p,
+            &NewCompaction {
+                id: "combined",
+                states: &[
+                    NativeState {
+                        identity: None,
+                        fingerprint: "f1",
+                        payload: &json!(1),
+                    },
+                    NativeState {
+                        identity: Some("x"),
+                        fingerprint: "f1",
+                        payload: &json!(2),
+                    },
+                ],
+                ..base
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("23505")
+    );
+    assert!(store.compaction(&p, "combined").await?.is_none());
+    store
+        .insert_compaction(
+            &p,
+            &NewCompaction {
+                id: "combined",
+                states: &states,
+                sources: &["first", "second"],
+                pending_until: Utc::now() + TimeDelta::hours(1),
+                ..base
+            },
+        )
+        .await?;
+    assert_eq!(
+        store.match_compactions(&p, "f1", None).await?,
+        [(json!(1), json!(2))]
+    );
+    assert_eq!(
+        store.match_compactions(&p, "absent", Some("i")).await?,
+        [(json!(1), json!(3))]
+    );
+    assert_eq!(
+        store.collect_domain3(10, Duration::ZERO).await?.referenced,
+        2
+    );
+    let ConfirmationClaim::Claimed(claim) = store.claim_confirmation(&p, "combined").await? else {
+        anyhow::bail!("pending record")
+    };
+    claim.complete(Utc::now()).await?;
+    assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.deleted, 1);
     assert_eq!(store.collect_domain3(10, Duration::ZERO).await?.deleted, 2);
+    assert!(store.match_compactions(&p, "f1", None).await?.is_empty());
     db.cleanup().await
 }

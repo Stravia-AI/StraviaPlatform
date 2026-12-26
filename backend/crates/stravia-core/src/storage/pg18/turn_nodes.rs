@@ -2,6 +2,7 @@
 use super::{Connection, Pg18DomainStore};
 use anyhow::{Context, ensure};
 use chrono::{DateTime, Utc};
+use std::time::Duration;
 use stravia_runtime_contract::principal::PrincipalScope;
 
 pub struct Projection<'a> {
@@ -26,6 +27,7 @@ pub struct NewTurn<'a> {
     pub payload: &'a [u8],
     pub prefix: Option<Prefix<'a>>,
     pub checkpoint: Option<&'a str>,
+    /// 首次可领取时间；全局保留期仍是不可缩短的下限。
     pub collect_after: DateTime<Utc>,
 }
 
@@ -39,7 +41,7 @@ pub struct StoredTurn {
     pub atomic_checkpoint_id: Option<String>,
 }
 
-// 先锁租约和检查点，再检查当前时间（取锁可能等待）。两条写入路径共用相同顺序。
+// JOIN 按执行计划锁定匹配租约和检查点，再检查当前时间（取锁可能等待）。
 pub(super) async fn lock_checkpoint(
     conn: &mut Connection,
     principal: &str,
@@ -62,6 +64,25 @@ pub(super) async fn lock_checkpoint(
     Ok(())
 }
 
+// 与 v1 resolve_scope 一样，冲突后重新锁定读取：获胜者创建的空 scope 可能刚被清理。
+async fn resolve_scope(conn: &mut Connection, principal: &str) -> anyhow::Result<i64> {
+    for _ in 0..4 {
+        if let Some(id) =
+            sqlx::query_scalar("SELECT id FROM content_scopes WHERE principal=$1 FOR KEY SHARE")
+                .bind(principal)
+                .fetch_optional(&mut *conn)
+                .await?
+        {
+            return Ok(id);
+        }
+        if let Some(id) = sqlx::query_scalar("INSERT INTO content_scopes(principal) VALUES($1) ON CONFLICT(principal) DO NOTHING RETURNING id")
+            .bind(principal).fetch_optional(&mut *conn).await? {
+            return Ok(id);
+        }
+    }
+    anyhow::bail!("content scope could not be resolved")
+}
+
 impl Pg18DomainStore {
     /// 返回内部键和是否首次写入。只有完全相同的不可变记录才能重放。
     pub async fn append_turn(
@@ -72,15 +93,7 @@ impl Pg18DomainStore {
         let principal = scope.canonical_storage_key();
         let mut tx = self.pool.primary().begin().await?;
         lock_checkpoint(&mut tx, &principal, turn.checkpoint).await?;
-        sqlx::query("INSERT INTO content_scopes(principal) VALUES ($1) ON CONFLICT DO NOTHING")
-            .bind(&principal)
-            .execute(&mut *tx)
-            .await?;
-        let scope_id: i64 =
-            sqlx::query_scalar("SELECT id FROM content_scopes WHERE principal=$1 FOR KEY SHARE")
-                .bind(&principal)
-                .fetch_one(&mut *tx)
-                .await?;
+        let scope_id = resolve_scope(&mut tx, &principal).await?;
         // 允许分支并行。父行键共享锁与删除方的 FOR UPDATE 互斥，但不阻塞保留期更新。
         let parent_pk = if let Some(parent) = turn.parent {
             Some(sqlx::query_scalar::<_,i64>(
@@ -103,7 +116,8 @@ impl Pg18DomainStore {
                 prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,
                 atomic_checkpoint_principal,atomic_checkpoint_id,gc_candidate_at)
              VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp(),$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-             ON CONFLICT(id) DO UPDATE SET gc_candidate_at=greatest(n.gc_candidate_at,excluded.gc_candidate_at)
+             ON CONFLICT(id) DO UPDATE SET gc_candidate_at=CASE WHEN n.gc_candidate_at IS NOT NULL
+                THEN greatest(n.gc_candidate_at,excluded.gc_candidate_at) END
              WHERE NOT n.deleting AND (n.scope_id,n.kind,n.parent_pk,n.payload_version,n.payload,n.prefix_namespace,
                 n.prefix_fingerprint,n.prefix_item_count,n.prefix_completed_at,n.prefix_projection_version,
                 n.prefix_controls_fingerprint,n.prefix_context_fingerprint,n.atomic_checkpoint_id)
@@ -148,6 +162,8 @@ impl Pg18DomainStore {
             .bind(scope.canonical_storage_key()).bind(kind).bind(namespace).bind(fingerprint).bind(items).fetch_all(self.pool.primary()).await
     }
 
+    /// 设置最早复查时间，不能绕过全局保留期。GC 只清除已到期且仍被引用的标记，
+    /// 释放引用时仅补空标记，因此未来的复查时间不会被提前。
     pub async fn retain_turn_until(
         &self,
         scope: &PrincipalScope,
@@ -168,17 +184,26 @@ impl Pg18DomainStore {
     }
 
     /// 将已到期的叶节点从读取和续接中撤下。先锁再复查，防止等待期间出现新分支。
-    pub async fn retire_turn(&self, scope: &PrincipalScope, id: &str) -> sqlx::Result<bool> {
+    pub async fn retire_turn(
+        &self,
+        scope: &PrincipalScope,
+        id: &str,
+        retention: Duration,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.pool.primary().begin().await?;
-        let pk = sqlx::query_scalar::<_, i64>(
+        let Some(pk) = sqlx::query_scalar::<_, i64>(
             "SELECT n.node_pk FROM turn_nodes n JOIN content_scopes s ON n.scope_id=s.id
              WHERE s.principal=$1 AND n.id=$2 AND NOT n.deleting AND n.gc_candidate_at<=clock_timestamp()
+             AND n.created_at + $3::bigint * interval '1 millisecond' <= clock_timestamp()
              FOR UPDATE OF n",
         )
         .bind(scope.canonical_storage_key())
         .bind(id)
+        .bind(i64::try_from(retention.as_millis())?)
         .fetch_optional(&mut *tx)
-        .await?;
+        .await? else {
+            return Ok(false);
+        };
         let changed = sqlx::query_scalar::<_, bool>(
             "UPDATE turn_nodes n SET deleting=true WHERE n.node_pk=$1
              AND NOT EXISTS (SELECT FROM turn_nodes child WHERE child.parent_pk=n.node_pk)
@@ -192,6 +217,7 @@ impl Pg18DomainStore {
         Ok(changed.unwrap_or(false))
     }
 
+    /// 仅当当前检查点等于 expected 且实际改变时返回 true。
     pub async fn cas_turn_checkpoint(
         &self,
         scope: &PrincipalScope,
@@ -199,6 +225,9 @@ impl Pg18DomainStore {
         expected: Option<&str>,
         next: Option<&str>,
     ) -> anyhow::Result<bool> {
+        if expected == next {
+            return Ok(false);
+        }
         let principal = scope.canonical_storage_key();
         let mut tx = self.pool.primary().begin().await?;
         lock_checkpoint(&mut tx, &principal, next).await?;

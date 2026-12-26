@@ -31,13 +31,22 @@ pub struct Compaction {
     pub confirmed_at: Option<DateTime<Utc>>,
 }
 
+pub enum ConfirmationClaim {
+    Unavailable,
+    AlreadyConfirmed,
+    Busy,
+    Claimed(Confirmation),
+}
+
 /// 仅限短事务。认领不是持久租约；失败、取消或断连均恢复原 pending 下限。
+/// 认领后应立即完成或回滚，不得跨网络或磁盘慢 I/O 持有连接和行锁。
 pub struct Confirmation {
     tx: PgTransaction<'static>,
     id: String,
 }
 
 impl Confirmation {
+    /// collect_after 仅用于首次调度。实际保留下限由 confirmed_at 与全局保留期决定。
     pub async fn complete(mut self, collect_after: DateTime<Utc>) -> sqlx::Result<DateTime<Utc>> {
         let confirmed = sqlx::query_scalar("UPDATE native_compactions SET pending_until=NULL,confirmed_at=clock_timestamp(),gc_candidate_at=$2
             WHERE id=$1 AND confirmed_at IS NULL RETURNING CASE WHEN OLD.confirmed_at IS NULL THEN NEW.confirmed_at END")
@@ -114,10 +123,32 @@ impl Pg18DomainStore {
         &self,
         scope: &PrincipalScope,
         id: &str,
-    ) -> sqlx::Result<Option<Confirmation>> {
+    ) -> sqlx::Result<ConfirmationClaim> {
         let mut tx = self.pool.primary().begin().await?;
-        let claim = sqlx::query_scalar("SELECT id FROM native_compactions WHERE principal=$1 AND id=$2 AND confirmed_at IS NULL FOR UPDATE SKIP LOCKED")
-            .bind(scope.canonical_storage_key()).bind(id).fetch_optional(&mut *tx).await?;
-        Ok(claim.map(|id| Confirmation { tx, id }))
+        let principal = scope.canonical_storage_key();
+        let claim = sqlx::query_scalar(
+            "SELECT id FROM native_compactions WHERE principal=$1 AND id=$2 AND confirmed_at IS NULL
+             FOR NO KEY UPDATE SKIP LOCKED",
+        )
+        .bind(&principal)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = claim {
+            return Ok(ConfirmationClaim::Claimed(Confirmation { tx, id }));
+        }
+        // 新快照区分已提交的确认与仍在进行的竞争；不跨主体探测。
+        let confirmed = sqlx::query_scalar::<_, bool>(
+            "SELECT confirmed_at IS NOT NULL FROM native_compactions WHERE principal=$1 AND id=$2",
+        )
+        .bind(principal)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(match confirmed {
+            None => ConfirmationClaim::Unavailable,
+            Some(true) => ConfirmationClaim::AlreadyConfirmed,
+            Some(false) => ConfirmationClaim::Busy,
+        })
     }
 }

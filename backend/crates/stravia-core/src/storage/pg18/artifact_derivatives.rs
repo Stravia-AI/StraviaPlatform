@@ -1,5 +1,7 @@
 //! 衍生物仅在两端均 ready 且未过期时可用。基线没有独立状态或 GC 列，
 //! 缓存随任一 artifact 的生命周期级联删除，显式失效按旧目标做 CAS。
+//! content_digest 去重可能让多个引用共享同一对象。发布落败、替换或失效均不删除
+//! artifacts 行或 backend_key；由 artifact 过期回收流程统一清理对象。
 use super::Pg18DomainStore;
 use anyhow::ensure;
 use stravia_runtime_contract::principal::PrincipalScope;
@@ -31,10 +33,13 @@ impl Derivative<'_> {
 pub struct CachedDerivative {
     pub derivative_artifact_id: String,
     pub audio_duration_ms: Option<i64>,
+    pub stt_route_id: Option<String>,
+    pub params_hash: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl Pg18DomainStore {
-    /// 与旧缓存一样首次发布者胜出；冲突不替换另一请求已发布的结果。
+    /// 保留首次有效发布，允许替换仍未级联删除的过期目标。
     pub async fn publish_derivative(
         &self,
         scope: &PrincipalScope,
@@ -59,12 +64,22 @@ impl Pg18DomainStore {
         .bind(target)
         .fetch_all(&mut *tx)
         .await?;
-        ensure!(ready.len() == 2, "distinct live artifacts required");
+        let keep_original = matches!(kind, Derivative::Media { .. }) && source == target;
+        ensure!(
+            ready.len() == if keep_original { 1 } else { 2 },
+            "live artifacts required"
+        );
+        // 正向确认旧目标已失效，不把语句快照中尚不可见的并发赢家当成过期记录。
         let inserted = sqlx::query_scalar::<_, bool>(
             "INSERT INTO artifact_derivatives(source_artifact_id,derivative_kind,scope_principal,
             derivative_key,derivative_artifact_id,stt_route_id,params_hash,audio_duration_ms)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING
-            RETURNING OLD.derivative_artifact_id IS NULL AND NEW.derivative_artifact_id=$5",
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+            ON CONFLICT(source_artifact_id,derivative_kind,scope_principal,derivative_key)
+            DO UPDATE SET derivative_artifact_id=excluded.derivative_artifact_id,
+                audio_duration_ms=excluded.audio_duration_ms,created_at=clock_timestamp()
+            WHERE EXISTS (SELECT FROM artifacts t WHERE t.id=artifact_derivatives.derivative_artifact_id
+                AND (t.state<>'ready' OR t.principal<>excluded.scope_principal OR t.expires_at<=clock_timestamp()))
+            RETURNING NEW.derivative_artifact_id=$5 AND OLD.derivative_artifact_id IS DISTINCT FROM $5",
         )
         .bind(source)
         .bind(name)
@@ -87,11 +102,34 @@ impl Pg18DomainStore {
         kind: Derivative<'_>,
     ) -> sqlx::Result<Option<CachedDerivative>> {
         let (name, key) = kind.key();
-        sqlx::query_as("SELECT d.derivative_artifact_id,d.audio_duration_ms FROM artifact_derivatives d
+        self.live_derivative(scope, source, name, Some(&key)).await
+    }
+
+    /// 不限定 STT 路由或参数时，取同主体、同源最新的有效转录。
+    pub async fn find_latest_for_source(
+        &self,
+        scope: &PrincipalScope,
+        source: &str,
+    ) -> sqlx::Result<Option<CachedDerivative>> {
+        self.live_derivative(scope, source, "audio_transcript", None)
+            .await
+    }
+
+    async fn live_derivative(
+        &self,
+        scope: &PrincipalScope,
+        source: &str,
+        name: &str,
+        key: Option<&str>,
+    ) -> sqlx::Result<Option<CachedDerivative>> {
+        sqlx::query_as("SELECT d.derivative_artifact_id,d.audio_duration_ms,d.stt_route_id,d.params_hash,d.created_at
+            FROM artifact_derivatives d
             JOIN artifacts s ON s.id=d.source_artifact_id JOIN artifacts t ON t.id=d.derivative_artifact_id
-            WHERE d.source_artifact_id=$1 AND d.derivative_kind=$2 AND d.scope_principal=$3 AND d.derivative_key=$4
+            WHERE d.source_artifact_id=$1 AND d.derivative_kind=$2 AND d.scope_principal=$3
+            AND ($4::text IS NULL OR d.derivative_key=$4)
             AND s.principal=$3 AND t.principal=$3 AND s.state='ready' AND t.state='ready'
-            AND least(s.expires_at,t.expires_at)>clock_timestamp()")
+            AND least(s.expires_at,t.expires_at)>clock_timestamp()
+            ORDER BY d.created_at DESC,d.derivative_key DESC LIMIT 1")
             .bind(source).bind(name).bind(scope.canonical_storage_key()).bind(key).fetch_optional(self.pool.primary()).await
     }
 
