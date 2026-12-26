@@ -12,11 +12,11 @@ workspace = true
 [features]
 bundled-vendors = []
 no-bundled-vendors = []
-test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support", "dep:stravia-db"]
+test-support = ["sqlx/sqlite-deserialize", "stravia-observation/test-support", "stravia-db/test-harness"]
 
 [dependencies]
 stravia-runtime-contract = { workspace = true }
-stravia-db = { workspace = true, optional = true, features = ["test-harness"] }
+stravia-db = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-vendor-sdk = { workspace = true }
 stravia-vendor-runtime = { workspace = true }

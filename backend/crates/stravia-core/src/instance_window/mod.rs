@@ -1,6 +1,7 @@
 //! 独立业务请求的本地滚动窗口。准入不依赖日志、Token 计量、RPM 或联网状态。
 mod delivery;
 mod store;
+pub mod store_pg18;
 #[cfg(test)]
 mod tests;
 

@@ -4,6 +4,7 @@ pub mod memory;
 mod memory_workers;
 mod model_changes;
 pub mod money;
+pub mod pg18;
 pub mod postgres;
 #[cfg(test)]
 mod prompt_admission_tests;

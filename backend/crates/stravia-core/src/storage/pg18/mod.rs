@@ -1,0 +1,61 @@
+//! PG 18 v2 的独立领域入口，不接管 v1 的 `Storage` 或迁移路径。
+//! CLI StepUp / DeviceFlow 的 `ephemeral_auth_flows` 留给 PR-3.2。
+use super::traits::{
+    AdminIdentityStore, ApiKeyStore, AuthAccessStore, OAuthCredentialStore, ProjectStore,
+    SettingsStore, StorageBackend, StorageBootstrap, StorageHealth,
+};
+use anyhow::Context;
+use async_trait::async_trait;
+use sqlx::Postgres;
+use stravia_db::{DbPool, PgPoolConfig, map_sqlx_error};
+
+mod admin_identity;
+mod api_keys;
+mod bootstrap;
+mod oauth;
+mod projects;
+mod settings;
+mod spends;
+pub(crate) mod window;
+
+// DbPool 持有原生连接，不经过 v1 的串行写池。
+type Connection = <Postgres as sqlx::Database>::Connection;
+
+#[derive(Clone)]
+pub struct Pg18DomainStore {
+    pool: DbPool,
+}
+
+impl Pg18DomainStore {
+    pub fn new(pool: DbPool) -> Self {
+        Self { pool }
+    }
+    pub async fn connect(config: PgPoolConfig) -> anyhow::Result<Self> {
+        Ok(Self::new(DbPool::connect(config).await?))
+    }
+    pub fn instance_window(
+        &self,
+        instance: impl Into<std::sync::Arc<str>>,
+        mode: stravia_runtime_contract::usage::FreeWindowMode,
+    ) -> crate::instance_window::store_pg18::Pg18Window {
+        crate::instance_window::store_pg18::Pg18Window::new(self.pool.clone(), instance, mode)
+    }
+    pub fn settings(&self) -> &dyn SettingsStore {
+        self
+    }
+    pub fn admin_identity(&self) -> &dyn AdminIdentityStore {
+        self
+    }
+    pub fn api_keys(&self) -> &dyn ApiKeyStore {
+        self
+    }
+    pub fn auth_access(&self) -> &dyn AuthAccessStore {
+        self
+    }
+    pub fn projects(&self) -> &dyn ProjectStore {
+        self
+    }
+    pub fn oauth_credentials(&self) -> &dyn OAuthCredentialStore {
+        self
+    }
+}
