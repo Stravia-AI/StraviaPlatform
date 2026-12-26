@@ -10,7 +10,15 @@
 
 - [主请求](../../backend/crates/stravia-vendor-opencode-free/tests/fixtures/opencode-interactive.json)与[复采](../../backend/crates/stravia-vendor-opencode-free/tests/fixtures/opencode-interactive.repeat.json)均为 `big-pickle` 的 Chat Completions 流。与 2.4.2 对照，UA 更新为 `opencode/latest/2.6.7/cli`；[model-resolver.ts](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/model-resolver.ts) 为官方 HTTPS 地址启用 gzip。插件只对 `https://opencode.ai` 推理声明 `Content-Encoding: gzip`，由宿主压缩。目录和自定义网关保留原编码。Responses 的实验性 Persistent 推理字段不属于这条路径。
 - Bun 1.4.4 新连接 ALPN 为 `http/1.1`，JA4 `t13d1713h1_5b57614c22b0_7f527383e249`。SNI 长度随目标名变化，扩展顺序、密码套件、密钥组及签名算法未变，`bun-1-4-4` 仍为 revision 1。启用票据时复用会话会额外出现扩展 41，夹具禁用票据以比较全握手。历史六项观察中，TLS、UA、`ses_`、`read`、流式标志和包含工作目录的 `<env>` 均能在主请求中观察到；这不能证明服务端仍要求每一项。
-- [多轮与分支](../../backend/crates/stravia-vendor-opencode-free/tests/fixtures/opencode-interactive.fork.json)：续聊回放推理内容、两个并行 `read` 和两条工具结果。`run --fork` 只轮换 `x-opencode-session-id`，其余亲和头和项目不变，回到父会话恢复原值。`session export --sanitize` 可导出 JSON；未验证 TUI 撤销及 Markdown 导出。插件不把 CLI 本地分支等同于宿主换连接：epoch 0 保留原派生，epoch ≥1 用执行会话种子重新派生会话和项目，不直接发送 UUID。更新需重建并导入插件。
+- [多轮与分支](../../backend/crates/stravia-vendor-opencode-free/tests/fixtures/opencode-interactive.fork.json)：续聊回放推理内容、两个并行 `read` 和两条工具结果。`run --fork` 只轮换 `x-opencode-session-id`，其余亲和头和项目不变，回到父会话恢复原值。`session export --sanitize` 可导出 JSON；未验证 Markdown 导出。插件不把 CLI 本地分支等同于宿主换连接：epoch 0 保留原派生，epoch ≥1 用执行会话种子重新派生会话和项目，不直接发送 UUID。更新需重建并导入插件。
+
+### 同一 TUI 会话回退后重发
+
+[五次请求](../../backend/crates/stravia-vendor-opencode-free/tests/fixtures/opencode-interactive.rewind.json)来自同版 `opencode --standalone`，隔离网络中仅开放 loopback，临时 CA，关闭标题与摘要生成。`FIRST` 触发一次 `read` 和工具回传，回答后发送 `SECOND`。用 `/undo` 看到 `1 message reverted`，将回填的 `SECOND` 改为 `BRANCH` 重发。再用两次 `Ctrl+X u`（中间 `Ctrl+C` 清空回填），看到 `2 messages reverted`，把 `FIRST` 改为 `NEWROOT` 重发。
+
+- 五次 `messages` 长度为 2、4、6、6、2。第三、四次只有末项不同：首轮 `reasoning_content`、`tool_calls`、关联结果和正文完全相同，第二轮问答未进入新分支。第五次只剩 system 和新 user。
+- `x-opencode-session-id`、`x-opencode-session`、`x-session-id`、`x-session-affinity` 四者始终同值，项目不变。与 `run --fork` 不同，连 `x-opencode-session-id` 也不换。`traceparent` 与 `b3` 的 trace 和 span 一致；工具续发沿用 trace，每次新提示换 trace，每请求换 span。夹具用整数表示同值关系。无 cascade、trajectory 或 step 标签。
+- 插件 `src/native_identity.rs` 在宿主会话与执行世代不变时保持上述会话头；裁剪由传入历史决定。这里没有测换连接或宿主重建会话。
 
 ## 1. 2026-09 的初始观察
 

@@ -1,0 +1,165 @@
+{
+  "version": "1.6.4",
+  "scenario": "local TUI: FIRST + read, SECOND, /rewind SECOND -> BRANCH + read, /undo FIRST -> NEWROOT",
+  "headers": {
+    "User-Agent": "antigravity/cli/1.6.4 (aidev_client; os_type=linux; arch=amd64; cl=1051926885; auth_method=consumer)"
+  },
+  "turns": [
+    {
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "step": "0",
+      "generation": 0,
+      "lastExecution": null,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signed": [],
+      "prompt": "FIRST"
+    },
+    {
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "step": "2",
+      "generation": 1,
+      "lastExecution": null,
+      "parts": [
+        [
+          "text"
+        ],
+        [
+          "functionCall"
+        ],
+        [
+          "functionResponse"
+        ]
+      ],
+      "signed": [
+        1
+      ],
+      "prompt": "FIRST"
+    },
+    {
+      "cascade": 0,
+      "trajectory": 1,
+      "session": 2,
+      "step": "4",
+      "generation": 2,
+      "lastExecution": 3,
+      "parts": [
+        [
+          "text"
+        ],
+        [
+          "functionCall"
+        ],
+        [
+          "functionResponse"
+        ],
+        [
+          "thought",
+          "text"
+        ],
+        [
+          "text"
+        ]
+      ],
+      "signed": [
+        1,
+        3
+      ],
+      "prompt": "SECOND"
+    },
+    {
+      "cascade": 0,
+      "trajectory": 4,
+      "session": 2,
+      "step": "4",
+      "generation": 2,
+      "lastExecution": 3,
+      "parts": [
+        [
+          "text"
+        ],
+        [
+          "functionCall"
+        ],
+        [
+          "functionResponse"
+        ],
+        [
+          "thought",
+          "text"
+        ],
+        [
+          "text"
+        ]
+      ],
+      "signed": [
+        1,
+        3
+      ],
+      "prompt": "BRANCH"
+    },
+    {
+      "cascade": 0,
+      "trajectory": 4,
+      "session": 2,
+      "step": "6",
+      "generation": 3,
+      "lastExecution": 3,
+      "parts": [
+        [
+          "text"
+        ],
+        [
+          "functionCall"
+        ],
+        [
+          "functionResponse"
+        ],
+        [
+          "thought",
+          "text"
+        ],
+        [
+          "text"
+        ],
+        [
+          "functionCall"
+        ],
+        [
+          "functionResponse"
+        ]
+      ],
+      "signed": [
+        1,
+        3,
+        5
+      ],
+      "prompt": "BRANCH"
+    },
+    {
+      "cascade": 5,
+      "trajectory": 6,
+      "session": 7,
+      "step": "0",
+      "generation": 0,
+      "lastExecution": null,
+      "parts": [
+        [
+          "text"
+        ]
+      ],
+      "signed": [],
+      "prompt": "NEWROOT"
+    }
+  ],
+  "rootEqualsCascade": true,
+  "forkLabels": false,
+  "sameProject": true
+}

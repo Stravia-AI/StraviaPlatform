@@ -1,0 +1,92 @@
+{
+  "version": "2.6.7",
+  "scenario": "local TUI: FIRST + read, SECOND, /undo SECOND -> BRANCH, undo twice -> NEWROOT",
+  "headers": {
+    "Content-Encoding": "gzip",
+    "User-Agent": "opencode/latest/2.6.7/cli",
+    "x-opencode-client": "cli"
+  },
+  "turns": [
+    {
+      "trace": 0,
+      "span": 1,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "system",
+        "user"
+      ],
+      "reasoning": false,
+      "calls": 0,
+      "prompt": "FIRST"
+    },
+    {
+      "trace": 0,
+      "span": 4,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "tool"
+      ],
+      "reasoning": true,
+      "calls": 1,
+      "prompt": "FIRST"
+    },
+    {
+      "trace": 5,
+      "span": 6,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user"
+      ],
+      "reasoning": true,
+      "calls": 1,
+      "prompt": "SECOND"
+    },
+    {
+      "trace": 7,
+      "span": 8,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "user"
+      ],
+      "reasoning": true,
+      "calls": 1,
+      "prompt": "BRANCH"
+    },
+    {
+      "trace": 9,
+      "span": 10,
+      "session": 2,
+      "project": 3,
+      "roles": [
+        "system",
+        "user"
+      ],
+      "reasoning": false,
+      "calls": 0,
+      "prompt": "NEWROOT"
+    }
+  ],
+  "equalSessionHeaders": [
+    "x-opencode-session-id",
+    "x-opencode-session",
+    "x-session-id",
+    "x-session-affinity"
+  ]
+}
