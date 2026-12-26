@@ -7945,6 +7945,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "stravia-credential-protection",
+ "stravia-db",
  "stravia-observation",
  "stravia-protocol-codec",
  "stravia-runtime-contract",

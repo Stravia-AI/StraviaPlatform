@@ -9,6 +9,7 @@ pub mod history_retention;
 pub mod history_tail;
 pub mod interaction_observation;
 pub mod performance;
+pub mod pg18;
 pub mod recovery;
 pub mod seam;
 pub mod spend_reset;

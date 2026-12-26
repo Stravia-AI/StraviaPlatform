@@ -13,6 +13,7 @@ workspace = true
 test-support = ["sqlx/sqlite-deserialize"]
 
 [dependencies]
+stravia-db = { workspace = true }
 stravia-credential-protection = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-runtime-contract = { workspace = true }
@@ -55,6 +56,7 @@ zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 zstd = { workspace = true }
 
 [dev-dependencies]
+stravia-db = { workspace = true, features = ["test-harness"] }
 stravia-observation = { path = ".", features = ["test-support"] }
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
