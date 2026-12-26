@@ -2,6 +2,9 @@
 //! 包括 NUMERIC 和 nanos，避免 JSON 数值/浮点中转。只在目标连接执行转换。
 use super::{MigrationError, MigrationSource, Pg, Progress, exec};
 use serde_json::json;
+pub const SQLITE_EE: &str =
+    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_stravia_ee_migrations')";
+pub const EE_SOURCE: &str = "EE source requires the EE migration tool";
 pub const V1_LAST: i64 = 112;
 pub fn sqlite_baseline() -> sqlx::migrate::Migrator {
     let migrations = sqlx::migrate!("../stravia-core/migrations/sqlite");
@@ -72,7 +75,7 @@ impl Source {
                     )
                     .fetch_one(&mut db)
                     .await?,
-                    "EE source requires the EE migration tool"
+                    "{EE_SOURCE}"
                 );
                 let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
                     "SELECT version,success,checksum FROM public._sqlx_migrations ORDER BY version",
@@ -111,12 +114,10 @@ impl Source {
                 .context("Cannot open read-only SQLite source")?;
                 sqlx::query("BEGIN").execute(&mut db).await?;
                 ensure!(
-                    !sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_stravia_ee_migrations')"
-                    )
-                    .fetch_one(&mut db)
-                    .await?,
-                    "EE source requires the EE migration tool"
+                    !sqlx::query_scalar::<_, bool>(SQLITE_EE)
+                        .fetch_one(&mut db)
+                        .await?,
+                    "{EE_SOURCE}"
                 );
                 stravia_core::migrations::check_sqlite_source_history(&mut db)
                     .await

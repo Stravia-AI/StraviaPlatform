@@ -350,7 +350,7 @@ async fn execute(
     tx.commit().await?;
     drop(src);
     if migrate {
-        partitions(&mut db, &pool)
+        partitions(&mut db, &pool, progress)
             .await
             .context("precreating historical partitions")?;
         // 每张表的 INSERT SELECT 是一个独立事务，自引用约束在该表提交时检查。
@@ -419,7 +419,8 @@ async fn execute(
         details: Default::default(),
     })
 }
-async fn partitions(db: &mut Pg, pool: &DbPool) -> Result<()> {
+async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> Result<()> {
+    progress.check()?;
     let maintainer = PartitionMaintainer::new(pool.primary().clone());
     let plan = PartitionMaintenancePlan::ce_default();
     // 同一交互后续可能产生新的事件和检索片段。保留其共分区组，不填充历史空窗。
@@ -431,6 +432,7 @@ async fn partitions(db: &mut Pg, pool: &DbPool) -> Result<()> {
     .await?;
     for spec in plan.daily_specs {
         for &day in &days {
+            progress.check()?;
             maintainer.ensure_daily_partitions(&spec, day, day).await?;
         }
     }
@@ -451,6 +453,7 @@ async fn partitions(db: &mut Pg, pool: &DbPool) -> Result<()> {
         .await?;
         spec.lookahead_units = 0;
         for month in months {
+            progress.check()?;
             maintainer.ensure_monthly_partitions(&spec, month).await?;
         }
     }

@@ -6,17 +6,24 @@ use crate::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
-use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
-    io::{ErrorKind, Read, Write},
+    io::ErrorKind,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 use stravia_core::{
     data_paths::{DataPaths, migration_staging, sqlite_sidecar},
     migrations, startup_progress,
+};
+use tokio::{
+    fs::File as AsyncFile,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 use uuid::Uuid;
 
@@ -71,6 +78,19 @@ pub trait DiskSpace {
 }
 pub struct SystemSpace;
 impl DiskSpace for SystemSpace {
+    // 直接查询目录所在设备，避免枚举挂载点时将 tmpfs、网络卷或 bind mount 误算到根分区。
+    #[cfg(unix)]
+    fn available(&self, directory: &Path) -> Result<(PathBuf, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = File::open(directory)?;
+        let device = dir.metadata()?.dev();
+        let stats = rustix::fs::fstatvfs(&dir).map_err(std::io::Error::from)?;
+        Ok((
+            device.to_string().into(),
+            stats.f_bavail.saturating_mul(stats.f_frsize),
+        ))
+    }
+    #[cfg(not(unix))]
     fn available(&self, directory: &Path) -> Result<(PathBuf, u64)> {
         let path = directory.canonicalize()?;
         let disks =
@@ -197,26 +217,35 @@ impl Snapshot {
     }
 }
 
-fn copy_synced(
-    source: &Path,
-    output: &mut File,
+async fn transfer(
+    input: &mut AsyncFile,
+    mut output: Option<&mut AsyncFile>,
+    mut digest: Option<&mut Sha256>,
     done: &mut u64,
     total: u64,
+    message: &'static str,
     progress: &mut Progress<'_>,
 ) -> Result<()> {
-    let mut input = File::open(source)?;
     let mut buffer = vec![0; 256 * 1024];
     loop {
         progress.check()?;
-        let count = input.read(&mut buffer)?;
+        let count = input.read(&mut buffer).await?;
         if count == 0 {
             break;
         }
-        output.write_all(&buffer[..count])?;
+        if let Some(output) = &mut output {
+            output.write_all(&buffer[..count]).await?;
+        }
+        if let Some(digest) = &mut digest {
+            digest.update(&buffer[..count]);
+        }
         *done = done.saturating_add(count as u64);
-        progress.emit(CopyAndBackup, *done, Some(total), "Copying SQLite data")?;
+        progress.emit(CopyAndBackup, *done, Some(total), message)?;
     }
-    output.sync_all()?;
+    if let Some(output) = output {
+        output.flush().await?;
+        output.sync_all().await?;
+    }
     Ok(())
 }
 fn private_file(path: &Path) -> Result<File> {
@@ -236,6 +265,16 @@ pub async fn prepare_isolated_sqlite_copy(
     staging_dir: &Path,
     progress: &mut Progress<'_>,
 ) -> Result<PathBuf> {
+    let copy = recover_copy(root, staging_dir, progress).await?;
+    upgrade_copy(&copy, progress).await?;
+    Ok(copy)
+}
+
+async fn recover_copy(
+    root: &Path,
+    staging_dir: &Path,
+    progress: &mut Progress<'_>,
+) -> Result<PathBuf> {
     let db = database(root)?;
     let before = Snapshot::read(&db)?;
     if before.0[0].is_none() {
@@ -245,8 +284,13 @@ pub async fn prepare_isolated_sqlite_copy(
     if fs::read_dir(staging_dir)?.next().transpose()?.is_some() {
         return Err(unsupported("SQLite staging directory must be empty"));
     }
-    let private =
-        migration_staging(staging_dir).map_err(|_| Error::Io(ErrorKind::PermissionDenied))?;
+    let private = migration_staging(staging_dir).map_err(|error| {
+        Error::Io(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map_or(ErrorKind::PermissionDenied, std::io::Error::kind),
+        )
+    })?;
     let copy = private.path().join(
         db.file_name()
             .ok_or_else(|| unsupported("Missing database filename"))?,
@@ -263,27 +307,57 @@ pub async fn prepare_isolated_sqlite_copy(
         if stamp.is_some() {
             let source = sqlite_sidecar(&db, suffix);
             inspect(&source, false)?.ok_or(Error::SourceModified)?;
-            let mut file = private_file(&sqlite_sidecar(&copy, suffix))?;
-            copy_synced(&source, &mut file, &mut done, total, progress)?;
+            let mut file = AsyncFile::from_std(private_file(&sqlite_sidecar(&copy, suffix))?);
+            transfer(
+                &mut AsyncFile::open(source).await?,
+                Some(&mut file),
+                None,
+                &mut done,
+                total,
+                "Copying SQLite data",
+                progress,
+            )
+            .await?;
         }
     }
     before.check(&db)?;
-    progress.emit(SqliteUpgrade, 0, None, "Preparing SQLite snapshot")?;
-    let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&copy))
-        .await
-        .map_err(|_| unsupported("Cannot open SQLite snapshot"))?;
-    let result = upgrade_copy(&pool, progress).await;
-    pool.close().await;
-    result?;
-    for suffix in ["-wal", "-journal"] {
-        if inspect(&sqlite_sidecar(&copy, suffix), false)?.is_some_and(|m| m.len() != 0) {
-            return Err(unsupported("SQLite checkpoint incomplete"));
-        }
-    }
+    // 首次读 schema 让 SQLite 自行回滚热日志；归档前只恢复已提交事务，不运行升级钩子。
+    let pool = open_copy(&copy).await?;
+    let result = validate_source(&pool).await;
+    close_snapshot(pool, &copy, result).await?;
+    before.check(&db)?;
     drop(private.keep());
     Ok(copy)
 }
-async fn upgrade_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<()> {
+async fn open_copy(copy: &Path) -> Result<SqlitePool> {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(copy))
+        .await
+        .map_err(|_| unsupported("Cannot open SQLite snapshot"))
+}
+async fn close_snapshot(pool: SqlitePool, copy: &Path, result: Result<()>) -> Result<()> {
+    let result = match result {
+        Ok(()) => checkpoint(&pool).await,
+        Err(e) => Err(e),
+    };
+    pool.close().await;
+    result?;
+    for suffix in ["-wal", "-journal"] {
+        if inspect(&sqlite_sidecar(copy, suffix), false)?.is_some_and(|m| m.len() != 0) {
+            return Err(unsupported("SQLite checkpoint incomplete"));
+        }
+    }
+    Ok(())
+}
+async fn validate_source(pool: &SqlitePool) -> Result<()> {
+    if sqlx::query_scalar::<_, bool>(source::SQLITE_EE)
+        .fetch_one(pool)
+        .await
+        .map_err(|_| unsupported("Cannot inspect SQLite schema"))?
+    {
+        return Err(unsupported(source::EE_SOURCE));
+    }
     // 不允许把空文件或未知来源的数据库初始化为一个看似成功的空 v1 实例。
     let version: Option<i64> = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
         .fetch_one(pool)
@@ -292,6 +366,15 @@ async fn upgrade_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<
     if !matches!(version, Some(1..=source::V1_LAST)) {
         return Err(unsupported("Unsupported SQLite migration history"));
     }
+    Ok(())
+}
+async fn upgrade_copy(copy: &Path, progress: &mut Progress<'_>) -> Result<()> {
+    progress.emit(SqliteUpgrade, 0, None, "Preparing SQLite snapshot")?;
+    let pool = open_copy(copy).await?;
+    let result = migrate_copy(&pool, progress).await;
+    close_snapshot(pool, copy, result).await
+}
+async fn migrate_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<()> {
     let baseline = source::sqlite_baseline();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let migration = startup_progress::observe_startup(
@@ -311,7 +394,9 @@ async fn upgrade_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<
             }
         }
     }
-    progress.check()?;
+    progress.check()
+}
+async fn checkpoint(pool: &SqlitePool) -> Result<()> {
     let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
         .fetch_one(pool)
         .await
@@ -324,22 +409,21 @@ async fn upgrade_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<
     Ok(())
 }
 
-fn digest(path: &Path, progress: &mut Progress<'_>) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut sha = Sha256::new();
-    let mut buf = vec![0; 256 * 1024];
-    loop {
-        progress.check()?;
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        sha.update(&buf[..n]);
+fn staging(root: &Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    Ok(hex::encode(sha.finalize()))
+    Ok(builder
+        .prefix(&format!("{STAGING}{}", Uuid::new_v4()))
+        .rand_bytes(0)
+        .tempdir_in(DataPaths::new(root).database_dir())?)
 }
-/// 归档原始主文件，不覆盖既有不同内容的备份；恢复 WAL 仍需保留原始旁文件。
-pub fn archive_backup(
+
+/// 独立归档入口。只在私有副本恢复热日志和 WAL；备份为补迁移前的自包含单文件。
+pub async fn archive_backup(
     root: &Path,
     source_db_path: &Path,
     progress: &mut Progress<'_>,
@@ -347,40 +431,83 @@ pub fn archive_backup(
     if database(root)?.as_os_str() != source_db_path.as_os_str() {
         return Err(unsupported("Invalid backup source"));
     }
+    let staging = staging(root)?;
+    let result = recover_and_archive(root, staging.path(), progress)
+        .await
+        .map(|(_, sha)| sha);
+    finish(result, staging.close())
+}
+
+async fn recover_and_archive(
+    root: &Path,
+    staging: &Path,
+    progress: &mut Progress<'_>,
+) -> Result<(PathBuf, String)> {
+    const ARCHIVE: &str = "Archiving original SQLite file";
+    let db = database(root)?;
+    let before = Snapshot::read(&db)?;
+    let copy = recover_copy(root, staging, progress).await?;
+    before.check(&db)?;
     let file = root.join(BACKUP);
-    let size = inspect(source_db_path, false)?
-        .ok_or(Error::SourceModified)?
-        .len();
-    let before = Snapshot::read(source_db_path)?;
-    progress.emit(
-        CopyAndBackup,
-        0,
-        Some(size),
-        "Archiving original SQLite file",
-    )?;
-    let expected = digest(source_db_path, progress)?;
-    if inspect(&file, false)?.is_some() {
-        if digest(&file, progress)? != expected {
+    let mut source = AsyncFile::open(&copy).await?;
+    let size = source.metadata().await?.len();
+    let total = size.saturating_mul(2);
+    progress.emit(CopyAndBackup, 0, Some(total), ARCHIVE)?;
+    let (mut backup, temp) = if let Some(meta) = inspect(&file, false)? {
+        if meta.len() != size {
             return Err(unsupported("Existing backup differs from SQLite source"));
         }
-        before.check(source_db_path)?;
-        progress.emit(CopyAndBackup, size, Some(size), "Backup verified")?;
-        return Ok(expected);
+        (AsyncFile::open(&file).await?, None)
+    } else {
+        let (handle, path) = tempfile::Builder::new()
+            .prefix(&format!("{TEMP}{}", Uuid::new_v4()))
+            .rand_bytes(0)
+            .tempfile_in(root)?
+            .into_parts();
+        (AsyncFile::from_std(handle), Some(path))
+    };
+    // 流式写入时同步哈希；复用已打开句柄回读，不按临时路径重新打开。
+    let mut expected = Sha256::new();
+    let mut done = 0;
+    transfer(
+        &mut source,
+        temp.is_some().then_some(&mut backup),
+        Some(&mut expected),
+        &mut done,
+        total,
+        ARCHIVE,
+        progress,
+    )
+    .await?;
+    backup.rewind().await?;
+    let mut actual = Sha256::new();
+    transfer(
+        &mut backup,
+        None,
+        Some(&mut actual),
+        &mut done,
+        total,
+        ARCHIVE,
+        progress,
+    )
+    .await?;
+    drop(backup);
+    let hash = expected.finalize();
+    if actual.finalize() != hash {
+        return Err(if temp.is_some() {
+            Error::Io(ErrorKind::InvalidData)
+        } else {
+            unsupported("Existing backup differs from SQLite source")
+        });
     }
-    let mut temp = tempfile::Builder::new()
-        .prefix(&format!("{TEMP}{}", Uuid::new_v4()))
-        .rand_bytes(0)
-        .tempfile_in(root)?;
-    copy_synced(source_db_path, temp.as_file_mut(), &mut 0, size, progress)?;
-    if digest(temp.path(), progress)? != expected {
-        return Err(Error::SourceModified);
+    before.check(&db)?;
+    if let Some(temp) = temp {
+        temp.persist_noclobber(file)
+            .map_err(|e| Error::from(e.error))?;
+        #[cfg(unix)]
+        File::open(root)?.sync_all()?;
     }
-    before.check(source_db_path)?;
-    temp.persist_noclobber(file)
-        .map_err(|e| Error::from(e.error))?;
-    #[cfg(unix)]
-    File::open(root)?.sync_all()?;
-    Ok(expected)
+    Ok((copy, hex::encode(hash)))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -422,14 +549,28 @@ pub struct UpgradeOutcome {
     pub verified_at: DateTime<Utc>,
     pub report: MigrationReport,
 }
+fn finish<T>(primary: Result<T>, cleanup: std::io::Result<()>) -> Result<T> {
+    if let Err(error) = cleanup {
+        if primary.is_ok() {
+            return Err(error.into());
+        }
+        tracing::warn!(kind = ?error.kind(), "Migration staging cleanup failed");
+    }
+    primary
+}
 fn diagnostics(root: &Path, error: &Error) -> Result<()> {
     let dir = DataPaths::new(root).diagnostics();
-    if inspect(&dir, true)?.is_none() {
-        fs::create_dir(&dir)?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            inspect(&dir, true)?.ok_or(Error::Io(ErrorKind::NotFound))?;
+        }
+        Err(error) => return Err(error.into()),
     }
     let file = private_file(&dir.join(format!(
-        "migration-v2-report-{}.json",
-        Utc::now().format("%Y%m%dT%H%M%S%fZ")
+        "migration-v2-report-{}-{}.json",
+        Utc::now().format("%Y%m%dT%H%M%S%fZ"),
+        Uuid::new_v4()
     )))?;
     serde_json::to_writer_pretty(&file, &error.report())
         .map_err(|e| Error::Io(e.io_error_kind().unwrap_or(ErrorKind::Other)))?;
@@ -451,20 +592,11 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
     preflight_with_space(root, kind, space)?;
     let db = database(root)?;
     let before = Snapshot::read(&db)?;
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    let staging = builder
-        .prefix(&format!("{STAGING}{}", Uuid::new_v4()))
-        .rand_bytes(0)
-        .tempdir_in(DataPaths::new(root).database_dir())?;
+    let staging = staging(root)?;
     let result = async {
-        let copy = prepare_isolated_sqlite_copy(root, staging.path(), progress).await?;
+        let (copy, backup_sha256) = recover_and_archive(root, staging.path(), progress).await?;
+        upgrade_copy(&copy, progress).await?;
         before.check(&db)?;
-        let backup_sha256 = archive_backup(root, &db, progress)?;
         progress.emit(PgInit, 0, None, "Preparing PostgreSQL 18")?;
         let target = init_target().await?;
         let report = migrate_and_verify(MigrationSource::Sqlite(&copy), &target, progress).await?;
@@ -478,11 +610,56 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
         })
     }
     .await;
-    staging.close()?;
+    let result = finish(result, staging.close());
     if let Err(error) = &result
         && !matches!(error, Error::Cancelled)
+        && let Err(secondary) = diagnostics(root, error)
     {
-        diagnostics(root, error)?;
+        tracing::warn!(%secondary, "Could not write migration diagnostics");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cleanup_error_preserves_primary() {
+        let blocked = || Err(std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(matches!(
+            finish::<()>(Err(Error::Cancelled), blocked()),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            finish::<()>(Err(Error::SourceModified), blocked()),
+            Err(Error::SourceModified)
+        ));
+        assert!(matches!(
+            finish(Ok(()), blocked()),
+            Err(Error::Io(ErrorKind::PermissionDenied))
+        ));
+    }
+    #[test]
+    fn concurrent_diagnostics_are_distinct() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    diagnostics(root.path(), &Error::SourceModified).expect("diagnostics")
+                });
+            }
+        });
+        let files = fs::read_dir(DataPaths::new(root.path()).diagnostics())?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(files.len(), 8);
+        for file in files {
+            let name = file.file_name();
+            let id = name
+                .to_str()
+                .expect("report name")
+                .trim_end_matches(".json");
+            Uuid::parse_str(&id[id.len() - 36..]).expect("unique suffix");
+        }
+        Ok(())
+    }
 }

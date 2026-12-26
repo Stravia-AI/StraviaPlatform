@@ -18,11 +18,17 @@ sha2.workspace = true
 sqlx.workspace = true
 stravia-core.workspace = true
 stravia-db.workspace = true
-sysinfo = { workspace = true, features = ["disk"] }
+tracing.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "sync", "rt"] }
+tokio = { workspace = true, features = ["macros", "sync", "rt", "fs", "io-util"] }
 thiserror.workspace = true
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(not(unix))'.dependencies]
+sysinfo = { workspace = true, features = ["disk"] }
 
 [dev-dependencies]
 stravia-db = { workspace = true, features = ["test-harness"] }

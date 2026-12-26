@@ -146,6 +146,126 @@ fn probe_orphans_and_links() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn probe_refuses_linked_or_inaccessible_db_directory() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let root = setup()?;
+    let paths = DataPaths::new(root.path());
+    let dir = paths.database_dir();
+    fs::write(paths.database(), [])?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
+    let accessible = fs::symlink_metadata(paths.database()).is_ok();
+    let result = detect_legacy_sqlite(root.path(), false);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    if !accessible {
+        assert!(matches!(
+            result,
+            Err(MigrationError::Io(std::io::ErrorKind::PermissionDenied))
+        ));
+    }
+    fs::rename(&dir, root.path().join("original"))?;
+    symlink("original", dir)?;
+    assert!(matches!(
+        detect_legacy_sqlite(root.path(), false),
+        Err(MigrationError::Unsupported { .. })
+    ));
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn system_space_uses_actual_device_even_on_tmpfs() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for dir in [Path::new("/"), Path::new("/dev/shm")] {
+        if dir.try_exists()? {
+            let (device, available) = SystemSpace.available(dir)?;
+            assert_eq!(device, PathBuf::from(dir.metadata()?.dev().to_string()));
+            let stats = rustix::fs::statvfs(dir)?;
+            assert!(available <= stats.f_blocks * stats.f_frsize);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ee_is_rejected_before_backup_or_upgrade() -> Result<()> {
+    let root = setup()?;
+    let db = DataPaths::new(root.path()).database();
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true),
+    )
+    .await?;
+    sqlx::query("CREATE TABLE _stravia_ee_migrations(id INTEGER)")
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let stop = AtomicBool::new(false);
+    let result = run_seamless_upgrade(
+        root.path(),
+        TargetKind::Embedded,
+        &Available(u64::MAX),
+        &mut Progress::new(&stop, |event| {
+            assert_ne!(event.stage, MigrationStage::SqliteUpgrade)
+        }),
+        || async { panic!("PG should not start") },
+    )
+    .await;
+    assert!(
+        matches!(result,Err(MigrationError::Unsupported{message}) if message.contains("EE source"))
+    );
+    assert!(!root.path().join("stravia.db.v1.bak").try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_journal_recovers_before_backup_and_private_upgrade() -> Result<()> {
+    let root = setup()?;
+    let db = DataPaths::new(root.path()).database();
+    legacy(&db).await?.close().await;
+    let mut writer = sqlx::SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(&db)
+            .journal_mode(SqliteJournalMode::Delete),
+    )
+    .await?;
+    // 让脏页溢出到主文件。文件组在隔离目录中没有写锁，等同于写者异常退出后的热日志。
+    sqlx::raw_sql("PRAGMA cache_size=5; BEGIN IMMEDIATE; UPDATE instance_window_counts SET cumulative=8; CREATE TABLE spill(data BLOB); INSERT INTO spill VALUES(zeroblob(2097152))").execute(&mut writer).await?;
+    let journal = sqlite_sidecar(&db, "-journal");
+    assert!(journal.metadata()?.len() > 512);
+    let before = (hash(&db)?, hash(&journal)?);
+    let stop = AtomicBool::new(false);
+    let mut progress = Progress::new(&stop, |_| {});
+    let recovered = archive_backup(root.path(), &db, &mut progress).await?;
+    assert_ne!(recovered, before.0, "must not archive the dirty main file");
+    assert_eq!(
+        read_backup(&root.path().join("stravia.db.v1.bak")).await?,
+        (111, 7)
+    );
+    let dir = tempfile::tempdir()?;
+    let copy = prepare_isolated_sqlite_copy(root.path(), dir.path(), &mut progress).await?;
+    assert_eq!(read_backup(&copy).await?, (112, 7));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(copy.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            copy.parent()
+                .expect("parent")
+                .metadata()?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    assert_eq!(before, (hash(&db)?, hash(&journal)?));
+    sqlx::query("ROLLBACK").execute(&mut writer).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn changed_database_aborts_before_sqlite_open() -> Result<()> {
     let temp = setup()?;
@@ -180,20 +300,15 @@ fn explicit_backup_retention_and_conflict() -> Result<()> {
     fs::write(&db, b"original")?;
     let pg = root.join("pg-data/18");
     fs::create_dir_all(&pg)?;
-    let stop = AtomicBool::new(false);
-    let mut progress = Progress::new(&stop, |_| {});
-    let sha = archive_backup(root, &db, &mut progress)?;
-    assert_eq!(archive_backup(root, &db, &mut progress)?, sha);
+    let backup = root.join("stravia.db.v1.bak");
+    fs::copy(&db, &backup)?;
+    let sha = hash(&backup)?;
     let now = Utc::now();
     let notice = |days| backup_retention_notice(root, now - TimeDelta::days(days), now);
     assert!(notice(13)?.is_none());
     assert_eq!(notice(14)?.expect("due").size_bytes, 8);
     let name = notice(15)?.expect("still due").backup_file;
     fs::write(&db, b"new")?;
-    assert!(matches!(
-        archive_backup(root, &db, &mut progress),
-        Err(MigrationError::Unsupported { .. })
-    ));
     for invalid in [
         "../stravia.db.v1.bak",
         "db/../stravia.db.v1.bak",
@@ -255,6 +370,87 @@ async fn dirty_snapshot_preserves_original_and_redacts_report() -> Result<()> {
     let report = fs::read_to_string(file.path())?;
     assert!(report.contains("provider_cost_plans"));
     assert!(!report.contains("private-marker") && !report.contains("not-a-dsn-marker"));
+    fs::rename(paths.diagnostics(), root.join("reports"))?;
+    fs::write(paths.diagnostics(), b"not a directory")?;
+    let retry = run_seamless_upgrade(
+        root,
+        TargetKind::External,
+        &Available(u64::MAX),
+        &mut Progress::new(&stop, |_| {}),
+        || async { Ok("not-a-dsn-marker".into()) },
+    )
+    .await;
+    assert!(
+        matches!(retry, Err(MigrationError::DirtyData { .. })),
+        "{retry:?}"
+    );
+    pool.close().await;
+    Ok(())
+}
+
+async fn read_backup(file: &Path) -> Result<(i64, i64)> {
+    let dir = tempfile::tempdir()?;
+    let isolated = dir.path().join("isolated.db");
+    fs::copy(file, &isolated)?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&isolated)
+            .immutable(true)
+            .read_only(true),
+    )
+    .await?;
+    let result=sqlx::query_as("SELECT (SELECT max(version) FROM _sqlx_migrations), (SELECT coalesce(max(cumulative),0) FROM instance_window_counts)").fetch_one(&pool).await?;
+    pool.close().await;
+    Ok(result)
+}
+
+#[tokio::test]
+async fn standalone_backup_recovers_wal_and_refuses_wal_only_drift() -> Result<()> {
+    let temp = setup()?;
+    let root = temp.path();
+    let db = DataPaths::new(root).database();
+    let pool = legacy(&db).await?;
+    let before = snapshot(&db)?;
+    let stop = AtomicBool::new(false);
+    let mut messages = Vec::new();
+    let backup = root.join("stravia.db.v1.bak");
+    let sha = archive_backup(
+        root,
+        &db,
+        &mut Progress::new(&stop, |p| messages.push(p.message)),
+    )
+    .await?;
+    let first = messages
+        .iter()
+        .position(|s| *s == "Archiving original SQLite file")
+        .expect("archive progress");
+    assert!(
+        messages[first..]
+            .iter()
+            .all(|s| *s == "Archiving original SQLite file")
+    );
+    let mut progress = Progress::new(&stop, |_| {});
+    assert_eq!(read_backup(&backup).await?, (111, 7));
+    assert_eq!(snapshot(&db)?, before);
+    assert_eq!(archive_backup(root, &db, &mut progress).await?, sha);
+    sqlx::query("UPDATE instance_window_counts SET cumulative=8")
+        .execute(&pool)
+        .await?;
+    let changed = snapshot(&db)?;
+    assert_eq!(before[0], changed[0]);
+    assert_ne!(before[1], changed[1]);
+    assert!(matches!(
+        archive_backup(root, &db, &mut progress).await,
+        Err(MigrationError::Unsupported { .. })
+    ));
+    assert_eq!(snapshot(&db)?, changed);
+    cleanup_stale_staging(root)?;
+    assert_eq!(hash(&backup)?, sha);
+    assert_eq!(snapshot(&db)?, changed);
+    delete_backup_confirmed(root, "stravia.db.v1.bak")?;
+    for suffix in ["", "-journal", "-shm", "-wal"] {
+        assert!(!sqlite_sidecar(&backup, suffix).try_exists()?);
+    }
     pool.close().await;
     Ok(())
 }
@@ -350,8 +546,9 @@ async fn interrupted_0111_wal_upgrade_recovers_to_verified_pg18() -> Result<()> 
     assert_eq!(count, 7);
     target.close().await;
     assert_eq!(snapshot(&db)?, before);
-    assert_eq!(outcome.backup_sha256, before[0]);
-    assert_eq!(hash(&root.join(outcome.backup_file))?, before[0]);
+    let backup = root.join(outcome.backup_file);
+    assert_eq!(read_backup(&backup).await?, (111, 7));
+    assert_eq!(hash(&backup)?, outcome.backup_sha256);
     for dir in stale {
         assert!(!dir.try_exists()?);
     }
