@@ -152,6 +152,10 @@ struct Primary(Contribution);
 
 #[async_trait]
 impl ToolCatalogProvider for Primary {
+    fn exposes_cli_extension(&self, name: &str) -> bool {
+        self.0.exposes_cli_extension(name)
+    }
+
     async fn authorize_scope(
         &self,
         _: &Gateway,
@@ -170,13 +174,15 @@ impl ToolCatalogProvider for Primary {
     }
     async fn call_visible_tool(
         &self,
-        _: &Gateway,
-        _: &str,
-        _: Value,
-        _: &ToolContext,
+        gateway: &Gateway,
+        name: &str,
+        arguments: Value,
+        context: &ToolContext,
         _: &str,
     ) -> Result<ToolOutput, ToolError> {
-        Err(ToolError::new("tool_not_found", "Unknown tool"))
+        self.0
+            .call_visible_tool(gateway, name, arguments, context)
+            .await
     }
 }
 
@@ -190,6 +196,10 @@ async fn contributor_calls_ignore_unrelated_discovery_failures_and_duplicates() 
         };
         let app = test_app_with_builder(Default::default(), |builder| {
             builder
+                .tool_catalog_provider(Arc::new(Primary(Contribution {
+                    cli: true,
+                    ..Contribution::new("primary")
+                })))
                 .extension(Arc::new(unrelated.clone()))
                 .extension(Arc::new(Contribution {
                     cli: true,
@@ -213,6 +223,11 @@ async fn contributor_calls_ignore_unrelated_discovery_failures_and_duplicates() 
                 .unwrap();
             assert_eq!(result.structured_content, json!("healthy"));
         }
+        let result = cli
+            .call("primary", json!({}), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(result.structured_content, json!("primary"));
         assert_eq!(unrelated.discoveries.load(Ordering::SeqCst), 0);
         assert_eq!(
             key.list().await.unwrap_err().code,

@@ -273,11 +273,12 @@ impl AuthorizedTools {
                 .check_contribution(&self.gateway, name, &self.context, &self.scope, index)
                 .await;
         }
-        if self
-            .list()
+        if catalog
+            .primary
+            .list_visible_tools(&self.gateway, &self.context, &self.scope)
             .await?
             .iter()
-            .any(|tool| tool.exposed_name == name)
+            .any(|tool| tool.exposed_name == name && self.cli_exposes(name))
         {
             Ok(())
         } else {
