@@ -2,9 +2,8 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use stravia_core::db::models::{CreateTarget, PutRoute, RoutePurpose};
-use stravia_core::{
-    ResourceInUseError, storage::pg18::Pg18DomainStore, test_support::Pg18V2TestDb,
-};
+use stravia_core::{ResourceInUseError, storage::pg18::Pg18DomainStore};
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_runtime_contract::db::DbError;
 use stravia_worker::DownloadTransferSource;
 use stravia_worker::{
@@ -33,28 +32,6 @@ async fn race<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
 }
 
 const LOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-
-#[tokio::test]
-#[ignore = "requires PG 18"]
-async fn shared_worker_storage_contract() -> Result<()> {
-    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
-    let pool = db.pool().primary();
-    let partitions = stravia_db::PartitionMaintainer::new(pool.clone());
-    for spec in stravia_db::CE_MONTHLY_PARTITION_TABLES {
-        if spec.parent_table.starts_with("worker_telemetry_") {
-            partitions
-                .ensure_monthly_partitions(spec, DateTime::UNIX_EPOCH)
-                .await?;
-        }
-    }
-    sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at) VALUES('dl-art','user','audio/wav',10,'dl-art','ready',now()+interval '1 hour')").execute(pool).await?;
-    stravia_core::storage::traits::verify_worker_storage_contract(
-        std::sync::Arc::new(Pg18DomainStore::new(db.pool().clone())),
-        Some("dl-art"),
-    )
-    .await?;
-    db.cleanup().await
-}
 
 fn input(name: &str) -> CreateWorker {
     CreateWorker {

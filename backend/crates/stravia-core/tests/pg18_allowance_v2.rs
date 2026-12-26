@@ -6,8 +6,8 @@ use stravia_core::{
     db::models::ProviderAccountHoldEvidence,
     storage::pg18::{Pg18DomainStore, provider_allowances::*},
     storage::traits::StorageBootstrap,
-    test_support::Pg18V2TestDb,
 };
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_db::{CE_MONTHLY_PARTITION_TABLES, DbPool, PartitionMaintainer, map_sqlx_error};
 use stravia_runtime_contract::db::DbError;
 
