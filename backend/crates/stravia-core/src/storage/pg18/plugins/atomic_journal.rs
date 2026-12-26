@@ -22,6 +22,9 @@ pub struct Snapshot {
 }
 impl Journal<'_> {
     async fn lock(&self, conn: &mut Connection) -> Result<()> {
+        if self.key.len() > 128 {
+            return Err(PluginError::Limit);
+        }
         required(&[self.key])?;
         owner(conn, self.vendor, self.provider, self.epoch).await?;
         sqlx::query(
@@ -177,13 +180,7 @@ impl Pg18DomainStore {
         if old > LIMIT - size || staged > LIMIT - size.max(1) {
             return Err(PluginError::Limit);
         }
-        let scope: i64 = sqlx::query_scalar(
-            "INSERT INTO content_scopes(principal) VALUES($1) ON CONFLICT(principal) DO UPDATE \
-             SET principal=excluded.principal RETURNING id",
-        )
-        .bind(j.lease.principal)
-        .fetch_one(&mut *tx)
-        .await?;
+        let scope = super::super::turn_nodes::resolve_scope(&mut tx, j.lease.principal).await?;
         let content: i64 = sqlx::query_scalar(
             "INSERT INTO contents(scope_id,digest,format,raw_len,body) VALUES($1,$2,$3,$4,$5) ON \
              CONFLICT(scope_id,digest) DO UPDATE SET gc_candidate_at=NULL WHERE \

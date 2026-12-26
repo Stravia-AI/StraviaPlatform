@@ -8,7 +8,7 @@ pub struct Lease<'a> {
     pub id: &'a str,
 }
 impl Lease<'_> {
-    pub(super) async fn lock(&self, conn: &mut Connection) -> Result<()> {
+    async fn lock_lineage(&self, conn: &mut Connection) -> Result<()> {
         required(&[self.principal, self.admission, self.id])?;
         let epoch: i64 =
             sqlx::query_scalar("SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE")
@@ -24,6 +24,10 @@ impl Lease<'_> {
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(PluginError::Stale)?;
+        Ok(())
+    }
+    pub(super) async fn lock(&self, conn: &mut Connection) -> Result<()> {
+        self.lock_lineage(conn).await?;
         let live: Option<bool> = sqlx::query_scalar(
             "WITH held AS MATERIALIZED (SELECT expires_at FROM vendor_atomic_leases WHERE \
              principal=$1 AND admission_id=$2 AND lease_id=$3 FOR NO KEY UPDATE) SELECT \
@@ -43,6 +47,22 @@ impl Lease<'_> {
 impl Pg18DomainStore {
     /// 首次准入才消耗父分支计数；复制、租约和 prompt 在同一事务内可见。
     pub async fn admit_plugin(
+        &self,
+        a: &PromptAdmission,
+        epoch: i64,
+        parent: Option<&str>,
+        lease: &str,
+        limit: u32,
+    ) -> anyhow::Result<bool> {
+        // 保留 AdmissionParentMissing 等领域错误，但不让失败行或 SQL 详情越过插件边界。
+        self.admit_inner(a, epoch, parent, lease, limit)
+            .await
+            .map_err(|error| match error.downcast::<sqlx::Error>() {
+                Ok(db) => PluginError::from(db).into(),
+                Err(domain) => domain,
+            })
+    }
+    async fn admit_inner(
         &self,
         a: &PromptAdmission,
         epoch: i64,
@@ -74,8 +94,7 @@ impl Pg18DomainStore {
             .bind(&a.id)
             .bind(epoch)
             .execute(&mut *tx)
-            .await
-            .map_err(PluginError::from)?;
+            .await?;
             if let Some(checkpoint) = parent {
                 sqlx::query(
                     "WITH fork AS (UPDATE vendor_atomic_checkpoints SET fork_count=fork_count+1 \
@@ -184,23 +203,27 @@ impl Pg18DomainStore {
     }
     pub async fn release_plugin_lease(&self, l: Lease<'_>) -> Result<()> {
         let mut tx = self.pool.primary().begin().await?;
-        l.lock(&mut tx).await?;
+        l.lock_lineage(&mut tx).await?;
         sqlx::query(
-            "DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
-             lease_id=$3",
+            "WITH held AS MATERIALIZED (SELECT expires_at FROM vendor_atomic_leases WHERE \
+             principal=$1 AND admission_id=$2 AND lease_id=$3 FOR UPDATE)
+             DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
+             lease_id=$3 AND (SELECT expires_at>clock_timestamp() FROM held) RETURNING lease_id",
         )
         .bind(l.principal)
         .bind(l.admission)
         .bind(l.id)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(PluginError::Stale)?;
         tx.commit().await?;
         Ok(())
     }
     pub async fn abandon_plugin_fork(&self, l: Lease<'_>, parent: &str) -> Result<()> {
         required(&[parent])?;
         let mut tx = self.pool.primary().begin().await?;
-        l.lock(&mut tx).await?;
+        // 归还尚未发布的分叉不需要活跃租约，过期但未回收时仍可且仅可归还一次。
+        l.lock_lineage(&mut tx).await?;
         sqlx::query(
             "DELETE FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND \
              lease_id=$3 AND NOT EXISTS(SELECT FROM vendor_atomic_checkpoints WHERE principal=$1 \
@@ -232,7 +255,10 @@ impl Pg18DomainStore {
     ) -> Result<()> {
         let mut tx = self.pool.primary().begin().await?;
         l.lock(&mut tx).await?;
-        if next.trim().is_empty() {
+        if next.trim().is_empty()
+            || next.contains('\0')
+            || expected.is_some_and(|v| v.contains('\0'))
+        {
             return Err(PluginError::Invalid);
         }
         sqlx::query(

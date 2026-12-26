@@ -69,7 +69,13 @@ async fn admissions_prefix_epoch_and_ee_pin() -> anyhow::Result<()> {
     let a = prompt("a");
     s.insert(&a).await?;
     timezone(&db, "UTC").await?;
-    s.insert(&a).await?;
+    assert_eq!(
+        s.insert(&a)
+            .await
+            .expect_err("duplicate admission")
+            .downcast_ref::<PluginError>(),
+        Some(&PluginError::Conflict)
+    );
     assert_eq!(s.get("u", "a").await?.as_ref(), Some(&a));
     let mut child = prompt("child");
     child.parent_id = Some("a".into());
@@ -143,7 +149,13 @@ async fn admissions_prefix_epoch_and_ee_pin() -> anyhow::Result<()> {
     s.insert(&a).await?;
     assert_eq!(s.prune_before(1002).await?, 1);
     s.insert(&a).await?;
-    assert_eq!(s.purge_principal("u").await?, 1);
+    let mut middle = prompt("middle");
+    middle.parent_id = Some(a.id.clone());
+    s.insert(&middle).await?;
+    let mut leaf = prompt("leaf");
+    leaf.parent_id = Some(middle.id);
+    s.insert(&leaf).await?;
+    assert_eq!(s.purge_principal("u").await?, 3);
     s.insert(&a).await?;
     let epoch = s.history_epoch().await?;
     assert_eq!(s.clear().await?, 1);
@@ -360,7 +372,12 @@ async fn catalogs_lock_order_and_check_takeover() -> anyhow::Result<()> {
             .is_none()
     );
     lock.rollback().await?;
+    let mut reader = pool.begin().await?;
+    sqlx::query("SELECT FROM vendor_plugins WHERE vendor_id='v' FOR SHARE")
+        .fetch_one(&mut *reader)
+        .await?;
     let (x, y) = tokio::join!(s.claim_plugin_check(60000), s.claim_plugin_check(60000));
+    reader.commit().await?;
     let mut claims = [x?, y?].into_iter().flatten();
     let c = claims.next().expect("one claim");
     assert!(claims.next().is_none());
@@ -374,6 +391,33 @@ async fn catalogs_lock_order_and_check_takeover() -> anyhow::Result<()> {
     assert!(next.generation > c.generation);
     assert_eq!(s.finish_plugin_check(&c).await, Err(PluginError::Stale));
     s.finish_plugin_check(&next).await?;
+    assert_eq!(s.enqueue_plugin_checks("a").await?, 1);
+    sqlx::query(
+        "INSERT INTO settings(name,value) \
+         VALUES('vendor_plugin_auto_update_status:v','old'),('vendor_plugin_auto_update_status:\
+         batch:v','old')",
+    )
+    .execute(pool)
+    .await?;
+    let local = Package {
+        source: PluginSource::Local,
+        origin: None,
+        ..p
+    };
+    let next = s.install_plugin(&local, Some(rev.current)).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM settings WHERE name IN \
+             ('vendor_plugin_check:v','vendor_plugin_auto_update_status:v','\
+             vendor_plugin_auto_update_status:batch:v')"
+        )
+        .fetch_one(pool)
+        .await?,
+        0
+    );
+    assert!(!s.record_plugin_digest("a", "v", "2", "d").await?);
+    s.install_plugin(&Package { version: "2", ..p }, Some(next.current))
+        .await?;
     assert_eq!(s.plugin_catalogs("a").await?.len(), 1);
     assert_eq!(s.enqueue_plugin_checks("a").await?, 1);
     let stale = s.claim_plugin_check(60000).await?.expect("new claim");
@@ -452,7 +496,30 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
     };
     assert!(s.append_journal(j, "n1", None, "one").await?);
     assert!(!s.append_journal(j, "n1", None, "one").await?);
-    assert!(s.append_journal(j, "n2", Some("n1"), "two").await?);
+    let mut reader = db.pool().primary().begin().await?;
+    sqlx::query("SELECT FROM content_scopes WHERE principal='u' FOR KEY SHARE")
+        .fetch_one(&mut *reader)
+        .await?;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            s.append_journal(j, "n2", Some("n1"), "two")
+        )
+        .await??
+    );
+    reader.commit().await?;
+    assert!(matches!(
+        s.load_journal(Journal {
+            key: &"界".repeat(43),
+            ..j
+        })
+        .await,
+        Err(PluginError::Limit)
+    ));
+    assert_eq!(
+        s.cas_model_turn(l, None, "bad\0cursor").await,
+        Err(PluginError::Invalid)
+    );
     let (x, y) = tokio::join!(
         s.cas_journal(j, 0, None, Some("n2")),
         s.cas_journal(j, 0, None, Some("n2"))
@@ -507,6 +574,373 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
     );
     db.cleanup().await
 }
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn fallback_owns_live_journal_pins() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[PROVIDER]).await?;
+    let s = Pg18DomainStore::new(db.pool().clone());
+    s.install_plugin(
+        &Package {
+            vendor: "custom",
+            version: "1",
+            source: PluginSource::Local,
+            descriptor: &json!({"kind":"fallback"}),
+            digest: "d",
+            data_epoch: 7,
+            origin: None,
+        },
+        None,
+    )
+    .await?;
+    let mut a = prompt("a");
+    a.atomic_lineage_created = true;
+    s.admit_plugin(&a, 0, None, "l", 1).await?;
+    let j = Journal {
+        lease: Lease {
+            principal: "u",
+            admission: "a",
+            id: "l",
+        },
+        vendor: "v",
+        provider: "p",
+        epoch: 7,
+        fence: s.advance_plugin_fence("v", "p", 7).await?.current,
+        key: &"x".repeat(128),
+    };
+    assert!(s.append_journal(j, "node", None, "one").await?);
+    assert_eq!(s.collect_plugin_state(10, Duration::ZERO).await?.deleted, 0);
+    assert_eq!(s.read_journal(j, "node").await?.0, "one");
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn expired_unpublished_fork_returns_slot_before_concurrent_forks() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    let s = Pg18DomainStore::new(db.pool().clone());
+    let mut root = prompt("parent");
+    root.atomic_lineage_created = true;
+    s.admit_plugin(&root, 0, None, "l", 1).await?;
+    let lease = Lease {
+        principal: "u",
+        admission: "parent",
+        id: "l",
+    };
+    s.checkpoint_plugin(lease, "cp").await?;
+    let child = |id: &str| PromptAdmission {
+        id: id.into(),
+        parent_id: Some(root.id.clone()),
+        ..root.clone()
+    };
+    let abandoned = Lease {
+        admission: "abandoned",
+        ..lease
+    };
+    s.admit_plugin(&child(abandoned.admission), 0, Some("cp"), "l", 1)
+        .await?;
+    sqlx::query(
+        "UPDATE vendor_atomic_leases SET expires_at=clock_timestamp() WHERE \
+         admission_id='abandoned'",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        s.renew_plugin_lease(abandoned, 120_000).await,
+        Err(PluginError::Stale)
+    );
+    assert_eq!(
+        s.release_plugin_lease(abandoned).await,
+        Err(PluginError::Stale)
+    );
+    s.abandon_plugin_fork(abandoned, "cp").await?;
+    assert_eq!(
+        s.abandon_plugin_fork(abandoned, "cp").await,
+        Err(PluginError::Stale)
+    );
+    let (x, y) = (child("x"), child("y"));
+    let (left, right) = tokio::join!(
+        s.admit_plugin(&x, 0, Some("cp"), "l", 1),
+        s.admit_plugin(&y, 0, Some("cp"), "l", 1)
+    );
+    assert!(left? && right?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT fork_count FROM vendor_atomic_checkpoints WHERE checkpoint_id='cp'"
+        )
+        .fetch_one(pool)
+        .await?,
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT branched FROM vendor_atomic_lineages WHERE admission_id IN ('x','y') ORDER BY \
+             branched"
+        )
+        .fetch_all(pool)
+        .await?,
+        [false, true]
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn plugin_admission_maps_storage_failures_and_rolls_back() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[
+        "CREATE FUNCTION reject_lease() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE \
+         foreign_key_violation; END $$",
+        "CREATE TRIGGER reject_lease BEFORE INSERT ON vendor_atomic_leases FOR EACH ROW EXECUTE \
+         FUNCTION reject_lease()",
+    ])
+    .await?;
+    let s = Pg18DomainStore::new(db.pool().clone());
+    let mut a = prompt("a");
+    a.atomic_lineage_created = true;
+    let error = s
+        .admit_plugin(&a, 0, None, "l", 1)
+        .await
+        .expect_err("FK violation");
+    assert_eq!(
+        error.downcast_ref::<PluginError>(),
+        Some(&PluginError::Reference)
+    );
+    assert!(s.prompt_admissions().get("u", "a").await?.is_none());
+    db.cleanup().await
+}
+
+// 只在数据库确实观察到等待链后放行，不靠定时猜测并发顺序。
+async fn blocked_by(db: &Pg18V2TestDb, pid: i32) -> anyhow::Result<i32> {
+    Ok(tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(waiter) = sqlx::query_scalar::<_, i32>(
+                "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND \
+                 $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(pid)
+            .fetch_optional(db.pool().primary())
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(waiter);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??)
+}
+
+// 让真正的 providers.delete 在级联前先持有 b，再以相反顺序与 GC 争抢 a、b。
+async fn cascade_race(seed: &[&str]) -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(seed).await?;
+    let s = Pg18DomainStore::new(db.pool().clone());
+    let pool = db.pool().primary();
+    sqlx::query(
+        "CREATE TRIGGER hold_second BEFORE DELETE ON providers FOR EACH ROW EXECUTE FUNCTION \
+         hold_second()",
+    )
+    .execute(pool)
+    .await?;
+    let mut gate = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM settings WHERE name='gate' FOR UPDATE")
+            .fetch_one(&mut *gate)
+            .await?;
+    let ready = Barrier::new(2);
+    let delete = async {
+        ready.wait().await;
+        s.providers().delete("p").await
+    };
+    let collect = async {
+        ready.wait().await;
+        let provider = blocked_by(&db, pid).await?;
+        let gc = s.collect_plugin_state(2, Duration::ZERO);
+        tokio::pin!(gc);
+        let result = tokio::select! {
+            result=&mut gc=>{gate.commit().await?;result},
+            wait=blocked_by(&db,provider)=>{wait?;gate.commit().await?;gc.await}
+        };
+        Ok::<_, anyhow::Error>(result?)
+    };
+    let (deletion, gc) = tokio::join!(delete, collect);
+    deletion?;
+    let stats = gc?;
+    assert_eq!((stats.deleted, stats.deferred), (1, 1));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT deadlocks FROM pg_stat_database WHERE datname=current_database()"
+        )
+        .fetch_one(pool)
+        .await?,
+        0
+    );
+    db.cleanup().await
+}
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn gc_lineage_vs_provider_cascade() -> anyhow::Result<()> {
+    cascade_race(&[
+        PROVIDER,
+        "INSERT INTO settings(name,value) VALUES('gate','')",
+        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at) SELECT \
+         'u',id,clock_timestamp() FROM (VALUES ('b'),('a')) v(id)",
+        "INSERT INTO \
+         vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision) \
+         SELECT 'v','p','u',admission_id,'k',1 FROM vendor_atomic_lineages ORDER BY admission_id \
+         DESC",
+        "CREATE FUNCTION hold_second() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM FROM \
+         vendor_atomic_cells WHERE admission_id='b' FOR UPDATE; PERFORM FROM settings WHERE \
+         name='gate' FOR UPDATE; RETURN OLD; END $$",
+    ])
+    .await
+}
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn gc_checkpoint_vs_provider_cascade() -> anyhow::Result<()> {
+    cascade_race(&[
+        PROVIDER,
+        "INSERT INTO settings(name,value) VALUES('gate','')",
+        "INSERT INTO \
+         vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at) \
+         SELECT 'u',id,id,'l',clock_timestamp() FROM (VALUES ('b'),('a')) v(id)",
+        "INSERT INTO \
+         vendor_atomic_checkpoint_cells(vendor_id,provider_id,principal,checkpoint_id,cell_key,\
+         revision) SELECT 'v','p','u',checkpoint_id,'k',1 FROM vendor_atomic_checkpoints ORDER BY \
+         checkpoint_id DESC",
+        "CREATE FUNCTION hold_second() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM FROM \
+         vendor_atomic_checkpoint_cells WHERE checkpoint_id='b' FOR UPDATE; PERFORM FROM settings \
+         WHERE name='gate' FOR UPDATE; RETURN OLD; END $$",
+    ])
+    .await
+}
+
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn gc_respects_renewal_and_checkpoint_locks() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[
+        "INSERT INTO settings(name,value) VALUES('gate','')",
+        "CREATE FUNCTION hold_renew() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM FROM \
+         settings WHERE name='gate' FOR UPDATE; RETURN NEW; END $$",
+        "CREATE TRIGGER hold_renew BEFORE UPDATE ON vendor_atomic_leases FOR EACH ROW EXECUTE \
+         FUNCTION hold_renew()",
+        "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at) SELECT \
+         'u',id,clock_timestamp() FROM (VALUES ('a'),('b')) v(id)",
+        "INSERT INTO \
+         vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at) \
+         SELECT 'u',admission_id,admission_id,'l',created_at FROM vendor_atomic_lineages",
+    ])
+    .await?;
+    let pool = db.pool().primary();
+    let s = Pg18DomainStore::new(db.pool().clone());
+    let mut gate = pool.begin().await?;
+    let pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM settings WHERE name='gate' FOR UPDATE")
+            .fetch_one(&mut *gate)
+            .await?;
+    sqlx::query(
+        "INSERT INTO vendor_atomic_leases SELECT \
+         principal,admission_id,'l',statement_timestamp()+interval '2 seconds' FROM \
+         vendor_atomic_lineages",
+    )
+    .execute(pool)
+    .await?;
+    // b 同 turn_nodes::lock_checkpoint；a 真正调用 renew_plugin_lease，提交前跨过旧截止时间。
+    sqlx::query(
+        "SELECT FROM vendor_atomic_leases l JOIN vendor_atomic_checkpoints c \
+         USING(principal,admission_id,lease_id) WHERE l.admission_id='b' AND \
+         expires_at>clock_timestamp() FOR UPDATE OF l FOR KEY SHARE OF c",
+    )
+    .fetch_one(&mut *gate)
+    .await?;
+    let renew = s.renew_plugin_lease(
+        Lease {
+            principal: "u",
+            admission: "a",
+            id: "l",
+        },
+        120_000,
+    );
+    let collect = async {
+        blocked_by(&db, pid).await?;
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM vendor_atomic_leases WHERE expires_at>clock_timestamp())",
+        )
+        .fetch_one(pool)
+        .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        let stats = s.collect_plugin_state(10, Duration::ZERO).await?;
+        gate.commit().await?;
+        Ok::<_, anyhow::Error>(stats)
+    };
+    let (renew, gc) = tokio::join!(renew, collect);
+    renew?;
+    assert_eq!(gc?.deleted, 0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM vendor_atomic_lineages JOIN vendor_atomic_checkpoints \
+             USING(principal,admission_id)"
+        )
+        .fetch_one(pool)
+        .await?,
+        2
+    );
+    assert_eq!(s.collect_plugin_state(10, Duration::ZERO).await?.deleted, 2);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT expires_at>clock_timestamp() FROM vendor_atomic_leases l JOIN \
+             vendor_atomic_checkpoints USING(principal,admission_id,lease_id) WHERE \
+             l.admission_id='a'"
+        )
+        .fetch_one(pool)
+        .await?
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+#[ignore = "PG 18"]
+async fn enqueue_rechecks_disabled_after_wait() -> anyhow::Result<()> {
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    let s = Pg18DomainStore::new(db.pool().clone());
+    s.put_plugin_source(&source("a", 1), None).await?;
+    sqlx::query(
+        "INSERT INTO \
+         vendor_plugins(vendor_id,version,source,descriptor,digest,revision,data_epoch,\
+         installed_at,origin) VALUES('v','1','marketplace','{}','d',1,0,clock_timestamp(),$1)",
+    )
+    .bind(json!({"source_id":"a"}).to_string())
+    .execute(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let pid = sqlx::query_scalar(
+        "UPDATE vendor_plugins SET revision=revision+1 WHERE vendor_id='v' RETURNING \
+         pg_backend_pid()",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("INSERT INTO settings(name,value) VALUES('vendor_plugin_disabled:v','1')")
+        .execute(&mut *tx)
+        .await?;
+    let disable = async {
+        blocked_by(&db, pid).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (disabled, n) = tokio::join!(disable, s.enqueue_plugin_checks("a"));
+    disabled?;
+    assert_eq!(n?, 0);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM settings WHERE name='vendor_plugin_check:v')"
+        )
+        .fetch_one(pool)
+        .await?
+    );
+    db.cleanup().await
+}
+
 #[tokio::test]
 #[ignore = "PG 18"]
 async fn gc_does_not_swallow_unique_errors() -> anyhow::Result<()> {

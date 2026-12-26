@@ -65,7 +65,7 @@ pub(super) async fn lock_checkpoint(
 }
 
 // 与 v1 resolve_scope 一样，冲突后重新锁定读取：获胜者创建的空 scope 可能刚被清理。
-async fn resolve_scope(conn: &mut Connection, principal: &str) -> anyhow::Result<i64> {
+pub(super) async fn resolve_scope(conn: &mut Connection, principal: &str) -> sqlx::Result<i64> {
     for _ in 0..4 {
         if let Some(id) =
             sqlx::query_scalar("SELECT id FROM content_scopes WHERE principal=$1 FOR KEY SHARE")
@@ -80,7 +80,7 @@ async fn resolve_scope(conn: &mut Connection, principal: &str) -> anyhow::Result
             return Ok(id);
         }
     }
-    anyhow::bail!("content scope could not be resolved")
+    Err(sqlx::Error::RowNotFound)
 }
 
 impl Pg18DomainStore {
@@ -93,7 +93,9 @@ impl Pg18DomainStore {
         let principal = scope.canonical_storage_key();
         let mut tx = self.pool.primary().begin().await?;
         lock_checkpoint(&mut tx, &principal, turn.checkpoint).await?;
-        let scope_id = resolve_scope(&mut tx, &principal).await?;
+        let scope_id = resolve_scope(&mut tx, &principal)
+            .await
+            .context("content scope could not be resolved")?;
         // 允许分支并行。父行键共享锁与删除方的 FOR UPDATE 互斥，但不阻塞保留期更新。
         let parent_pk = if let Some(parent) = turn.parent {
             Some(sqlx::query_scalar::<_,i64>(

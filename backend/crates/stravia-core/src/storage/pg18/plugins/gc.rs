@@ -31,13 +31,15 @@ const FACT: Target = Target {
     AND NOT EXISTS(SELECT FROM vendor_atomic_checkpoints WHERE boundary_head=e.node_id)
     AND NOT EXISTS(SELECT FROM vendor_atomic_boundary_facts WHERE previous_id=e.node_id)",
 };
+// 只有过期清理拿到租约锁并提交删除后，才允许回收对应状态。
+// SKIP LOCKED 留下的行可能正在续约，不能用旧快照上的 expires_at 绕过它。
 const LINEAGE: Target = Target {
     table: "vendor_atomic_lineages",
     key: "admission_id",
     free: "
     NOT EXISTS(SELECT FROM prompt_admissions WHERE principal=e.principal AND id=e.admission_id)
     AND NOT EXISTS(SELECT FROM vendor_atomic_leases WHERE principal=e.principal AND \
-           admission_id=e.admission_id AND expires_at>clock_timestamp())",
+           admission_id=e.admission_id)",
 };
 const CHECKPOINT: Target = Target {
     table: "vendor_atomic_checkpoints",
@@ -45,7 +47,7 @@ const CHECKPOINT: Target = Target {
     free: "
     NOT EXISTS(SELECT FROM prompt_admissions WHERE principal=e.principal AND id=e.admission_id)
     AND NOT EXISTS(SELECT FROM vendor_atomic_leases WHERE principal=e.principal AND \
-           admission_id=e.admission_id AND expires_at>clock_timestamp())
+           admission_id=e.admission_id)
     AND NOT EXISTS(SELECT FROM turn_nodes WHERE atomic_checkpoint_principal=e.principal AND \
            atomic_checkpoint_id=e.checkpoint_id)
     AND NOT EXISTS(SELECT FROM native_compactions WHERE principal=e.principal AND \
@@ -61,6 +63,24 @@ impl Target {
             .bind(id)
             .fetch_one(&mut *conn)
             .await?;
+        // Provider 删除可能按相反顺序级联到同一批 cell。先在本行保存点内
+        // 无等待地锁齐子行，再显式/级联删除；不能持前序 cell 等待另一事务。
+        let cells = match *table {
+            "vendor_atomic_lineages" => Some(
+                "SELECT FROM vendor_atomic_cells WHERE principal=$1 AND admission_id=$2 AND principal<>'' FOR UPDATE NOWAIT",
+            ),
+            "vendor_atomic_checkpoints" => Some(
+                "SELECT FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2 FOR UPDATE NOWAIT",
+            ),
+            _ => None,
+        };
+        if let Some(lock_cells) = cells {
+            sqlx::query(lock_cells)
+                .bind(principal)
+                .bind(id)
+                .execute(&mut *conn)
+                .await?;
+        }
         let returning = if self.table == JOURNAL.table {
             "e.content_id"
         } else {
@@ -201,7 +221,8 @@ impl Pg18DomainStore {
              WHERE expires_at<=clock_timestamp() ORDER BY \
              expires_at,principal,admission_id,lease_id LIMIT $1 FOR UPDATE SKIP LOCKED) DELETE \
              FROM vendor_atomic_leases l USING expired x WHERE \
-             (l.principal,l.admission_id,l.lease_id)=(x.principal,x.admission_id,x.lease_id)",
+             (l.principal,l.admission_id,l.lease_id)=(x.principal,x.admission_id,x.lease_id) \
+             AND l.expires_at<=clock_timestamp()",
         )
         .bind(limit)
         .execute(self.pool.primary())
@@ -214,10 +235,10 @@ impl Pg18DomainStore {
              l.admission_id=p.admission_id AND l.lease_id=p.lease_id)
             OR NOT EXISTS(SELECT FROM providers v JOIN vendor_plugins vp ON \
              vp.vendor_id=coalesce((SELECT vendor_id FROM vendor_plugins WHERE \
-             vendor_id=v.vendor),(SELECT vendor_id FROM vendor_plugins WHERE vendor_id='base' AND \
-             descriptor->>'kind'='fallback')) WHERE v.id=n.provider_id AND v.vendor=n.vendor_id \
+             vendor_id=v.vendor),(SELECT vendor_id FROM vendor_plugins WHERE \
+             descriptor->>'kind'='fallback' ORDER BY vendor_id LIMIT 1)) WHERE v.id=n.provider_id AND v.vendor=n.vendor_id \
              AND vp.data_epoch=n.data_epoch)
-            ORDER BY p.node_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED) DELETE FROM \
+            ORDER BY p.principal,p.admission_id,p.lease_id,p.node_id LIMIT $1 FOR UPDATE OF p SKIP LOCKED) DELETE FROM \
              vendor_atomic_journal_pins WHERE ctid IN (SELECT ctid FROM expired)",
         )
         .bind(limit)

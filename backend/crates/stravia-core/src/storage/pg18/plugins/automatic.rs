@@ -17,14 +17,22 @@ impl Pg18DomainStore {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or(PluginError::Stale)?;
-        let n = sqlx::query(
-            "INSERT INTO settings(name,value)
-            SELECT 'vendor_plugin_check:'||vendor_id,'{}' FROM vendor_plugins p
-            WHERE source='marketplace' AND origin::jsonb->>'source_id'=$1
-            AND NOT EXISTS(SELECT FROM settings WHERE name='vendor_plugin_disabled:'||p.vendor_id)
-            ORDER BY vendor_id FOR SHARE ON CONFLICT DO NOTHING",
+        // 等待安装行时可能发生并发停用。EPQ 不会刷新子查询快照，
+        // 必须在锁齐候选后用新语句查设置，且只处理已经上锁的安装。
+        let vendors: Vec<String> = sqlx::query_scalar(
+            "SELECT vendor_id FROM vendor_plugins WHERE source='marketplace' AND \
+             origin::jsonb->>'source_id'=$1 ORDER BY vendor_id FOR SHARE",
         )
         .bind(source)
+        .fetch_all(&mut *tx)
+        .await?;
+        let n = sqlx::query(
+            "INSERT INTO settings(name,value)
+             SELECT 'vendor_plugin_check:'||v,'{}' FROM unnest($1::text[]) v
+             WHERE NOT EXISTS(SELECT FROM settings WHERE name='vendor_plugin_disabled:'||v)
+             ORDER BY v ON CONFLICT DO NOTHING",
+        )
+        .bind(vendors)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -42,8 +50,8 @@ impl Pg18DomainStore {
             AND CASE WHEN starts_with(q.name,'vendor_plugin_check:') THEN \
              coalesce((q.value::jsonb->>'lease_until')::numeric,0)<=extract(epoch FROM \
              clock_timestamp()) ELSE false END
-            ORDER BY q.updated_at,p.vendor_id LIMIT 1 FOR SHARE OF s SKIP LOCKED FOR UPDATE OF p,q \
-             SKIP LOCKED",
+            ORDER BY q.updated_at,p.vendor_id LIMIT 1 FOR SHARE OF s,p SKIP LOCKED \
+             FOR NO KEY UPDATE OF q SKIP LOCKED",
         )
         .fetch_optional(&mut *tx)
         .await?;

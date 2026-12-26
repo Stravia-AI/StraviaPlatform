@@ -142,6 +142,8 @@ pub(super) async fn publish(
     .rows_affected()
         == 1;
     if !inserted {
+        // 普通插入遵循 PromptAdmissionStore 的唯一冲突契约；只有插件准入允许重入。
+        ensure!(create_lineage, PluginError::Conflict);
         let mut old = sqlx::query(
             "SELECT * FROM prompt_admissions WHERE principal=$1 AND id=$2 FOR NO KEY UPDATE",
         )
@@ -153,7 +155,7 @@ pub(super) async fn publish(
         .transpose()?
         .ok_or(PluginError::Conflict)?;
         // 仅允许同事务补建血统时提升标志；对话、位置和历史摘要始终不可变。
-        if create_lineage && !old.atomic_lineage_created && a.atomic_lineage_created {
+        if !old.atomic_lineage_created && a.atomic_lineage_created {
             old.atomic_lineage_created = true;
             ensure!(&old == a, PluginError::Conflict);
             sqlx::query(

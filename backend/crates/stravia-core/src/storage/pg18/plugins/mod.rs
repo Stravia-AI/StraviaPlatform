@@ -85,8 +85,8 @@ async fn owner(conn: &mut Connection, vendor: &str, provider: &str, epoch: i64) 
         return Err(PluginError::Invalid);
     }
     let (id, current): (String, i64) = sqlx::query_as(
-        "SELECT vendor_id,data_epoch FROM vendor_plugins WHERE vendor_id=$1 OR (vendor_id='base' \
-         AND descriptor->>'kind'='fallback') ORDER BY vendor_id=$1 DESC LIMIT 1 FOR SHARE",
+        "SELECT vendor_id,data_epoch FROM vendor_plugins WHERE vendor_id=$1 OR \
+         descriptor->>'kind'='fallback' ORDER BY vendor_id=$1 DESC,vendor_id LIMIT 1 FOR SHARE",
     )
     .bind(vendor)
     .fetch_optional(&mut *conn)
@@ -105,6 +105,22 @@ async fn owner(conn: &mut Connection, vendor: &str, provider: &str, epoch: i64) 
     .fetch_optional(conn)
     .await?
     .ok_or(PluginError::Stale)?;
+    Ok(())
+}
+// 调用方持有安装行。覆盖安装只清理旧任务及评估结果，不能顺带重新启用插件。
+async fn clear_evaluation(conn: &mut Connection, vendor: &str, uninstall: bool) -> Result<()> {
+    sqlx::query(
+        "WITH locked AS MATERIALIZED (
+            SELECT name FROM settings WHERE name IN ('vendor_plugin_check:'||$1,
+                'vendor_plugin_auto_update_status:'||$1,'vendor_plugin_auto_update_status:batch:'||$1)
+                OR ($2 AND name='vendor_plugin_disabled:'||$1)
+            ORDER BY name FOR UPDATE
+        ) DELETE FROM settings WHERE name IN (SELECT name FROM locked)",
+    )
+    .bind(vendor)
+    .bind(uninstall)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 impl Pg18DomainStore {
@@ -191,6 +207,9 @@ impl Pg18DomainStore {
             .fetch_one(&mut *tx)
             .await?
         };
+        if expected.is_some() {
+            clear_evaluation(&mut tx, p.vendor, false).await?;
+        }
         let result = Revision {
             previous: row.try_get("previous")?,
             current: row.try_get("current")?,
@@ -250,14 +269,7 @@ impl Pg18DomainStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(PluginError::Stale)?;
-        sqlx::query(
-            "DELETE FROM settings WHERE name IN \
-             ('vendor_plugin_disabled:'||$1,'vendor_plugin_check:'||$1,'\
-             vendor_plugin_auto_update_status:'||$1,'vendor_plugin_auto_update_status:batch:'||$1)",
-        )
-        .bind(vendor)
-        .execute(&mut *tx)
-        .await?;
+        clear_evaluation(&mut tx, vendor, true).await?;
         tx.commit().await?;
         Ok(())
     }

@@ -6,9 +6,10 @@ use sqlx::types::Json;
 async fn revoke_checks(conn: &mut Connection, id: &str) -> Result<()> {
     sqlx::query(
         "WITH vendors AS MATERIALIZED (SELECT vendor_id FROM vendor_plugins WHERE \
-         source='marketplace' AND origin::jsonb->>'source_id'=$1 ORDER BY vendor_id FOR SHARE) \
-         DELETE FROM settings WHERE name IN (SELECT 'vendor_plugin_check:'||vendor_id FROM \
-         vendors)",
+         source='marketplace' AND origin::jsonb->>'source_id'=$1 ORDER BY vendor_id FOR SHARE),
+         locked AS MATERIALIZED (SELECT name FROM settings WHERE name IN
+             (SELECT 'vendor_plugin_check:'||vendor_id FROM vendors) ORDER BY name FOR UPDATE)
+         DELETE FROM settings WHERE name IN (SELECT name FROM locked)",
     )
     .bind(id)
     .execute(conn)
