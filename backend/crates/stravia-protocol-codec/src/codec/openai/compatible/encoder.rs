@@ -1061,16 +1061,20 @@ fn tool_message_payload(
                         {
                             let mut text: Option<String> = None;
                             for block in blocks {
-                                if let Ok(ContentBlock::Text { text: next, .. }) =
-                                    serde_json::from_value::<ContentBlock>(block)
-                                {
-                                    let next = Arc::unwrap_or_clone(next);
+                                let next = match serde_json::from_value::<ContentBlock>(block) {
+                                    Ok(ContentBlock::Text { text, .. }) => text,
+                                    Ok(ContentBlock::Image { .. }) => {
+                                        text.get_or_insert_with(String::new);
+                                        continue;
+                                    }
+                                    _ => continue,
+                                };
+                                let next = Arc::unwrap_or_clone(next);
                                     if let Some(text) = &mut text {
                                         text.push_str(&next);
                                     } else {
                                         text = Some(next);
                                     }
-                                }
                             }
                             text
                         }
