@@ -5,6 +5,7 @@ mod desktop_gateway_runtime;
 mod desktop_icons;
 mod host;
 pub use host::{DesktopHostConfig, DesktopHostHooks};
+pub mod pg_sidecar;
 mod product_update;
 mod startup;
 mod window_geometry;
@@ -459,7 +460,18 @@ pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupCo
     if let Some(gateway) = app.try_state::<Gateway>() {
         gateway.shutdown().await;
     }
-    startup.mark_clean_shutdown();
+    if let Some(pg) = app.try_state::<Arc<pg_sidecar::PgSidecarSupervisor>>()
+        && let Err(error) = pg.shutdown().await
+    {
+        tracing::warn!(%error, "desktop PostgreSQL did not stop cleanly");
+        startup.diagnostics().record(
+            "WARN",
+            "postgres",
+            "desktop PostgreSQL did not stop cleanly during shutdown",
+        );
+    } else {
+        startup.mark_clean_shutdown();
+    }
     // 必须在 request_restart() 拉起新实例前释放目录独占锁，否则 macOS `open -n`
     // 在旧进程 exit(0) 之前启动新进程，会直接撞上 DataPaths::lock() 冲突进入恢复页。
     if let Some(lock) = app.try_state::<InstanceLock>() {

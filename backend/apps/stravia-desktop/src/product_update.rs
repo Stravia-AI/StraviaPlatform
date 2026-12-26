@@ -429,6 +429,30 @@ async fn download_verified_update(
     Ok((update, bytes, downloaded_bytes, atomic_optional(&total)))
 }
 
+#[cfg(all(windows, not(feature = "desktop-e2e")))]
+enum SidecarPause {
+    WorkerOnly {
+        _worker: crate::worker_sidecar::supervisor::UpdatePause,
+    },
+    WithPostgres(crate::pg_sidecar::PgUpdatePause<crate::worker_sidecar::supervisor::UpdatePause>),
+}
+
+#[cfg(all(windows, not(feature = "desktop-e2e")))]
+async fn pause_sidecar_for_update(app: &AppHandle) -> Result<SidecarPause, String> {
+    let worker = app
+        .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
+        .pause_for_update()
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(pg) = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>() else {
+        return Ok(SidecarPause::WorkerOnly { _worker: worker });
+    };
+    pg.pause_with_worker(worker)
+        .await
+        .map(SidecarPause::WithPostgres)
+        .map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 pub async fn install_product_update(
     app: AppHandle,
@@ -447,21 +471,24 @@ pub async fn install_product_update(
         DownloadedUpdate::Verified { update, bytes } => {
             let install_update = (*update).clone();
             #[cfg(windows)]
-            let pause = app
-                .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
-                .pause_for_update()
-                .await;
+            let pause = pause_sidecar_for_update(&app).await;
             match tokio::task::spawn_blocking(move || {
                 // 安装器启动失败时恢复监督器，不能在 UAC 确认前永久关闭它。
                 #[cfg(windows)]
-                let _pause = match pause {
+                let pause = match pause {
                     Ok(guard) => guard,
-                    Err(error) => return (bytes, Err(error.to_string())),
+                    Err(error) => return (bytes, Err(error)),
                 };
                 let result = install_update
                     .restart_after_install(true)
                     .install(&bytes)
                     .map_err(|error| error.to_string());
+                #[cfg(windows)]
+                if result.is_ok()
+                    && let SidecarPause::WithPostgres(guard) = pause
+                {
+                    guard.commit();
+                }
                 (bytes, result)
             })
             .await
