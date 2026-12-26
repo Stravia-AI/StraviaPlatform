@@ -201,7 +201,11 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
   await page.route('**/api/v1/fingerprints/bank', (route) =>
     route.fulfill({ json: { data: { available: true, read_only: false, models: [] } } }),
   )
-  await page.route('**/fingerprints/detail?*', (route) => {
+  const bankResponse = page.waitForResponse('**/api/v1/fingerprints/bank')
+  await page.route('**/fingerprints/detail?*', async (route) => {
+    // 首次打开时参考库先返回，详情还未渲染参考库状态。
+    await (await bankResponse).finished()
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))
     const model_id = new URL(route.request().url()).searchParams.get('model_id')
     const target = `ref-${model_id}`
     return route.fulfill({
@@ -258,6 +262,8 @@ test('fingerprint target edits, conflicts and probe state follow the selected mo
   await openModel(page, 'Alpha Model')
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await expect(page.locator('#fp-target')).toHaveValue(/ref-model-a/)
+  await expect(page.getByText('Reference bank · Available')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Check now' })).toBeEnabled()
   await expect(save).toHaveCount(0)
   await page.getByRole('button', { name: 'Advanced parameters' }).click()
   const input = page.locator('#fp-top')

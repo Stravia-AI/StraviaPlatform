@@ -31,6 +31,8 @@ const detailKey = $derived(['provider-fingerprint', providerId, modelId])
 const bankKey = ['fingerprint-bank']
 const bank = createQuery(() => ({
   queryKey: bankKey,
+  // 详情返回前模板只读取 bank.isError，按访问属性通知会漏掉先完成的成功响应。
+  notifyOnChangeProps: 'all',
   queryFn: async ({ signal }) => (await fingerprintBankGet({ ...adminSdk, signal })).data.data,
   retry: false,
 }))
