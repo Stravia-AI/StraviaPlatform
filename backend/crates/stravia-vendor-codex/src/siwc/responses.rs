@@ -27,19 +27,24 @@ fn project_tools(fields: &mut serde_json::Map<String, Value>) -> Result<(), Plug
         None => &[],
     };
     let available = |selected: &Value| {
-        // tool_choice 只有类型和名称，不能在同名成员间替用户选择。
-        local_tool(selected)
-            && selected["name"].is_string()
-            && tools
-                .iter()
-                .flat_map(|tool| match &tool["tools"] {
-                    Value::Array(members) if tool["type"] == "namespace" => members.as_slice(),
-                    _ => std::slice::from_ref(tool),
-                })
-                .filter(|tool| tool["type"] == selected["type"] && tool["name"] == selected["name"])
-                .take(2)
-                .count()
-                == 1
+        if !local_tool(selected) || !selected["name"].is_string() {
+            return false;
+        }
+        let matches =
+            |tool: &Value| tool["type"] == selected["type"] && tool["name"] == selected["name"];
+        // 与 NamespaceToolProjection 一致：顶层优先，否则只允许唯一的同名成员。
+        if tools.iter().any(matches) {
+            return true;
+        }
+        tools
+            .iter()
+            .filter(|tool| tool["type"] == "namespace")
+            .filter_map(|tool| tool["tools"].as_array())
+            .flatten()
+            .filter(|member| matches(member))
+            .take(2)
+            .count()
+            == 1
     };
     let unavailable = || unsupported("Required tool is unavailable for Sign in with ChatGPT");
     if let Some(selected) = choice.as_mut() {
@@ -317,6 +322,20 @@ mod tests {
         assert_eq!(original["tools"][0]["tools"], json!(members));
         let mut empty = json!({"tools":[{"type":"namespace","name":"empty","tools":[]}],"tool_choice":"required"});
         assert!(project(&mut empty).is_err());
+    }
+
+    #[test]
+    fn top_level_tool_choice_takes_precedence_over_namespaced_member() {
+        let member = json!({"type":"function","name":"search"});
+        let tools = json!([{"type":"namespace","name":"github","tools":[member]}, member]);
+        for choice in [
+            json!({"type":"allowed_tools","mode":"auto","tools":[member]}),
+            member,
+        ] {
+            let mut body = json!({"tools":tools,"tool_choice":choice});
+            project(&mut body).unwrap();
+            assert_eq!(body["tool_choice"], choice);
+        }
     }
 
     #[test]
