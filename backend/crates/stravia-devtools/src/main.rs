@@ -5,6 +5,7 @@ use tracing_subscriber::EnvFilter;
 
 mod capture_client;
 mod fixture;
+mod migrate_v2;
 mod plugin_catalog;
 mod protocol;
 mod record;
@@ -43,6 +44,10 @@ enum Command {
     PluginCatalog(plugin_catalog::Args),
     /// Plan or explicitly apply an offline data-root migration without modifying source data.
     MigrateData(migrate_data::MigrateDataArgs),
+    /// Import a frozen v1 database into an empty PG 18 database, then verify.
+    MigrateV2(migrate_v2::Args),
+    /// Compare a frozen v1 database with a migrated PG 18 database offline.
+    VerifyV2(migrate_v2::Args),
     /// Scenario-driven recorder: replays fixed scenarios against a real LLM and writes .jsonl fixtures
     Record(record::RecordArgs),
     /// Persistent stub upstream: serves recorded fixtures via in-memory replay_model HashMap
@@ -65,6 +70,8 @@ async fn main() -> Result<()> {
         Command::VerifyEgressShape(args) => verify_egress_shape::run(args).await,
         Command::PluginCatalog(args) => plugin_catalog::run(args).await,
         Command::MigrateData(args) => migrate_data::run(args).await,
+        Command::MigrateV2(args) => migrate_v2::run(args, true).await,
+        Command::VerifyV2(args) => migrate_v2::run(args, false).await,
         Command::Record(args) => record::run(args).await,
         Command::Replay(args) => replay::run(args).await,
         Command::PrintScenarios => print_scenarios(),

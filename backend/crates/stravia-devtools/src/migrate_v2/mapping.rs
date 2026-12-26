@@ -1,0 +1,246 @@
+//! v1→v2 投影。导入和只读复核都从同一份 v1 快照投影，不读取目标业务行推断期望值。
+use super::{Pg, exec, source::Schema};
+use anyhow::{Result, bail, ensure};
+
+// 与基线外键方向一致。自引用表一次 INSERT SELECT，避免跨批次依赖。
+pub const SAME:&str="settings instance_window_counts admin_identity admin_sessions projects api_keys cli_grants user_rpm_limits agent_definition_revisions
+providers provider_oauth_credentials provider_models provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets
+content_scopes contents vendor_plugins vendor_plugin_sources vendor_plugin_catalogs vendor_plugin_seen_digests vendor_private_state vendor_atomic_lineages vendor_atomic_provider_fences vendor_atomic_leases vendor_atomic_cells vendor_atomic_checkpoints vendor_atomic_checkpoint_cells vendor_atomic_journal_nodes vendor_atomic_journal_pins vendor_atomic_boundary_facts
+turn_nodes turn_node_contents history_markers history_marker_contents turn_node_markers public_tool_executions tool_child_deliveries native_compactions native_compaction_sources native_compaction_states turn_node_compactions prompt_admission_epoch prompt_admissions history_retention_watermarks artifacts artifact_download_grants worker_transfer_grants credential_custom_rules reversible_redaction_mappings turn_node_redaction_mappings
+interaction_observations inference_run_observations model_turn_observations target_attempt_observations rejected_request_observations observation_events observation_event_contents observation_tail_sources credential_mapping_reuses history_search_segments";
+// personal_key_owners 同时覆盖已删除的个人 Key，stats_model_breakdown_buckets
+// 即 v1 的 archive UNION ALL 未 folded facts 再按维度聚合，避免第二份统计口径。
+pub const EXTRA: &str = "provider_allowance_guards vendor_data_recovery worker_text_route_spaces model_change_items turn_node_payloads turn_node_retention turn_node_atomic_checkpoints native_compaction_atomic_checkpoints provider_model_allowance_suspensions instance_window_clock media_derivatives audio_transcript_derivatives history_search_progress observation_delivered_markers observation_pending_tools api_key_spend project_spend user_spend stats_usage_buckets personal_key_owners stats_model_breakdown_buckets vendor_plugin_check_sequence";
+pub const MERGED: &str = "instance_window_state artifact_derivatives observation_ephemeral_refs history_search_interactions spend_ledgers usage_rollups_15m model_rollups_15m";
+// 退役：5 张 GC 队列表、artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
+// stats_usage_checkpoints、instance_window_{requests,publications}；其余影子表由上面的视图或序列承接。
+
+pub async fn prepare(db: &mut Pg) -> Result<()> {
+    // 时间戳从整秒和不足一秒的余数构造，禁止用浮点数转换整个 epoch 微秒值。
+    exec(db, include_str!("projection.sql").into()).await?;
+    for (child, key, parent, pk) in [
+        (
+            "provider_allowance_guards",
+            "provider_id",
+            "providers",
+            "id",
+        ),
+        ("vendor_data_recovery", "provider_id", "providers", "id"),
+        ("model_change_items", "record_id", "model_changes", "id"),
+        ("worker_text_route_spaces", "route_id", "models", "id"),
+        ("turn_node_payloads", "node_pk", "turn_nodes", "node_pk"),
+        ("turn_node_retention", "node_pk", "turn_nodes", "node_pk"),
+        (
+            "turn_node_atomic_checkpoints",
+            "node_pk",
+            "turn_nodes",
+            "node_pk",
+        ),
+        (
+            "native_compaction_atomic_checkpoints",
+            "record_id",
+            "native_compactions",
+            "id",
+        ),
+        (
+            "history_search_progress",
+            "interaction_id",
+            "interaction_observations",
+            "id",
+        ),
+    ] {
+        let orphan: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS(SELECT FROM v1_{child} c
+             WHERE NOT EXISTS(SELECT FROM v1_{parent} p WHERE p.{pk}=c.{key}))"
+        )))
+        .fetch_one(&mut *db)
+        .await?;
+        ensure!(!orphan, "orphaned rows in {child}");
+    }
+    let mismatched:bool=sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM v1_native_compaction_atomic_checkpoints a
+         JOIN v1_native_compactions c ON c.id=a.record_id WHERE c.principal IS DISTINCT FROM a.principal)")
+        .fetch_one(&mut *db).await?;
+    ensure!(
+        !mismatched,
+        "native_compaction_atomic_checkpoints: principal mismatch"
+    );
+    Ok(())
+}
+
+fn timestamp(table: &str, col: &str, value: &str) -> String {
+    match (table, col) {
+        // v1 storage/spend.rs 的 advance 与 pg18/spends.rs 的 to_timestamp 均以秒为单位。
+        ("admin_sessions" | "cli_grants", _) | ("spend_ledgers", "next_reset_at") => {
+            format!("to_timestamp({value}::bigint)")
+        }
+        (
+            "settings"
+            | "projects"
+            | "api_keys"
+            | "providers"
+            | "provider_oauth_credentials"
+            | "provider_models"
+            | "models"
+            | "model_backends"
+            | "model_changes"
+            | "web_providers",
+            _,
+        )
+        | ("provider_cost_plans", "created_at")
+        | ("provider_account_holds", "held_at" | "updated_at")
+        | ("spend_ledgers", "reset_at" | "updated_at") => format!("{value}::timestamptz"),
+        ("provider_account_holds", _) => format!("pg_temp.us({value})"),
+        _ => format!("pg_temp.ms({value})"),
+    }
+}
+fn join(table: &str) -> &'static str {
+    match table {
+        "providers" => {
+            "LEFT JOIN guard_keys g ON g.provider_id=s.id LEFT JOIN recovery_keys r ON r.provider_id=s.id"
+        }
+        "models" => "LEFT JOIN v1_worker_text_route_spaces w ON w.route_id=s.id",
+        "model_changes" => "LEFT JOIN change_items c ON c.record_id=s.id",
+        "turn_nodes" => {
+            "LEFT JOIN v1_turn_node_payloads p USING(node_pk) LEFT JOIN v1_turn_node_retention r USING(node_pk) LEFT JOIN v1_turn_node_atomic_checkpoints a USING(node_pk)"
+        }
+        "native_compactions" => {
+            "LEFT JOIN v1_native_compaction_atomic_checkpoints a ON a.record_id=s.id AND a.principal=s.principal"
+        }
+        "usage_rollups_15m" => {
+            "LEFT JOIN v1_personal_key_owners o ON s.scope='api_key' AND o.api_key_id=s.entity_id"
+        }
+        "observation_event_contents" | "observation_events" => {
+            "LEFT JOIN event_days d USING(sequence)"
+        }
+        "inference_run_observations"
+        | "model_turn_observations"
+        | "target_attempt_observations"
+        | "observation_ephemeral_refs"
+        | "observation_tail_sources"
+        | "credential_mapping_reuses"
+        | "history_search_segments" => "LEFT JOIN interaction_days d ON d.id=s.interaction_id",
+        _ => "",
+    }
+}
+fn special(table: &str, col: &str) -> Option<&'static str> {
+    Some(match (table, col) {
+        ("providers", "guarded_allowance_keys") => "coalesce(g.keys,'{}')",
+        ("providers", "vendor_recovery_kinds") => "coalesce(r.keys,'{}')",
+        ("models", "embedding_space_id") => "w.space_id",
+        ("model_changes", "change_types") => {
+            "ARRAY(SELECT DISTINCT k FROM unnest(coalesce(c.types,'{}') || CASE WHEN s.record_json::jsonb->>'error' IS NOT NULL THEN ARRAY['sync_failed'] ELSE '{}'::text[] END) k ORDER BY k)"
+        }
+        ("model_changes", "search_text") => "coalesce(c.search,'')",
+        ("turn_nodes", "payload") => "p.payload::bytea",
+        ("turn_nodes", "deleting") => "coalesce(r.deleting::boolean,false)",
+        ("turn_nodes", "atomic_checkpoint_principal") => "a.principal",
+        ("turn_nodes" | "native_compactions", "atomic_checkpoint_id") => "a.checkpoint_id",
+        ("public_tool_executions", "owner_replica_id") => "s.process_id",
+        ("provider_cost_plans", "effective_to") => {
+            "pg_temp.ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint))"
+        }
+        ("instance_window_state", "last_clock_at") => "pg_temp.ms(s.last_at_ms)",
+        ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
+        ("interaction_observations", "partition_day") => "pg_temp.ms(s.started_at)::date",
+        ("rejected_request_observations", "partition_day") => "pg_temp.ms(s.occurred_at)::date",
+        (_, "partition_day") => "d.partition_day",
+        ("projects" | "usage_rollups_15m", "tenant_id") => "'default'::text",
+        ("usage_rollups_15m", "end_user_id" | "billing_scope_id") => "NULL::text",
+        ("usage_rollups_15m", "billing_scope_kind") => "NULL::smallint",
+        _ => return None,
+    })
+}
+
+pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String> {
+    let source = match table {
+        "instance_window_state" => "instance_window_clock",
+        "usage_rollups_15m" => "stats_usage_buckets",
+        "model_rollups_15m" => "stats_model_breakdown_buckets",
+        _ => table,
+    };
+    let raw = match table {
+        "provider_allowance_suspensions"
+        | "history_search_interactions"
+        | "spend_ledgers"
+        | "artifact_derivatives"
+        | "observation_ephemeral_refs" => format!("fold_{table}"),
+        _ => format!("v1_{source}"),
+    };
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute
+         WHERE attrelid=to_regclass('public.'||$1) AND attnum>0 AND NOT attisdropped
+            AND attgenerated='' ORDER BY attnum",
+    )
+    .bind(table)
+    .fetch_all(&mut *db)
+    .await?;
+    let source_cols = if raw.starts_with("fold_") {
+        sqlx::query_scalar(
+            "SELECT attname::text FROM pg_attribute WHERE attrelid=to_regclass($1) AND attnum>0",
+        )
+        .bind(&raw)
+        .fetch_all(&mut *db)
+        .await?
+    } else {
+        schema[source].clone()
+    };
+    let mut select = Vec::new();
+    let mut names = Vec::new();
+    for (c, ty) in columns {
+        ensure!(
+            c.bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit()),
+            "unexpected target column in {table}"
+        );
+        let expr = if matches!(
+            table,
+            "provider_allowance_suspensions" | "history_search_interactions"
+        ) && source_cols.contains(&c)
+        {
+            format!("s.\"{c}\"")
+        } else if let Some(value) = special(table, &c) {
+            value.to_string()
+        } else if let Some(name) = [c.clone(), format!("{c}_ms"), format!("{c}_micros")]
+            .into_iter()
+            .find(|n| source_cols.contains(n))
+        {
+            let value = format!("s.\"{name}\"");
+            match ty.as_str() {
+                "timestamp with time zone" => timestamp(table, &c, &value),
+                "text" | "bigint" | "smallint" | "integer" | "numeric" | "boolean" | "bytea"
+                | "double precision" | "tsvector" | "jsonb" => format!("{value}::{ty}"),
+                _ => bail!("unsupported target type for {table}.{c}"),
+            }
+        } else if matches!(
+            c.as_str(),
+            "gc_candidate_at"
+                | "storage_kind"
+                | "external_key"
+                | "commit_xid"
+                | "last_commit_xid"
+                | "staging_expires_at"
+                | "owner_replica_id"
+                | "updated_at"
+                | "truncated"
+        ) || (table == "provider_allowance_suspensions" && c == "id")
+        {
+            continue;
+        } else {
+            bail!("missing mapping: {table}.{c}")
+        };
+        select.push(format!("{expr} AS \"{c}\""));
+        names.push(format!("\"{c}\""));
+    }
+    ensure!(!select.is_empty(), "missing target {table}");
+    exec(
+        db,
+        format!(
+            "CREATE TEMP VIEW expected_{table} AS SELECT {} FROM {raw} s {}",
+            select.join(","),
+            join(table)
+        ),
+    )
+    .await?;
+    Ok(names.join(","))
+}

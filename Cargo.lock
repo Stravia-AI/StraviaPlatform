@@ -7930,6 +7930,7 @@ dependencies = [
  "shellexpand",
  "stravia-core",
  "stravia-credential-protection",
+ "stravia-db",
  "stravia-runtime-contract",
  "stravia-sql",
  "stravia-vendor-runtime",

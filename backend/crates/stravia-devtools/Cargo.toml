@@ -14,6 +14,7 @@ default = ["full"]
 offline-migration = ["dep:stravia-core", "dep:sqlx", "dep:shellexpand"]
 full = [
   "offline-migration",
+  "dep:stravia-db",
   "dep:stravia-credential-protection",
   "dep:stravia-runtime-contract",
   "dep:stravia-vendor-runtime",
@@ -53,6 +54,7 @@ name = "capture_client"
 required-features = ["full"]
 
 [dependencies]
+stravia-db = { workspace = true, optional = true }
 stravia-core = { workspace = true, optional = true }
 stravia-credential-protection = { workspace = true, optional = true }
 stravia-runtime-contract = { workspace = true, optional = true }
