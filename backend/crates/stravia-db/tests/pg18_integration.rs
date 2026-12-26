@@ -2,7 +2,7 @@
 //!
 //! 通过 `STRAVIA_TEST_PG18_URL` 指向隔离的本地 PG 18 测试库执行；
 //! 可选设置 `STRAVIA_TEST_EE_BASELINE_SQL` 指向外部 `ee_0001_baseline.sql` 路径，
-//! 用于在测试期联立核验 18 条跨社区版外键（不提交 EE SQL 至社区版仓库）。
+//! 用于在测试期联立核验 19 条跨社区版外键（不提交 EE SQL 至社区版仓库）。
 
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ fn pg18_url() -> String {
         .expect("STRAVIA_TEST_PG18_URL must be set to an isolated PostgreSQL 18 test database")
 }
 
-/// 辅助结构体：测试内从外部只读文件加载 EE 基线，验证 `HostSchemaExtension` 双账本与 18 条跨 CE 外键。
+/// 辅助结构体：测试内从外部只读文件加载 EE 基线，验证 `HostSchemaExtension` 双账本与 19 条跨 CE 外键。
 struct ExternalEeBaselineExtension {
     migrations: &'static [SchemaMigration],
 }
@@ -272,7 +272,7 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
     );
     tx.rollback().await.expect("rollback aborted temporal tx");
 
-    // 3d. 可选：读取外部报告目录 ee_0001_baseline.sql 验证 HostSchemaExtension 与 18 条跨 CE 外键。
+    // 3d. 可选：读取外部报告目录 ee_0001_baseline.sql 验证 HostSchemaExtension 与 19 条跨 CE 外键。
     if let Ok(ee_sql_path) = std::env::var("STRAVIA_TEST_EE_BASELINE_SQL") {
         let ee_sql_owned = std::fs::read_to_string(&ee_sql_path)
             .unwrap_or_else(|e| panic!("failed to read EE baseline SQL at {ee_sql_path}: {e}"));
@@ -310,8 +310,8 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
         .await
         .expect("count cross-CE foreign keys");
         assert_eq!(
-            cross_ce_fk_count, 18,
-            "expected exactly 18 cross-CE foreign keys (15 active + 3 reserved)"
+            cross_ce_fk_count, 19,
+            "expected exactly 19 cross-CE foreign keys (16 active + 3 reserved)"
         );
 
         let total_not_valid: i64 =
