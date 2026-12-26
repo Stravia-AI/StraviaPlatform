@@ -50,6 +50,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [build-dependencies]
 serde = { workspace = true }

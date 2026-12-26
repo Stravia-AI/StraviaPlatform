@@ -66,6 +66,7 @@ reqwest = { workspace = true, features = ["json"], optional = true }
 # 仅对齐桌面已启用的共享依赖特性，避免切换入口重编译；不引入桌面运行时。
 bitflags = { workspace = true, features = ["serde"] }
 byteorder = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../../crates/stravia-workspace-hack" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Windows 绑定为共享依赖的特性并集，不引入 Tauri 或 WebView。

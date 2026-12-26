@@ -84,6 +84,7 @@ walkdir = { workspace = true }
 url = { workspace = true, optional = true }
 urlencoding = { workspace = true, optional = true }
 wit-parser = "=0.264.0"
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

@@ -28,6 +28,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

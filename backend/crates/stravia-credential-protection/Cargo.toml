@@ -25,6 +25,7 @@ sqlx = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 toml = { workspace = true }
 zstd = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [build-dependencies]
 zstd = { workspace = true }

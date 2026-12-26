@@ -112,6 +112,7 @@ tokio-util = { workspace = true, features = ["io"] }
 blake2 = { workspace = true }
 md-5 = { workspace = true }
 num-bigint = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { workspace = true, features = ["time"] }

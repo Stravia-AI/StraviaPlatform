@@ -31,6 +31,7 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signa
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 url.workspace = true
+stravia-workspace-hack = { version = "0.1", path = "../../crates/stravia-workspace-hack" }
 
 [build-dependencies]
 toml.workspace = true

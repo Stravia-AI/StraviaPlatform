@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 stravia-media = { workspace = true }
 stravia-runtime-contract = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }

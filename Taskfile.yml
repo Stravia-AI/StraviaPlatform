@@ -27,6 +27,14 @@ tasks:
         unset $local_vars || exit $?
         python3 nix/devenv-cache-seed.py run-task prepare-crates -- cargo patch-crate --force
 
+  generate:hakari:
+    desc: Regenerate and verify host workspace feature unification.
+    deps: [prepare:crates]
+    cmds:
+      - cargo hakari generate
+      - cargo hakari manage-deps --yes
+      - cargo hakari verify
+
   cache:incremental:
     desc: Preview idle incremental caches; --apply only for a closed, archived checkout.
     cmds:

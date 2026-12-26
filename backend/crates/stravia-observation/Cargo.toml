@@ -55,6 +55,7 @@ url = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 zstd = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
 stravia-db = { workspace = true, features = ["test-harness"] }
