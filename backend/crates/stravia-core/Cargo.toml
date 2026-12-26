@@ -31,6 +31,7 @@ stravia-observation = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 axum = { workspace = true, features = ["json", "original-uri", "query"] }
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+object_store = { workspace = true }
 reqwest = { workspace = true, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
 rama-core = { workspace = true }
 rama-http = { workspace = true }
@@ -105,7 +106,7 @@ image = { workspace = true }
 bitflags = { workspace = true, features = ["serde"] }
 hashbrown = { workspace = true }
 ahash = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
 blake2 = { workspace = true }
 md-5 = { workspace = true }
 num-bigint = { workspace = true }

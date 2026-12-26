@@ -46,6 +46,7 @@ mime = "0.3.18"
 sse-stream = "=0.3.0"
 # 与桌面更新器统一 TLS/代理及压缩编译特性，避免 build/test/nextest 缓存撕裂；运行时代理由客户端显式选择。
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "socks", "brotli", "deflate", "gzip", "zstd"] }
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "reqwest", "aws-lc-rs"] }
 reqwest-websocket = "0.6"
 cookie_store = { version = "=0.22.1", default-features = false }
 # 固定 Codex 使用的 RFC 7692 实现；不全局替换其他客户端的 WebSocket 依赖。

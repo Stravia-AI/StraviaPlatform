@@ -62,17 +62,6 @@ impl LocalArtifactStore {
         Ok(url.into())
     }
 
-    fn s3_client() -> Result<reqwest::Client, ArtifactError> {
-        reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .timeout(Duration::from_secs(900))
-            .build()
-            .map_err(storage_error)
-    }
-
     pub(super) async fn upload_s3(
         &self,
         settings: &ArtifactS3Settings,
@@ -96,7 +85,9 @@ impl LocalArtifactStore {
             buffer.truncate(count);
             Ok::<_, std::io::Error>((count != 0).then_some((Bytes::from(buffer), file)))
         });
-        let response = Self::s3_client()?
+        let response = self
+            .s3_client(settings)?
+            .http
             .put(url)
             .header(reqwest::header::CONTENT_LENGTH, size)
             .header(reqwest::header::CONTENT_TYPE, mime_type)
@@ -128,7 +119,9 @@ impl LocalArtifactStore {
             Duration::from_secs(900),
             SystemTime::now(),
         )?;
-        let response = Self::s3_client()?
+        let response = self
+            .s3_client(settings)?
+            .http
             .get(url)
             .send()
             .await
@@ -234,7 +227,9 @@ impl LocalArtifactStore {
                 Duration::from_secs(900),
                 SystemTime::now(),
             )?;
-            let response = Self::s3_client()?
+            let response = self
+                .s3_client(s3)?
+                .http
                 .delete(url)
                 .send()
                 .await
