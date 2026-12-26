@@ -1,0 +1,124 @@
+{
+  "version": "2.6.7",
+  "scenario": "prompt, follow-up, read feedback, fork, resume parent; equality classes replace identifiers",
+  "turns": [
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "system",
+        "user"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "user"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "tool"
+      ],
+      "blocks": [
+        [
+          "content",
+          "role"
+        ],
+        [
+          "content",
+          "reasoning_content",
+          "role",
+          "tool_calls"
+        ],
+        [
+          "content",
+          "role",
+          "tool_call_id"
+        ],
+        [
+          "content",
+          "role",
+          "tool_call_id"
+        ]
+      ]
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        2,
+        0,
+        0
+      ],
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "user",
+        "user"
+      ],
+      "blocks": []
+    },
+    {
+      "session": 0,
+      "project": 1,
+      "native": true,
+      "fanout": [
+        0,
+        0,
+        0
+      ],
+      "roles": [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "tool",
+        "tool",
+        "assistant",
+        "user"
+      ],
+      "blocks": []
+    }
+  ]
+}

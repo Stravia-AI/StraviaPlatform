@@ -1,7 +1,7 @@
 //! OpenCode Zen 免费层专属 Vendor 插件。
 //!
-//! 免费层使用私有客户端门控；本插件按已抓包并实调的官方 OpenCode `2.4.2`
-//! （Bun `1.4.4`）构造 `opencode/latest/2.4.2/cli` UA、确定性 `ses_` 身份、
+//! 免费层使用私有客户端门控；本插件按隔离抓包的官方 OpenCode `2.6.7`
+//! （Bun `1.4.4`）构造 `opencode/latest/2.6.7/cli` UA、确定性 `ses_` 身份、
 //! 40 位 hex `x-opencode-project`、W3C `traceparent` / `b3` 链路头、stream、
 //! `max_completion_tokens` 与工具声明，并移除非默认 `tool_choice`。
 //! 缺失的 `shell`/`read` 只补声明并追加不可调用禁令，不提供工具执行器，不覆盖
@@ -49,8 +49,8 @@ const FREE_MODEL_SUFFIX: &str = "-free";
 /// 明确的模型不可用错误，此处不扩列兜底。
 const UNSUFFIXED_FREE_MODELS: &[&str] = &["big-pickle"];
 
-/// 官方 2.4.2（Bun 1.4.4）两次独立隔离抓包实测的完整 UA，不能独立猜测版本或字段。
-const CLIENT_USER_AGENT: &str = "opencode/latest/2.4.2/cli";
+/// 官方 2.6.7（Bun 1.4.4）两次独立隔离抓包实测的完整 UA，不能独立猜测版本或字段。
+const CLIENT_USER_AGENT: &str = "opencode/latest/2.6.7/cli";
 
 fn is_free_tier_model(model: &str) -> bool {
     model.ends_with(FREE_MODEL_SUFFIX) || UNSUFFIXED_FREE_MODELS.contains(&model)
@@ -153,7 +153,7 @@ fn check_provider(channel: &str, provider: &ProviderSnapshot) -> Result<(), Plug
     Ok(())
 }
 
-// OpenCode 2.4.2's OpenAI chat protocol (`packages/ai/src/protocols/openai-chat.ts`)
+// OpenCode 2.6.7's OpenAI chat protocol (`packages/ai/src/protocols/openai-chat.ts`)
 // emits this closed Chat surface, using `max_completion_tokens` for OpenCode Console.
 // Function schemas and arguments are application data, not request controls.
 fn project_body(body: &mut Value) {
@@ -226,6 +226,20 @@ fn project_body(body: &mut Value) {
     }
 }
 
+// OpenCode model-resolver.ts 为官方 HTTPS 推理启用 gzip；自定义网关不假设支持解压。
+fn inference_options(url: &str, headers: &mut Fields) -> net::Options {
+    let mut options = bun_options();
+    if url.starts_with("https://")
+        && stravia_vendor_common::account_hold::is_official_host(url, &["opencode.ai"])
+    {
+        headers.append("Content-Encoding", b"gzip".to_vec());
+        options
+            .request_encoding(net::Coding::Gzip)
+            .expect("valid gzip encoding");
+    }
+    options
+}
+
 fn execute_inference(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -254,6 +268,8 @@ fn execute_inference(
     project_body(&mut encoded.body);
     let mut headers = Fields::new();
     apply_auth(provider, &mut headers);
+    let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
+    let options = inference_options(&url, &mut headers);
     headers.append("Content-Type", b"application/json".to_vec());
     native_identity::apply(provider, &mut headers, Operation::Infer)?;
     headers.append("Connection", b"keep-alive".to_vec());
@@ -261,7 +277,6 @@ fn execute_inference(
     headers.slot("Host");
     headers.append("Accept-Encoding", b"gzip, deflate, br, zstd".to_vec());
     headers.slot("Content-Length");
-    let url = common::endpoint_url(&provider.base_url, &encoded.path)?;
     let body = serde_json::to_vec(&encoded.body).map_err(|error| {
         common::plugin_error(
             ErrorKind::Invalid,
@@ -276,7 +291,7 @@ fn execute_inference(
             headers,
             body,
         },
-        &bun_options(),
+        &options,
     )?;
     common::decode_inference(host, PROTOCOL, response)
 }
@@ -566,6 +581,30 @@ mod tests {
             "api": {"chat-completions": {}},
             "cost": {"text": {"input": {"price": 2.0}, "output": {"price": 8.0}}}
         })));
+    }
+
+    #[test]
+    fn gzip_header_and_host_encoding_are_paired_only_for_official_https_inference() {
+        for (url, gzip) in [
+            (DEFAULT_BASE_URL, true),
+            ("http://opencode.ai/v1", false),
+            ("https://opencode.ai.example/v1", false),
+            ("https://localhost/v1", false),
+        ] {
+            let mut headers = Fields::new();
+            let options = inference_options(url, &mut headers);
+            assert_eq!(
+                headers.get("Content-Encoding"),
+                gzip.then_some(b"gzip".as_slice())
+            );
+            assert_eq!(
+                options
+                    .iter()
+                    .find(|(k, _)| *k == net::keys::REQUEST_ENCODING)
+                    .map(|(_, v)| v),
+                gzip.then_some("gzip")
+            );
+        }
     }
 
     #[test]
