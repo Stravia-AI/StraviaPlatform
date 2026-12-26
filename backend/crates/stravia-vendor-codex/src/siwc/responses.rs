@@ -2,11 +2,7 @@ use super::*;
 use stravia_vendor_sdk::net::{Coding, Request};
 
 fn local_tool(tool: &Value) -> bool {
-    // Responses 入口已将 namespace 成员限定为本地 function / custom；保留声明以匹配历史调用。
-    matches!(
-        tool["type"].as_str(),
-        Some("function" | "custom" | "namespace")
-    )
+    matches!(tool["type"].as_str(), Some("function" | "custom"))
 }
 
 fn project_tools(fields: &mut serde_json::Map<String, Value>) -> Result<(), PluginError> {
@@ -14,22 +10,36 @@ fn project_tools(fields: &mut serde_json::Map<String, Value>) -> Result<(), Plug
     let tools = fields.get_mut("tools").and_then(Value::as_array_mut);
     let tools = match tools {
         Some(tools) => {
-            tools.retain(|tool| {
-                local_tool(tool)
-                    && (tool["type"] != "namespace"
-                        || tool["tools"]
-                            .as_array()
-                            .is_some_and(|members| !members.is_empty()))
+            // 保留命名空间以匹配历史调用；线上 SIWC 是否接纳仍待实测。
+            tools.retain_mut(|tool| {
+                if tool["type"] != "namespace" {
+                    return local_tool(tool);
+                }
+                tool.get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .is_some_and(|members| {
+                        members.retain(local_tool);
+                        !members.is_empty()
+                    })
             });
             tools.as_slice()
         }
         None => &[],
     };
     let available = |selected: &Value| {
+        // tool_choice 只有类型和名称，不能在同名成员间替用户选择。
         local_tool(selected)
+            && selected["name"].is_string()
             && tools
                 .iter()
-                .any(|tool| tool["type"] == selected["type"] && tool["name"] == selected["name"])
+                .flat_map(|tool| match &tool["tools"] {
+                    Value::Array(members) if tool["type"] == "namespace" => members.as_slice(),
+                    _ => std::slice::from_ref(tool),
+                })
+                .filter(|tool| tool["type"] == selected["type"] && tool["name"] == selected["name"])
+                .take(2)
+                .count()
+                == 1
     };
     let unavailable = || unsupported("Required tool is unavailable for Sign in with ChatGPT");
     if let Some(selected) = choice.as_mut() {
@@ -307,6 +317,32 @@ mod tests {
         assert_eq!(original["tools"][0]["tools"], json!(members));
         let mut empty = json!({"tools":[{"type":"namespace","name":"empty","tools":[]}],"tool_choice":"required"});
         assert!(project(&mut empty).is_err());
+    }
+
+    #[test]
+    fn namespace_filters_nonlocal_members_and_only_selects_unique_local_tools() {
+        let member = json!({"type":"function","name":"lookup"});
+        let custom = json!({"type":"custom","name":"patch"});
+        let namespace = json!({"type":"namespace","name":"local","tools":[
+            member, custom, {"type":"web_search"}, {"type":"namespace","name":"nested"}
+        ]});
+        let mut body = json!({"tools":[namespace, {"type":"namespace","name":"remote","tools":[{"type":"web_search"}]}], "tool_choice":member});
+        project(&mut body).unwrap();
+        assert_eq!(
+            body["tools"],
+            json!([{"type":"namespace","name":"local","tools":[member, custom]}])
+        );
+        assert_eq!(body["tool_choice"], member);
+        let mut allowed = json!({"tools":[namespace], "tool_choice":{"type":"allowed_tools","mode":"required","tools":[custom,{"type":"namespace","name":"local"}]}});
+        project(&mut allowed).unwrap();
+        assert_eq!(allowed["tool_choice"]["tools"], json!([custom]));
+        assert!(
+            project(
+                &mut json!({"tools":[namespace],"tool_choice":{"type":"namespace","name":"local"}})
+            )
+            .is_err()
+        );
+        assert!(project(&mut json!({"tools":[namespace,{"type":"namespace","name":"other","tools":[member]}],"tool_choice":member})).is_err());
     }
 
     #[test]

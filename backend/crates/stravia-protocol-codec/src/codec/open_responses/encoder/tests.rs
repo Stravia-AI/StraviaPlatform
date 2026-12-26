@@ -194,6 +194,25 @@ fn responses_include_is_derived_only_from_unified_intent() {
 }
 
 #[test]
+fn responses_web_search_access_and_content_types_roundtrip() {
+    for types in [serde_json::json!(["text", "image"]), serde_json::json!([])] {
+        let tools = serde_json::json!([{
+            "type": "web_search", "external_web_access": false,
+            "indexed_web_access": true, "search_content_types": types
+        }]);
+        let request = ResponsesDecoder
+            .decode_request(serde_json::json!({
+                "model": "gpt", "input": "hello", "tools": tools
+            }))
+            .unwrap();
+        let profile = response_profile_from_request(&request);
+        let (body, _) = ResponsesEncoder.encode_request(request).unwrap();
+        assert_eq!(body["tools"], tools);
+        assert_eq!(profile["tools"], tools);
+    }
+}
+
+#[test]
 fn native_tools_and_choices_use_current_official_types() {
     use stravia_runtime_contract::protocol::ir::{NativeToolKind, ToolChoice};
     for (wire_type, kind, official_type) in [

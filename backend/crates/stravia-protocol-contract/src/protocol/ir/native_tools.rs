@@ -382,8 +382,16 @@ pub fn native_tool_from_anthropic(value: &Value) -> Option<NativeTool> {
 pub fn native_tool_to_anthropic(tool: &NativeTool) -> Option<Value> {
     match tool {
         NativeTool::WebSearch(tool) => {
-            let mut fields = object(tool);
-            fields.remove("context_size");
+            let mut fields = Map::new();
+            if let Some(max_uses) = tool.max_uses {
+                fields.insert("max_uses".into(), max_uses.into());
+            }
+            if !tool.allowed_domains.is_empty() {
+                fields.insert("allowed_domains".into(), json!(tool.allowed_domains));
+            }
+            if !tool.blocked_domains.is_empty() {
+                fields.insert("blocked_domains".into(), json!(tool.blocked_domains));
+            }
             if let Some(location) = &tool.user_location {
                 fields.insert(
                     "user_location".into(),
@@ -630,12 +638,15 @@ mod tests {
                 ..UserLocation::default()
             }),
             context_size: Some(SearchContextSize::Medium),
-            ..Default::default()
+            external_web_access: Some(false),
+            indexed_web_access: Some(true),
+            search_content_types: Some(vec!["text".into(), "image".into()]),
         });
         assert_eq!(
             native_tool_to_responses(&tool),
             Some(json!({
                 "type":"web_search","filters":{"allowed_domains":["allowed.test"]},
+                "external_web_access":false,"indexed_web_access":true,"search_content_types":["text","image"],
                 "user_location":{"type":"approximate","city":"Paris"},"search_context_size":"medium"
             }))
         );

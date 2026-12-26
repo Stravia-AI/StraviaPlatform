@@ -31,38 +31,41 @@ pub(super) fn outbound_tools(request: &AiRequest) -> (Option<Vec<ir::ToolSpec>>,
 // 只沿 JSON Schema 的子模式位置下钻；属性名、枚举、默认值及示例都是用户数据。
 // true 和 false 都是上游加密开关，不向任何通道发送；非布尔同名扩展保持原样。
 fn strip_encryption(schema: &mut Value) {
-    let Some(fields) = schema.as_object_mut() else {
-        return;
-    };
-    if fields.get("encrypted").is_some_and(Value::is_boolean) {
-        fields.remove("encrypted");
-    }
-    for (keyword, child) in fields {
-        match (keyword.as_str(), child) {
-            (
-                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
-                | "dependencies",
-                Value::Object(entries),
-            ) => entries.values_mut().for_each(strip_encryption),
-            ("prefixItems" | "anyOf" | "oneOf" | "allOf" | "items", Value::Array(items)) => {
-                items.iter_mut().for_each(strip_encryption)
+    let mut pending = vec![schema];
+    while let Some(schema) = pending.pop() {
+        let Some(fields) = schema.as_object_mut() else {
+            continue;
+        };
+        if fields.get("encrypted").is_some_and(Value::is_boolean) {
+            fields.remove("encrypted");
+        }
+        for (keyword, child) in fields {
+            match (keyword.as_str(), child) {
+                (
+                    "properties" | "patternProperties" | "$defs" | "definitions"
+                    | "dependentSchemas" | "dependencies",
+                    Value::Object(entries),
+                ) => pending.extend(entries.values_mut()),
+                ("prefixItems" | "anyOf" | "oneOf" | "allOf" | "items", Value::Array(items)) => {
+                    pending.extend(items.iter_mut());
+                }
+                (
+                    "items"
+                    | "additionalItems"
+                    | "contains"
+                    | "unevaluatedItems"
+                    | "additionalProperties"
+                    | "unevaluatedProperties"
+                    | "propertyNames"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else"
+                    | "contentSchema",
+                    schema,
+                ) => pending.push(schema),
+                _ => {}
             }
-            (
-                "items"
-                | "additionalItems"
-                | "contains"
-                | "unevaluatedItems"
-                | "additionalProperties"
-                | "unevaluatedProperties"
-                | "propertyNames"
-                | "not"
-                | "if"
-                | "then"
-                | "else"
-                | "contentSchema",
-                schema,
-            ) => strip_encryption(schema),
-            _ => {}
         }
     }
 }
@@ -71,6 +74,23 @@ fn strip_encryption(schema: &mut Value) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deeply_nested_items_do_not_recurse() {
+        const DEPTH: usize = 16_384;
+        let mut schema = json!({"type":"string", "encrypted":true});
+        for _ in 0..DEPTH {
+            let mut fields = serde_json::Map::new();
+            fields.insert("items".into(), schema);
+            schema = Value::Object(fields);
+        }
+        strip_encryption(&mut schema);
+        // 逐层取出子节点，避免测试自身递归析构深层 Value。
+        for _ in 0..DEPTH {
+            schema = schema["items"].take();
+        }
+        assert_eq!(schema, json!({"type":"string"}));
+    }
 
     #[test]
     fn only_boolean_schema_annotations_are_removed() {
