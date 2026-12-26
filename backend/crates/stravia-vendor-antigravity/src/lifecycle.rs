@@ -471,8 +471,10 @@ impl State {
                 .as_deref()
                 .is_some_and(|id| self.rotated_admission_id.as_deref() == Some(id));
             // 来源线程会随子线程持续传入；只有亲和切换的首轮才是 ACP fork。
-            let explicit_fork =
-                input.explicit_fork && self.transport_affinity != input.transport_affinity;
+            // 旧检查点未记录亲和时，已有 fork 标签表示当前线程已完成分叉。
+            let explicit_fork = input.explicit_fork
+                && self.transport_affinity != input.transport_affinity
+                && (self.transport_affinity.is_some() || self.fork.is_none());
             self.transport_affinity
                 .clone_from(&input.transport_affinity);
             if (explicit_fork || input.branched) && !already_rotated && self.current.is_some() {
@@ -1296,6 +1298,31 @@ mod tests {
         assert_eq!(
             child.fork.unwrap().fork_source_cascade_id.to_string(),
             first.cascade_id
+        );
+    }
+
+    #[test]
+    fn legacy_fork_continues_without_rotating_or_replacing_labels() {
+        let a = input("a", "first");
+        let mut state = new_state(&a);
+        state.begin(&a).unwrap();
+        done(&mut state, &a, &[]);
+        let b = child_turn(1, false, "parent".into());
+        let child = state.begin(&b).unwrap();
+        let fork = child.fork.unwrap();
+        done(&mut state, &b, &[]);
+
+        let mut legacy = serde_json::to_value(state).unwrap();
+        legacy.as_object_mut().unwrap().remove("transport_affinity");
+        let mut state: State = serde_json::from_value(legacy).unwrap();
+        let next = state.begin(&child_turn(2, false, "parent".into())).unwrap();
+        assert_eq!(next.cascade_id, child.cascade_id);
+        assert_eq!(next.trajectory_id, child.trajectory_id);
+        let labels = next.fork.unwrap();
+        assert_eq!(labels.fork_source_cascade_id, fork.fork_source_cascade_id);
+        assert_eq!(
+            labels.fork_boundary_step_index,
+            fork.fork_boundary_step_index
         );
     }
 

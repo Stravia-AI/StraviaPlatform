@@ -191,7 +191,6 @@ fn checkpoint_branch(
     {
         fork
     } else if provider.operation_metadata.get("atomic_lineage_branched") == Some(&Value::Bool(true))
-        && (previous.is_none() || previous == affinity)
         && inherited.is_none_or(|branch| branch.admission.as_deref() != Some(admission))
     {
         // 同线程 rewind 以准入 ID 确定性派生，即使重试从旧 checkpoint 开始也得到同一分支。
@@ -323,6 +322,27 @@ mod trajectory_tests {
             client_headers: Vec::new(),
             operation_metadata: metadata,
         }
+    }
+
+    #[test]
+    fn rewind_without_fork_source_survives_changed_or_missing_affinity() {
+        let mut provider = snapshot(BTreeMap::from([
+            ("transport_affinity".into(), "original".into()),
+            ("atomic_lineage_branched".into(), true.into()),
+        ]));
+        let root = Uuid::NAMESPACE_OID;
+        let previous = checkpoint_branch(&provider, root, "first", None).unwrap();
+        provider
+            .operation_metadata
+            .insert("transport_affinity".into(), "changed".into());
+        let check = |provider: &ProviderSnapshot| {
+            let edited = checkpoint_branch(provider, root, "edit", Some(&previous)).unwrap();
+            assert_eq!(edited.root, root);
+            assert_eq!(edited.conversation, Uuid::new_v5(&root, b"rewind:edit"));
+        };
+        check(&provider);
+        provider.operation_metadata.remove("transport_affinity");
+        check(&provider);
     }
 
     #[test]
