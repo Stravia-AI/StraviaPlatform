@@ -32,8 +32,10 @@ workspace-members = [
     "stravia-vendor-platform",
     "stravia-vendor-runtime",
     "stravia-protocol-codec",
+    # MIT OR Apache-2.0 跨仓契约 crate 不能引入宿主依赖。
     "stravia-protocol-contract",
     "stravia-runtime-contract",
+    "stravia-worker-contract",
     # 不让桌面专用依赖参与宿主集合的计算。
     "stravia-desktop",
 ]

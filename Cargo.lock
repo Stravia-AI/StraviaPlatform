@@ -8608,7 +8608,6 @@ version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
- "stravia-workspace-hack",
  "thiserror 2.0.21",
 ]
 
