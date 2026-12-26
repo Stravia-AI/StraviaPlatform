@@ -26,6 +26,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 zip = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
 cfb = { workspace = true }

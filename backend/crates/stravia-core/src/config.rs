@@ -128,7 +128,7 @@ pub struct GatewayConfig {
     /// or blocking startup and unrelated application functionality.
     pub update_source_url: Option<String>,
     /// Loopback-only fixture origin for marketplace integration tests.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub test_plugin_marketplace_url: Option<String>,
     /// How often to poll the shared DB for a config epoch change and reload
     /// `model_cache` when a change is detected. Set to `Duration::ZERO` to
@@ -155,10 +155,10 @@ pub struct GatewayConfig {
     /// How `"system"` proxy selections resolve system proxies (`Environment` for Server, `OperatingSystem` for Desktop).
     pub system_proxy_source: SystemProxySource,
     /// 仅测试构建：模拟排队已用尽同步等待窗口，不改执行期限、查询等待或结果保留期。
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub test_tool_wait_elapsed: bool,
     /// 仅测试构建：在持久 handoff 提交前与 loopback 控制器同步，不改变产品超时。
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub test_handoff_barrier: Option<std::net::SocketAddr>,
     #[cfg(feature = "test-support")]
     pub test_cli_accounting: Option<String>,
@@ -187,7 +187,7 @@ impl Default for GatewayConfig {
             product_update_feed: ProductUpdateFeedConfig::default(),
             product_update_download_supported: false,
             update_source_url: None,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             test_plugin_marketplace_url: None,
             config_poll_interval: Duration::ZERO,
             catalog_base_url: None,
@@ -195,9 +195,9 @@ impl Default for GatewayConfig {
             marketplace_background_refresh: false,
             allowance_background_refresh: false,
             system_proxy_source: SystemProxySource::Environment,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             test_tool_wait_elapsed: false,
-            #[cfg(feature = "test-support")]
+            #[cfg(any(test, feature = "test-support"))]
             test_handoff_barrier: None,
             #[cfg(feature = "test-support")]
             test_cli_accounting: None,

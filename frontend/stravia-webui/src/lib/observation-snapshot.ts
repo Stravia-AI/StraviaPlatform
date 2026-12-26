@@ -2,6 +2,7 @@ import {
   type Check as FieldCheck,
   type Row,
   arrayOf,
+  nullable,
   nullableSafeInteger as nullableInteger,
   nullableText,
   row,
@@ -233,10 +234,10 @@ const checkpointFields: Record<string, FieldCheck> = {
       continuation_trimmed_items: count,
     },
     {
-      matched_prefix_units: count,
-      divergence_item_index: count,
-      affinity_source: text,
-      mid_conv_system_downgraded_count: count,
+      matched_prefix_units: nullable(count),
+      divergence_item_index: nullable(count),
+      affinity_source: nullableText,
+      mid_conv_system_downgraded_count: nullable(count),
     },
   ),
 }

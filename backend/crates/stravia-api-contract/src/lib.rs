@@ -1,4 +1,7 @@
 //! 静态操作契约。动态工具只登记发现入口，具体工具由运行时目录提供。
+mod request_origin;
+pub use request_origin::{AdminOriginContext, RequestOrigin};
+
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,6 +138,27 @@ pub struct ErrorEnvelope {
     pub blockers: Option<Vec<Value>>,
     pub commit_state: CommitState,
     pub retryable: bool,
+}
+
+impl ErrorEnvelope {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            field: None,
+            params: None,
+            blockers: None,
+            commit_state: CommitState::None,
+            retryable: false,
+        }
+    }
+
+    pub fn internal_error(commit_state: CommitState) -> Self {
+        Self {
+            commit_state,
+            ..Self::new("INTERNAL_ERROR", "Internal server error.")
+        }
+    }
 }
 
 pub struct StraviaExtensionModifier<'a> {

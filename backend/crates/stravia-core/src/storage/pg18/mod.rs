@@ -16,6 +16,7 @@ mod api_keys;
 mod bootstrap;
 mod oauth;
 mod projects;
+pub mod provider_allowances;
 mod provider_models;
 mod providers;
 mod routes;
@@ -23,6 +24,8 @@ mod settings;
 mod spends;
 mod web_providers;
 pub(crate) mod window;
+mod workers;
+pub use workers::WorkerReplicaRoute;
 
 // DbPool 持有原生连接，不经过 v1 的串行写池。
 type Connection = <Postgres as sqlx::Database>::Connection;
@@ -34,9 +37,9 @@ fn parse_utc(value: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
         .context("invalid UTC timestamp")
 }
 
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn cancelled_binding_publication() -> anyhow::Result<crate::plugin::VendorPublicationFence> {
+#[cfg(test)]
+pub(crate) fn cancelled_binding_publication()
+-> anyhow::Result<crate::plugin::VendorPublicationFence> {
     use stravia_runtime_contract::{CancellationToken, Deadline};
     let operation =
         crate::plugin::lifecycle::VendorOperationTracker::default().begin("pg18-binding")?;
@@ -101,6 +104,9 @@ impl Pg18DomainStore {
         self
     }
     pub fn web_providers(&self) -> &dyn super::traits::WebProviderStore {
+        self
+    }
+    pub fn workers(&self) -> &dyn super::traits::WorkerStore {
         self
     }
     pub fn oauth_credentials(&self) -> &dyn OAuthCredentialStore {

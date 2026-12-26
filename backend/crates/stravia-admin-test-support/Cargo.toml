@@ -15,3 +15,4 @@ stravia-core = { workspace = true }
 stravia-credential-protection = { workspace = true }
 stravia-runtime-contract = { workspace = true }
 uuid = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }

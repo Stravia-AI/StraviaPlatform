@@ -26,7 +26,7 @@ impl GatewayExtension for Host {
         if self.accounting {
             extensions
                 .agent_definitions
-                .push(stravia_core::test_support::accounting_agent());
+                .push(stravia_core_test_support::accounting_agent());
         }
         Ok(())
     }

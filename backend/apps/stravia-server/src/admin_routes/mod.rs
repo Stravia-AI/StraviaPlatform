@@ -252,8 +252,10 @@ fn create_router_inner(
     let mut static_routes = static_routes
         .layer(Extension(oauth_callbacks))
         .with_state(gateway.clone());
+    let normalize_extension = middleware::from_fn(crate::operations::normalize_extension_failure);
     let mut api = extra_admin_routes
         .unwrap_or_default()
+        .layer(normalize_extension.clone())
         .with_state(gateway.clone());
     let auth_mode = auth
         .as_ref()
@@ -313,7 +315,14 @@ fn create_router_inner(
             .layer(Extension(catalog)),
     );
     if let Some(extra_public) = extra_public_routes {
-        public_api = public_api.merge(extra_public.with_state(gateway.clone()));
+        public_api = public_api.merge(
+            extra_public
+                .layer(normalize_extension)
+                .layer(middleware::from_fn(
+                    crate::http_auth::protect_public_ws_origin,
+                ))
+                .with_state(gateway.clone()),
+        );
     }
 
     // Health probes are unauthenticated so K8s/load-balancers can reach them

@@ -38,6 +38,7 @@ mod observation_masking;
 pub mod provider_account_hold;
 pub mod provider_allowance;
 mod provider_connection;
+mod provider_probe;
 pub(crate) mod routes;
 pub mod runtime;
 pub mod settings;

@@ -75,6 +75,9 @@ let content = $state<HTMLDivElement | null>(null)
 let tailOverflowTop = $state(false)
 const contentId = $props.id()
 const canvasState = getInteractionCanvasState()
+$effect(() => {
+  if (open) return canvasState?.lockPreview()
+})
 let pointerOrigin: { id: number; x: number; y: number } | null = null
 onMount(() => {
   function resetText() {
@@ -180,7 +183,8 @@ function trackTailOverflow(viewport: HTMLDivElement) {
   }
   const measure = () => {
     const inner = viewport.firstElementChild as HTMLElement | null
-    tailOverflowTop = inner !== null && inner.scrollHeight > viewport.clientHeight + 1
+    tailOverflowTop =
+      inner !== null && inner.scrollHeight > viewport.clientHeight + (untrack(() => tailOverflowTop) ? 0 : 2)
   }
   const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
   const mutationObserver = typeof MutationObserver === 'undefined' ? null : new MutationObserver(measure)
@@ -311,6 +315,11 @@ async function handleKeydown(event: KeyboardEvent) {
       <!-- 重排引起的进入不能消耗 Tooltip 的首次移动，否则必须移出再移入才能恢复。 -->
       <button
         {...props}
+        onpointerup={(event) => {
+          props.onpointerup?.(event)
+          // 锚点补偿后同一预览会留在指针下；结束拖动也要结束原悬停，下一次主动移动才能重新展开。
+          if (suppressClick) props.onpointerleave?.(event)
+        }}
         onpointerenter={(event) => {
           if (!canvasState?.suppressPreviewHover) props.onpointerenter?.(event)
         }}

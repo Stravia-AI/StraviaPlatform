@@ -1,5 +1,6 @@
 import { computeTps, formatDuration, formatList, formatTime } from '#lib/format.js'
-import { observationEventSummary } from '#lib/observation-event-summary.js'
+import type { DiagnosticMode } from '#lib/observation-diagnostic-mode.js'
+import { diagnosticProviderName, observationEventSummary } from '#lib/observation-event-summary.js'
 import { clientErrorTitle } from '#lib/observation-labels.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
@@ -9,6 +10,7 @@ import type { ClientErrorDetail, InteractionDetail, ObservationEvent, RunDetail 
 export type StreamItem =
   | { type: 'event'; event: TimelineEvent }
   | { type: 'tools'; name: string | null; events: TimelineEvent[] }
+  | { type: 'transition'; events: TimelineEvent[] }
   | { type: 'process'; events: TimelineEvent[] }
 
 export interface ObservationTimeline {
@@ -97,13 +99,34 @@ const PROCESS_KINDS: Record<string, true> = {
   model_thinking: true,
 }
 
-function streamItems(events: readonly TimelineEvent[]): StreamItem[] {
+function isTransition(event: TimelineEvent): boolean {
+  const payload = payloadRecord(event.payload)
+  if (
+    payload.error ||
+    payload.error_code ||
+    payload.warning ||
+    payload.retry ||
+    (payload.status && payload.status !== 'completed')
+  )
+    return false
+  return (
+    event.kind === 'run_admitted' ||
+    event.kind === 'model_turn_started' ||
+    (event.kind === 'model_turn_finished' && payload.status === 'completed')
+  )
+}
+
+function streamItems(events: readonly TimelineEvent[], mode?: DiagnosticMode): StreamItem[] {
+  if (mode === 'professional') return events.map((event) => ({ type: 'event', event }))
   const items: StreamItem[] = []
   for (const event of events) {
     const process = event.kind in PROCESS_KINDS && observationEventSummary(event).tone === 'neutral'
     const name = toolName(event)
     const previous = items.at(-1)
-    if (process) {
+    if (mode === 'simple' && isTransition(event)) {
+      if (previous?.type === 'transition') previous.events.push(event)
+      else items.push({ type: 'transition', events: [event] })
+    } else if (process) {
       if (previous?.type === 'process') previous.events.push(event)
       else items.push({ type: 'process', events: [event] })
     } else if (name !== null) {
@@ -151,6 +174,8 @@ export interface RunUpstream {
 }
 
 export interface RunMetrics {
+  /** 仅完整、成功且无重试的单次尝试可沿用 Run 摘要。 */
+  singleAttemptId: string | null
   upstream: RunUpstream[]
   durationMs: number | null
   firstTokenMs: number | null
@@ -167,7 +192,9 @@ export function runMetrics(run: RunDetail): RunMetrics {
   const started = new Map<string, RunUpstream>()
   const finished = new Map<string, Record<string, unknown>>()
   let lastStarted: string | null = null
+  let attemptRows = 0
   for (const event of expandAttemptRows(run.events)) {
+    if (event.kind === 'target_attempt_started' || event.kind === 'target_attempt_finished') attemptRows++
     const payload = payloadRecord(event.payload)
     const id = payloadString(payload.attempt_id)
     if (!id) continue
@@ -185,7 +212,7 @@ export function runMetrics(run: RunDetail): RunMetrics {
         if (backend.isWorker) {
           started.set(id, { model, provider: backend.label === '—' ? null : backend.label, isWorker: true })
         } else {
-          started.set(id, { model, provider: payloadString(payload.provider_name)?.trim() || null })
+          started.set(id, { model, provider: diagnosticProviderName(payloadString(payload.provider_name) ?? null) })
         }
       }
       lastStarted = id
@@ -211,6 +238,15 @@ export function runMetrics(run: RunDetail): RunMetrics {
       : (run.delivery_completed_at ?? (run.status !== 'completed' ? run.finished_at : null))
   const durationMs = endAt == null ? null : endAt - run.started_at
   return {
+    singleAttemptId:
+      attemptRows === 2 &&
+      lastStarted &&
+      completed[0] === lastStarted &&
+      started.has(lastStarted) &&
+      (run.usage.coverage?.attempt_count ?? 1) === 1 &&
+      run.trace?.status !== 'partial'
+        ? lastStarted
+        : null,
     upstream: [...upstream.values()],
     durationMs,
     firstTokenMs,
@@ -224,6 +260,7 @@ export function runMetrics(run: RunDetail): RunMetrics {
 export function deriveTimeline(
   interaction: InteractionDetail | undefined,
   failure: ClientErrorDetail | undefined,
+  mode?: DiagnosticMode,
 ): ObservationTimeline {
   const orderedRuns = [...(interaction?.runs ?? [])].sort((a, b) => a.started_at - b.started_at)
   // Run 的父子关系表达续接与因果，不是包含：续接链按时间拍平展示，父 Run 仅以编号引用。
@@ -243,7 +280,7 @@ export function deriveTimeline(
       : m.observation_details()
 
   const timelines = new Map(orderedRuns.map((run) => [run.id, orderedEvents(run.events)]))
-  const streams = new Map(orderedRuns.map((run) => [run.id, streamItems(timelines.get(run.id) ?? [])]))
+  const streams = new Map(orderedRuns.map((run) => [run.id, streamItems(timelines.get(run.id) ?? [], mode)]))
   const metrics = new Map(orderedRuns.map((run) => [run.id, runMetrics(run)]))
   const failureItems = failure ? streamItems(orderedEvents(failure.events)) : []
 
@@ -252,7 +289,9 @@ export function deriveTimeline(
   function offsetLabel(at: number): string {
     if (baseTime == null) return formatTime(at)
     const delta = at - baseTime
-    return delta >= 0 ? `+${formatDuration(delta)}` : `−${formatDuration(-delta)}`
+    let display = formatDuration(Math.abs(delta))
+    if (mode) display = `${(Math.abs(delta) / 1000).toFixed(2)} s`
+    return `${delta >= 0 ? '+' : '−'}${display}`
   }
 
   function runEndAt(run: RunDetail): number {

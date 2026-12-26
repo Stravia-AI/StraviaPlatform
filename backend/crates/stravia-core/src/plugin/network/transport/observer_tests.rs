@@ -10,7 +10,7 @@ use rama_http_types::proto::h2::{PseudoHeader, PseudoHeaderOrder, hpack::Decoder
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::oneshot,
+    sync::mpsc,
     time::timeout,
 };
 
@@ -45,13 +45,13 @@ async fn http1_observer_matches_wire_before_response_io_error() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (observed_tx, observed_rx) = oneshot::channel();
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let headers = super::test_support::read_headers(&mut socket).await;
             // Do not close the connection until the observer has run. The client
             // then encounters an I/O error instead of receiving a response.
-            observed_rx.await.unwrap();
+            observed_rx.recv().await.unwrap();
             headers
         });
         let observed = Arc::new(Mutex::new(Vec::new()));
@@ -108,7 +108,7 @@ async fn http1_observer_matches_wire_before_response_io_error() {
     .expect("HTTP/1 observer capture timed out");
 }
 
-async fn read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
+pub(super) async fn read_frame(stream: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
     let mut header = [0; 9];
     stream.read_exact(&mut header).await.unwrap();
     let len =
@@ -128,7 +128,7 @@ async fn http2_observer_matches_configured_pseudo_header_order_on_wire() {
     timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (observed_tx, observed_rx) = oneshot::channel();
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut preface = [0; 24];
@@ -156,7 +156,7 @@ async fn http2_observer_matches_configured_pseudo_header_order_on_wire() {
                     break;
                 }
             }
-            observed_rx.await.unwrap();
+            observed_rx.recv().await.unwrap();
             let mut fields = Vec::new();
             Decoder::new(4096)
                 .decode(&mut Cursor::new(&mut headers), |header| {

@@ -1,11 +1,9 @@
-use anyhow::{Context, Result};
-use serde_json::json;
-use stravia_core::{
+use crate::{
     db::models::UpsertOAuthCredential,
     storage::traits::{BindingChanges, ProviderConnectionCheckWrite},
     thinking::generate_thinking_level_map,
 };
-use stravia_core::{
+use crate::{
     db::models::{
         AllowanceSuspensionState, CreateProviderRecord, CreateTarget, CreateWebProvider,
         ProviderAccountHoldEvidence, ProviderCredentialVersion, PutRoute, RoutePurpose,
@@ -17,8 +15,10 @@ use stravia_core::{
         pg18::Pg18DomainStore,
         traits::{ProviderCostPlan, WebProviderConflict},
     },
-    test_support::Pg18V2TestDb,
 };
+use anyhow::{Context, Result};
+use serde_json::json;
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_runtime_contract::db::DbError;
 use stravia_worker_contract::{ENGINE_ID_LLAMA_CPP, ModelCapabilityMetadata, ModelPurposeKind};
 
@@ -228,7 +228,7 @@ fn model(id: &str) -> NewProviderModelRecord {
     }
 }
 
-fn change_for(p: &stravia_core::db::models::Provider) -> ModelChangeRecord {
+fn change_for(p: &crate::db::models::Provider) -> ModelChangeRecord {
     ModelChangeRecord {
         id: String::new(),
         provider_id: p.id.clone(),
@@ -509,7 +509,7 @@ async fn route_targets_reorder_delete_and_embedding_space() -> Result<()> {
         .context("space drift accepted")?;
     assert!(
         mismatch
-            .downcast_ref::<stravia_core::storage::RouteSpaceMismatch>()
+            .downcast_ref::<crate::storage::RouteSpaceMismatch>()
             .is_some()
     );
     routes.put(edit(RoutePurpose::Embedding, false)).await?;
@@ -590,13 +590,13 @@ async fn web_provider_name_singleton_and_concurrent_patch() -> Result<()> {
     assert_eq!(current.config_json.context("config")?.0, json!({"limit":3}));
     web.record_test_result(
         id,
-        stravia_core::storage::traits::ProviderTestResult {
+        crate::storage::traits::ProviderTestResult {
             success: true,
             tested_at: chrono::Utc::now().to_rfc3339(),
         },
     )
     .await?;
-    let settings = stravia_core::db::models::WebAccessSettings {
+    let settings = crate::db::models::WebAccessSettings {
         search_provider_ids: vec![id.clone()],
         fetch_provider_ids: vec![id.clone()],
         ..Default::default()
@@ -1251,7 +1251,7 @@ async fn binding_publication_rollback_append_and_restore_are_atomic() -> Result<
         ..Default::default()
     };
     let original = || route("batch", vec![CreateTarget::provider(&p.id, "model")]);
-    let cancelled = stravia_core::storage::pg18::cancelled_binding_publication()?;
+    let cancelled = crate::storage::pg18::cancelled_binding_publication()?;
     let error = routes
         .put_batch(vec![original()], batch(Some(cancelled)))
         .await

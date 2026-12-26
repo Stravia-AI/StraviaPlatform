@@ -8644,7 +8644,7 @@ mod tests {
                 .iter()
                 .map(|root| root.id.as_str())
                 .collect::<Vec<_>>(),
-            ["closed", "gap"],
+            ["gap", "closed"],
             "interrupted roots stay on their last real activity page"
         );
         pool.close().await;

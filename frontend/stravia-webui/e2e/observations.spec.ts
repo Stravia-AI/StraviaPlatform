@@ -350,6 +350,7 @@ async function installObservationFixture(
   emptyRunningOutput = false,
   transformDetail?: (detail: InteractionDetail) => void,
   clockStart = startedAt,
+  initialRoots?: ForestRoot[],
 ): Promise<ObservationFixture> {
   await page.clock.setFixedTime(clockStart + 300_000)
   let releaseRemainingRoots!: () => void
@@ -383,7 +384,7 @@ async function installObservationFixture(
   )
   const delta = interaction('interaction-delta', 'root-b', null, 'Delta', routeIds.delta, 'completed', 180_000)
   const ember = interaction('interaction-ember', 'root-c', null, 'Ember', routeIds.ember, 'completed', 240_000)
-  const roots: ForestRoot[] = [
+  const roots: ForestRoot[] = initialRoots ?? [
     { id: 'root-a', last_active_at: cinder.last_active_at, interactions: [atlas, boreal, cinder, ...contextSiblings] },
     { id: 'root-b', last_active_at: delta.last_active_at, interactions: [delta] },
     { id: 'root-c', last_active_at: ember.last_active_at, interactions: [ember] },
@@ -1027,7 +1028,7 @@ test.describe('Interaction Observation canvas', () => {
     expect(filter.y).toBeLessThan(heading.y + heading.height)
     expect(await tabs.evaluateAll((items) => new Set(items.map((tab) => tab.getBoundingClientRect().top)).size)).toBe(1)
     const card = (await cinder.boundingBox())!
-    const progress = (await main.getByText('1 条运行中').boundingBox())!
+    const progress = (await main.getByText('2 条活跃链路').boundingBox())!
     const zoom = (await main.locator('.canvas-controls').boundingBox())!
     expect(progress.y + progress.height).toBeLessThanOrEqual(card.y)
     expect(card.y + card.height).toBeLessThanOrEqual(zoom.y)
@@ -1170,7 +1171,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(node(page, 'Cinder', 'running')).toBeVisible()
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     await expect.poll(async () => (await viewportTransform(page)).zoom).toBeLessThan(0.5)
-    await page.getByRole('button', { name: 'Return to running interaction', exact: true }).click()
+    await page.getByRole('button', { name: 'Back to latest', exact: true }).click()
     await expect.poll(async () => (await viewportTransform(page)).zoom).toBeGreaterThanOrEqual(0.9)
     await expect(node(page, 'Cinder', 'running')).toBeInViewport()
   })
@@ -1194,7 +1195,7 @@ test.describe('Interaction Observation canvas', () => {
     await page.goto('/logs')
     await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
     await page.getByRole('option', { name: '24 hours', exact: true }).click()
-    await expect(page.getByText('1 running', { exact: true })).toBeVisible()
+    await expect(page.getByText('2 active', { exact: true })).toBeVisible()
     await expect(node(page, 'Cinder', 'running')).toBeInViewport()
     await page.getByRole('button', { name: 'Load and show all chains', exact: true }).click()
     await expect.poll(async () => (await viewportTransform(page)).zoom).toBeLessThan(0.5)
@@ -1261,7 +1262,7 @@ test.describe('Interaction Observation canvas', () => {
       payload: {},
     })
     await expect.poll(() => fixture.summaryRequests.length > 0).toBe(true)
-    await page.getByRole('button', { name: 'Return to running interaction', exact: true }).click()
+    await page.getByRole('button', { name: 'Back to latest', exact: true }).click()
     await expect(node(page, 'Large 599', 'running')).toBeVisible()
     await expect(node(page, 'Large 299', 'running')).toHaveCount(0)
     expect(
@@ -1613,7 +1614,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow(runCount)).toContainText('live-upstream-model · Live Service')
     await expect(runRow(runCount)).toContainText('First token 800 ms')
     // Attempt completion does not end client delivery: the running Run must not borrow the attempt's speed.
-    await expect(runRow(runCount).getByTitle('Token speed', { exact: true })).toHaveText('—')
+    await expect(runRow(runCount)).not.toContainText('Token speed')
     await expect(runRow(runCount)).toBeInViewport()
     await expect.poll(() => distanceFromBottom(diagnostics)).toBeLessThanOrEqual(2)
 
@@ -3130,6 +3131,94 @@ test.describe('Interaction Observation canvas', () => {
     await expect(users.last()).toContainText('所有平台id 统一更换，包括 artifact id，所有 agent 可见id 以及外壳一起改')
   })
 
+  test('switches cache diagnostics and timeline together without losing the expanded run', async ({ page }) => {
+    await installObservationFixture(page, false, true, false, (detail) => {
+      const run = detail.runs[0]
+      run.usage = { ...run.usage, input_tokens: 20, cache_read_tokens: 80, cache_write_tokens: 10 }
+      run.prefix_diagnostics = [
+        {
+          checkpoint: 'prefix_diagnostics',
+          controls_hash_prefix: 'fedcba9876543210',
+          total_items: 28,
+          total_units: 40,
+          matched_prefix_units: null,
+          divergence_item_index: null,
+          affinity_source: 'continuation',
+          trajectory_epoch: 0,
+          provider_switched: false,
+          protected_reasoning_stripped_count: 0,
+          configuration_updates_removed_count: 0,
+          mid_conv_system_downgraded_count: null,
+          inline_boundary_preserved: false,
+          continuation_trimmed_items: 25,
+        },
+      ]
+      const rows: Array<[string, Record<string, unknown>]> = [
+        ['run_admitted', {}],
+        ['model_turn_started', {}],
+        [
+          'target_attempt_started',
+          { attempt_id: 'a', provider_name: 'Antigravity Antigravity OAuth', upstream_model: 'cinder-pro' },
+        ],
+        [
+          'target_attempt_finished',
+          {
+            attempt_id: 'a',
+            status: 'completed',
+            first_token_ms: 600,
+            duration_ms: 4210,
+            usage: { output_tokens: 86 },
+          },
+        ],
+        ['model_turn_finished', { status: 'completed' }],
+        ['run_state_changed', { status: 'waiting_client' }],
+      ]
+      run.events = rows.map(([kind, payload], index) => ({
+        ...run.events[0],
+        sequence: index + 1,
+        occurred_at: run.started_at + index * 1100,
+        kind,
+        payload,
+      }))
+    })
+    await page.goto('/logs?interaction=interaction-cinder')
+    const inspector = page.getByRole('complementary', { name: 'Observation details' })
+    await inspector.getByRole('tab', { name: 'Diagnostics', exact: true }).click()
+    const head = inspector.locator('button[data-run="run-interaction-cinder"]')
+    await expect(head).toContainText('Cache read 80')
+    await head.click()
+    const panel = inspector.locator('[data-prefix-diagnostics]')
+    await expect(panel).toContainText('80%')
+    await expect(panel).toContainText('Resumed · 28 items (25 not resent)')
+    await expect(head).not.toContainText('Cache read')
+    await expect(head).not.toContainText('Cache write')
+    await expect(head).not.toContainText('Cinder')
+    await expect(head).not.toContainText('—')
+    await expect(head).toContainText('Antigravity OAuth')
+    await expect(head).toContainText('600 ms')
+    await expect(inspector.locator('ol.branch').first()).not.toContainText('Antigravity OAuth')
+    await expect(inspector.locator('ol.branch').first()).not.toContainText('600 ms')
+    await expect(inspector.getByText(routeIds.cinder, { exact: true })).toBeHidden()
+    await expect(panel).not.toContainText('No baseline')
+    await expect(inspector).not.toContainText('Antigravity Antigravity')
+    await expect(inspector).toContainText('Waiting for the next client request')
+    const transitions = inspector.locator('button[data-group="transition"]')
+    await expect(transitions).toHaveCount(2)
+    await transitions.first().click()
+    await expect(inspector.locator('.stream-row[data-sequence="1"]')).toBeVisible()
+    await inspector.getByRole('radio', { name: 'Professional' }).click()
+    await expect(panel).toContainText('fedcba9876543210')
+    await expect(head).not.toContainText('Cache read')
+    await expect(head).not.toContainText('—')
+    await expect(inspector.getByText(routeIds.cinder, { exact: true })).toHaveCSS('text-overflow', 'ellipsis')
+    await expect(inspector.getByText(routeIds.cinder, { exact: true })).toHaveCSS('display', 'block')
+    await expect(panel).toContainText('Not measured')
+    await expect(transitions).toHaveCount(0)
+    await expect(inspector.locator('.stream-row[data-sequence]')).toHaveCount(6)
+    await inspector.locator('.stream-row[data-sequence="3"]').click()
+    await expect(inspector.locator('pre:visible')).toContainText('Antigravity Antigravity OAuth')
+  })
+
   test('opens readable conversation bubbles while retaining raw events in diagnostics', async ({ page }) => {
     await installObservationFixture(page, false, true)
     await page.goto('/logs')
@@ -3159,12 +3248,14 @@ test.describe('Interaction Observation canvas', () => {
     await expect(runRow).toContainText('Input 600')
     await expect(runRow).toContainText('Output 86')
     await expect(runRow).toContainText('Cache read 320')
-    // 未报告的用量保持中性，不显示成 0。
-    await expect(runRow.getByTitle('Not reported', { exact: true })).toHaveText('Cache write —')
+    // 未报告的用量不冒充零值，摘要不为它预留空位。
+    await expect(runRow).not.toContainText('Cache write')
     await expect(runRow).toHaveAttribute('aria-expanded', 'false')
     await expect(inspector.getByText('run-interaction-atlas', { exact: true })).toBeHidden()
     await runRow.click()
     await expect(runRow).toHaveAttribute('aria-expanded', 'true')
+    await expect(inspector.getByText('run-interaction-atlas', { exact: true })).toBeHidden()
+    await inspector.getByRole('radio', { name: 'Professional' }).click()
     await expect(inspector.getByText('run-interaction-atlas', { exact: true })).toBeVisible()
     await expect(diagnostics.getByText(/Reasoning/)).toHaveCount(0)
     await inspector.getByRole('tab', { name: 'Conversation', exact: true }).click()
@@ -3241,9 +3332,13 @@ test.describe('Interaction Observation canvas', () => {
     await expect(diagnostics.getByText(routeIds.cinder, { exact: true })).toBeHidden()
     await runRow.click()
     await expect(runRow).toHaveAttribute('aria-expanded', 'true')
+    await expect(diagnostics.getByText('run-interaction-cinder', { exact: true })).toBeHidden()
+    await inspector.getByRole('radio', { name: 'Professional' }).click()
     await expect(diagnostics.getByText('run-interaction-cinder', { exact: true })).toBeVisible()
     await expect(diagnostics.getByText(routeIds.cinder, { exact: true })).toBeVisible()
-    // 两条 fixture 原始事件加 run_admitted 与未识别事件构成主干；两条关联诊断收进过程事件组。
+    await inspector.getByRole('radio', { name: 'Simple' }).click()
+    // 展开内部过渡步骤后，所有原始事件仍可单独查看。
+    for (const group of await diagnostics.locator('button[data-group="transition"]').all()) await group.click()
     await expect(rows).toHaveCount(4)
     const processGroup = diagnostics.locator('button[data-group="process"]')
     await expect(processGroup).toHaveAccessibleName(/^2 process events/)
@@ -3441,6 +3536,7 @@ test.describe('Interaction Observation canvas', () => {
     const processGroup = diagnostics.locator('button[data-group="process"]')
     await expect(processGroup).toHaveAccessibleName(/^4 process events/)
     await processGroup.click()
+    for (const group of await diagnostics.locator('button[data-group="transition"]').all()) await group.click()
     const observed: Array<{ kind: string; payload: unknown }> = []
     for (const row of await diagnostics.locator('.stream-row[data-sequence]:visible').all()) {
       await row.click()
@@ -3589,7 +3685,7 @@ test.describe('Interaction Observation canvas', () => {
     const diagnostics = inspector.getByRole('tabpanel', { name: 'Diagnostics', exact: true })
     // This Run is still delivering, so its speed is unknown independently of finished attempts.
     const runRow = diagnostics.locator('button[data-run="run-interaction-cinder"]')
-    await expect(runRow.getByTitle('Token speed', { exact: true })).toHaveText('—')
+    await expect(runRow).not.toContainText('Token speed')
     await runRow.click()
     // Attempt-local output / full duration: 1110 / 18.75 = 59.2; first-token wait is not subtracted.
     const attempt = diagnostics.getByRole('button', { name: /59\.2 tok\/s/ })
@@ -4941,8 +5037,12 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page.getByRole('complementary', { name: 'Observation details' })).toBeHidden()
 
     await page.clock.pauseAt(startedAt + 300_000)
+    const loading = page.getByText('Loading more…', { exact: true })
+    await expect(loading).toBeVisible()
     fixture.releaseRemainingRoots()
-    const nextPreview = node(page, 'Context Three', 'completed').getByRole('button', { name: 'Model output' })
+    await expect(loading).toBeHidden()
+    // Appending another shelf must keep the original preview anchored under the pointer.
+    const nextPreview = output
     await expect
       .poll(async () => {
         await page.clock.runFor(16)
@@ -4956,7 +5056,7 @@ test.describe('Interaction Observation canvas', () => {
     // 不移出再移入：同一预览内主动移动也应恢复悬停。
     await page.mouse.move(box.x + box.width / 2 + 184, box.y + box.height / 2)
     await page.clock.runFor(500)
-    await expect(page.getByRole('tooltip')).toContainText('Context Three client-visible answer')
+    await expect(page.getByRole('tooltip')).toContainText('Cinder client-visible answer')
   })
 
   test('a credential discovery link opens its exact observation outside the loaded root batch', async ({ page }) => {
@@ -5313,7 +5413,7 @@ test.describe('Interaction Observation canvas', () => {
     const fixture = await installObservationFixture(page, true)
     await page.goto('/logs')
 
-    await expect(page.getByText('1 running', { exact: true })).toBeVisible()
+    await expect(page.getByText('2 active', { exact: true })).toBeVisible()
     await expect(node(page, 'Delta', 'completed')).toHaveCount(0)
     const initialPane = (await page.locator('.svelte-flow__pane').boundingBox())!
     await page.mouse.move(initialPane.x + initialPane.width / 2, initialPane.y + initialPane.height * 0.9)
@@ -5342,8 +5442,8 @@ test.describe('Interaction Observation canvas', () => {
       expect(atlasBox!.y).toBeLessThan(borealBox!.y)
       expect(Math.abs(borealBox!.y - cinderBox!.y)).toBeLessThan(8)
       expect(Math.abs(borealBox!.x - cinderBox!.x)).toBeGreaterThan(35)
-      // Newest roots occupy left columns; Delta started after Atlas's tree.
-      expect(deltaBox!.right).toBeLessThan(Math.min(borealBox!.x, cinderBox!.x))
+      // The wide tree occupies the first row; Delta starts after both branches.
+      expect(deltaBox!.y).toBeGreaterThan(Math.max(borealBox!.bottom, cinderBox!.bottom))
     }).toPass({ timeout: 5_000 })
 
     await node(page, 'Atlas', 'completed').getByRole('heading', { name: 'Atlas', exact: true }).click()
@@ -5396,7 +5496,20 @@ test.describe('Interaction Observation canvas', () => {
     await expect.poll(async () => (await viewportTransform(page)).x).not.toBe(afterZoom.x)
   })
 
-  test('auto follow centers the card whose preview updated instead of the latest running card', async ({ page }) => {
+  function emitNova(fixture: Awaited<ReturnType<typeof installObservationFixture>>) {
+    fixture.addInteraction(interaction('new-root', 'root-new', null, 'Nova', routeIds.cinder, 'running', 299_050))
+    fixture.emit({
+      sequence: 12,
+      occurred_at: startedAt + 299_050,
+      interaction_id: 'new-root',
+      run_id: 'run-new-root',
+      rejection_id: null,
+      kind: 'run_started',
+      payload: {},
+    })
+  }
+
+  test('auto follow ignores preview updates and centers a newly visible root', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 })
     await page.emulateMedia({ reducedMotion: 'reduce' })
     const fixture = await installObservationFixture(page)
@@ -5429,8 +5542,83 @@ test.describe('Interaction Observation canvas', () => {
         complete: true,
       },
     })
-    await expect.poll(() => offsetFromCenter('Boreal, Waiting for client'), { timeout: 5_000 }).toBeLessThan(6)
     await expect(node(page, 'Boreal', 'waiting_client').locator('article')).toContainText('Boreal follow-up')
+    expect(await offsetFromCenter('Cinder, Running')).toBeLessThan(6)
+    emitNova(fixture)
+    await expect.poll(() => offsetFromCenter('Nova, Running')).toBeLessThan(6)
+    await page.getByRole('button', { name: '3 active' }).click()
+    await page
+      .locator('.active-list')
+      .getByRole('button', { name: /Boreal/ })
+      .click()
+    await expect.poll(() => offsetFromCenter('Boreal, Waiting for client')).toBeLessThan(6)
+  })
+
+  test('mobile fits four columns and active Code Maple targets its third turn even offscreen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const maple = 'MapleRidgeClearRiverStonePathOpen'
+    const roots = ['PineLane', maple, 'OakLane', 'ElmLane', 'BirchLane', 'AshLane'].map((id, index) => {
+      const interactions = Array.from({ length: [2, 3, 2, 1, 1, 1][index] }, (_, turn) =>
+        interaction(
+          `${index}-${turn}`,
+          id,
+          turn ? `${index}-${turn - 1}` : null,
+          'Code',
+          routeIds.cinder,
+          index === 1 && turn === 2 ? 'waiting_client' : index === 3 ? 'running' : 'completed',
+          index * 30000 + turn * 1000,
+        ),
+      )
+      return { id, interactions, last_active_at: interactions.at(-1)!.last_active_at }
+    })
+    const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, roots)
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const pane = page.locator('.svelte-flow__pane')
+    const cards = page.locator('.svelte-flow__node')
+    await expect(cards).toHaveCount(10)
+    const bounds = (await pane.boundingBox())!
+    const boxes = await cards.evaluateAll((elements) => elements.map((e) => e.getBoundingClientRect().toJSON()))
+    const left = Math.min(...boxes.map((b) => b.left)) - bounds.x
+    const right = bounds.x + bounds.width - Math.max(...boxes.map((b) => b.right))
+    expect(Math.min(left, right)).toBeGreaterThan(4)
+    expect(Math.abs(left - right)).toBeLessThan(2)
+    const target = page.locator('.svelte-flow__node[data-id="1-2"]')
+    await expect(target.getByText('Maple', { exact: true })).toHaveAttribute('title', new RegExp(`${maple}.*1-2`, 's'))
+    await page.getByRole('combobox', { name: 'Locate interaction' }).click()
+    await expect(page.getByRole('option', { name: /Code.*Maple.*Waiting for client/ })).toHaveCount(1)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Back to latest', exact: true }).click()
+    await expect(target).toHaveCount(0)
+    await page.getByRole('button', { name: '2 active' }).click()
+    await page.getByRole('button', { name: /Code.*Maple.*Waiting for client/ }).click()
+    await expect(page.locator('.active-list')).toHaveCount(0)
+    await expect(target.locator('article')).toHaveClass(/node-selected/)
+    const box = (await target.boundingBox())!
+    expect(Math.abs(box.x + box.width / 2 - bounds.x - bounds.width / 2)).toBeLessThan(1)
+    expect(Math.abs(box.y + box.height / 2 - bounds.y - bounds.height / 2)).toBeLessThan(1)
+    const before = await viewportTransform(page)
+    emitNova(fixture)
+    await expect(page.getByRole('button', { name: 'New chains · Resume follow' })).toBeVisible()
+    expect(await viewportTransform(page)).toEqual(before)
+    expect(fixture.detailRequests).toHaveLength(0)
+  })
+
+  test('hovering a preview protects the camera when a new root arrives', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const fixture = await installObservationFixture(page)
+    await page.goto('/logs')
+    const output = node(page, 'Cinder', 'running').getByRole('button', { name: 'Model output', exact: true })
+    await output.hover()
+    await expect(page.getByRole('tooltip')).toBeVisible()
+    const before = await viewportTransform(page)
+    emitNova(fixture)
+    await expect(page.getByRole('button', { name: '3 active' })).toBeVisible()
+    await page.clock.pauseAt(startedAt + 300_000)
+    await page.clock.runFor(300)
+    await expect(page.getByRole('tooltip')).toBeVisible()
+    expect(await viewportTransform(page)).toEqual(before)
   })
 
   test('preserves causal roots through filters while live activity pauses and resumes follow', async ({ page }) => {
@@ -5456,11 +5644,14 @@ test.describe('Interaction Observation canvas', () => {
         complete: true,
       },
     })
-    const follow = page.getByRole('button', { name: 'New activity · Follow' })
+    const follow = page.getByRole('button', { name: 'New chains · Resume follow' })
+    await expect(node(page, 'Cinder', 'running').locator('article')).toContainText('new visible activity')
+    await expect(follow).toHaveCount(0)
+    emitNova(fixture)
     await expect(follow).toBeVisible({ timeout: 5_000 })
     await follow.click()
     await expect(follow).toHaveCount(0)
-    await expect(page.getByText('1 running', { exact: true })).toBeVisible()
+    await expect(page.getByText('3 active', { exact: true })).toBeVisible()
 
     await page.getByRole('button', { name: 'Filters' }).click()
     await page.getByLabel('Status', { exact: true }).click()
@@ -5474,7 +5665,7 @@ test.describe('Interaction Observation canvas', () => {
     await expect(node(page, 'Cinder', 'running').locator('article')).toHaveCSS('opacity', '0.42')
     fixture.emit(
       {
-        sequence: 12,
+        sequence: 13,
         occurred_at: startedAt + 299_100,
         interaction_id: 'interaction-cinder',
         run_id: 'run-interaction-cinder',
@@ -5488,7 +5679,7 @@ test.describe('Interaction Observation canvas', () => {
       'Completed through a filtered summary',
     )
     await expect(node(page, 'Cinder', 'completed').locator('article')).toHaveCSS('opacity', '1')
-    await expect(page.getByText('0 running', { exact: true })).toBeVisible()
+    await expect(page.getByText('1 active', { exact: true })).toBeVisible()
     await expect(node(page, 'Boreal', 'waiting_client')).toBeVisible()
     expect(fixture.summaryRequests.at(-1)?.searchParams.get('status')).toBe('completed')
     expect(fixture.detailRequests).toHaveLength(1)
@@ -5630,8 +5821,13 @@ test.describe('Interaction Observation canvas', () => {
     await page.getByRole('combobox', { name: 'Time range', exact: true }).click()
     await page.getByRole('option', { name: '5 minutes', exact: true }).click()
     await expect(node(page, 'Atlas', 'completed')).toBeVisible()
+    await expect(page.locator('.range-label')).toHaveCSS('font-variant-numeric', 'tabular-nums')
+    await expect(page.locator('.canvas-progress')).toHaveCSS('font-variant-numeric', 'tabular-nums')
+    await expect(page.locator('.usage-grid').first()).toHaveCSS('font-variant-numeric', 'tabular-nums')
+    const loaded = fixture.forestRequests.length
     await page.clock.setSystemTime(startedAt + 900_000)
     await expect(node(page, 'Atlas', 'completed')).toHaveCount(0)
+    expect(fixture.forestRequests).toHaveLength(loaded)
     await expect
       .poll(() => {
         const params = fixture.forestRequests.at(-1)?.searchParams

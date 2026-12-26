@@ -17,6 +17,18 @@ export function hasHistoricalFailure(interaction: Pick<InteractionSummary, 'stat
   return interaction.failed_request && interactionDisplayStatus(interaction) !== 'failed'
 }
 
+export function isActiveInteraction(item: InteractionSummary): boolean {
+  return !!LIVE_STATUSES[item.status]
+}
+
+export function navigationOrder(a: InteractionSummary, b: InteractionSummary): number {
+  return (
+    Number(isActiveInteraction(b)) - Number(isActiveInteraction(a)) ||
+    b.started_at - a.started_at ||
+    a.id.localeCompare(b.id)
+  )
+}
+
 export function hiddenFailureNode(interaction: InteractionSummary): boolean {
   return interaction.failed_request && !interaction.client_output_delivered && !LIVE_STATUSES[interaction.status]
 }

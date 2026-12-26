@@ -69,8 +69,29 @@ pub struct PooledConnection {
     pub sender: Option<Sender>,
     pub forward_proxy: bool,
     pub proxy_authorization: Option<String>,
-    pub peer_settings: Option<H2PeerSettingsHandle>,
+    pub peer_settings: Option<Arc<H2PeerSettingsHandle>>,
+    pub reused_idle: bool,
     guard: Option<EntryGuard>,
+}
+
+impl PooledConnection {
+    pub fn discard(&mut self) {
+        // HTTP/1 不回池；HTTP/2 只移除同一连接，不能误删并发新建的句柄。
+        self.sender = None;
+        if let (Some(peer), Some(guard)) = (&self.peer_settings, &self.guard)
+            && let Some(pool) = guard.pool.upgrade()
+        {
+            let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.get_mut(&guard.key)
+                && entry
+                    .h2
+                    .as_ref()
+                    .is_some_and(|h2| Arc::ptr_eq(&h2.peer_settings, peer))
+            {
+                entry.h2 = None;
+            }
+        }
+    }
 }
 
 impl Drop for PooledConnection {
@@ -162,7 +183,7 @@ struct IdleH1 {
 
 struct IdleH2 {
     sender: h2::H2Sender,
-    peer_settings: H2PeerSettingsHandle,
+    peer_settings: Arc<H2PeerSettingsHandle>,
     since: Instant,
 }
 
@@ -270,7 +291,11 @@ fn other(error: impl std::fmt::Display) -> io::Error {
 }
 
 impl Pool {
-    pub async fn acquire(&self, options: ConnectOptions) -> io::Result<PooledConnection> {
+    pub async fn acquire(
+        &self,
+        options: &ConnectOptions,
+        fresh: bool,
+    ) -> io::Result<PooledConnection> {
         if !matches!(options.scheme.as_str(), "http" | "https") || options.port == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -309,10 +334,11 @@ impl Pool {
             entry
                 .h1
                 .retain(|idle| idle.since.elapsed() < IDLE_TIMEOUT && !idle.sender.is_closed());
-            if let Some(h2) = entry.h2.as_mut() {
+            if !fresh && let Some(h2) = entry.h2.as_mut() {
                 if h2.since.elapsed() < IDLE_TIMEOUT && !h2.sender.is_closed() {
                     h2.since = Instant::now();
                     return Ok(PooledConnection {
+                        reused_idle: entry.active == 1,
                         sender: Some(Sender::Http2(h2.sender.clone())),
                         peer_settings: Some(h2.peer_settings.clone()),
                         forward_proxy: false,
@@ -322,8 +348,9 @@ impl Pool {
                 }
                 entry.h2 = None;
             }
-            if let Some(idle) = entry.h1.pop() {
+            if !fresh && let Some(idle) = entry.h1.pop() {
                 return Ok(PooledConnection {
+                    reused_idle: true,
                     sender: Some(Sender::Http1(idle.sender)),
                     peer_settings: None,
                     forward_proxy: idle.forward_proxy,
@@ -405,8 +432,10 @@ impl Pool {
         };
         let io = ServiceInput::new(stream);
         let (sender, peer_settings) = if use_h2 {
-            let (sender, peer_settings) =
-                h2::connect(io, options.h2_settings).await.map_err(other)?;
+            let (sender, peer_settings) = h2::connect(io, options.h2_settings.clone())
+                .await
+                .map_err(other)?;
+            let peer_settings = Arc::new(peer_settings);
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = state.entries.get_mut(&key) {
                 entry.h2 = Some(IdleH2 {
@@ -429,6 +458,7 @@ impl Pool {
             (Sender::Http1(sender), None)
         };
         Ok(PooledConnection {
+            reused_idle: false,
             sender: Some(sender),
             forward_proxy,
             proxy_authorization: authorization,

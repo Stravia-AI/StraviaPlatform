@@ -1,0 +1,50 @@
+hakari-package = "stravia-workspace-hack"
+resolver = "2"
+dep-format-version = "4"
+platforms = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+
+[traversal-excludes]
+workspace-members = [
+    # Wasm 插件、SDK fixtures 及共用的传递依赖不能反向引入宿主依赖。
+    "stravia-vendor-antigravity",
+    "stravia-vendor-base",
+    "stravia-vendor-claudecode",
+    "stravia-vendor-codex",
+    "stravia-vendor-command-code",
+    "stravia-vendor-devin",
+    "stravia-vendor-grok",
+    "stravia-vendor-kiro",
+    "stravia-vendor-opencode-free",
+    "stravia-vendor-capability-contract-fixture",
+    "stravia-vendor-lifecycle-contract-fixture",
+    "stravia-vendor-management-contract-fixture",
+    "stravia-vendor-manual-contract-fixture",
+    "stravia-vendor-net-1-0-compat-fixture",
+    "stravia-vendor-state-contract-fixture",
+    "stravia-vendor-common",
+    "stravia-vendor-sdk",
+    "stravia-vendor-platform",
+    "stravia-vendor-runtime",
+    "stravia-protocol-codec",
+    "stravia-protocol-contract",
+    "stravia-runtime-contract",
+    # 不让桌面专用依赖参与宿主集合的计算。
+    "stravia-desktop",
+]
+third-party = [
+    # SQLite 反序列化只用于测试，CLI 也不应依赖数据库。
+    { name = "sqlx" },
+    { name = "sqlx-core" },
+    { name = "sqlx-postgres" },
+    { name = "sqlx-sqlite" },
+    # 不改变 CLI 的 JSON 数值解析语义（arbitrary_precision）。
+    { name = "serde_json" },
+    # 直接路径依赖会让 cargo fmt --all 遍历外部补丁源码。
+    { name = "rustls", path = "target/patch/rustls-0.23.48" },
+]

@@ -26,6 +26,21 @@ use crate::pool::DbPool;
 pub const CE_BASELINE_V2_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0001_baseline.sql");
 
+pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
+    SchemaMigration {
+        version: 1,
+        description: "0001_baseline",
+        sql: CE_BASELINE_V2_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 2,
+        description: "0002_allowance_v2",
+        sql: include_str!("../../../migrations/postgres-v2/0002_allowance_v2.sql"),
+        sha256: "",
+    },
+];
+
 /// 社区版迁移账本表名。
 pub const CE_MIGRATION_LEDGER_TABLE: &str = "_stravia_migrations";
 
@@ -53,25 +68,36 @@ pub fn ce_baseline_sha256() -> String {
     sha256_hex(CE_BASELINE_V2_SQL)
 }
 
-/// 幂等引导社区版 `0001_baseline.sql`（若已应用则核验 SHA-256 一致性）。
+/// 只读核对完整 CE 迁移账本。调用方先检查账本存在性，避免在空库上触发迁移。
+pub async fn check_ce_migrations_applied(conn: &mut PgConnection) -> Result<bool, DbError> {
+    static EXPECTED: std::sync::LazyLock<Vec<(i64, String)>> = std::sync::LazyLock::new(|| {
+        CE_MIGRATIONS
+            .iter()
+            .map(|m| (m.version, sha256_hex(m.sql)))
+            .collect()
+    });
+    let applied: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, checksum FROM _stravia_migrations ORDER BY version")
+            .fetch_all(conn)
+            .await
+            .map_err(map_sqlx_error)?;
+    Ok(applied == *EXPECTED)
+}
+
+/// 依次应用社区版基线及增量迁移，报告仍只描述基线。
 pub async fn apply_ce_baseline(pool: &DbPool) -> Result<BaselineApplyReport, DbError> {
     let checksum = ce_baseline_sha256();
     let applied = apply_migrations_under_lock(
         pool,
         CE_MIGRATION_LEDGER_TABLE,
         CE_MIGRATION_ADVISORY_LOCK_KEY,
-        &[SchemaMigration {
-            version: 1,
-            description: "0001_baseline",
-            sql: CE_BASELINE_V2_SQL,
-            sha256: "",
-        }],
+        CE_MIGRATIONS,
         Some(&checksum),
     )
     .await?;
 
     Ok(BaselineApplyReport {
-        applied_now: !applied.is_empty(),
+        applied_now: applied.contains(&1),
         version: 1,
         sha256: checksum,
     })
@@ -288,6 +314,13 @@ pub(crate) fn validate_sql_identifier(kind: &str, ident: &str) -> Result<(), DbE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_ce_migrations_are_ordered() {
+        validate_migration_versions(CE_MIGRATIONS).expect("ordered CE migrations");
+        assert_eq!(CE_MIGRATIONS[0].version, 1);
+        assert_eq!(CE_MIGRATIONS[1].version, 2);
+    }
 
     #[test]
     fn baseline_sql_is_embedded_and_non_empty() {

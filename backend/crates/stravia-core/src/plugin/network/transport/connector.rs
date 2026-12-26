@@ -54,15 +54,51 @@ impl Resolver for SystemResolver {
     }
 }
 
+// 只限制单个阶段；调用方的取消和总预算仍可随时中断整个 future。
+async fn run_stage<T>(
+    category: ErrorCategory,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), operation)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{category:?} timed out"),
+            ))
+        })
+        .map_err(|error| stage(category, error))
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_dns_has_its_own_timeout_and_stage() {
+    struct Stalled;
+    impl Resolver for Stalled {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(16),
+        dial(&Stalled, "example.test", 443),
+    )
+    .await
+    .expect("DNS should time out before the outer budget")
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(error_category(&error), Some(ErrorCategory::Dns));
+}
+
 async fn resolve(resolver: &dyn Resolver, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     // Literal IPs need no DNS, but names always go through the supplied resolver.
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let addresses = resolver
-        .resolve(host, port)
-        .await
-        .map_err(|e| stage(ErrorCategory::Dns, e))?;
+    let addresses = run_stage(ErrorCategory::Dns, resolver.resolve(host, port)).await?;
     if addresses.is_empty() {
         return Err(stage(
             ErrorCategory::Dns,
@@ -73,9 +109,12 @@ async fn resolve(resolver: &dyn Resolver, host: &str, port: u16) -> io::Result<V
 }
 
 async fn dial(resolver: &dyn Resolver, host: &str, port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect(resolve(resolver, host, port).await?.as_slice())
-        .await
-        .map_err(|e| stage(ErrorCategory::Connect, e))
+    let addresses = resolve(resolver, host, port).await?;
+    run_stage(
+        ErrorCategory::Connect,
+        TcpStream::connect(addresses.as_slice()),
+    )
+    .await
 }
 
 /// Routes compare and hash by their complete configuration, including credentials.
@@ -156,14 +195,6 @@ pub fn error_category(error: &io::Error) -> Option<ErrorCategory> {
         .get_ref()?
         .downcast_ref::<StageError>()
         .map(|e| e.category)
-}
-
-fn proxy_error(error: io::Error) -> io::Error {
-    if error_category(&error).is_some() {
-        error
-    } else {
-        stage(ErrorCategory::Proxy, error)
-    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -263,10 +294,11 @@ async fn connect_proxy(
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             let server_name = server_name(&proxy.host)?;
             Ok(Box::new(
-                TlsConnector::from(Arc::new(config))
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|e| stage(ErrorCategory::Tls, e))?,
+                run_stage(
+                    ErrorCategory::Tls,
+                    TlsConnector::from(Arc::new(config)).connect(server_name, tcp),
+                )
+                .await?,
             ))
         }
         _ => Ok(Box::new(tcp)),
@@ -299,21 +331,28 @@ pub async fn connect(
             let mut stream = connect_proxy(proxy, proxy_tls, resolver).await?;
             match proxy.kind {
                 ProxyKind::Http | ProxyKind::Https => {
-                    http_connect(&mut stream, &target, port, proxy.credentials.as_ref())
-                        .await
-                        .map_err(proxy_error)?;
+                    run_stage(
+                        ErrorCategory::Proxy,
+                        http_connect(&mut stream, &target, port, proxy.credentials.as_ref()),
+                    )
+                    .await?;
                 }
                 ProxyKind::Socks5 | ProxyKind::Socks5h => {
-                    socks_connect(
-                        &mut stream,
-                        &target,
-                        port,
-                        proxy.credentials.as_ref(),
-                        matches!(proxy.kind, ProxyKind::Socks5h),
-                        resolver,
+                    // SOCKS5 本地解析单独计时；SOCKS5h 永不向本地 DNS 提交目标名。
+                    let target = match (&proxy.kind, &target) {
+                        (ProxyKind::Socks5, Host::Domain(name)) => {
+                            match resolve(resolver, name, port).await?[0].ip() {
+                                IpAddr::V4(ip) => Host::Ipv4(ip),
+                                IpAddr::V6(ip) => Host::Ipv6(ip),
+                            }
+                        }
+                        _ => target,
+                    };
+                    run_stage(
+                        ErrorCategory::Proxy,
+                        socks_connect(&mut stream, &target, port, proxy.credentials.as_ref()),
                     )
-                    .await
-                    .map_err(proxy_error)?;
+                    .await?;
                 }
             }
             Ok(stream)
@@ -339,10 +378,11 @@ pub async fn connect_tls(
     };
     let name = server_name(&name)?;
     let stream = connect(host, port, route, proxy_tls, resolver).await?;
-    let stream = TlsConnector::from(target_tls)
-        .connect(name, stream)
-        .await
-        .map_err(|e| stage(ErrorCategory::Tls, e))?;
+    let stream = run_stage(
+        ErrorCategory::Tls,
+        TlsConnector::from(target_tls).connect(name, stream),
+    )
+    .await?;
     let alpn = stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     Ok((Box::new(stream), alpn))
 }
@@ -445,8 +485,6 @@ async fn socks_connect(
     target: &Host<String>,
     port: u16,
     credentials: Option<&(String, String)>,
-    remote_dns: bool,
-    resolver: &dyn Resolver,
 ) -> io::Result<()> {
     if credentials.is_some() {
         stream.write_all(&[5, 2, 0, 2]).await?;
@@ -490,29 +528,20 @@ async fn socks_connect(
     }
     let mut request = vec![5, 1, 0];
     match target {
-        Host::Domain(name) if remote_dns => {
+        Host::Domain(name) => {
             if name.is_empty() || name.len() > 255 {
                 return Err(invalid("SOCKS target hostname must contain 1 to 255 bytes"));
             }
             request.extend_from_slice(&[3, name.len() as u8]);
             request.extend_from_slice(name.as_bytes());
         }
-        _ => {
-            let ip = match target {
-                Host::Ipv4(ip) => IpAddr::V4(*ip),
-                Host::Ipv6(ip) => IpAddr::V6(*ip),
-                Host::Domain(name) => resolve(resolver, name, port).await?[0].ip(),
-            };
-            match ip {
-                IpAddr::V4(ip) => {
-                    request.push(1);
-                    request.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    request.push(4);
-                    request.extend_from_slice(&ip.octets());
-                }
-            }
+        Host::Ipv4(ip) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        Host::Ipv6(ip) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
         }
     }
     request.extend_from_slice(&port.to_be_bytes());

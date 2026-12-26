@@ -1,6 +1,6 @@
-//! `stravia-core::test_support::Pg18V2TestDb` 轻量 3 层夹具桥接冒烟测试。
+//! `stravia_core_test_support::Pg18V2TestDb` 轻量 3 层夹具桥接冒烟测试。
 
-use stravia_core::test_support::Pg18V2TestDb;
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_runtime_contract::db::{DbValue, ExtensionTx};
 
 #[tokio::test]

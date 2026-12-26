@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
+import { canonicalLayout, compensateViewport } from '../src/lib/interaction-node-geometry'
 import { layoutForest, type CachedLayout, type LayoutRequest } from '../src/lib/interaction-layout'
 
 function request(roots: LayoutRequest['roots'], edges: LayoutRequest['edges'] = []): LayoutRequest {
@@ -13,9 +14,47 @@ function xOf(positions: { id: string; x: number }[], id: string): number {
 }
 
 describe('interaction layout columns', () => {
+  test('normalizes topology and keeps the nearest surviving card at its screen position', () => {
+    const roots = [...'abcd'].map((id) => ({ id, startedAt: 10, interactions: [{ id }] }))
+    const edges = [
+      { source: 'a', target: 'b' },
+      { source: 'a', target: 'c' },
+    ]
+    expect(canonicalLayout(roots, edges)).toEqual(canonicalLayout(roots.toReversed(), edges.toReversed()))
+    const before = new Map([
+      ['a', { x: 0, y: 0 }],
+      ['b', { x: 344, y: 320 }],
+    ])
+    const after = new Map([
+      ['a', { x: 0, y: 0 }],
+      ['b', { x: 0, y: 0 }],
+    ])
+    expect(compensateViewport(before, after, { x: 0, y: 0, zoom: 0.5 }, 480, 440)).toEqual({
+      x: 172,
+      y: 160,
+      zoom: 0.5,
+    })
+  })
+
+  test('an oversized tree occupies its own row and clears the next row', () => {
+    const children = [...'abcdef'].map((id) => ({ id }))
+    const positions = layoutForest(
+      request(
+        [
+          { id: 'tree', startedAt: 1, interactions: [{ id: 'parent' }, ...children] },
+          { id: 'next', startedAt: 2, interactions: [{ id: 'next' }] },
+        ],
+        children.map(({ id }) => ({ source: 'parent', target: id })),
+      ),
+      new Map(),
+    )
+    expect(positions.at(-1)).toMatchObject({ id: 'next', x: 0, y: 652 })
+    expect(new Set(positions.slice(1, -1).map((p) => p.x)).size).toBe(6)
+  })
+
   test('reclaims a narrowed group width before positioning the next root', () => {
     const roots: LayoutRequest['roots'] = [
-      { id: 'tree', startedAt: 200, interactions: Array.from({ length: 8 }, (_, index) => ({ id: `turn-${index}` })) },
+      { id: 'tree', startedAt: 50, interactions: Array.from({ length: 8 }, (_, index) => ({ id: `turn-${index}` })) },
       { id: 'next', startedAt: 100, interactions: [{ id: 'next' }] },
     ]
     const cache = new Map<string, CachedLayout>()
@@ -29,7 +68,22 @@ describe('interaction layout columns', () => {
     expect(xOf(retained, 'next')).toBe(xOf(fresh, 'next'))
   })
 
-  test('places the newest root request in the leftmost column', () => {
+  test('wraps tied roots in four columns, retaining slots until a row empties', () => {
+    const roots = [...'abcdefghi'].map((id) => ({ id, startedAt: 10, interactions: [{ id }] }))
+    const cache = new Map<string, CachedLayout>()
+    const initial = layoutForest(request(roots.toReversed()), cache)
+    expect(initial.map(({ id, x, y }) => [id, x, y]).slice(0, 5)).toEqual([
+      ['a', 0, 0],
+      ['b', 344, 0],
+      ['c', 688, 0],
+      ['d', 1032, 0],
+      ['e', 0, 320],
+    ])
+    expect(layoutForest(request(roots.slice(1)), cache)).toEqual(initial.slice(1))
+    expect(layoutForest(request(roots.slice(4)), cache)[0]).toMatchObject({ id: 'e', x: 0, y: 0 })
+  })
+
+  test('places the oldest root request in the leftmost column', () => {
     const positions = layoutForest(
       request([
         { id: 'old', startedAt: 100, interactions: [{ id: 'old' }] },
@@ -38,11 +92,11 @@ describe('interaction layout columns', () => {
       ]),
       new Map(),
     )
-    expect(xOf(positions, 'new')).toBeLessThan(xOf(positions, 'mid'))
-    expect(xOf(positions, 'mid')).toBeLessThan(xOf(positions, 'old'))
+    expect(xOf(positions, 'new')).toBeGreaterThan(xOf(positions, 'mid'))
+    expect(xOf(positions, 'mid')).toBeGreaterThan(xOf(positions, 'old'))
   })
 
-  test('keeps a newer isolated root left of an older linked group', () => {
+  test('keeps a newer isolated root right of an older linked group', () => {
     const positions = layoutForest(
       request(
         [
@@ -54,11 +108,11 @@ describe('interaction layout columns', () => {
       ),
       new Map(),
     )
-    expect(xOf(positions, 'new')).toBeLessThan(xOf(positions, 'old-a'))
-    expect(xOf(positions, 'new')).toBeLessThan(xOf(positions, 'old-b'))
+    expect(xOf(positions, 'new')).toBeGreaterThan(xOf(positions, 'old-a'))
+    expect(xOf(positions, 'new')).toBeGreaterThan(xOf(positions, 'old-b'))
   })
 
-  test('places a linked group by its newest root request', () => {
+  test('places a linked group by its earliest root request', () => {
     const positions = layoutForest(
       request(
         [

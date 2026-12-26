@@ -9,7 +9,8 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 
 use axum::{Json, response::IntoResponse};
-use stravia_api_contract::{CommitState, ErrorEnvelope};
+pub(crate) use stravia_api_contract::RequestOrigin;
+use stravia_api_contract::{AdminOriginContext, ErrorEnvelope};
 
 /// Immutable, validated deployment policy for the entire Server management surface.
 #[derive(Clone, Default)]
@@ -17,28 +18,15 @@ pub struct AdminEntryPolicy(Arc<Policy>);
 
 #[derive(Default)]
 struct Policy {
-    origins: Vec<String>,
+    origins: Vec<RequestOrigin>,
     proxies: Vec<IpNetwork>,
-}
-
-#[derive(Clone)]
-pub(crate) struct RequestOrigin(String);
-
-impl RequestOrigin {
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub(crate) fn secure(&self) -> bool {
-        self.0.starts_with("https://")
-    }
 }
 
 impl AdminEntryPolicy {
     pub fn new(origins: &[String], proxies: &[String]) -> anyhow::Result<Self> {
         let origins = origins
             .iter()
-            .map(|value| canonical_origin(value.trim()))
+            .map(|value| RequestOrigin::parse(value.trim()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let proxies = proxies
             .iter()
@@ -48,12 +36,7 @@ impl AdminEntryPolicy {
     }
 
     pub fn allows_http(&self) -> bool {
-        self.0.origins.is_empty()
-            || self
-                .0
-                .origins
-                .iter()
-                .any(|origin| origin.starts_with("http://"))
+        self.0.origins.is_empty() || self.0.origins.iter().any(|origin| !origin.is_secure())
     }
 
     pub fn unrestricted(&self) -> bool {
@@ -98,13 +81,14 @@ impl AdminEntryPolicy {
         if authority.contains(['/', '?', '#', '@']) {
             bail!("request authority must contain only host and optional port");
         }
-        let origin = canonical_origin(&format!("{scheme}://{authority}"))?;
+        let origin = RequestOrigin::parse(&format!("{scheme}://{authority}"))?;
         // An absolute-form request target cannot contradict the transport Host.
         if let Some(uri_authority) = request.uri().authority() {
             let uri_scheme = request.uri().scheme_str().unwrap_or("http");
             let direct_host = single_header(headers, "host")?.context("Host required")?;
-            if canonical_origin(&format!("{uri_scheme}://{uri_authority}"))?
-                != canonical_origin(&format!("http://{direct_host}"))?
+            if direct_host.contains('/')
+                || RequestOrigin::parse(&format!("{uri_scheme}://{uri_authority}"))?
+                    != RequestOrigin::parse(&format!("http://{direct_host}"))?
             {
                 bail!("request target conflicts with Host");
             }
@@ -112,7 +96,7 @@ impl AdminEntryPolicy {
         if !self.0.origins.is_empty() && !self.0.origins.contains(&origin) {
             bail!("management entry is not allowed");
         }
-        Ok(RequestOrigin(origin))
+        Ok(origin)
     }
 }
 
@@ -131,55 +115,22 @@ async fn require_entry(
     }
     match policy.recover(&request) {
         Ok(origin) => {
+            request
+                .extensions_mut()
+                .insert(AdminOriginContext::Server(origin.clone()));
             request.extensions_mut().insert(origin);
             next.run(request).await
         }
         Err(_) => (
             StatusCode::FORBIDDEN,
             [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(ErrorEnvelope {
-                code: "admin_entry_forbidden".into(),
-                message: "This management entry is not allowed.".into(),
-                field: None,
-                params: None,
-                blockers: None,
-                commit_state: CommitState::None,
-                retryable: false,
-            }),
+            Json(ErrorEnvelope::new(
+                "admin_entry_forbidden",
+                "This management entry is not allowed.",
+            )),
         )
             .into_response(),
     }
-}
-
-pub(crate) fn canonical_origin(value: &str) -> anyhow::Result<String> {
-    // URL parsers repair backslashes, whitespace and empty ports; configuration and
-    // request authorities must instead reject ambiguous input before parsing.
-    if value.is_empty()
-        || value.chars().any(|c| c.is_whitespace() || c.is_control())
-        || value.contains(['\\', ',', '%', '*'])
-    {
-        bail!("management origin must be an HTTP(S) scheme, host and optional port");
-    }
-    let (_, authority) = value
-        .split_once("://")
-        .context("management origin requires a scheme")?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) || authority.ends_with(':')
-    {
-        bail!("management origin must contain no credentials, path, query or fragment");
-    }
-    let url = url::Url::parse(value).context("invalid management origin")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        bail!("invalid management origin");
-    }
-    Ok(url.origin().ascii_serialization())
 }
 
 fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> anyhow::Result<Option<&'a str>> {

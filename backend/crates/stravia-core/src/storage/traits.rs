@@ -1669,8 +1669,9 @@ pub trait AudioTranscriptDerivativeStore: Send + Sync {
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64>;
 }
 
-#[cfg(test)]
-pub(crate) async fn verify_worker_storage_contract(
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub async fn verify_worker_storage_contract(
     workers: Arc<dyn WorkerStore>,
     artifact_id_for_download: Option<&str>,
 ) -> anyhow::Result<()> {

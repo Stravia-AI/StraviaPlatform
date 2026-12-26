@@ -417,7 +417,7 @@ mod tests {
     };
 
     use super::*;
-    use stravia_core::test_support::StubWebProviderFactory;
+    use stravia_core_test_support::StubWebProviderFactory;
 
     #[tokio::test]
     async fn default_gateway_has_no_builtin_web_provider_kinds_and_rejects_unregistered_create() {

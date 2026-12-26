@@ -145,6 +145,54 @@ describe('terminal lifecycle revisions', () => {
   })
 })
 
+test('simple folds only safe transitions, preserving order on expansion; professional shows every row', () => {
+  const events = [
+    event(1, 'run_admitted'),
+    event(2, 'model_turn_started'),
+    event(3, 'target_attempt_started'),
+    event(4, 'target_attempt_finished', { status: 'failed' }),
+    event(5, 'model_turn_finished', { status: 'failed' }),
+    event(6, 'model_turn_finished', { status: 'completed' }),
+    event(7, 'run_finished'),
+    event(8, 'checkpoint'),
+    event(9, 'wire'),
+  ]
+  const interaction = detail([run('a', 0, events)])
+  const simple = deriveTimeline(interaction, undefined, 'simple').streams.get('a')!
+  expect(simple.map((i) => i.type)).toEqual(['transition', 'event', 'event', 'event', 'transition', 'event', 'process'])
+  expect(simple.flatMap(itemEvents)).toEqual(events)
+  expect(
+    deriveTimeline(interaction, undefined, 'professional')
+      .streams.get('a')!
+      .every((i) => i.type === 'event'),
+  ).toBe(true)
+})
+
+test('timeline shortens only repeated provider prefixes without changing the stored event', () => {
+  for (const [original, expected] of [
+    ['Antigravity Antigravity OAuth', 'Antigravity OAuth'],
+    ['通道 通道 国内', '通道 国内'],
+    ['Cloud Cloudflare', 'Cloud Cloudflare'],
+    ['Fast AI Fast AI OAuth', 'Fast AI OAuth'],
+    ['My Provider', 'My Provider'],
+  ]) {
+    const started = event(1, 'target_attempt_started', {
+      attempt_id: 'a',
+      provider_name: original,
+      upstream_model: 'model',
+    })
+    expect(observationEventSummary(started, 'simple').facts[0].value).toBe(expected)
+    expect(runMetrics(run('a', 0, [started])).upstream[0].provider).toBe(expected)
+    expect(started.payload).toMatchObject({ provider_name: original })
+  }
+  for (const status of ['waiting_client', 'superseded']) {
+    const changed = event(2, 'run_state_changed', { status })
+    expect(observationEventSummary(changed, 'simple').facts[0].value).not.toBe(
+      observationEventSummary(changed, 'professional').facts[0].value,
+    )
+  }
+})
+
 describe('deriveTimeline ordering', () => {
   test('orders runs by started_at and events by occurred_at then sequence', () => {
     const later = run('b', 2000)
@@ -443,11 +491,28 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'fallback-model', provider: 'Fallback' }],
       durationMs: 5000,
       firstTokenMs: 1000,
       tps: 21,
     })
+  })
+
+  test('only a single successful attempt can omit facts already visible in the run', () => {
+    const start = started(1, 'a', 'model', 'Service')
+    const end = finished(2, 'a', 'completed', { first_token_ms: 600, duration_ms: 1000, usage: { output_tokens: 20 } })
+    const metrics = runMetrics(run('r1', 0, [start, end], { delivery_completed_at: 1000 }))
+    expect(observationEventSummary(start, 'simple', metrics).facts).toEqual([])
+    expect(observationEventSummary(end, 'simple', metrics).facts.map((f) => f.value)).toEqual(['Completed'])
+    expect(observationEventSummary(start, 'professional', metrics).facts.map((f) => f.value)).toContain('Service')
+    expect(observationEventSummary(end, 'professional', metrics).facts.map((f) => f.value)).not.toContain('600 ms')
+    const retry = runMetrics(run('r1', 0, [started(0, 'other', 'other'), start, end]))
+    expect(observationEventSummary(start, 'simple', retry).facts.map((f) => f.value)).toContain('Service')
+    expect(observationEventSummary(end, 'simple', retry).facts.map((f) => f.value)).toContain('600 ms')
+    expect(
+      observationEventSummary(finished(3, 'b', 'failed', {}), 'professional').facts.map((f) => f.value),
+    ).not.toContain('—')
   })
 
   test('an attempt still in progress replaces the failed one before it', () => {
@@ -464,6 +529,7 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'retry-model', provider: 'Service' }],
       durationMs: null,
       firstTokenMs: null,
@@ -494,6 +560,7 @@ describe('run metrics', () => {
       ),
     )
     expect(metrics).toEqual({
+      singleAttemptId: null,
       upstream: [{ model: 'shared-model', provider: 'Service' }],
       durationMs: 9000,
       firstTokenMs: 1000,
@@ -503,6 +570,7 @@ describe('run metrics', () => {
 
   test('a run without attempts reports nothing instead of zeros', () => {
     expect(runMetrics(run('r1', 0, [event(1, 'run_admitted', { inferred_retry: false })]))).toEqual({
+      singleAttemptId: null,
       upstream: [],
       durationMs: null,
       firstTokenMs: null,

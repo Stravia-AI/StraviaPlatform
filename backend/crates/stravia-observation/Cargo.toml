@@ -10,9 +10,11 @@ description = "Interaction observation, flight recorder, history recall, content
 workspace = true
 
 [features]
-test-support = ["sqlx/sqlite-deserialize"]
+# Core 的宿主测试需要在真实写入路径注入故障和队列屏障；数据库夹具仅由 dev 依赖提供。
+test-support = []
 
 [dependencies]
+stravia-db = { workspace = true }
 stravia-credential-protection = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-runtime-contract = { workspace = true }
@@ -53,8 +55,9 @@ url = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2-zlib-rs"] }
 zstd = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
-stravia-observation = { path = ".", features = ["test-support"] }
-sqlx = { workspace = true, features = ["sqlite-deserialize"] }
+stravia-db = { workspace = true, features = ["test-harness"] }
+stravia-observation-test-support = { path = "../stravia-observation-test-support" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

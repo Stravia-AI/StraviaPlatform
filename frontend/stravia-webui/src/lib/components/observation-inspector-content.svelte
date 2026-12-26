@@ -12,7 +12,9 @@ import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import type { CredentialHitHighlight } from '#lib/credential-hit-highlights.js'
 import { formatLatency, formatLogTime, formatExactCount, formatCompactCount, formatTps } from '#lib/format.js'
-import UsageCount from './usage-count.svelte'
+import DiagnosticModeSwitch from './diagnostic-mode-switch.svelte'
+import DiagnosticCacheUsage from './diagnostic-cache-usage.svelte'
+import { diagnosticMode } from '#lib/observation-diagnostic-mode.js'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
 import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
@@ -27,12 +29,15 @@ import {
   clientErrorTypeTone,
   failureOriginLabel,
   observationDebugStatusLabel,
-  observationStatusLabel,
   upstreamErrorOutcomeLabel,
   upstreamErrorOutcomeTone,
 } from '#lib/observation-labels.js'
 import { interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
-import { observationEventSummary, observationStatusTone } from '#lib/observation-event-summary.js'
+import {
+  diagnosticStatusLabel,
+  observationEventSummary,
+  observationStatusTone,
+} from '#lib/observation-event-summary.js'
 import { extractRunPrefixDiagnostics, parsePrefixDiagnostics } from '#lib/observation-prefix-diagnostics.js'
 import { parsePlatformToolDiagnostics, resolveExecutionBackend } from '#lib/observation-worker.js'
 import {
@@ -115,7 +120,8 @@ let {
 const DIAGNOSTIC_RUN_HEIGHT = 72
 
 const capabilities = createQuery(() => capabilitiesQueryOptions())
-const timeline = $derived(deriveTimeline(interaction, clientError))
+const mode = $derived(interaction ? $diagnosticMode : undefined)
+const timeline = $derived(deriveTimeline(interaction, clientError, mode))
 // 行滚出虚拟列表窗口会被回收，展开状态不能留在行里；按所属对象分区，切换对象不会串用。
 const openRows = new SvelteSet<string>()
 const disclosureScope = $derived(
@@ -163,7 +169,7 @@ async function showRunInDiagnostics(runId: string) {
 </script>
 
 {#snippet eventRow(event: TimelineEvent)}
-  {@const summary = observationEventSummary(event)}
+  {@const summary = observationEventSummary(event, mode, event.run_id ? timeline.metrics.get(event.run_id) : undefined)}
   <!-- 原始详情展示存储的事件：合并事件拆出的尝试行与轮次行都指向同一条存储记录。 -->
   {@const stored = event.stored ?? event}
   {@const toolDiagnostics =
@@ -176,11 +182,11 @@ async function showRunInDiagnostics(runId: string) {
         data-tone={summary.tone}
         data-sequence={event.attempt ? undefined : event.sequence}
         data-attempt-of={event.attempt ? event.sequence : undefined}>
-        <span class="stream-text">
+        <span class="stream-text" title={summary.facts.map((fact) => `${fact.label} ${fact.value}`).join(' · ')}>
           <strong>{summary.title}</strong>
-          {#each summary.facts as fact (fact.label)}
+          {#each summary.facts.filter((fact) => mode !== 'professional' || fact.count == null) as fact (fact.label)}
             <span class="fact">
-              <span class="fact-label">{fact.label}</span><span
+              <span class={fact.hideLabel ? 'sr-only' : 'fact-label'}>{fact.label} </span><span
                 class="fact-value"
                 title={fact.count == null ? undefined : m.usage_exact_value({ value: formatExactCount(fact.count) })}>
                 {fact.value}
@@ -203,14 +209,14 @@ async function showRunInDiagnostics(runId: string) {
             {#if open}
               <div class="row-detail">
                 <dl class="detail-grid">
-                  {#each summary.facts as fact (fact.label)}
-                    {#if fact.count != null}
+                  {#if mode === 'professional'}
+                    {#each summary.facts.filter((fact) => fact.count != null) as fact (fact.label)}
                       <div>
                         <dt>{fact.label}</dt>
-                        <dd><UsageCount value={fact.count} /></dd>
+                        <dd class="font-technical">{formatExactCount(fact.count)}</dd>
                       </div>
-                    {/if}
-                  {/each}
+                    {/each}
+                  {/if}
                   <div>
                     <dt>{m.observation_event_type()}</dt>
                     <dd class="event-kind"><code>{stored.kind}</code></dd>
@@ -225,7 +231,7 @@ async function showRunInDiagnostics(runId: string) {
                   </div>
                 </dl>
                 {#if prefixDiagnostics}
-                  <PrefixDiagnosticsPanel diagnostics={prefixDiagnostics} class="mb-2" />
+                  <PrefixDiagnosticsPanel diagnostics={prefixDiagnostics} {mode} class="mb-2" />
                 {/if}
                 <pre>{JSON.stringify(stored.payload, null, 2)}</pre>
               </div>
@@ -241,7 +247,7 @@ async function showRunInDiagnostics(runId: string) {
   {@const events = itemEvents(item)}
   {#if item.type === 'event'}
     {@render eventRow(item.event)}
-  {:else if events.length === 1}
+  {:else if events.length === 1 && item.type !== 'transition'}
     {@render eventRow(events[0])}
   {:else}
     {@const group = item.type === 'process' ? processGroup(events) : null}
@@ -252,7 +258,9 @@ async function showRunInDiagnostics(runId: string) {
             <strong>
               {item.type === 'tools'
                 ? m.observation_tool_handoffs({ tool: item.name ?? m.observation_event_tool(), count: events.length })
-                : group?.label}
+                : item.type === 'transition'
+                  ? m.observation_diag_transitions({ count: events.length })
+                  : group?.label}
             </strong>
             {#if group?.titles}<span class="group-titles">{group.titles}</span>{/if}
           </span>
@@ -296,14 +304,21 @@ async function showRunInDiagnostics(runId: string) {
   {@const parentShown = parentIndex !== null && parentIndex > timeline.orderedRuns.length - timeline.visibleRuns.length}
   {@const metrics = timeline.metrics.get(run.id)}
   {@const runPrefixDiagnostics = extractRunPrefixDiagnostics(run)}
+  {@const disclosure = rowDisclosure('run', run.id)}
+  {@const single = timeline.orderedRuns.length === 1}
+  {@const model = run.model_display_name?.trim() || run.route_id}
+  {@const headlineTarget =
+    single && metrics?.upstream.length === 1 && !metrics.upstream[0].isWorker ? metrics.upstream[0] : null}
+  {@const otherTargets = headlineTarget ? [] : (metrics?.upstream ?? [])}
+  {@const showCache = !disclosure.open || !runPrefixDiagnostics.length}
   {@const usage = [
     [m.observation_usage_input(), separateInputTokens(run.usage.input_tokens, run.usage.cache_write_tokens)],
     [m.observation_usage_output(), run.usage.output_tokens],
-    [m.observation_usage_cache_read(), run.usage.cache_read_tokens],
-    [m.observation_usage_cache_write(), run.usage.cache_write_tokens],
+    [m.observation_usage_cache_read(), showCache ? run.usage.cache_read_tokens : null],
+    [m.observation_usage_cache_write(), showCache ? run.usage.cache_write_tokens : null],
   ] as const}
   <div class="stream-run" id="obs-run-{run.id}" data-flash={flashRun === run.id || null}>
-    <Collapsible.Root {...rowDisclosure('run', run.id)}>
+    <Collapsible.Root {...disclosure}>
       <div class="run-band">
         <Collapsible.Trigger
           class="stream-row run-head"
@@ -313,50 +328,56 @@ async function showRunInDiagnostics(runId: string) {
             <span class="run-title">
               <span class="stream-text">
                 <span class="run-idx font-technical">R{ordinal}</span>
-                <strong class="font-structural">{run.model_display_name?.trim() || run.route_id}</strong>
+                {#if !single || model !== title}<strong class="font-structural">{model}</strong>{/if}
+                {#if headlineTarget}
+                  <span class="truncate" title={headlineTarget.model}>
+                    {#if headlineTarget.model !== title}<strong>{headlineTarget.model}</strong>{/if}
+                    {#if headlineTarget.provider}<span class="run-metric-label">
+                        {headlineTarget.model !== title ? ' · ' : ''}{headlineTarget.provider}
+                      </span>{/if}
+                  </span>
+                {/if}
                 <!-- 标题行不放标签：状态由主干圆点形状与颜色表达，文字只留给读屏；中断与记录不完整在事件流和告警中呈现。 -->
-                <span class="sr-only">{observationStatusLabel(run.status)}</span>
+                <span class="sr-only">{diagnosticStatusLabel(run.status, mode)}</span>
               </span>
               <time class="stream-time" title={formatLogTime(run.started_at)}>
                 {timeline.offsetLabel(run.started_at)}
               </time>
               <ChevronRightIcon size={14} class="stream-chev" aria-hidden="true" />
             </span>
-            <!-- 首行回答「谁在服务、多快」，次行回答「用了多少」；未报告的值显示中性破折号。 -->
             <span class="run-metrics">
-              <span class="run-metric-line">
-                {#each metrics?.upstream ?? [] as target (`${target.model}\u0000${target.provider ?? ''}`)}
-                  <span class="run-metric">
-                    <span class="run-metric-value">{target.model}</span>
-                    {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
-                    {#if target.isWorker}
-                      <Badge variant="secondary" size="xs">
-                        {m.observation_backend_worker_badge()}
-                      </Badge>
-                    {/if}
-                  </span>
-                {/each}
-                {@render runMetric(m.logs_duration_short(), formatLatency(metrics?.durationMs))}
-                {@render runMetric(m.logs_first_token_short(), formatLatency(metrics?.firstTokenMs))}
-                <!-- 单位 tok/s 已说明含义，省去标签让首行在窄检查器中少换行。 -->
-                <span class="run-metric" title={m.logs_token_speed()}>
-                  <span class="run-metric-value">{formatTps(metrics?.tps)}</span>
+              {#each otherTargets as target (`${target.model}\u0000${target.provider ?? ''}`)}
+                <span class="run-metric">
+                  <span class="run-metric-value">{target.model}</span>
+                  {#if target.provider}<span class="run-metric-label">· {target.provider}</span>{/if}
+                  {#if target.isWorker}
+                    <Badge variant="secondary" size="xs">
+                      {m.observation_backend_worker_badge()}
+                    </Badge>
+                  {/if}
                 </span>
-              </span>
-              <span class="run-metric-line">
-                {#each usage as [label, value] (label)}
-                  {@render tokenMetric(label, value)}
-                {/each}
-                {#if (run.usage.image_count ?? 0) > 0}
-                  {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
-                {/if}
-                {#if (run.usage.input_characters ?? 0) > 0}
-                  {@render runMetric(m.stats_input_characters(), formatCharCount(run.usage.input_characters))}
-                {/if}
-                {#if (run.usage.audio_duration_ms ?? 0) > 0}
-                  {@render runMetric(m.stats_audio_duration(), formatAudioDuration(run.usage.audio_duration_ms))}
-                {/if}
-              </span>
+              {/each}
+              {#if metrics?.durationMs != null}{@render runMetric(
+                  m.logs_duration_short(),
+                  formatLatency(metrics.durationMs),
+                )}{/if}
+              {#if metrics?.firstTokenMs != null}{@render runMetric(
+                  m.logs_first_token_short(),
+                  formatLatency(metrics.firstTokenMs),
+                )}{/if}
+              {#if metrics?.tps != null}{@render runMetric(m.logs_token_speed(), formatTps(metrics.tps))}{/if}
+              {#each usage as [label, value] (label)}
+                {#if value != null}{@render tokenMetric(label, value)}{/if}
+              {/each}
+              {#if (run.usage.image_count ?? 0) > 0}
+                {@render runMetric(m.stats_images(), formatImageCount(run.usage.image_count))}
+              {/if}
+              {#if (run.usage.input_characters ?? 0) > 0}
+                {@render runMetric(m.stats_input_characters(), formatCharCount(run.usage.input_characters))}
+              {/if}
+              {#if (run.usage.audio_duration_ms ?? 0) > 0}
+                {@render runMetric(m.stats_audio_duration(), formatAudioDuration(run.usage.audio_duration_ms))}
+              {/if}
             </span>
           </span>
         </Collapsible.Trigger>
@@ -388,25 +409,23 @@ async function showRunInDiagnostics(runId: string) {
         {#snippet child({ props, open })}
           <div {...props}>
             {#if open}
-              <dl class="row-detail detail-grid">
-                {#each usage as [label, value] (label)}
-                  <div>
-                    <dt>{label}</dt>
-                    <dd><UsageCount {value} /></dd>
+              <dl class="row-detail detail-grid run-info">
+                {#if mode === 'professional'}
+                  <div class="identifier">
+                    <dt>{m.observation_run_id()}</dt>
+                    <dd><TechnicalValue value={run.id} copyable class="block" /></dd>
                   </div>
-                {/each}
-                <div>
-                  <dt>{m.observation_run_id()}</dt>
-                  <dd><TechnicalValue value={run.id} copyable /></dd>
-                </div>
-                <div>
-                  <dt>{m.observation_route()}</dt>
-                  <dd><TechnicalValue value={run.route_id} copyable /></dd>
-                </div>
-                <div>
-                  <dt>{m.failed_request_time()}</dt>
-                  <dd>{formatLogTime(run.started_at)}</dd>
-                </div>
+                  <div class="identifier">
+                    <dt>{m.observation_route()}</dt>
+                    <dd><TechnicalValue value={run.route_id} copyable class="block" /></dd>
+                  </div>
+                  {#if !single && formatLogTime(run.started_at) !== formatLogTime(interaction?.interaction.started_at)}
+                    <div>
+                      <dt>{m.failed_request_time()}</dt>
+                      <dd>{formatLogTime(run.started_at)}</dd>
+                    </div>
+                  {/if}
+                {/if}
                 <div>
                   <dt>{m.observation_protocol()}</dt>
                   <dd class="font-technical">{run.ingress_protocol}</dd>
@@ -415,10 +434,10 @@ async function showRunInDiagnostics(runId: string) {
                   <dt>{m.observation_delivery()}</dt>
                   <dd>{run.client_output_committed ? m.observation_committed() : m.observation_not_committed()}</dd>
                 </div>
-                {#if run.parent_run_id}
-                  <div>
+                {#if mode === 'professional' && run.parent_run_id}
+                  <div class="identifier">
                     <dt>{m.observation_parent_run()}</dt>
-                    <dd><TechnicalValue value={run.parent_run_id} copyable /></dd>
+                    <dd><TechnicalValue value={run.parent_run_id} copyable class="block" /></dd>
                   </div>
                 {/if}
                 {#if run.linked_ops?.length}
@@ -450,23 +469,14 @@ async function showRunInDiagnostics(runId: string) {
                           {m.observation_prefix_diagnostics_run_cache_total_note()}
                         </span>
                       </div>
-                      <dl class="prefix-diag-run-cache-grid">
-                        <div>
-                          <dt>{m.observation_usage_cache_read()}</dt>
-                          <dd><UsageCount value={run.usage.cache_read_tokens} /></dd>
-                        </div>
-                        <div>
-                          <dt>{m.observation_usage_cache_write()}</dt>
-                          <dd><UsageCount value={run.usage.cache_write_tokens} /></dd>
-                        </div>
-                      </dl>
+                      <DiagnosticCacheUsage usage={run.usage} />
                     </section>
                   {/if}
                   {#each runPrefixDiagnostics as diag, idx (`${run.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
                     <PrefixDiagnosticsPanel
                       diagnostics={diag}
-                      cacheReadTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_read_tokens : undefined}
-                      cacheWriteTokens={runPrefixDiagnostics.length === 1 ? run.usage.cache_write_tokens : undefined}
+                      {mode}
+                      usage={runPrefixDiagnostics.length === 1 ? run.usage : undefined}
                       attemptLabel={runPrefixDiagnostics.length > 1
                         ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })
                         : undefined} />
@@ -474,6 +484,7 @@ async function showRunInDiagnostics(runId: string) {
                 </div>
               {/if}
               {#if items.length}
+                <h4 class="px-2 py-1 text-xs font-semibold">{m.observation_diag_process()}</h4>
                 <ol class="branch">
                   {#each items as item (itemKey(item))}
                     {@render streamItem(item)}
@@ -494,12 +505,10 @@ async function showRunInDiagnostics(runId: string) {
   </span>
 {/snippet}
 
-{#snippet tokenMetric(label: string, value: number | null)}
-  <span class="run-metric" title={value == null ? m.observation_usage_unknown() : undefined}>
+{#snippet tokenMetric(label: string, value: number)}
+  <span class="run-metric">
     <span class="run-metric-label">{label}</span>
-    <span
-      class="run-metric-value"
-      title={value == null ? undefined : m.usage_exact_value({ value: formatExactCount(value) })}>
+    <span class="run-metric-value" title={m.usage_exact_value({ value: formatExactCount(value) })}>
       {formatCompactCount(value)}
     </span>
   </span>
@@ -776,11 +785,12 @@ async function showRunInDiagnostics(runId: string) {
   </Empty.Root>
 {:else}
   <Tabs.Root class="flex min-h-0 flex-1 flex-col" bind:value={activeTab}>
-    <div class="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-2">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2">
       <Tabs.List class="h-auto flex-wrap">
         <Tabs.Trigger value="timeline">{m.observation_conversation()}</Tabs.Trigger>
         <Tabs.Trigger value="diagnostics">{m.observation_diagnostics()}</Tabs.Trigger>
       </Tabs.List>
+      {#if activeTab === 'diagnostics'}<DiagnosticModeSwitch />{/if}
       <Button variant="outline" size="sm" onclick={onbundle}>
         <DownloadIcon data-icon="inline-start" />{m.observation_bundle()}
       </Button>
@@ -807,12 +817,16 @@ async function showRunInDiagnostics(runId: string) {
           <dl class="diagnostic-overview">
             <div>
               <dt class="text-xs text-muted-foreground">{m.common_status()}</dt>
-              <dd class="font-medium">{observationStatusLabel(interactionDisplayStatus(interaction.interaction))}</dd>
+              <dd class="font-medium">
+                {diagnosticStatusLabel(interactionDisplayStatus(interaction.interaction), mode)}
+              </dd>
             </div>
-            <div>
-              <dt class="text-xs text-muted-foreground">{m.observation_started()}</dt>
-              <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.started_at)}</dd>
-            </div>
+            {#if mode === 'professional'}
+              <div>
+                <dt class="text-xs text-muted-foreground">{m.observation_started()}</dt>
+                <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.started_at)}</dd>
+              </div>
+            {/if}
             <div>
               <dt class="text-xs text-muted-foreground">{m.observation_last_activity()}</dt>
               <dd class="font-technical text-xs">{formatLogTime(interaction.interaction.last_active_at)}</dd>
@@ -823,7 +837,7 @@ async function showRunInDiagnostics(runId: string) {
             </div>
             <div>
               <dt class="text-xs text-muted-foreground">{m.observation_interaction_id()}</dt>
-              <dd><TechnicalValue value={interaction.interaction.id} copyable /></dd>
+              <dd><TechnicalValue value={interaction.interaction.id} copyable class="block" /></dd>
             </div>
           </dl>
           {#key interaction.interaction.id}
@@ -859,17 +873,15 @@ async function showRunInDiagnostics(runId: string) {
 .prefix-diag-stack {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  margin-block: 0.5rem;
+  gap: 0.75rem;
+  margin: 0.25rem 0.5rem 0.5rem;
+  padding-block: 0.5rem;
+  border-block: 1px solid var(--border);
 }
 .prefix-diag-run-cache {
   display: flex;
   flex-direction: column;
   gap: 0.375rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: color-mix(in oklch, var(--muted) 22%, var(--background));
-  padding: 0.5rem 0.75rem;
   font-size: 0.75rem;
 }
 .prefix-diag-run-cache-head {
@@ -888,33 +900,26 @@ async function showRunInDiagnostics(runId: string) {
   font-size: 0.6875rem;
   color: var(--muted-foreground);
 }
-.prefix-diag-run-cache-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
-  gap: 0.375rem 0.75rem;
-  margin: 0;
-}
-.prefix-diag-run-cache-grid > div {
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
-}
-.prefix-diag-run-cache-grid dt {
-  font-size: 0.6875rem;
-  color: var(--muted-foreground);
-}
-.prefix-diag-run-cache-grid dd {
-  margin: 0;
-  font-weight: 500;
-}
 .diagnostic-overview {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
   flex: none;
-  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
-  gap: 0.75rem;
+  gap: 0.375rem 1rem;
   border-bottom: 1px solid var(--border);
-  padding: 1rem;
-  font-size: 0.8125rem;
+  padding: 0.5rem 1rem;
+  font-size: 0.75rem;
+}
+.diagnostic-overview > div {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.diagnostic-overview dt {
+  flex: none;
+}
+.diagnostic-overview > div:last-child {
+  flex: 1 1 11rem;
 }
 :global(.diagnostic-log) {
   padding-inline: 1rem;
@@ -936,8 +941,8 @@ async function showRunInDiagnostics(runId: string) {
   list-style: none;
 }
 .branch {
-  gap: 0.15rem;
-  margin-block-start: 0.15rem;
+  gap: 0.4375rem;
+  margin-block-start: 0.375rem;
 }
 .branch.sub {
   margin-inline-start: 0.15rem;
@@ -1087,20 +1092,31 @@ button.run-parent:focus-visible {
   display: flex;
   min-width: 0;
   flex: 1;
-  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.15rem 0.6rem;
-  overflow-wrap: anywhere;
+  gap: 0.6rem;
+  overflow: hidden;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .stream-text strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-width: 100%;
   font-weight: 600;
 }
+.stream-item .stream-text {
+  display: block;
+  text-overflow: ellipsis;
+}
+.stream-item .stream-text > :not(:first-child) {
+  margin-inline-start: 0.6rem;
+}
 .fact {
-  display: inline-flex;
-  gap: 0.3rem;
   font-size: 0.75rem;
 }
 .fact-label {
+  margin-inline-end: 0.3rem;
   color: var(--muted-foreground);
 }
 .group-titles {
@@ -1111,13 +1127,13 @@ button.run-parent:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Run 摘要：标题行与两行小字指标；时间与展开箭头只跟随标题行。 */
+/* Run 摘要：时间与展开箭头只跟随标题行。 */
 .run-summary {
   display: flex;
   min-width: 0;
   flex: 1;
   flex-direction: column;
-  gap: 0.1rem;
+  gap: 0.375rem;
 }
 .run-title {
   display: flex;
@@ -1128,16 +1144,12 @@ button.run-parent:focus-visible {
 }
 .run-metrics {
   display: flex;
-  flex-direction: column;
   padding-block-end: 0.1rem;
   font-size: 0.72rem;
   line-height: 1.5;
-}
-.run-metric-line {
-  display: flex;
   min-width: 0;
   flex-wrap: wrap;
-  gap: 0 0.9rem;
+  gap: 0.375rem 0.9rem;
 }
 .run-metric {
   min-width: 0;
@@ -1156,6 +1168,7 @@ button.run-parent:focus-visible {
   color: var(--muted-foreground);
   font-family: var(--font-technical);
   font-size: 0.72rem;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 :global(.stream-chev) {
@@ -1195,6 +1208,18 @@ button.run-parent:focus-visible {
 }
 .detail-grid dd {
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+.run-info.detail-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding-top: 0.5rem;
+}
+.run-info > .identifier {
+  flex: 1 1 14rem;
+}
+.run-info dd.font-technical {
   overflow-wrap: anywhere;
 }
 .detail-grid code {

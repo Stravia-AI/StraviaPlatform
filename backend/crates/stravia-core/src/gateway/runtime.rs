@@ -591,7 +591,7 @@ impl Gateway {
             Arc::clone(&vendor_shapes),
         )
         .await?;
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         let marketplace_client = if let Some(origin) = &config.test_plugin_marketplace_url {
             crate::plugin::marketplace::client::MarketClient::with_test_origins(
                 Arc::clone(&storage),
@@ -607,7 +607,7 @@ impl Gateway {
                 config.system_proxy_source,
             )
         };
-        #[cfg(not(feature = "test-support"))]
+        #[cfg(not(any(test, feature = "test-support")))]
         let marketplace_client = crate::plugin::marketplace::client::MarketClient::new(
             Arc::clone(&storage),
             config.update_source_url.clone(),

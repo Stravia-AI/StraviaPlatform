@@ -1,7 +1,6 @@
 //! Self-contained SQLite / PostgreSQL test database harness for `stravia-observation` unit tests.
 
 use std::path::Path;
-use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -71,12 +70,12 @@ async fn sqlite_template() -> anyhow::Result<&'static [u8]> {
     Ok(bytes.as_slice())
 }
 
-pub(crate) async fn run_sqlite_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
+pub async fn run_sqlite_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     SQLITE_MIGRATOR.run(pool.migration_pool()).await?;
     Ok(())
 }
 
-pub(crate) async fn migrated_sqlite_pool() -> anyhow::Result<SqlitePool> {
+pub async fn migrated_sqlite_pool() -> anyhow::Result<SqlitePool> {
     let template = sqlite_template().await?;
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -94,7 +93,7 @@ pub(crate) async fn migrated_sqlite_pool() -> anyhow::Result<SqlitePool> {
     Ok(pool)
 }
 
-pub(crate) async fn migrated_sqlite_pool_unleased() -> anyhow::Result<SqlitePool> {
+pub async fn migrated_sqlite_pool_unleased() -> anyhow::Result<SqlitePool> {
     let template = sqlite_template().await?;
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
@@ -107,7 +106,7 @@ pub(crate) async fn migrated_sqlite_pool_unleased() -> anyhow::Result<SqlitePool
     Ok(pool)
 }
 
-pub(crate) async fn seed_sqlite_file_latest(database_path: &Path) -> anyhow::Result<()> {
+pub async fn seed_sqlite_file_latest(database_path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = database_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -116,7 +115,7 @@ pub(crate) async fn seed_sqlite_file_latest(database_path: &Path) -> anyhow::Res
     Ok(())
 }
 
-pub(crate) async fn migrated_sqlite_file_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
+pub async fn migrated_sqlite_file_pool(data_dir: &Path) -> anyhow::Result<SqlitePool> {
     let db_dir = data_dir.join("database");
     std::fs::create_dir_all(&db_dir)?;
     let db_path = db_dir.join("stravia.db");
@@ -134,10 +133,6 @@ pub(crate) async fn migrated_sqlite_file_pool(data_dir: &Path) -> anyhow::Result
         .require_write_lease()
         .connect_with(options)
         .await?)
-}
-
-pub(crate) fn noop_generations() -> Arc<dyn crate::seam::AncestorHistorySource> {
-    Arc::new(crate::seam::NoopAncestorHistorySource)
 }
 
 fn strip_options_from_pg_url(url: &str) -> String {
@@ -159,7 +154,7 @@ fn strip_options_from_pg_url(url: &str) -> String {
     parsed.into()
 }
 
-pub(crate) struct IsolatedPostgresSchema {
+pub struct IsolatedPostgresSchema {
     pub pool: PgPool,
     schema: String,
     base_url: String,

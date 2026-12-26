@@ -25,11 +25,24 @@ import '@xyflow/svelte/dist/style.css'
 
 import { setInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import { canvasLinks } from '#lib/interaction-canvas-links.js'
-import { interactionNodeWidth, interactionNodeHeight } from '#lib/interaction-node-geometry.js'
+import { formatLogTime } from '#lib/format.js'
+import {
+  canonicalLayout,
+  compensateViewport,
+  shelfWidth,
+  interactionNodeWidth,
+  interactionNodeHeight,
+} from '#lib/interaction-node-geometry.js'
 import type { LayoutPosition } from '#lib/interaction-layout.worker.js'
-import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
+import {
+  hasHistoricalFailure,
+  interactionDisplayStatus,
+  isActiveInteraction,
+  navigationOrder,
+} from '#lib/observation-chain-visibility.js'
 import { observationStatusLabel } from '#lib/observation-labels.js'
 import type { ForestRoot, InteractionNodeData, InteractionSummary, ObservationOutputPreview } from '#lib/types.js'
+import InteractionChainName from './interaction-chain-name.svelte'
 import InteractionCanvasGrid from '#lib/components/interaction-canvas-grid.svelte'
 import InteractionNode from '#lib/components/interaction-node.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -39,6 +52,7 @@ type FlowInteractionNode = Node<InteractionNodeData, 'interaction'>
 
 interface Props {
   roots: ForestRoot[]
+  chainNames: ReadonlyMap<string, string>
   selectedId?: string
   selectedOutputPreview?: ObservationOutputPreview
   selectedOutputActive?: boolean
@@ -53,12 +67,14 @@ interface Props {
   onselect: (interaction: InteractionSummary) => void
   onloadmore: () => void
   onfitall: () => void
+  onactive: (interaction: InteractionSummary) => Promise<void>
   onmanualmove: () => void
   onfollow: () => void
 }
 
 let {
   roots,
+  chainNames,
   selectedId,
   selectedOutputPreview,
   selectedOutputActive = false,
@@ -73,6 +89,7 @@ let {
   onselect,
   onloadmore,
   onfitall,
+  onactive,
   onmanualmove,
   onfollow,
 }: Props = $props()
@@ -95,11 +112,28 @@ let positions = $state.raw(new Map<string, LayoutPosition>())
 let canvasElement = $state<HTMLDivElement>()
 let minimapOpen = $state(false)
 let panning = $state(false)
-// 拖动结束后分页可能把另一张卡片移到静止指针下。只有主动移动才恢复悬停。
-let blockHoverAfterDrag = false
+// 拖动或定位后，新卡片可能落在静止指针下。只有主动移动才恢复悬停。
+let blockStationaryHover = false
+let cameraSeq = 0
+let previewLocks = 0
+let activeOpen = $state(false)
+// 只高亮定位目标，不写入 XYFlow 的 selected，避免触发检查器。
+let activeTarget = $state<string>()
 setInteractionCanvasState({
+  get chainNames() {
+    return chainNames
+  },
+  get highlightedId() {
+    return activeTarget
+  },
+  lockPreview() {
+    previewLocks++
+    return () => {
+      previewLocks--
+    }
+  },
   get suppressPreviewHover() {
-    return panning || blockHoverAfterDrag
+    return panning || blockStationaryHover
   },
 })
 let requestId = 0
@@ -112,11 +146,11 @@ let pendingLayout = Promise.resolve()
 let resolveLayout: (() => void) | undefined
 
 let hasMatches = $derived(roots.some((root) => root.interactions.some((interaction) => interaction.matched)))
-let runningCount = $derived(
-  roots.reduce(
-    (total, root) => total + root.interactions.filter((interaction) => interaction.status === 'running').length,
-    0,
-  ),
+const activeItems = $derived(
+  roots
+    .flatMap((root) => root.interactions)
+    .filter(isActiveInteraction)
+    .sort(navigationOrder),
 )
 
 // 拓扑骨架只随 roots/positions 失效；选中与正文更新不重建它，也不触发画布布局。
@@ -252,6 +286,11 @@ let nodes = $derived.by<FlowInteractionNode[]>(() => {
   // 骨架或选中变化：只重建样式有变化的节点；骨架变化时以新骨架为准。
   const source = baseChanged ? base : styledNodes
   const result = source.map((node) => styleNode(node, view))
+  if (result.every((node, index) => node === styledNodes[index]) && result.length === styledNodes.length) {
+    styledBase = base
+    styledView = view
+    return styledNodes
+  }
   styledNodes = result
   styledBase = base
   styledView = view
@@ -273,28 +312,39 @@ const keyboardIndexes = $derived.by(() => {
 let renderedNodes = $derived(keyboardIndexes ? keyboardIndexes.map((index) => nodes[index]) : nodes)
 
 let links = $derived.by(() => canvasLinks(roots.flatMap((root) => root.interactions)))
-let edges = $derived.by<Edge[]>(() =>
-  links.map((link) => {
-    const onPath = selectedPath.has(link.source) && selectedPath.has(link.target)
-    const stroke = link.kind === 'native' ? 'var(--muted-foreground)' : onPath ? 'var(--primary)' : 'var(--border)'
-    const dash = link.kind === 'native' ? '3 3' : link.kind === 'inferred' ? '8 5' : undefined
-    return {
-      id: link.id,
-      source: link.source,
-      target: link.target,
-      type: 'smoothstep',
-      label: link.kind === 'native' ? m.observation_ancestry_native() : undefined,
-      selectable: false,
-      focusable: false,
-      style: `stroke: ${stroke}; stroke-width: 1.5${dash ? `; stroke-dasharray: ${dash}` : ''}`,
-    }
-  }),
-)
-
-async function waitForRenderedLayout(): Promise<void> {
-  await tick()
-  await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-}
+let previousEdges: Edge[] = []
+let edges = $derived.by<Edge[]>(() => {
+  const cached = new Map(previousEdges.map((edge) => [edge.id, edge]))
+  const next = links
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+    .map((link) => {
+      const onPath = selectedPath.has(link.source) && selectedPath.has(link.target)
+      const stroke =
+        link.kind === 'native'
+          ? 'var(--muted-foreground)'
+          : onPath
+            ? 'var(--primary)'
+            : 'color-mix(in oklab, var(--muted-foreground) 42%, var(--border))'
+      const dash = link.kind === 'native' ? '3 3' : link.kind === 'inferred' ? '8 5' : undefined
+      const style = `stroke: ${stroke}; stroke-width: 1.5${dash ? `; stroke-dasharray: ${dash}` : ''}`
+      const label = link.kind === 'native' ? m.observation_ancestry_native() : undefined
+      const previous = cached.get(link.id)
+      if (previous?.style === style && previous.label === label) return previous
+      return {
+        id: link.id,
+        source: link.source,
+        target: link.target,
+        type: 'smoothstep',
+        label,
+        selectable: false,
+        focusable: false,
+        style,
+      }
+    })
+  if (next.length !== previousEdges.length || next.some((edge, index) => edge !== previousEdges[index]))
+    previousEdges = next
+  return previousEdges
+})
 
 function cameraDuration(duration: number): number {
   return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : duration
@@ -304,15 +354,20 @@ async function acceptLayout(
   message: MessageEvent<import('#lib/interaction-layout.worker.js').LayoutResponse>,
 ): Promise<void> {
   if (message.data.requestId !== requestId) return
-  positions = new Map(message.data.positions.map((position) => [position.id, position]))
-  // 视口未定位前不等下一帧，否则节点会先以原点视口绘制一帧。
-  if (hasFramedViewport) await waitForRenderedLayout()
-  else await tick()
+  const next = new Map(message.data.positions.map((position) => [position.id, position]))
+  if (canvasElement && hasFramedViewport) {
+    const camera = getViewport()
+    const adjusted = compensateViewport(positions, next, camera, canvasElement.clientWidth, canvasElement.clientHeight)
+    if (camera.x !== adjusted.x || camera.y !== adjusted.y) void setViewport(adjusted, { duration: 0 })
+  }
+  positions = next
+  await tick()
+  if (message.data.requestId !== requestId) return
   resolveLayout?.()
   resolveLayout = undefined
   if (!initialized && nodes.length > 0) {
     initialized = true
-    if (latestId && !followPaused) await focusNode(latestId)
+    if (latestId && !followPaused) await focusNode(latestId, true)
     else await fitLoaded()
   }
 }
@@ -325,12 +380,13 @@ function requestLayout(): void {
     interactions: root.interactions.map(({ id }) => ({ id })),
   }))
   const layoutEdges = links.map(({ source, target }) => ({ source, target }))
-  const topology = JSON.stringify({ roots: layoutRoots, edges: layoutEdges })
+  const layout = canonicalLayout(layoutRoots, layoutEdges)
+  const topology = JSON.stringify(layout)
   if (topology === requestedTopology) return
   requestedTopology = topology
   if (!resolveLayout) pendingLayout = new Promise<void>((resolve) => (resolveLayout = resolve))
   requestId += 1
-  worker.postMessage({ requestId, roots: layoutRoots, edges: layoutEdges })
+  worker.postMessage({ requestId, ...layout })
 }
 
 onMount(() => {
@@ -338,6 +394,7 @@ onMount(() => {
   worker.onmessage = acceptLayout
   requestLayout()
   return () => {
+    cameraSeq++
     worker?.terminate()
     resolveLayout?.()
   }
@@ -350,18 +407,20 @@ $effect(() => {
 
 async function fitLoaded(): Promise<void> {
   keyboardOrder = null
+  const seq = ++cameraSeq
   await pendingLayout
   const instant = !hasFramedViewport
-  if (instant) await tick()
-  else await waitForRenderedLayout()
-  if (!canvasElement || nodes.length === 0) return
+  await tick()
+  if (seq !== cameraSeq || !canvasElement || nodes.length === 0) return
   hasFramedViewport = true
   const { clientWidth: width, clientHeight: height } = canvasElement
   const bounds = getNodesBounds(nodes)
-  const viewport = getViewportForBounds(bounds, width, height, minZoom, 1, 0.16)
+  activeTarget = undefined
+  // XYFlow 的数值边距是像素并向下取整；留出真实边距，避免贴边。
+  const viewport = getViewportForBounds(bounds, width, height, minZoom, 1, 12)
   const { zoom } = viewport
   // 缩到下限仍放不下时，整图中心可能是空白。只在溢出的轴上对准实际卡片，保留另一轴的总览。
-  if (bounds.width * zoom > width || bounds.height * zoom > height) {
+  if (zoom === minZoom && (bounds.width * zoom > width || bounds.height * zoom > height)) {
     const anchor =
       (selectedId ? positions.get(selectedId) : undefined) ??
       (latestId ? positions.get(latestId) : undefined) ??
@@ -374,15 +433,24 @@ async function fitLoaded(): Promise<void> {
 }
 
 /** Center the requested interaction in the rendered canvas after the inspector takes its space. */
-export async function focusNode(id: string): Promise<void> {
+export async function focusNode(id: string, automatic = false): Promise<void> {
+  const blocked = () =>
+    automatic &&
+    (followPaused ||
+      !!selectedId ||
+      previewLocks > 0 ||
+      (activeOpen && activeItems.length > 0) ||
+      (!blockStationaryHover && !!canvasElement?.querySelector('.preview-trigger:hover')))
+  if (blocked()) return
+  if (activeTarget !== id) activeTarget = undefined
+  const seq = ++cameraSeq
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
   keyboardOrder = null
   initialized = true
   await pendingLayout
   const instant = !hasFramedViewport
-  if (instant) await tick()
-  else await waitForRenderedLayout()
-  if (!canvasElement) return
+  await tick()
+  if (!canvasElement || seq !== cameraSeq || blocked()) return
   const target = positions.get(id)
   if (!target) {
     // 画布常驻挂载后可能在空画布上收到定位；首次取景的目标不在画布时交还总览，避免视口停在原点。
@@ -400,20 +468,28 @@ export async function focusNode(id: string): Promise<void> {
   const { clientWidth: width, clientHeight: height } = canvasElement
   const controls = canvasElement.querySelector<HTMLElement>('.canvas-controls')
   const insetY = controls ? height - controls.offsetTop + 4 : 16
+  const shelf = roots.length >= 4 && width >= 850 && automatic
   const zoom = Math.max(
     minZoom,
-    Math.min(1, (width - 32) / interactionNodeWidth, (height - 2 * insetY) / interactionNodeHeight),
+    Math.min(
+      1,
+      (width - 32) / (shelf ? shelfWidth : interactionNodeWidth),
+      (height - 2 * insetY) / (shelf ? 2 * interactionNodeHeight + 64 : interactionNodeHeight),
+    ),
   )
-
-  await setViewport(
-    { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom },
-    { duration: instant ? 0 : cameraDuration(260) },
-  )
+  const camera = { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom }
+  if (shelf) {
+    if (target.x + interactionNodeWidth <= shelfWidth) camera.x = (width - shelfWidth * zoom) / 2
+    camera.y = Math.min(insetY, height - insetY - (target.y + interactionNodeHeight) * zoom)
+  }
+  blockStationaryHover = true
+  await setViewport(camera, { duration: instant ? 0 : cameraDuration(260) })
 }
 
 function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
   // 程序定位没有源事件；用户开始手动拖动/缩放时立刻暂停自动跟随，避免实时更新在拖拽中途抢走视口。
   if (!event) return
+  cameraSeq++
   keyboardOrder = null
   panning = true
   hasFramedViewport = true
@@ -421,7 +497,7 @@ function handleMoveStart(event: MouseEvent | TouchEvent | null): void {
 }
 
 function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
-  if (event?.type === 'mouseup') blockHoverAfterDrag = true
+  if (event?.type === 'mouseup') blockStationaryHover = true
   panning = false
   // 程序定位没有源事件；结束回调可能晚于定位 Promise，不能依赖临时布尔标记。
   if (!event) return
@@ -429,9 +505,7 @@ function handleMoveEnd(event: MouseEvent | TouchEvent | null): void {
   onmanualmove()
   if (!nextCursor || loadingMore || nodes.length === 0) return
   const viewport = getViewport()
-  const rightmost = Math.max(...nodes.map((node) => node.position.x + interactionNodeWidth))
-  const visibleRight = (-viewport.x + (canvasElement?.clientWidth ?? 0)) / viewport.zoom
-  if (visibleRight > rightmost - 220) onloadmore()
+  if (-viewport.y / viewport.zoom < 220) onloadmore()
 }
 
 // A click may open the split over the clicked node. Pan just enough to reveal it,
@@ -457,6 +531,8 @@ function revealKeyboardFocus(event: FocusEvent): void {
   if (!canvasElement || !(target instanceof HTMLElement) || !target.matches(':focus-visible')) return
   const card = target.closest<HTMLElement>('.svelte-flow__node')
   if (!card?.dataset.id) return
+  cameraSeq++
+  onmanualmove()
   const position = positions.get(card.dataset.id)
   if (!position) return
 
@@ -489,8 +565,10 @@ function revealKeyboardFocus(event: FocusEvent): void {
 }
 
 function chooseNode(node: FlowInteractionNode): void {
+  activeTarget = undefined
   const interaction = node.data.interaction
-  if (interaction.id !== latestId) onmanualmove()
+  cameraSeq++
+  onmanualmove()
   onselect(interaction)
   void tick().then(() => {
     if (!canvasElement || selectedId !== interaction.id) return
@@ -506,6 +584,8 @@ function chooseNode(node: FlowInteractionNode): void {
 }
 
 function resumeFollow(): void {
+  activeTarget = undefined
+  activeOpen = false
   onfollow()
   if (latestId) void focusNode(latestId)
 }
@@ -514,7 +594,7 @@ export async function fitAfterAllLoaded(): Promise<void> {
   await fitLoaded()
 }
 export async function focusLatest(): Promise<void> {
-  if (latestId) await focusNode(latestId)
+  if (latestId) await focusNode(latestId, true)
 }
 </script>
 
@@ -522,8 +602,12 @@ export async function focusLatest(): Promise<void> {
   bind:this={canvasElement}
   class="observation-canvas"
   data-panning={panning ? '' : undefined}
+  onpointerdowncapture={(event) => {
+    if (event.target instanceof Element && !event.target.closest('.canvas-progress')) activeOpen = false
+  }}
   onpointermovecapture={(event) => {
-    if (!event.buttons && (event.movementX || event.movementY)) blockHoverAfterDrag = false
+    // 首次移入时浏览器可能没有上一个坐标，movementX/Y 均为零。布局引起的 pointerenter 不会触发此处理器。
+    if (!event.buttons) blockStationaryHover = false
   }}
   onfocusin={revealKeyboardFocus}
   onfocusout={(event) => {
@@ -571,7 +655,10 @@ export async function focusLatest(): Promise<void> {
     }}
     onmovestart={handleMoveStart}
     onmoveend={handleMoveEnd}
-    onpaneclick={() => onmanualmove()}>
+    onpaneclick={() => {
+      activeTarget = undefined
+      onmanualmove()
+    }}>
     <InteractionCanvasGrid gap={24} />
     {#if minimapOpen}
       <MiniMap
@@ -582,7 +669,32 @@ export async function focusLatest(): Promise<void> {
         maskColor="color-mix(in oklab, var(--background) 70%, transparent)" />
     {/if}
     <Panel position="top-left" class="canvas-progress">
-      <span>{m.observation_running_count({ count: runningCount })}</span>
+      <button
+        class="active-toggle"
+        aria-expanded={activeOpen && activeItems.length > 0}
+        disabled={!activeItems.length}
+        onclick={() => (activeOpen = !activeOpen)}>
+        {m.observation_running_count({ count: activeItems.length })}<ChevronDownIcon size={14} />
+      </button>
+      {#if activeOpen && activeItems.length}
+        <div class="active-list">
+          {#each activeItems as item (item.id)}
+            <button
+              onclick={() => {
+                activeOpen = false
+                activeTarget = item.id
+                void onactive(item)
+              }}>
+              <span class="active-name">
+                <span class="truncate">{item.first_model_display_name || item.first_route_id}</span>
+                <InteractionChainName {item} name={chainNames.get(item.root_id)} />
+              </span>
+              <span>{observationStatusLabel(interactionDisplayStatus(item))}</span>
+              <span>{formatLogTime(item.started_at)}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
       {#if loadingMore}<span>{m.observation_loading_more()}</span>{/if}
       {#if fitProgress != null}
         <Progress value={fitProgress} max={100} class="h-1.5 w-20" aria-label={m.observation_loading_all_roots()} />
@@ -635,7 +747,7 @@ export async function focusLatest(): Promise<void> {
         {#if minimapOpen}<ChevronDownIcon />{:else}<MapIcon />{/if}
       </Button>
     </Panel>
-    {#if followPaused && newActivityAvailable}
+    {#if followPaused && newActivityAvailable && !selectedId}
       <Panel position="top-center">
         <Button onclick={resumeFollow}>
           <span class="activity-mark" aria-hidden="true"></span>{m.observation_new_activity_follow()}
@@ -691,7 +803,7 @@ export async function focusLatest(): Promise<void> {
   min-width: 11rem;
   align-items: center;
   gap: 0.65rem;
-  pointer-events: none;
+  font-variant-numeric: tabular-nums;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: color-mix(in oklab, var(--background) 96%, transparent);
@@ -699,6 +811,48 @@ export async function focusLatest(): Promise<void> {
   color: var(--muted-foreground);
   font-family: var(--font-technical);
   font-size: 0.7rem;
+}
+.active-toggle,
+.active-list button {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  cursor: pointer;
+}
+.active-toggle:disabled {
+  cursor: default;
+}
+.active-toggle[aria-expanded='true'] :global(svg) {
+  transform: rotate(180deg);
+}
+.active-list {
+  position: absolute;
+  top: calc(100% + 0.35rem);
+  left: 0;
+  max-height: min(45vh, 18rem);
+  overflow: auto;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.25rem;
+  width: min(26rem, 80vw);
+}
+.active-list button {
+  width: 100%;
+  padding: 0.45rem;
+  text-align: left;
+}
+.active-name {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  flex: 1;
+}
+.active-list button:hover,
+.active-list button:focus-visible {
+  background: var(--accent);
 }
 @container observation (width < 34rem) {
   .observation-canvas :global(.canvas-controls),

@@ -18,6 +18,8 @@ pub use sql::SqlHistoryMarkerStore;
 pub use stravia_runtime_contract::thinking_provenance::{
     ThinkingProvenance, ThinkingSource, is_history_marker_token, protected_payload_digest,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use syntax::render_text_projection_span;
 pub use syntax::{
     HISTORY_MARKER_PREFIX, MarkerProjection, MarkerResolution, PROJECTION_DELIMITER_PREFIX,
     history_marker_references, render_history_marker, resolve_request_markers,
@@ -30,10 +32,8 @@ pub use syntax::{
     render_md_thinking_end, render_md_thinking_start, request_needs_marker_resolution,
     strip_markers_text, valid_reference,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use syntax::{
-    render_history_marker_reference, render_preview_projection_span, render_text_projection_span,
-};
+#[cfg(test)]
+pub use syntax::{render_history_marker_reference, render_preview_projection_span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

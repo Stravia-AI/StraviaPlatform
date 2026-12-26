@@ -1,7 +1,10 @@
 import { getContext, setContext } from 'svelte'
 
 export interface InteractionCanvasState {
+  readonly chainNames: ReadonlyMap<string, string>
+  readonly highlightedId?: string
   readonly suppressPreviewHover: boolean
+  lockPreview(): () => void
 }
 
 const INTERACTION_CANVAS_CONTEXT = Symbol('interaction-canvas-state')

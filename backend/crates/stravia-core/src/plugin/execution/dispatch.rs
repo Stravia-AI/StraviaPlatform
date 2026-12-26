@@ -34,7 +34,7 @@ use super::snapshot::{
     selected_channel,
 };
 use super::{
-    ModelTurnRegistration, PreparedVendorExecution, VendorCallContext, VendorExecution,
+    ModelTurnRegistration, PreparedVendorExecution, ProbeRetry, VendorCallContext, VendorExecution,
     VendorFailureCredentialVersion, VendorRequest, VendorSessionScope,
 };
 
@@ -44,6 +44,23 @@ impl Gateway {
         prepared: PreparedVendorExecution,
         request: VendorRequest,
         context: &VendorCallContext,
+    ) -> anyhow::Result<VendorExecution> {
+        self.execute_prepared_vendor_with_retry(
+            prepared,
+            request,
+            context,
+            &mut ProbeRetry::default(),
+        )
+        .await
+    }
+
+    /// 后台只读检查可显式提供一次瞬断预算。退避只包围单次发送，不重走 OAuth 恢复。
+    pub async fn execute_prepared_vendor_with_retry(
+        &self,
+        prepared: PreparedVendorExecution,
+        request: VendorRequest,
+        context: &VendorCallContext,
+        retry: &mut ProbeRetry,
     ) -> anyhow::Result<VendorExecution> {
         if matches!(&request, VendorRequest::Allowance(input) if input.reset.is_some()) {
             return self
@@ -62,8 +79,10 @@ impl Gateway {
                 .await;
         }
 
-        let error = match self
-            .execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+        let error = match retry
+            .run(context, || {
+                self.execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+            })
             .await
         {
             Ok(execution) => return Ok(execution),
@@ -122,8 +141,10 @@ impl Gateway {
             )
             .await?;
         let mut version = refreshed.credential_version();
-        let result = self
-            .execute_prepared_vendor_once(refreshed.clone(), request, context)
+        let result = retry
+            .run(context, || {
+                self.execute_prepared_vendor_once(refreshed.clone(), request.clone(), context)
+            })
             .await;
         if let Err(error) = &result {
             if let Some(signal) = error
@@ -539,7 +560,11 @@ impl Gateway {
             None
         };
         operation.ensure_current()?;
-        let network = VendorNetwork::new(
+        let probe = matches!(
+            request.operation(),
+            Operation::Discover | Operation::Allowance
+        );
+        let mut network = VendorNetwork::new(
             Arc::clone(&self.vendor_transport),
             VendorNetworkConfig {
                 shapes: Arc::clone(&plugin.shapes),
@@ -551,6 +576,9 @@ impl Gateway {
             context.cancellation.clone(),
             provider.protocol.clone(),
         );
+        if probe {
+            network.transient_probe_failure = Some(Arc::default());
+        }
         let network = if let Some(sink) = context.operation_sink.clone() {
             network.with_operation_sink(Some(sink))
         } else {
@@ -672,7 +700,18 @@ impl Gateway {
                     }
                     output
                 }
-                Err(err) => {
+                Err(mut err) => {
+                    // 发现和额度诊断会进入平台错误链；仅此处还持有本次调用的动态凭据集合。
+                    if probe
+                        && let RuntimeError::Plugin { diagnostic_message, .. } = &mut err {
+                        let transient = services.network.transient_probe_failure.as_ref()
+                            .is_some_and(|failure| failure.lock().as_ref() == Some(diagnostic_message));
+                        services.secrets.text(diagnostic_message);
+                        if transient {
+                            let marker = super::TransientProbeFailure(err.to_string());
+                            return Err(anyhow::Error::new(err).context(marker));
+                        }
+                    }
                     if let RuntimeError::Plugin { kind, .. } = &err
                         && let Some(emitter) = &services.prefix_diagnostics
                     {

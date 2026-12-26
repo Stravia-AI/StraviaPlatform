@@ -43,6 +43,7 @@ tracing = { workspace = true }
 tungstenite-deflate = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [dev-dependencies]
 stravia-worker = { path = ".", features = ["test-support"] }

@@ -1,0 +1,390 @@
+use std::net::SocketAddr;
+
+use axum::{
+    Extension, Json, Router,
+    body::{Body, to_bytes},
+    extract::ConnectInfo,
+    http::{Method, Request, StatusCode, Version, header},
+    response::Response,
+    routing::{any, get, post},
+};
+use serde_json::{Value, json};
+use stravia_api_contract::{AdminOriginContext, CommitState, ErrorEnvelope, RequestOrigin};
+use tower::ServiceExt;
+
+use super::{desktop_gateway_and_token, gateway_and_token};
+use crate::{AdminEntryPolicy, AdminMode, MountedHttpRoutes};
+
+#[tokio::test]
+async fn server_origin_tracks_only_trusted_transport_metadata() {
+    let routes = Router::new().route(
+        "/entry",
+        get(
+            |Extension(origin): Extension<RequestOrigin>,
+             Extension(context): Extension<AdminOriginContext>| async move {
+                assert!(context.allows_origin_header(Some(origin.as_str())));
+                origin.as_str().to_owned()
+            },
+        ),
+    );
+    let (app, _, _dir) = gateway_and_token(
+        MountedHttpRoutes::default().with_extra_public_routes(routes),
+        AdminMode::Server,
+        AdminEntryPolicy::new(&[], &["192.0.2.0/24".into()]).unwrap(),
+    )
+    .await;
+    for (peer, origin, expected) in [
+        ("198.51.100.1:1", "http://local", true),
+        ("198.51.100.1:1", "https://admin.example", false),
+        ("192.0.2.1:1", "https://admin.example", true),
+        ("192.0.2.1:1", "http://admin.example", false),
+        ("192.0.2.1:1", "https://admin.example:443", false),
+    ] {
+        let request = Request::builder()
+            .uri("/api/v1/entry")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .header(header::HOST, "local:80")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "admin.example:443")
+            .header(header::UPGRADE, "h2c, WebSocket")
+            .header(header::ORIGIN, origin)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        if expected {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(to_bytes(response.into_body(), 128).await.unwrap(), origin);
+        } else {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+    let request = Request::builder()
+        .uri("/api/v1/entry")
+        .extension(ConnectInfo("192.0.2.1:1".parse::<SocketAddr>().unwrap()))
+        .header(header::HOST, "local")
+        .header("x-forwarded-proto", "https,http")
+        .header("x-forwarded-host", "admin.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.oneshot(request).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn server_admin_extensions_share_strict_write_and_upgrade_origins() {
+    let routes = Router::new().route(
+        "/secure",
+        any(
+            |Extension(origin): Extension<RequestOrigin>,
+             Extension(context): Extension<AdminOriginContext>| async move {
+                assert!(
+                    matches!(context, AdminOriginContext::Server(ref entry) if entry == &origin)
+                );
+                origin.as_str().to_owned()
+            },
+        ),
+    );
+    let (app, token, _dir) = gateway_and_token(
+        MountedHttpRoutes::default().with_extra_admin_routes(routes),
+        AdminMode::Server,
+        AdminEntryPolicy::new(&[], &["192.0.2.1".into()]).unwrap(),
+    )
+    .await;
+    for method in [Method::GET, Method::POST] {
+        for origin in [
+            "https://admin.example",
+            "HTTPS://Admin.Example:443/",
+            "tauri://localhost",
+            "http://tauri.localhost",
+        ] {
+            let mut request = Request::builder()
+                .uri("/api/v1/secure")
+                .method(method.clone())
+                .extension(ConnectInfo("192.0.2.1:1".parse::<SocketAddr>().unwrap()))
+                .header(header::HOST, "local")
+                .header("x-forwarded-proto", "https")
+                .header("x-forwarded-host", "admin.example:443")
+                .header(
+                    header::COOKIE,
+                    format!("{}={token}", crate::http_auth::ACCESS_COOKIE),
+                )
+                .header(header::ORIGIN, origin);
+            request = if method == Method::GET {
+                request.header(header::UPGRADE, "websocket")
+            } else {
+                request.header(crate::http_auth::CSRF_HEADER, "1")
+            };
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            if origin == "https://admin.example" {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(to_bytes(response.into_body(), 128).await.unwrap(), origin);
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{method} {origin}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn extended_connect_requires_one_allowed_origin_on_both_route_classes() {
+    let routes = MountedHttpRoutes::default()
+        .with_extra_public_routes(Router::new().route("/open", any(|| async { StatusCode::OK })))
+        .with_extra_admin_routes(Router::new().route("/private", any(|| async { StatusCode::OK })));
+    let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+    for path in ["/api/v1/open", "/api/v1/private"] {
+        for (origins, status) in [
+            (vec![], StatusCode::FORBIDDEN),
+            (vec!["https://other.example"], StatusCode::FORBIDDEN),
+            (
+                vec!["tauri://localhost", "tauri://localhost"],
+                StatusCode::FORBIDDEN,
+            ),
+            (vec!["tauri://localhost"], StatusCode::OK),
+        ] {
+            let mut request = Request::builder()
+                .uri(path)
+                .method(Method::CONNECT)
+                .version(Version::HTTP_2);
+            if path.ends_with("private") {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            for origin in origins {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn desktop_ws_guard_applies_to_both_route_classes_only_on_upgrade() {
+    let routes = MountedHttpRoutes::default()
+        .with_extra_public_routes(Router::new().route("/open", get(|| async { "open" })))
+        .with_extra_admin_routes(Router::new().route("/private", get(|| async { "private" })));
+    let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+    for path in ["/api/v1/open", "/api/v1/private"] {
+        for (origins, allowed) in [
+            (vec![], false),
+            (vec!["tauri://localhost"], true),
+            (vec!["http://tauri.localhost"], true),
+            (vec!["https://tauri.localhost"], false),
+            (vec!["tauri://localhost", "tauri://localhost"], false),
+            (vec!["*"], false),
+        ] {
+            let mut request = Request::builder()
+                .uri(path)
+                .header(header::UPGRADE, "websocket");
+            if path.ends_with("private") {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            for origin in origins {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            );
+        }
+    }
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/open")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn extension_success_and_upgrade_do_not_poll_streams() {
+    let routes = Router::new().route(
+        "/stream/{status}",
+        get(
+            |axum::extract::Path(status): axum::extract::Path<u16>| async move {
+                let stream = futures::stream::poll_fn::<std::io::Result<bytes::Bytes>, _>(|_| {
+                    panic!("stream was buffered")
+                });
+                Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            },
+        ),
+    );
+    let (app, _, _dir) =
+        desktop_gateway_and_token(MountedHttpRoutes::default().with_extra_public_routes(routes))
+            .await;
+    for status in [101, 200] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/stream/{status}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_bounded_valid_json_envelopes_can_publish_server_error_details() {
+    let routes = Router::new().route("/fail/{case}", get(|axum::extract::Path(case): axum::extract::Path<String>| async move {
+        let mut body = json!({"code":"CUSTOM", "message":"private detail", "commit_state":"none", "retryable":false});
+        let mut content_type = "application/json; charset=utf-8";
+        match case.as_str() {
+            "plain" => content_type = "text/plain",
+            "code" => body["code"] = json!("  "),
+            "message" => body["message"] = json!("\t"),
+            "params" => body["params"] = json!([1]),
+            "chain" => body = json!({"error":{"cause":"private detail"}}),
+            "large" => body["message"] = json!("x".repeat(1024 * 1024)),
+            "valid" => body["message"] = json!("Safe message"),
+            _ => unreachable!(),
+        }
+        Response::builder().status(502).header(header::CONTENT_TYPE, content_type).header(header::TRANSFER_ENCODING, "chunked").body(Body::from(body.to_string())).unwrap()
+    }));
+    let (app, _, _dir) =
+        desktop_gateway_and_token(MountedHttpRoutes::default().with_extra_public_routes(routes))
+            .await;
+    for case in [
+        "plain", "code", "message", "params", "chain", "large", "valid",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/fail/{case}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let chunked = response.headers().contains_key(header::TRANSFER_ENCODING);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: ErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            error.code,
+            if case == "valid" {
+                "CUSTOM"
+            } else {
+                "INTERNAL_ERROR"
+            },
+            "{case}"
+        );
+        assert!(!chunked);
+        assert!(!String::from_utf8_lossy(&bytes).contains("private detail"));
+    }
+}
+
+#[tokio::test]
+async fn extensions_keep_typed_errors_and_hide_unstructured_failures() {
+    let typed = ErrorEnvelope {
+        field: Some("id".into()),
+        params: Some(json!({"count":2})),
+        blockers: Some(vec![json!({"id":1})]),
+        commit_state: CommitState::Partial,
+        retryable: true,
+        ..ErrorEnvelope::new("PARTIAL", "Reload first.")
+    };
+    let expected = serde_json::to_value(typed).unwrap();
+    let body = expected.clone();
+    let routes = MountedHttpRoutes::default()
+        .with_extra_admin_routes(Router::new().route(
+            "/typed",
+            get(move || async move { (StatusCode::SERVICE_UNAVAILABLE, Json(body)) }),
+        ))
+        .with_extra_public_routes(
+            Router::new()
+                .route("/deny", get(|| async { StatusCode::FORBIDDEN }))
+                .route("/down", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+                .route(
+                    "/failed",
+                    post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "private detail") }),
+                )
+                .route("/invalid", post(|Json(_): Json<Value>| async {})),
+        );
+    let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+    let docs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/openapi.json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs.status(), StatusCode::OK);
+    let body = to_bytes(docs.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let [("admin", admin), ..] = crate::operations::documents(None).unwrap() else {
+        panic!("missing admin document")
+    };
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        serde_json::to_value(admin).unwrap()
+    );
+    for (path, method, status, code) in [
+        ("typed", "GET", 503, "PARTIAL"),
+        ("deny", "GET", 403, "FORBIDDEN"),
+        ("down", "GET", 503, "INTERNAL_ERROR"),
+        ("failed", "POST", 500, "INTERNAL_ERROR"),
+        ("invalid", "POST", 400, "BAD_REQUEST"),
+    ] {
+        let request = Request::builder()
+            .uri(format!("/api/v1/{path}"))
+            .method(method)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{"))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let error: ErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.code, code);
+        assert!(!String::from_utf8_lossy(&bytes).contains("private detail"));
+        if path == "typed" {
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+        if path == "failed" {
+            assert!(matches!(error.commit_state, CommitState::Unknown));
+        }
+    }
+}

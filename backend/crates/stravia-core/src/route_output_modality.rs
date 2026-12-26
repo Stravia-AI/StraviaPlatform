@@ -1,7 +1,7 @@
+use crate::db::models::{PutRoute, RouteConfig, RoutePurpose};
+use crate::storage::sql::config::SqlBackendConfig;
+use crate::storage::{PostgresStorage, SqliteStorage, Storage};
 use serde_json::{Value, json};
-use stravia_core::db::models::{PutRoute, RouteConfig, RoutePurpose};
-use stravia_core::storage::sql::config::SqlBackendConfig;
-use stravia_core::storage::{PostgresStorage, SqliteStorage, Storage};
 
 const HISTORICAL_ROUTES: &str = r#"
 INSERT INTO providers (id, name, protocol, base_url, api_key)
@@ -161,7 +161,7 @@ async fn assert_reconstructed(storage: &dyn Storage) -> anyhow::Result<()> {
 async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let db_path = directory.path().join("routes.db");
-    stravia_core::test_support::seed_sqlite_file_through(&db_path, version).await?;
+    crate::test_support::seed_sqlite_file_through(&db_path, version).await?;
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&db_path)
         .create_if_missing(true)
@@ -176,7 +176,7 @@ async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
             .execute(&pool)
             .await?;
     }
-    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+    crate::migrations::migrate_sqlite(&pool, None).await?;
     let storage = SqliteStorage::from_pool(pool.clone());
     upgrade_and_preserve(&storage).await?;
     if version >= 21 {
@@ -205,7 +205,7 @@ async fn sqlite_upgrade(version: i64) -> anyhow::Result<()> {
         .max_connections(1)
         .connect_with(options)
         .await?;
-    stravia_core::migrations::migrate_sqlite(&pool, None).await?;
+    crate::migrations::migrate_sqlite(&pool, None).await?;
     assert_reconstructed(&SqliteStorage::from_pool(pool.clone())).await?;
     pool.close().await;
     Ok(())
@@ -220,7 +220,7 @@ async fn sqlite_upgrade_defaults_unconfigured_routes_to_text_and_preserves_ident
 
 async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
     let url = std::env::var("DB_URL")?;
-    let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_through(
+    let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
         &url,
         "stravia_route_modality",
         version,
@@ -236,7 +236,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                 .execute(&pool)
                 .await?;
         }
-        stravia_core::migrations::migrate_postgres(&pool, None).await?;
+        crate::migrations::migrate_postgres(&pool, None).await?;
         let config = SqlBackendConfig::with_url(storage_url);
         let storage = PostgresStorage::connect(config.clone()).await?;
         let assertions = async {
@@ -260,7 +260,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                     .is_err()
             );
         }
-        stravia_core::migrations::migrate_postgres(&pool, None).await?;
+        crate::migrations::migrate_postgres(&pool, None).await?;
         let reconstructed = PostgresStorage::connect(config).await?;
         let assertions = assert_reconstructed(&reconstructed).await;
         reconstructed.pool().close().await;

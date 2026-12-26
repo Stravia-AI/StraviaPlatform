@@ -1,7 +1,50 @@
 import { formatExactCount } from '#lib/format.js'
 import { payloadCount, payloadRecord, payloadString } from '#lib/observation-payload.js'
 import * as m from '#lib/paraglide/messages.js'
-import type { PrefixDiagnosticsCheckpoint, RunDetail } from '#lib/types/observation.js'
+import type { ConfirmedUsage, PrefixDiagnosticsCheckpoint, RunDetail } from '#lib/types/observation.js'
+
+// 管理读面逐尝试扣除了缓存读，缓存写仍在 input_tokens 中。覆盖不完整时两列可能来自不同尝试。
+export function diagnosticCacheRatio(
+  usage: Pick<ConfirmedUsage, 'input_tokens' | 'cache_read_tokens' | 'cache_write_tokens' | 'coverage'>,
+): number | null {
+  const { input_tokens: input, cache_read_tokens: read, coverage } = usage
+  if (coverage?.missing_input_tokens || coverage?.missing_cache_read_tokens) return null
+  if (
+    input == null ||
+    read == null ||
+    input < 0 ||
+    read < 0 ||
+    !Number.isSafeInteger(input) ||
+    !Number.isSafeInteger(read)
+  )
+    return null
+  const total = input + read
+  return total > 0 && Number.isSafeInteger(total) ? read / total : null
+}
+
+export function simplePrefixSummary(diag: PrefixDiagnosticsCheckpoint) {
+  const changes: string[] = []
+  if (diag.provider_switched) changes.push(m.observation_diag_switched())
+  if (diag.divergence_item_index != null)
+    changes.push(m.observation_diag_fork({ index: formatExactCount(diag.divergence_item_index) }))
+  for (const item of formatPrefixDiagnostics(diag).layer2) {
+    if (item.warning && item.key.endsWith('_count')) changes.push(`${item.label} ${item.value}`)
+  }
+  const total = formatExactCount(diag.total_items)
+  const trimmed = diag.continuation_trimmed_items
+  const context = [
+    trimmed > 0 || diag.affinity_source === 'continuation' ? m.observation_diag_resume_channel() : null,
+    diag.affinity_source && diag.affinity_source !== 'continuation'
+      ? prefixAffinitySourceLabel(diag.affinity_source, true)
+      : null,
+    trimmed > 0
+      ? m.observation_diag_items({ total, trimmed: formatExactCount(trimmed) })
+      : m.observation_diag_total({ total }),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return { context, changes }
+}
 
 export interface PrefixDiagnosticsMetricItem {
   key: string
@@ -118,24 +161,26 @@ export function extractPrefixDiagnosticsList(checkpoints: readonly unknown[]): P
 }
 
 /** 路由亲和命中来源的本地化展示文案；无来源时返回中性 `—`。 */
-export function prefixAffinitySourceLabel(source: string | null | undefined): string {
+export function prefixAffinitySourceLabel(source: string | null | undefined, simple = false): string {
   switch (source) {
     case 'conversation':
-      return m.observation_prefix_diagnostics_affinity_conversation()
+      return simple
+        ? m.observation_diag_conversation_channel()
+        : m.observation_prefix_diagnostics_affinity_conversation()
     case 'prefix_cache':
-      return m.observation_prefix_diagnostics_affinity_prefix_cache()
+      return simple ? m.observation_diag_prefix_channel() : m.observation_prefix_diagnostics_affinity_prefix_cache()
     case 'continuation':
-      return m.observation_prefix_diagnostics_affinity_continuation()
+      return simple ? m.observation_diag_resume_channel() : m.observation_prefix_diagnostics_affinity_continuation()
     case 'last_selected':
-      return m.observation_prefix_diagnostics_affinity_last_selected()
+      return simple ? m.observation_diag_last_channel() : m.observation_prefix_diagnostics_affinity_last_selected()
     default:
-      return source?.trim() ? source.trim() : '—'
+      return source?.trim() || (simple ? m.observation_diag_no_channel() : '—')
   }
 }
 
 /** 格式化 Layer 1 前缀匹配单元摘要；无基线时不伪造 `0`。 */
 export function formatPrefixMatchUnits(matched: number | null | undefined, totalUnits: number): string {
-  if (matched == null) return `${m.observation_prefix_diagnostics_no_baseline()} / ${formatExactCount(totalUnits)}`
+  if (matched == null) return m.observation_prefix_diagnostics_no_baseline({ total: formatExactCount(totalUnits) })
   return `${formatExactCount(matched)} / ${formatExactCount(totalUnits)}`
 }
 

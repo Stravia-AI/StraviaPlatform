@@ -280,6 +280,7 @@ pub(crate) struct VendorNetwork {
     cancellation: CancellationToken,
     protocol: String,
     sink: Option<Arc<dyn crate::flight_recorder::OperationSink>>,
+    pub(super) transient_probe_failure: Option<Arc<parking_lot::Mutex<Option<String>>>>,
     model_turn_id: Option<String>,
     attempt_id: Option<String>,
     websocket_pool: Option<Arc<VendorWebSocketPool>>,
@@ -355,6 +356,7 @@ impl VendorNetwork {
             cancellation,
             protocol,
             sink: None,
+            transient_probe_failure: None,
             model_turn_id: None,
             attempt_id: None,
             websocket_pool: None,
@@ -841,7 +843,7 @@ impl VendorNetwork {
         transport_name: &'static str,
         message_type: &'static str,
         body: Bytes,
-    ) -> Option<Box<dyn FnOnce(transport::RequestHead) + Send>> {
+    ) -> Option<Box<dyn FnMut(transport::RequestHead) + Send>> {
         self.sink.as_ref()?;
         let network = self.clone();
         Some(Box::new(move |head| {
@@ -854,7 +856,7 @@ impl VendorNetwork {
                     status_code: None,
                     headers: Some(&head.fields),
                 },
-                || crate::interaction_observation::WirePayload::Bytes(body),
+                || crate::interaction_observation::WirePayload::Bytes(body.clone()),
             );
         }))
     }
@@ -1012,12 +1014,51 @@ impl VendorNetwork {
         Ok(response)
     }
 
+    fn set_probe_failure(&self, message: Option<&str>) {
+        if let Some(failure) = &self.transient_probe_failure {
+            *failure.lock() = message.map(str::to_owned);
+        }
+    }
+
+    fn transport_failure(&self, error: transport::TransportError) -> HostFailure {
+        use transport::TransportError::*;
+        let stage = match &error {
+            Dns(_) => "dns",
+            Connect(_) => "connect",
+            Proxy(_) => "proxy",
+            Tls(_) => "tls",
+            Protocol(_) | Disconnected(_) => "protocol",
+            Timeout(_) => "timeout",
+            Cancelled => "cancelled",
+        };
+        let transient = matches!(error, Dns(_) | Connect(_) | Tls(_) | Disconnected(_));
+        let message = transport_cause(&error);
+        if let Some(sink) = &self.sink {
+            sink.record_error_cause(crate::flight_recorder::ErrorCause {
+                layer: "plugin_network".into(),
+                component: stage.into(),
+                plugin_id: None,
+                plugin_digest: None,
+                code: "upstream_transport_failed".into(),
+                kind: "transport".into(),
+                retryable: transient,
+                http_status: None,
+                upstream_code: None,
+                message: message.clone(),
+            });
+        }
+        let message = format!("upstream transport failed: {message}");
+        self.set_probe_failure(transient.then_some(&message));
+        HostFailure::upstream(Some(AiErrorKind::ServiceUnavailable), None, None, message)
+    }
+
     async fn send_http(
         &self,
         plan: HttpSendPlan,
         options: net::Options,
         route: NetworkRoute,
     ) -> Result<UpstreamResponse, HostFailure> {
+        self.set_probe_failure(None);
         let HttpSendPlan {
             mut method,
             mut url,
@@ -1052,13 +1093,23 @@ impl VendorNetwork {
                 ),
             };
             let response = async {
-                    tokio::select! {
-                        _ = self.cancelled() => Err(cancelled()),
-                        result = self.transport.send(request, route.clone()) => result.map_err(transport_failure),
-                    }
-                }.instrument(tracing::info_span!(
-                    target: "stravia::perf", "upstream.http.response_headers.wait"
-                )).await?;
+                tokio::select! {
+                    _ = self.cancelled() => Err(cancelled()),
+                    // 有 RPM 准入的请求不能绕过逐次发送计数。
+                    result = async {
+                        if self.send_admission.is_some() {
+                            self.transport.send_http(request, route.clone(), false).await
+                        } else {
+                            self.transport.send(request, route.clone()).await
+                        }
+                    } => result.map_err(|error| self.transport_failure(error)),
+                }
+            }
+            .instrument(tracing::info_span!(
+                target: "stravia::perf", "upstream.http.response_headers.wait"
+            ))
+            .await?;
+            self.set_probe_failure(None);
             #[cfg(test)]
             if let Some(capture) = self.transport.diagnostic_capture() {
                 capture.observe_head(response.head.status, &response.head.fields);
@@ -1968,7 +2019,10 @@ fn transport_cause(error: &(impl std::error::Error + ?Sized)) -> String {
         let _ = write!(cause, ": {error}");
         source = error.source();
     }
-    crate::interaction_observation::redact_text(&cause)
+    crate::flight_recorder::redaction::scrub_diagnostic_text(&cause)
+        .chars()
+        .take(1024)
+        .collect()
 }
 
 fn transport_failure(error: impl std::error::Error) -> HostFailure {

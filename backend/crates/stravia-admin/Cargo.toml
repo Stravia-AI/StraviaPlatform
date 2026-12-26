@@ -50,14 +50,15 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 zip = { workspace = true }
+stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [build-dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+stravia-core-test-support = { workspace = true }
 stravia-core = { workspace = true, features = ["test-support"] }
-stravia-observation = { workspace = true, features = ["test-support"] }
 async-compression = { workspace = true }
 axum = { workspace = true, features = ["http1", "ws"] }
 bytes = { workspace = true }
@@ -75,6 +76,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 tokio-rustls = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }
 tower = { workspace = true }
+tracing-subscriber = { workspace = true }
 tungstenite-deflate = { workspace = true }
 wat = { workspace = true }
 zstd = { workspace = true }

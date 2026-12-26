@@ -12,11 +12,13 @@ import {
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
 import { formatAudioDuration, formatCharCount, formatImageCount } from '#lib/physical-metrics.js'
 import * as m from '#lib/paraglide/messages.js'
+import type { DiagnosticMode } from '#lib/observation-diagnostic-mode.js'
+import type { RunMetrics } from '#lib/observation-timeline.js'
 import type { ObservationEvent } from '#lib/types/observation.js'
 
 type EventSummary = {
   title: string
-  facts: Array<{ label: string; value: string; count?: number }>
+  facts: Array<{ label: string; value: string; count?: number; hideLabel?: boolean }>
   note?: string
   tone: 'neutral' | 'success' | 'warning' | 'error'
 }
@@ -77,7 +79,21 @@ function observationGapNote(reason: string | undefined): string {
   return m.observation_event_gap_note()
 }
 
-function statusLabel(status: string): string {
+export function diagnosticProviderName(name: string | null): string | null {
+  if (!name) return null
+  const words = name.trim().split(/\s+/u)
+  // 只处理开头完整重复的短名称，保留后缀、相似词及原始记录。
+  for (let n = Math.min(4, Math.floor(words.length / 2)); n > 0; n--) {
+    if (words.slice(0, n).every((word, i) => word === words[n + i])) return words.slice(n).join(' ')
+  }
+  return name.trim()
+}
+
+export function diagnosticStatusLabel(status: string, mode?: DiagnosticMode): string {
+  if (mode === 'simple') {
+    if (status === 'superseded') return m.observation_diag_superseded()
+    if (status === 'waiting_client') return m.observation_diag_waiting()
+  }
   switch (status) {
     case 'completed':
     case 'failed':
@@ -120,7 +136,11 @@ export function observationStatusTone(status: unknown): EventSummary['tone'] {
 }
 
 /** 为日志生成展示读数；计数另保留同口径的精确值，原始事件不变。 */
-export function observationEventSummary(event: ObservationEvent): EventSummary {
+export function observationEventSummary(
+  event: ObservationEvent,
+  mode?: DiagnosticMode,
+  run?: RunMetrics,
+): EventSummary {
   const known = Object.hasOwn(TITLES, event.kind)
   const summary: EventSummary = {
     title: known ? TITLES[event.kind]() : m.observation_event_unknown(),
@@ -132,9 +152,11 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
     return summary
   }
   const payload = record(event.payload)
-  const add = (label: string, value: unknown) => {
+  const simple = mode === 'simple'
+  const summarized = mode != null && run?.singleAttemptId != null && run.singleAttemptId === payload.attempt_id
+  const add = (label: string, value: unknown, hideLabel = false) => {
     const content = text(value)
-    if (content) summary.facts.push({ label, value: content })
+    if (content) summary.facts.push(hideLabel ? { label, value: content, hideLabel } : { label, value: content })
   }
   const duration = (key: string, label: string) => {
     if (count(payload[key])) add(label, formatLatency(payload[key]))
@@ -146,7 +168,7 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
   }
   const result = () => {
     const status = text(payload.status)
-    if (status) add(m.observation_event_result(), statusLabel(status))
+    if (status) add(m.observation_event_result(), diagnosticStatusLabel(status, mode), simple)
     summary.tone = observationStatusTone(payload.status)
   }
   switch (event.kind) {
@@ -154,6 +176,11 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
       add(m.observation_chat_model(), text(payload.model_display_name) ?? payload.route_id)
       break
     case 'target_attempt_started': {
+      if (simple && summarized) {
+        summary.title = m.observation_diag_request()
+        add(m.observation_protocol(), payload.protocol)
+        break
+      }
       const backend = resolveExecutionBackend({
         backend_kind: payloadString(payload.backend_kind),
         provider_id: payloadString(payload.provider_id),
@@ -165,9 +192,14 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
       if (backend.isWorker) {
         if (backend.label !== '—') add(m.observation_execution_backend(), backend.label)
       } else {
-        add(m.observation_event_model_service(), payload.provider_name)
+        if (simple) summary.title = m.observation_diag_request()
+        add(
+          m.observation_event_model_service(),
+          diagnosticProviderName(payloadString(payload.provider_name) ?? null),
+          mode != null,
+        )
       }
-      add(m.observation_chat_model(), payload.upstream_model)
+      add(m.observation_chat_model(), payload.upstream_model, simple)
       add(m.observation_protocol(), payload.protocol)
       break
     }
@@ -191,8 +223,10 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
       if (event.kind === 'target_attempt_finished') {
         httpStatus()
         add(m.observation_error_code(), payload.error_code)
-        duration('first_token_ms', m.observation_event_first_token())
-        duration('duration_ms', m.observation_duration())
+        if (simple) summary.title = m.observation_diag_response()
+        if (!summarized || run.firstTokenMs !== payload.first_token_ms)
+          duration('first_token_ms', mode ? m.logs_first_token_short() : m.observation_event_first_token())
+        if (!summarized || run.durationMs !== payload.duration_ms) duration('duration_ms', m.observation_duration())
         // 确认用量随完成事件同载荷返回（含失败/中断的部分用量），管理面 input 已减缓存读。
         const usage = record(payload.usage)
         const usageFields: Array<[string, () => string]> = [
@@ -201,7 +235,7 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
           ['cache_read_tokens', m.observation_event_tokens_cache_read],
           ['cache_write_tokens', m.observation_event_tokens_cache_write],
         ]
-        for (const [key, label] of usageFields) {
+        for (const [key, label] of simple ? [] : usageFields) {
           const raw = usage[key]
           if (!count(raw)) continue
           const value =
@@ -230,7 +264,8 @@ export function observationEventSummary(event: ObservationEvent): EventSummary {
         if (audioDurationMs != null && audioDurationMs > 0) {
           add(m.stats_audio_duration(), formatAudioDuration(audioDurationMs))
         }
-        add(m.logs_token_speed(), formatTps(computeTps(attemptTpsInput(payload))))
+        const tps = computeTps(attemptTpsInput(payload))
+        if ((!mode || tps != null) && (!summarized || tps !== run.tps)) add(m.logs_token_speed(), formatTps(tps))
         // Amounts are frozen at attempt end; subscription costs are equivalent usage cost, not actual cost.
         const costBasis = text(payload.cost_basis)
         if (costBasis) {

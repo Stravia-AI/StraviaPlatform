@@ -281,7 +281,7 @@ impl<'a> RouteModule<'a> {
         provider_id: &str,
     ) -> Result<Vec<String>, RouteModelDiscoveryError> {
         let discovered =
-            model_discovery::discover_provider_models(self.gw, provider_id, None).await?;
+            model_discovery::discover_provider_models(self.gw, provider_id, false, None).await?;
         let _publication_guard = discovered.write_fence().await.map_err(|error| {
             RouteModelDiscoveryError::DiscoverySetup {
                 provider_id: provider_id.to_owned(),

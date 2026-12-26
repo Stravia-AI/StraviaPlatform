@@ -11,6 +11,32 @@ use crate::error::ResourceInUseError;
 use crate::storage::memory_workers::MemoryWorkerRouteBinding;
 use stravia_worker::{CreateWorker, NoopWorkerDeleteGuard};
 
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn shared_worker_storage_contract() -> anyhow::Result<()> {
+    use super::pg18::Pg18DomainStore;
+    use chrono::DateTime;
+    use stravia_core_test_support::Pg18V2TestDb;
+
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = db.pool().primary();
+    let partitions = stravia_db::PartitionMaintainer::new(pool.clone());
+    for spec in stravia_db::CE_MONTHLY_PARTITION_TABLES {
+        if spec.parent_table.starts_with("worker_telemetry_") {
+            partitions
+                .ensure_monthly_partitions(spec, DateTime::UNIX_EPOCH)
+                .await?;
+        }
+    }
+    sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at) VALUES('dl-art','user','audio/wav',10,'dl-art','ready',now()+interval '1 hour')").execute(pool).await?;
+    verify_worker_storage_contract(
+        Arc::new(Pg18DomainStore::new(db.pool().clone())),
+        Some("dl-art"),
+    )
+    .await?;
+    db.cleanup().await
+}
+
 fn remote_worker_input(name: &str) -> CreateWorker {
     CreateWorker {
         deployment_mode: DeploymentMode::Remote,

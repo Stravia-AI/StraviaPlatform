@@ -1,3 +1,4 @@
+import { chainNames } from '#lib/observation-chain-names.js'
 import { SvelteSet } from 'svelte/reactivity'
 import {
   ObservationWorkspaceController,
@@ -69,6 +70,7 @@ export class ObservationWorkspace {
   minRunsFilter = $state(1)
   activeFilterCount = $state(0)
   canvasRoots = $state.raw<ForestRoot[]>([])
+  readonly chainNames = $derived(chainNames(this.canvasRoots.map((root) => root.id)))
   latestInteraction = $state.raw<InteractionSummary>()
   selectedPath = $state.raw<Set<string>>(new SvelteSet())
   selectedMigrated = $state.raw<string>()
@@ -163,6 +165,7 @@ export class ObservationWorkspace {
   refreshSelectedDetail = (): Promise<void> => this.#controller.refreshSelectedDetail()
   loadClientErrors = (replace = true): Promise<void> => this.#controller.loadClientErrors(replace)
   loadUpstreamErrors = (replace = true): Promise<void> => this.#controller.loadUpstreamErrors(replace)
+  focusActive = (item: InteractionSummary) => this.#controller.focusActive(item)
   pauseFollow = (): void => this.#controller.pauseFollow()
   resumeFollow = (): void => this.#controller.resumeFollow()
   bundleTarget = () => this.#controller.bundleTarget()

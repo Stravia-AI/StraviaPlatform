@@ -74,6 +74,7 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
         <InteractionCanvas
           bind:this={canvas}
           roots={ws.canvasRoots}
+          chainNames={ws.chainNames}
           selectedId={ws.selectedInteraction?.id}
           {selectedOutputPreview}
           selectedOutputActive={ws.selectedLiveActive}
@@ -88,6 +89,7 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
           onselect={oninspect}
           onloadmore={() => void ws.loadNextRootBatch()}
           onfitall={() => void ws.fitAll()}
+          onactive={ws.focusActive}
           onmanualmove={() => ws.pauseFollow()}
           onfollow={() => ws.resumeFollow()} />
       </SvelteFlowProvider>

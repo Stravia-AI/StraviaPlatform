@@ -20,6 +20,58 @@ use utoipa::openapi::{
 };
 use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
 
+fn valid_error_envelope(body: &ErrorEnvelope) -> bool {
+    !body.code.trim().is_empty()
+        && !body.message.trim().is_empty()
+        && body.params.as_ref().is_none_or(Value::is_object)
+}
+
+/// 扩展不在静态操作目录中。只信任完整的契约错误，不透传提取器或内部错误文本。
+pub(crate) async fn normalize_extension_failure(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let mut types = parts.headers.get_all(header::CONTENT_TYPE).iter();
+    let json = types
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+        && types.next().is_none();
+    let envelope = if json {
+        match to_bytes(body, 1024 * 1024).await {
+            Ok(bytes) => serde_json::from_slice::<ErrorEnvelope>(&bytes)
+                .ok()
+                .filter(valid_error_envelope),
+            Err(error) => {
+                tracing::warn!(%error, "failed to read extension error");
+                None
+            }
+        }
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        if status.is_server_error() {
+            ErrorEnvelope::internal_error(CommitState::Unknown)
+        } else {
+            let reason = status.canonical_reason().unwrap_or("Request rejected");
+            ErrorEnvelope::new(reason.replace(' ', "_").to_ascii_uppercase(), reason)
+        }
+    });
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Json(envelope).into_response().into_body())
+}
+
 /// 仅转换静态操作的错误，覆盖授权、提取器拒绝及既有业务错误。成功响应不缓冲。
 pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response {
     let read = request
@@ -218,11 +270,7 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
     } else if payload.get("commit_state").is_some() || payload.get("retryable").is_some() {
         let typed = serde_json::from_value::<ErrorEnvelope>(payload)
             .ok()
-            .filter(|body| {
-                !body.code.trim().is_empty()
-                    && !body.message.trim().is_empty()
-                    && body.params.as_ref().is_none_or(Value::is_object)
-            });
+            .filter(valid_error_envelope);
         serde_json::json!(typed.unwrap_or_else(|| ErrorEnvelope {
             code: format!("HTTP_{}", status.as_u16()),
             message: status.canonical_reason().unwrap_or("Request failed").into(),

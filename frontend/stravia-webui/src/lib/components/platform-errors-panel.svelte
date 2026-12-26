@@ -21,6 +21,8 @@ import { formatBytes, formatLogTime } from '#lib/format.js'
 import { extractPrefixDiagnosticsList } from '#lib/observation-prefix-diagnostics.js'
 import { navigateToBundle } from '#lib/observation-stream.js'
 import type { PlatformErrorPage, PlatformErrorSummary } from '#lib/types/observation.js'
+import DiagnosticModeSwitch from './diagnostic-mode-switch.svelte'
+import { diagnosticMode } from '#lib/observation-diagnostic-mode.js'
 import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -480,9 +482,11 @@ const columns = helper.columns([
         {#if detail.checkpoints.length}
           {@const prefixDiagnosticsList = extractPrefixDiagnosticsList(detail.checkpoints)}
           {#if prefixDiagnosticsList.length}
-            <section class="space-y-2">
+            <section class="flex flex-col gap-3">
+              <div class="flex justify-end"><DiagnosticModeSwitch /></div>
               {#each prefixDiagnosticsList as diag, idx (`${detail.summary.id}:${idx}:${diag.controls_hash_prefix}:${diag.trajectory_epoch}`)}
                 <PrefixDiagnosticsPanel
+                  mode={$diagnosticMode}
                   diagnostics={diag}
                   attemptLabel={prefixDiagnosticsList.length > 1
                     ? m.observation_prefix_diagnostics_attempt_label({ index: idx + 1 })

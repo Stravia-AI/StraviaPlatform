@@ -153,6 +153,111 @@ fn network(url: &str, pool: Arc<VendorWebSocketPool>) -> VendorNetwork {
 }
 
 #[tokio::test]
+async fn next_send_and_response_headers_each_invalidate_previous_probe_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let mut network = network(&url, Arc::new(VendorWebSocketPool::default()));
+    let evidence = Arc::new(parking_lot::Mutex::new(Some("prior request".to_owned())));
+    network.transient_probe_failure = Some(evidence.clone());
+    let response = network
+        .http_start(Request::new("GET", &url), Options::new())
+        .unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    super::transport::test_support::read_headers(&mut socket).await;
+    assert!(evidence.lock().is_none());
+    *evidence.lock() = Some("concurrent failure".to_owned());
+    tokio::io::AsyncWriteExt::write_all(&mut socket, b"HTTP/1.1 204 No Content\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(response.status().await.unwrap(), 204);
+    assert!(evidence.lock().is_none());
+}
+
+#[tokio::test]
+async fn send_failure_preserves_scrubbed_io_cause_and_clears_probe_evidence() {
+    use super::transport::{TransportError, test_support};
+    use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7).unwrap();
+    let op = PlatformOpHandle::start(engine.clone(), "provider_model_sync", None, None, 7);
+    let mut network = network(
+        "https://example.test/",
+        Arc::new(VendorWebSocketPool::default()),
+    )
+    .with_operation_sink(Some(Arc::new(op.clone())));
+    let evidence = Arc::new(parking_lot::Mutex::new(None));
+    network.transient_probe_failure = Some(evidence.clone());
+    let error = test_support::send_error(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        format!(
+            "connection reset by peer https://example.test/?opaque=private-value {}",
+            "文".repeat(2000)
+        ),
+    ))
+    .await;
+    let failure = network.transport_failure(error.into());
+    assert!(evidence.lock().as_ref() == Some(&failure.message));
+    network.transport_failure(TransportError::Timeout("deadline".into()));
+    assert!(evidence.lock().is_none());
+    op.finish_error("failed", "safe summary", None, true).await;
+    let detail = engine.get_platform_error(op.op_id()).unwrap();
+    let cause = detail
+        .error_chain
+        .iter()
+        .find(|cause| cause.component == "protocol")
+        .unwrap();
+    assert!(cause.message.contains("connection reset by peer"));
+    assert!(!cause.message.contains("private-value"));
+    assert!(cause.message.chars().count() <= 1024);
+}
+
+#[tokio::test]
+async fn transport_failure_pins_scrubbed_dns_cause() {
+    use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
+    struct FailedDns;
+    impl super::transport::Resolver for FailedDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(std::io::Error::other(
+                    "lookup failed https://example.test/?opaque=private-value#private-fragment",
+                ))
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7).unwrap();
+    let op = PlatformOpHandle::start(engine.clone(), "provider_model_sync", None, None, 7);
+    let url = "https://example.test/";
+    let mut network = network(url, Arc::new(VendorWebSocketPool::default()))
+        .with_operation_sink(Some(Arc::new(op.clone())));
+    network.resolver = Arc::new(FailedDns);
+    let response = network
+        .http_start(Request::new("GET", url), Options::new())
+        .unwrap();
+    let error = response.status().await.unwrap_err();
+    op.finish_error("failed", "safe summary", None, true).await;
+    let detail = engine.get_platform_error(op.op_id()).unwrap();
+    let cause = detail
+        .error_chain
+        .iter()
+        .find(|cause| cause.component == "dns")
+        .expect("DNS error cause");
+    assert!(cause.message.contains("lookup failed"));
+    assert!(!cause.message.contains("private-"));
+    assert!(!error.message.contains("private-"));
+}
+
+#[tokio::test]
 async fn regex_policy_reauthorizes_http_redirect_before_sending() {
     let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination_url = format!("http://{}/forbidden", destination.local_addr().unwrap());
