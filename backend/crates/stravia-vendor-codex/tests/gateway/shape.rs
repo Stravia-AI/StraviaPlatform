@@ -10,7 +10,7 @@ use tungstenite_deflate::{
 
 const MODEL: &str = "gpt-6.3-astra";
 const ROUTE: &str = "codex-shape-acceptance";
-const UA: &str = "codex-tui/0.177.3 (Linux Unknown; x86_64) unknown (codex-tui; 0.177.3)";
+const UA: &str = "codex-tui/0.180.0 (Linux Unknown; x86_64) unknown (codex-tui; 0.180.0)";
 
 fn events() -> Vec<Value> {
     let item = json!({"type":"message","id":"msg_1","status":"completed","role":"assistant",
@@ -96,7 +96,7 @@ fn field<'a>(fields: &'a [(String, String)], name: &str) -> &'a str {
 
 fn common_fields(fields: &[(String, String)]) {
     assert_eq!(field(fields, "host"), "chatgpt.com");
-    assert_eq!(field(fields, "version"), "0.177.3");
+    assert_eq!(field(fields, "version"), "0.180.0");
     assert_eq!(field(fields, "x-codex-exclude"), "usage.attribution");
     assert_eq!(
         field(fields, "x-codex-exclude-stream-fields"),
@@ -240,6 +240,10 @@ async fn serve(listener: TcpListener, acceptor: TlsAcceptor, http: bool) -> anyh
         };
         let body: Value = serde_json::from_str(&text)?;
         assert_eq!(body["type"], "response.create");
+        assert_eq!(
+            body["client_metadata"]["originator"],
+            field(&fields, "originator")
+        );
         assert_audio_request(&body);
         for event in events() {
             ws.send(Message::Text(event.to_string().into())).await?;

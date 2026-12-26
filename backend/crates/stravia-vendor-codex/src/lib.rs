@@ -34,7 +34,7 @@ const CATALOG_ID: &str = "openai";
 const CHANNEL: &str = "codex";
 const FAST_MODE_OPTION: &str = "fast_mode";
 /// 对齐官方客户端发布版本；目录发现和推理沿用同一个请求身份。
-const CLIENT_VERSION: &str = "0.177.3";
+const CLIENT_VERSION: &str = "0.180.0";
 const MAX_ERROR_BODY: usize = 256 * 1024;
 const MAX_MODELS_BODY: usize = 4 * 1024 * 1024;
 

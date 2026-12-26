@@ -1,5 +1,7 @@
 # OpenAI Codex CLI 0.172.0 对齐调研与捕获记录
 
+本文保留历史基线。当前 `0.177.3 → 0.180.0` 的差异、双栈抓包与会话回退验证见 [0.180.0 对齐记录](codex-cli-0-180-alignment.md)。
+
 调研与采集日期：2026-11-28。基线版本：`rust-v0.167.0`；目标稳定版本：`rust-v0.172.0`（2026-11-24 发布，Linux x86_64 musl 二进制 SHA-256 `a2342a8f...6be392` 校验通过）。对应实现：`backend/crates/stravia-vendor-codex/`。源码差异、隔离 loopback 实测与 Stravia 本地回归分别记录，不互相替代。
 
 ## 源码差异摘要（`rust-v0.167.0..rust-v0.172.0`）

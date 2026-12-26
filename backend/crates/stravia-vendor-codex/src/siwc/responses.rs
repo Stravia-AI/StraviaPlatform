@@ -260,7 +260,7 @@ mod tests {
     fn outbound_whitelist_preserves_function_schema() {
         let mut body = json!({"input":[{"type":"message","role":"system","content":"instructions"}],"tools":[{"type":"function","parameters":{"properties":{"temperature":{"type":"string"},"metadata":{}}}}]});
         let schema = body["tools"].clone();
-        for key in "background conversation max_output_tokens max_tool_calls metadata moderation multi_agent prompt prompt_cache_retention safety_identifier temperature top_logprobs top_p truncation user previous_response_id programmatic_tool_calling".split_whitespace(){body[key]=true.into();}
+        for key in "background client_metadata conversation max_output_tokens max_tool_calls metadata moderation multi_agent prompt prompt_cache_retention safety_identifier temperature top_logprobs top_p truncation user previous_response_id programmatic_tool_calling".split_whitespace(){body[key]=true.into();}
         project(&mut body).unwrap();
         assert_eq!(
             body,
@@ -365,6 +365,14 @@ mod tests {
         let epoch0 = derive_siwc_session_id(&provider);
         assert_eq!(epoch0, expected_epoch0);
         assert_eq!(uuid::Uuid::parse_str(&epoch0).unwrap().get_version_num(), 5);
+
+        provider
+            .operation_metadata
+            .insert("trajectory_epoch".into(), json!(1));
+        provider.operation_metadata.remove("session_affinity");
+        let epoch1 = derive_siwc_session_id(&provider);
+        assert_ne!(epoch1, seed_epoch0);
+        assert_eq!(uuid::Uuid::parse_str(&epoch1).unwrap().get_version_num(), 5);
 
         // epoch == 2（宿主已轮换 session_affinity）：自动轮换且恒为 UUIDv5。
         let rotated_affinity = "rotated-epoch-2-affinity-hex";
