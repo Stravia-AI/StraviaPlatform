@@ -132,8 +132,7 @@ impl ModelTurnExecutor for LiveModelTurnExecutor {
             let (route_id, model_display_name, route_purpose) = self
                 .gateway
                 .model_cache
-                .read()
-                .await
+                .load()
                 .resolve(&input.request.model)
                 .map(|route| {
                     (
@@ -718,14 +717,11 @@ fn execute_inner(
         let registration = lineage.model_turn_registration(model_turn_id.clone());
         let gateway = &executor.gateway;
         let route = {
-            let cache = gateway.model_cache.read().await;
+            let cache = gateway.model_cache.load();
             match input.authorization {
                 ModelTurnAuthorization::RouteBinding => cache.resolve(&input.request.model),
                 ModelTurnAuthorization::CapabilityGrant | ModelTurnAuthorization::AdminInternal => {
-                    cache
-                        .models
-                        .iter()
-                        .find(|route| route.id.as_str() == input.request.model.as_str())
+                    cache.get_by_id(input.request.model.as_str())
                 }
             }
             .cloned()
@@ -3160,8 +3156,7 @@ impl super::ClientToolPlan {
     ) -> Result<GenerateExposureScope, ModelTurnError> {
         let route = gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .resolve(&request.model)
             .cloned()
             .ok_or_else(|| ModelTurnError::new("model_not_found", "Model is unavailable"))?;

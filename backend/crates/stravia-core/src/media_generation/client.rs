@@ -1436,7 +1436,7 @@ impl ImageGenerationService {
 
         // 4. Route lookup, authorization, RoutePurpose::ImageGeneration & capability check.
         let route = {
-            let guard = self.gateway.model_cache.read().await;
+            let guard = self.gateway.model_cache.load();
             guard
                 .models
                 .iter()

@@ -95,8 +95,8 @@ impl Default for WorkerControlPlaneConfig {
 /// and extension routing.
 #[derive(Clone)]
 pub struct WorkerControlSeams {
-    pub admission_policy: Arc<parking_lot::RwLock<Arc<dyn WorkerAdmissionPolicy>>>,
-    pub entitlement_provider: Arc<parking_lot::RwLock<Arc<dyn WorkerEntitlementProvider>>>,
+    pub admission_policy: Arc<arc_swap::ArcSwap<Arc<dyn WorkerAdmissionPolicy>>>,
+    pub entitlement_provider: Arc<arc_swap::ArcSwap<Arc<dyn WorkerEntitlementProvider>>>,
     pub extension_registry: Arc<parking_lot::RwLock<WorkerExtensionRegistry>>,
 }
 

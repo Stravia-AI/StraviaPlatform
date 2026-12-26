@@ -108,7 +108,7 @@ pub async fn handler(
     inject_query_key_for_auth(&mut auth_headers, &query);
 
     let is_image_route = {
-        let guard = gw.model_cache.read().await;
+        let guard = gw.model_cache.load();
         guard.models.iter().any(|route| {
             route.model_id == model
                 && route.is_enabled

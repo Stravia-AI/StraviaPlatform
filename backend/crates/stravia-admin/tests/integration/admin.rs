@@ -725,8 +725,7 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
 
     assert!(
         gw.model_cache
-            .read()
-            .await
+            .load()
             .match_model("snapshot-active")
             .expect("active Route before restore")
             .supported_thinking_levels
@@ -796,7 +795,7 @@ async fn provider_models_persist_direct_edits_and_cost_rules() -> anyhow::Result
         );
     }
     {
-        let runtime = gw.model_cache.read().await;
+        let runtime = gw.model_cache.load();
         let route = runtime
             .match_model("snapshot-active")
             .expect("new requests can resolve the active Route");

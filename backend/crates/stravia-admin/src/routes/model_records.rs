@@ -157,8 +157,7 @@ impl AdminService {
         let mut routes = self
             .gw
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .filter(|route| {
@@ -531,10 +530,11 @@ impl RouteModule<'_> {
     pub(crate) async fn reload_cache(&self) -> anyhow::Result<()> {
         // Provider 删除会级联移除价格；路由重载失败也不能保留旧定价。
         self.gw.route_policy_state.clear_pricing();
-        let mut cache = self.gw.model_cache.write().await;
-        cache.reload(self.gw.storage.routes()).await?;
+        let _write = self.gw.lock_model_cache_write().await;
+        let fresh = stravia_core::router::RouteCache::load(self.gw.storage.routes()).await?;
+        self.gw.store_model_cache(fresh);
         // Publish the new route snapshot and its admission version under the same
-        // write guard. Send admission holds a read guard through the quota debit.
+        // write guard while readers continue lock-free.
         self.gw.rpm_admission.targets_changed();
         Ok(())
     }

@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::{ArtifactError, ArtifactStore};
 use stravia_worker::ephemeral_store::EphemeralTransferStore;
@@ -128,10 +127,10 @@ async fn s3_presigned_download_grant_and_fallback_modes() -> anyhow::Result<()> 
         dir.path().join("artifacts"),
     ));
     let ephemeral_store = EphemeralTransferStore::new(dir.path().join("worker-ephemeral"));
-    let cleaner: Arc<RwLock<Arc<dyn OrphanEphemeralFileCleaner>>> =
-        Arc::new(RwLock::new(Arc::new(LocalEphemeralTransferCleaner::new(
-            ephemeral_store.root().to_path_buf(),
-        ))));
+    let cleaner: Arc<arc_swap::ArcSwap<Arc<dyn OrphanEphemeralFileCleaner>>> =
+        Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
+            LocalEphemeralTransferCleaner::new(ephemeral_store.root().to_path_buf()),
+        )));
 
     let service = WorkerTransferService::new(
         Arc::clone(&storage) as stravia_worker::DynWorkerStorage,

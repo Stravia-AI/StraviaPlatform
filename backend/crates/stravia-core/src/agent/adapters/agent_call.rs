@@ -217,26 +217,16 @@ impl PublicTool for AgentCallPublicTool {
         let Some(model_id) = self.runner.definition_model(&self.definition_id).await else {
             return false;
         };
-        self.gateway
-            .model_cache
-            .read()
-            .await
-            .models
-            .iter()
-            .any(|model| model.id == model_id || model.model_id == model_id)
+        let cache = self.gateway.model_cache.load();
+        cache.get_by_id(&model_id).is_some() || cache.match_model(&model_id).is_some()
     }
 
     async fn platform_capability_available_for_project(&self, project_id: &str) -> bool {
         let Some(model_id) = self.effective_model_id(project_id, None).await else {
             return false;
         };
-        self.gateway
-            .model_cache
-            .read()
-            .await
-            .models
-            .iter()
-            .any(|model| model.id == model_id || model.model_id == model_id)
+        let cache = self.gateway.model_cache.load();
+        cache.get_by_id(&model_id).is_some() || cache.match_model(&model_id).is_some()
     }
 
     async fn available(&self, context: &ToolContext) -> Result<bool, ToolError> {
@@ -264,8 +254,7 @@ impl PublicTool for AgentCallPublicTool {
         let model = self
             .gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .find(|model| model.id == model_id || model.model_id == model_id)

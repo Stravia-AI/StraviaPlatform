@@ -665,8 +665,9 @@ async fn postgres_limit_reduced_while_commit_is_pending() -> anyhow::Result<()> 
 #[tokio::test]
 async fn sqlite_reduced_limit_on_retry_switches_worker_without_recounting() -> anyhow::Result<()> {
     let app = Platform::start().await?;
-    *app.gateway.worker_admission_policy.write() =
-        Arc::new(crate::tests::MultiWorkerTestAdmissionPolicy);
+    app.gateway.worker_admission_policy.store(Arc::new(Arc::new(
+        crate::tests::MultiWorkerTestAdmissionPolicy,
+    )));
     let (mut primary, key) = competing_targets(&app).await?;
     let mut snapshot = hello()?;
     snapshot.runtime_id = "runtime-2".into();

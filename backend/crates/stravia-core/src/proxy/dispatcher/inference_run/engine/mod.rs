@@ -794,7 +794,7 @@ fn prepare_orchestration<'a>(
         }
         // 预热不进入 Request Hook 和 Model Turn，只有它需要在此验证模型绑定。
         if warmup {
-            let model = gw.model_cache.read().await.resolve(&request.model).cloned();
+            let model = gw.model_cache.load().resolve(&request.model).cloned();
             let authorization = match model {
                 Some(model) => Security::new(gw.storage.auth())
                     .authorize_principal_model(&principal, &model)
@@ -1123,8 +1123,7 @@ fn prepare_orchestration<'a>(
             });
         let (route_id, model_display_name) = gw
             .model_cache
-            .read()
-            .await
+            .load()
             .resolve(&request.model)
             .map(|model| {
                 (

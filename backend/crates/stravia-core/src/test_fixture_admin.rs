@@ -62,8 +62,7 @@ impl Gateway {
 impl TestFixtureAdmin<'_> {
     async fn reload_model_cache(&self) -> anyhow::Result<()> {
         self.gw.route_policy_state.clear_pricing();
-        let mut cache = self.gw.model_cache.write().await;
-        cache.reload(self.gw.storage.routes()).await?;
+        self.gw.reload_model_cache().await?;
         self.gw.rpm_admission.targets_changed();
         Ok(())
     }

@@ -692,7 +692,7 @@ pub async fn execute_gateway_transcription(
 
     // 4. Route lookup & purpose enforcement
     let route = {
-        let guard = gateway.model_cache.read().await;
+        let guard = gateway.model_cache.load();
         guard
             .models
             .iter()
@@ -872,7 +872,7 @@ pub async fn transcribe_artifact_hidden(
     validate_request_syntax(&req.fields)?;
 
     let route = {
-        let guard = gateway.model_cache.read().await;
+        let guard = gateway.model_cache.load();
         guard
             .models
             .iter()
@@ -982,11 +982,9 @@ async fn execute_transcription_on_route(
     .with_worker_registry(gateway.worker_connection_registry().clone());
 
     let (route_billing, route_display_name) = {
-        let guard = gateway.model_cache.read().await;
+        let guard = gateway.model_cache.load();
         guard
-            .models
-            .iter()
-            .find(|r| r.id == route_id)
+            .get_by_id(route_id)
             .map(|r| (r.billing.clone(), r.display_name.clone()))
             .unwrap_or((None, None))
     };

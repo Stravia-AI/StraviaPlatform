@@ -878,8 +878,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
     assert!(
         gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .any(|route| route.model_id == "before"
@@ -910,8 +909,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
     assert!(
         !gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .any(|r| r.model_id == "after")
@@ -920,8 +918,7 @@ async fn connected_copy_is_atomic_and_republish_does_not_copy_new_targets() -> a
     assert!(
         gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .any(|r| r.model_id == "after" && r.targets.len() == 1)
@@ -2678,7 +2675,7 @@ async fn route_get_uses_exact_route_id_and_never_storage_id() -> anyhow::Result<
     assert_eq!(routes.get("ExactRoute").await?.id, route.id);
     assert!(routes.get("exactroute").await.is_err());
     assert!(routes.get(&route.id).await.is_err());
-    let cache = gateway.model_cache.read().await;
+    let cache = gateway.model_cache.load();
     assert!(cache.match_model("ExactRoute").is_some());
     assert!(cache.match_model("exactroute").is_none());
     assert!(cache.match_model(&route.id).is_none());
@@ -2920,8 +2917,7 @@ async fn route_display_name_is_optional_normalized_and_not_an_identity() -> anyh
     assert_eq!(
         gateway
             .model_cache
-            .read()
-            .await
+            .load()
             .match_model("CaseSensitive/Model")
             .expect("cached Route")
             .id,

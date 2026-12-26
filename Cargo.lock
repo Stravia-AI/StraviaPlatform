@@ -7580,6 +7580,7 @@ dependencies = [
  "TinyUFO",
  "ahash",
  "anyhow",
+ "arc-swap",
  "argon2",
  "async-compression",
  "async-trait",
@@ -7900,6 +7901,7 @@ dependencies = [
  "http",
  "inventory",
  "jsonschema",
+ "memchr",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8406,6 +8408,7 @@ name = "stravia-worker"
 version = "0.8.4"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "aws-lc-rs",
  "axum",

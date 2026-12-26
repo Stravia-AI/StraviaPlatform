@@ -146,7 +146,7 @@ impl MediaHost for GatewayHost {
         principal: &Principal,
         model: &str,
     ) -> Result<Option<MediaRoute>, MediaAuthorizationError> {
-        let route = self.0.model_cache.read().await.match_model(model).cloned();
+        let route = self.0.model_cache.load().match_model(model).cloned();
         let Some(route) = route else {
             return Ok(None);
         };

@@ -1780,7 +1780,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     .count()
             };
 
-            let admission_policy = self.seams.admission_policy.read().clone();
+            let admission_policy = Arc::clone(self.seams.admission_policy.load().as_ref());
             let adm_req = WorkerAdmissionRequest {
                 worker_id: worker_id.clone(),
                 deployment_mode: fresh_worker.deployment_mode,
@@ -1820,7 +1820,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
                     .unwrap_or(1)
             };
 
-            let entitlement_provider = self.seams.entitlement_provider.read().clone();
+            let entitlement_provider = Arc::clone(self.seams.entitlement_provider.load().as_ref());
             let ent_ctx = WorkerEntitlementContext {
                 worker: &fresh_worker,
                 instance_id: &self.instance_id,
@@ -3349,7 +3349,7 @@ impl WorkerConnectionRegistry for InMemoryWorkerConnectionRegistry {
 
         let generation = expected.2 + 1;
 
-        let entitlement_provider = self.seams.entitlement_provider.read().clone();
+        let entitlement_provider = Arc::clone(self.seams.entitlement_provider.load().as_ref());
         let ent_ctx = WorkerEntitlementContext {
             worker: &worker,
             instance_id: &self.instance_id,

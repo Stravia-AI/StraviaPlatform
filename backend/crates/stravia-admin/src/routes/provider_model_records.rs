@@ -688,7 +688,7 @@ impl RouteModule<'_> {
                 generated
             });
 
-        let mut cache = self.gw.model_cache.write().await;
+        let _cache_write = self.gw.lock_model_cache_write().await;
         let validate_map =
             |model_id: &str,
              metadata: &ProviderModelMetadata,
@@ -720,9 +720,10 @@ impl RouteModule<'_> {
                 model,
                 active_routes,
             } => {
-                *cache = stravia_core::router::RouteCache {
-                    models: active_routes,
-                };
+                self.gw
+                    .store_model_cache(stravia_core::router::RouteCache::from_models(
+                        active_routes,
+                    ));
                 self.gw.route_policy_state.clear_pricing();
                 ProviderModelDetail::from_record(
                     *model,
@@ -741,7 +742,7 @@ impl RouteModule<'_> {
             &detail.metadata,
             &mut detail.thinking_level_map,
         );
-        drop(cache);
+        drop(_cache_write);
         drop(permit);
         Ok(detail)
     }
@@ -1142,10 +1143,7 @@ impl RouteModule<'_> {
         if reconciled {
             self.gw.route_policy_state.clear_pricing();
             self.gw
-                .model_cache
-                .write()
-                .await
-                .reload(self.gw.storage.routes())
+                .reload_model_cache()
                 .await
                 .map_err(|error| error.context(crate::OperationCommitted))?;
         }

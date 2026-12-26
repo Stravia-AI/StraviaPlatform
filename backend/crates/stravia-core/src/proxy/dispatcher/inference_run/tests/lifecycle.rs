@@ -1670,10 +1670,7 @@ async fn unrepresentable_thinking_mapping_uses_nearest_protocol_supported_level(
         .await
         .expect("inject legacy unrepresentable map");
     gateway
-        .model_cache
-        .write()
-        .await
-        .reload(gateway.storage.routes())
+        .reload_model_cache()
         .await
         .expect("reload injected Route");
 

@@ -18,6 +18,6 @@ pub trait ResourceLifecycleHook: Send + Sync {
     async fn history_released(&self) -> anyhow::Result<()>;
 }
 
-// Builder 在后台扫描器创建后才装配扩展；扫描器和所有网关副本必须共享同一个槽位。
+// Builder 在后台扫描器创建后才装配扩展；扫描器和所有网关副本必须共享同一个无锁槽位。
 pub(crate) type ResourceLifecycleSlot =
-    Arc<parking_lot::RwLock<Option<Arc<dyn ResourceLifecycleHook>>>>;
+    Arc<arc_swap::ArcSwapOption<Arc<dyn ResourceLifecycleHook>>>;

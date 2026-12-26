@@ -798,8 +798,7 @@ mod tests {
         assert!(
             gateway
                 .model_cache
-                .read()
-                .await
+                .load()
                 .match_model("disposable-model")
                 .is_none()
         );
@@ -914,8 +913,7 @@ mod tests {
         assert!(
             gateway
                 .model_cache
-                .read()
-                .await
+                .load()
                 .match_model("durable-route")
                 .is_some()
         );

@@ -1463,12 +1463,10 @@ async fn agent_call_public_tool_project_override_on_when_global_default_off() {
         supports_remote_compaction: false,
         targets: Vec::new(),
     };
+    let mut models = app.gateway.model_cache.load().models.clone();
+    models.push(route.clone());
     app.gateway
-        .model_cache
-        .write()
-        .await
-        .models
-        .push(route.clone());
+        .store_model_cache(crate::router::RouteCache::from_models(models));
 
     let project = app
         .gateway

@@ -115,7 +115,7 @@ async fn expired_key_is_rejected_before_request_hook_model_rewrite() {
     configure_route(&gateway, final_model, &[dummy_provider]).await;
 
     {
-        let cache = gateway.model_cache.read().await;
+        let cache = gateway.model_cache.load();
         cache.match_model(final_model).expect("final route");
     }
     let key = gateway

@@ -18,7 +18,7 @@ pub struct LocalArtifactStore {
     root: Arc<PathBuf>,
     upload_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     renewals: Arc<sqlite_batch::Groups<RetentionUpdate>>,
-    settings: Arc<tokio::sync::RwLock<ArtifactSettings>>,
+    settings: Arc<arc_swap::ArcSwap<ArtifactSettings>>,
     lock_pool: Option<PgPool>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -121,7 +121,7 @@ impl LocalArtifactStore {
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
             renewals: Default::default(),
-            settings: Arc::new(tokio::sync::RwLock::new(ArtifactSettings::default())),
+            settings: Arc::new(arc_swap::ArcSwap::from_pointee(ArtifactSettings::default())),
             clock: Arc::new(now_millis),
         }
     }
@@ -136,7 +136,7 @@ impl LocalArtifactStore {
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
             renewals: Default::default(),
-            settings: Arc::new(tokio::sync::RwLock::new(ArtifactSettings::default())),
+            settings: Arc::new(arc_swap::ArcSwap::from_pointee(ArtifactSettings::default())),
             clock: Arc::new(now_millis),
         }
     }
@@ -839,7 +839,7 @@ impl LocalArtifactStore {
 impl ArtifactStore for LocalArtifactStore {
     async fn configure(&self, settings: &ArtifactSettings) -> Result<(), ArtifactError> {
         settings.validate()?;
-        *self.settings.write().await = settings.clone();
+        self.settings.store(Arc::new(settings.clone()));
         Ok(())
     }
 

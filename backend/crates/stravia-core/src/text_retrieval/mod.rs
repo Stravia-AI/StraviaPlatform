@@ -187,8 +187,7 @@ impl<'a> TextRetrievalService<'a> {
             .inspect_err(|err| reject(ingress, "policy", err))?;
         let route = gw
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .find(|route| route.model_id == model && route.is_enabled)

@@ -719,7 +719,7 @@ pub(crate) struct SendAdmission {
 #[derive(Clone)]
 pub(crate) struct SendEligibility {
     pub(crate) storage: crate::storage::DynStorage,
-    pub(crate) routes: Arc<tokio::sync::RwLock<crate::router::RouteCache>>,
+    pub(crate) routes: Arc<arc_swap::ArcSwap<crate::router::RouteCache>>,
     pub(crate) admitted_component: stravia_vendor_runtime::LoadedPlugin,
     pub(crate) admitted_provider_id: String,
     pub(crate) route_id: String,
@@ -738,7 +738,10 @@ pub(crate) struct SendEligibility {
 }
 
 impl SendEligibility {
-    async fn current_destination(&self) -> Result<DestinationKey, AdmissionError> {
+    async fn current_destination(
+        &self,
+        routes: &crate::router::RouteCache,
+    ) -> Result<DestinationKey, AdmissionError> {
         use stravia_runtime_contract::model_turn::ModelTurnError;
         let rejected = || {
             AdmissionError::Rejected(ModelTurnError::new(
@@ -746,11 +749,9 @@ impl SendEligibility {
                 "Target is no longer eligible for sending",
             ))
         };
-        let routes = self.routes.read().await;
         let route = routes
-            .models
-            .iter()
-            .find(|route| route.id == self.route_id && route.is_enabled)
+            .get_by_id(&self.route_id)
+            .filter(|route| route.is_enabled)
             .ok_or_else(rejected)?;
         let purpose = route.purpose.ok_or_else(|| {
             AdmissionError::Rejected(ModelTurnError::new(
@@ -797,7 +798,6 @@ impl SendEligibility {
             AdmissionError::Rejected(ModelTurnError::new(error.stable_code(), error.message()))
         })?;
         let destination = DestinationKey::for_destination(&target.destination);
-        drop(routes);
         let provider = self
             .storage
             .providers()
@@ -1005,9 +1005,14 @@ impl SendAdmission {
             // Capture before any asynchronous eligibility read. A publication
             // during those reads invalidates both successful and rejected results.
             let version = self.admission.version();
-            let current_key = match &self.eligibility {
-                Some(eligibility) => eligibility.current_destination().await,
-                None => Ok(self.key.clone()),
+            let (observed_routes, current_key) = match &self.eligibility {
+                Some(eligibility) => {
+                    // 跨 `.await` 持有 `Arc<RouteCache>`，不跨挂起点持有 `arc_swap::Guard`。
+                    let observed = eligibility.routes.load_full();
+                    let key = eligibility.current_destination(&observed).await;
+                    (Some(observed), key)
+                }
+                None => (None, Ok(self.key.clone())),
             };
             #[cfg(test)]
             {
@@ -1017,12 +1022,8 @@ impl SendAdmission {
                     release.notified().await;
                 }
             }
-            let routes = match &self.eligibility {
-                Some(eligibility) => Some(eligibility.routes.read().await),
-                None => None,
-            };
-            let admission = self.commit_send(version, current_key);
-            drop(routes);
+            let admission = self.commit_send(version, observed_routes.as_ref(), current_key);
+            drop(observed_routes);
             match admission? {
                 SendDecision::Recheck => continue,
                 SendDecision::Admitted => {
@@ -1056,10 +1057,18 @@ impl SendAdmission {
     fn commit_send(
         &self,
         version: u64,
+        observed_routes: Option<&Arc<crate::router::RouteCache>>,
         current_key: Result<DestinationKey, AdmissionError>,
     ) -> Result<SendDecision, AdmissionError> {
         let mut state = self.admission.inner.lock();
         if state.last_publication > version {
+            return Ok(SendDecision::Recheck);
+        }
+        // 写者发布新路由快照后再递增 `last_publication`；在提交互斥锁内复核快照指针，
+        // 确保并发 `store_model_cache` 尚未递增版本时也不会放行基于旧快照的判定。
+        if let (Some(eligibility), Some(observed)) = (&self.eligibility, observed_routes)
+            && !Arc::ptr_eq(observed, &eligibility.routes.load_full())
+        {
             return Ok(SendDecision::Recheck);
         }
         let current_key = current_key?;

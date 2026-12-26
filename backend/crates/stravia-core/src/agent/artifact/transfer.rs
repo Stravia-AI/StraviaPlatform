@@ -33,7 +33,7 @@ impl LocalArtifactStore {
         let settings = match value {
             Some(value) => crate::Gateway::parse_artifact_settings(Some(&value))?,
             None => {
-                let stored = self.settings.read().await.clone();
+                let stored = self.settings.load_full();
                 let settings = match fallback {
                     Some(settings)
                         if !settings.client_base_url.is_empty()
@@ -44,7 +44,7 @@ impl LocalArtifactStore {
                     {
                         settings.clone()
                     }
-                    _ => stored,
+                    _ => (*stored).clone(),
                 };
                 settings.validate()?;
                 settings

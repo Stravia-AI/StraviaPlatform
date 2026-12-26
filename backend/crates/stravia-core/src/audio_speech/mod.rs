@@ -1022,7 +1022,7 @@ impl AudioSpeechService {
 
         // 4. Route lookup, authorization & strict RoutePurpose::AudioSpeech check.
         let route = {
-            let guard = self.gateway.model_cache.read().await;
+            let guard = self.gateway.model_cache.load();
             guard
                 .models
                 .iter()
@@ -1161,7 +1161,7 @@ impl AudioSpeechService {
     ) -> Result<SpeechArtifactResult, AudioSpeechError> {
         let validated = validate_speech_artifact_request(route_id, &request)?;
         let route = {
-            let guard = self.gateway.model_cache.read().await;
+            let guard = self.gateway.model_cache.load();
             guard
                 .models
                 .iter()

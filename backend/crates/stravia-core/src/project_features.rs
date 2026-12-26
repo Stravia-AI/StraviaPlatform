@@ -847,12 +847,9 @@ impl crate::agent::AgentDefinitionConfigResolver for GatewayAgentDefinitionConfi
     ) -> Result<(Option<u32>, Option<u64>), stravia_runtime_contract::agent::AgentRunError> {
         // 与 Model Turn 一致：能力授权使用内部路由 ID，普通绑定使用公开模型名。
         let route = {
-            let cache = self.0.model_cache.read().await;
+            let cache = self.0.model_cache.load();
             if capability_grant {
-                cache
-                    .models
-                    .iter()
-                    .find(|route| route.id.as_str() == model_id)
+                cache.get_by_id(model_id)
             } else {
                 cache.resolve(model_id)
             }

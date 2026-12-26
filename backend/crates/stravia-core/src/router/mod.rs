@@ -29,12 +29,11 @@ use crate::db::models::RouteConfig;
 
 impl RouteCache {
     pub fn match_model(&self, model: &str) -> Option<&RouteConfig> {
-        matcher::match_model(&self.models, model)
+        self.match_model_indexed(model)
     }
 
     /// A request's `model` names a logical Model ID, falling back to a Route ID.
     pub fn resolve(&self, model: &str) -> Option<&RouteConfig> {
-        self.match_model(model)
-            .or_else(|| self.models.iter().find(|route| route.id == model))
+        self.match_model(model).or_else(|| self.get_by_id(model))
     }
 }

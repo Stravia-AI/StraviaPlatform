@@ -80,16 +80,14 @@ fn sse_frame_boundary(buffer: &str) -> Option<(usize, usize)> {
     let bytes = buffer.as_bytes();
     let mut previous_eol = None;
     let mut index = 0;
-    while index < bytes.len() {
+    while let Some(offset) = memchr::memchr2(b'\n', b'\r', &bytes[index..]) {
+        index += offset;
         let eol_len = match bytes[index] {
             b'\n' => 1,
             b'\r' if bytes.get(index + 1) == Some(&b'\n') => 2,
             b'\r' if index + 1 == bytes.len() => break,
             b'\r' => 1,
-            _ => {
-                index += 1;
-                continue;
-            }
+            _ => unreachable!("memchr2 only matches LF or CR"),
         };
         if let Some((previous_start, previous_end)) = previous_eol
             && previous_end == index
@@ -139,6 +137,48 @@ mod sse_tests {
         assert!(result.is_err());
         assert_eq!(seen, ["data: first", "data: invalid"]);
         assert_eq!(buffer, "data: last\n\n");
+    }
+
+    #[test]
+    fn memchr2_boundary_preserves_mixed_eols_dangling_cr_and_long_payloads() {
+        // 单独 CR、CRLF 混用、跨 chunk 悬空 CR 与超过 SIMD 向量宽度的长载荷均须保持精确边界。
+        let long_payload = format!("data: {}", "a".repeat(256));
+        let mut buffer = String::new();
+        let mut frames = Vec::new();
+
+        // 末尾悬空 `\r` 不能被误判为帧结束，须等待后续 `\n`。
+        super::consume_sse_frames(&mut buffer, &format!("{long_payload}\n\r"), |frame| {
+            frames.push(frame.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert!(frames.is_empty());
+
+        super::consume_sse_frames(
+            &mut buffer,
+            "\ndata: cr-only\r\rdata: mixed\r\n\ndata: trailing\r",
+            |frame| {
+                frames.push(frame.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            frames,
+            [long_payload, "data: cr-only".into(), "data: mixed".into()]
+        );
+        assert_eq!(buffer, "data: trailing\r");
+
+        // 单独一个悬空 `\r` 紧接 `\r` 应构成 `\r\r` 分隔符；末尾再接 `\n` 属于下一帧前导。
+        super::consume_sse_frames(&mut buffer, "\rnext\n\n", |frame| {
+            frames.push(frame.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[3], "data: trailing");
+        assert_eq!(frames[4], "next");
+        assert!(buffer.is_empty());
     }
 }
 

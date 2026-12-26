@@ -1134,10 +1134,7 @@ async fn historical_route_with_image_input_requires_reconfiguration_before_media
         .await
         .expect("seed historical unconfigured Route");
     gateway
-        .model_cache
-        .write()
-        .await
-        .reload(gateway.storage.routes())
+        .reload_model_cache()
         .await
         .expect("reload historical Route");
     let headers = authorized_headers(&gateway).await;

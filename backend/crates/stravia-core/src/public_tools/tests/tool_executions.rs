@@ -47,7 +47,9 @@ async fn cli_fetch_host_policy_precedes_counting_and_never_falls_back_to_key() {
     ];
     let mut total = 0;
     for (hook, allowed) in cases {
-        *app.gateway.public_read_fetch_policy_hook.write() = hook;
+        app.gateway
+            .public_read_fetch_policy_hook
+            .store(hook.map(Arc::new));
         let tools = app
             .gateway
             .authorize_tools(
@@ -206,7 +208,9 @@ async fn web_fetch_project_cannot_follow_key_rebinding_during_background_wait() 
     let app = test_app().await;
     read::tests::enable_web_search_gate(&app.gateway, true).await;
     let policy = Arc::new(read::tests::FetchProjects::default());
-    *app.gateway.public_read_fetch_policy_hook.write() = Some(policy.clone());
+    app.gateway
+        .public_read_fetch_policy_hook
+        .store(Some(Arc::new(policy.clone())));
     let project = isolate_public_key_project(&app.gateway, &app.key_id, "A", vec![]).await;
     let args = json!({"path":"https://example.org/page"});
     let tools = app.tools().await;

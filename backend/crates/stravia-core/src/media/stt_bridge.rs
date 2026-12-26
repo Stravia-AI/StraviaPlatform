@@ -349,7 +349,7 @@ impl AudioSttBridgeHost for GatewayAudioSttBridgeHost {
         })?;
 
         let route = {
-            let guard = self.0.model_cache.read().await;
+            let guard = self.0.model_cache.load();
             guard
                 .models
                 .iter()

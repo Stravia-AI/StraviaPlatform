@@ -32,11 +32,10 @@ pub async fn models_list(State(gw): State<Gateway>, headers: HeaderMap) -> Respo
         Err(error) => return error.render(None),
     };
 
-    // 缓存保存路由配置，不包含模型规格。只投影当前 Key 可见的路由，查询前释放读锁。
+    // 缓存保存路由配置，不包含模型规格。只投影当前 Key 可见的路由，无锁读取快照。
     let mut routes = gw
         .model_cache
-        .read()
-        .await
+        .load()
         .models
         .iter()
         .filter(|model| access.allows(model.id.as_str()))
@@ -937,9 +936,8 @@ mod tests {
             .execute(&mut *writer).await.unwrap();
         writer.commit().await.unwrap();
         {
-            let mut cache = gateway.model_cache.write().await;
-            let route = cache
-                .models
+            let mut models = gateway.model_cache.load().models.clone();
+            let route = models
                 .iter_mut()
                 .find(|r| r.model_id.as_str() == "vision-route")
                 .unwrap();
@@ -952,6 +950,7 @@ mod tests {
                 target.enabled = enabled;
                 route.targets.push(target);
             }
+            gateway.store_model_cache(crate::router::RouteCache::from_models(models));
         }
         let listed =
             listed_models(models_list(State(gateway.clone()), headers_for(&plain_key.token)).await)
@@ -1231,7 +1230,9 @@ mod tests {
             })
             .await
             .expect("search route");
-        gateway.model_cache.write().await.models.push(search_route);
+        let mut models = gateway.model_cache.load().models.clone();
+        models.push(search_route);
+        gateway.store_model_cache(crate::router::RouteCache::from_models(models));
 
         let api_key = gateway
             .admin()

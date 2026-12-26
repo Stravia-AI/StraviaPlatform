@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use arc_swap::ArcSwap;
 use stravia_runtime_contract::artifact::{
     ArtifactByteStream, ArtifactError, ArtifactId, ArtifactSettings, ArtifactStore,
     MAX_ARTIFACT_BYTES,
@@ -167,7 +167,7 @@ pub struct WorkerTransferService {
     storage: DynWorkerStorage,
     artifact_store: Option<Arc<dyn ArtifactStore>>,
     ephemeral_store: EphemeralTransferStore,
-    orphan_cleaner: Arc<RwLock<Arc<dyn OrphanEphemeralFileCleaner>>>,
+    orphan_cleaner: Arc<ArcSwap<Arc<dyn OrphanEphemeralFileCleaner>>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -185,7 +185,7 @@ impl WorkerTransferService {
         storage: DynWorkerStorage,
         artifact_store: Option<Arc<dyn ArtifactStore>>,
         ephemeral_store: EphemeralTransferStore,
-        orphan_cleaner: Arc<RwLock<Arc<dyn OrphanEphemeralFileCleaner>>>,
+        orphan_cleaner: Arc<ArcSwap<Arc<dyn OrphanEphemeralFileCleaner>>>,
     ) -> Self {
         Self {
             storage,
@@ -609,7 +609,7 @@ impl WorkerTransferService {
             .workers()
             .revoke_transfer_grants_for_task(worker_id, task_id)
             .await?;
-        let cleaner = self.orphan_cleaner.read().clone();
+        let cleaner = Arc::clone(self.orphan_cleaner.load().as_ref());
         for key in &res.ephemeral_keys {
             if let Err(err) = self.ephemeral_store.delete_key(key).await {
                 tracing::warn!(

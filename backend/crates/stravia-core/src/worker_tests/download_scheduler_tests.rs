@@ -31,10 +31,10 @@ async fn reconnect_with_active_download_preserves_retry_count_and_avoids_duplica
     let bootstrap = SidecarBootstrapManager::new();
     let auth = WorkerAuthService::new(Arc::clone(&storage), Arc::from("inst-dl"), bootstrap);
     let seams = WorkerControlSeams {
-        admission_policy: Arc::new(parking_lot::RwLock::new(Arc::new(
+        admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             CeSingleWorkerAdmissionPolicy,
         ))),
-        entitlement_provider: Arc::new(parking_lot::RwLock::new(Arc::new(
+        entitlement_provider: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             CeWorkerEntitlementProvider,
         ))),
         extension_registry: Arc::new(parking_lot::RwLock::new(WorkerExtensionRegistry::new(

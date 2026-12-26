@@ -193,12 +193,8 @@ pub async fn resolve_active_route(gateway: &Gateway) -> Result<RouteConfig, Plat
         ));
     };
     let route = {
-        let cache = gateway.model_cache.read().await;
-        cache
-            .models
-            .iter()
-            .find(|route| route.id.as_str() == route_id.as_str())
-            .cloned()
+        let cache = gateway.model_cache.load();
+        cache.get_by_id(route_id.as_str()).cloned()
     };
     let Some(route) = route else {
         return Err(PlatformLlmError::new(

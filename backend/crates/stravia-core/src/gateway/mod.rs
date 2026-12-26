@@ -96,6 +96,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::Mutex;
 use sqlx::{Pool, Postgres, SqlitePool};
 
@@ -151,16 +152,18 @@ pub struct Gateway {
     pub(crate) vendor_websocket_pool: Arc<crate::plugin::network::VendorWebSocketPool>,
     pub provider_catalog: provider_catalog::ProviderCatalog,
     pub catalog_sync: crate::plugin::catalog_sync::VendorCatalogSync,
-    pub admin_runtime: Arc<parking_lot::RwLock<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>>,
+    pub admin_runtime: Arc<ArcSwap<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>>,
     pub(crate) instance_window: Arc<crate::instance_window::Window>,
     pub principal_admission: Arc<admission::PrincipalAdmission>,
     pub project_admission: Arc<admission::ProjectAdmission>,
     pub rpm_admission: crate::rpm::TargetAdmission,
-    pub model_cache: Arc<tokio::sync::RwLock<router::RouteCache>>,
+    pub model_cache: Arc<ArcSwap<router::RouteCache>>,
+    /// 串行化 `model_cache` 写替换，防止并发重载或恢复写回以旧快照覆盖新快照；读路径完全无锁。
+    model_cache_write: Arc<tokio::sync::Mutex<()>>,
     pub(crate) cache_affinity: router::cache_affinity::RouteAffinityStore,
     pub route_policy_state: router::RoutePolicyState,
     /// Current custom-currency snapshot; replaced after a committed admin write.
-    pub custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
+    pub custom_currency: Arc<ArcSwapOption<crate::pricing::CustomCurrency>>,
     pub observation: interaction_observation::InteractionObservation,
     /// 全域共享的内存保留期；修改后下一轮扫描生效，无需逐表改写。
     pub retention: crate::history_retention::HistoryRetention,
@@ -189,7 +192,7 @@ pub struct Gateway {
     pub(crate) web_access_run_snapshots: web_access::WebAccessRunSnapshotStore,
     pub web_provider_registry: Arc<stravia_web_access::WebProviderRegistry>,
     pub(crate) public_read_fetch_policy_hook:
-        Arc<parking_lot::RwLock<Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>>>,
+        Arc<ArcSwapOption<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>>>,
     pub(crate) policy_resolver: Arc<dyn crate::policy::PolicyResolver>,
     pub(crate) web_search_runner_state:
         Arc<tokio::sync::RwLock<Option<stravia_web_search::WebSearchRunner>>>,
@@ -200,24 +203,19 @@ pub struct Gateway {
     pub lifecycle: Arc<GatewayLifecycle>,
     resources: Arc<crate::runtime_resources::RuntimeResources>,
     pub provider_model_sync: Arc<provider_model_sync::ProviderModelSyncRuntime>,
-    pub project_lifecycle_hook:
-        Arc<parking_lot::RwLock<Arc<dyn crate::project::ProjectLifecycleHook>>>,
+    pub project_lifecycle_hook: Arc<ArcSwap<Arc<dyn crate::project::ProjectLifecycleHook>>>,
     resource_lifecycle_hook: crate::resource_lifecycle::ResourceLifecycleSlot,
-    pub worker_delete_guard: Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerDeleteGuard>>>,
-    pub maintenance_sweep_hook:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::MaintenanceSweepHook>>>,
+    pub worker_delete_guard: Arc<ArcSwap<Arc<dyn stravia_worker::WorkerDeleteGuard>>>,
+    pub maintenance_sweep_hook: Arc<ArcSwap<Arc<dyn stravia_worker::MaintenanceSweepHook>>>,
     pub worker_entitlement_provider:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEntitlementProvider>>>,
-    pub worker_admission_policy:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>>,
+        Arc<ArcSwap<Arc<dyn stravia_worker::WorkerEntitlementProvider>>>,
+    pub worker_admission_policy: Arc<ArcSwap<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>>,
     pub worker_extension_registry:
         Arc<parking_lot::RwLock<stravia_worker::WorkerExtensionRegistry>>,
     pub worker_engine_upstream_source:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>>,
-    pub orphan_ephemeral_cleaner:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>>,
-    pub media_preprocessor_backend:
-        Arc<parking_lot::RwLock<Arc<dyn stravia_media::MediaPreprocessorBackend>>>,
+        Arc<ArcSwap<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>>,
+    pub orphan_ephemeral_cleaner: Arc<ArcSwap<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>>,
+    pub media_preprocessor_backend: Arc<ArcSwap<Arc<dyn stravia_media::MediaPreprocessorBackend>>>,
     pub sidecar_bootstrap: stravia_worker::SidecarBootstrapManager,
     pub worker_auth: stravia_worker::WorkerAuthService,
     pub worker_connection_registry: Arc<dyn stravia_worker::WorkerConnectionRegistry>,
@@ -255,6 +253,7 @@ impl Gateway {
             project_admission: Arc::clone(&self.project_admission),
             rpm_admission: self.rpm_admission.clone(),
             model_cache: Arc::clone(&self.model_cache),
+            model_cache_write: Arc::clone(&self.model_cache_write),
             cache_affinity: self.cache_affinity.clone(),
             route_policy_state: self.route_policy_state.clone(),
             custom_currency: Arc::clone(&self.custom_currency),
@@ -312,7 +311,47 @@ impl Gateway {
     }
 
     pub fn admin_runtime(&self) -> Arc<dyn crate::admin_seam::AdminRuntimeSeam> {
-        Arc::clone(&self.admin_runtime.read())
+        Arc::clone(self.admin_runtime.load().as_ref())
+    }
+
+    /// 当尚未安装类型 `T` 的 `AdminRuntimeSeam` 时，原子安装由 `factory` 构造的实例。
+    pub fn install_admin_runtime_if_absent<T: 'static>(
+        &self,
+        factory: impl FnOnce() -> Arc<dyn crate::admin_seam::AdminRuntimeSeam>,
+    ) {
+        if self.admin_runtime.load().as_any().is::<T>() {
+            return;
+        }
+        let mut built: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>> = None;
+        let mut factory = Some(factory);
+        self.admin_runtime.rcu(|current| {
+            if current.as_any().is::<T>() {
+                Arc::clone(current)
+            } else {
+                let runtime = built
+                    .get_or_insert_with(|| (factory.take().expect("factory called at most once"))())
+                    .clone();
+                Arc::new(runtime)
+            }
+        });
+    }
+
+    /// 串行化 `model_cache` 写者的互斥锁（不阻塞无锁读路径）。
+    pub async fn lock_model_cache_write(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.model_cache_write.lock().await
+    }
+
+    /// 原子发布新的路由缓存快照（调用方应已持有 [`Self::lock_model_cache_write`]）。
+    pub fn store_model_cache(&self, cache: router::RouteCache) {
+        self.model_cache.store(Arc::new(cache));
+    }
+
+    /// 从存储重新加载路由表并原子替换 `model_cache` 快照。
+    pub async fn reload_model_cache(&self) -> anyhow::Result<()> {
+        let _write = self.model_cache_write.lock().await;
+        let fresh = router::RouteCache::load(self.storage.routes()).await?;
+        self.model_cache.store(Arc::new(fresh));
+        Ok(())
     }
 
     pub fn background_clone(&self) -> Self {
@@ -326,22 +365,25 @@ impl Gateway {
     pub fn public_read_fetch_policy_hook(
         &self,
     ) -> Option<Arc<dyn crate::web_access::PublicReadFetchPolicyHook>> {
-        self.public_read_fetch_policy_hook.read().clone()
+        self.public_read_fetch_policy_hook
+            .load()
+            .as_deref()
+            .cloned()
     }
 
     /// 取得宿主安装的资源生命周期钩子，未安装时返回 `None`。调用时不持有槽位锁。
     pub fn resource_lifecycle_hook(
         &self,
     ) -> Option<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>> {
-        self.resource_lifecycle_hook.read().clone()
+        self.resource_lifecycle_hook.load().as_deref().cloned()
     }
 
     pub fn project_lifecycle_hook(&self) -> Arc<dyn crate::project::ProjectLifecycleHook> {
-        Arc::clone(&self.project_lifecycle_hook.read())
+        Arc::clone(self.project_lifecycle_hook.load().as_ref())
     }
 
     pub fn set_project_lifecycle_hook(&self, hook: Arc<dyn crate::project::ProjectLifecycleHook>) {
-        *self.project_lifecycle_hook.write() = hook;
+        self.project_lifecycle_hook.store(Arc::new(hook));
     }
 
     pub fn effective_project_config(
@@ -351,11 +393,11 @@ impl Gateway {
     }
 
     pub fn worker_delete_guard(&self) -> Arc<dyn stravia_worker::WorkerDeleteGuard> {
-        Arc::clone(&self.worker_delete_guard.read())
+        Arc::clone(self.worker_delete_guard.load().as_ref())
     }
 
     pub fn media_preprocessor_backend(&self) -> Arc<dyn stravia_media::MediaPreprocessorBackend> {
-        Arc::clone(&self.media_preprocessor_backend.read())
+        Arc::clone(self.media_preprocessor_backend.load().as_ref())
     }
 
     pub async fn media_understanding_service(
@@ -365,17 +407,17 @@ impl Gateway {
     }
 
     pub fn maintenance_sweep_hook(&self) -> Arc<dyn stravia_worker::MaintenanceSweepHook> {
-        Arc::clone(&self.maintenance_sweep_hook.read())
+        Arc::clone(self.maintenance_sweep_hook.load().as_ref())
     }
 
     pub fn worker_entitlement_provider(
         &self,
     ) -> Arc<dyn stravia_worker::WorkerEntitlementProvider> {
-        Arc::clone(&self.worker_entitlement_provider.read())
+        Arc::clone(self.worker_entitlement_provider.load().as_ref())
     }
 
     pub fn worker_admission_policy(&self) -> Arc<dyn stravia_worker::WorkerAdmissionPolicy> {
-        Arc::clone(&self.worker_admission_policy.read())
+        Arc::clone(self.worker_admission_policy.load().as_ref())
     }
 
     pub fn worker_extension_registry(&self) -> stravia_worker::WorkerExtensionRegistry {
@@ -385,7 +427,7 @@ impl Gateway {
     pub fn worker_engine_upstream_source(
         &self,
     ) -> Arc<dyn stravia_worker::WorkerEngineUpstreamSource> {
-        Arc::clone(&self.worker_engine_upstream_source.read())
+        Arc::clone(self.worker_engine_upstream_source.load().as_ref())
     }
 
     pub fn worker_download_scheduler(&self) -> &Arc<stravia_worker::WorkerDownloadScheduler> {
@@ -393,7 +435,7 @@ impl Gateway {
     }
 
     pub fn orphan_ephemeral_cleaner(&self) -> Arc<dyn stravia_worker::OrphanEphemeralFileCleaner> {
-        Arc::clone(&self.orphan_ephemeral_cleaner.read())
+        Arc::clone(self.orphan_ephemeral_cleaner.load().as_ref())
     }
 
     pub fn sidecar_bootstrap(&self) -> &stravia_worker::SidecarBootstrapManager {

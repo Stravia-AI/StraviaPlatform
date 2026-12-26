@@ -149,7 +149,9 @@ async fn query_and_search_turns_cannot_use_the_fetch_branch() {
         assert!(denied.contains("Basic reading was not exposed"), "{denied}");
     }
     // A regression in the source guard must never reach the cited host.
-    *gateway.public_read_fetch_policy_hook.write() = Some(Arc::new(LocalWebProviderOnly));
+    gateway
+        .public_read_fetch_policy_hook
+        .store(Some(Arc::new(Arc::new(LocalWebProviderOnly))));
     let query = json!({"path":"stravia://search", "body":{"question":"allowed doc lookup"}});
     let (description, result) = reader
         .read(&gateway, "web_search.fetch", query.clone())

@@ -144,15 +144,11 @@ impl AdminRuntime {
     }
 
     pub(crate) fn ensure_installed(gw: &Gateway) {
-        if gw.admin_runtime().as_any().is::<AdminRuntime>() {
-            return;
-        }
-        let mut guard = gw.admin_runtime.write();
-        if !guard.as_any().is::<AdminRuntime>() {
+        gw.install_admin_runtime_if_absent::<AdminRuntime>(|| {
             let rt = Arc::new(AdminRuntime::new());
             let _ = rt.state_for(gw);
-            *guard = rt;
-        }
+            rt
+        });
     }
 }
 

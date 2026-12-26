@@ -309,10 +309,10 @@ fn make_registry(
     extension_handlers: Vec<Arc<dyn WorkerExtensionHandler>>,
 ) -> anyhow::Result<Arc<InMemoryWorkerConnectionRegistry>> {
     let seams = WorkerControlSeams {
-        admission_policy: Arc::new(parking_lot::RwLock::new(Arc::new(
+        admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             CeSingleWorkerAdmissionPolicy,
         ))),
-        entitlement_provider: Arc::new(parking_lot::RwLock::new(Arc::new(
+        entitlement_provider: Arc::new(arc_swap::ArcSwap::from_pointee(Arc::new(
             CeWorkerEntitlementProvider,
         ))),
         extension_registry: Arc::new(parking_lot::RwLock::new(WorkerExtensionRegistry::new(
@@ -672,8 +672,8 @@ async fn worker_admission_shutdown_and_failed_ack_never_hold_slots() -> anyhow::
             storage,
             "inst".into(),
             WorkerControlSeams {
-                admission_policy: Arc::new(parking_lot::RwLock::new(policy)),
-                entitlement_provider: Arc::new(parking_lot::RwLock::new(gate.clone())),
+                admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(policy)),
+                entitlement_provider: Arc::new(arc_swap::ArcSwap::from_pointee(gate.clone())),
                 extension_registry: Default::default(),
             },
             Default::default(),
@@ -788,8 +788,8 @@ async fn connection_epoch_rejection_preserves_owner_and_replacement_releases_onl
         storage,
         Arc::from("instance"),
         WorkerControlSeams {
-            admission_policy: Arc::new(parking_lot::RwLock::new(policy.clone())),
-            entitlement_provider: Arc::new(parking_lot::RwLock::new(gate.clone())),
+            admission_policy: Arc::new(arc_swap::ArcSwap::from_pointee(policy.clone())),
+            entitlement_provider: Arc::new(arc_swap::ArcSwap::from_pointee(gate.clone())),
             extension_registry: Default::default(),
         },
         WorkerControlPlaneConfig::default(),

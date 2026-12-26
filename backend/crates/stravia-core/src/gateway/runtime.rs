@@ -399,7 +399,7 @@ impl Gateway {
         storage.vendor_plugins().attach_volatile_store(
             crate::plugin::volatile_state::VolatileStore::for_installation(&client_installation_id),
         );
-        let model_cache = Arc::new(tokio::sync::RwLock::new(
+        let model_cache = Arc::new(ArcSwap::from_pointee(
             router::RouteCache::load(storage.routes()).await?,
         ));
         let rpm_setting = storage.settings().get(crate::rpm::SETTINGS_KEY).await?;
@@ -631,20 +631,19 @@ impl Gateway {
         let ephemeral_transfer_store =
             stravia_worker::EphemeralTransferStore::new(&ephemeral_transfer_root);
         let orphan_ephemeral_cleaner: Arc<
-            parking_lot::RwLock<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>,
-        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            ArcSwap<Arc<dyn stravia_worker::OrphanEphemeralFileCleaner>>,
+        > = Arc::new(ArcSwap::from_pointee(Arc::new(
             stravia_worker::LocalEphemeralTransferCleaner::new(ephemeral_transfer_root),
         )));
         let worker_entitlement_provider: Arc<
-            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
-        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            ArcSwap<Arc<dyn stravia_worker::WorkerEntitlementProvider>>,
+        > = Arc::new(ArcSwap::from_pointee(Arc::new(
             stravia_worker::CeWorkerEntitlementProvider,
         )));
-        let worker_admission_policy: Arc<
-            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>,
-        > = Arc::new(parking_lot::RwLock::new(Arc::new(
-            stravia_worker::CeSingleWorkerAdmissionPolicy,
-        )));
+        let worker_admission_policy: Arc<ArcSwap<Arc<dyn stravia_worker::WorkerAdmissionPolicy>>> =
+            Arc::new(ArcSwap::from_pointee(Arc::new(
+                stravia_worker::CeSingleWorkerAdmissionPolicy,
+            )));
         let worker_extension_registry = Arc::new(parking_lot::RwLock::new(
             stravia_worker::WorkerExtensionRegistry::default(),
         ));
@@ -675,8 +674,8 @@ impl Gateway {
                 setup.control_config.take().unwrap_or_default(),
             ));
         let worker_engine_upstream_source: Arc<
-            parking_lot::RwLock<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
-        > = Arc::new(parking_lot::RwLock::new(Arc::new(
+            ArcSwap<Arc<dyn stravia_worker::WorkerEngineUpstreamSource>>,
+        > = Arc::new(ArcSwap::from_pointee(Arc::new(
             stravia_worker::GitHubAudioCppSource::with_updater_base_url(
                 http_client.clone(),
                 config.update_source_url.clone(),
@@ -716,11 +715,12 @@ impl Gateway {
                 vendor_transport,
                 vendor_resolver,
             ),
-            admin_runtime: Arc::new(parking_lot::RwLock::new(Arc::clone(&admin_runtime))),
+            admin_runtime: Arc::new(ArcSwap::from_pointee(Arc::clone(&admin_runtime))),
             model_cache,
+            model_cache_write: Arc::new(tokio::sync::Mutex::new(())),
             cache_affinity,
             route_policy_state,
-            custom_currency: Arc::new(parking_lot::RwLock::new(custom_currency.map(Arc::new))),
+            custom_currency: Arc::new(ArcSwapOption::new(custom_currency.map(Arc::new))),
             observation,
             retention: retention.clone(),
             history_content,
@@ -743,7 +743,7 @@ impl Gateway {
             model_turn: model_turn::unreachable_executor(),
             web_access_run_snapshots: web_access::WebAccessRunSnapshotStore::default(),
             web_provider_registry: Arc::new(stravia_web_access::WebProviderRegistry::new()),
-            public_read_fetch_policy_hook: Arc::new(parking_lot::RwLock::new(None)),
+            public_read_fetch_policy_hook: Arc::new(ArcSwapOption::empty()),
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
@@ -758,14 +758,14 @@ impl Gateway {
             principal_admission: Arc::new(admission::PrincipalAdmission::new()),
             project_admission: Arc::new(admission::ProjectAdmission::new()),
             rpm_admission,
-            project_lifecycle_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+            project_lifecycle_hook: Arc::new(ArcSwap::from_pointee(Arc::new(
                 crate::project::NoopProjectLifecycleHook,
             ))),
             resource_lifecycle_hook: Default::default(),
-            worker_delete_guard: Arc::new(parking_lot::RwLock::new(Arc::new(
+            worker_delete_guard: Arc::new(ArcSwap::from_pointee(Arc::new(
                 stravia_worker::NoopWorkerDeleteGuard,
             ))),
-            maintenance_sweep_hook: Arc::new(parking_lot::RwLock::new(Arc::new(
+            maintenance_sweep_hook: Arc::new(ArcSwap::from_pointee(Arc::new(
                 stravia_worker::NoopMaintenanceSweepHook,
             ))),
             worker_entitlement_provider,
@@ -773,7 +773,7 @@ impl Gateway {
             worker_extension_registry,
             worker_engine_upstream_source,
             orphan_ephemeral_cleaner,
-            media_preprocessor_backend: Arc::new(parking_lot::RwLock::new(Arc::new(
+            media_preprocessor_backend: Arc::new(ArcSwap::from_pointee(Arc::new(
                 stravia_media::NoopMediaPreprocessorBackend,
             ))),
             sidecar_bootstrap,
@@ -826,30 +826,31 @@ impl Gateway {
             gw.tool_catalog_provider = provider;
         }
         if let Some(hook) = ext.project_lifecycle_hook.take() {
-            *gw.project_lifecycle_hook.write() = hook;
+            gw.project_lifecycle_hook.store(Arc::new(hook));
         }
-        *gw.resource_lifecycle_hook.write() = ext.resource_lifecycle_hook.take();
+        gw.resource_lifecycle_hook
+            .store(ext.resource_lifecycle_hook.take().map(Arc::new));
         if let Some(guard) = ext.worker_delete_guard.take() {
-            *gw.worker_delete_guard.write() = guard;
+            gw.worker_delete_guard.store(Arc::new(guard));
         }
         if let Some(hook) = ext.maintenance_sweep_hook.take() {
-            *gw.maintenance_sweep_hook.write() = hook;
+            gw.maintenance_sweep_hook.store(Arc::new(hook));
         }
         if let Some(provider) = ext.worker_entitlement_provider.take() {
-            *gw.worker_entitlement_provider.write() = provider;
+            gw.worker_entitlement_provider.store(Arc::new(provider));
         }
         if let Some(policy) = ext.worker_admission_policy.take() {
-            *gw.worker_admission_policy.write() = policy;
+            gw.worker_admission_policy.store(Arc::new(policy));
         }
         if let Some(backend) = ext.media_preprocessor_backend.take() {
-            *gw.media_preprocessor_backend.write() = backend;
+            gw.media_preprocessor_backend.store(Arc::new(backend));
         }
         if !ext.worker_extension_handlers.is_empty() {
             *gw.worker_extension_registry.write() =
                 stravia_worker::WorkerExtensionRegistry::new(ext.worker_extension_handlers)?;
         }
         if let Some(source) = ext.worker_engine_upstream_source.take() {
-            *gw.worker_engine_upstream_source.write() = source;
+            gw.worker_engine_upstream_source.store(Arc::new(source));
         }
         if !ext.web_provider_factories.is_empty() {
             let mut registry = stravia_web_access::WebProviderRegistry::new();
@@ -859,7 +860,7 @@ impl Gateway {
             gw.web_provider_registry = Arc::new(registry);
         }
         if let Some(hook) = ext.public_read_fetch_policy_hook.take() {
-            *gw.public_read_fetch_policy_hook.write() = Some(hook);
+            gw.public_read_fetch_policy_hook.store(Some(Arc::new(hook)));
         }
         {
             let scheduler = Arc::clone(&gw.worker_download_scheduler);
@@ -1149,11 +1150,11 @@ impl Gateway {
     /// committed. Pricing snapshots already captured by in-flight attempts are
     /// not rewritten.
     pub fn apply_custom_currency(&self, currency: Option<crate::pricing::CustomCurrency>) {
-        *self.custom_currency.write() = currency.map(Arc::new);
+        self.custom_currency.store(currency.map(Arc::new));
     }
 
     pub fn custom_currency_snapshot(&self) -> Option<Arc<crate::pricing::CustomCurrency>> {
-        self.custom_currency.read().clone()
+        self.custom_currency.load_full()
     }
 
     /// Root API Key spend admission. Reads one cumulative row and never writes.
@@ -1304,11 +1305,7 @@ impl Gateway {
         let custom_currency = self.storage.money().custom_currency().await?;
         self.apply_custom_currency(custom_currency);
         let _ = self.load_retention_window().await?;
-        self.model_cache
-            .write()
-            .await
-            .reload(self.storage.routes())
-            .await?;
+        self.reload_model_cache().await?;
         self.rpm_admission.configure(config);
         if let Some(keys) = self.storage.api_keys() {
             let listed = keys.list().await?;

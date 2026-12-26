@@ -131,7 +131,7 @@ pub(crate) struct RouteSelector {
     policy_state: RoutePolicyState,
     /// Live currency snapshot shared with the Gateway; custom-currency price
     /// fields are converted into USD at this rate before deriving weights.
-    custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
+    custom_currency: Arc<arc_swap::ArcSwapOption<crate::pricing::CustomCurrency>>,
     worker_registry: Option<Arc<dyn WorkerConnectionRegistry>>,
     image_requirements: Option<ImageRouteRequirements>,
 }
@@ -149,7 +149,7 @@ impl RouteSelector {
         cache_affinity: RouteAffinityStore,
         continuation: Arc<dyn ContinuationLookup>,
         policy_state: RoutePolicyState,
-        custom_currency: Arc<parking_lot::RwLock<Option<Arc<crate::pricing::CustomCurrency>>>>,
+        custom_currency: Arc<arc_swap::ArcSwapOption<crate::pricing::CustomCurrency>>,
     ) -> Self {
         Self {
             storage,
@@ -549,7 +549,7 @@ impl RouteSelector {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_with_worker_queue(
         &self,
-        routes: &tokio::sync::RwLock<crate::router::RouteCache>,
+        routes: &arc_swap::ArcSwap<crate::router::RouteCache>,
         rpm: &TargetAdmission,
         root: &RootRequest,
         principal: &Principal,
@@ -586,11 +586,10 @@ impl RouteSelector {
             let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
 
             let route = {
-                let guard = routes.read().await;
+                let guard = routes.load();
                 guard
-                    .models
-                    .iter()
-                    .find(|route| route.id == route_id && route.is_enabled)
+                    .get_by_id(route_id)
+                    .filter(|route| route.is_enabled)
                     .cloned()
             }
             .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
@@ -732,7 +731,7 @@ impl RouteSelector {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_independent_with_worker_queue(
         &self,
-        routes: &tokio::sync::RwLock<crate::router::RouteCache>,
+        routes: &arc_swap::ArcSwap<crate::router::RouteCache>,
         rpm: &TargetAdmission,
         root: &RootRequest,
         principal: &Principal,
@@ -767,11 +766,10 @@ impl RouteSelector {
             let mut ev_rx = self.worker_registry.as_ref().map(|r| r.subscribe_events());
 
             let route = {
-                let guard = routes.read().await;
+                let guard = routes.load();
                 guard
-                    .models
-                    .iter()
-                    .find(|route| route.id == route_id && route.is_enabled)
+                    .get_by_id(route_id)
+                    .filter(|route| route.is_enabled)
                     .cloned()
             }
             .ok_or_else(|| ModelTurnError::new("model_unavailable", "Route is unavailable"))?;
@@ -1471,7 +1469,7 @@ impl RouteSelector {
             };
             // Custom-currency fields enter the USD ratio at the current rate;
             // the cached price itself stays as entered.
-            let currency = self.custom_currency.read().clone();
+            let currency = self.custom_currency.load_full();
             let currency = currency.as_deref();
             let usd = |field| {
                 cost.base_price_in_usd(field, currency)
@@ -4070,9 +4068,9 @@ mod tests {
                 worker_target(&w_idle, "kokoro", "v1", 0, None),
             ],
         );
-        let cache = tokio::sync::RwLock::new(crate::router::RouteCache {
-            models: vec![route_tts],
-        });
+        let cache = arc_swap::ArcSwap::from_pointee(crate::router::RouteCache::from_models(vec![
+            route_tts,
+        ]));
         let rpm = TargetAdmission::default();
         let started = Instant::now();
         let mut policy = f
@@ -4122,9 +4120,9 @@ mod tests {
             RoutePurpose::AudioSpeech,
             vec![worker_target(&w_solo, "kokoro", "v1", 10, Some(5_000))],
         );
-        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
-            models: vec![route_tts],
-        }));
+        let cache = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::router::RouteCache::from_models(vec![route_tts]),
+        ));
         let rpm = TargetAdmission::default();
 
         // 1. CapacityUpdate wakes queued waiter immediately.
@@ -4244,9 +4242,9 @@ mod tests {
                 worker_target(&w_backup, "kokoro", "v1", 0, None),
             ],
         );
-        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
-            models: vec![route_tts],
-        }));
+        let cache = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::router::RouteCache::from_models(vec![route_tts]),
+        ));
         let rpm = TargetAdmission::default();
 
         // Case A: preferred remains busy past 100ms -> falls back to backup after 100ms.
@@ -4331,9 +4329,9 @@ mod tests {
             RoutePurpose::AudioTranscription,
             vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(80))],
         );
-        let cache = Arc::new(tokio::sync::RwLock::new(crate::router::RouteCache {
-            models: vec![route_stt],
-        }));
+        let cache = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::router::RouteCache::from_models(vec![route_stt]),
+        ));
 
         let rpm = TargetAdmission::default();
         rpm.configure(crate::rpm::RpmConfig {
@@ -4466,7 +4464,9 @@ mod tests {
                 t_cooling,
             ],
         );
-        cache.write().await.models = vec![route_with_cooling];
+        cache.store(Arc::new(crate::router::RouteCache::from_models(vec![
+            route_with_cooling,
+        ])));
 
         let mut recovered = f
             .selector
@@ -4498,10 +4498,12 @@ mod tests {
         drop(recovered);
 
         // 6. Explicit max_queue_wait_ms = Some(0) on solo busy worker fails immediately without waiting.
-        cache.write().await.models = vec![audio_route(
-            RoutePurpose::AudioTranscription,
-            vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(0))],
-        )];
+        cache.store(Arc::new(crate::router::RouteCache::from_models(vec![
+            audio_route(
+                RoutePurpose::AudioTranscription,
+                vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(0))],
+            ),
+        ])));
         let started = Instant::now();
         let err5 = f
             .selector

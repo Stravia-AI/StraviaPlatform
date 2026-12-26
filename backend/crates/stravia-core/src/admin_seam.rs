@@ -233,8 +233,7 @@ impl AdminRuntimeSeam for NoopAdminRuntimeSeam {
     ) -> anyhow::Result<Vec<RouteConfig>> {
         let mut routes = gw
             .model_cache
-            .read()
-            .await
+            .load()
             .models
             .iter()
             .filter(|route| {

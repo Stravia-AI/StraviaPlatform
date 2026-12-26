@@ -13,6 +13,7 @@ workspace = true
 stravia-runtime-contract = { workspace = true }
 http = { workspace = true }
 inventory = { workspace = true }
+memchr = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
 thiserror = { workspace = true }
