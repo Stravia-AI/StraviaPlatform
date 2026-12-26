@@ -1,17 +1,13 @@
 //! Composition extensions for embedding and extending `stravia-server`.
 //!
-//! Community Edition runs with [`HttpAppExtensions::default()`], installing
-//! single-admin authentication/authorization and reporting `edition: "ce"`.
-//! External shells (such as `ee/`) inject custom capability snapshots,
-//! authentication/authorization providers, migration hooks, and extra routes
-//! through [`HttpAppExtensions`] without duplicating server bootstrap or middleware.
+//! 启动配置只持有可重复使用的扩展；HTTP 路由属于本次启动的网关。
 
 use std::sync::Arc;
 
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use stravia_admin::identity::{AdminAuthProvider, AdminAuthorizer};
-use stravia_core::{Gateway, GatewayExtension, PreparedGateway};
+use stravia_core::{Gateway, GatewayBuilder, GatewayExtension, GatewayExtensions, PreparedGateway};
 
 /// Distribution edition reported by `GET /api/v1/capabilities`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,20 +98,28 @@ pub trait PostPrepareHook: Send + Sync {
     ) -> anyhow::Result<PreparedGateway>;
 }
 
-/// Optional composition extensions injected into `HttpAppConfig` and `ServerStartupConfig`.
+/// 宿主作为独立的网关扩展安装。不要在扩展内持有 Gateway；路由通过 State 获取它。
+#[async_trait::async_trait]
+pub trait ServerHostExtension: Send + Sync {
+    async fn mount_gateway(
+        &self,
+        gateway: &Gateway,
+        extensions: &mut GatewayExtensions,
+    ) -> anyhow::Result<MountedHttpRoutes>;
+}
+
+/// 本次启动的 HTTP 装配结果。自定义验证器必须接受本地签发的原生管理会话。
 #[derive(Clone, Default)]
-pub struct HttpAppExtensions {
+pub struct MountedHttpRoutes {
     pub admin_auth_provider: Option<Arc<dyn AdminAuthProvider>>,
     pub admin_authorizer: Option<Arc<dyn AdminAuthorizer>>,
     pub capability_provider: Option<Arc<dyn CapabilityProvider>>,
     pub operations: Option<crate::operations::RegisteredOperations>,
     pub extra_admin_routes: Option<Router<Gateway>>,
-    pub extra_public_routes: Option<Router>,
-    pub post_prepare_hook: Option<Arc<dyn PostPrepareHook>>,
-    pub gateway_extensions: Option<Arc<dyn GatewayExtension>>,
+    pub extra_public_routes: Option<Router<Gateway>>,
 }
 
-impl HttpAppExtensions {
+impl MountedHttpRoutes {
     pub fn with_admin_auth_provider(mut self, provider: Arc<dyn AdminAuthProvider>) -> Self {
         self.admin_auth_provider = Some(provider);
         self
@@ -139,8 +143,22 @@ impl HttpAppExtensions {
     }
 
     /// Mounts extra unauthenticated routes under `/api/v1` protected by `AdminEntryPolicy` and CORS.
-    pub fn with_extra_public_routes(mut self, routes: Router) -> Self {
+    pub fn with_extra_public_routes(mut self, routes: Router<Gateway>) -> Self {
         self.extra_public_routes = Some(routes);
+        self
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct HttpAppExtensions {
+    pub post_prepare_hook: Option<Arc<dyn PostPrepareHook>>,
+    pub gateway_extensions: Vec<Arc<dyn GatewayExtension>>,
+    pub host_extension: Option<Arc<dyn ServerHostExtension>>,
+}
+
+impl HttpAppExtensions {
+    pub fn with_host_extension(mut self, host: Arc<dyn ServerHostExtension>) -> Self {
+        self.host_extension = Some(host);
         self
     }
 
@@ -153,7 +171,75 @@ impl HttpAppExtensions {
     /// Registers a [`GatewayExtension`] invoked when starting `Gateway` during
     /// server startup and `/setup` completion.
     pub fn with_gateway_extensions(mut self, extension: Arc<dyn GatewayExtension>) -> Self {
-        self.gateway_extensions = Some(extension);
+        self.gateway_extensions.push(extension);
         self
+    }
+
+    pub(crate) async fn start_gateway(
+        &self,
+        prepared: PreparedGateway,
+    ) -> anyhow::Result<(Gateway, MountedHttpRoutes)> {
+        let mut extensions = self.gateway_extensions.clone();
+        start_with_host(self.host_extension.clone(), |host| {
+            extensions.extend(host);
+            prepared.start_with_extensions(extensions)
+        })
+        .await
+    }
+}
+
+/// 在已有 Builder 扩展之后安装宿主，与预备网关启动路径共用同一装配顺序。
+pub async fn build_host_gateway(
+    builder: GatewayBuilder,
+    host: Option<Arc<dyn ServerHostExtension>>,
+) -> anyhow::Result<(Gateway, MountedHttpRoutes)> {
+    start_with_host(host, |host| {
+        match host {
+            Some(extension) => builder.extension(extension),
+            None => builder,
+        }
+        .build()
+    })
+    .await
+}
+
+struct HostMount {
+    host: Arc<dyn ServerHostExtension>,
+    routes: tokio::sync::mpsc::Sender<MountedHttpRoutes>,
+}
+
+#[async_trait::async_trait]
+impl GatewayExtension for HostMount {
+    async fn install(
+        &self,
+        gateway: &Gateway,
+        extensions: &mut GatewayExtensions,
+    ) -> anyhow::Result<()> {
+        let routes = self.host.mount_gateway(gateway, extensions).await?;
+        self.routes
+            .try_send(routes)
+            .map_err(|_| anyhow::anyhow!("host routes already mounted or startup cancelled"))
+    }
+}
+
+async fn start_with_host<F>(
+    host: Option<Arc<dyn ServerHostExtension>>,
+    start: impl FnOnce(Option<Arc<dyn GatewayExtension>>) -> F,
+) -> anyhow::Result<(Gateway, MountedHttpRoutes)>
+where
+    F: Future<Output = anyhow::Result<Gateway>>,
+{
+    let Some(host) = host else {
+        return Ok((start(None).await?, MountedHttpRoutes::default()));
+    };
+    // 通道只在本次启动期间传递一次结果。安装同步于启动，不等待迟到的路由。
+    let (routes, mut mounted) = tokio::sync::mpsc::channel(1);
+    let gateway = start(Some(Arc::new(HostMount { host, routes }))).await?;
+    match mounted.try_recv() {
+        Ok(routes) => Ok((gateway, routes)),
+        Err(error) => {
+            gateway.shutdown().await;
+            Err(anyhow::Error::new(error).context("host did not mount HTTP routes"))
+        }
     }
 }

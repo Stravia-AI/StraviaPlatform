@@ -4,15 +4,12 @@ use std::{
     sync::Arc,
 };
 
-use axum::Router;
-use stravia_admin::{
-    GatewayBuilderAdminExt,
-    identity::{AdminAuth, AdminAuthProvider, AdminAuthorizer},
-};
+use stravia_admin::{GatewayBuilderAdminExt, identity::AdminAuth};
 use stravia_core::config::{ProductUpdateFeedConfig, ProductUpdateSource};
 use stravia_core::{Gateway, GatewayBuilder};
 use stravia_server::{
-    AdminMode, CapabilityProvider, HttpAppConfig, HttpAppExtensions, desktop_origins,
+    AdminMode, HttpAppConfig, MountedHttpRoutes, ServerHostExtension, build_host_gateway,
+    desktop_origins,
 };
 
 const COMMUNITY_ID: &str = "cn.stravia.agent-infra";
@@ -263,35 +260,6 @@ pub(crate) struct DesktopEnvironment {
     pub product_update_source: ProductUpdateSource,
 }
 
-/// 仅包含 HTTP 路由组装阶段生效的扩展。桌面端不支持替换存储准备流程。
-#[derive(Default)]
-pub struct DesktopHttpExtensions {
-    /// 替换 HTTP 和 CLI 验证器，不替换本地 NativeAdminSession 的签发、续期或撤销。
-    /// 自定义验证器必须接受本地 AdminAuth 签发的原生会话，否则桌面管理请求会被拒绝。
-    pub admin_auth_provider: Option<Arc<dyn AdminAuthProvider>>,
-    pub admin_authorizer: Option<Arc<dyn AdminAuthorizer>>,
-    pub capability_provider: Option<Arc<dyn CapabilityProvider>>,
-    pub operations: Option<stravia_server::operations::RegisteredOperations>,
-    /// 挂载到 /api/v1，经过 require_admin。
-    pub extra_admin_routes: Option<Router<Gateway>>,
-    /// 挂载到 /api/v1，不经过 require_admin；敏感操作须自行认证和授权。
-    pub extra_public_routes: Option<Router>,
-}
-
-impl From<DesktopHttpExtensions> for HttpAppExtensions {
-    fn from(value: DesktopHttpExtensions) -> Self {
-        Self {
-            admin_auth_provider: value.admin_auth_provider,
-            admin_authorizer: value.admin_authorizer,
-            capability_provider: value.capability_provider,
-            operations: value.operations,
-            extra_admin_routes: value.extra_admin_routes,
-            extra_public_routes: value.extra_public_routes,
-            ..Default::default()
-        }
-    }
-}
-
 /// 仅供可信宿主装配。原生命令通过命名插件的 invoke_handler 注册，
 /// 不替换内置命令分发；插件权限由宿主的 Tauri capabilities 声明。
 pub trait DesktopHostHooks: Send + Sync + 'static {
@@ -319,9 +287,9 @@ pub trait DesktopHostHooks: Send + Sync + 'static {
         Ok(builder)
     }
 
-    /// 网关和原生会话已就绪，尚未绑定 HTTP 端口。公开路由不经过 require_admin。
-    fn http_extensions(&self, _gateway: &Gateway) -> anyhow::Result<DesktopHttpExtensions> {
-        Ok(DesktopHttpExtensions::default())
+    /// 在网关启动期间装配；此时尚未创建原生管理会话，也未绑定 HTTP 端口。
+    fn host_extension(&self) -> Option<Arc<dyn ServerHostExtension>> {
+        None
     }
 }
 
@@ -330,25 +298,22 @@ impl DesktopHostHooks for () {}
 pub(crate) async fn build_gateway(
     hooks: &impl DesktopHostHooks,
     builder: GatewayBuilder,
-) -> anyhow::Result<Gateway> {
-    hooks.gateway_builder(builder.with_admin())?.build().await
+) -> anyhow::Result<(Gateway, MountedHttpRoutes)> {
+    let builder = hooks.gateway_builder(builder.with_admin())?;
+    build_host_gateway(builder, hooks.host_extension()).await
 }
 
-pub(crate) fn http_config(
-    hooks: &impl DesktopHostHooks,
-    gateway: &Gateway,
-    admin_auth: AdminAuth,
-) -> anyhow::Result<HttpAppConfig> {
+pub(crate) fn http_config(extensions: MountedHttpRoutes, admin_auth: AdminAuth) -> HttpAppConfig {
     let origins = desktop_origins();
-    Ok(HttpAppConfig {
+    HttpAppConfig {
         admin_auth,
         admin_mode: AdminMode::Desktop,
         admin_entry: Default::default(),
         desktop_cors_origins: origins.clone(),
         proxy_cors_origins: origins,
         serve_embedded_webui: false,
-        extensions: hooks.http_extensions(gateway)?.into(),
-    })
+        extensions,
+    }
 }
 
 #[cfg(test)]
@@ -394,18 +359,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_factory_runs_before_http_routes_are_assembled() {
-        use axum::routing::get;
-        use std::sync::OnceLock;
-        use stravia_core::{GatewayExtension, GatewayExtensions, config::GatewayConfig};
+    async fn host_mount_follows_gateway_extensions_and_rejects_duplicate_slots() {
+        use axum::{Router, routing::get};
+        use stravia_core::{
+            GatewayExtension, GatewayExtensions, SlotConflict, config::GatewayConfig,
+            policy::AllowAllPolicyResolver,
+        };
 
         #[derive(Clone, Default)]
-        struct Hooks(Arc<OnceLock<()>>);
+        struct Hooks {
+            installed: Arc<std::sync::atomic::AtomicBool>,
+            register_policy: bool,
+        }
 
         #[async_trait::async_trait]
         impl GatewayExtension for Hooks {
-            async fn install(&self, _: &Gateway, _: &mut GatewayExtensions) -> anyhow::Result<()> {
-                self.0.set(()).expect("gateway extensions installed twice");
+            async fn install(
+                &self,
+                _: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<()> {
+                assert!(
+                    !self
+                        .installed
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                );
+                if self.register_policy {
+                    ext.policy_resolver = Some(Arc::new(AllowAllPolicyResolver));
+                }
                 Ok(())
             }
         }
@@ -415,12 +396,25 @@ mod tests {
                 Ok(builder.extension(Arc::new(self.clone())))
             }
 
-            fn http_extensions(&self, _: &Gateway) -> anyhow::Result<DesktopHttpExtensions> {
-                anyhow::ensure!(self.0.get().is_some(), "gateway factory has not run");
-                Ok(DesktopHttpExtensions {
-                    extra_public_routes: Some(
-                        Router::new().route("/host/public", get(|| async { "ready" })),
-                    ),
+            fn host_extension(&self) -> Option<Arc<dyn ServerHostExtension>> {
+                Some(Arc::new(self.clone()))
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ServerHostExtension for Hooks {
+            async fn mount_gateway(
+                &self,
+                _: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<MountedHttpRoutes> {
+                assert!(self.installed.load(std::sync::atomic::Ordering::SeqCst));
+                ext.policy_resolver = Some(Arc::new(AllowAllPolicyResolver));
+                Ok(MountedHttpRoutes {
+                    extra_public_routes: Some(Router::new().route(
+                        "/host/public",
+                        get(|_: axum::extract::State<Gateway>| async { "ready" }),
+                    )),
                     extra_admin_routes: Some(
                         Router::new().route("/host/admin", get(|| async { "private" })),
                     ),
@@ -430,24 +424,35 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let hooks = Hooks::default();
-        let gateway = build_gateway(
-            &hooks,
+        let builder = || {
             GatewayBuilder::new(GatewayConfig {
                 data_dir: dir.path().to_owned(),
                 catalog_background_refresh: false,
                 marketplace_background_refresh: false,
                 allowance_background_refresh: false,
                 ..Default::default()
-            }),
+            })
+        };
+        let error = build_gateway(
+            &Hooks {
+                register_policy: true,
+                ..Default::default()
+            },
+            builder(),
         )
         .await
-        .unwrap();
+        .err()
+        .expect("duplicate slot must prevent startup");
+        assert_eq!(
+            error.downcast::<SlotConflict>().unwrap().0,
+            "policy_resolver"
+        );
+        let (gateway, routes) = build_gateway(&Hooks::default(), builder()).await.unwrap();
         let auth = AdminAuth::new(gateway.storage.clone());
         let session = crate::commands::NativeAdminSession::initialize(auth.clone())
             .await
             .unwrap();
-        let config = http_config(&hooks, &gateway, auth).unwrap();
+        let config = http_config(routes, auth);
         let router = stravia_server::build_http_app(gateway.clone(), config);
         let server = stravia_server::start_http_server(("127.0.0.1", 0), router)
             .await

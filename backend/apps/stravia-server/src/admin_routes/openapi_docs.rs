@@ -278,7 +278,7 @@ mod tests {
     use stravia_core::config::GatewayConfig;
     use tower::ServiceExt as _;
 
-    use crate::{AdminEntryPolicy, HttpAppConfig, HttpAppExtensions, build_http_app};
+    use crate::{AdminEntryPolicy, HttpAppConfig, MountedHttpRoutes, build_http_app};
 
     async fn test_gateway(data_dir: &Path) -> Gateway {
         stravia_core::test_support::enable_shared_test_cache();
@@ -296,7 +296,7 @@ mod tests {
         admin_entry: AdminEntryPolicy,
         authorizer: Option<Arc<dyn AdminAuthorizer>>,
     ) -> Router {
-        let extensions = HttpAppExtensions {
+        let extensions = MountedHttpRoutes {
             admin_authorizer: authorizer,
             ..Default::default()
         };
@@ -324,7 +324,7 @@ mod tests {
                 desktop_cors_origins: crate::desktop_origins(),
                 proxy_cors_origins: vec![],
                 serve_embedded_webui: false,
-                extensions: HttpAppExtensions::default(),
+                extensions: Default::default(),
             },
         )
     }

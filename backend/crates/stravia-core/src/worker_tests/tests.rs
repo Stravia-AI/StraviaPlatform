@@ -540,7 +540,7 @@ async fn gateway_wires_persistent_instance_id_seams_and_dual_period_ttl_sweeps()
 
     let prepared = Gateway::prepare(config.clone()).await?;
     let gateway = prepared
-        .start_with_extensions(Some(Arc::new(TestFactory(sweep_hook.clone()))))
+        .start_with_extensions(vec![Arc::new(TestFactory(sweep_hook.clone()))])
         .await?;
 
     let first_instance_id = gateway.instance_id().to_owned();

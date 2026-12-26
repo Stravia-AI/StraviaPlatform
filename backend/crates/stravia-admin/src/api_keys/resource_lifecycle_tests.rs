@@ -83,7 +83,7 @@ async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
     let gateway = if config.storage.backend == StorageBackendKind::Postgres {
         Gateway::prepare(config)
             .await?
-            .start_with_extensions(Some(factory))
+            .start_with_extensions(vec![factory])
             .await?
     } else {
         Gateway::builder(config).extension(factory).build().await?

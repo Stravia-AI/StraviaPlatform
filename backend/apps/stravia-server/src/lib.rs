@@ -30,7 +30,8 @@ pub mod extensions;
 pub mod operations;
 pub use extensions::{
     CapabilitiesResponse, CapabilitiesSnapshot, CapabilityProvider, CeCapabilityProvider, Edition,
-    HttpAppExtensions, LicenseStatus, LicenseTier, PostPrepareHook,
+    HttpAppExtensions, LicenseStatus, LicenseTier, MountedHttpRoutes, PostPrepareHook,
+    ServerHostExtension, build_host_gateway,
 };
 mod http_auth;
 mod oauth_callback;
@@ -69,7 +70,7 @@ pub struct HttpAppConfig {
     pub desktop_cors_origins: Vec<String>,
     pub proxy_cors_origins: Vec<String>,
     pub serve_embedded_webui: bool,
-    pub extensions: HttpAppExtensions,
+    pub extensions: MountedHttpRoutes,
 }
 
 pub fn standalone_local_origins(port: u16) -> Vec<String> {
@@ -530,7 +531,7 @@ mod tests {
     }
 
     async fn desktop_gateway_and_token(
-        extensions: crate::HttpAppExtensions,
+        extensions: crate::MountedHttpRoutes,
     ) -> (Router, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let gateway = stravia_core::GatewayBuilder::new(stravia_core::config::GatewayConfig {
@@ -629,7 +630,7 @@ mod tests {
             (Some(crate::LicenseStatus::Expired), true),
             (Some(crate::LicenseStatus::Valid), false),
         ] {
-            let mut extensions = crate::HttpAppExtensions::default();
+            let mut extensions = crate::MountedHttpRoutes::default();
             if status.is_some() {
                 extensions =
                     extensions.with_capability_provider(Arc::new(StubCapabilityProvider {
@@ -681,8 +682,7 @@ mod tests {
         use axum::http::{Request, StatusCode, header};
         use tower::ServiceExt;
 
-        let (app, token, _dir) =
-            desktop_gateway_and_token(crate::HttpAppExtensions::default()).await;
+        let (app, token, _dir) = desktop_gateway_and_token(Default::default()).await;
 
         let anon = app
             .clone()
@@ -723,7 +723,7 @@ mod tests {
         use axum::http::{Request, StatusCode, header};
         use tower::ServiceExt;
 
-        let extensions = crate::HttpAppExtensions::default()
+        let extensions = crate::MountedHttpRoutes::default()
             .with_capability_provider(Arc::new(StubCapabilityProvider {
                 snapshot: crate::CapabilitiesSnapshot {
                     edition: crate::Edition::Commercial,
@@ -836,8 +836,7 @@ mod tests {
         use axum::http::{Method, Request, StatusCode, header};
         use tower::ServiceExt;
 
-        let (app, token, _dir) =
-            desktop_gateway_and_token(crate::HttpAppExtensions::default()).await;
+        let (app, token, _dir) = desktop_gateway_and_token(Default::default()).await;
 
         // Commercial MCP management endpoints do not exist in CE
         for path in [

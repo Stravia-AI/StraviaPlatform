@@ -4,7 +4,7 @@ mod commands;
 mod desktop_gateway_runtime;
 mod desktop_icons;
 mod host;
-pub use host::{DesktopHostConfig, DesktopHostHooks, DesktopHttpExtensions};
+pub use host::{DesktopHostConfig, DesktopHostHooks};
 mod product_update;
 mod startup;
 mod window_geometry;
@@ -663,7 +663,7 @@ async fn initialize_desktop(
         startup.stage(&app, stage);
         let progress_startup = Arc::clone(&startup);
         let progress_app = app.clone();
-        gateway = Some({
+        let (started, routes) = {
             #[cfg(feature = "desktop-e2e")]
             let parity = host.is_community_e2e() && std::env::var_os("STRAVIA_CLI_PARITY_PYTHON").is_some();
             #[cfg(feature = "desktop-e2e")]
@@ -712,7 +712,8 @@ async fn initialize_desktop(
                 },
             )
             .await?
-        });
+        };
+        gateway = Some(started);
         if startup.is_shutting_down() {
             return Ok(());
         }
@@ -743,7 +744,7 @@ async fn initialize_desktop(
 
         stage = StartupStage::Http;
         startup.stage(&app, stage);
-        let mut http = host::http_config(&hooks, gateway_ref, admin_auth)?;
+        let mut http = host::http_config(routes, admin_auth);
         http.extensions = cli_approval::install(&app, gateway_ref, http.admin_auth.clone(), http.extensions)?;
         let app_router = build_http_app(Gateway::clone(gateway_ref), http)
             .layer(axum::middleware::map_response_with_state(app.clone(), cli_approval::notify_step_up));

@@ -97,6 +97,7 @@ jsonschema = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 tower = { workspace = true }
+stravia-admin = { workspace = true, features = ["test-support"] }
 stravia-core = { workspace = true, features = ["test-support"] }
 stravia-web-access-contract = { workspace = true }
 stravia-worker-contract = { workspace = true }

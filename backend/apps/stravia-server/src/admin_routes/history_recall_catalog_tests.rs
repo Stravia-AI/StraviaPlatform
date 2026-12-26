@@ -22,7 +22,7 @@ use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::bytes_stream;
 use tower::ServiceExt;
 
-use crate::{AdminEntryPolicy, AdminMode, HttpAppConfig, HttpAppExtensions, build_http_app};
+use crate::{AdminEntryPolicy, AdminMode, HttpAppConfig, build_http_app};
 
 async fn full_http_app_fixture(
     gateway_extensions: Option<Arc<dyn GatewayExtension>>,
@@ -49,7 +49,7 @@ async fn full_http_app_fixture(
             desktop_cors_origins: Vec::new(),
             proxy_cors_origins: Vec::new(),
             serve_embedded_webui: false,
-            extensions: HttpAppExtensions::default(),
+            extensions: Default::default(),
         },
     );
     Ok((dir, gateway, app, tokens.access_token))

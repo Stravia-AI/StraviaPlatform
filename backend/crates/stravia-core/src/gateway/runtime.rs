@@ -135,18 +135,16 @@ impl PreparedGateway {
     /// 使用保留的配置与连接池启动 Gateway；初始化错误原样返回。
     /// 不重新连接、迁移数据库，也不把持久存储当作内存存储装配。
     pub async fn start(self) -> anyhow::Result<Gateway> {
-        self.start_with_extensions(None).await
+        self.start_with_extensions(Vec::new()).await
     }
 
-    /// 使用保留的配置与连接池启动 Gateway，并注入可选的宿主扩展。
+    /// 按注册顺序独立安装各扩展，与 GatewayBuilder 共用单值槽冲突检查。
     pub async fn start_with_extensions(
         self,
-        extension: Option<Arc<dyn GatewayExtension>>,
+        extensions: Vec<Arc<dyn GatewayExtension>>,
     ) -> anyhow::Result<Gateway> {
-        self.start_configured(builder::ExtensionSetup::new(
-            extension.into_iter().collect(),
-        ))
-        .await
+        self.start_configured(builder::ExtensionSetup::new(extensions))
+            .await
     }
 
     pub(super) async fn start_configured(

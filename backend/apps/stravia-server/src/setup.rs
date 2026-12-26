@@ -175,9 +175,9 @@ pub async fn prepare_server_app(
         let auth = AdminAuth::new(Arc::clone(prepared.storage()));
         if auth.has_admin().await.map_err(auth_to_anyhow)? {
             use stravia_admin::PreparedGatewayAdminExt;
-            let gateway = prepared
-                .with_admin()
-                .start_with_extensions(startup.extensions.gateway_extensions.clone())
+            let (gateway, routes) = startup
+                .extensions
+                .start_gateway(prepared.with_admin())
                 .await
                 .map_err(|error| {
                     error.context(format!(
@@ -186,7 +186,7 @@ pub async fn prepare_server_app(
                     ))
                 })?;
             let auth = AdminAuth::new(gateway.storage.clone());
-            let app = normal_app(gateway.clone(), auth, &startup);
+            let app = normal_app(gateway.clone(), auth, &startup, routes);
             return Ok(PreparedServerApp {
                 app,
                 setup_token: None,
@@ -555,11 +555,12 @@ async fn complete_setup(
     *runtime.setup_token.lock().await = None;
     *runtime.current.write().await = unavailable_router(&runtime);
 
-    let gateway = {
+    let (gateway, routes) = {
         use stravia_admin::PreparedGatewayAdminExt;
-        match prepared
-            .with_admin()
-            .start_with_extensions(runtime.startup.extensions.gateway_extensions.clone())
+        match runtime
+            .startup
+            .extensions
+            .start_gateway(prepared.with_admin())
             .await
         {
             Ok(value) => value,
@@ -573,7 +574,7 @@ async fn complete_setup(
         }
     };
     let auth = AdminAuth::new(gateway.storage.clone());
-    let normal = normal_app(gateway.clone(), auth, &runtime.startup);
+    let normal = normal_app(gateway.clone(), auth, &runtime.startup, routes);
     // 保留首次设置创建的 Gateway；路由状态切换不能丢失宿主的关闭入口。
     *runtime.shutdown.lock().await = Some(gateway);
     *runtime.current.write().await = normal;
@@ -713,7 +714,12 @@ fn validate_database_config(database: &DatabaseConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn normal_app(gateway: Gateway, auth: AdminAuth, startup: &ServerStartupConfig) -> Router {
+fn normal_app(
+    gateway: Gateway,
+    auth: AdminAuth,
+    startup: &ServerStartupConfig,
+    extensions: crate::MountedHttpRoutes,
+) -> Router {
     build_http_app(
         gateway,
         HttpAppConfig {
@@ -723,7 +729,7 @@ fn normal_app(gateway: Gateway, auth: AdminAuth, startup: &ServerStartupConfig) 
             desktop_cors_origins: Vec::new(),
             proxy_cors_origins: startup.proxy_cors_origins.clone(),
             serve_embedded_webui: startup.serve_embedded_webui,
-            extensions: startup.extensions.clone(),
+            extensions,
         },
     )
 }
@@ -864,6 +870,91 @@ mod tests {
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         response_json(response).await
+    }
+
+    #[tokio::test]
+    async fn host_routes_are_bound_to_each_start_and_slots_cannot_be_overwritten()
+    -> anyhow::Result<()> {
+        use stravia_core::{
+            GatewayExtension, GatewayExtensions, SlotConflict, policy::AllowAllPolicyResolver,
+        };
+        struct Host;
+        #[async_trait::async_trait]
+        impl GatewayExtension for Host {
+            async fn install(
+                &self,
+                _: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<()> {
+                ext.policy_resolver = Some(Arc::new(AllowAllPolicyResolver));
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::ServerHostExtension for Host {
+            async fn mount_gateway(
+                &self,
+                gateway: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<crate::MountedHttpRoutes> {
+                self.install(gateway, ext).await?;
+                let storage = Arc::downgrade(&gateway.storage);
+                let routes = Router::new().route("/host", axum::routing::get(move |axum::extract::State(gateway): axum::extract::State<Gateway>| async move {
+                    Json(storage.ptr_eq(&Arc::downgrade(&gateway.storage)))
+                }));
+                Ok(crate::MountedHttpRoutes::default().with_extra_public_routes(routes))
+            }
+        }
+        async fn assert_bound(app: Router) -> anyhow::Result<()> {
+            let response = app
+                .oneshot(
+                    Request::get("/api/v1/host")
+                        .header(header::HOST, "localhost")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response_json(response).await?, true);
+            Ok(())
+        }
+        let dir = tempfile::tempdir()?;
+        let mut config = startup(dir.path());
+        config.extensions = config.extensions.with_host_extension(Arc::new(Host));
+        let first = prepare_server_app(config.clone()).await?;
+        let session = claim(&first).await?;
+        let response = first
+            .app
+            .clone()
+            .oneshot(post(
+                "/api/v1/setup/complete",
+                completion(json!({ "backend": "sqlite" })),
+                &session,
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_bound(first.app.clone()).await?;
+        first.shutdown().await;
+        let restart = prepare_server_app(config.clone()).await?;
+        assert_bound(restart.app.clone()).await?;
+        restart.shutdown().await;
+
+        for extensions in [
+            config
+                .extensions
+                .clone()
+                .with_gateway_extensions(Arc::new(Host)),
+            crate::HttpAppExtensions::default()
+                .with_gateway_extensions(Arc::new(Host))
+                .with_gateway_extensions(Arc::new(Host)),
+        ] {
+            config.extensions = extensions;
+            let error = prepare_server_app(config.clone())
+                .await
+                .err()
+                .expect("duplicate slot must prevent startup");
+            assert_eq!(error.downcast::<SlotConflict>()?.0, "policy_resolver");
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -382,7 +382,7 @@ async fn instance_window_pins_before_sampling_and_rolls_back_on_failure() -> any
         } else {
             Gateway::prepare(config.clone())
                 .await?
-                .start_with_extensions(Some(extension))
+                .start_with_extensions(vec![extension])
                 .await?
         };
         gateway.set_instance_window_policy(|_, _| panic!("cannot fall back to router policy"));

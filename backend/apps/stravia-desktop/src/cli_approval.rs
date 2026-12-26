@@ -20,7 +20,7 @@ use stravia_admin::identity::{
     cli::{AuthorizationRequest, CliAuth, CliProject},
 };
 use stravia_core::Gateway;
-use stravia_server::{HttpAppExtensions, desktop_cli_router};
+use stravia_server::{MountedHttpRoutes, desktop_cli_router};
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -83,8 +83,8 @@ pub(crate) fn install(
     app: &AppHandle,
     gateway: &Gateway,
     admin: AdminAuth,
-    mut extensions: HttpAppExtensions,
-) -> anyhow::Result<HttpAppExtensions> {
+    mut extensions: MountedHttpRoutes,
+) -> anyhow::Result<MountedHttpRoutes> {
     let provider: Arc<dyn AdminAuthProvider> = extensions
         .admin_auth_provider
         .take()
@@ -102,7 +102,8 @@ pub(crate) fn install(
         .route("/cli/desktop/authorize", post(request_approval))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(app.clone())
-        .merge(desktop_cli_router(auth.clone()));
+        .merge(desktop_cli_router(auth.clone()))
+        .with_state(());
     anyhow::ensure!(
         app.manage(Approvals {
             auth,

@@ -133,6 +133,7 @@
 - [ADR-0120](0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)：统一服务端与桌面端全部持久化至 PostgreSQL 18（内置 `C.UTF-8`、5 项官方 contrib、零强制 Redis），以单基线与离线切流彻底退役 SQLite。
 - [ADR-0122](0122-zero-sqlx-stravia-db-spi-and-ce-domain-views.md)：以 `stravia-db` 收口全部 `sqlx` 细节，确立零驱动透传 SPI、4 个只读社区版领域视图、统一 `ReplicaLease` 与 18 条跨社区版外键兼容边界。
 - [ADR-0123](0123-desktop-embedded-pg18-sidecar-and-versioned-data-dir.md)：全 6 桌面平台首装全量内嵌精简官方 PostgreSQL 18 Sidecar，确立 Day-1 版本化目录 `<data_dir>/pg-data/18/`、`pg-state.json` 及停机/更新联动契约。
+- [ADR-0124](0124-gateway-extension-and-host-route-assembly.md)：网关扩展单阶段安装、单值槽冲突、多订阅错误隔离与宿主路由装配顺序。
 
 ## 执行节点（StraviaWorker）
 

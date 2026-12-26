@@ -185,7 +185,7 @@ pub(crate) fn create_router(
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
     extra_admin_routes: Option<Router<Gateway>>,
-    extra_public_routes: Option<Router>,
+    extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     create_router_inner(
         gateway,
@@ -238,7 +238,7 @@ fn create_router_inner(
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
     extra_admin_routes: Option<Router<Gateway>>,
-    extra_public_routes: Option<Router>,
+    extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
     let crate::operations::RegisteredOperations(static_routes, catalog, admin_openapi_json) =
@@ -311,7 +311,7 @@ fn create_router_inner(
             .layer(Extension(catalog)),
     );
     if let Some(extra_public) = extra_public_routes {
-        public_api = public_api.merge(extra_public);
+        public_api = public_api.merge(extra_public.with_state(gateway.clone()));
     }
 
     // Health probes are unauthenticated so K8s/load-balancers can reach them

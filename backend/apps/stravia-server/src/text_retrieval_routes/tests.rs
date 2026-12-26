@@ -44,7 +44,7 @@ impl Platform {
 
     async fn start_with(
         mut config: GatewayConfig,
-        extensions: crate::HttpAppExtensions,
+        extensions: crate::MountedHttpRoutes,
     ) -> anyhow::Result<Self> {
         stravia_core::test_support::enable_shared_test_cache();
         let dir = tempfile::tempdir()?;

@@ -422,7 +422,7 @@ async fn retry_same_target(app: &Platform, worker: &mut Worker, key: &str) -> an
 async fn exercise(mut config: GatewayConfig) -> anyhow::Result<()> {
     config.test_instance_window_mode = Some("enforce");
     let policy = Arc::new(Entitlement::default());
-    let extensions = crate::HttpAppExtensions::default().with_capability_provider(policy.clone());
+    let extensions = crate::MountedHttpRoutes::default().with_capability_provider(policy.clone());
     let app = Platform::start_with(config, extensions).await?;
     let mut worker = Worker::connect(&app).await?;
     let mut route = worker.route("Dense", "embedding", &["dense", "replica"]);
@@ -891,7 +891,7 @@ async fn last_target_rpm(
     enable_during_admission: bool,
 ) -> anyhow::Result<()> {
     let policy = Arc::new(Entitlement::default());
-    let extensions = crate::HttpAppExtensions::default().with_capability_provider(policy.clone());
+    let extensions = crate::MountedHttpRoutes::default().with_capability_provider(policy.clone());
     let app = Platform::start_with(config, extensions).await?;
     let (mut worker, key) = competing_targets(&app).await?;
     let key = key.as_str();
