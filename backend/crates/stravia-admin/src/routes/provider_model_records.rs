@@ -15,6 +15,7 @@ use stravia_core::provider_models::{
     apply_provider_model_changes, change_fields, merge_source_specification, normalize_model_id,
     restore_source_fields, same_discovery_provider,
 };
+use tracing::Instrument as _;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderModelList {
@@ -790,6 +791,7 @@ impl RouteModule<'_> {
         let mut summary = empty_summary(origin);
         let result = self
             .reconcile_sync(&provider, &mut summary, Some(sink))
+            .instrument(crate::provider_probe::span(&op, provider_id))
             .await;
         match result {
             Ok(()) => {
@@ -798,10 +800,11 @@ impl RouteModule<'_> {
             }
             Err(error) => {
                 let safe_error = safe_sync_error(&error);
+                let status = crate::provider_probe::record_failure(&op, &error);
                 op.finish_error(
                     "provider_model_sync_failed",
                     format!("{safe_error}: {error}"),
-                    None,
+                    status,
                     true,
                 )
                 .await;

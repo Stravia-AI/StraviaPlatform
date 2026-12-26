@@ -201,13 +201,13 @@ async fn handshake_preserves_guest_fields_and_immediately_buffered_websocket_fra
         field("X-Trace", b"second"),
     ];
     let handshake = Handshake::new(&url, fields, WsCompression::Disabled).unwrap();
-    let (capture_tx, capture_rx) = tokio::sync::oneshot::channel();
+    let (capture_tx, mut capture_rx) = tokio::sync::mpsc::unbounded_channel();
     let (head, io) = match handshake
         .send(
             &VendorTransport::new(),
             route(),
             Some(Box::new(move |head| {
-                let _ = capture_tx.send(head);
+                capture_tx.send(head).unwrap();
             })),
         )
         .await
@@ -228,7 +228,7 @@ async fn handshake_preserves_guest_fields_and_immediately_buffered_websocket_fra
     );
     client.send(Message::Text("reply".into())).await.unwrap();
     let request = server.await.unwrap();
-    let capture = capture_rx.await.unwrap();
+    let capture = capture_rx.recv().await.unwrap();
     for field in &capture.fields {
         let line = format!(
             "{}: {}\r\n",

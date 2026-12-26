@@ -151,7 +151,7 @@ impl Handshake {
         &self,
         transport: &VendorTransport,
         route: Route,
-        observer: Option<Box<dyn FnOnce(super::transport::RequestHead) + Send>>,
+        observer: Option<Box<dyn FnMut(super::transport::RequestHead) + Send>>,
     ) -> Result<UpgradeResponse, TransportError> {
         transport
             .upgrade(

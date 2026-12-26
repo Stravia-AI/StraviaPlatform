@@ -75,6 +75,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 tokio-rustls = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }
 tower = { workspace = true }
+tracing-subscriber = { workspace = true }
 tungstenite-deflate = { workspace = true }
 wat = { workspace = true }
 zstd = { workspace = true }

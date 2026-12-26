@@ -108,22 +108,21 @@ pub(super) async fn discover_provider_models(
     let mut seen_cursors = HashSet::new();
     let mut cursor = None;
 
+    let mut retry = crate::provider_probe::ProbeRetry::default();
     for _ in 0..MAX_DISCOVERY_PAGES {
-        let execution = match gw
-            .execute_prepared_vendor(
-                prepared.clone(),
-                VendorRequest::Discover(stravia_vendor_sdk::DiscoverRequest {
-                    cursor: cursor.clone(),
-                }),
-                &make_context(),
-            )
+        let context = make_context();
+        let execution = retry
+            .run(&context, || {
+                gw.execute_prepared_vendor(
+                    prepared.clone(),
+                    VendorRequest::Discover(stravia_vendor_sdk::DiscoverRequest {
+                        cursor: cursor.clone(),
+                    }),
+                    &context,
+                )
+            })
             .await
-        {
-            Ok(execution) => execution,
-            Err(error) => {
-                return Err(RouteModelDiscoveryError::setup(provider_id, error));
-            }
-        };
+            .map_err(|error| RouteModelDiscoveryError::setup(provider_id, error))?;
         if execution.oauth_connection_id.as_deref() != prepared.oauth_connection_id() {
             return Err(RouteModelDiscoveryError::setup(
                 provider_id,

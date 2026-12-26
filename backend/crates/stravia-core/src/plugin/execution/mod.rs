@@ -270,6 +270,11 @@ pub(crate) struct PrefixDiagnosticsSeed {
 #[cfg(test)]
 type OperationMetadataObserver = Arc<std::sync::Mutex<Option<BTreeMap<String, Value>>>>;
 
+/// 仅在插件原样透传本次只读检查的宿主传输失败时附加，不依赖错误文案分类。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TransientProbeFailure(pub String);
+
 pub struct VendorCallContext {
     pub(crate) model_turn_registration: Option<Arc<ModelTurnRegistration>>,
     pub(crate) history_boundary_candidate:

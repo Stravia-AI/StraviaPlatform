@@ -20,7 +20,8 @@ use crate::provider_allowance::{AllowanceSampleStore, ProviderAllowanceState, SA
 use crate::routes::{RouteModule, sync_failure_cause};
 use crate::updates::{UpdateChannel, UpdateCheckMode, UpdateService};
 
-const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(2);
+// 以共享维护起点为准，与每小时第 15 秒触发的模型批次错峰；新建 Provider 仍立即刷新。
+const FIRST_ALLOWANCE_SAMPLE_DELAY: Duration = Duration::from_secs(5 * 60);
 const BACKGROUND_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct AdminRuntimeState {

@@ -6,6 +6,7 @@ use crate::GatewayAdminExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tracing::Instrument as _;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -1441,8 +1442,9 @@ async fn register_allowance_fetch(
                         Some(current.name.clone()),
                     );
                     op.set_vendor_context(current.vendor.clone(), None, None);
+                    let span = crate::provider_probe::span(&op, &provider_id);
                     let mut context = VendorCallContext::new(
-                        stravia_runtime_contract::CancellationToken::new(),
+                        admin.gw.lifecycle.cancellation.child_token(),
                         stravia_runtime_contract::Deadline::fixed(Instant::now() + REQUEST_TIMEOUT),
                     );
                     context.operation_sink = Some(std::sync::Arc::new(op.clone()));
@@ -1459,6 +1461,7 @@ async fn register_allowance_fetch(
                             stravia_vendor_sdk::Operation::Allowance,
                             &context,
                         )
+                        .instrument(span.clone())
                         .await;
                     let execution = match prepared {
                         Ok(prepared) => {
@@ -1478,12 +1481,18 @@ async fn register_allowance_fetch(
                                 }));
                             }
                             let request = VendorRequest::Allowance(stravia_vendor_sdk::AllowanceRequest::default());
-                            if links_only {
-                                // Skip automatic hold/credential writes on guest errors too.
-                                admin.gw.execute_prepared_vendor_once(prepared, request, &context).await
-                            } else {
-                                admin.gw.execute_prepared_vendor(prepared, request, &context).await
-                            }
+                            async {
+                                if links_only {
+                                    // Skip automatic hold/credential writes on guest errors too.
+                                    admin.gw.execute_prepared_vendor_once(prepared, request, &context).await
+                                } else if purpose == AllowanceFetchPurpose::Sample {
+                                    crate::provider_probe::ProbeRetry::default().run(&context, || {
+                                        admin.gw.execute_prepared_vendor(prepared.clone(), request.clone(), &context)
+                                    }).await
+                                } else {
+                                    admin.gw.execute_prepared_vendor(prepared, request, &context).await
+                                }
+                            }.instrument(span).await
                         }
                         Err(error) => Err(error),
                     };
@@ -1578,9 +1587,7 @@ async fn register_allowance_fetch(
                                 .and_then(
                                     stravia_vendor_runtime::RuntimeError::account_hold_signal,
                                 );
-                            let upstream_status = error
-                                .downcast_ref::<stravia_vendor_runtime::RuntimeError>()
-                                .and_then(|runtime_error| runtime_error.upstream_status());
+                            let upstream_status = crate::provider_probe::record_failure(&op, &error);
                             op.finish_error(
                                 format!("{category:?}"),
                                 error.to_string(),

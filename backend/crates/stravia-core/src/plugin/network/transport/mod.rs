@@ -61,7 +61,7 @@ pub(crate) struct RequestPlan {
     pub uri: String,
     pub fields: Vec<Field>,
     pub body: Bytes,
-    pub observer: Option<Box<dyn FnOnce(RequestHead) + Send>>,
+    pub observer: Option<Box<dyn FnMut(RequestHead) + Send>>,
 }
 
 /// Final protocol-specific request head, captured immediately before dispatch.
@@ -93,6 +93,8 @@ pub(crate) struct Route {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TransportError {
+    #[error("DNS failed: {0}")]
+    Dns(String),
     #[error("connection failed: {0}")]
     Connect(String),
     #[error("proxy failed: {0}")]
@@ -101,8 +103,10 @@ pub(crate) enum TransportError {
     Tls(String),
     #[error("protocol error: {0}")]
     Protocol(String),
-    #[error("transport timed out")]
-    Timeout,
+    #[error("connection lost before response headers: {0}")]
+    Disconnected(String),
+    #[error("transport timed out: {0}")]
+    Timeout(String),
     #[error("transport cancelled")]
     Cancelled,
 }
@@ -359,7 +363,16 @@ impl VendorTransport {
         plan: RequestPlan,
         route: Route,
     ) -> Result<UpstreamResponse, TransportError> {
-        let response = self.request(plan, route, false).await?;
+        self.send_http(plan, route, true).await
+    }
+
+    pub(super) async fn send_http(
+        &self,
+        plan: RequestPlan,
+        route: Route,
+        allow_replay: bool,
+    ) -> Result<UpstreamResponse, TransportError> {
+        let response = self.request(plan, route, false, allow_replay).await?;
         let head = response_head(&response);
         Ok(UpstreamResponse {
             head,
@@ -372,7 +385,7 @@ impl VendorTransport {
         plan: RequestPlan,
         route: Route,
     ) -> Result<UpgradeResponse, TransportError> {
-        let response = self.request(plan, route, true).await?;
+        let response = self.request(plan, route, true, false).await?;
         let head = response_head(&response);
         let expected = if response.version() == Version::HTTP_2 {
             200
@@ -396,6 +409,7 @@ impl VendorTransport {
         mut plan: RequestPlan,
         route: Route,
         upgrade: bool,
+        allow_replay: bool,
     ) -> Result<Response<Incoming>, TransportError> {
         let mut uri =
             url::Url::parse(&plan.uri).map_err(|e| TransportError::Protocol(e.to_string()))?;
@@ -431,97 +445,138 @@ impl VendorTransport {
             (_, HttpVersionPref::Auto) => AlpnPreference::Http2ThenHttp1,
             (_, HttpVersionPref::Http2) => AlpnPreference::Http2Only,
         };
-        let observer = plan.observer.take();
+        let mut observer = plan.observer.take();
         let pseudo_order = observer
             .as_ref()
             .and_then(|_| route.h2.pseudo_header_order.clone());
-        let mut connection = self
-            .pool
-            .acquire(ConnectOptions {
-                route: proxy,
-                host,
-                port,
-                scheme: uri.scheme().to_owned(),
-                target_tls: Some(route.tls),
-                tls_session_policy: route.tls_session_policy,
-                proxy_tls: Some(route.proxy_tls),
-                resolver: route.resolver,
-                shape_identity: route.shape_identity,
-                alpn,
-                h2_settings: route.h2,
-            })
-            .await
-            .map_err(|e| match connector::error_category(&e) {
-                Some(connector::ErrorCategory::Proxy) => TransportError::Proxy(e.to_string()),
-                Some(connector::ErrorCategory::Tls) => TransportError::Tls(e.to_string()),
-                _ if e.kind() == std::io::ErrorKind::TimedOut => TransportError::Timeout,
-                _ if e.kind() == std::io::ErrorKind::Interrupted => TransportError::Cancelled,
-                _ => TransportError::Connect(e.to_string()),
+        let options = ConnectOptions {
+            route: proxy,
+            host,
+            port,
+            scheme: uri.scheme().to_owned(),
+            target_tls: Some(route.tls),
+            tls_session_policy: route.tls_session_policy,
+            proxy_tls: Some(route.proxy_tls),
+            resolver: route.resolver,
+            shape_identity: route.shape_identity,
+            alpn,
+            h2_settings: route.h2,
+        };
+        let mut fresh = false;
+        loop {
+            let mut connection = self.pool.acquire(&options, fresh).await.map_err(|e| {
+                match connector::error_category(&e) {
+                    _ if e.kind() == std::io::ErrorKind::TimedOut => {
+                        TransportError::Timeout(e.to_string())
+                    }
+                    Some(connector::ErrorCategory::Dns) => TransportError::Dns(e.to_string()),
+                    Some(connector::ErrorCategory::Proxy) => TransportError::Proxy(e.to_string()),
+                    Some(connector::ErrorCategory::Tls) => TransportError::Tls(e.to_string()),
+                    _ if e.kind() == std::io::ErrorKind::Interrupted => TransportError::Cancelled,
+                    _ => TransportError::Connect(e.to_string()),
+                }
             })?;
-        let is_h2 = matches!(connection.sender.as_ref(), Some(Sender::Http2(_)));
-        if upgrade && is_h2 {
-            let peer = connection.peer_settings.as_ref().ok_or_else(|| {
-                TransportError::Protocol("HTTP/2 peer settings unavailable".into())
-            })?;
-            if h2::peer_extended_connect_enabled(peer).await != Some(true) {
-                return Err(TransportError::Protocol(
-                    "HTTP/2 peer does not enable extended CONNECT".into(),
+            let is_h2 = matches!(connection.sender.as_ref(), Some(Sender::Http2(_)));
+            if upgrade && is_h2 {
+                let peer = connection.peer_settings.as_ref().ok_or_else(|| {
+                    TransportError::Protocol("HTTP/2 peer settings unavailable".into())
+                })?;
+                if h2::peer_extended_connect_enabled(peer).await != Some(true) {
+                    return Err(TransportError::Protocol(
+                        "HTTP/2 peer does not enable extended CONNECT".into(),
+                    ));
+                }
+                plan.method = "CONNECT".into();
+                // RFC 8441 replaces the HTTP/1 key/accept challenge with the
+                // extended CONNECT protocol identifier.
+                plan.fields
+                    .retain(|field| !field.name.eq_ignore_ascii_case("sec-websocket-key"));
+            }
+            // 只在复用空闲连接且尚未收到响应头时允许一次安全重放。
+            // 新连接重新协商 ALPN，必须从原始字段重建请求，不能复用旧的代理头或伪头。
+            let replay = (allow_replay
+                && !fresh
+                && connection.reused_idle
+                && matches!(plan.method.as_str(), "GET" | "HEAD" | "OPTIONS"))
+            .then(|| RequestPlan {
+                method: plan.method.clone(),
+                uri: plan.uri.clone(),
+                fields: plan.fields.clone(),
+                body: plan.body.clone(),
+                observer: None,
+            });
+            let mut request = h1::request(
+                plan,
+                if is_h2 {
+                    Version::HTTP_2
+                } else {
+                    Version::HTTP_11
+                },
+                is_h2 && route.omit_h2_content_length,
+            )?;
+            if upgrade && is_h2 {
+                request
+                    .extensions()
+                    .insert(Protocol::from_static("websocket"));
+            }
+            if connection.forward_proxy {
+                // Rama's HTTP/1 encoder uses this extension to select absolute-form.
+                // Credentials are carried only in the proxy authorization header.
+                let raw_proxy = forward_proxy_url
+                    .as_deref()
+                    .ok_or_else(|| TransportError::Proxy("missing forward proxy URL".into()))?;
+                let proxy =
+                    rama_net::address::ProxyAddress::try_from(raw_proxy.trim_end_matches('/'))
+                        .map_err(|_| TransportError::Proxy("invalid proxy address".into()))?;
+                request
+                    .extensions()
+                    .insert(rama_net::client::ProxyRoute::Proxy(proxy));
+            }
+            if let Some(auth) = connection.proxy_authorization.as_ref() {
+                request.headers_mut().append(
+                    HeaderName::from_static("proxy-authorization"),
+                    HeaderValue::from_str(auth)
+                        .map_err(|e| TransportError::Proxy(e.to_string()))?,
+                );
+            }
+            if let Some(observer) = &mut observer {
+                observer(capture::request_head(
+                    &request,
+                    pseudo_order.as_ref(),
+                    upgrade && is_h2,
                 ));
             }
-            plan.method = "CONNECT".into();
-            // RFC 8441 replaces the HTTP/1 key/accept challenge with the
-            // extended CONNECT protocol identifier.
-            plan.fields
-                .retain(|field| !field.name.eq_ignore_ascii_case("sec-websocket-key"));
+            let result = match connection
+                .sender
+                .as_mut()
+                .expect("new connection always has sender")
+            {
+                Sender::Http1(sender) => sender.send_request(request).await,
+                Sender::Http2(sender) => sender.send_request(request).await,
+            };
+            match result {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    connection.discard();
+                    if error.is_timeout() {
+                        return Err(TransportError::Timeout(error.to_string()));
+                    }
+                    let disconnected = error.is_closed()
+                        || error.is_incomplete_message()
+                        || error.is_shutdown()
+                        || std::error::Error::source(&error)
+                            .is_some_and(|source| source.is::<std::io::Error>());
+                    if !disconnected {
+                        return Err(TransportError::Protocol(error.to_string()));
+                    }
+                    let Some(replay) = replay else {
+                        return Err(TransportError::Disconnected(error.to_string()));
+                    };
+                    plan = replay;
+                    fresh = true;
+                }
+            }
         }
-        let mut request = h1::request(
-            plan,
-            if is_h2 {
-                Version::HTTP_2
-            } else {
-                Version::HTTP_11
-            },
-            is_h2 && route.omit_h2_content_length,
-        )?;
-        if upgrade && is_h2 {
-            request
-                .extensions()
-                .insert(Protocol::from_static("websocket"));
-        }
-        if connection.forward_proxy {
-            // Rama's HTTP/1 encoder uses this extension to select absolute-form.
-            // Credentials are carried only in the proxy authorization header.
-            let raw_proxy = forward_proxy_url
-                .as_deref()
-                .ok_or_else(|| TransportError::Proxy("missing forward proxy URL".into()))?;
-            let proxy = rama_net::address::ProxyAddress::try_from(raw_proxy.trim_end_matches('/'))
-                .map_err(|_| TransportError::Proxy("invalid proxy address".into()))?;
-            request
-                .extensions()
-                .insert(rama_net::client::ProxyRoute::Proxy(proxy));
-        }
-        if let Some(auth) = connection.proxy_authorization.as_ref() {
-            request.headers_mut().append(
-                HeaderName::from_static("proxy-authorization"),
-                HeaderValue::from_str(auth).map_err(|e| TransportError::Proxy(e.to_string()))?,
-            );
-        }
-        if let Some(observer) = observer {
-            observer(capture::request_head(
-                &request,
-                pseudo_order.as_ref(),
-                upgrade && is_h2,
-            ));
-        }
-        match connection
-            .sender
-            .as_mut()
-            .expect("new connection always has sender")
-        {
-            Sender::Http1(sender) => sender.send_request(request).await,
-            Sender::Http2(sender) => sender.send_request(request).await,
-        }
-        .map_err(|e| TransportError::Protocol(e.to_string()))
     }
 }
 

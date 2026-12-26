@@ -579,6 +579,11 @@ async fn synthetic_oauth_connection(
 #[tokio::test]
 async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_stop_on_shutdown()
 -> anyhow::Result<()> {
+    use stravia_core::flight_recorder::RingTracingLayer;
+    use tracing_subscriber::layer::SubscriberExt;
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(RingTracingLayer::filtered()),
+    );
     let first_sample = Arc::new(Notify::new());
     let first_release = Arc::clone(&first_sample);
     // 后台任务在构造时捕获HTTP客户端；使用字面量loopback地址而非替换前台客户端。
@@ -586,14 +591,20 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
     let base_url = format!("http://{}", listener.local_addr()?);
     let (request_tx, mut requests) = mpsc::unbounded_channel();
     let server_task = tokio::spawn(async move {
-        let mut first_allowance = true;
-        for _ in 0..5 {
+        let mut allowance_calls = 0;
+        let mut model_calls = 0;
+        let mut pending_sample = None;
+        // 保持监听至 shutdown，避免已关闭的观察通道让关停断言失效。
+        for _ in 0..10 {
             let (mut socket, _) = listener.accept().await?;
             let request = read_http_request(&mut socket).await?;
             if request.path != "/oauth/exchange" {
                 request_tx
                     .send(request.clone())
                     .map_err(|_| anyhow::anyhow!("request observer dropped"))?;
+            }
+            if request.path == "/models" {
+                model_calls += 1;
             }
             let response = match request.path.as_str() {
                 "/oauth/exchange" => LocalResponse::json(json!({
@@ -602,17 +613,33 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                     "expires_at_unix_ms": 4_102_444_800_000_i64
                 })),
                 "/allowance" => {
-                    if first_allowance {
-                        first_allowance = false;
+                    allowance_calls += 1;
+                    if allowance_calls == 4 {
+                        // 只读采样在响应头前断开；fixture 使用 POST，连接池不能代为重发。
+                        continue;
+                    }
+                    if allowance_calls == 1 {
                         let mut response =
                             LocalResponse::json(json!({"error": "temporarily unavailable"}));
                         response.status = "503 Service Unavailable";
                         response.release = Some(Arc::clone(&first_release));
+                        pending_sample = Some((socket, response));
+                        continue;
+                    } else if allowance_calls <= 3 {
+                        // 成功去重使用真实单调时钟，虚拟时间推进不会令它到期。
+                        let mut response = LocalResponse::json(json!({}));
+                        response.status = "503 Service Unavailable";
                         response
                     } else {
                         LocalResponse::json(json!({"remaining": "7.25"}))
                     }
                 }
+                "/models" if model_calls == 1 => {
+                    let mut response = LocalResponse::json(json!({}));
+                    response.status = "502 Bad Gateway";
+                    response
+                }
+                "/models" if model_calls == 2 => continue,
                 "/models" => LocalResponse::json(json!({
                     "models": [{"id": "scheduled-model", "display_name": "Scheduled Model", "family": "management", "selector": "management-selector"}],
                     "next_cursor": null
@@ -620,6 +647,9 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
                 path => panic!("unexpected scheduled upstream request: {path}"),
             };
             write_local_response(&mut socket, response).await?;
+            if let Some((mut socket, response)) = pending_sample.take() {
+                write_local_response(&mut socket, response).await?;
+            }
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -725,128 +755,170 @@ async fn gateway_background_discovery_and_allowance_keep_distinct_phases_and_sto
     // 构造前固定调度时钟，guard只阻止自动跳时，不改变产品std::Instant预算。
     // 先推进首个毫秒，唤醒timer wheel中启动即到期的维护任务。
     tokio::time::advance(Duration::from_millis(1)).await;
-    let result = async {
-        // 无请求窗口仅为有界佐证；主要以60分钟模型往返、库存发布后的请求顺序验证错峰。
-        let settle = || async {
-            let until = std::time::Instant::now() + Duration::from_millis(100);
-            while std::time::Instant::now() < until {
-                tokio::task::yield_now().await;
+    let result =
+        async {
+            // 无请求窗口仅为有界佐证；主要以60分钟模型往返、库存发布后的请求顺序验证错峰。
+            let settle = || async {
+                let until = std::time::Instant::now() + Duration::from_millis(100);
+                while std::time::Instant::now() < until {
+                    tokio::task::yield_now().await;
+                }
+            };
+            async fn next_request(
+                requests: &mut mpsc::UnboundedReceiver<ObservedRequest>,
+            ) -> anyhow::Result<ObservedRequest> {
+                with_real_time_limit(requests.recv())
+                    .await?
+                    .context("scheduled loopback request observer closed")
             }
-        };
-        async fn next_request(
-            requests: &mut mpsc::UnboundedReceiver<ObservedRequest>,
-        ) -> anyhow::Result<ObservedRequest> {
-            with_real_time_limit(requests.recv())
-                .await?
-                .context("scheduled loopback request observer closed")
-        }
-        // 创建支持额度的 Provider 与启动采样（t+2s）会在进行中合并为同一次请求。
-        assert_eq!(
-            next_request(&mut requests)
+            // 新建 Provider 仍立即刷新，不等待首轮定时采样。
+            assert_eq!(
+                next_request(&mut requests)
+                    .await
+                    .context("initial provider allowance refresh must issue its first request")?
+                    .path,
+                "/allowance"
+            );
+            let admin = gateway.admin();
+            let pending = admin.get_provider_allowance(&provider.id);
+            tokio::pin!(pending);
+            // 先经公开API加入被fixture阻塞的采样，再释放503，避免错误后另起刷新。
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("withheld first sample must still be pending"),
+                _ = std::future::ready(()) => {}
+            }
+            // 在采样尚未返回时发起另一个操作，同窗口的 WARN 必须可独立归因。
+            assert!(
+                with_real_time_limit(admin.sync_provider_models(&provider.id))
+                    .await?
+                    .is_err()
+            );
+            assert_eq!(next_request(&mut requests).await?.path, "/models");
+            first_sample.notify_one();
+            let failed = with_real_time_limit(&mut pending)
                 .await
-                .context("initial provider allowance refresh must issue its first request")?
-                .path,
-            "/allowance"
-        );
-        // 推进 2 秒让启动采样 tick 命中正在进行的首次采样并去重，避免释放 503 后重复打上游。
-        tokio::time::advance(Duration::from_secs(2)).await;
-        let admin = gateway.admin();
-        let pending = admin.get_provider_allowance(&provider.id);
-        tokio::pin!(pending);
-        // 先经公开API加入被fixture阻塞的采样，再释放503，避免错误后另起刷新。
-        tokio::select! {
-            biased;
-            _ = &mut pending => panic!("withheld first sample must still be pending"),
-            _ = std::future::ready(()) => {}
-        }
-        first_sample.notify_one();
-        let failed = with_real_time_limit(&mut pending)
-            .await
-            .context("failed scheduled sample was not published")??
-            .expect("failed allowance sample");
-        assert_eq!(failed.status, ProviderAllowanceStatus::Error);
-        assert!(failed.error.is_some());
-        assert!(failed.allowances.is_empty());
-        // 30 分钟后应触发第二次定期额度采样，同时不触发 60 分钟模型发现。
-        tokio::time::advance(Duration::from_secs(30 * 60)).await;
-        assert_eq!(
-            next_request(&mut requests)
-                .await
-                .context("30-minute allowance phase must issue its second request")?
-                .path,
-            "/allowance"
-        );
-        let admin = gateway.admin();
-        let snapshot = with_real_time_limit(async {
-            loop {
-                if let Some(snapshot) = admin.get_provider_allowance(&provider.id).await?
-                    && snapshot.status == ProviderAllowanceStatus::Fresh
-                {
-                    return Ok::<_, anyhow::Error>(snapshot);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .context("scheduled allowance result was not published")??;
-        assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
-        let remaining = snapshot.allowances[0]
-            .remaining
-            .as_ref()
-            .expect("sampled balance");
-        assert_eq!(remaining.value, 7.25);
-        assert_eq!(remaining.unit, "requests");
-        assert_eq!(remaining.currency, None);
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "30-minute allowance sampling must not trigger 60-minute model discovery"
-        );
-        // 再推进 30 分钟（累计 60m02s）：60 分钟模型发现独立触发。
-        tokio::time::advance(Duration::from_secs(30 * 60)).await;
-        let mut saw_models = false;
-        let mut extra_allowance = false;
-        while let Ok(req) = with_real_time_limit(requests.recv()).await {
-            let Some(req) = req else { break };
-            match req.path.as_str() {
-                "/models" => {
-                    saw_models = true;
-                    break;
-                }
-                "/allowance" => {
-                    extra_allowance = true;
-                }
-                other => panic!("unexpected scheduled path: {other}"),
-            }
-        }
-        assert!(saw_models, "60-minute model phase must discover inventory");
-        let _ = extra_allowance;
-        with_real_time_limit(async {
-            loop {
-                let inventory = gateway.admin().list_provider_models(&provider.id).await?;
-                if inventory
-                    .models
+                .context("failed scheduled sample was not published")??
+                .expect("failed allowance sample");
+            assert_eq!(failed.status, ProviderAllowanceStatus::Error);
+            assert!(failed.error.is_some());
+            assert!(failed.allowances.is_empty());
+            for (domain, code, status) in [
+                ("provider_model_sync", "provider_model_sync_failed", 502),
+                ("provider_allowance", "UpstreamUnavailable", 503),
+            ] {
+                let detail = admin
+                    .observation_platform_error_ids()
                     .iter()
-                    .any(|model| model.id == "scheduled-model")
-                {
-                    return Ok::<(), anyhow::Error>(());
-                }
-                tokio::task::yield_now().await;
+                    .filter_map(|id| admin.observation_platform_error(id))
+                    .find(|d| d.summary.domain == domain)
+                    .expect("pinned probe failure");
+                assert_eq!(detail.summary.error_code.as_deref(), Some(code));
+                assert_eq!(detail.summary.http_status, Some(status));
+                let diagnostic = format!("management fixture upstream returned HTTP {status}");
+                assert!(
+                    !detail
+                        .summary
+                        .message
+                        .as_deref()
+                        .unwrap()
+                        .contains(&diagnostic)
+                );
+                assert!(
+                    detail
+                        .error_chain
+                        .iter()
+                        .any(|cause| cause.message.contains(&diagnostic)
+                            && cause.http_status == Some(status))
+                );
+                assert!(detail.tracing_window.iter().any(|entry| entry.target
+                    == "stravia::vendor"
+                    && entry.message.contains(&diagnostic)
+                    && entry.op_id.as_ref() == Some(&detail.summary.id)
+                    && entry.provider_id.as_ref() == Some(&provider.id)));
             }
-        })
-        .await
-        .context("scheduled discovery result was not published")??;
-        settle().await;
-        gateway.shutdown().await;
-        tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
-        settle().await;
-        assert!(
-            requests.try_recv().is_err(),
-            "shutdown must cancel future maintenance"
-        );
-        Ok::<_, anyhow::Error>(())
-    }
-    .await;
+            // 503 不应重试。启动 4 分钟时尚未到达首次定时采样。
+            tokio::time::advance(Duration::from_secs(240)).await;
+            settle().await;
+            assert!(requests.try_recv().is_err());
+            // 5m、35m 各采样一次，等本轮失败发布完毕再推进调度时钟。
+            for (seconds, expected) in [(60, 2), (30 * 60, 3)] {
+                tokio::time::advance(Duration::from_secs(seconds)).await;
+                assert_eq!(next_request(&mut requests).await?.path, "/allowance");
+                with_real_time_limit(async {
+                    let query = stravia_core::flight_recorder::PlatformErrorQuery {
+                        domain: Some("provider_allowance".into()),
+                        ..Default::default()
+                    };
+                    while admin.observation_platform_errors(query.clone()).total < expected {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await?;
+                settle().await;
+                assert!(requests.try_recv().is_err());
+            }
+            // T+60m15s 启动模型批次，逐项抖动后首个请求断开。
+            tokio::time::advance(Duration::from_secs(25 * 60 + 15)).await;
+            settle().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(next_request(&mut requests).await?.path, "/models");
+            settle().await;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert_eq!(next_request(&mut requests).await?.path, "/models");
+            with_real_time_limit(async {
+                loop {
+                    let inventory = gateway.admin().list_provider_models(&provider.id).await?;
+                    if inventory
+                        .models
+                        .iter()
+                        .any(|model| model.id == "scheduled-model")
+                    {
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("scheduled discovery result was not published")??;
+            settle().await;
+            assert!(requests.try_recv().is_err());
+            tokio::time::advance(Duration::from_secs(5 * 60 - 22)).await;
+            assert_eq!(next_request(&mut requests).await?.path, "/allowance");
+            settle().await;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert_eq!(next_request(&mut requests).await?.path, "/allowance");
+            let snapshot = with_real_time_limit(async {
+                loop {
+                    if let Some(snapshot) = admin.get_provider_allowance(&provider.id).await?
+                        && snapshot.status == ProviderAllowanceStatus::Fresh
+                    {
+                        return Ok::<_, anyhow::Error>(snapshot);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("scheduled allowance result was not published")??;
+            assert_eq!(snapshot.status, ProviderAllowanceStatus::Fresh);
+            let remaining = snapshot.allowances[0]
+                .remaining
+                .as_ref()
+                .expect("sampled balance");
+            assert_eq!(remaining.value, 7.25);
+            assert_eq!(remaining.unit, "requests");
+            assert_eq!(remaining.currency, None);
+            assert!(requests.try_recv().is_err());
+            gateway.shutdown().await;
+            tokio::time::advance(Duration::from_secs(2 * 60 * 60)).await;
+            settle().await;
+            assert!(
+                requests.try_recv().is_err(),
+                "shutdown must cancel future maintenance"
+            );
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
     gateway.shutdown().await;
     server_task.abort();
     clock_guard.abort();

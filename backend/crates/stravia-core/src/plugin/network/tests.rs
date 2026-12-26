@@ -153,6 +153,52 @@ fn network(url: &str, pool: Arc<VendorWebSocketPool>) -> VendorNetwork {
 }
 
 #[tokio::test]
+async fn transport_failure_pins_scrubbed_dns_cause() {
+    use crate::flight_recorder::{FlightRecorderEngine, PlatformOpHandle};
+    struct FailedDns;
+    impl super::transport::Resolver for FailedDns {
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(std::io::Error::other(
+                    "lookup failed https://example.test/?opaque=private-value#private-fragment",
+                ))
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = FlightRecorderEngine::new(dir.path().to_owned(), 7).unwrap();
+    let op = PlatformOpHandle::start(engine.clone(), "provider_model_sync", None, None, 7);
+    let url = "https://example.test/";
+    let mut network = network(url, Arc::new(VendorWebSocketPool::default()))
+        .with_operation_sink(Some(Arc::new(op.clone())));
+    network.resolver = Arc::new(FailedDns);
+    let response = network
+        .http_start(Request::new("GET", url), Options::new())
+        .unwrap();
+    let error = response.status().await.unwrap_err();
+    op.finish_error("failed", "safe summary", None, true).await;
+    let detail = engine.get_platform_error(op.op_id()).unwrap();
+    let cause = detail
+        .error_chain
+        .iter()
+        .find(|cause| cause.component == "dns")
+        .expect("DNS error cause");
+    assert!(cause.message.contains("lookup failed"));
+    assert!(!cause.message.contains("private-"));
+    assert!(!error.message.contains("private-"));
+}
+
+#[tokio::test]
 async fn regex_policy_reauthorizes_http_redirect_before_sending() {
     let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let destination_url = format!("http://{}/forbidden", destination.local_addr().unwrap());

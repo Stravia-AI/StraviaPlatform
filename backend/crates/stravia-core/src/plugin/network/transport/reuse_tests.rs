@@ -61,6 +61,76 @@ async fn request(transport: &VendorTransport, uri: &str, route: Route) -> usize 
     std::str::from_utf8(&body).unwrap().parse().unwrap()
 }
 
+fn direct_route() -> Route {
+    let tls = Arc::new(super::test_support::untrusted_tls());
+    Route {
+        shape_identity: "plugin:component-a:reuse-test:1".into(),
+        tls_session_policy: crate::plugin::network::shape::SessionPolicy::Standard,
+        tls: Arc::clone(&tls),
+        proxy_tls: tls,
+        proxy: crate::outbound_proxy::ResolvedOutboundProxy::Direct,
+        version: HttpVersionPref::Http1,
+        h2: H2Settings::default(),
+        omit_h2_content_length: false,
+        resolver: Arc::new(SystemResolver),
+    }
+}
+
+#[tokio::test]
+async fn stale_idle_connection_replays_only_safe_methods() {
+    timeout(Duration::from_secs(5), async {
+        for method in ["POST", "GET", "HEAD", "OPTIONS"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let uri = format!("http://{}/reuse", listener.local_addr().unwrap());
+            let transport = VendorTransport::new();
+            let route = direct_route();
+            let client = async {
+                assert_eq!(request(&transport, &uri, route.clone()).await, 1);
+                transport
+                    .send(
+                        RequestPlan {
+                            method: method.into(),
+                            uri: uri.clone(),
+                            fields: vec![],
+                            body: Bytes::new(),
+                            observer: None,
+                        },
+                        route,
+                    )
+                    .await
+            };
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                super::test_support::read_headers(&mut socket).await;
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n1")
+                    .await
+                    .unwrap();
+                let sent = super::test_support::read_headers(&mut socket).await;
+                assert!(sent.starts_with(method.as_bytes()));
+                drop(socket);
+                let (mut fresh, _) = listener.accept().await.unwrap();
+                assert_ne!(method, "POST", "possibly committed POST replayed");
+                assert_eq!(super::test_support::read_headers(&mut fresh).await, sent);
+                fresh
+                    .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            tokio::pin!(client);
+            let result =
+                tokio::select! { result = &mut client => result, () = server => client.await };
+            if method == "POST" {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().head.status, 204);
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn http1_reuses_only_matching_shape_revision_and_proxy_identity() {
     timeout(Duration::from_secs(10), async {
@@ -85,18 +155,7 @@ async fn http1_reuses_only_matching_shape_revision_and_proxy_identity() {
             }
         });
 
-        let tls = Arc::new(super::test_support::untrusted_tls());
-        let route = Route {
-            shape_identity: "plugin:component-a:reuse-test:1".into(),
-            tls_session_policy: crate::plugin::network::shape::SessionPolicy::Standard,
-            tls: Arc::clone(&tls),
-            proxy_tls: tls,
-            proxy: crate::outbound_proxy::ResolvedOutboundProxy::Direct,
-            version: HttpVersionPref::Http1,
-            h2: H2Settings::default(),
-            omit_h2_content_length: false,
-            resolver: Arc::new(SystemResolver),
-        };
+        let route = direct_route();
         let transport = VendorTransport::new();
         let uri = format!("http://{addr}/reuse");
 
