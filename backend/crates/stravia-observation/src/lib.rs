@@ -18,5 +18,13 @@ pub mod storage_codec;
 #[cfg(feature = "test-support")]
 pub mod storage_test_faults;
 #[cfg(test)]
-pub mod test_db;
+pub mod test_db {
+    use std::sync::Arc;
+
+    pub use stravia_observation_test_support::test_db::*;
+
+    pub(crate) fn noop_generations() -> Arc<dyn crate::seam::AncestorHistorySource> {
+        Arc::new(crate::seam::NoopAncestorHistorySource)
+    }
+}
 pub mod types;

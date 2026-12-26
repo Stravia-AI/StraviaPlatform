@@ -385,15 +385,6 @@ impl InteractionObservation {
     ) -> anyhow::Result<RootChangesPage> {
         self.inner.store.query_root_changes(query).await
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn store_and_updates_for_tests(
-        &self,
-    ) -> (
-        store::ObservationStore,
-        broadcast::Receiver<ObservationUpdate>,
-    ) {
-        (self.inner.store.clone(), self.inner.updates.subscribe())
-    }
 
     pub async fn get_interaction(
         &self,

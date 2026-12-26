@@ -474,8 +474,7 @@ async fn platform_tool_roundtrip(websocket: bool, array_output: bool) {
         .rewrite_payloads(remove_payload_kinds)
         .await
         .unwrap();
-        crate::history_marker::SqlHistoryMarkerStore::sqlite(pool.clone())
-            .rewrite_segments(remove_payload_kinds)
+        stravia_observation_test_support::rewrite_segments(&pool, remove_payload_kinds)
             .await
             .unwrap();
         let requests_before = requests.lock().len();

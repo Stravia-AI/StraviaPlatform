@@ -244,14 +244,8 @@ pub fn render_md_thinking_end() -> &'static str {
     STRAVIA_TAG_MD_END
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn render_md_thinking_span(reference: &str, ordinal: usize, visible: &str) -> String {
-    format!(
-        "{}{visible}{}",
-        render_md_thinking_start(reference, ordinal),
-        render_md_thinking_end()
-    )
-}
+#[cfg(test)]
+pub use stravia_observation_test_support::render_preview_projection_span;
 
 fn render_md_text_start(reference: &str, ordinal: usize) -> String {
     if ordinal == 0 {
@@ -267,11 +261,6 @@ pub fn render_text_projection_span(reference: &str, ordinal: usize, visible: &st
         "{}{visible}{STRAVIA_TAG_MD_END}",
         render_md_text_start(reference, ordinal)
     )
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn render_preview_projection_span(reference: &str, ordinal: usize, visible: &str) -> String {
-    render_md_thinking_span(reference, ordinal, visible)
 }
 
 fn render_legacy_projection_delimiter(

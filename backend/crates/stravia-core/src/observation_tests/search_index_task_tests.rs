@@ -273,15 +273,9 @@ async fn real_writer(f: &Fixture) -> anyhow::Result<()> {
         crate::generation_chain::test_chain().await,
     )
     .await;
-    let (store, receiver) = observation.store_and_updates_for_tests();
     let (_sweeps, sweep_receiver) = mpsc::channel(1);
     let cancellation = CancellationToken::new();
-    let task = tokio::spawn(search_index_task::run(
-        store,
-        receiver,
-        sweep_receiver,
-        cancellation.clone(),
-    ));
+    let task = tokio::spawn(observation.search_index_task(sweep_receiver, cancellation.clone()));
 
     // 通过真实入口写入用户消息，索引任务只接收 Observation 自己发布的通知。
     let run = observation

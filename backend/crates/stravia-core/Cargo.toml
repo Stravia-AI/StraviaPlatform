@@ -146,7 +146,7 @@ stable_deref_trait = { workspace = true }
 stravia-worker = { workspace = true, features = ["test-support"] }
 stravia-core = { path = ".", features = ["test-support"] }
 stravia-db = { workspace = true, features = ["test-harness"] }
-stravia-observation = { workspace = true, features = ["test-support"] }
+stravia-observation-test-support = { path = "../stravia-observation-test-support" }
 crc32fast = { workspace = true }
 reqwest-websocket = { workspace = true }
 tokio-tungstenite-deflate = { workspace = true, features = ["handshake"] }

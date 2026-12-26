@@ -994,7 +994,7 @@ async fn observe_effective_persists_marker_at_ordered_projection_atom() {
             owner.clone(),
             responses_request(vec![
                 AiItem::thinking(
-                    crate::history_marker::render_history_marker_reference(unknown_reference),
+                    crate::history_marker::render_history_marker_token(unknown_reference),
                     None,
                 ),
                 AiItem::thinking(projected, None),
@@ -1021,9 +1021,8 @@ async fn observe_effective_persists_marker_at_ordered_projection_atom() {
 
     let client_view = projection.client_shaped_request(Arc::new(effective), write.request());
     write.observe_effective(client_view);
-    let marker_text = crate::history_marker::render_history_marker_reference(&marker.reference);
-    let unknown_marker_text =
-        crate::history_marker::render_history_marker_reference(unknown_reference);
+    let marker_text = crate::history_marker::render_history_marker_token(&marker.reference);
+    let unknown_marker_text = crate::history_marker::render_history_marker_token(unknown_reference);
     assert_eq!(write.request.items.len(), 5);
     assert_eq!(
         write.request.items[0].thinking_ref(),
@@ -1136,7 +1135,7 @@ async fn persisted_unavailable_marker_text_does_not_poison_a_continuation() {
     .with_history_markers(marker_store);
     let owner = principal("owner");
     let unavailable =
-        crate::history_marker::render_history_marker_reference("bcdefghijklmnopqrstuvwxyzabc");
+        crate::history_marker::render_history_marker_token("bcdefghijklmnopqrstuvwxyzabc");
     let mut root = chain
         .begin(
             owner.clone(),
@@ -1680,11 +1679,13 @@ async fn responses_thinking_marker_roundtrip_persists_append_instead_of_replace(
         let id = write.id().to_owned();
         let mut reasoning = AiItem::reasoning(
             Vec::new(),
-            vec![crate::history_marker::render_preview_projection_span(
-                &marker.reference,
-                0,
-                &format!("protected reasoning {turn}"),
-            )],
+            vec![
+                stravia_observation_test_support::render_preview_projection_span(
+                    &marker.reference,
+                    0,
+                    &format!("protected reasoning {turn}"),
+                ),
+            ],
             Some(crate::history_marker::render_history_marker_token(
                 &marker.reference,
             )),

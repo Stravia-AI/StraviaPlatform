@@ -31,7 +31,7 @@ use crate::generation_chain::{GenerationChain, GenerationSource, PersistError};
 use crate::history_marker::{
     ClaimOutcome, HiddenHistorySegment, HistoryMarkerStore, PlatformExecutionState,
     PlatformMarkerInput, PublicExecutionInput, SqlHistoryMarkerStore, ThinkingMarkerInput,
-    render_history_marker_reference, render_history_marker_token, render_text_projection_span,
+    render_history_marker_token, render_text_projection_span,
 };
 use crate::turn_chain::SqlTurnChainStore;
 
@@ -271,7 +271,7 @@ impl Fixture {
             .expect("generation chain begin");
         let mut answer = String::new();
         for reference in &refs.plain_markers {
-            answer.push_str(&render_history_marker_reference(reference));
+            answer.push_str(&render_history_marker_token(reference));
         }
         for reference in &refs.projected_markers {
             answer.push_str(&render_text_projection_span(

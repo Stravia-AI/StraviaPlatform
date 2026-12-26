@@ -380,7 +380,7 @@ mod tests {
         )
         .fetch_one(&mut connection)
         .await?;
-        let marker = crate::history_marker::render_history_marker_reference(&reference);
+        let marker = crate::history_marker::render_history_marker_token(&reference);
         let text = format!("{marker}{}", "shared text ".repeat(100));
         for index in 0..nodes {
             let mut encoded = content::encode(serde_json::json!({
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn payload_references_include_projection_delimiters_and_dedupe() {
         let reference = "a".repeat(stravia_runtime_contract::identifier::ID_LEN);
-        let marker = crate::history_marker::render_history_marker_reference(&reference);
+        let marker = crate::history_marker::render_history_marker_token(&reference);
         let projection = crate::history_marker::render_text_projection_span(&reference, 0, "body");
         let payload = serde_json::json!({
             "client_delta": {"messages": [{"content": format!("{marker}{projection}")}]},

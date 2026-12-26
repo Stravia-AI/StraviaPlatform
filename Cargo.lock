@@ -7720,6 +7720,7 @@ dependencies = [
  "stravia-media",
  "stravia-media-test-support",
  "stravia-observation",
+ "stravia-observation-test-support",
  "stravia-protocol-codec",
  "stravia-runtime-contract",
  "stravia-sql",
@@ -7948,7 +7949,7 @@ dependencies = [
  "sha2 0.11.3",
  "stravia-credential-protection",
  "stravia-db",
- "stravia-observation",
+ "stravia-observation-test-support",
  "stravia-protocol-codec",
  "stravia-runtime-contract",
  "stravia-sql",
@@ -7966,6 +7967,20 @@ dependencies = [
  "uuid",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "stravia-observation-test-support"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "sha2 0.11.3",
+ "stravia-observation",
+ "stravia-sql",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
