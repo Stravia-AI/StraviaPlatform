@@ -43,16 +43,26 @@ impl Platform {
     }
 
     async fn start_with(
+        config: GatewayConfig,
+        extensions: crate::HttpAppExtensions,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_factory(config, extensions, None).await
+    }
+
+    async fn start_with_factory(
         mut config: GatewayConfig,
         extensions: crate::HttpAppExtensions,
+        factory: Option<std::sync::Arc<dyn stravia_core::GatewayExtensionFactory>>,
     ) -> anyhow::Result<Self> {
         stravia_core::test_support::enable_shared_test_cache();
         let dir = tempfile::tempdir()?;
         config.data_dir = dir.path().to_owned();
-        let gateway = Gateway::builder(config)
-            .worker_control_plane_config(stravia_core::WorkerControlPlaneConfig::default())
-            .build()
-            .await?;
+        let mut builder = Gateway::builder(config)
+            .worker_control_plane_config(stravia_core::WorkerControlPlaneConfig::default());
+        if let Some(factory) = factory {
+            builder = builder.extension_factory(factory);
+        }
+        let gateway = builder.build().await?;
         let auth = AdminAuth::new(gateway.storage.clone());
         auth.ensure_native_admin().await?;
         let admin = auth.login_native().await?.access_token;

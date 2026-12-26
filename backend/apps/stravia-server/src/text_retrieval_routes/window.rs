@@ -4,32 +4,58 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicI64, Ordering},
 };
+use stravia_core::instance_window::{
+    PinnedWindowPolicy, WindowError, WindowPolicyProvider, WindowPolicyTx,
+};
 use stravia_core::rpm::runtime::TextAdmissionPoint;
+use tokio::sync::oneshot;
 
 // 只替换宿主授权。用传给宿主的账本时刻核对 Retry-After，不依赖测试机调度或墙钟。
 #[derive(Default)]
 struct Entitlement {
     paid: AtomicBool,
     at_ms: AtomicI64,
-    gate: std::sync::Mutex<Option<AdmissionGate>>,
 }
 
-type AdmissionGate = (
-    tokio::sync::oneshot::Sender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
+type AdmissionGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
-impl Entitlement {
-    fn pause_next(
-        &self,
-    ) -> (
-        tokio::sync::oneshot::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let (entered, inside) = tokio::sync::oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        *self.gate.lock().unwrap() = Some((entered, wait));
+#[derive(Clone, Default)]
+struct AdmissionPolicy {
+    gate: Arc<std::sync::Mutex<Option<AdmissionGate>>>,
+}
+
+impl AdmissionPolicy {
+    fn pause_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, inside) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        assert!(self.gate.lock().unwrap().replace((entered, wait)).is_none());
         (inside, release)
+    }
+}
+
+impl stravia_core::GatewayExtensionFactory for AdmissionPolicy {
+    fn build_extensions(&self, _: &Gateway) -> stravia_core::GatewayExtensions {
+        stravia_core::GatewayExtensions {
+            window_policy_provider: Some(Arc::new(self.clone())),
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl WindowPolicyProvider for AdmissionPolicy {
+    async fn pin_policy_tx(
+        &self,
+        _: WindowPolicyTx<'_>,
+        _: &str,
+    ) -> Result<PinnedWindowPolicy, WindowError> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            // 已持有实例锁，尚未计数。异步挂起让取消能销毁事务，不与 COMMIT 竞争。
+            entered.send(()).unwrap();
+            release.await.unwrap();
+        }
+        Ok(Box::new(|_| true))
     }
 }
 
@@ -40,12 +66,6 @@ impl crate::CapabilityProvider for Entitlement {
 
     fn instance_window_applies(&self, _: &str, at_ms: i64) -> bool {
         self.at_ms.store(at_ms, Ordering::Relaxed);
-        let gate = self.gate.lock().unwrap().take();
-        if let Some((entered, release)) = gate {
-            // 将赢家停在实例事务内，败者必须无需等待账本即可返回目标 RPM 拒绝。
-            entered.send(()).unwrap();
-            tokio::task::block_in_place(|| release.recv_timeout(Duration::from_secs(5))).unwrap();
-        }
         !self.paid.load(Ordering::Relaxed)
     }
 }
@@ -889,9 +909,9 @@ async fn last_target_rpm(
     config: GatewayConfig,
     enable_during_admission: bool,
 ) -> anyhow::Result<()> {
-    let policy = Arc::new(Entitlement::default());
-    let extensions = crate::HttpAppExtensions::default().with_capability_provider(policy.clone());
-    let app = Platform::start_with(config, extensions).await?;
+    let policy = Arc::new(AdmissionPolicy::default());
+    let app =
+        Platform::start_with_factory(config, Default::default(), Some(policy.clone())).await?;
     let (mut worker, key) = competing_targets(&app).await?;
     let key = key.as_str();
     if !enable_during_admission {
@@ -909,10 +929,11 @@ async fn last_target_rpm(
     let pending = tokio::spawn(app.router.clone().oneshot(request));
     tokio::time::timeout(Duration::from_secs(5), inside).await??;
     pending.abort();
-    release.send(())?;
     assert!(pending.await.unwrap_err().is_cancelled());
+    drop(release);
     assert_eq!(app.window().await?["total"], 0);
 
+    // 将赢家停在实例事务内，败者必须无需等待账本即可返回目标 RPM 拒绝。
     let (inside, release) = policy.pause_next();
     let first = tokio::spawn(app.send_text(EMBED, key).send());
     tokio::time::timeout(Duration::from_secs(5), inside).await??;
@@ -925,7 +946,7 @@ async fn last_target_rpm(
         no_dispatch(&app, &mut worker, EMBED, key),
     )
     .await;
-    release.send(())?;
+    release.send(()).unwrap();
     let denied = rejected??;
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
