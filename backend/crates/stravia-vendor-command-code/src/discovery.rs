@@ -11,7 +11,7 @@ use stravia_vendor_sdk::{
 use crate::allowance::commandcode_request;
 use crate::{MAX_BODY, api_key, base_url, error, http_error};
 
-// command-code 1.87.1 的 rankedAccess 使用此顺序；不把额外付费余额当作订阅权益。
+// command-code 1.100.3 的 rankedAccess 使用此顺序；不把额外付费余额当作订阅权益。
 const PLANS: &[&str] = &[
     "individual-go",
     "individual-go-v1",
@@ -74,14 +74,19 @@ pub(super) fn execute(
     let selected = selected_models(provider)?;
     let key = api_key(provider)?;
     let base = base_url(provider);
-    let account: Account = get(host, commandcode_request(&base, key, "/alpha/whoami", &[]))?;
+    let zdr = crate::zdr_enabled(provider);
+    let account: Account = get(
+        host,
+        commandcode_request(&base, key, zdr, "/v1/whoami", &[]),
+    )?;
     let org_param = account.org.as_ref().map(|org| ("orgId", org.id.as_str()));
     let subscription = get(
         host,
         commandcode_request(
             &base,
             key,
-            "/alpha/billing/subscriptions",
+            zdr,
+            "/v1/billing/subscriptions",
             org_param.as_slice(),
         ),
     )?;
@@ -90,7 +95,21 @@ pub(super) fn execute(
             "an active subscription is required for model discovery",
         ));
     };
-    let mut request = commandcode_request(&base, key, "/provider/v1/models", &[("view", "client")]);
+    // 公开目录使用独立的 Node fetch，不向目录源发送账号凭据或伪造本地缓存标签。
+    let mut request = stravia_vendor_sdk::net::Request {
+        method: "GET".into(),
+        url: format!("{base}/provider/v1/models?view=client"),
+        headers: crate::net_fields(vec![
+            ("host".into(), String::new()),
+            ("connection".into(), "keep-alive".into()),
+            ("accept".into(), "application/json".into()),
+            ("accept-language".into(), "*".into()),
+            ("sec-fetch-mode".into(), "cors".into()),
+            ("user-agent".into(), "node".into()),
+            ("accept-encoding".into(), "br, gzip, deflate".into()),
+        ]),
+        body: vec![],
+    };
     if let Some(source) = provider
         .operation_metadata
         .get("models_source")
@@ -111,7 +130,13 @@ pub(super) fn connection_check(
 ) -> Result<ConnectionCheckResponse, PluginError> {
     let base = base_url(provider);
     let response = host.http_start(
-        commandcode_request(&base, api_key(provider)?, "/alpha/whoami", &[]),
+        commandcode_request(
+            &base,
+            api_key(provider)?,
+            crate::zdr_enabled(provider),
+            "/v1/whoami",
+            &[],
+        ),
         &crate::net_options(),
     )?;
     let value = connection_check::read_json(&response)?;

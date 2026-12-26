@@ -1,0 +1,144 @@
+{
+  "version": "1.100.3",
+  "threads": [
+    0,
+    0,
+    0
+  ],
+  "schema_without_descriptions": {
+    "name": "read_file",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "offset": {
+          "type": "number"
+        },
+        "limit": {
+          "type": "number"
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "target_directory": {
+          "type": "string"
+        },
+        "default_exclude": {
+          "type": "boolean"
+        },
+        "git_ignore": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "file_path"
+      ]
+    }
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Reply OK"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "inspect"
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "read1",
+          "toolName": "read_file",
+          "input": {
+            "file_path": "<root>/work/a.txt"
+          }
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "read2",
+          "toolName": "read_file",
+          "input": {
+            "file_path": "<root>/work/a.txt"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "read1",
+          "toolName": "read_file",
+          "output": {
+            "type": "text",
+            "value": "Read 1/1 file, 1 line\n1: sample data"
+          }
+        },
+        {
+          "type": "tool-result",
+          "toolCallId": "read2",
+          "toolName": "read_file",
+          "output": {
+            "type": "text",
+            "value": "Read 1/1 file, 1 line\n1: sample data"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "inspect"
+        },
+        {
+          "type": "tool-call",
+          "toolCallId": "read3",
+          "toolName": "read_file",
+          "input": {
+            "file_path": "<root>/work/a.txt"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool-result",
+          "toolCallId": "read3",
+          "toolName": "read_file",
+          "output": {
+            "type": "text",
+            "value": "Read 1/1 file\nFile unchanged since last read. The content from the earlier read_file tool_result in this conversation is still current; refer to that instead of re-reading."
+          }
+        }
+      ]
+    }
+  ],
+  "message_counts": [
+    1,
+    3,
+    5
+  ]
+}

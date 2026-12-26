@@ -1,4 +1,4 @@
-//! Command Code `/alpha/generate` envelope and NDJSON stream codec.
+//! Command Code `/v1/generate` envelope and NDJSON stream codec.
 //!
 //! The CLI wire is not OpenAI Chat Completions. Request bodies wrap model
 //! params in a CLI envelope; the upstream always streams NDJSON events named
@@ -61,10 +61,20 @@ impl CommandCodeGenerateV1 {
         for item in items.by_ref().take(count) {
             system.extend(encode_system_blocks(item)?);
         }
-        let mut messages = Vec::new();
+        let mut messages: Vec<Value> = Vec::new();
         for item in items {
-            if let Some(message) = encode_message(item, &tool_names)? {
-                messages.push(message);
+            if let Some(mut message) = encode_message(item, &tool_names)? {
+                // CLI 将同轮并行结果放进同一条 tool 消息，不跨越用户或指令边界。
+                if message["role"] == "tool"
+                    && let Some(last) = messages.last_mut().filter(|m| m["role"] == "tool")
+                {
+                    last["content"]
+                        .as_array_mut()
+                        .expect("tool content")
+                        .append(message["content"].as_array_mut().expect("tool content"));
+                } else {
+                    messages.push(message);
+                }
             }
         }
         if system.is_empty() {
@@ -126,7 +136,7 @@ impl CommandCodeGenerateV1 {
             }
             Some(stravia_protocol_contract::thinking::TargetThinkingControl::Hidden) => {}
         }
-        // command-code 1.82.1's shipped createModelClient emits no native
+        // command-code 1.100.3's shipped createModelClient emits no native
         // tool_choice or parallel_tool_calls controls.
         let mut body = json!({
             "config": {
@@ -238,7 +248,7 @@ fn encode_message(
             let tool_name = tool_names
                 .get(tool_call_id.as_str())
                 .map(String::as_str)
-                .unwrap_or("");
+                .unwrap_or("unknown");
             let is_error = matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::ToolResult { is_error: Some(true), .. })));
             let Some(text) = tool_result_text(item.content)? else {
                 if tool_names.contains_key(tool_call_id.as_str()) {

@@ -43,9 +43,9 @@ fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
         assert_eq!(messages[1]["content"].as_array().unwrap().len(), 2);
         assert_eq!(messages[2]["content"][0]["toolCallId"], "a");
         assert_eq!(messages[2]["content"][0]["output"]["value"], "");
-        assert_eq!(messages[3]["content"][0]["toolCallId"], "b");
+        assert_eq!(messages[2]["content"][1]["toolCallId"], "b");
         assert_eq!(
-            messages[5]["content"][0]["text"],
+            messages[4]["content"][0]["text"],
             "<system-reminder>review</system-reminder>"
         );
     }
@@ -66,6 +66,58 @@ fn parallel_results_keep_empty_slots_and_reject_conflicting_mirrors() {
     let calls = req.items[1].tool_calls.as_mut().unwrap();
     calls.push(calls[0].clone());
     assert!(encode(req).is_err());
+}
+
+#[test]
+fn branch_and_rewind_only_send_selected_history() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/command-code-branches.json"
+    ))
+    .unwrap();
+    let adapter = stravia_protocol_codec::registry::ProtocolRegistry::global()
+        .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+        .unwrap();
+    for (scenario, first, last) in [
+        ("fork_resume", "A", "C"),
+        ("rewind", "First", "AlternateSecond"),
+    ] {
+        let request = adapter.decode_request(json!({"model":"source","max_tokens":256,"messages":[
+            {"role":"user","content":first}, {"role":"assistant","content":"OK"}, {"role":"user","content":last}
+        ]})).unwrap();
+        let body = CommandCodeGenerateV1.encode_request(request).unwrap();
+        let texts = body["params"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| &message["content"][0]["text"])
+            .collect::<Vec<_>>();
+        assert_eq!(json!(texts), fixture[scenario]["histories"][2]);
+    }
+}
+
+#[test]
+fn interactive_parallel_reads_match_cli_history_without_reasoning_metadata() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/command-code-tools.json"
+    ))
+    .unwrap();
+    let history = &fixture["messages"];
+    let call = |id: &str| json!({"type":"tool_use","id":id,"name":"read_file","input":{"file_path":"<root>/work/a.txt"}});
+    let result = |id: &str, turn: usize, index: usize| json!({"type":"tool_result","tool_use_id":id,"content":history[turn]["content"][index]["output"]["value"]});
+    let thinking = json!({"type":"thinking","thinking":"inspect","signature":"synthetic"});
+    let request = stravia_protocol_codec::registry::ProtocolRegistry::global()
+        .adapter(&stravia_protocol_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
+        .unwrap()
+        .decode_request(json!({"model":"source","max_tokens":256,"messages":[
+            {"role":"user","content":"Reply OK"},
+            {"role":"assistant","content":[thinking,call("read1"),call("read2")]},
+            {"role":"user","content":[result("read1",2,0),result("read2",2,1)]},
+            {"role":"assistant","content":[thinking,call("read3")]},
+            {"role":"user","content":[result("read3",4,0)]}
+        ]}))
+        .unwrap();
+    let body = CommandCodeGenerateV1.encode_request(request).unwrap();
+    assert_eq!(&body["params"]["messages"], history);
 }
 
 #[test]
@@ -584,7 +636,9 @@ fn private_tool_projection_preserves_json_identity_errors_and_nested_text() {
     );
     let body = CommandCodeGenerateV1.encode_request(request).unwrap();
     let messages = body["params"]["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 2);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[0]["content"][0]["toolName"], "unknown");
     assert_eq!(messages[0]["content"][0]["toolCallId"], "business");
     assert_eq!(messages[0]["content"][0]["output"]["type"], "error-text");
     assert_eq!(
@@ -596,9 +650,9 @@ fn private_tool_projection_preserves_json_identity_errors_and_nested_text() {
         .unwrap(),
         json!({"type":"business", "value":42})
     );
-    assert_eq!(messages[1]["content"][0]["toolCallId"], "nested");
+    assert_eq!(messages[0]["content"][1]["toolCallId"], "nested");
     assert_eq!(
-        messages[1]["content"][0]["output"],
+        messages[0]["content"][1]["output"],
         json!({"type":"text", "value":"visible"})
     );
 

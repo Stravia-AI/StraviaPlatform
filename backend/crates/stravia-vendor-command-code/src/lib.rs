@@ -28,7 +28,7 @@ const VENDOR_ID: &str = "command-code";
 /// execution identity stay `command-code`.
 const CATALOG_ID: &str = "commandcode";
 const CHANNEL_ID: &str = "default";
-const PROTOCOL_VERSION: &str = "1.82.1";
+const PROTOCOL_VERSION: &str = "1.100.3";
 const DEFAULT_BASE_URL: &str = "https://api.commandcode.ai";
 const FP_SALT: &str = "command-code:device-fingerprint:v1";
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -343,7 +343,7 @@ fn infer(
     let response = host.http_start(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: format!("{}/alpha/generate", base_url(&provider)),
+            url: format!("{}/v1/generate", base_url(&provider)),
             headers: crate::net_fields(inference_headers(
                 api_key,
                 zdr_enabled(&provider),
@@ -351,7 +351,7 @@ fn infer(
             )),
             body,
         },
-        &crate::inference_net_options(),
+        &crate::net_options(),
     )?;
     let status = response.status()?;
     if !(200..300).contains(&status) {
@@ -360,7 +360,7 @@ fn infer(
     decode_inference(host, response)
 }
 
-/// The upstream always answers `/alpha/generate` with an NDJSON event stream,
+/// The upstream always answers `/v1/generate` with an NDJSON event stream,
 /// regardless of how it labels `Content-Type`, so the body is decoded as a
 /// stream unconditionally.
 fn decode_inference(
@@ -498,21 +498,23 @@ fn client_installation_id(provider: &ProviderSnapshot) -> Result<&str, PluginErr
 }
 
 fn inference_session_id(provider: &ProviderSnapshot) -> Result<String, PluginError> {
-    // 优先消费宿主 session_affinity（epoch==0 保持原值、epoch>=1 已混入世代轮换），
-    // 始终喂回 native_session_id("stravia:command-code:session:v1\0", ...) 避免 epoch==0 存量改名与重发启动事件。
+    // 初始世代保持存量会话字节不变；切换后优先使用宿主轮换的执行身份。
+    // 两条路径都映射为原生 ID，避免直接发送宿主标识。
+    let epoch = common::trajectory_epoch(provider);
+    if epoch >= 1
+        && let Some(seed) = common::execution_session_id(provider)
+    {
+        return Ok(native_session_id(seed));
+    }
     if let Some(scope) = common::session_affinity(provider) {
         return Ok(native_session_id(scope));
     }
-    let epoch = common::trajectory_epoch(provider);
     let client_conv = provider
         .operation_metadata
         .get("client_conversation_id")
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
     if epoch >= 1 {
-        if let Some(seed) = common::execution_session_id(provider) {
-            return Ok(native_session_id(seed));
-        }
         if let Some(id) = client_conv {
             return Ok(native_session_id(&format!("{id}:epoch:{epoch}")));
         }
@@ -577,20 +579,28 @@ fn ensure_initialized(
     let fingerprint_response = host.http_start(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: format!("{}/alpha/fingerprint/record", base_url(provider)),
-            headers: crate::net_fields(init_headers(api_key, zdr_enabled(provider), true)),
+            url: format!("{}/v1/fingerprint/record", base_url(provider)),
+            headers: crate::net_fields(client_headers(
+                api_key,
+                zdr_enabled(provider),
+                ClientRequest::Fingerprint,
+            )),
             body: fingerprint_body,
         },
-        &crate::inference_net_options(),
+        &crate::net_options(),
     );
     let lifecycle_response = host.http_start(
         stravia_vendor_sdk::net::Request {
             method: "POST".into(),
-            url: format!("{}/alpha/lifecycle-events", base_url(provider)),
-            headers: crate::net_fields(init_headers(api_key, zdr_enabled(provider), false)),
+            url: format!("{}/v1/lifecycle-events", base_url(provider)),
+            headers: crate::net_fields(client_headers(
+                api_key,
+                zdr_enabled(provider),
+                ClientRequest::Lifecycle,
+            )),
             body: lifecycle_body,
         },
-        &crate::inference_net_options(),
+        &crate::net_options(),
     );
     for (stage, response) in [
         ("fingerprint", fingerprint_response),
@@ -661,6 +671,7 @@ fn inference_headers(api_key: &str, zdr: bool, session_id: &str) -> Vec<(String,
         ("User-Agent".into(), "cli".into()),
         ("x-command-code-version".into(), PROTOCOL_VERSION.into()),
         ("x-cli-environment".into(), "production".into()),
+        ("x-cli-surface".into(), "cli".into()),
     ];
     headers.push((
         "x-project-slug".into(),
@@ -688,7 +699,15 @@ fn inference_headers(api_key: &str, zdr: bool, session_id: &str) -> Vec<(String,
     headers
 }
 
-fn init_headers(api_key: &str, zdr: bool, fingerprint: bool) -> Vec<(String, String)> {
+enum ClientRequest {
+    Fingerprint,
+    Lifecycle,
+    Whoami,
+    Billing,
+}
+
+fn client_headers(api_key: &str, zdr: bool, kind: ClientRequest) -> Vec<(String, String)> {
+    let fingerprint = matches!(kind, ClientRequest::Fingerprint);
     let mut headers = vec![
         ("host".into(), String::new()),
         ("connection".into(), "keep-alive".into()),
@@ -709,6 +728,9 @@ fn init_headers(api_key: &str, zdr: bool, fingerprint: bool) -> Vec<(String, Str
         headers.push(("User-Agent".into(), "cli".into()));
     } else {
         headers.push(("x-cli-environment".into(), "production".into()));
+        if matches!(kind, ClientRequest::Billing) {
+            headers.push(("x-cli-surface".into(), "cli".into()));
+        }
         headers.push(("Authorization".into(), format!("Bearer {api_key}")));
         headers.push(("User-Agent".into(), "cli".into()));
         headers.push(("x-command-code-version".into(), PROTOCOL_VERSION.into()));
@@ -721,8 +743,10 @@ fn init_headers(api_key: &str, zdr: bool, fingerprint: bool) -> Vec<(String, Str
         ("accept-language".into(), "*".into()),
         ("sec-fetch-mode".into(), "cors".into()),
         ("accept-encoding".into(), "br, gzip, deflate".into()),
-        ("content-length".into(), String::new()),
     ]);
+    if matches!(kind, ClientRequest::Fingerprint | ClientRequest::Lifecycle) {
+        headers.push(("content-length".into(), String::new()));
+    }
     headers
 }
 
@@ -967,16 +991,11 @@ fn net_fields(headers: Vec<(String, String)>) -> stravia_vendor_sdk::net::Fields
 }
 
 fn net_options() -> stravia_vendor_sdk::net::Options {
+    use stravia_vendor_sdk::net::Coding;
     let mut options = stravia_vendor_sdk::net::Options::new();
     options
         .shape("plugin:command-code")
         .expect("command-code shape is valid");
-    options
-}
-
-fn inference_net_options() -> stravia_vendor_sdk::net::Options {
-    use stravia_vendor_sdk::net::Coding;
-    let mut options = net_options();
     options
         .response_decoding(&[Coding::Br, Coding::Gzip, Coding::Deflate])
         .expect("valid response codings");
@@ -1058,7 +1077,15 @@ mod identity_tests {
         assert_eq!(first_a, native_session_id("legacy-affinity"));
         assert_ne!(first_a, epoch0);
 
-        // A -> B -> A 切回（epoch 2）：宿主轮换 session_affinity，经 native_session_id 映射输出新会话 ID。
+        let epoch1 = "0195c8a0-0000-4000-8000-000000000031";
+        snap.operation_metadata
+            .insert("trajectory_epoch".into(), json!(1));
+        snap.operation_metadata
+            .insert("execution_session_id".into(), json!(epoch1));
+        let b = inference_session_id(&snap).unwrap();
+        assert_eq!(b, native_session_id(epoch1));
+        assert_ne!(b, epoch1);
+        assert_ne!(b, first_a);
         snap.operation_metadata
             .insert("trajectory_epoch".into(), json!(2));
         snap.operation_metadata
@@ -1066,7 +1093,9 @@ mod identity_tests {
         snap.operation_metadata
             .insert("execution_session_id".into(), json!(epoch2));
         let return_a = inference_session_id(&snap).unwrap();
-        assert_eq!(return_a, native_session_id("rotated-affinity-epoch-2"));
+        assert_eq!(return_a, native_session_id(epoch2));
+        assert_ne!(return_a, epoch2);
+        assert_ne!(return_a, b);
         assert_ne!(return_a, first_a);
 
         // 兜底路径：session_affinity 缺省且 epoch >= 1 时，以 execution_session_id 喂入 native_session_id，绝不直出裸 UUIDv4。
@@ -1080,6 +1109,27 @@ mod identity_tests {
                 .get_version_num(),
             4
         );
+    }
+
+    #[test]
+    fn startup_headers_match_cli_with_surface_only_on_billing() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/command-code-startup.json"))
+                .unwrap();
+        for (path, kind) in [
+            ("/v1/fingerprint/record", ClientRequest::Fingerprint),
+            ("/v1/lifecycle-events", ClientRequest::Lifecycle),
+            ("/v1/whoami", ClientRequest::Whoami),
+            ("/v1/billing/subscriptions", ClientRequest::Billing),
+        ] {
+            let mut headers = client_headers("synthetic-key", true, kind);
+            for (name, value) in &mut headers {
+                if matches!(name.as_str(), "host" | "Authorization" | "content-length") {
+                    *value = "<redacted>".into();
+                }
+            }
+            assert_eq!(json!(headers), fixture[path], "{path}");
+        }
     }
 
     #[test]
@@ -1097,6 +1147,7 @@ mod identity_tests {
                 "User-Agent",
                 "x-command-code-version",
                 "x-cli-environment",
+                "x-cli-surface",
                 "x-project-slug",
                 "x-taste-learning",
                 "x-session-id",
