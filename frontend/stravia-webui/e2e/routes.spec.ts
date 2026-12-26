@@ -313,9 +313,10 @@ for (const purpose of ['image_generation', 'audio_speech'] as const) {
     const selector = page.getByRole('combobox', { name: 'Purpose', exact: true })
     await selector.click()
     await page.getByRole('option', { name: 'Inference', exact: true }).click()
+    await expect(selector).toHaveText('Inference')
     await page.getByRole('button', { name: 'Save model', exact: true }).click()
     await expect.poll(() => submitted?.purpose).toBe('inference')
-    await expect(selector).toHaveText('Inference')
+    await expect(page).toHaveURL(/\/models$/)
     await expect(page.locator('[data-slot="resource-conflict-dialog"]')).toHaveCount(0)
   })
 }
