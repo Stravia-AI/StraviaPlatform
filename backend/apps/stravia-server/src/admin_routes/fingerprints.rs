@@ -132,11 +132,25 @@ fn reply<T: Serialize>(result: Result<T, FingerprintProbeError>) -> Response {
                 RefreshFailed => StatusCode::BAD_GATEWAY,
                 Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
+            let message = match error {
+                ProviderNotFound => "Provider not found.",
+                ModelNotFound => "Provider model not found.",
+                InvalidTarget => "Select a model from the reference bank.",
+                InvalidPolicy => {
+                    "Top K must be between 1 and 5 and minimum confidence between 0 and 1."
+                }
+                RevisionConflict => "The settings changed. Reload them before saving.",
+                InProgress => "A fingerprint operation is already in progress.",
+                Ineligible => "This model is not eligible for fingerprint verification.",
+                BankUnavailable => "The reference bank is unavailable or read-only.",
+                RefreshFailed => "Could not refresh the reference bank.",
+                Internal(_) => "The fingerprint operation failed.",
+            };
             (
                 status,
                 Json(ErrorEnvelope {
                     code: error.to_string(),
-                    message: error.to_string(),
+                    message: message.into(),
                     field: None,
                     params: None,
                     blockers: None,

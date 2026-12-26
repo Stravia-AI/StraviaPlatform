@@ -6,7 +6,7 @@ import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
 import * as m from '#lib/paraglide/messages.js'
 import { stateOf, states, reasons } from './state.js'
-let { row, reason }: { row: ProviderModelCatalogAvailabilityExtraSlotProps; reason: string | null } = $props()
+let { row }: { row: ProviderModelCatalogAvailabilityExtraSlotProps } = $props()
 const hold = $derived(row.routingHold)
 const status = $derived(row.fingerprintStatus)
 const state = $derived(stateOf(status))
@@ -17,7 +17,7 @@ const summary = $derived.by(() => {
     hold && m.fp_paused(),
     hold?.reason,
     retry != null && m.fp_retry_at({ time: formatLogTime(new Date(retry), localeState.current) }),
-    reason,
+    row.reason,
     until != null && m.model_allowance_until({ time: formatLogTime(new Date(until), localeState.current) }),
     state !== 'untested' && `${m.fp_state()} · ${states[state]()}`,
     state === 'inconclusive' && status?.last_inconclusive_reason && reasons[status.last_inconclusive_reason](),

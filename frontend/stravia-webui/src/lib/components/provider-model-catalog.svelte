@@ -376,6 +376,7 @@ function availabilityProps(model: ProviderModelSummary): ProviderModelCatalogAva
     providerId,
     model,
     capabilities,
+    reason: availabilityReason(model) ?? undefined,
     allowanceUntil: inventory.allowanceUntil(model.id),
     routingHold: modelsQuery.data?.model_routing_holds?.[model.id],
     fingerprintStatus: modelsQuery.data?.fingerprint_statuses?.[model.id],
@@ -852,7 +853,6 @@ function clearManualTemplate(): void {
 {/snippet}
 
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
-  {@const reason = availabilityReason(model)}
   {@const until = inventory.allowanceUntil(model.id)}
   <div class={['flex w-46 max-w-full flex-col justify-center', !compact && 'h-12']}>
     <div class="flex items-center gap-1 whitespace-nowrap [&_[data-slot=status-indicator]]:whitespace-nowrap">
@@ -880,7 +880,7 @@ function clearManualTemplate(): void {
         </Button>
       {/if}
     </div>
-    <AvailabilityExtra row={availabilityProps(model)} {reason} />
+    <AvailabilityExtra row={availabilityProps(model)} />
   </div>
 {/snippet}
 

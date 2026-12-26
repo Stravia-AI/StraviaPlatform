@@ -21,7 +21,21 @@ impl FingerprintStore for MemoryStorage {
             .get(&(provider.into(), model.into()))
             .cloned())
     }
-    async fn save(&self, mut row: FingerprintRow) -> anyhow::Result<Option<FingerprintRow>> {
+    async fn save(&self, row: FingerprintRow) -> anyhow::Result<Option<FingerprintRow>> {
+        self.write_fingerprint(row, false).await
+    }
+    async fn save_result(&self, row: FingerprintRow) -> anyhow::Result<()> {
+        self.write_fingerprint(row, true).await?;
+        Ok(())
+    }
+}
+
+impl MemoryStorage {
+    async fn write_fingerprint(
+        &self,
+        row: FingerprintRow,
+        result_only: bool,
+    ) -> anyhow::Result<Option<FingerprintRow>> {
         let models = self.provider_models.read().await;
         anyhow::ensure!(
             models
@@ -31,11 +45,26 @@ impl FingerprintStore for MemoryStorage {
         );
         let mut rows = self.fingerprints.write().await;
         let key = (row.provider_id.clone(), row.model_id.clone());
-        if rows.get(&key).map_or(0, |r| r.revision) != row.revision {
+        if !result_only && rows.get(&key).map_or(0, |r| r.revision) != row.revision {
             return Ok(None);
         }
-        row.revision += 1;
-        rows.insert(key, row.clone());
-        Ok(Some(row))
+        let previous = rows
+            .remove(&key)
+            .unwrap_or_else(|| crate::fingerprint::fresh(&row.provider_id, &row.model_id));
+        let updated_at_unix_ms = row.updated_at_unix_ms;
+        let (config, mut saved) = if result_only {
+            (previous, row)
+        } else {
+            (row, previous)
+        };
+        saved.target_mode = config.target_mode;
+        saved.manual_target_id = config.manual_target_id;
+        saved.top_k = config.top_k;
+        saved.min_confidence = config.min_confidence;
+        saved.reasoning_effort = config.reasoning_effort;
+        saved.revision = config.revision + i64::from(!result_only);
+        saved.updated_at_unix_ms = updated_at_unix_ms;
+        rows.insert(key, saved.clone());
+        Ok(Some(saved))
     }
 }

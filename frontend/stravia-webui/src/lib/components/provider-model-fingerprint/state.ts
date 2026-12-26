@@ -47,12 +47,18 @@ export function automaticLabel(status: FingerprintStatusProjection) {
     .join(' · ')
 }
 
-export function actionError(error: unknown) {
+export function canRefreshBank(bank: { isFetching: boolean; isError: boolean; data?: { read_only: boolean } }) {
+  return !bank.isFetching && !bank.isError && bank.data?.read_only === false
+}
+
+export function actionError(error: unknown, refreshingBank = false) {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
-  if (code === 'fingerprint_probe_in_progress') return m.fp_progress()
+  if (code === 'fingerprint_probe_in_progress') return refreshingBank ? m.fp_refreshing() : m.fp_progress()
   if (code === 'fingerprint_model_ineligible') return m.fp_ineligible()
   if (code === 'invalid_fingerprint_target') return m.fp_invalid()
-  if (error && typeof error === 'object' && 'status' in error && error.status === 409) return m.fp_conflict()
+  if (code === 'fingerprint_revision_conflict') return m.fp_conflict()
+  if (code === 'fingerprint_bank_unavailable') return m.fp_bank_unavailable()
+  if (code === 'invalid_fingerprint_policy') return m.fp_invalid_policy()
 }
 
 // 编辑中的 revision 属于开始编辑时的快照，不能被后台读取的新版本覆盖。

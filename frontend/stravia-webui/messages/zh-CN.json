@@ -762,6 +762,8 @@
   "fp_read_only": "只读",
   "fp_refresh": "刷新参考库",
   "fp_refreshing": "正在刷新参考库…",
+  "fp_bank_load_failed": "参考库加载失败，请重试。",
+  "fp_invalid_policy": "请将 Top K 设为 1 到 5 之间的整数，最低置信度设为 0 到 1 之间的数值。",
   "fp_refresh_failed": "参考库刷新失败，请重试。",
   "fp_conflict": "设置已在其他位置更改。刷新将舍弃本地修改并加载最新设置。",
   "fp_invalid": "参考目标无效，请刷新参考库并重新选择。",

@@ -66,9 +66,70 @@ async fn fingerprint_routing_hold_survives_allowance_clear() -> anyhow::Result<(
         .await?;
     assert_eq!(
         fixture.changes.lock().unwrap().as_slice(),
-        &[(p, Some(key.1.clone()))]
+        &[(p.clone(), Some(key.1.clone()))]
     );
     assert!(gw.model_routing_holds().contains_key(&key));
+    for (id, presence, selection_policy) in [
+        (
+            "org/model",
+            ProviderModelPresence::Present,
+            ProviderModelSelectionPolicy::Auto,
+        ),
+        (
+            "disabled",
+            ProviderModelPresence::Present,
+            ProviderModelSelectionPolicy::ForceDisabled,
+        ),
+        (
+            "missing",
+            ProviderModelPresence::Missing,
+            ProviderModelSelectionPolicy::Auto,
+        ),
+    ] {
+        gw.storage()
+            .provider_models()
+            .create(
+                NewProviderModelRecord {
+                    provider_id: p.clone(),
+                    model_id: id.into(),
+                    source_kind: if presence == ProviderModelPresence::Missing {
+                        ProviderModelSourceKind::Discovered
+                    } else {
+                        ProviderModelSourceKind::Manual
+                    },
+                    snapshot_state: SnapshotState::Unregistered,
+                    source_metadata: None,
+                    metadata_source_provider_id: None,
+                    presence,
+                    selection_policy,
+                    metadata: ProviderModelMetadata::bare(id),
+                },
+                None,
+            )
+            .await?;
+        fixture.holds.lock().unwrap().insert(
+            (p.clone(), id.into()),
+            gw.model_routing_holds()[&key].clone(),
+        );
+    }
+    gw.refresh_model_routing_holds();
+    let list = gw.admin().list_provider_models(&p).await?;
+    assert_eq!(list.models.len(), 3);
+    assert_eq!(list.model_routing_holds.len(), 1);
+    assert!(list.model_routing_holds.contains_key(&key.1));
+    fixture.changes.lock().unwrap().clear();
+    gw.admin().delete_manual_provider_model(&p, &key.1).await?;
+    assert!(
+        gw.admin()
+            .delete_manual_provider_model(&p, &key.1)
+            .await
+            .is_err()
+    );
+    gw.admin().delete_provider(&p).await?;
+    assert_eq!(
+        fixture.changes.lock().unwrap().as_slice(),
+        &[(p.clone(), Some(key.1.clone())), (p, None)]
+    );
     fixture.holds.lock().unwrap().clear();
     gw.refresh_model_routing_holds();
     assert!(gw.model_routing_holds().is_empty());

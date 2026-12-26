@@ -210,9 +210,10 @@ pub(super) fn model_turn_error_status(
         "cancelled" => StatusCode::from_u16(499).expect("valid cancellation status"),
         "deadline_exceeded" => StatusCode::GATEWAY_TIMEOUT,
         "model_not_found" | "STRAVIA_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "model_unavailable" | "provider_unavailable" | "target_ineligible" => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        "model_unavailable"
+        | "provider_unavailable"
+        | "target_ineligible"
+        | "model_routing_hold" => StatusCode::SERVICE_UNAVAILABLE,
         "target_rpm_exceeded" | "allowance_suspended" => StatusCode::TOO_MANY_REQUESTS,
         "target_rpm_queue_full" => StatusCode::SERVICE_UNAVAILABLE,
         "input_modality_unsupported"
@@ -369,6 +370,18 @@ pub(super) fn model_turn_execute_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_routing_hold_returns_service_unavailable() {
+        let error = stravia_runtime_contract::model_turn::ModelTurnError::new(
+            "model_routing_hold",
+            "Paused",
+        );
+        assert_eq!(
+            model_turn_error_response(error).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[tokio::test]
     async fn attachment_model_turn_storage_error_is_platform_500_without_internal_detail() {

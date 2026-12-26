@@ -1363,7 +1363,7 @@ impl RouteSelector {
             let routing_hold = snapshot.model_routing_hold(&key, provider_id, model.as_str());
             any_routing_hold |= routing_hold;
             only_routing_holds &=
-                routing_hold && is_enabled && !is_invalid && !is_held && !is_paused;
+                routing_hold && is_enabled && !is_invalid && !is_held && !is_paused && !is_cooling;
             if is_held {
                 any_held = true;
                 if is_paused || is_invalid || is_cooling || !is_enabled {
@@ -2200,6 +2200,54 @@ mod tests {
 
         assert_eq!(next_provider(&mut policy).as_deref(), Some("high"));
         assert_eq!(next_provider(&mut policy).as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn fingerprint_routing_hold_does_not_mask_cooldown() -> anyhow::Result<()> {
+        let f = fixture(memory(), no_continuation());
+        let p = f
+            .storage
+            .providers()
+            .create(crate::db::models::CreateProviderRecord {
+                name: "held".into(),
+                vendor: Some("custom".into()),
+                protocol: "openai-compatible".into(),
+                base_url: "http://127.0.0.1:9".into(),
+                preset_key: None,
+                channel: Some("default".into()),
+                models_source: None,
+                static_models: None,
+                api_key: String::new(),
+                adapter_credentials: "{}".into(),
+                vendor_options: "{}".into(),
+                auth_mode: "apikey".into(),
+                proxy_mode: "none".into(),
+            })
+            .await?;
+        let route = route(vec![target(&p.id, 0)]);
+        let key = persisted_target_key(&route.targets[0]);
+        let eligible = HashSet::from([key.clone()]);
+        let snapshot = RouteSchedulingSnapshot {
+            model_routing_holds: Arc::new(crate::gateway::ModelRoutingHolds::from([(
+                (p.id, "model".into()),
+                crate::gateway::ModelRoutingHoldInfo {
+                    kind: crate::gateway::ModelRoutingHoldKind::Temporary,
+                    reason: "review".into(),
+                    retry_at_unix_ms: None,
+                },
+            )])),
+            ..Default::default()
+        };
+        let select = || {
+            f.selector
+                .empty_selection_error(&route, &eligible, &snapshot)
+        };
+        assert!(matches!(select().await?, SelectionError::ModelRoutingHold));
+        f.policy_state
+            .record_failure(&key, 0, 0, 60_000)
+            .expect("cooldown recorded");
+        assert!(matches!(select().await?, SelectionError::NoEligibleTarget));
+        Ok(())
     }
 
     #[tokio::test]

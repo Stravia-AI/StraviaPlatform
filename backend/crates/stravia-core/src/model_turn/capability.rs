@@ -338,14 +338,7 @@ impl Gateway {
             {
                 Ok(policy) => policy,
                 Err(error)
-                    if last_error.is_some()
-                        && matches!(
-                            error.code.as_str(),
-                            "model_unavailable"
-                                | "provider_unavailable"
-                                | "invalid_request"
-                                | "allowance_suspended"
-                        ) =>
+                    if last_error.is_some() && super::preserves_attempt_failure(&error.code) =>
                 {
                     break 'targets;
                 }

@@ -108,6 +108,11 @@ async fn fingerprint_storage_contract(
     let crate::provider_models::ProviderModelMutation::Applied(model) = model else {
         anyhow::bail!("model not created")
     };
+    let store = config.fingerprints();
+    let mut first = crate::fingerprint::fresh(&p, m);
+    first.last_run_id = Some("before-edit".into());
+    store.save_result(first).await?;
+    assert_eq!(store.get(&p, m).await?.unwrap().revision, 0);
     let input = FingerprintTargetUpdate {
         model_id: m.into(),
         target_mode: FingerprintTargetMode::Auto,
@@ -128,14 +133,20 @@ async fn fingerprint_storage_contract(
         gateway.update_fingerprint_target(&p, input).await,
         Err(FingerprintProbeError::RevisionConflict)
     ));
-    let store = config.fingerprints();
     let mut row = store.get(&p, m).await?.unwrap();
+    assert_eq!(row.last_run_id.as_deref(), Some("before-edit"));
+    let mut in_flight = row.clone();
     assert_eq!(row.top_k, 2);
     row.top_k = 3;
     let stale = row.clone();
     assert_eq!(store.save(row).await?.unwrap().revision, 2);
     assert!(store.save(stale).await?.is_none());
     assert_eq!(store.list(&p).await?.len(), 1);
+    in_flight.last_run_id = Some("after-edit".into());
+    store.save_result(in_flight).await?;
+    let editing = store.get(&p, m).await?.unwrap();
+    assert_eq!((editing.top_k, editing.revision), (3, 2));
+    assert_eq!(editing.last_run_id.as_deref(), Some("after-edit"));
     let result = gateway
         .run_model_fingerprint_probe(FingerprintProbeRequest {
             provider_id: p.clone(),
@@ -165,6 +176,11 @@ async fn fingerprint_storage_contract(
         config.provider_models().get(&p, m).await?.unwrap().revision,
         model.revision
     );
+    let saved = store
+        .save(editing)
+        .await?
+        .expect("probe must not invalidate edits");
+    assert_eq!(saved.last_run_id.as_ref(), Some(&result.run_id));
     assert!(config.provider_models().delete_manual(&p, m).await?);
     assert!(store.get(&p, m).await?.is_none());
     gateway.shutdown().await;

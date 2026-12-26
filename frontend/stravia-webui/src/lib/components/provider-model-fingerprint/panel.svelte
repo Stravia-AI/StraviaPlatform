@@ -16,7 +16,7 @@ import { Button } from '#lib/components/ui/button/index.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
 import Parameters from './parameters.svelte'
 import Result from './result.svelte'
-import { actionError, dirty, targetForm, valid } from './state.js'
+import { actionError, canRefreshBank, dirty, targetForm, valid } from './state.js'
 
 let {
   providerId,
@@ -66,7 +66,7 @@ async function run(action: NonNullable<typeof busy>) {
   error = ''
   try {
     if (action === 'reload') {
-      const result = await detail.refetch()
+      const [result] = await Promise.all([detail.refetch(), bank.refetch()])
       if (result.isSuccess) draft = undefined
       return
     }
@@ -91,7 +91,9 @@ async function run(action: NonNullable<typeof busy>) {
       await onChanged()
     }
   } catch (cause) {
-    error = action === 'bank' ? m.fp_refresh_failed() : (actionError(cause) ?? localizeBackendErrorMessage(cause))
+    error =
+      actionError(cause, action === 'bank') ??
+      (action === 'bank' ? m.fp_refresh_failed() : localizeBackendErrorMessage(cause))
     if (action === 'probe') await onChanged()
   } finally {
     busy = undefined
@@ -143,12 +145,11 @@ async function run(action: NonNullable<typeof busy>) {
           type="button"
           size="xs"
           variant="outline"
-          disabled={locked || bank.isFetching}
+          disabled={locked || !canRefreshBank(bank)}
           onclick={() => run('bank')}>
           {busy === 'bank' ? m.fp_refreshing() : m.fp_refresh()}
         </Button>
       </div>
-      {#if bank.isError}<p role="alert">{m.fp_refresh_failed()}</p>{/if}
       <ExtensionSlot
         slot="provider-model-editor:verification-extra"
         {capabilities}
@@ -173,9 +174,9 @@ async function run(action: NonNullable<typeof busy>) {
       <ExtensionSlot slot="provider-model-editor:verification-result-extra" {capabilities} props={extra} />
     </section>
   {:else if detail.isPending}<p role="status">{m.fp_title()} · {m.common_loading()}</p>{/if}
-  {#if error || detail.isError}
+  {#if error || detail.isError || bank.isError}
     <div class="col-span-full flex items-center gap-2" role="alert">
-      {error || localizeBackendErrorMessage(detail.error)}
+      {error || (detail.isError ? localizeBackendErrorMessage(detail.error) : m.fp_bank_load_failed())}
       <Button type="button" size="xs" variant="outline" disabled={!!busy} onclick={() => run('reload')}>
         {m.common_refresh()}
       </Button>

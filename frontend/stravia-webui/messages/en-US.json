@@ -762,6 +762,8 @@
   "fp_read_only": "Read-only",
   "fp_refresh": "Refresh bank",
   "fp_refreshing": "Refreshing bank…",
+  "fp_bank_load_failed": "Could not load the reference bank. Try again.",
+  "fp_invalid_policy": "Set Top K to an integer from 1 to 5 and minimum confidence to a value from 0 to 1.",
   "fp_refresh_failed": "Could not refresh the reference bank. Try again.",
   "fp_conflict": "The settings changed elsewhere. Refresh to discard your edits and load the latest settings.",
   "fp_invalid": "Invalid reference target. Refresh the bank and select another target.",

@@ -87,7 +87,7 @@ fn encode(value: impl serde::Serialize) -> anyhow::Result<String> {
 fn decode<T: serde::de::DeserializeOwned>(s: String) -> anyhow::Result<T> {
     Ok(serde_json::from_value(serde_json::Value::String(s))?)
 }
-fn fresh(p: &str, m: &str) -> FingerprintRow {
+pub(crate) fn fresh(p: &str, m: &str) -> FingerprintRow {
     FingerprintRow {
         provider_id: p.into(),
         model_id: m.into(),
@@ -181,11 +181,16 @@ impl Gateway {
         if self.fingerprint_bank().read_only {
             return Err(Error::BankUnavailable);
         }
-        self.fingerprints
-            .banks
-            .refresh()
-            .await
-            .map_err(|_| Error::RefreshFailed)?;
+        use crate::outbound_proxy::{ResolvedOutboundProxy, update_proxy_mode};
+        let settings = self.storage.settings();
+        let selection = update_proxy_mode(settings).await?;
+        let proxy = ResolvedOutboundProxy::resolve_from_store(
+            &selection,
+            settings,
+            self.config.system_proxy_source,
+        )
+        .await?;
+        self.fingerprints.banks.refresh(&proxy).await?;
         Ok(self.fingerprint_bank())
     }
     async fn fingerprint_row(&self, p: &str, m: &str) -> Result<FingerprintRow, Error> {
@@ -304,11 +309,8 @@ impl Gateway {
                 .ok_or(Error::RevisionConflict)?,
         )?)
     }
-    async fn persist_result(
-        &self,
-        mut row: FingerprintRow,
-        result: &FingerprintProbeOutcome,
-    ) -> Result<(), Error> {
+    async fn persist_result(&self, result: &FingerprintProbeOutcome) -> Result<(), Error> {
+        let mut row = fresh(&result.provider_id, &result.model_id);
         row.last_run_id = Some(result.run_id.clone());
         row.last_checked_at_unix_ms = Some(result.finished_at_unix_ms);
         row.last_expected_target_id = result.expected_target_id.clone();
@@ -324,11 +326,7 @@ impl Gateway {
         row.last_bank_version = result.bank_version.clone();
         row.last_bank_sha256 = result.bank_sha256.clone();
         row.updated_at_unix_ms = result.finished_at_unix_ms;
-        self.storage
-            .fingerprints()
-            .save(row)
-            .await?
-            .ok_or(Error::RevisionConflict)?;
+        self.storage.fingerprints().save_result(row).await?;
         Ok(())
     }
 }

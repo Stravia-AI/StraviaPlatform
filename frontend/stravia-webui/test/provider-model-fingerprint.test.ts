@@ -11,6 +11,7 @@ import {
 import {
   actionError,
   automaticLabel,
+  canRefreshBank,
   dirty,
   stateOf,
   states,
@@ -59,10 +60,22 @@ test('uses the server automatic target and only reports the supplied probe state
   )
 })
 test('conflict and probe errors provide different recovery instructions', () => {
-  expect(actionError({ status: 409 })).toBe(m.fp_conflict())
+  expect(actionError({ status: 409 })).toBeUndefined()
+  expect(actionError({ status: 409, code: 'fingerprint_revision_conflict' })).toBe(m.fp_conflict())
+  expect(actionError({ status: 409, code: 'fingerprint_bank_unavailable' })).toBe(m.fp_bank_unavailable())
+  expect(actionError({ status: 400, code: 'invalid_fingerprint_policy' })).toBe(m.fp_invalid_policy())
   expect(actionError({ status: 409, code: 'fingerprint_probe_in_progress' })).toBe(m.fp_progress())
   expect(actionError({ status: 409, code: 'fingerprint_model_ineligible' })).toBe(m.fp_ineligible())
   expect(actionError({ status: 400, code: 'invalid_fingerprint_target' })).toBe(m.fp_invalid())
+})
+
+test('only a loaded and writable reference bank can be refreshed', () => {
+  const bank = { isFetching: false, isError: false, data: { read_only: false } }
+  expect(canRefreshBank(bank)).toBe(true)
+  expect(canRefreshBank({ ...bank, isFetching: true })).toBe(false)
+  expect(canRefreshBank({ ...bank, isError: true })).toBe(false)
+  expect(canRefreshBank({ ...bank, data: { read_only: true } })).toBe(false)
+  expect(actionError({ code: 'fingerprint_probe_in_progress' }, true)).toBe(m.fp_refreshing())
 })
 
 test('model slots export typed props and contribute nothing without capabilities', () => {

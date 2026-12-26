@@ -324,11 +324,16 @@ impl RouteModule<'_> {
             .gw
             .fingerprint_statuses(provider_id, models.iter().map(|m| m.id.clone()).collect())
             .await?;
+        let available = models
+            .iter()
+            .filter(|m| m.available)
+            .map(|m| m.id.as_str())
+            .collect::<BTreeSet<_>>();
         let model_routing_holds = self
             .gw
             .model_routing_holds()
             .iter()
-            .filter(|((p, _), _)| p == provider_id)
+            .filter(|((p, m), _)| p == provider_id && available.contains(m.as_str()))
             .map(|((_, m), v)| (m.clone(), v.clone()))
             .collect();
         Ok(ProviderModelList {
@@ -789,6 +794,8 @@ impl RouteModule<'_> {
             .await?
         {
             self.gw.route_policy_state.clear_pricing();
+            self.gw
+                .notify_allowance_suspension_changed(provider_id, Some(&model_id));
             Ok(())
         } else {
             Err(provider_model_not_found(provider_id, &model_id))

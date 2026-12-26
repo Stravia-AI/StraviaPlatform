@@ -1808,6 +1808,7 @@ impl AdminService {
         }
 
         self.gw.storage.providers().delete(id).await?;
+        self.gw.notify_allowance_suspension_changed(id, None);
         self.provider_allowance_state().forget_recovery(id).await;
         self.provider_allowance_state().notify_changed();
         routes.reload_cache().await.context(OperationCommitted)?;

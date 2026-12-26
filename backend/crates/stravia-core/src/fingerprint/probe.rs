@@ -6,10 +6,7 @@ use crate::{
     provider_models::ProviderModelRecord,
 };
 use FingerprintInconclusiveReason as Reason;
-use std::{
-    sync::atomic::{AtomicU16, Ordering},
-    time::Duration,
-};
+use std::time::Duration;
 use stravia_runtime_contract::{
     Deadline,
     protocol::ir::{AiItem, AiRequest, AiStreamDelta, MessageContent, Role, StreamConfig},
@@ -21,16 +18,30 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const LIMIT: usize = 256 * 1024;
 
 // 仅提取宿主看到的 HTTP 状态，不保留请求、响应或任何观测记录。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ResponseStatus {
+    Http(u16),
+    WebSocket(u16),
+}
 #[derive(Default)]
-struct HttpStatus(AtomicU16);
+struct HttpStatus(Mutex<Option<ResponseStatus>>);
+impl HttpStatus {
+    fn take(&self) -> Option<ResponseStatus> {
+        self.0.lock().expect("probe status").take()
+    }
+}
 impl OperationSink for HttpStatus {
     fn record_wire(&self, event: OperationWireEvent) {
-        if event.transport == "http"
-            && event.message_type == "response_headers"
-            && let Some(status) = event.status_code
-        {
-            self.0.store(status, Ordering::Relaxed);
-        }
+        let status = match (
+            event.transport.as_str(),
+            event.message_type.as_str(),
+            event.status_code,
+        ) {
+            ("http", "response_headers", Some(n)) => ResponseStatus::Http(n),
+            ("websocket", "handshake_response", Some(n)) => ResponseStatus::WebSocket(n),
+            _ => return,
+        };
+        *self.0.lock().expect("probe status") = Some(status);
     }
     fn record_checkpoint(&self, _: Option<String>, _: Option<String>, _: DecisionCheckpoint) {}
     fn record_error_cause(&self, _: ErrorCause) {}
@@ -94,7 +105,12 @@ fn request(
             .filter(|v| *v > 0)
             .unwrap_or(8192)
             .min(8192)
-            .min(meta.registered_context().unwrap_or(8192).min(8192) as u32),
+            .min(
+                meta.registered_context()
+                    .filter(|v| *v > 0)
+                    .unwrap_or(8192)
+                    .min(8192) as u32,
+            ),
     );
     let level = match effort {
         FingerprintEffort::Off => ThinkingLevel::Off,
@@ -129,8 +145,11 @@ fn event(e: RuntimeEvent, text: &mut String, finish: &mut Option<String>) -> Res
     }
     Ok(())
 }
-fn completed(status: Option<u16>, finish: Option<&str>) -> Result<(), Reason> {
-    if status != Some(200) {
+fn completed(status: Option<ResponseStatus>, finish: Option<&str>) -> Result<(), Reason> {
+    if !matches!(
+        status,
+        Some(ResponseStatus::Http(200) | ResponseStatus::WebSocket(101))
+    ) {
         return Err(Reason::UpstreamError);
     }
     match finish {
@@ -199,6 +218,8 @@ impl Gateway {
                 .await
                 .map_err(|_| Reason::UpstreamError)?;
             let req = request(model, prompt, effort, prepared.protocol());
+            // 准备阶段可能刷新凭据，不能把辅助请求的状态当作推理响应。
+            status.take();
             let execution = self.execute_prepared_vendor_once(
                 prepared,
                 VendorRequest::Infer(Arc::new(req)),
@@ -243,12 +264,12 @@ impl Gateway {
         };
         let result = tokio::select! {biased;_=token.cancelled()=>Err(Reason::Cancelled),result=tokio::time::timeout(TIMEOUT,run)=>result.unwrap_or(Err(Reason::Timeout))};
         token.cancel();
-        sample.http_status = match status.0.load(Ordering::Relaxed) {
-            0 => None,
-            n => Some(n),
-        };
+        let response_status = status.take();
+        sample.http_status = response_status.map(|s| match s {
+            ResponseStatus::Http(n) | ResponseStatus::WebSocket(n) => n,
+        });
         let text = result?;
-        completed(sample.http_status, sample.finish_reason.as_deref())?;
+        completed(response_status, sample.finish_reason.as_deref())?;
         Ok(text)
     }
     pub async fn start_model_fingerprint_probe(
@@ -271,7 +292,7 @@ impl Gateway {
         let active = flight.active.clone();
         let gw = self.background_clone();
         self.lifecycle.spawn(async move {
-            if let Err(error) = gw.run_reserved(input, row, flight).await {
+            if let Err(error) = gw.run_reserved(input, flight).await {
                 tracing::warn!(%error,"fingerprint probe failed");
             }
         });
@@ -285,15 +306,11 @@ impl Gateway {
         let flight = self
             .fingerprints
             .reserve(&input.provider_id, &input.model_id)?;
-        let row = self
-            .fingerprint_row(&input.provider_id, &input.model_id)
-            .await?;
-        self.run_reserved(input, row, flight).await
+        self.run_reserved(input, flight).await
     }
     async fn run_reserved(
         &self,
         input: FingerprintProbeRequest,
-        row: FingerprintRow,
         flight: Flight,
     ) -> Result<FingerprintProbeOutcome, Error> {
         let permit = tokio::select! {_=self.lifecycle.cancellation.cancelled()=>None,v=self.fingerprints.slots.acquire()=>v.ok()};
@@ -375,7 +392,7 @@ impl Gateway {
         }
         result.finished_at_unix_ms = now();
         if input.persist_latest {
-            self.persist_result(row, &result).await?
+            self.persist_result(&result).await?
         }
         Ok(result)
     }
@@ -403,6 +420,7 @@ mod tests {
         };
         for (output, context, limit) in [
             (None, None, 8192),
+            (None, Some(0), 8192),
             (Some(4096), Some(1024), 1024),
             (Some(256), None, 256),
             (None, Some(512), 512),
@@ -420,13 +438,45 @@ mod tests {
         }
     }
     #[test]
+    fn fingerprint_handshake_ignores_preparation_status() {
+        let sink = HttpStatus::default();
+        let record = |transport: &str, kind: &str, code| {
+            sink.record_wire(OperationWireEvent {
+                model_turn_id: None,
+                attempt_id: None,
+                direction: "upstream_response".into(),
+                transport: transport.into(),
+                protocol: String::new(),
+                message_type: kind.into(),
+                status_code: Some(code),
+                url: None,
+                headers: Default::default(),
+                payload_encoding: "json",
+                payload: serde_json::Value::Null.into(),
+            })
+        };
+        record("http", "response_headers", 200);
+        assert_eq!(sink.take(), Some(ResponseStatus::Http(200)));
+        assert!(completed(sink.take(), Some("stop")).is_err());
+        record("websocket", "handshake_response", 101);
+        assert_eq!(completed(sink.take(), Some("stop")), Ok(()));
+        record("websocket", "handshake_response", 200);
+        assert!(completed(sink.take(), Some("stop")).is_err());
+    }
+    #[test]
     fn incomplete_samples_never_score() {
-        for n in [401, 403, 408, 429, 500, 503] {
-            assert_eq!(completed(Some(n), Some("stop")), Err(Reason::UpstreamError));
+        for n in [101, 401, 403, 408, 429, 500, 503] {
+            assert_eq!(
+                completed(Some(ResponseStatus::Http(n)), Some("stop")),
+                Err(Reason::UpstreamError)
+            );
         }
         assert!(completed(None, Some("stop")).is_err());
-        assert_eq!(completed(Some(200), Some("length")), Err(Reason::Truncated));
-        assert!(completed(Some(200), None).is_err());
+        assert_eq!(
+            completed(Some(ResponseStatus::Http(200)), Some("length")),
+            Err(Reason::Truncated)
+        );
+        assert!(completed(Some(ResponseStatus::Http(200)), None).is_err());
     }
     #[tokio::test]
     async fn isolated_sample_does_not_write_accounting_or_history() -> anyhow::Result<()> {

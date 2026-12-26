@@ -23,6 +23,7 @@ export const PROVIDER_MODEL_EDITOR_VERIFICATION_RESULT_EXTRA_SLOT = 'provider-mo
 export interface ProviderModelCatalogAvailabilityExtraSlotProps {
   readonly providerId: string
   readonly model: Readonly<ProviderModelSummary>
+  readonly reason?: string
   readonly allowanceUntil?: number
   readonly routingHold?: ModelRoutingHoldInfo
   readonly fingerprintStatus?: FingerprintStatusProjection

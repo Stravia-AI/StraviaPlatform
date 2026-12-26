@@ -16,6 +16,18 @@ pub(super) fn is_retryable_same_target_status(status: u16) -> bool {
     matches!(status, 408 | 429 | 500 | 502 | 503 | 529)
 }
 
+/// 后续选路没有可尝试的目标时，保留上次实际请求的失败。
+fn preserves_attempt_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "model_unavailable"
+            | "provider_unavailable"
+            | "invalid_request"
+            | "allowance_suspended"
+            | "model_routing_hold"
+    )
+}
+
 /// 只把超过首 Token 窗口的上游限流/额度信号转换为模型暂停；其他 Retry-After 仍走冷却策略。
 fn model_allowance_retry_after(
     target: &crate::router::selector::SelectedTarget,
@@ -106,6 +118,12 @@ mod route_purpose_tests {
     use super::route_purpose_supports_capability;
     use crate::db::models::RoutePurpose;
     use stravia_vendor_sdk::Capability;
+
+    #[test]
+    fn fingerprint_routing_hold_preserves_previous_attempt_error() {
+        assert!(super::preserves_attempt_failure("model_routing_hold"));
+        assert!(!super::preserves_attempt_failure("deadline_exceeded"));
+    }
 
     #[test]
     fn operation_requires_matching_route_purpose() {
