@@ -1,5 +1,6 @@
 mod dominance;
 mod recovery;
+mod refresh_gate;
 
 use crate::GatewayAdminExt;
 use std::collections::HashMap;
@@ -54,6 +55,7 @@ type SharedFetch =
 enum AllowanceFetchPurpose {
     Sample,
     Refresh,
+    ManualRefresh,
     GuardSave,
     AccountVerification,
     AccountLinks,
@@ -78,6 +80,7 @@ impl ProviderAllowanceState {
                 changed: tokio::sync::Notify::new(),
                 cache: runtime_cache,
                 started_at: Instant::now(),
+                gate: refresh_gate::RefreshGate::new(),
                 inflight: Mutex::new(HashMap::new()),
                 operations: Mutex::new(HashMap::new()),
                 reset_baselines: recovery::ResetBaselines::default(),
@@ -126,7 +129,16 @@ impl ProviderAllowanceState {
     async fn cache_snapshot(
         &self,
         identity: &str,
+        snapshot: ProviderAllowanceSnapshot,
+    ) -> ProviderAllowanceSnapshot {
+        self.publish_snapshot(identity, snapshot, false).await
+    }
+
+    async fn publish_snapshot(
+        &self,
+        identity: &str,
         mut snapshot: ProviderAllowanceSnapshot,
+        manual: bool,
     ) -> ProviderAllowanceSnapshot {
         let now = self.elapsed_millis();
         let successful_at_millis =
@@ -167,6 +179,7 @@ impl ProviderAllowanceState {
             .unwrap_or(SNAPSHOT_RETENTION);
         let entry = CacheEntry {
             snapshot: snapshot.clone(),
+            manual_at_millis: manual.then_some(now),
             successful_at_millis,
             last_good_expires_at_millis,
         };
@@ -200,6 +213,7 @@ struct ProviderAllowanceStateInner {
     changed: tokio::sync::Notify,
     cache: RuntimeCache,
     started_at: Instant,
+    gate: refresh_gate::RefreshGate,
     inflight: Mutex<HashMap<String, InflightAllowanceFetch>>,
     operations: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     reset_baselines: recovery::ResetBaselines,
@@ -218,17 +232,26 @@ struct ResetSubmission {
 struct CacheEntry {
     snapshot: ProviderAllowanceSnapshot,
     // Process-local monotonic offset; RuntimeCache namespaces never cross restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_at_millis: Option<u64>,
     successful_at_millis: Option<u64>,
     // Unlike freshness, failed refreshes retain this absolute last-good deadline.
     last_good_expires_at_millis: Option<u64>,
 }
 
 impl CacheEntry {
+    fn manual_refresh_is_recent(&self, now: u64) -> bool {
+        self.manual_at_millis
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < 1000)
+    }
+
     fn estimated_bytes(&self) -> usize {
         fn allowance_bytes(item: &Allowance) -> usize {
             std::mem::size_of::<Allowance>()
                 + item.key.len()
                 + item.label.len()
+                + item.blocked_by.as_ref().map_or(0, String::len)
                 + [&item.used, &item.remaining, &item.limit]
                     .into_iter()
                     .flatten()
@@ -898,6 +921,14 @@ impl AdminService {
         fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::Refresh).await
     }
 
+    /// 仅用户点击复用刚完成的手动读数。定时恢复、绑定变更和守护提交仍要求新证据。
+    pub async fn manually_refresh_provider_allowance(
+        &self,
+        provider_id: &str,
+    ) -> anyhow::Result<Option<ProviderAllowanceSnapshot>> {
+        fetch_provider_allowance(self, provider_id, AllowanceFetchPurpose::ManualRefresh).await
+    }
+
     /// A link lookup never joins a previous fetch, publishes a snapshot, or resumes routing.
     pub(crate) async fn probe_provider_allowance(
         &self,
@@ -1215,17 +1246,37 @@ async fn fetch_provider_allowance_outcome(
         // verification link as well as for ordinary quota reads. Upgrade even
         // when no snapshot is cached yet if the provider already has an active
         // account hold in storage.
-        let purpose = if purpose == AllowanceFetchPurpose::Refresh
-            && (persisted_hold.is_some()
-                || previous
-                    .as_ref()
-                    .and_then(|entry| entry.snapshot.error.as_ref())
-                    .is_some_and(|error| error.verification.is_some()))
+        let purpose = if matches!(
+            purpose,
+            AllowanceFetchPurpose::Refresh | AllowanceFetchPurpose::ManualRefresh
+        ) && (persisted_hold.is_some()
+            || previous
+                .as_ref()
+                .and_then(|entry| entry.snapshot.error.as_ref())
+                .is_some_and(|error| error.verification.is_some()))
         {
             AllowanceFetchPurpose::AccountVerification
         } else {
             purpose
         };
+        // 缓存命中不能注册成共享读取，否则守护保存可能加入一个没有新证据的任务。
+        if purpose == AllowanceFetchPurpose::ManualRefresh
+            && let Some(entry) = previous.as_ref()
+            && entry.manual_refresh_is_recent(state.elapsed_millis())
+            && !state
+                .inner
+                .inflight
+                .lock()
+                .await
+                .contains_key(&format!("{}:{identity}", provider.id))
+        {
+            let mut snapshot = entry.snapshot.clone();
+            super::suspension::decorate(admin, &mut snapshot).await?;
+            return Ok(Some(AllowanceProbeOutcome {
+                snapshot,
+                fresh_links: None,
+            }));
+        }
         register_allowance_fetch(admin, &provider, identity, purpose).await
     };
 
@@ -1302,7 +1353,9 @@ async fn register_allowance_fetch(
             AllowanceFetchPurpose::AccountVerification | AllowanceFetchPurpose::AccountLinks => {
                 false
             }
-            AllowanceFetchPurpose::Sample | AllowanceFetchPurpose::Refresh => true,
+            AllowanceFetchPurpose::Sample
+            | AllowanceFetchPurpose::Refresh
+            | AllowanceFetchPurpose::ManualRefresh => true,
         }) {
             entry.fetch.clone()
         } else {
@@ -1315,6 +1368,21 @@ async fn register_allowance_fetch(
             let state = admin.provider_allowance_state();
             let identity_for_future = identity.clone();
             let provider_id = provider.id.clone();
+            let channel = (
+                provider
+                    .vendor
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                provider
+                    .channel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned(),
+            );
             let inflight_key_for_future = inflight_key.clone();
             let fetch = async move {
                 if let Some(barrier) = publication_barrier {
@@ -1324,6 +1392,7 @@ async fn register_allowance_fetch(
                 let _operation_guard = operation_lock.lock().await;
                 let previous = state.cached(&identity_for_future).await;
                 let result: anyhow::Result<Option<AllowanceProbeOutcome>> = async {
+                    let _permits = state.inner.gate.enter(channel).await?;
                     let Some(current) = admin.gw.storage.providers().get(&provider_id).await?
                     else {
                         return Ok(None);
@@ -1738,7 +1807,11 @@ async fn register_allowance_fetch(
                         op.finish_ok().await;
                     }
 
-                    snapshot = state.cache_snapshot(&publication_identity, snapshot).await;
+                    snapshot = state.publish_snapshot(
+                        &publication_identity,
+                        snapshot,
+                        purpose == AllowanceFetchPurpose::ManualRefresh,
+                    ).await;
                     Ok(Some(AllowanceProbeOutcome {
                         snapshot,
                         fresh_links,
@@ -3200,6 +3273,27 @@ mod tests {
         assert!(allowance_increased(&previous, &current));
         previous.fetched_at = None;
         assert!(!allowance_increased(&previous, &current));
+    }
+
+    #[tokio::test]
+    async fn only_manual_publication_debounces_repeated_clicks() {
+        let state = ProviderAllowanceState::new(RuntimeCache::tinyufo(1024 * 1024));
+        let snapshot = cached_snapshot(ProviderAllowanceStatus::Fresh);
+        state
+            .publish_snapshot("scope", snapshot.clone(), true)
+            .await;
+        let entry = state.cached("scope").await.unwrap();
+        let published = entry.manual_at_millis.unwrap();
+        assert!(entry.manual_refresh_is_recent(published + 999));
+        assert!(!entry.manual_refresh_is_recent(published + 1000));
+        state.cache_snapshot("scope", snapshot).await;
+        assert!(
+            !state
+                .cached("scope")
+                .await
+                .unwrap()
+                .manual_refresh_is_recent(published)
+        );
     }
 
     #[tokio::test]

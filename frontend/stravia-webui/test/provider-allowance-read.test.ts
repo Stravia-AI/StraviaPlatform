@@ -739,6 +739,27 @@ describe('provider allowance reads', () => {
     }
   })
 
+  test('bulk refresh runs at most four requests at once', async () => {
+    let active = 0,
+      peak = 0
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f']
+    const h = harness(ids, {
+      refresh: async (id) => {
+        peak = Math.max(peak, ++active)
+        await Promise.resolve()
+        active--
+        return allowance(id)
+      },
+    })
+    try {
+      await h.ready()
+      expect(await h.controller.refreshAll()).toEqual({ status: 'refreshed' })
+      expect(peak).toBe(4)
+    } finally {
+      await h.cleanup()
+    }
+  })
+
   test('batch refresh publishes successes and reports the first failure in target order', async () => {
     const failures = [new Error('first target failed'), new Error('third target failed')]
     const requests: Record<string, Deferred<ProviderAllowanceSnapshot>> = {}

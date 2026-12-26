@@ -445,16 +445,23 @@ export class ProviderAllowanceReadController {
     for (const target of pending) this.#refreshingProviders.add(target.provider_id)
     this.#changed()
     try {
-      const results = await Promise.allSettled(
-        pending.map(async (target) => {
+      const results: PromiseSettledResult<ProviderAllowanceSnapshot>[] = []
+      const queue = pending.entries()
+      const worker = async () => {
+        for (const [index, target] of queue) {
+          if (this.#disposed) return
           try {
-            return await this.#refreshTarget(target.provider_id)
+            results[index] = { status: 'fulfilled', value: await this.#refreshTarget(target.provider_id) }
+          } catch (reason) {
+            results[index] = { status: 'rejected', reason }
           } finally {
             this.#refreshingProviders.delete(target.provider_id)
             this.#changed()
           }
-        }),
-      )
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker))
+      if (this.#disposed) return { status: 'ignored' }
       await this.#refreshMetadata()
       if (this.#disposed) return { status: 'ignored' }
       for (const result of results) {

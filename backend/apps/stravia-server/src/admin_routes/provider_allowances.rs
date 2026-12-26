@@ -151,7 +151,7 @@ pub(super) async fn refresh_provider_allowance(
     }
     match gateway
         .admin()
-        .refresh_provider_allowance(&provider_id)
+        .manually_refresh_provider_allowance(&provider_id)
         .await
     {
         Ok(Some(snapshot)) => Json(serde_json::json!({ "data": snapshot })).into_response(),
