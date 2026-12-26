@@ -27,6 +27,27 @@ pub(crate) mod window;
 // DbPool 持有原生连接，不经过 v1 的串行写池。
 type Connection = <Postgres as sqlx::Database>::Connection;
 
+// 复用 OAuth 的无偏移 UTC 约定，拒绝未被识别的文本，避免交给会话时区解释。
+fn parse_utc(value: &str) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(&oauth::bindable_timestamptz(Some(value)))
+        .map(|time| time.to_utc())
+        .context("invalid UTC timestamp")
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn cancelled_binding_publication() -> anyhow::Result<crate::plugin::VendorPublicationFence> {
+    use stravia_runtime_contract::{CancellationToken, Deadline};
+    let operation =
+        crate::plugin::lifecycle::VendorOperationTracker::default().begin("pg18-binding")?;
+    let caller = CancellationToken::new();
+    caller.cancel();
+    Ok(operation.publication_fence(
+        caller,
+        Deadline::from_now(std::time::Duration::from_secs(60)),
+    ))
+}
+
 #[derive(Clone)]
 pub struct Pg18DomainStore {
     pool: DbPool,

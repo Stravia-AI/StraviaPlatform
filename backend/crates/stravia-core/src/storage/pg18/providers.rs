@@ -20,6 +20,9 @@ fn iso(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
 fn object(raw: &str) -> anyhow::Result<serde_json::Value> {
+    if raw.trim().is_empty() {
+        return Ok(serde_json::json!({}));
+    }
     match serde_json::from_str(raw) {
         Ok(serde_json::Value::Null) => Ok(serde_json::json!({})),
         Ok(v @ serde_json::Value::Object(_)) => Ok(v),
@@ -33,8 +36,17 @@ fn normalize_provider_vendor(vendor: Option<&str>) -> Option<String> {
         .map(str::to_lowercase)
 }
 
-const SELECT_PROVIDER: &str = "SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials::text, vendor_options::text, auth_mode, proxy_mode, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, is_enabled, credential_status, to_char(credential_invalid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS credential_invalid_at, revision, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at, \
-         (SELECT basis FROM provider_cost_plans WHERE provider_id = providers.id ORDER BY effective_from DESC, id DESC LIMIT 1) AS latest_basis FROM providers WHERE $1::text IS NULL OR id=$1 ORDER BY created_at DESC";
+macro_rules! provider_projection {
+    ($suffix:literal) => {concat!("SELECT id, name, vendor, protocol, base_url, preset_key, channel, models_source, static_models, api_key, adapter_credentials::text, vendor_options::text, auth_mode, proxy_mode, last_test_success,
+         to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, is_enabled, credential_status,
+         to_char(credential_invalid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS credential_invalid_at, revision,
+         to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+         to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at,
+         (SELECT basis FROM provider_cost_plans WHERE provider_id = providers.id ORDER BY effective_from DESC, id DESC LIMIT 1) AS latest_basis FROM providers ", $suffix)};
+}
+const SELECT_PROVIDER: &str = provider_projection!("WHERE id=$1");
+const LIST_PROVIDERS: &str =
+    provider_projection!("ORDER BY providers.created_at DESC, providers.id DESC");
 
 pub(super) async fn lock_provider(
     conn: &mut Connection,
@@ -59,9 +71,10 @@ impl Pg18DomainStore {
         Ok(
             sqlx::query_scalar("SELECT vendor_recovery_kinds FROM providers WHERE id=$1")
                 .bind(id)
-                .fetch_one(self.pool.primary())
+                .fetch_optional(self.pool.primary())
                 .await
-                .map_err(map_sqlx_error)?,
+                .map_err(map_sqlx_error)?
+                .unwrap_or_default(),
         )
     }
     pub async fn replace_vendor_recovery_kinds(
@@ -88,10 +101,10 @@ impl Pg18DomainStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        sqlx::query("INSERT INTO provider_cost_plans(id,provider_id,effective_from,effective_to,basis,period,price_usd_nanos,price_custom_nanos,price_currency,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::text::timestamptz)")
+        sqlx::query("INSERT INTO provider_cost_plans(id,provider_id,effective_from,effective_to,basis,period,price_usd_nanos,price_custom_nanos,price_currency,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
         .bind(&plan.id).bind(&plan.provider_id).bind(millis(plan.effective_from)?).bind(effective_to.map(millis).transpose()?).bind(money::cost_basis_str(plan.basis))
         .bind(plan.period.map(money::subscription_period_str)).bind(plan.price.as_ref().map(|p|p.usd_nanos)).bind(plan.price.as_ref().and_then(|p|p.custom_nanos))
-        .bind(plan.price_currency.map(money::currency_kind_str)).bind(&plan.created_at).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        .bind(plan.price_currency.map(money::currency_kind_str)).bind(parse_utc(&plan.created_at)?).execute(&mut *tx).await.map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -163,11 +176,35 @@ async fn clear_replaced_account_hold(
     Ok(())
 }
 
+// 调用方已锁定 Provider。兼容已有多窗口，只有实际解除活跃暂停才通知路由刷新。
+async fn clear_model_windows(
+    conn: &mut Connection,
+    id: &str,
+    model: Option<&str>,
+    through: i64,
+) -> anyhow::Result<bool> {
+    sqlx::query_scalar(
+        "WITH removed AS (
+        DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id IN (
+            SELECT model_id FROM provider_allowance_suspensions
+            WHERE provider_id=$1 AND model_id IS NOT NULL AND ($2::text IS NULL OR model_id=$2)
+            GROUP BY model_id HAVING max(evidence_at) <= $3
+        ) RETURNING until_at
+    ) SELECT EXISTS(SELECT 1 FROM removed WHERE until_at>statement_timestamp())",
+    )
+    .bind(id)
+    .bind(model)
+    .bind(micros(through)?)
+    .fetch_one(conn)
+    .await
+    .map_err(map_sqlx_error)
+    .map_err(Into::into)
+}
+
 #[async_trait]
 impl ProviderStore for Pg18DomainStore {
     async fn list(&self) -> anyhow::Result<Vec<Provider>> {
-        sqlx::query_as::<_, ProviderWithBasis>(SELECT_PROVIDER)
-            .bind(None::<&str>)
+        sqlx::query_as::<_, ProviderWithBasis>(LIST_PROVIDERS)
             .fetch_all(self.pool.primary())
             .await
             .map_err(map_sqlx_error)?
@@ -536,12 +573,17 @@ impl ProviderStore for Pg18DomainStore {
         }
         let previous:Option<DateTime<Utc>>=sqlx::query_scalar("DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id IS NULL AND (NOT suspended OR upper_inf(effective_range)) RETURNING suspended_at").bind(id).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?.flatten();
         let start = if state.suspended {
-            previous.map(iso).or_else(|| state.suspended_at.clone())
+            previous.or(state
+                .suspended_at
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(parse_utc)
+                .transpose()?)
         } else {
             None
         };
         sqlx::query("INSERT INTO provider_allowance_suspensions(provider_id,suspended,suspended_at,triggered_keys,earliest_reset_at,evidence_at,effective_range)
-        VALUES ($1,$2,$3::text::timestamptz,$4,$5,$6,CASE WHEN $2 THEN tstzrange(COALESCE($3::text::timestamptz,$6),NULL,'[)') END)")
+        VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $2 THEN tstzrange(COALESCE($3,$6),NULL,'[)') END)")
         .bind(id).bind(state.suspended).bind(start).bind(&state.triggered_keys).bind(state.earliest_reset_at.map(millis).transpose()?).bind(evidence).execute(&mut *tx).await.map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(true)
@@ -621,11 +663,20 @@ impl ProviderStore for Pg18DomainStore {
             .map_err(map_sqlx_error)?;
         let observed = micros(observed_at_micros)?;
         let until = millis(until_ms)?;
-        anyhow::ensure!(until > observed, "invalid model allowance window");
-        sqlx::query("WITH previous AS (DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id=$2 AND effective_range && tstzrange($3,$4,'[)') RETURNING *)
-           INSERT INTO provider_allowance_suspensions(provider_id,model_id,evidence_at,until_at,effective_range)
-           SELECT $1,$2,greatest($3,max(evidence_at)),greatest($4,max(until_at)),tstzrange(least($3,min(lower(effective_range))),greatest($4,max(until_at)),'[)') FROM previous")
-           .bind(provider_id).bind(model_id).bind(observed).bind(until).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        // 与 v1 单行水位一致：即使区间不相交，也分别保留最新证据与最迟截止时间。
+        // 零延迟或上游时钟偏移的过期证据仍需保存；最小非空区间不延长实际截止时间。
+        sqlx::query(
+            "WITH previous AS (
+                 DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id=$2
+                 RETURNING evidence_at, until_at
+             ), merged AS (
+                 SELECT greatest($3,max(evidence_at)) AS evidence, greatest($4,max(until_at)) AS deadline FROM previous
+             )
+             INSERT INTO provider_allowance_suspensions(provider_id,model_id,evidence_at,until_at,effective_range)
+             SELECT $1,$2,evidence,deadline,tstzrange(least(evidence,deadline-interval '1 microsecond'),deadline,'[)') FROM merged",
+        )
+        .bind(provider_id).bind(model_id).bind(observed).bind(until)
+        .execute(&mut *tx).await.map_err(map_sqlx_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -678,9 +729,10 @@ impl ProviderStore for Pg18DomainStore {
         if !valid {
             return Ok(false);
         }
-        let result=sqlx::query("DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id IS NOT NULL AND evidence_at <= $2").bind(provider_id).bind(micros(observed_through_micros)?).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        let resumed =
+            clear_model_windows(&mut tx, provider_id, None, observed_through_micros).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(resumed)
     }
 
     async fn clear_model_allowance_suspensions(
@@ -689,7 +741,14 @@ impl ProviderStore for Pg18DomainStore {
         model_id: Option<&str>,
         observed_through_micros: i64,
     ) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM provider_allowance_suspensions WHERE provider_id=$1 AND model_id IS NOT NULL AND ($2::text IS NULL OR model_id=$2) AND evidence_at <= $3").bind(provider_id).bind(model_id).bind(micros(observed_through_micros)?).execute(self.pool.primary()).await.map_err(map_sqlx_error)?;
+        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+        sqlx::query("SELECT id FROM providers WHERE id=$1 FOR UPDATE")
+            .bind(provider_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        clear_model_windows(&mut tx, provider_id, model_id, observed_through_micros).await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
     async fn record_account_hold(

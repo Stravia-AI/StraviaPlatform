@@ -5,7 +5,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use rust_decimal::Decimal;
 
-use super::{Connection, Pg18DomainStore, map_sqlx_error};
+use super::{Connection, Pg18DomainStore, map_sqlx_error, parse_utc};
 use crate::provider_models::{
     ModelChangePage, ModelChangeQuery, ModelChangeRecord, NewProviderModelRecord, PriceComponents,
     ProviderModelCostRule, ProviderModelCostRuleKind, ProviderModelCounts, ProviderModelMetadata,
@@ -30,8 +30,8 @@ struct ProviderModelRow {
     selection_policy: String,
     metadata_json: String,
     revision: i64,
-    created_at: String,
-    updated_at: String,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -63,7 +63,7 @@ impl ProviderModelStore for Pg18DomainStore {
     r#"SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json, metadata_source_provider_id,
               presence, selection_policy, metadata_json::text AS metadata_json,
               (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
-              revision, created_at::text AS created_at, updated_at::text AS updated_at
+              revision, created_at, updated_at
        FROM provider_models
        WHERE provider_id = $1
        ORDER BY LOWER(COALESCE(name, model_id)), model_id"#,
@@ -91,7 +91,7 @@ impl ProviderModelStore for Pg18DomainStore {
                SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json,
                       (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
                       metadata_source_provider_id, presence, selection_policy, metadata_json::text AS metadata_json,
-                      revision, created_at::text AS created_at, updated_at::text AS updated_at
+                      revision, created_at, updated_at
                FROM provider_models
                WHERE (provider_id, model_id) IN (SELECT p, m FROM wanted)
                   OR provider_id IN (SELECT p FROM wanted WHERE NOT EXISTS (
@@ -598,27 +598,48 @@ impl ProviderModelStore for Pg18DomainStore {
     async fn list_changes(&self, query: ModelChangeQuery) -> anyhow::Result<ModelChangePage> {
         let cursor = crate::storage::model_changes::cursor(&query)?;
         let limit = query.limit.unwrap_or(25).clamp(1, 100);
-        let (time, id) = cursor.unzip();
-        let pattern = query.q.map(|q| {
-            format!(
+        // 仅追加实际过滤条件，避免可空参数的 OR 使 generic plan 无法使用 GIN。
+        let mut sql=sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "SELECT c.record_json::text, NOT EXISTS(SELECT 1 FROM providers p WHERE p.id=c.provider_id)
+             FROM model_changes c WHERE c.checked_at >= ");
+        sql.push_bind(parse_utc(&crate::storage::model_changes::cutoff())?);
+        if let Some(provider) = query.provider_id {
+            sql.push(" AND c.provider_id=").push_bind(provider);
+        }
+        if let Some(source) = query.source {
+            sql.push(" AND c.source=").push_bind(source.as_str());
+        }
+        if let Some((time, id)) = cursor {
+            sql.push(" AND (c.checked_at,c.id)<(")
+                .push_bind(parse_utc(&time)?)
+                .push(",")
+                .push_bind(id)
+                .push(")");
+        }
+        if let Some(kind) = query.change_type {
+            sql.push(" AND c.change_types @> ARRAY[")
+                .push_bind(kind.as_str())
+                .push("]");
+        }
+        if let Some(q) = query.q {
+            let pattern = format!(
                 "%{}%",
                 q.to_lowercase()
                     .replace('!', "!!")
                     .replace('%', "!%")
                     .replace('_', "!_")
-            )
-        });
-        let rows:Vec<(String,bool)> = sqlx::query_as(
-        "SELECT c.record_json::text, NOT EXISTS(SELECT 1 FROM providers p WHERE p.id=c.provider_id)
-         FROM model_changes c WHERE c.checked_at >= $1::text::timestamptz
-         AND ($2::text IS NULL OR c.provider_id=$2) AND ($3::text IS NULL OR c.source=$3)
-         AND ($4::text IS NULL OR (c.checked_at,c.id)<($4::text::timestamptz,$5))
-         AND ($6::text IS NULL OR c.change_types @> ARRAY[$6])
-         AND ($7::text IS NULL OR c.search_text LIKE $7 ESCAPE '!')
-         ORDER BY c.checked_at DESC,c.id DESC LIMIT $8")
-         .bind(crate::storage::model_changes::cutoff()).bind(query.provider_id).bind(query.source.map(|s|s.as_str()))
-         .bind(time).bind(id).bind(query.change_type.map(|t|t.as_str())).bind(pattern).bind((limit+1) as i64)
-         .fetch_all(self.pool.primary()).await.map_err(map_sqlx_error)?;
+            );
+            sql.push(" AND c.search_text LIKE ")
+                .push_bind(pattern)
+                .push(" ESCAPE '!'");
+        }
+        sql.push(" ORDER BY c.checked_at DESC,c.id DESC LIMIT ")
+            .push_bind((limit + 1) as i64);
+        let rows: Vec<(String, bool)> = sql
+            .build_query_as()
+            .fetch_all(self.pool.primary())
+            .await
+            .map_err(map_sqlx_error)?;
         let records = rows
             .into_iter()
             .map(|(json, deleted)| {
@@ -631,8 +652,8 @@ impl ProviderModelStore for Pg18DomainStore {
     }
 
     async fn get_change(&self, id: &str) -> anyhow::Result<Option<ModelChangeRecord>> {
-        let row = sqlx::query_as::<_, (String, bool)>("SELECT c.record_json::text, NOT EXISTS(SELECT 1 FROM providers p WHERE p.id = c.provider_id) FROM model_changes c WHERE c.id = $1 AND c.checked_at >= $2::text::timestamptz")
-            .bind(id).bind(crate::storage::model_changes::cutoff()).fetch_optional(self.pool.primary()).await.map_err(map_sqlx_error)?;
+        let row = sqlx::query_as::<_, (String, bool)>("SELECT c.record_json::text, NOT EXISTS(SELECT 1 FROM providers p WHERE p.id = c.provider_id) FROM model_changes c WHERE c.id = $1 AND c.checked_at >= $2")
+            .bind(id).bind(parse_utc(&crate::storage::model_changes::cutoff())?).fetch_optional(self.pool.primary()).await.map_err(map_sqlx_error)?;
         row.map(|(json, deleted)| {
             let mut record: ModelChangeRecord = serde_json::from_str(&json)?;
             record.provider_deleted = deleted;
@@ -642,8 +663,8 @@ impl ProviderModelStore for Pg18DomainStore {
     }
 
     async fn prune_changes(&self, before: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM model_changes WHERE checked_at < $1::text::timestamptz")
-            .bind(before)
+        sqlx::query("DELETE FROM model_changes WHERE checked_at < $1")
+            .bind(parse_utc(before)?)
             .execute(self.pool.primary())
             .await
             .map_err(map_sqlx_error)?;
@@ -714,8 +735,8 @@ pub(super) async fn insert_change(
         .join("\n");
     sqlx::query("WITH change_id AS (SELECT COALESCE(NULLIF($1::text,''),uuidv7()::text) AS id)
     INSERT INTO model_changes (id, provider_id, checked_at, source, record_json, change_types, search_text)
-    SELECT id,$2,$3::text::timestamptz,$4,jsonb_set($5::jsonb,'{id}',to_jsonb(id)),$6,$7 FROM change_id")
-    .bind(&record.id).bind(&record.provider_id).bind(&record.checked_at).bind(record.source.as_str())
+    SELECT id,$2,$3,$4,jsonb_set($5::jsonb,'{id}',to_jsonb(id)),$6,$7 FROM change_id")
+    .bind(&record.id).bind(&record.provider_id).bind(parse_utc(&record.checked_at)?).bind(record.source.as_str())
     .bind(sqlx::types::Json(record)).bind(change_types(record)).bind(search).execute(&mut *tx).await.map_err(map_sqlx_error)?;
     Ok(())
 }
@@ -743,7 +764,7 @@ async fn get_record(
         r#"SELECT provider_id, model_id, source_kind, snapshot_state::text AS snapshot_state, source_metadata_json::text AS source_metadata_json, metadata_source_provider_id,
                   presence, selection_policy, metadata_json::text AS metadata_json,
                   (SELECT vendor FROM providers WHERE id = provider_models.provider_id) AS vendor,
-                  revision, created_at::text AS created_at, updated_at::text AS updated_at
+                  revision, created_at, updated_at
            FROM provider_models
            WHERE provider_id = $1 AND model_id = $2"#,
     )
@@ -827,8 +848,8 @@ fn decode_record(
         metadata: serde_json::from_str(&row.metadata_json)
             .context("decode Provider Model metadata")?,
         revision: row.revision,
-        created_at: row.created_at,
-        updated_at: row.updated_at,
+        created_at: row.created_at.to_rfc3339(),
+        updated_at: row.updated_at.to_rfc3339(),
         cost_rules,
     }
     .with_legacy_discovered_output(row.vendor.as_deref()))

@@ -86,7 +86,7 @@ pub(super) async fn load_routes(
     let mut routes = sqlx::query_as::<_, RouteRow>(
         "SELECT id, model_id, display_name, purpose, default_thinking_level, billing_json, balance, is_enabled,
          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at
-         FROM models WHERE NOT $1 OR is_enabled ORDER BY created_at DESC")
+         FROM models WHERE NOT $1 OR is_enabled ORDER BY models.created_at DESC, models.id DESC")
         .bind(active_only)
         .fetch_all(&mut *conn)
         .await.map_err(map_sqlx_error)?
@@ -123,7 +123,7 @@ async fn load_targets_for_routes(
             "SELECT id, model_id, backend_kind, provider_id, worker_id, worker_engine_id, model, \
              enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, \
              config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
-             thinking_level_map, max_queue_wait_ms FROM model_backends WHERE model_id = ANY($1) ORDER BY model_id ASC, priority DESC, created_at ASC, id")
+             thinking_level_map, max_queue_wait_ms FROM model_backends WHERE model_id = ANY($1) ORDER BY model_id ASC, priority DESC, model_backends.created_at ASC, id")
             .bind(route_storage_ids)
             .fetch_all(&mut *conn)
             .await.map_err(map_sqlx_error)?;
@@ -144,7 +144,7 @@ async fn load_targets(
          enabled, priority, first_token_timeout_ms, target_retry_budget, target_cooldown_ms, \
          config_mode, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, \
          thinking_level_map, max_queue_wait_ms \
-         FROM model_backends WHERE model_id = $1 ORDER BY priority DESC, created_at ASC, id",
+         FROM model_backends WHERE model_id = $1 ORDER BY priority DESC, model_backends.created_at ASC, id",
     )
     .bind(route_storage_id)
     .fetch_all(&mut *conn)

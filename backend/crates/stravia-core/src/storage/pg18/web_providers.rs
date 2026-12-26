@@ -1,4 +1,4 @@
-use super::{Pg18DomainStore, map_sqlx_error};
+use super::{Connection, Pg18DomainStore, map_sqlx_error};
 use crate::db::models::{CreateWebProvider, UpdateWebProvider, WebAccessSettings, WebProvider};
 use crate::storage::traits::WebProviderConflict;
 use crate::storage::traits::{
@@ -31,11 +31,43 @@ fn conflict(err: sqlx::Error) -> anyhow::Error {
     }
 }
 
+// 所有跨表写操作先按 name 锁 settings，再访问 Provider 行及唯一索引。
+// 即使基线设置被清空，单例创建也必须有可锁的父行。
+async fn lock_settings(conn: &mut Connection, keys: &[&str], shared: bool) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO settings(name, value)
+         SELECT name, CASE WHEN name = $2 THEN $3 ELSE '[]' END
+         FROM unnest($1::text[]) AS k(name) ORDER BY name
+         ON CONFLICT (name) DO NOTHING",
+    )
+    .bind(keys)
+    .bind(FETCH_PROXY_MODE_KEY)
+    .bind(crate::outbound_proxy::default_proxy_mode())
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    let lock = if shared {
+        "SELECT name FROM settings WHERE name=ANY($1) ORDER BY name FOR SHARE"
+    } else {
+        "SELECT name FROM settings WHERE name=ANY($1) ORDER BY name FOR UPDATE"
+    };
+    let locked = sqlx::query(lock)
+        .bind(keys)
+        .fetch_all(conn)
+        .await
+        .map_err(map_sqlx_error)?;
+    anyhow::ensure!(
+        locked.len() == keys.len(),
+        "Web Access settings removed during update"
+    );
+    Ok(())
+}
+
 #[async_trait]
 impl WebProviderStore for Pg18DomainStore {
     async fn list(&self) -> anyhow::Result<Vec<WebProvider>> {
         Ok(
-            sqlx::query_as::<_, WebProvider>("SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers ORDER BY created_at DESC")
+            sqlx::query_as::<_, WebProvider>("SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers ORDER BY web_providers.created_at DESC, web_providers.id DESC")
             .fetch_all(self.pool.primary())
             .await.map_err(map_sqlx_error)?,
         )
@@ -59,17 +91,7 @@ impl WebProviderStore for Pg18DomainStore {
             stravia_runtime_contract::identifier::prefix::WPRV,
         );
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
-        // 首次创建时尚无同类行可锁。以基线内置设置为父行，普通创建共享，单例创建独占。
-        let lock = if singleton {
-            "SELECT name FROM settings WHERE name=$1 FOR UPDATE"
-        } else {
-            "SELECT name FROM settings WHERE name=$1 FOR SHARE"
-        };
-        sqlx::query(lock)
-            .bind(SEARCH_IDS_KEY)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
+        lock_settings(&mut tx, &[SEARCH_IDS_KEY], !singleton).await?;
         if singleton
             && sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM web_providers WHERE kind=$1)",
@@ -143,6 +165,7 @@ impl WebProviderStore for Pg18DomainStore {
 
     async fn delete(&self, id: &str) -> anyhow::Result<()> {
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+        lock_settings(&mut tx, &[FETCH_IDS_KEY, SEARCH_IDS_KEY], false).await?;
         sqlx::query("DELETE FROM web_providers WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -229,7 +252,7 @@ impl WebProviderStore for Pg18DomainStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        let web_providers = sqlx::query_as::<_, WebProvider>("SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers ORDER BY created_at DESC")
+        let web_providers = sqlx::query_as::<_, WebProvider>("SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers ORDER BY web_providers.created_at DESC, web_providers.id DESC")
         .fetch_all(&mut *tx)
         .await.map_err(map_sqlx_error)?;
         let api_key_permissions =
@@ -263,6 +286,12 @@ impl WebProviderStore for Pg18DomainStore {
                 .as_str()
                 .to_owned();
         let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+        lock_settings(
+            &mut tx,
+            &[FETCH_IDS_KEY, FETCH_PROXY_MODE_KEY, SEARCH_IDS_KEY],
+            false,
+        )
+        .await?;
         let providers = sqlx::query_as::<_, WebProvider>("SELECT id, name, kind, api_key, proxy_mode, config_json, last_test_success, to_char(last_test_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS last_test_at, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS updated_at FROM web_providers ORDER BY id FOR UPDATE")
         .fetch_all(&mut *tx)
         .await.map_err(map_sqlx_error)?;
