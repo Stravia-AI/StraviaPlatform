@@ -10,9 +10,9 @@ turn_nodes turn_node_contents history_markers history_marker_contents turn_node_
 interaction_observations inference_run_observations model_turn_observations target_attempt_observations rejected_request_observations observation_events observation_event_contents observation_tail_sources credential_mapping_reuses history_search_segments";
 // personal_key_owners 同时覆盖已删除的个人 Key，stats_model_breakdown_buckets
 // 即 v1 的 archive UNION ALL 未 folded facts 再按维度聚合，避免第二份统计口径。
-pub const EXTRA: &str = "provider_allowance_guards vendor_data_recovery worker_text_route_spaces model_change_items turn_node_payloads turn_node_retention turn_node_atomic_checkpoints native_compaction_atomic_checkpoints provider_model_allowance_suspensions instance_window_clock media_derivatives audio_transcript_derivatives history_search_progress observation_delivered_markers observation_pending_tools api_key_spend project_spend user_spend stats_usage_buckets personal_key_owners stats_model_breakdown_buckets vendor_plugin_check_sequence";
+pub const EXTRA: &str = "provider_allowance_guards vendor_data_recovery worker_text_route_spaces model_change_items turn_node_payloads turn_node_retention turn_node_atomic_checkpoints native_compaction_atomic_checkpoints provider_model_allowance_suspensions instance_window_clock media_derivatives audio_transcript_derivatives history_search_progress observation_delivered_markers observation_pending_tools api_key_spend project_spend user_spend stats_usage_buckets personal_key_owners stats_model_breakdown_buckets vendor_plugin_check_sequence content_gc history_marker_gc turn_node_gc native_compaction_gc redaction_mapping_gc";
 pub const MERGED: &str = "instance_window_state artifact_derivatives observation_ephemeral_refs history_search_interactions spend_ledgers usage_rollups_15m model_rollups_15m";
-// 退役：5 张 GC 队列表、artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
+// 退役：artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
 // stats_usage_checkpoints、instance_window_{requests,publications}；其余影子表由上面的视图或序列承接。
 
 pub async fn prepare(db: &mut Pg) -> Result<()> {
@@ -110,9 +110,11 @@ fn join(table: &str) -> &'static str {
         "usage_rollups_15m" => {
             "LEFT JOIN v1_personal_key_owners o ON s.scope='api_key' AND o.api_key_id=s.entity_id"
         }
-        "observation_event_contents" | "observation_events" => {
-            "LEFT JOIN event_days d USING(sequence)"
+        "observation_events" => {
+            "LEFT JOIN event_days d USING(sequence)
+             LEFT JOIN v1_history_search_progress p ON p.interaction_id=s.interaction_id"
         }
+        "observation_event_contents" => "LEFT JOIN event_days d USING(sequence)",
         "inference_run_observations"
         | "model_turn_observations"
         | "target_attempt_observations"
@@ -125,6 +127,25 @@ fn join(table: &str) -> &'static str {
 }
 fn special(table: &str, col: &str) -> Option<&'static str> {
     Some(match (table, col) {
+        // FirstNormalTransactionId 只标记已索引的前缀；尾部必须保留实际提交事务。
+        ("observation_events", "commit_xid") => {
+            "CASE WHEN s.sequence::bigint<=p.last_event_sequence::bigint THEN '3'::xid8 ELSE pg_current_xact_id() END"
+        }
+        ("contents", "gc_candidate_at") => {
+            "CASE WHEN s.id IN (SELECT content_id FROM v1_content_gc) THEN now() END"
+        }
+        ("turn_nodes", "gc_candidate_at") => {
+            "CASE WHEN s.node_pk IN (SELECT node_pk FROM v1_turn_node_gc) THEN now() END"
+        }
+        ("native_compactions", "gc_candidate_at") => {
+            "CASE WHEN s.id IN (SELECT record_id FROM v1_native_compaction_gc) THEN now() END"
+        }
+        ("history_markers", "gc_candidate_at") => {
+            "CASE WHEN s.reference IN (SELECT reference FROM v1_history_marker_gc) THEN now() END"
+        }
+        ("reversible_redaction_mappings", "gc_candidate_at") => {
+            "CASE WHEN s.reference IN (SELECT reference FROM v1_redaction_mapping_gc) THEN now() END"
+        }
         ("providers", "guarded_allowance_keys") => "coalesce(g.keys,'{}')",
         ("providers", "vendor_recovery_kinds") => "coalesce(r.keys,'{}')",
         ("models", "embedding_space_id") => "w.space_id",
@@ -138,7 +159,7 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         ("turn_nodes" | "native_compactions", "atomic_checkpoint_id") => "a.checkpoint_id",
         ("public_tool_executions", "owner_replica_id") => "s.process_id",
         ("provider_cost_plans", "effective_to") => {
-            "pg_temp.ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint))"
+            "pg_temp.ms(lead(s.effective_from) OVER (PARTITION BY s.provider_id ORDER BY s.effective_from::bigint,s.id))"
         }
         ("instance_window_state", "last_clock_at") => "pg_temp.ms(s.last_at_ms)",
         ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
@@ -214,11 +235,8 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
             }
         } else if matches!(
             c.as_str(),
-            "gc_candidate_at"
-                | "storage_kind"
+            "storage_kind"
                 | "external_key"
-                | "commit_xid"
-                | "last_commit_xid"
                 | "staging_expires_at"
                 | "owner_replica_id"
                 | "updated_at"

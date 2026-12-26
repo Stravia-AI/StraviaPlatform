@@ -12,23 +12,37 @@ pub enum Source {
 }
 const UPGRADE: &str =
     "Incomplete or incompatible v1 migrations; run the latest v1 binary before migrating";
-#[derive(Debug)]
-pub struct InvalidAttempts(pub i64);
+#[derive(Debug, serde::Serialize, sqlx::FromRow)]
+pub struct InvalidAttempts {
+    #[serde(skip_serializing)]
+    pub invalid_rows: i64,
+    backend_kind: i64,
+    image_count: i64,
+    input_characters: i64,
+    audio_duration_ms: i64,
+    backend_identity_contract: i64,
+}
 impl std::fmt::Display for InvalidAttempts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "target_attempt_observations: {} rows violate legacy NOT VALID checks (backend identity, image_count, input_characters, audio_duration_ms)",
-            self.0
+            self.invalid_rows
         )
     }
 }
 impl std::error::Error for InvalidAttempts {}
 
-const DIRTY: &str = "SELECT count(*) FROM target_attempt_observations
- WHERE backend_kind NOT IN ('worker','provider') OR image_count<0 OR input_characters<0 OR audio_duration_ms<0 OR NOT (
+const DIRTY: &str = "WITH checks AS (
+ SELECT backend_kind NOT IN ('worker','provider') AS bad_kind,
+ image_count<0 AS bad_image, input_characters<0 AS bad_input, audio_duration_ms<0 AS bad_audio, NOT (
  (backend_kind='provider' AND provider_id IS NOT NULL AND provider_name IS NOT NULL AND worker_id IS NULL AND worker_name IS NULL AND engine_id IS NULL) OR
- (backend_kind='worker' AND provider_id IS NULL AND provider_name IS NULL AND coalesce(length(trim(worker_id)),0)>0 AND coalesce(length(trim(worker_name)),0)>0 AND coalesce(length(trim(engine_id)),0)>0))";
+ (backend_kind='worker' AND provider_id IS NULL AND provider_name IS NULL AND coalesce(length(trim(worker_id)),0)>0 AND coalesce(length(trim(worker_name)),0)>0 AND coalesce(length(trim(engine_id)),0)>0)) AS bad_identity
+ FROM target_attempt_observations)
+ SELECT count(*) AS invalid_rows, count(*) FILTER(WHERE bad_kind) AS backend_kind,
+ count(*) FILTER(WHERE bad_image) AS image_count, count(*) FILTER(WHERE bad_input) AS input_characters,
+ count(*) FILTER(WHERE bad_audio) AS audio_duration_ms, count(*) FILTER(WHERE bad_identity) AS backend_identity_contract
+ FROM checks WHERE bad_kind OR bad_image OR bad_input OR bad_audio OR bad_identity";
 impl Source {
     pub async fn open(args: &Args) -> Result<Self> {
         let (mut src, migrations, history) = if let Some(url) = &args.source_pg_url {
@@ -63,8 +77,25 @@ impl Source {
                 .source_sqlite
                 .as_ref()
                 .context("Missing SQLite source")?;
+            // immutable 不会回放 WAL 或热日志。只允许已停写并完成 checkpoint 的快照。
+            let path = path.canonicalize().context("Cannot locate SQLite source")?;
+            for suffix in ["-wal", "-journal"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                match std::fs::metadata(sidecar) {
+                    Ok(meta) => ensure!(
+                        meta.is_file() && meta.len() == 0,
+                        "Nonempty SQLite {suffix}: stop writers, recover with the v1 binary and run PRAGMA wal_checkpoint(TRUNCATE) before retrying"
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("Cannot inspect SQLite journal"),
+                }
+            }
             let mut db = SqliteConnection::connect_with(
-                &SqliteConnectOptions::new().filename(path).read_only(true),
+                &SqliteConnectOptions::new()
+                    .filename(path)
+                    .read_only(true)
+                    .immutable(true),
             )
             .await
             .context("Cannot open read-only SQLite source")?;
@@ -103,15 +134,28 @@ impl Source {
                             || checksum.as_slice() == m.checksum.as_ref())),
             "{UPGRADE}"
         );
-        let dirty = src.count(DIRTY).await?;
-        if dirty > 0 {
-            bail!(InvalidAttempts(dirty));
+        let dirty: InvalidAttempts = match &mut src {
+            Self::Pg(db) => sqlx::query_as(DIRTY).fetch_one(db).await?,
+            Self::Sqlite(db) => sqlx::query_as(DIRTY).fetch_one(db).await?,
+        };
+        if dirty.invalid_rows > 0 {
+            bail!(dirty);
         }
         ensure!(
             src.count("SELECT count(*) FROM provider_model_fingerprints")
                 .await?
                 == 0,
             "provider_model_fingerprints: no CE v2 destination for v1 migration 0112; migration stopped"
+        );
+        // 相同起点按 id 可确定先后，但 v2 WITHOUT OVERLAPS 不允许把较早的计划写为空区间。
+        ensure!(
+            src.count(
+                "SELECT count(*) FROM (SELECT provider_id,effective_from FROM provider_cost_plans
+            GROUP BY provider_id,effective_from HAVING count(*)>1) duplicates"
+            )
+            .await?
+                == 0,
+            "provider_cost_plans: duplicate effective_from for one provider would create an empty v2 time range"
         );
         Ok(src)
     }
@@ -171,11 +215,7 @@ impl Source {
             .map(|c| format!("\"{c}\" text"))
             .collect::<Vec<_>>()
             .join(",");
-        exec(
-            target,
-            format!("CREATE TEMP TABLE v1_{table} ({defs}) ON COMMIT DROP"),
-        )
-        .await?;
+        exec(target, format!("CREATE TEMP TABLE v1_{table} ({defs})")).await?;
         let fields = expr.join(",");
         let insert = format!(
             "INSERT INTO v1_{table} SELECT {} FROM unnest($1::text[]::jsonb[]) AS a(j)",
@@ -184,41 +224,36 @@ impl Source {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        if let Self::Pg(db) = self {
-            sqlx::query(Safe(format!("DECLARE batch NO SCROLL CURSOR FOR SELECT json_build_array({fields})::text FROM public.{table}"))).execute(db).await?;
-        }
-        let mut offset = 0;
+        // 两种驱动都只执行一次 SELECT，避免每批重算聚合视图。BoxStream 直接按需轮询。
+        let mut stream = match self {
+            Self::Pg(db) => sqlx::query_scalar::<_, String>(Safe(format!(
+                "SELECT json_build_array({fields})::text FROM public.{table}"
+            )))
+            .fetch(db),
+            Self::Sqlite(db) => sqlx::query_scalar::<_, String>(Safe(format!(
+                "SELECT json_array({fields}) FROM main.{table}"
+            )))
+            .fetch(db),
+        };
+        let mut rows = Vec::with_capacity(512);
         loop {
-            let rows: Vec<String> = match self {
-                Self::Pg(db) => {
-                    sqlx::query_scalar("FETCH 512 FROM batch")
-                        .fetch_all(db)
-                        .await?
-                }
-                Self::Sqlite(db) => {
-                    sqlx::query_scalar(Safe(format!(
-                        "SELECT json_array({fields}) FROM main.{table} LIMIT 512 OFFSET ?"
-                    )))
-                    .bind(offset)
-                    .fetch_all(db)
-                    .await?
-                }
-            };
-            if rows.is_empty() {
+            let next = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx))
+                .await
+                .transpose()?;
+            let done = next.is_none();
+            if let Some(row) = next {
+                rows.push(row);
+            }
+            if !rows.is_empty() && (done || rows.len() == 512) {
+                sqlx::query(Safe(insert.clone()))
+                    .bind(&rows)
+                    .execute(&mut *target)
+                    .await?;
+                rows.clear();
+            }
+            if done {
                 break;
             }
-            let count = rows.len();
-            offset += count as i64;
-            sqlx::query(Safe(insert.clone()))
-                .bind(rows)
-                .execute(&mut *target)
-                .await?;
-            if count < 512 {
-                break;
-            }
-        }
-        if let Self::Pg(db) = self {
-            sqlx::query("CLOSE batch").execute(db).await?;
         }
         Ok(cols)
     }

@@ -4,16 +4,19 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::AssertSqlSafe as Safe;
 
-// 由 PostgreSQL 排序（受 work_mem 限制、可落盘）。固定 32 字节行摘要可直接拼接，
-// 重复行保留重数；JSONB 在 UTC 下规范化列、精确整数、时间、数组与 NULL。
-async fn fingerprint(db: &mut Pg, from: &str, columns: &str, agg: &str) -> Result<Value> {
-    // 聚合可超过 i64，报告统一使用十进制字符串，避免 JSON 消费端丢精度。
-    let metrics: Value = sqlx::query_scalar(Safe(format!(
+// 各计数从原始 v1 数据独立求和，不走 expected_* 投影；十进制字符串避免 JSON 丢精度。
+async fn metrics(db: &mut Pg, from: &str, agg: &str) -> Result<Value> {
+    Ok(sqlx::query_scalar(Safe(format!(
         "SELECT jsonb_object_agg(key,value) FROM (SELECT count(*) AS rows{agg} FROM {from}) m,
           LATERAL jsonb_each_text(to_jsonb(m))"
     )))
     .fetch_one(&mut *db)
-    .await?;
+    .await?)
+}
+
+// 由 PostgreSQL 排序（受 work_mem 限制、可落盘）。固定 32 字节行摘要可直接拼接，
+// 重复行保留重数；JSONB 在 UTC 下规范化列、精确整数、时间、数组与 NULL。
+async fn fingerprint(db: &mut Pg, from: &str, columns: &str, totals: Value) -> Result<Value> {
     exec(
         db,
         format!(
@@ -42,42 +45,76 @@ async fn fingerprint(db: &mut Pg, from: &str, columns: &str, agg: &str) -> Resul
         use std::fmt::Write;
         write!(hex, "{byte:02x}")?;
     }
-    Ok(json!({"metrics":metrics,"sha256":hex}))
+    Ok(json!({"metrics":totals,"sha256":hex}))
 }
 
 pub async fn compare(db: &mut Pg, table: &str, columns: &str) -> Result<Value> {
+    // 迁移事务号和 GC 入队时间由新库生成，只对可跨会话复核的状态做哈希。
+    let columns = columns
+        .split(',')
+        .map(|col| match col {
+            "\"commit_xid\"" => "(commit_xid>'3'::xid8) AS pending_index",
+            "\"gc_candidate_at\"" => "(gc_candidate_at<=now()) AS queued",
+            _ => col,
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let sums = match table {
         "spend_ledgers" => {
-            ",sum(spent_custom_nanos) custom,sum(spent_usd_unconverted_nanos) usd,sum(coalesce(spend_limit_nanos,0)) limits"
+            ",sum(spent_custom_nanos::bigint) custom,sum(spent_usd_unconverted_nanos::bigint) usd,sum(coalesce(spend_limit_nanos::bigint,0)) limits"
         }
         "usage_rollups_15m" => {
-            ",sum(request_count) requests,sum(input_tokens_sum) inputs,sum(output_tokens_sum) outputs,sum(cost_custom_nanos) costs,sum(billing_custom_nanos) billed"
+            ",sum(request_count::bigint) requests,sum(input_tokens_sum::bigint) inputs,sum(output_tokens_sum::bigint) outputs,sum(cost_custom_nanos::bigint) costs,sum(billing_custom_nanos::bigint) billed"
         }
         "model_rollups_15m" => {
-            ",sum(request_count) requests,sum(input_tokens_sum) inputs,sum(output_tokens_sum) outputs,sum(input_tokens_known) ik,sum(output_tokens_known) ok,sum(cache_read_tokens_sum) cr,sum(cache_write_tokens_sum) cw,sum(cache_read_tokens_known) rk,sum(cache_write_tokens_known) wk"
+            ",sum(request_count::bigint) requests,sum(input_tokens_sum::bigint) inputs,sum(output_tokens_sum::bigint) outputs,
+            sum(input_tokens_known::bigint) ik,sum(output_tokens_known::bigint) ok,sum(cache_read_tokens_sum::bigint) cr,
+            sum(cache_write_tokens_sum::bigint) cw,sum(cache_read_tokens_known::bigint) rk,sum(cache_write_tokens_known::bigint) wk"
         }
         "instance_window_counts" => {
-            ",max(cumulative) cumulative,min(started_at) first,max(started_at) last"
+            ",max(cumulative) cumulative,(extract(epoch FROM min(started_at))*1000)::bigint first,(extract(epoch FROM max(started_at))*1000)::bigint last"
         }
         _ => "",
     };
     let mut report = Vec::new();
-    let filters: &[&str] = if table == "spend_ledgers" {
-        &[
-            " WHERE owner_kind=1",
-            " WHERE owner_kind=2",
-            " WHERE owner_kind=3",
-            " WHERE owner_kind NOT IN(1,2,3)",
-        ]
-    } else {
-        &[""]
+    let groups: &[(&str, &str)] = match table {
+        "spend_ledgers" => &[
+            (
+                " WHERE owner_kind=1",
+                "(SELECT *,0 AS spend_limit_nanos FROM v1_api_key_spend) k",
+            ),
+            (
+                " WHERE owner_kind=2",
+                "(SELECT *,0 AS spend_limit_nanos FROM v1_project_spend) p",
+            ),
+            (" WHERE owner_kind=3", "v1_user_spend"),
+            (" WHERE owner_kind NOT IN(1,2,3)", ""),
+        ],
+        "usage_rollups_15m" => &[("", "v1_stats_usage_buckets")],
+        "model_rollups_15m" => &[("", "v1_stats_model_breakdown_buckets")],
+        "instance_window_counts" => &[("", "v1_instance_window_counts")],
+        _ => &[("", "")],
     };
-    for filter in filters {
-        let expected = fingerprint(db, &format!("expected_{table}{filter}"), columns, sums).await?;
-        let actual = fingerprint(db, &format!("public.{table}{filter}"), columns, sums).await?;
+    for &(filter, source) in groups {
+        let projection = format!("expected_{table}{filter}");
+        let target = format!("public.{table}{filter}");
+        let raw = if source.is_empty() {
+            &projection
+        } else {
+            source
+        };
+        let raw_sums = if table == "instance_window_counts" {
+            ",max(cumulative::bigint) cumulative,min(started_at_ms::bigint) first,max(started_at_ms::bigint) last"
+        } else {
+            sums
+        };
+        let before = metrics(db, raw, raw_sums).await?;
+        let after = metrics(db, &target, sums).await?;
+        let expected = fingerprint(db, &projection, &columns, before).await?;
+        let actual = fingerprint(db, &target, &columns, after).await?;
         ensure!(
             actual == expected,
-            "{table}{filter}: row count, aggregate or SHA-256 mismatch"
+            "{table}{filter}: row count, aggregate or SHA-256 mismatch: expected={expected}, actual={actual}"
         );
         report.push(json!({"filter":filter,"summary":expected}));
     }
@@ -118,7 +155,59 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
             "providers",
             "coalesce(sum(cardinality(vendor_recovery_kinds)),0)",
         ),
-        ("stats_usage_buckets", "usage_rollups_15m", "count(*)"),
+        (
+            "provider_allowance_suspensions",
+            "provider_allowance_suspensions",
+            "count(*) FILTER(WHERE model_id IS NULL)",
+        ),
+        (
+            "provider_model_allowance_suspensions",
+            "provider_allowance_suspensions",
+            "count(model_id)",
+        ),
+        (
+            "media_derivatives",
+            "artifact_derivatives",
+            "count(*) FILTER(WHERE derivative_kind='media')",
+        ),
+        (
+            "audio_transcript_derivatives",
+            "artifact_derivatives",
+            "count(*) FILTER(WHERE derivative_kind='audio_transcript')",
+        ),
+        (
+            "observation_delivered_markers",
+            "observation_ephemeral_refs",
+            "count(*) FILTER(WHERE ref_kind=1)",
+        ),
+        (
+            "observation_pending_tools",
+            "observation_ephemeral_refs",
+            "count(*) FILTER(WHERE ref_kind=2)",
+        ),
+        (
+            "history_search_progress",
+            "history_search_interactions",
+            "count(*)",
+        ),
+        ("instance_window_clock", "instance_window_state", "count(*)"),
+        ("content_gc", "contents", "count(gc_candidate_at)"),
+        (
+            "history_marker_gc",
+            "history_markers",
+            "count(gc_candidate_at)",
+        ),
+        (
+            "native_compaction_gc",
+            "native_compactions",
+            "count(gc_candidate_at)",
+        ),
+        (
+            "redaction_mapping_gc",
+            "reversible_redaction_mappings",
+            "count(gc_candidate_at)",
+        ),
+        ("turn_node_gc", "turn_nodes", "count(gc_candidate_at)"),
     ] {
         let matches: bool = sqlx::query_scalar(Safe(format!(
             "SELECT (SELECT count(*) FROM v1_{source})=(SELECT {expression} FROM public.{target})"
@@ -127,6 +216,14 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         .await?;
         ensure!(matches, "{source} → {target}: folded count mismatch");
     }
+    let aligned:bool=sqlx::query_scalar("SELECT NOT EXISTS(
+        SELECT FROM public.observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
+        WHERE CASE WHEN e.sequence<=p.last_event_sequence::bigint THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END
+    ) AND NOT EXISTS(SELECT FROM public.history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
+    ensure!(
+        aligned,
+        "observation_events: history_search_interactions watermark mismatch"
+    );
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT FROM pg_constraint
         WHERE connamespace='public'::regnamespace AND NOT convalidated)

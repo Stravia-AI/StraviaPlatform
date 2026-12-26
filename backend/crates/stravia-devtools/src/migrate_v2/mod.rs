@@ -3,7 +3,7 @@ mod mapping;
 mod source;
 mod verify;
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 use source::{Schema, Source};
 use sqlx::AssertSqlSafe as Safe;
@@ -23,7 +23,8 @@ pub struct Args {
     /// Stopped and checkpointed v1 SQLite database file.
     #[arg(long)]
     source_sqlite: Option<PathBuf>,
-    /// Dedicated PostgreSQL 18 database, builtin C.UTF-8, public schema.
+    /// Dedicated offline PostgreSQL 18 database (builtin C.UTF-8, public).
+    /// Imports commit per table. After a failure do not cut over; retry with a fresh target.
     #[arg(long)]
     target_pg_url: String,
     /// Write a JSON summary to a new file, including on preflight failure.
@@ -41,7 +42,7 @@ pub async fn run(args: Args, migrate: bool) -> Result<()> {
         .as_ref()
         .err()
         .and_then(|err| err.downcast_ref::<source::InvalidAttempts>())
-        .map(|rows| rows.0);
+        .map(|rows| (rows.invalid_rows, json!(rows)));
     let result = result.map_err(|err| {
         // 驱动原始错误可能携带 DSN、脏行或凭据，只保留阶段、表和 SQLSTATE。
         if let Some(sql) = err.downcast_ref::<sqlx::Error>() {
@@ -65,8 +66,8 @@ pub async fn run(args: Args, migrate: bool) -> Result<()> {
     });
     let report = match &result {
         Ok(rows) => json!({"ok":true,"tables":rows}),
-        Err(err) if dirty.is_some() => {
-            json!({"ok":false,"phase":"preflight","table":"target_attempt_observations","invalid_rows":dirty,"error":err.to_string()})
+        Err(err) if let Some((total, counts)) = dirty => {
+            json!({"ok":false,"phase":"preflight","table":"target_attempt_observations","invalid_rows":total,"violations":counts,"error":err.to_string()})
         }
         Err(err) => json!({"ok":false,"error":err.to_string()}),
     };
@@ -97,6 +98,11 @@ async fn execute(args: &Args, migrate: bool) -> Result<serde_json::Map<String, V
     ensure!(version >= 180000, "target requires PostgreSQL >=18");
     let ok:bool=sqlx::query_scalar("SELECT datlocprovider='b' AND datlocale='C.UTF-8' AND current_schema()='public' FROM pg_database WHERE datname=current_database()").fetch_one(&mut *db).await?;
     ensure!(ok, "target requires builtin / C.UTF-8 and public schema");
+    let ee: bool =
+        sqlx::query_scalar("SELECT to_regclass('public._stravia_ee_migrations') IS NOT NULL")
+            .fetch_one(&mut *db)
+            .await?;
+    ensure!(!ee, "EE target requires the EE migration tool");
     if migrate {
         let empty: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)",
@@ -117,15 +123,14 @@ async fn execute(args: &Args, migrate: bool) -> Result<serde_json::Map<String, V
             .map_err(|_| anyhow::anyhow!("target CE migration ledger unavailable"))?,
         "target CE migration mismatch"
     );
+    // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
+    // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
+    exec(
+        &mut db,
+        "SET search_path=pg_catalog,public; SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
+    )
+    .await?;
     let mut tx = sqlx::Connection::begin(&mut *db).await?;
-    if !migrate {
-        exec(
-            &mut tx,
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ".into(),
-        )
-        .await?;
-    }
-    exec(&mut tx,"SET LOCAL search_path=pg_catalog,public; SET LOCAL timezone='UTC'; SET LOCAL DateStyle='ISO, YMD'".into()).await?;
     let mut schema = Schema::new();
     for table in mapping::SAME
         .split_whitespace()
@@ -150,54 +155,64 @@ async fn execute(args: &Args, migrate: bool) -> Result<serde_json::Map<String, V
             .with_context(|| format!("projecting {table}"))?;
         plan.push((table, cols));
     }
+    tx.commit().await?;
+    drop(src);
     if migrate {
-        partitions(&mut tx, &pool)
+        partitions(&mut db, &pool)
             .await
             .context("precreating historical partitions")?;
-        // 仅替换本次 baseline 在全新目标中插入的种子行。
-        exec(&mut tx,"DELETE FROM public.settings; DELETE FROM public.projects; DELETE FROM public.prompt_admission_epoch".into()).await?;
+        // 每张表的 INSERT SELECT 是一个独立事务，自引用约束在该表提交时检查。
         for (table, columns) in &plan {
-            exec(&mut tx,format!("INSERT INTO public.{table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}")).await.with_context(||format!("importing {table}"))?;
+            let mut tx = sqlx::Connection::begin(&mut *db).await?;
+            if matches!(*table, "settings" | "projects" | "prompt_admission_epoch") {
+                exec(&mut tx, format!("DELETE FROM public.{table}")).await?;
+            }
+            exec(&mut tx,format!("INSERT INTO public.{table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"))
+                .await.with_context(||format!("importing {table}"))?;
+            tx.commit()
+                .await
+                .with_context(|| format!("committing {table}"))?;
         }
-        exec(&mut tx, "SET CONSTRAINTS ALL IMMEDIATE".into())
-            .await
-            .context("checking deferred foreign keys")?;
     }
     let mut rows = serde_json::Map::new();
     for (table, columns) in &plan {
+        let mut tx = sqlx::Connection::begin(&mut *db).await?;
+        exec(
+            &mut tx,
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
+        )
+        .await?;
         let summary = verify::compare(&mut tx, table, columns)
             .await
             .with_context(|| format!("verifying {table}"))?;
         rows.insert((*table).into(), summary);
+        tx.commit().await?;
     }
-    verify::integrity(&mut tx).await?;
+    verify::integrity(&mut db).await?;
     if migrate {
-        reset(&mut tx).await.context("resetting sequences")?;
+        reset(&mut db).await.context("resetting sequences")?;
         for (table, _) in plan {
-            exec(&mut tx, format!("ANALYZE public.{table}"))
+            exec(&mut db, format!("ANALYZE public.{table}"))
                 .await
                 .with_context(|| format!("analyzing {table}"))?;
         }
-        tx.commit().await?;
-    } else {
-        tx.rollback().await?;
     }
+    db.close().await?;
     Ok(rows)
 }
 async fn partitions(db: &mut Pg, pool: &DbPool) -> Result<()> {
     let maintainer = PartitionMaintainer::new(pool.primary().clone());
     let plan = PartitionMaintenancePlan::ce_default();
-    let (lo, hi): (Option<NaiveDate>, Option<NaiveDate>) = sqlx::query_as(
-        "SELECT min(partition_day),max(partition_day) FROM (
-             SELECT partition_day FROM interaction_days UNION ALL
-             SELECT partition_day FROM event_days UNION ALL
-             SELECT partition_day FROM expected_rejected_request_observations) days",
+    // 同一交互后续可能产生新的事件和检索片段。保留其共分区组，不填充历史空窗。
+    let days: Vec<NaiveDate> = sqlx::query_scalar(
+        "SELECT partition_day FROM interaction_days UNION SELECT partition_day FROM event_days
+         UNION SELECT partition_day FROM expected_rejected_request_observations ORDER BY 1",
     )
-    .fetch_one(&mut *db)
+    .fetch_all(&mut *db)
     .await?;
-    if let (Some(lo), Some(hi)) = (lo, hi) {
-        for spec in plan.daily_specs {
-            maintainer.ensure_daily_partitions(&spec, lo, hi).await?;
+    for spec in plan.daily_specs {
+        for &day in &days {
+            maintainer.ensure_daily_partitions(&spec, day, day).await?;
         }
     }
     for mut spec in plan.monthly_specs {
@@ -209,28 +224,28 @@ async fn partitions(db: &mut Pg, pool: &DbPool) -> Result<()> {
         ) {
             continue;
         }
-        let (lo, hi): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
-            sqlx::query_as(Safe(format!(
-                "SELECT min({0}),max({0}) FROM expected_{1}",
-                spec.partition_column, spec.parent_table
-            )))
-            .fetch_one(&mut *db)
-            .await?;
-        if let (Some(lo), Some(hi)) = (lo, hi) {
-            spec.lookahead_units = ((hi.year() - lo.year()) * 12 + hi.month() as i32
-                - lo.month() as i32)
-                .try_into()?;
-            maintainer.ensure_monthly_partitions(&spec, lo).await?;
+        let months: Vec<DateTime<Utc>> = sqlx::query_scalar(Safe(format!(
+            "SELECT DISTINCT date_trunc('month',{}) FROM expected_{} ORDER BY 1",
+            spec.partition_column, spec.parent_table
+        )))
+        .fetch_all(&mut *db)
+        .await?;
+        spec.lookahead_units = 0;
+        for month in months {
+            maintainer.ensure_monthly_partitions(&spec, month).await?;
         }
     }
     Ok(())
 }
 async fn reset(db: &mut Pg) -> Result<()> {
     exec(db,"DO $$ DECLARE col record; maximum bigint; BEGIN
- FOR col IN SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='public' AND is_identity='YES' LOOP
+ FOR col IN SELECT r.relname AS table_name,a.attname AS column_name FROM pg_class r
+ JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace='public'::regnamespace
+ AND NOT r.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
  EXECUTE format('SELECT max(%I) FROM public.%I',col.column_name,col.table_name) INTO maximum;
  PERFORM setval(pg_get_serial_sequence('public.'||quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
  END LOOP;
- SELECT greatest((SELECT max(generation::bigint) FROM v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM public.vendor_plugin_sources)) INTO maximum;
+ SELECT greatest((SELECT max(generation::bigint) FROM v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM public.vendor_plugin_sources),
+ (SELECT max(revision) FROM public.vendor_plugins)) INTO maximum;
  PERFORM setval('public.vendor_plugin_check_seq',greatest(maximum,1),coalesce(maximum>=1,false)); END $$".into()).await
 }

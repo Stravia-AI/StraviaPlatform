@@ -36,9 +36,9 @@ CREATE TEMP VIEW fold_spend_ledgers AS
  UNION ALL SELECT '3',user_id,spend_limit_nanos,spent_custom_nanos,spent_usd_unconverted_nanos,reset_at,reset_policy,next_reset_at,coalesce(reset_at,'epoch') FROM v1_user_spend;
 
 -- 所有子事件跟随交互根（拒绝请求跟随拒绝发生日），而不是自身发生日。
-CREATE TEMP TABLE interaction_days ON COMMIT DROP AS SELECT id,pg_temp.ms(started_at)::date partition_day FROM v1_interaction_observations;
+CREATE TEMP TABLE interaction_days AS SELECT id,pg_temp.ms(started_at)::date partition_day FROM v1_interaction_observations;
 CREATE UNIQUE INDEX ON interaction_days(id);
-CREATE TEMP TABLE event_days ON COMMIT DROP AS
+CREATE TEMP TABLE event_days AS
  SELECT e.sequence,coalesce(i.partition_day,pg_temp.ms(r.occurred_at)::date,pg_temp.ms(e.occurred_at)::date) partition_day
  FROM v1_observation_events e LEFT JOIN interaction_days i ON i.id=e.interaction_id
  LEFT JOIN v1_rejected_request_observations r ON r.id=e.rejection_id;
@@ -48,7 +48,7 @@ CREATE TEMP VIEW fold_observation_ephemeral_refs AS
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM v1_observation_pending_tools;
 CREATE TEMP VIEW fold_history_search_interactions AS
  SELECT pg_temp.ms(i.started_at)::date partition_day,p.interaction_id,i.principal,i.root_id,pg_temp.ms(i.started_at) occurred_at,
-        p.last_event_sequence::bigint,p.indexed_terminal::boolean,coalesce(s.n,0)::int segment_count,coalesce(s.tokens,''::tsvector) merged_tokens
+        p.last_event_sequence::bigint,'3'::xid8 AS last_commit_xid,p.indexed_terminal::boolean,coalesce(s.n,0)::int segment_count,coalesce(s.tokens,''::tsvector) merged_tokens
  FROM v1_history_search_progress p JOIN v1_interaction_observations i ON p.interaction_id=i.id
  LEFT JOIN (SELECT interaction_id,count(DISTINCT id) n,array_to_tsvector(array_agg(DISTINCT word) FILTER (WHERE word IS NOT NULL)) tokens
             FROM v1_history_search_segments LEFT JOIN LATERAL unnest(tsvector_to_array(tokens::tsvector)) word ON true GROUP BY interaction_id) s USING(interaction_id);
