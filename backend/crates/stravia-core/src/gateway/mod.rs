@@ -15,6 +15,8 @@ pub mod extensions;
 #[cfg(not(any(test, feature = "test-support")))]
 mod extensions;
 mod icon;
+mod model_routing;
+pub use model_routing::*;
 mod lifecycle;
 mod provider_model_sync;
 mod runtime;
@@ -28,6 +30,8 @@ use lifecycle::GatewayLifecycle;
 /// 每个扩展独立声明贡献。列表累加，多个来源占用同一单值槽会阻止启动。
 #[derive(Default)]
 pub struct GatewayExtensions {
+    pub model_routing_hold_provider: Option<Arc<dyn ModelRoutingHoldProvider>>,
+    pub allowance_suspension_observer: Option<Arc<dyn AllowanceSuspensionObserver>>,
     pub hooks: Vec<Arc<dyn Hook>>,
     pub platform_tools: Vec<Arc<dyn PlatformTool>>,
     pub dynamic_tool_loaders: Vec<Arc<dyn crate::hook::DynamicPlatformToolLoader>>,
@@ -114,6 +118,9 @@ pub struct PreparedGateway {
 }
 
 pub struct Gateway {
+    pub(crate) fingerprints: Arc<crate::fingerprint::Runtime>,
+    model_routing_hold_provider: Arc<std::sync::OnceLock<Arc<dyn ModelRoutingHoldProvider>>>,
+    allowance_suspension_observer: Arc<std::sync::OnceLock<Arc<dyn AllowanceSuspensionObserver>>>,
     pub config: GatewayConfig,
     pub storage: DynStorage,
     pub storage_kind: RuntimeStorageKind,
@@ -260,6 +267,9 @@ impl Gateway {
             _sqlite_pool: self._sqlite_pool.clone(),
             _postgres_pool: self._postgres_pool.clone(),
             history_marker_execution_gate: Arc::clone(&self.history_marker_execution_gate),
+            fingerprints: self.fingerprints.clone(),
+            model_routing_hold_provider: self.model_routing_hold_provider.clone(),
+            allowance_suspension_observer: self.allowance_suspension_observer.clone(),
             lifecycle: Arc::clone(&self.lifecycle),
             resources: Arc::clone(&self.resources),
             provider_model_sync: Arc::clone(&self.provider_model_sync),

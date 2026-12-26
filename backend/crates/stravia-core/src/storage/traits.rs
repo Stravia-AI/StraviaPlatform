@@ -2992,6 +2992,7 @@ pub trait Storage: WorkerStorage + Send + Sync {
         None
     }
     fn routes(&self) -> &dyn RouteStore;
+    fn fingerprints(&self) -> &dyn super::FingerprintStore;
     fn provider_models(&self) -> &dyn ProviderModelStore;
     fn audio_transcript_derivatives(&self) -> &dyn AudioTranscriptDerivativeStore;
     fn money(&self) -> &dyn MoneyStore {

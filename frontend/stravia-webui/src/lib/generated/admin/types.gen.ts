@@ -1286,6 +1286,121 @@ export type FileChecksum = {
     size: number;
 };
 
+export type FingerprintActiveProbe = {
+    run_id: string;
+    started_at_unix_ms: number;
+};
+
+export type FingerprintBankModel = {
+    display_name: string;
+    family: string;
+    family_name: string;
+    id: string;
+};
+
+export type FingerprintBankResponse = {
+    data: FingerprintBankSummary;
+};
+
+export type FingerprintBankSummary = {
+    available: boolean;
+    bank_sha256?: string | null;
+    bank_version?: string | null;
+    models: Array<FingerprintBankModel>;
+    read_only: boolean;
+};
+
+export type FingerprintDetail = {
+    manual_target_id?: string | null;
+    min_confidence: number;
+    model_id: string;
+    reasoning_effort: FingerprintEffort;
+    revision: number;
+    status: FingerprintStatusProjection;
+    target_mode: FingerprintTargetMode;
+    top_k: number;
+};
+
+export type FingerprintDetailResponse = {
+    data: FingerprintDetail;
+};
+
+export type FingerprintEffort = 'off' | 'minimal' | 'low' | 'medium' | 'high';
+
+export type FingerprintInconclusiveReason = 'bank_unavailable' | 'target_unmatched' | 'cancelled' | 'timeout' | 'upstream_error' | 'stream_interrupted' | 'truncated' | 'unscorable' | 'uncalibrated';
+
+export type FingerprintListResponse = {
+    data: {
+        [key: string]: FingerprintStatusProjection;
+    };
+};
+
+export type FingerprintMatchKind = 'exact' | 'normalized' | 'manual' | 'unmatched';
+
+export type FingerprintModelInput = {
+    model_id: string;
+};
+
+export type FingerprintRunOutcome = 'passed' | 'mismatch' | 'inconclusive';
+
+export type FingerprintSample = {
+    finish_reason?: string | null;
+    http_status?: number | null;
+    state: FingerprintSampleState;
+    valid: boolean;
+};
+
+export type FingerprintSampleState = 'skipped' | 'completed' | 'failed';
+
+export type FingerprintScore = {
+    model_id: string;
+    probability?: number | null;
+    score: number;
+};
+
+export type FingerprintStartResponse = {
+    data: FingerprintStarted;
+};
+
+export type FingerprintStarted = {
+    active_probe: FingerprintActiveProbe;
+};
+
+export type FingerprintState = 'untested' | 'matched' | 'mismatch' | 'checking' | 'unmatched' | 'inconclusive';
+
+export type FingerprintStatusProjection = {
+    active_probe?: FingerprintActiveProbe | null;
+    automatic_match_kind: FingerprintMatchKind;
+    automatic_target_id?: string | null;
+    last_bank_sha256?: string | null;
+    last_bank_version?: string | null;
+    last_checked_at_unix_ms?: number | null;
+    last_expected_target_id?: string | null;
+    last_inconclusive_reason?: FingerprintInconclusiveReason | null;
+    last_outcome?: FingerprintRunOutcome | null;
+    last_run_id?: string | null;
+    last_samples: Array<FingerprintSample>;
+    last_scores: Array<FingerprintScore>;
+    last_target_match_kind?: FingerprintMatchKind | null;
+    last_top1_confidence?: number | null;
+    last_top1_model_id?: string | null;
+    resolved_target_id?: string | null;
+    state: FingerprintState;
+    target_match_kind: FingerprintMatchKind;
+};
+
+export type FingerprintTargetMode = 'auto' | 'manual';
+
+export type FingerprintTargetUpdate = {
+    manual_target_id?: string | null;
+    min_confidence: number;
+    model_id: string;
+    reasoning_effort: FingerprintEffort;
+    revision?: number | null;
+    target_mode: FingerprintTargetMode;
+    top_k: number;
+};
+
 export type ForestPage = {
     anchor_at: number;
     next_cursor: string | null;
@@ -2133,6 +2248,14 @@ export type ModelProbeLocalResponse = {
     request_id: string;
 };
 
+export type ModelRoutingHoldInfo = {
+    kind: ModelRoutingHoldKind;
+    reason: string;
+    retry_at_unix_ms?: number | null;
+};
+
+export type ModelRoutingHoldKind = 'temporary' | 'permanent';
+
 export type ModelSourceKind = 'engine_spec' | 'hf' | 'modelscope' | 'local' | 'unknown';
 
 export type ModelSourceMetadata = {
@@ -2707,6 +2830,7 @@ export type OffsetPageRouteTargetStatusView = {
         cooldown_remaining_ms: number | null;
         credential_invalid: boolean;
         model: string;
+        model_routing_hold?: ModelRoutingHoldInfo | null;
         provider_disabled: boolean;
         provider_id: string;
         state: TargetState;
@@ -3568,7 +3692,13 @@ export type ProviderInventory = {
     allowance_suspensions: {
         [key: string]: number;
     };
+    fingerprint_statuses?: {
+        [key: string]: FingerprintStatusProjection;
+    } | null;
     items: Array<ProviderModelSummary>;
+    model_routing_holds?: {
+        [key: string]: ModelRoutingHoldInfo;
+    } | null;
     total: number;
 };
 
@@ -6991,6 +7121,56 @@ export type CurrencySetResponses = {
 
 export type CurrencySetResponse = CurrencySetResponses[keyof CurrencySetResponses];
 
+export type FingerprintBankGetData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/fingerprints/bank';
+};
+
+export type FingerprintBankGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type FingerprintBankGetError = FingerprintBankGetErrors[keyof FingerprintBankGetErrors];
+
+export type FingerprintBankGetResponses = {
+    /**
+     * Fingerprint bank
+     */
+    200: FingerprintBankResponse;
+};
+
+export type FingerprintBankGetResponse = FingerprintBankGetResponses[keyof FingerprintBankGetResponses];
+
+export type FingerprintBankRefreshData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/fingerprints/bank/actions/refresh';
+};
+
+export type FingerprintBankRefreshErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type FingerprintBankRefreshError = FingerprintBankRefreshErrors[keyof FingerprintBankRefreshErrors];
+
+export type FingerprintBankRefreshResponses = {
+    /**
+     * Refreshed fingerprint bank
+     */
+    200: FingerprintBankResponse;
+};
+
+export type FingerprintBankRefreshResponse = FingerprintBankRefreshResponses[keyof FingerprintBankRefreshResponses];
+
 export type SystemInstanceWindowData = {
     body?: never;
     path?: never;
@@ -10029,6 +10209,116 @@ export type ProviderCostAppendResponses = {
 };
 
 export type ProviderCostAppendResponse = ProviderCostAppendResponses[keyof ProviderCostAppendResponses];
+
+export type ProviderFingerprintListData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/fingerprints';
+};
+
+export type ProviderFingerprintListErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderFingerprintListError = ProviderFingerprintListErrors[keyof ProviderFingerprintListErrors];
+
+export type ProviderFingerprintListResponses = {
+    /**
+     * Model fingerprints
+     */
+    200: FingerprintListResponse;
+};
+
+export type ProviderFingerprintListResponse = ProviderFingerprintListResponses[keyof ProviderFingerprintListResponses];
+
+export type ProviderFingerprintProbeData = {
+    body: FingerprintModelInput;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/fingerprints/actions/probe';
+};
+
+export type ProviderFingerprintProbeErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderFingerprintProbeError = ProviderFingerprintProbeErrors[keyof ProviderFingerprintProbeErrors];
+
+export type ProviderFingerprintProbeResponses = {
+    /**
+     * Fingerprint probe accepted
+     */
+    202: FingerprintStartResponse;
+};
+
+export type ProviderFingerprintProbeResponse = ProviderFingerprintProbeResponses[keyof ProviderFingerprintProbeResponses];
+
+export type ProviderFingerprintGetData = {
+    body?: never;
+    path: {
+        provider_id: string;
+    };
+    query: {
+        model_id: string;
+    };
+    url: '/providers/{provider_id}/fingerprints/detail';
+};
+
+export type ProviderFingerprintGetErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderFingerprintGetError = ProviderFingerprintGetErrors[keyof ProviderFingerprintGetErrors];
+
+export type ProviderFingerprintGetResponses = {
+    /**
+     * Model fingerprint
+     */
+    200: FingerprintDetailResponse;
+};
+
+export type ProviderFingerprintGetResponse = ProviderFingerprintGetResponses[keyof ProviderFingerprintGetResponses];
+
+export type ProviderFingerprintTargetUpdateData = {
+    body: FingerprintTargetUpdate;
+    path: {
+        provider_id: string;
+    };
+    query?: never;
+    url: '/providers/{provider_id}/fingerprints/target';
+};
+
+export type ProviderFingerprintTargetUpdateErrors = {
+    /**
+     * Request failed
+     */
+    default: ErrorEnvelope;
+};
+
+export type ProviderFingerprintTargetUpdateError = ProviderFingerprintTargetUpdateErrors[keyof ProviderFingerprintTargetUpdateErrors];
+
+export type ProviderFingerprintTargetUpdateResponses = {
+    /**
+     * Updated fingerprint target
+     */
+    200: FingerprintDetailResponse;
+};
+
+export type ProviderFingerprintTargetUpdateResponse = ProviderFingerprintTargetUpdateResponses[keyof ProviderFingerprintTargetUpdateResponses];
 
 export type ProviderModelDeleteData = {
     body?: never;

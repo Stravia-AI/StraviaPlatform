@@ -14,6 +14,7 @@ pub mod data_paths;
 pub mod db;
 pub mod error;
 pub use stravia_observation::flight_recorder;
+pub mod fingerprint;
 pub mod gateway;
 pub mod generation_chain;
 pub use stravia_observation::history_marker;

@@ -22,6 +22,7 @@ use crate::storage::traits::{
     StorageHealth, UsageStatsStore, WebProviderStore,
 };
 mod admin_identity;
+mod fingerprints;
 pub(crate) mod prompt_admissions;
 mod provider_models;
 mod web_providers;
@@ -186,6 +187,9 @@ impl Storage for PostgresStorage {
         self
     }
 
+    fn fingerprints(&self) -> &dyn super::FingerprintStore {
+        self
+    }
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self
     }

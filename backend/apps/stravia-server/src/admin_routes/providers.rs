@@ -1244,7 +1244,16 @@ pub(super) async fn provider_models_handler(
         return super::err(error);
     }
     match gw.admin().list_provider_models(&id).await {
-        Ok(models) => Json(serde_json::json!({ "data": {"items":models.models,"total":models.models.len(),"allowance_suspensions":models.allowance_suspensions} })).into_response(),
+        Ok(models) => {
+            let mut data = serde_json::json!({"items":models.models,"total":models.models.len(),"allowance_suspensions":models.allowance_suspensions});
+            if !models.fingerprint_statuses.is_empty() {
+                data["fingerprint_statuses"] = serde_json::json!(models.fingerprint_statuses);
+            }
+            if !models.model_routing_holds.is_empty() {
+                data["model_routing_holds"] = serde_json::json!(models.model_routing_holds);
+            }
+            Json(serde_json::json!({"data":data})).into_response()
+        }
         Err(error) => provider_model_err(error),
     }
 }

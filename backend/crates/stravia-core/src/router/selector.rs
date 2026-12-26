@@ -122,6 +122,7 @@ pub(crate) struct WorkerTargetSchedulingState {
 
 #[derive(Debug, Clone, Default)]
 pub struct RouteSchedulingSnapshot {
+    pub(super) model_routing_holds: Arc<crate::gateway::ModelRoutingHolds>,
     pub(super) targets: Vec<TargetSchedulingSnapshot>,
     /// 已禁用的 Provider id 集合；与 `target.enabled` 同层在资格装配时排除，
     /// 直接落到下一优先级/可用 Target，不消耗尝试预算也不进入冷却。
@@ -138,6 +139,16 @@ pub struct RouteSchedulingSnapshot {
 }
 
 impl RouteSchedulingSnapshot {
+    pub(super) fn model_routing_hold(&self, key: &str, provider: &str, model: &str) -> bool {
+        !self.model_routing_holds.is_empty()
+            && self.model_routing_holds.contains_key(&(
+                provider.to_owned(),
+                self.provider_model_aliases
+                    .get(key)
+                    .map_or(model, String::as_str)
+                    .to_owned(),
+            ))
+    }
     pub(super) fn model_allowance_suspended(
         &self,
         target_key: &str,
@@ -271,6 +282,7 @@ pub struct TargetRuntimeStatus {
 
 #[derive(Clone)]
 pub struct RoutePolicyState {
+    pub(crate) model_routing_holds: Arc<arc_swap::ArcSwap<crate::gateway::ModelRoutingHolds>>,
     origin: Instant,
     inner: Arc<Mutex<RoutePolicyStateInner>>,
     worker_release_notify: Arc<tokio::sync::Notify>,
@@ -444,6 +456,7 @@ impl RoutePolicyState {
         let vendor_rejections =
             super::vendor_rejection::VendorRejectionCache::new(runtime_cache.clone());
         Self {
+            model_routing_holds: Default::default(),
             origin: Instant::now(),
             inner: Arc::new(Mutex::new(RoutePolicyStateInner::default())),
             worker_release_notify: Arc::new(tokio::sync::Notify::new()),
@@ -935,6 +948,11 @@ impl RouteAttemptPolicy {
                         || snapshot
                             .allowance_suspended_providers
                             .contains(provider_id.as_str())
+                        || snapshot.model_routing_hold(
+                            &key,
+                            provider_id.as_str(),
+                            model_id.as_str(),
+                        )
                         || snapshot.model_allowance_suspended(
                             &key,
                             provider_id.as_str(),
@@ -2092,6 +2110,35 @@ mod tests {
 
         assert_eq!(next_provider(&mut policy).as_deref(), Some("alive"));
         assert_eq!(next_provider(&mut policy), None);
+    }
+
+    #[test]
+    fn fingerprint_routing_hold_excludes_alias_without_cooldown() {
+        use crate::gateway::{ModelRoutingHoldInfo, ModelRoutingHoldKind};
+        let snapshot = RouteSchedulingSnapshot {
+            provider_model_aliases: HashMap::from([(
+                target_key("provider", "model"),
+                "actual".into(),
+            )]),
+            model_routing_holds: Arc::new(HashMap::from([(
+                ("provider".into(), "actual".into()),
+                ModelRoutingHoldInfo {
+                    kind: ModelRoutingHoldKind::Permanent,
+                    reason: "hold".into(),
+                    retry_at_unix_ms: None,
+                },
+            )])),
+            ..Default::default()
+        };
+        let mut policy = RouteAttemptPolicy::new(
+            "traffic_equalization",
+            &[target("provider", 0)],
+            context(0),
+            &snapshot,
+            RoutePolicyState::default(),
+        );
+        assert!(next_provider(&mut policy).is_none());
+        assert!(!policy.current_is_probe());
     }
 
     #[test]

@@ -163,6 +163,9 @@ impl Storage for ControlledStorage {
     fn routes(&self) -> &dyn RouteStore {
         self.source.routes()
     }
+    fn fingerprints(&self) -> &dyn crate::storage::FingerprintStore {
+        self.source.fingerprints()
+    }
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self.source.provider_models()
     }

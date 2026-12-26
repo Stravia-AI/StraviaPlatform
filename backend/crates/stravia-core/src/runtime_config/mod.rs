@@ -326,6 +326,9 @@ impl Storage for RuntimeConfig {
     fn routes(&self) -> &dyn RouteStore {
         self
     }
+    fn fingerprints(&self) -> &dyn crate::storage::FingerprintStore {
+        self.source.fingerprints()
+    }
     fn provider_models(&self) -> &dyn ProviderModelStore {
         self
     }

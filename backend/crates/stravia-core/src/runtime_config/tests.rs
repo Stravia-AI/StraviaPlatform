@@ -30,6 +30,148 @@ fn provider() -> CreateProviderRecord {
 }
 
 #[tokio::test]
+async fn fingerprint_storage_revision_latest_and_cascade() -> anyhow::Result<()> {
+    use crate::storage::MemoryStorage;
+    crate::test_support::enable_shared_test_cache();
+    let (_directory, _pool, sqlite) = source().await?;
+    let memory: DynStorage = Arc::new(MemoryStorage::new(vec![], vec![], vec![]));
+    for storage in [memory, sqlite] {
+        fingerprint_storage_contract(storage, None).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL and STRAVIA_TEST_REDIS_URL"]
+async fn fingerprint_postgres_storage() -> anyhow::Result<()> {
+    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
+    let redis = std::env::var("STRAVIA_TEST_REDIS_URL")?;
+    let schema =
+        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "fingerprint", 5).await?;
+    let pg = Arc::new(crate::storage::PostgresStorage::from_pool(
+        schema.pool.clone(),
+    ));
+    let result = fingerprint_storage_contract(pg, Some(redis)).await;
+    schema.close().await?;
+    result
+}
+
+async fn fingerprint_storage_contract(
+    storage: DynStorage,
+    redis_url: Option<String>,
+) -> anyhow::Result<()> {
+    use crate::{
+        Gateway,
+        config::GatewayConfig,
+        fingerprint::*,
+        provider_models::{
+            NewProviderModelRecord, ProviderModelMetadata, ProviderModelPresence,
+            ProviderModelSelectionPolicy, ProviderModelSourceKind, SnapshotState,
+        },
+    };
+    let dir = tempfile::tempdir()?;
+    let gateway = Gateway::from_storage(
+        GatewayConfig {
+            cache: crate::config::GatewayCacheConfig {
+                redis_url,
+                ..Default::default()
+            },
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        },
+        storage,
+    )
+    .await?;
+    let config = gateway.storage();
+    let p = config.providers().create(provider()).await?.id;
+    let m = "team/test";
+    let model = config
+        .provider_models()
+        .create(
+            NewProviderModelRecord {
+                provider_id: p.clone(),
+                model_id: m.into(),
+                source_kind: ProviderModelSourceKind::Manual,
+                snapshot_state: SnapshotState::Unregistered,
+                source_metadata: None,
+                metadata_source_provider_id: None,
+                presence: ProviderModelPresence::Present,
+                selection_policy: ProviderModelSelectionPolicy::Auto,
+                metadata: ProviderModelMetadata {
+                    modalities: Some(crate::provider_models::ModelModalities::text_only()),
+                    ..ProviderModelMetadata::bare(m)
+                },
+            },
+            None,
+        )
+        .await?;
+    let crate::provider_models::ProviderModelMutation::Applied(model) = model else {
+        anyhow::bail!("model not created")
+    };
+    let input = FingerprintTargetUpdate {
+        model_id: m.into(),
+        target_mode: FingerprintTargetMode::Auto,
+        manual_target_id: None,
+        top_k: 2,
+        min_confidence: 0.5,
+        reasoning_effort: FingerprintEffort::Low,
+        revision: Some(0),
+    };
+    assert_eq!(
+        gateway
+            .update_fingerprint_target(&p, input.clone())
+            .await?
+            .revision,
+        1
+    );
+    assert!(matches!(
+        gateway.update_fingerprint_target(&p, input).await,
+        Err(FingerprintProbeError::RevisionConflict)
+    ));
+    let store = config.fingerprints();
+    let mut row = store.get(&p, m).await?.unwrap();
+    assert_eq!(row.top_k, 2);
+    row.top_k = 3;
+    let stale = row.clone();
+    assert_eq!(store.save(row).await?.unwrap().revision, 2);
+    assert!(store.save(stale).await?.is_none());
+    assert_eq!(store.list(&p).await?.len(), 1);
+    let result = gateway
+        .run_model_fingerprint_probe(FingerprintProbeRequest {
+            provider_id: p.clone(),
+            model_id: m.into(),
+            target_override: None,
+            top_k: 3,
+            min_confidence: 0.5,
+            effort: FingerprintEffort::Low,
+            persist_latest: true,
+        })
+        .await?;
+    assert_eq!(result.outcome, FingerprintRunOutcome::Inconclusive);
+    assert_eq!(
+        result.inconclusive_reason,
+        Some(FingerprintInconclusiveReason::BankUnavailable)
+    );
+    assert_eq!(
+        gateway
+            .fingerprint_detail(&p, m)
+            .await?
+            .status
+            .last_run_id
+            .as_ref(),
+        Some(&result.run_id)
+    );
+    assert_eq!(
+        config.provider_models().get(&p, m).await?.unwrap().revision,
+        model.revision
+    );
+    assert!(config.provider_models().delete_manual(&p, m).await?);
+    assert!(store.get(&p, m).await?.is_none());
+    gateway.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_allowance_suspension_survives_restart_and_invalidates_snapshots()
 -> anyhow::Result<()> {
     use crate::provider_models::{

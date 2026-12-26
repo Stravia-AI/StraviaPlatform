@@ -639,6 +639,32 @@ CREATE TABLE provider_model_cost_rules (
         ON DELETE CASCADE
 );
 
+CREATE TABLE provider_model_fingerprints (
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    target_mode TEXT NOT NULL DEFAULT 'auto' CHECK (target_mode IN ('auto', 'manual')),
+    manual_target_id TEXT,
+    top_k INTEGER NOT NULL DEFAULT 1 CHECK (top_k BETWEEN 1 AND 5),
+    min_confidence DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (min_confidence BETWEEN 0 AND 1),
+    reasoning_effort TEXT NOT NULL DEFAULT 'low' CHECK (reasoning_effort IN ('off', 'minimal', 'low', 'medium', 'high')),
+    last_run_id TEXT,
+    last_checked_at_unix_ms BIGINT,
+    last_expected_target_id TEXT,
+    last_target_match_kind TEXT CHECK (last_target_match_kind IN ('exact', 'normalized', 'manual', 'unmatched')),
+    last_outcome TEXT CHECK (last_outcome IN ('passed', 'mismatch', 'inconclusive')),
+    last_inconclusive_reason TEXT,
+    last_top1_model_id TEXT,
+    last_top1_confidence DOUBLE PRECISION,
+    last_scores_json TEXT,
+    last_samples_json TEXT,
+    last_bank_version TEXT,
+    last_bank_sha256 TEXT,
+    revision BIGINT NOT NULL DEFAULT 1,
+    updated_at_unix_ms BIGINT NOT NULL,
+    PRIMARY KEY (provider_id, model_id),
+    FOREIGN KEY (provider_id, model_id) REFERENCES provider_models (provider_id, model_id) ON DELETE CASCADE
+);
+
 CREATE TABLE provider_model_sync_state (
     provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
     automatic_sync INTEGER NOT NULL DEFAULT 1,

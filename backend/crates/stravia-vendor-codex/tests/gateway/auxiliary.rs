@@ -751,6 +751,9 @@ impl stravia_core::storage::Storage for PeerRefreshObservedStorage {
     fn routes(&self) -> &dyn stravia_core::storage::RouteStore {
         self.inner.routes()
     }
+    fn fingerprints(&self) -> &dyn stravia_core::storage::FingerprintStore {
+        self.inner.fingerprints()
+    }
     fn provider_models(&self) -> &dyn stravia_core::storage::ProviderModelStore {
         self.inner.provider_models()
     }

@@ -49,6 +49,7 @@ pub(crate) enum SelectionError {
     SchedulingEvidence(anyhow::Error),
     /// Eligibility filtering left the Route without any Target to attempt.
     NoEligibleTarget,
+    ModelRoutingHold,
     /// No enabled image-output Target supports the requested number of references.
     ImageReferenceLimitExceeded {
         requested: usize,
@@ -81,6 +82,9 @@ impl SelectionError {
                 "route_scheduling_unavailable",
                 format!("Route scheduling snapshot is unavailable: {source}"),
             ),
+            Self::ModelRoutingHold => {
+                ModelTurnError::new("model_routing_hold", "Model routing is on hold")
+            }
             Self::NoEligibleTarget => {
                 ModelTurnError::new("model_unavailable", "Model has no eligible Target")
             }
@@ -1054,7 +1058,8 @@ impl RouteSelector {
                         .await
                         .map_err(SelectionError::SchedulingEvidence)?;
                     if let Some(model) = model.filter(|model| {
-                        model.metadata.supports_route_purpose(purpose)
+                        model.effective_available()
+                            && model.metadata.supports_route_purpose(purpose)
                             && (!requires_image
                                 || model
                                     .metadata
@@ -1311,6 +1316,8 @@ impl RouteSelector {
         eligible: &HashSet<String>,
         snapshot: &RouteSchedulingSnapshot,
     ) -> anyhow::Result<SelectionError> {
+        let mut any_routing_hold = false;
+        let mut only_routing_holds = true;
         let mut any_paused = false;
         let mut any_unpaused = false;
         let mut any_held = false;
@@ -1322,6 +1329,7 @@ impl RouteSelector {
             .filter(|target| target.enabled && eligible.contains(&persisted_target_key(target)))
         {
             let Some((provider_id, model)) = target.destination.as_provider() else {
+                only_routing_holds = false;
                 all_only_held = false;
                 any_unpaused = true;
                 if any_paused {
@@ -1352,6 +1360,10 @@ impl RouteSelector {
                 .await?
                 .is_some_and(|provider| provider.is_enabled);
 
+            let routing_hold = snapshot.model_routing_hold(&key, provider_id, model.as_str());
+            any_routing_hold |= routing_hold;
+            only_routing_holds &=
+                routing_hold && is_enabled && !is_invalid && !is_held && !is_paused;
             if is_held {
                 any_held = true;
                 if is_paused || is_invalid || is_cooling || !is_enabled {
@@ -1373,7 +1385,9 @@ impl RouteSelector {
                 return Ok(SelectionError::MixedAllowanceExclusions);
             }
         }
-        Ok(if any_paused {
+        Ok(if only_routing_holds && any_routing_hold {
+            SelectionError::ModelRoutingHold
+        } else if any_paused {
             SelectionError::AllowanceSuspended
         } else if any_held && all_only_held {
             SelectionError::AccountHeld
@@ -1410,6 +1424,7 @@ impl RouteSelector {
             providers.model_allowance_suspensions(),
         )?;
         let mut snapshot = RouteSchedulingSnapshot {
+            model_routing_holds: self.policy_state.model_routing_holds.load_full(),
             targets: usage.targets,
             disabled_providers: HashSet::new(),
             credential_invalid_providers,
@@ -2119,6 +2134,9 @@ mod tests {
             self.delegate.routes()
         }
 
+        fn fingerprints(&self) -> &dyn crate::storage::FingerprintStore {
+            self.delegate.fingerprints()
+        }
         fn provider_models(&self) -> &dyn ProviderModelStore {
             &self.models
         }

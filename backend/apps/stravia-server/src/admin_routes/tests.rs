@@ -100,6 +100,7 @@ async fn model_allowance_provider(gateway: &Gateway, name: &str) -> anyhow::Resu
 }
 
 mod auth_and_system;
+mod fingerprints;
 mod observations;
 mod provider_allowances;
 mod providers;

@@ -1,3 +1,5 @@
+mod fingerprints;
+type Fingerprints = HashMap<(String, String), super::fingerprints::FingerprintRow>;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -62,6 +64,7 @@ pub struct MemoryStorage {
     providers: Arc<RwLock<Vec<Provider>>>,
     pub(super) models: Arc<RwLock<Vec<RouteConfig>>>,
     settings: Arc<RwLock<Vec<(String, String)>>>,
+    fingerprints: Arc<RwLock<Fingerprints>>,
     provider_models: Arc<RwLock<Vec<ProviderModelRecord>>>,
     model_sync_states: Arc<RwLock<std::collections::HashMap<String, ProviderModelSyncState>>>,
     model_changes: Arc<RwLock<Vec<ModelChangeRecord>>>,
@@ -126,6 +129,7 @@ impl MemoryStorage {
             oauth_credentials,
             allowance_guards: Arc::new(RwLock::new(std::collections::HashMap::new())),
             allowance_suspensions: Arc::new(RwLock::new(std::collections::HashMap::new())),
+            fingerprints: Default::default(),
             model_allowance_suspensions: Arc::new(RwLock::new(HashMap::new())),
             account_holds: Arc::new(RwLock::new(std::collections::HashMap::new())),
             provider_cost_plans: Arc::new(RwLock::new(Vec::new())),
@@ -382,6 +386,9 @@ impl Storage for MemoryStorage {
         self
     }
     fn routes(&self) -> &dyn RouteStore {
+        self
+    }
+    fn fingerprints(&self) -> &dyn super::FingerprintStore {
         self
     }
     fn provider_models(&self) -> &dyn ProviderModelStore {
@@ -796,6 +803,7 @@ impl ProviderStore for MemoryStorage {
         }
         providers.retain(|provider| provider.id != id);
         self.model_sync_states.write().await.remove(id);
+        self.fingerprints.write().await.retain(|(p, _), _| p != id);
         provider_models.retain(|model| model.provider_id != id);
         oauth_credentials.remove(id);
         self.allowance_guards.write().await.remove(id);
@@ -2274,6 +2282,10 @@ impl ProviderModelStore for MemoryStorage {
         });
         let deleted = items.len() != old_len;
         if deleted {
+            self.fingerprints
+                .write()
+                .await
+                .remove(&(provider_id.into(), model_id.into()));
             let mut states = self.model_allowance_suspensions.write().await;
             if let Some(models) = states.get_mut(provider_id) {
                 models.remove(model_id);
