@@ -27,6 +27,7 @@ mod image_routes;
 pub use admin_entry::AdminEntryPolicy;
 pub use admin_routes::desktop_cli_router;
 pub mod extensions;
+pub mod host;
 pub mod operations;
 pub use extensions::{
     CapabilitiesResponse, CapabilitiesSnapshot, CapabilityProvider, CeCapabilityProvider, Edition,
