@@ -34,6 +34,7 @@ pub use bundle::hex;
 pub use hydrate::{index_events_postgres, index_events_sqlite};
 pub(crate) use hydrate::{terminal_events_postgres, terminal_events_sqlite};
 pub use recall::*;
+pub(crate) use redaction::quoted_value_end;
 pub use redaction::{ProtectedSecrets, is_credential_key, redact_text, redact_url, redact_value};
 pub use search_index_task::index_progress_inconsistent;
 pub use types::*;

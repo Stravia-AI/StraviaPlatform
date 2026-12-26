@@ -533,7 +533,7 @@ fn redact_quoted_credential_fields(message: &str) -> (Cow<'_, str>, RedactionRep
     (Cow::Owned(output), report)
 }
 
-fn quoted_value_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+pub(crate) fn quoted_value_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         match bytes[cursor] {

@@ -937,6 +937,44 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
 }
 
 #[tokio::test]
+async fn corrupt_proxy_is_a_server_failure_without_credentials() -> anyhow::Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let gw = memory_gateway(dir.path()).await?;
+    let marker = "proxy-fixture-placeholder";
+    let value = json!({"proxies": [{
+        "id": "local", "name": "fixture", "url": format!("http://example:{marker}@[invalid")
+    }]});
+    gw.storage()
+        .settings()
+        .set("outbound_proxy", &value.to_string())
+        .await?;
+    let app = create_unprotected_router(gw);
+    let path = "/api/v1/settings/outbound_proxy";
+    let change = json!({
+        "revision": 0,
+        "setting": {
+            "key": "outbound_proxy",
+            "value": {"proxies": [{
+                "id": "local", "name": "fixture", "url": "http://localhost/", "keep_credentials": true
+            }]}
+        }
+    });
+    for request in [
+        Request::get(path).body(Body::empty())?,
+        Request::put(path)
+            .header("content-type", "application/json")
+            .body(Body::from(change.to_string()))?,
+    ] {
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), 500);
+        let body = to_bytes(response.into_body(), 4096).await?;
+        assert!(!String::from_utf8_lossy(&body).contains(marker));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn corrupt_setting_is_a_server_failure() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let gw = memory_gateway(dir.path()).await?;

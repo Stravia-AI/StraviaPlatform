@@ -207,6 +207,48 @@ test('instance reads renew and retry once while writes only renew', async () => 
   expect(requests).toHaveLength(7)
 })
 
+for (const [method, status] of [
+  ['PUT', 200],
+  ['PUT', 401],
+  ['PUT', 409],
+  ['PUT', 500],
+  ['GET', 401],
+  ['HEAD', 401],
+] as const) {
+  test(`renew-only ${method} preserves ${status} across a concurrent refresh`, async () => {
+    const started = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<Response>()
+    let requests = 0
+    let renewals = 0
+    let reads = 0
+    globalThis.fetch = Object.assign(
+      (input: RequestInfo | URL) => {
+        const path = requestUrl(input)
+        if (path.endsWith('/auth/state')) return Promise.resolve(stateResponse(signedOut))
+        if (path.endsWith('/auth/refresh')) {
+          renewals++
+          return Promise.resolve(new Response(null, { status: 204 }))
+        }
+        if (path.endsWith('/updates')) return Promise.resolve(++reads === 1 ? errorResponse(401) : new Response())
+        requests++
+        started.resolve()
+        return pending.promise
+      },
+      { preconnect: originalFetch.preconnect },
+    )
+    const result = authenticatedFetch('/settings/log_retention_days', { method }, 'renew-only')
+    await started.promise
+    expect((await authenticatedFetch('/updates')).status).toBe(200)
+    const payload = status === 200 ? { revision: 1 } : { commit_state: status === 500 ? 'committed' : 'none' }
+    pending.resolve(Response.json(payload, { status }))
+    const response = await result
+    expect(response.status).toBe(status)
+    expect(await response.json()).toEqual(payload)
+    expect(requests).toBe(1)
+    expect(renewals).toBe(1)
+  })
+}
+
 test('expired settings write requires login without replay', async () => {
   const navigation = Promise.withResolvers<string>()
   await mock.module('$app/navigation', () => ({ goto: navigation.resolve }))

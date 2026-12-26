@@ -296,108 +296,103 @@ fn scrub_diagnostic_url_queries(input: &str) -> String {
     output
 }
 
-fn is_oauth_assignment_boundary(bytes: &[u8], i: usize) -> bool {
-    i == 0
-        || matches!(
-            bytes[i - 1],
-            b'&' | b'?'
-                | b';'
-                | b','
-                | b'('
-                | b'['
-                | b'{'
-                | b'"'
-                | b'\''
-                | b' '
-                | b'\t'
-                | b'\r'
-                | b'\n'
-        )
+fn numeric_code(value: &str) -> bool {
+    (1..=3).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit())
 }
 
-// 只保留明确的短诊断码；未知上下文（包括独立表单）、长值和混合字符令牌仍按凭据处理。
+fn error_code(value: &str) -> bool {
+    value.len() <= 32
+        && value.contains('_')
+        && value
+            .split('_')
+            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
 fn diagnostic_code(prefix: &str, value: &str) -> bool {
-    let mut words = prefix.rsplit(' ');
-    if words.next() != Some("") {
+    let Some(word) = prefix.split_whitespace().next_back() else {
         return false;
+    };
+    if word.eq_ignore_ascii_case("error") {
+        error_code(value)
+    } else {
+        (word.eq_ignore_ascii_case("exit") || word.eq_ignore_ascii_case("status"))
+            && numeric_code(value)
     }
-    match words.next() {
-        Some("exit" | "status") => value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()),
-        Some("error") => {
-            value.len() <= 20
-                && value.contains('_')
-                && value
-                    .split('_')
-                    .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
-        }
-        _ => false,
-    }
+}
+
+fn masked(value: &str) -> bool {
+    value == "***" || value.starts_with("<REDACTED:")
 }
 
 fn scrub_oauth_code_assignments(input: &str) -> String {
-    // 诊断文本可在普通文字中嵌入 JSON 片段，不一定能作为完整 JSON 解析。
-    static JSON_CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)("(?:code|code_verifier)"\s*:\s*")(?:[^"\\]|\\.)*""#)
-            .expect("OAuth JSON field pattern")
+    // 支持普通及嵌套一层的 JSON；转义层中连续四个反斜杠或三个反斜杠加引号属于值。
+    // 没有右引号时一直匹配到输入末尾，包括孤立的转义符。
+    static JSON_CODE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?is)("code(?:_verifier)?"\s*:\s*")((?:[^"\\]|\\.)*)("|\\?\z)"#,
+            r#"|(\\"code(?:_verifier)?\\"\s*:\s*\\")((?:[^\\]|\\{4}|\\{3}"|\\{2}|\\[^"\\])*)(\\"|\\?\z)"#,
+        )).expect("OAuth JSON field pattern")
     });
-    static OAUTH_CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    static ASSIGNMENT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)(?:^|[&?;,(\[{'"\s]|%3f|%26|%3b)(code(?:_verifier)?)(=|%3d)"#)
+            .expect("OAuth assignment pattern")
+    });
+    static SEPARATOR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)[\s&;,'")\]}#]|%26|%3b"#).expect("OAuth value separator")
+    });
+    static OAUTH_CONTEXT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(?:oauth2?|authorization_code|grant_type|redirect_uri|code_verifier)\b",
         )
         .expect("OAuth context pattern")
     });
     let oauth = OAUTH_CONTEXT.is_match(input);
-    let json = JSON_CODE.replace_all(input, r#"${1}***""#);
+    let json = JSON_CODE.replace_all(input, |caps: &regex::Captures<'_>| {
+        let (field, [prefix, value, suffix]) = caps.extract::<3>();
+        let closed = suffix.ends_with('"');
+        let diagnostic = !oauth && (numeric_code(value) || error_code(value));
+        if closed && (masked(value) || diagnostic) {
+            field.to_owned()
+        } else {
+            format!("{prefix}***{}", if closed { suffix } else { "" })
+        }
+    });
     let input = json.as_ref();
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut copied_through = 0usize;
     let mut i = 0usize;
-    while i < bytes.len() {
-        let rest = &bytes[i..];
-        let matched_len = if is_oauth_assignment_boundary(bytes, i) {
-            if rest
-                .get(..14)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"code_verifier="))
-            {
-                Some(14)
-            } else if rest
-                .get(..5)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"code="))
-            {
-                Some(5)
-            } else {
-                None
-            }
+    while let Some(caps) = ASSIGNMENT.captures_at(input, i) {
+        let field = caps.get(0).unwrap();
+        let start = field.end();
+        let quoted = matches!(bytes.get(start), Some(b'"' | b'\''));
+        let (value_start, value_end) = if quoted {
+            let end = crate::interaction_observation::quoted_value_end(bytes, start, bytes[start]);
+            (start + 1, end.map_or(input.len(), |index| index - 1))
         } else {
-            None
+            (
+                start,
+                SEPARATOR
+                    .find_at(input, start)
+                    .map_or(input.len(), |m| m.start()),
+            )
         };
-        if let Some(key_len) = matched_len {
-            let value_start = i + key_len;
-            let value_end = input[value_start..]
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '&' | ';' | ',' | '"' | '\'' | ')' | ']' | '}' | '#')
-                })
-                .map_or(input.len(), |offset| value_start + offset);
-            let value = &input[value_start..value_end];
-            let diagnostic = key_len == 5
-                && !oauth
-                && !input[value_end..].starts_with(['&', ';', '#'])
-                && diagnostic_code(&input[..i], value);
-            if !value.is_empty()
-                && value != "***"
-                && !value.starts_with("<REDACTED:")
-                && !diagnostic
-            {
-                output.push_str(&input[copied_through..value_start]);
-                output.push_str("***");
-                copied_through = value_end;
-            }
-            i = value_end;
-        } else {
-            i += 1;
+        let value = &input[value_start..value_end];
+        let tail = &input[value_end..];
+        let diagnostic = !oauth
+            && !quoted
+            && caps[1].eq_ignore_ascii_case("code")
+            && &caps[2] == "="
+            && field.as_str().starts_with(char::is_whitespace)
+            && !tail.starts_with(['&', ';', '#', '%'])
+            && diagnostic_code(&input[..field.start()], value);
+        let already_masked = (!quoted || !tail.is_empty()) && masked(value);
+        if !value.is_empty() && !already_masked && !diagnostic {
+            output.push_str(&input[copied_through..value_start]);
+            output.push_str("***");
+            copied_through = value_end;
         }
+        i = value_end;
     }
     output.push_str(&input[copied_through..]);
     output
@@ -570,6 +565,67 @@ mod tests {
         assert!(!String::from_utf8_lossy(&pairs[1].1).contains("key-123"));
         assert!(!String::from_utf8_lossy(&pairs[2].1).contains("goog-456"));
         assert_eq!(pairs[3].1, b"application/json");
+    }
+
+    #[test]
+    fn encoded_quoted_and_truncated_oauth_fields_are_scrubbed() {
+        for input in [
+            "redirect failed: %3Fcode=4/fixturePRIVATE",
+            "query=%26code=4/fixturePRIVATE&state=ok",
+            "https://auth.example.test/callback%3Fcode=4/fixturePRIVATE",
+            "/login?next=%2Fcallback%3Fcode%3D4%2FfixturePRIVATE",
+            "payload %26code_verifier=fixturePRIVATE",
+            r#"oauth callback code="4/fixturePRIVATE""#,
+            "received code='4/fixturePRIVATE'",
+            r#"pkce code_verifier="fixturePRIVATE""#,
+            r#"upstream body="{\"code\":\"4/fixturePRIVATE\",\"grant_type\":\"authorization_code\"}""#,
+            r#"{"grant_type":"authorization_code","code":"4/fixturePRIVATE"#,
+            r#"{\"code\":\"a\\\"PRIVATE\"}"#,
+            r#"{\"code_verifier\":\"fixturePRIVATE"#,
+            r#"code_verifier='unclosed\' PRIVATE"#,
+            r#"code="unclosed\" PRIVATE"#,
+            "%3bCoDe_VeRiFiEr%3dPRIVATE",
+        ] {
+            let output = scrub_diagnostic_text(input);
+            assert!(!output.contains("PRIVATE"), "{output}");
+        }
+        for (input, expected) in [
+            (
+                "%3fcode%3dabc%26state=ok%3Bcode=abc%3bnext",
+                "%3fcode%3d***%26state=ok%3Bcode=***%3bnext",
+            ),
+            (
+                r#"code="a\"b c" code_verifier='x\'y'"#,
+                r#"code="***" code_verifier='***'"#,
+            ),
+            (r#"code='truncated tail"#, "code='***"),
+            (r#"{"code":"rate_limit_exceeded"#, r#"{"code":"***"#),
+            (r#"{\"code\":\"429"#, r#"{\"code\":\"***"#),
+            (r#"oauth {"code":"429"}"#, r#"oauth {"code":"***"}"#),
+            (
+                r#"{"code_verifier":"rate_limit_exceeded"}"#,
+                r#"{"code_verifier":"***"}"#,
+            ),
+            (r#"{"code":"AbCd1234_mixed"}"#, r#"{"code":"***"}"#),
+        ] {
+            assert_eq!(scrub_diagnostic_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn preserves_closed_diagnostic_codes_and_redaction_markers() {
+        for input in [
+            r#"{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#,
+            r#"{"code":"context_length_exceeded"}"#,
+            r#"{"code":"invalid_api_key"}"#,
+            r#"{"code":"429"}"#,
+            r#"{\"code\":\"invalid_request_error\"}"#,
+            r#"{"code":"<REDACTED:code:len=13:fp=abcd1234>"}"#,
+            r#"{"code_verifier":"<REDACTED:code_verifier:len=13:fp=abcd1234>"}"#,
+            "Status\tcode=429 Error\ncode=context_length_exceeded ERROR code=invalid_request_error",
+        ] {
+            assert_eq!(scrub_diagnostic_text(input), input);
+        }
     }
 
     #[test]

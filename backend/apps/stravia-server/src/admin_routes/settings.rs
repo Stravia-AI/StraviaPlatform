@@ -288,8 +288,7 @@ async fn save(gw: &Gateway, key: &str, body: SettingChange) -> anyhow::Result<Se
                 let old = previous
                     .find(entry["id"].as_str().unwrap())
                     .ok_or_else(|| anyhow::anyhow!("proxy missing"))?;
-                let public = web_output::public_url(&old.url)
-                    .ok_or_else(|| anyhow::anyhow!("invalid proxy"))?;
+                let public = web_output::public_url(&old.url).context(PublishError::Read)?;
                 anyhow::ensure!(
                     Some(public.as_str()) == entry["url"].as_str(),
                     "proxy changed"

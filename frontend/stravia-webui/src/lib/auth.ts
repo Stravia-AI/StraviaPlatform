@@ -426,14 +426,11 @@ export async function authenticatedFetch(
   const retryOnUnauthorized = unauthorized === true
   const contents = path.startsWith('/observations/contents?')
   if (contents && refreshFlight) await refreshFlight
+  // 同一会话并发续期只会淘汰旧凭据，不能丢弃不重放请求的响应和提交状态。
+  const renewalEpoch = unauthorized === 'renew-only' ? authEpoch.signal : undefined
   const attempt = async () => {
-    // 续期会中止旧代次的信号。写请求仍需读取原始 401 正文中的提交状态。
-    if (init.method && init.method !== 'GET' && init.method !== 'HEAD' && unauthorized !== false) {
-      const epoch = authEpoch.signal
-      const response = await rawFetch(path, init)
-      if (!retryOnUnauthorized) epoch.throwIfAborted()
-      return response
-    }
+    if (renewalEpoch || (init.method && init.method !== 'GET' && init.method !== 'HEAD' && retryOnUnauthorized))
+      return rawFetch(path, init)
     const epoch = authEpoch.signal
     const signal = init.signal ? AbortSignal.any([epoch, init.signal]) : epoch
     const response = await rawFetch(path, { ...init, signal })
@@ -450,7 +447,8 @@ export async function authenticatedFetch(
       path.split('?')[0],
     )
   if (dispatchSensitive && !(await expiredBeforeDispatch(response))) return response
-  checkSession(epoch, dispatchSensitive ? init.signal : undefined)
+  checkSession(epoch, dispatchSensitive || renewalEpoch ? init.signal : undefined)
+  if (renewalEpoch?.aborted) return response
   // 旧身份对应的正文已清除。重放不能再用旧验证器取得 304。
   if (contents) {
     const headers = new Headers(init.headers)
