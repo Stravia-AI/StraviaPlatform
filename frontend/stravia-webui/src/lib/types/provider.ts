@@ -209,7 +209,10 @@ export interface ProviderModelSummary {
   revision: number
 }
 
-export interface ProviderModelList {
+export interface ProviderModelList extends Pick<
+  import('#lib/generated/admin/types.gen.js').ProviderInventory,
+  'fingerprint_statuses' | 'model_routing_holds'
+> {
   models: ProviderModelSummary[]
   /** Upstream model ID -> pause expiry in Unix milliseconds. Omitted when no evidence is supplied. */
   allowance_suspensions?: Record<string, number>

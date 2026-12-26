@@ -11,13 +11,20 @@ import { renderSnippet, type ColumnFiltersState, type SortingState } from '@tans
 import MoreHorizontalIcon from '@lucide/svelte/icons/more-horizontal'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
+import PlayIcon from '@lucide/svelte/icons/play'
 import SlidersHorizontalIcon from '@lucide/svelte/icons/sliders-horizontal'
 import { onDestroy, tick, untrack } from 'svelte'
 import { SvelteMap } from 'svelte/reactivity'
 import SearchIcon from '@lucide/svelte/icons/search'
 import { SvelteURLSearchParams } from 'svelte/reactivity'
 import { toast } from 'svelte-sonner'
-import { admin, commitRoute } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, commitRoute } from '#lib/admin-client.js'
+import type {
+  ProviderModelCatalogAvailabilityExtraSlotProps,
+  ProviderModelCatalogFiltersSlotProps,
+} from '#lib/extensions/registry.js'
+import AvailabilityExtra from './provider-model-fingerprint/availability.svelte'
+import { stateOf } from './provider-model-fingerprint/state.js'
 import { createInventory } from './provider-model-catalog/inventory.svelte.js'
 
 import { getModelChanges, summaryDescription, sourceLabel, modelChangeReason } from '#lib/model-changes.js'
@@ -349,6 +356,42 @@ const modelLocked = $derived.by(() => {
 const detailBusy = $derived(modelEditing.busy || rpmSaving)
 const displayedSyncSummary = $derived(syncStateQuery.data?.last_check)
 const models = $derived(modelsQuery.data?.models ?? [])
+const capabilitiesQuery = createQuery(capabilitiesQueryOptions)
+const capabilities = $derived(capabilitiesQuery.data?.capabilities ?? [])
+let fingerprint = $state('all')
+let extraValues = $state.raw<Record<string, string>>({})
+let predicates = $state.raw<Record<string, (row: ProviderModelCatalogAvailabilityExtraSlotProps) => boolean>>({})
+const onExtraChange: ProviderModelCatalogFiltersSlotProps['onChange'] = (key, value, matches) => {
+  const values = { ...extraValues }
+  const filters = { ...predicates }
+  if (value) values[key] = value
+  else delete values[key]
+  if (value && matches) filters[key] = matches
+  else delete filters[key]
+  extraValues = values
+  predicates = filters
+}
+function availabilityProps(model: ProviderModelSummary): ProviderModelCatalogAvailabilityExtraSlotProps {
+  return {
+    providerId,
+    model,
+    capabilities,
+    allowanceUntil: inventory.allowanceUntil(model.id),
+    routingHold: modelsQuery.data?.model_routing_holds?.[model.id],
+    fingerprintStatus: modelsQuery.data?.fingerprint_statuses?.[model.id],
+  }
+}
+const catalogRows = $derived.by(() => {
+  const filters = Object.values(predicates)
+  if (fingerprint === 'all' && filters.length === 0) return models
+  return models.filter((model) => {
+    const row = availabilityProps(model)
+    return (
+      (fingerprint === 'all' || stateOf(row.fingerprintStatus) === fingerprint) &&
+      filters.every((matches) => matches(row))
+    )
+  })
+})
 const resolveModel = $derived(modelResolver(models))
 const requestedModelId = $derived(page.url.searchParams.get('model') ?? '')
 const availabilityFilter = $derived(catalogFilterValue<AvailabilityFilter>('availability', 'all'))
@@ -361,7 +404,7 @@ const specificationFilter = $derived(
 
 const filteredModels = $derived.by(() => {
   const query = search.trim().toLocaleLowerCase(localeState.current)
-  return models.filter((model) => {
+  return catalogRows.filter((model) => {
     const references = modelReferences(model.id)
 
     return (
@@ -375,7 +418,9 @@ const filteredModels = $derived.by(() => {
 })
 
 const activeFilterCount = $derived(
-  Number(availabilityFilter !== 'all') +
+  Number(fingerprint !== 'all') +
+    Object.keys(extraValues).length +
+    Number(availabilityFilter !== 'all') +
     Number(sourceFilter !== 'all') +
     Number(referenceFilter !== 'all') +
     specificationFilterCount(specificationFilter),
@@ -449,7 +494,7 @@ const providerModelColumns = $derived(
         cellClass: 'whitespace-normal',
         filter: { variant: 'select', ...filterOptions.availability },
       },
-      size: 160,
+      size: 210,
     }),
     providerModelColumnHelper.display({
       id: 'rpm',
@@ -566,6 +611,9 @@ function setCatalogFilter(columnId: string, value: string, emptyValue = allCatal
 }
 
 function clearFilters(): void {
+  fingerprint = 'all'
+  extraValues = {}
+  predicates = {}
   search = ''
   columnFilters = []
 }
@@ -772,14 +820,14 @@ function clearManualTemplate(): void {
   {@const modalities = model.specification.modalities}
 
   <ModelCellEditor paused={modelLocked} {providerId} {model} field="modalities" {compact}>
-    <span class={['flex gap-0.5 text-xs', compact ? 'flex-wrap gap-x-3' : 'flex-col']}>
+    <span class={['flex gap-0.5 text-xs whitespace-nowrap', compact ? 'flex-wrap gap-x-3' : 'min-w-12 flex-col']}>
       <span role="group" aria-label={m.model_specification_input()} class="flex items-center gap-1.5">
         <span class="text-muted-foreground">{m.model_specification_input()}</span>
-        <ModalityIcons values={modalities?.input} tooltip={false} />
+        <ModalityIcons class="flex-nowrap" values={modalities?.input} tooltip={false} />
       </span>
       <span role="group" aria-label={m.model_specification_output()} class="flex items-center gap-1.5">
         <span class="text-muted-foreground">{m.model_specification_output()}</span>
-        <ModalityIcons values={modalities?.output} tooltip={false} />
+        <ModalityIcons class="flex-nowrap" values={modalities?.output} tooltip={false} />
       </span>
     </span>
   </ModelCellEditor>
@@ -793,7 +841,7 @@ function clearManualTemplate(): void {
   {@const efforts = model.specification.reasoning_efforts}
 
   <ModelCellEditor paused={modelLocked} {providerId} {model} field="efforts" {compact}>
-    <span class="break-words font-technical text-xs">
+    <span class="line-clamp-2 break-words font-technical text-xs" title={efforts?.join(', ')}>
       {efforts?.length ? efforts.join(', ') : m.model_specification_not_registered()}
     </span>
   </ModelCellEditor>
@@ -806,36 +854,33 @@ function clearManualTemplate(): void {
 {#snippet modelAvailability(model: ProviderModelSummary, compact = false)}
   {@const reason = availabilityReason(model)}
   {@const until = inventory.allowanceUntil(model.id)}
-  <div class="flex flex-col items-start gap-1.5">
-    <ModelCellEditor paused={modelLocked} {providerId} {model} field="availability" {compact}>
-      {#if until !== undefined && model.available}
-        <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
-      {:else}
-        <Badge variant={model.available ? 'secondary' : 'outline'}>
-          {model.available ? m.model_specification_available() : m.common_unavailable()}
-        </Badge>
-      {/if}
-    </ModelCellEditor>
-    {#if reason}<p class="text-xs text-muted-foreground">{reason}</p>{/if}
-    {#if until !== undefined}
-      <div class="flex flex-col items-start gap-1.5">
-        {#if !model.available}<StatusIndicator compact tone="warning" label={m.model_allowance_all()} />{/if}
-        <time
-          class="font-technical text-xs leading-snug text-muted-foreground tabular-nums"
-          datetime={new Date(until).toISOString()}>
-          {m.model_allowance_until({ time: formatLogTime(new Date(until).toISOString(), localeState.current) })}
-        </time>
+  <div class={['flex w-46 max-w-full flex-col justify-center', !compact && 'h-12']}>
+    <div class="flex items-center gap-1 whitespace-nowrap [&_[data-slot=status-indicator]]:whitespace-nowrap">
+      <ModelCellEditor paused={modelLocked} {providerId} {model} field="availability" {compact}>
+        {#if until !== undefined && model.available}
+          <StatusIndicator compact tone="warning" label={m.model_allowance_all()} />
+        {:else}
+          <Badge variant={model.available ? 'secondary' : 'outline'}>
+            {model.available ? m.model_specification_available() : m.common_unavailable()}
+          </Badge>
+        {/if}
+      </ModelCellEditor>
+      {#if until !== undefined}
         <Button
-          variant="outline"
+          variant="ghost"
+          class="size-5 shrink-0 text-primary"
+          aria-label={m.model_allowance_resume()}
+          title={m.model_allowance_resume()}
           size="xs"
           disabled={modelLocked || inventory.resumingModelId !== null}
           aria-busy={inventory.resumingModelId === model.id}
           onclick={() => void inventory.resumeModel(model.id)}>
-          {#if inventory.resumingModelId === model.id}<Spinner data-icon="inline-start" aria-hidden="true" />{/if}
-          {m.model_allowance_resume()}
+          {#if inventory.resumingModelId === model.id}<Spinner aria-hidden="true" />{:else}<PlayIcon
+              aria-hidden="true" />{/if}
         </Button>
-      </div>
-    {/if}
+      {/if}
+    </div>
+    <AvailabilityExtra row={availabilityProps(model)} {reason} />
   </div>
 {/snippet}
 
@@ -1015,6 +1060,8 @@ function clearManualTemplate(): void {
         </DropdownMenu.Root>
       </div>
       <ProviderModelEditor
+        {providerId}
+        {capabilities}
         bind:this={editor}
         detail={modelEditing.detail}
         draft={modelEditing.draft}
@@ -1071,6 +1118,12 @@ function clearManualTemplate(): void {
           </div>
         {/if}
         <div class="ms-auto flex flex-wrap gap-2">
+          <div class="route-desktop-table">
+            <Button variant="outline" onclick={() => (filtersOpen = true)}>
+              <SlidersHorizontalIcon data-icon="inline-start" />{m.provider_model_catalog_filter_models()}
+              {#if activeFilterCount > 0}<span class="font-technical">· {activeFilterCount}</span>{/if}
+            </Button>
+          </div>
           <Button
             variant="outline"
             disabled={!routeReferencesReady ||
@@ -1144,7 +1197,7 @@ function clearManualTemplate(): void {
 
     <div class="route-desktop-table">
       <DataTable
-        data={models}
+        data={catalogRows}
         columns={providerModelColumns}
         labels={tableLabels}
         getRowId={getProviderModelRowId}
@@ -1292,6 +1345,8 @@ function clearManualTemplate(): void {
 {/if}
 
 <CatalogFilterSheet
+  bind:fingerprint
+  extra={{ providerId, capabilities, value: extraValues, onChange: onExtraChange }}
   bind:open={filtersOpen}
   availability={availabilityFilter}
   source={sourceFilter}

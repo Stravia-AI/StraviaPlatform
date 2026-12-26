@@ -1,3 +1,5 @@
+import type { FingerprintStatusProjection, ModelRoutingHoldInfo } from '#lib/generated/admin/types.gen.js'
+import type { ProviderModelSummary } from '#lib/types/provider.js'
 import type { Component } from 'svelte'
 import type { CapabilitiesResponse } from '#lib/types/capabilities.js'
 import type { Project } from '#lib/types/project.js'
@@ -13,7 +15,50 @@ export const FEATURE_DEFAULTS_SECTIONS_SLOT = 'feature-defaults:sections' as con
 export const REQUEST_HISTORY_ACTIONS_SLOT = 'request-history:actions' as const
 export const REQUEST_HISTORY_DETAIL_ACTIONS_SLOT = 'request-history:detail-actions' as const
 
+export const PROVIDER_MODEL_CATALOG_AVAILABILITY_EXTRA_SLOT = 'provider-model-catalog:availability-extra'
+export const PROVIDER_MODEL_CATALOG_FILTERS_SLOT = 'provider-model-catalog:filters'
+export const PROVIDER_MODEL_EDITOR_VERIFICATION_EXTRA_SLOT = 'provider-model-editor:verification-extra'
+export const PROVIDER_MODEL_EDITOR_VERIFICATION_RESULT_EXTRA_SLOT = 'provider-model-editor:verification-result-extra'
+
+export interface ProviderModelCatalogAvailabilityExtraSlotProps {
+  readonly providerId: string
+  readonly model: Readonly<ProviderModelSummary>
+  readonly allowanceUntil?: number
+  readonly routingHold?: ModelRoutingHoldInfo
+  readonly fingerprintStatus?: FingerprintStatusProjection
+  readonly capabilities: readonly string[]
+}
+
+export interface ProviderModelCatalogFiltersSlotProps {
+  readonly providerId: string
+  readonly capabilities: readonly string[]
+  readonly value: Readonly<Record<string, string>>
+  /** Pass an empty value to remove a filter. The predicate also applies on desktop. */
+  readonly onChange: (
+    key: string,
+    value: string,
+    matches?: (row: ProviderModelCatalogAvailabilityExtraSlotProps) => boolean,
+  ) => void
+}
+
+export interface ProviderModelEditorVerificationResultExtraSlotProps {
+  readonly providerId: string
+  readonly modelId: string
+  readonly disabled: boolean
+  readonly capabilities: readonly string[]
+  readonly fingerprintStatus: FingerprintStatusProjection
+  readonly onChanged: () => Promise<void>
+}
+
+export interface ProviderModelEditorVerificationExtraSlotProps extends ProviderModelEditorVerificationResultExtraSlotProps {
+  readonly bankAvailable: boolean
+}
+
 export interface ExtensionSlotPropsMap {
+  [PROVIDER_MODEL_CATALOG_AVAILABILITY_EXTRA_SLOT]: ProviderModelCatalogAvailabilityExtraSlotProps
+  [PROVIDER_MODEL_CATALOG_FILTERS_SLOT]: ProviderModelCatalogFiltersSlotProps
+  [PROVIDER_MODEL_EDITOR_VERIFICATION_EXTRA_SLOT]: ProviderModelEditorVerificationExtraSlotProps
+  [PROVIDER_MODEL_EDITOR_VERIFICATION_RESULT_EXTRA_SLOT]: ProviderModelEditorVerificationResultExtraSlotProps
   [WEB_SEARCH_FETCH_EXTENSIONS_SLOT]: WebSearchFetchExtensionSlotProps
   [WORKER_DETAIL_TABS_SLOT]: WorkerDetailTabSlotProps
   [PROJECT_DETAIL_TABS_SLOT]: ProjectDetailTabSlotProps

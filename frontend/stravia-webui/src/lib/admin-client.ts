@@ -869,9 +869,10 @@ export const admin = {
     appendCostPlan: async (provider_id: string, body: NewProviderCostPlan) =>
       (await providerCostAppend({ ...adminSdk, path: { provider_id }, body })).data.data as ProviderCostPlan,
     models: async (provider_id: string, signal?: AbortSignal): Promise<ProviderModelList> => {
-      const { items, allowance_suspensions } = (await providerModelList({ ...adminSdk, path: { provider_id }, signal }))
-        .data.data
-      return { models: items, allowance_suspensions } as ProviderModelList
+      const { items, allowance_suspensions, fingerprint_statuses, model_routing_holds } = (
+        await providerModelList({ ...adminSdk, path: { provider_id }, signal })
+      ).data.data
+      return { models: items, allowance_suspensions, fingerprint_statuses, model_routing_holds } as ProviderModelList
     },
     syncModels: async (provider_id: string) =>
       (await providerModelSync({ ...adminSdk, path: { provider_id } })).data.data as ProviderModelSyncSummary,

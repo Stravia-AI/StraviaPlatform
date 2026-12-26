@@ -66,7 +66,7 @@ type Fixture = {
   inventoryReads: number
 }
 
-async function setup(page: Page): Promise<Fixture> {
+async function setup(page: Page, inventoryExtras: Record<string, unknown> = {}): Promise<Fixture> {
   await prepareApp(page)
   await page.setViewportSize({ width: 1920, height: 1080 })
   const provider = {
@@ -108,6 +108,7 @@ async function setup(page: Page): Promise<Fixture> {
           : {
               json: {
                 data: {
+                  ...inventoryExtras,
                   ...routePage(
                     Object.values(fixture.details).map((detail) => ({
                       ...detail,
@@ -158,6 +159,128 @@ async function setup(page: Page): Promise<Fixture> {
 async function openModel(page: Page, name: string) {
   await page.getByRole('row').filter({ hasText: name }).getByRole('cell').filter({ hasText: name }).click()
 }
+
+test('fingerprint filters share the inventory projection and keep compact rows', async ({ page }) => {
+  await setup(page, {
+    fingerprint_statuses: {
+      'model-a': {
+        state: 'mismatch',
+        automatic_match_kind: 'exact',
+        target_match_kind: 'exact',
+        last_samples: [],
+        last_scores: [],
+      },
+    },
+    model_routing_holds: { 'model-b': { kind: 'temporary', reason: 'Test hold', retry_at_unix_ms: 1800000000000 } },
+  })
+  const alpha = page.getByRole('row').filter({ hasText: 'Alpha Model' })
+  const beta = page.getByRole('row').filter({ hasText: 'Beta Model' })
+  await expect(alpha).toContainText('Mismatch')
+  await expect(beta).toContainText('Paused · Test hold · Retry at')
+  await expect(alpha.getByRole('cell')).toHaveCount(9)
+  const rowHeight = await alpha.evaluate((row: HTMLElement) => row.offsetHeight)
+  expect(rowHeight).toBeLessThanOrEqual(65)
+  expect(await beta.evaluate((row: HTMLElement) => row.offsetHeight)).toBe(rowHeight)
+  await page.getByRole('button', { name: 'Filter models' }).click()
+  await page.locator('#fp-filter').click()
+  await page.getByRole('option', { name: 'Mismatch', exact: true }).click()
+  await page.getByRole('button', { name: 'Show models' }).click()
+  await expect(beta).toHaveCount(0)
+  await expect(alpha).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.locator('article').filter({ hasText: 'Alpha Model' })).toBeVisible()
+  await expect(page.locator('article').filter({ hasText: 'Beta Model' })).toHaveCount(0)
+})
+
+test('fingerprint target edits, conflicts and probe state follow the selected model', async ({ page }) => {
+  await setup(page)
+  let revision = 1
+  let top = 3
+  let probing = false
+  const active = { run_id: 'run', started_at_unix_ms: 1 }
+  await page.route('**/api/v1/fingerprints/bank', (route) =>
+    route.fulfill({ json: { data: { available: true, read_only: false, models: [] } } }),
+  )
+  await page.route('**/fingerprints/detail?*', (route) => {
+    const model_id = new URL(route.request().url()).searchParams.get('model_id')
+    const target = `ref-${model_id}`
+    return route.fulfill({
+      json: {
+        data: {
+          model_id,
+          revision,
+          target_mode: 'auto',
+          top_k: model_id === 'model-a' ? top : 1,
+          min_confidence: 0.5,
+          reasoning_effort: 'off',
+          status: {
+            state: probing ? 'checking' : 'untested',
+            active_probe: probing ? active : null,
+            automatic_target_id: target,
+            automatic_match_kind: 'exact',
+            resolved_target_id: target,
+            target_match_kind: 'exact',
+            last_scores: [],
+            last_samples: [],
+          },
+        },
+      },
+    })
+  })
+  await page.route('**/fingerprints/target', (route) => {
+    const body = route.request().postDataJSON()
+    expect(body.revision).toBe(revision)
+    revision++
+    if (revision === 2) return route.fulfill({ status: 409, json: { code: 'conflict' } })
+    top = body.top_k
+    return route.fulfill({
+      json: {
+        data: {
+          ...body,
+          revision,
+          status: {
+            state: 'untested',
+            automatic_target_id: 'ref-model-a',
+            automatic_match_kind: 'exact',
+            resolved_target_id: 'ref-model-a',
+            target_match_kind: 'exact',
+            last_scores: [],
+            last_samples: [],
+          },
+        },
+      },
+    })
+  })
+  await page.route('**/fingerprints/actions/probe', (route) => {
+    probing = true
+    return route.fulfill({ status: 202, json: { data: { active_probe: active } } })
+  })
+  await openModel(page, 'Alpha Model')
+  const save = page.getByRole('button', { name: 'Save', exact: true })
+  await expect(page.locator('#fp-target')).toHaveValue(/ref-model-a/)
+  await expect(save).toHaveCount(0)
+  await page.getByRole('button', { name: 'Advanced parameters' }).click()
+  const input = page.locator('#fp-top')
+  await input.fill('4')
+  await save.click()
+  await expect(page.getByText(/The settings changed elsewhere/)).toBeVisible()
+  await page.getByRole('alert').getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(input).toHaveValue('3')
+  await input.fill('5')
+  await save.click()
+  await expect(save).toHaveCount(0)
+  await expect(input).toHaveValue('5')
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await openModel(page, 'Beta Model')
+  await expect(page.locator('#fp-target')).toHaveValue(/ref-model-b/)
+  await page.getByRole('button', { name: 'Advanced parameters' }).click()
+  await expect(input).toHaveValue('1')
+  await page.getByRole('button', { name: 'Check now' }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'Checking' })).toHaveText('Checking…')
+  probing = false
+  await expect(page.getByRole('button', { name: 'Check now' })).toBeEnabled()
+  await expect(page.locator('[data-extension-slot^="provider-model-"]')).toHaveCount(0)
+})
 
 test('max output can be set from the inventory, cleared and restored independently', async ({ page }) => {
   const fixture = await setup(page)

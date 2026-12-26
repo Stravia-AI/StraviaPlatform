@@ -28,9 +28,12 @@ import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import * as Select from '#lib/components/ui/select/index.js'
 import { Textarea } from '#lib/components/ui/textarea/index.js'
+import FingerprintPanel from './provider-model-fingerprint/panel.svelte'
 import { inputValue } from '#lib/utils.js'
 
 interface Props {
+  providerId?: string
+  capabilities?: readonly string[]
   detail: ProviderModelDetail
   draft?: boolean
   disabled?: boolean
@@ -58,6 +61,8 @@ const stringFields: Array<{ key: StringField; label: () => string; multiline?: b
   { key: 'description', label: m.provider_model_field_description, multiline: true },
 ]
 let {
+  providerId,
+  capabilities = [],
   detail,
   draft = false,
   disabled = false,
@@ -391,6 +396,12 @@ export function submit(): void {
       </div>
     </FormSection>
   </div>
+
+  {#if providerId && !draft}
+    {#key JSON.stringify([providerId, detail.id])}
+      <FingerprintPanel {providerId} modelId={detail.id} {disabled} {capabilities} />
+    {/key}
+  {/if}
 
   {#if extensionEntries.length > 0}
     <Collapsible.Root class="border-t pt-2" bind:open={extensionsOpen}>

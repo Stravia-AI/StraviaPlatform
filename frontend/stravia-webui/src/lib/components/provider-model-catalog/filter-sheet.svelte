@@ -1,4 +1,7 @@
 <script lang="ts">
+import ExtensionSlot from '#lib/components/extension-slot.svelte'
+import type { ProviderModelCatalogFiltersSlotProps } from '#lib/extensions/registry.js'
+import { states } from '../provider-model-fingerprint/state.js'
 import * as m from '#lib/paraglide/messages.js'
 
 import ModelSpecificationFilter from '#lib/components/model-specification-filter.svelte'
@@ -10,6 +13,8 @@ import * as Sheet from '#lib/components/ui/sheet/index.js'
 import { allCatalogFilterValue, catalogFilterOptions } from './filter-options'
 
 interface Props {
+  fingerprint: string
+  extra: ProviderModelCatalogFiltersSlotProps
   open?: boolean
   availability: string
   source: string
@@ -21,6 +26,8 @@ interface Props {
 }
 
 let {
+  fingerprint = $bindable(),
+  extra,
   open = $bindable(false),
   availability,
   source,
@@ -114,6 +121,26 @@ const options = $derived(catalogFilterOptions())
           </Field.FieldLabel>
           {@render referenceSelect('provider-model-reference-mobile')}
         </Field.Field>
+        <Field.Field>
+          <Field.FieldLabel for="fp-filter">{m.fp_state()}</Field.FieldLabel>
+          <Select.Root
+            type="single"
+            value={fingerprint}
+            onValueChange={(value: string) => (fingerprint = value || allCatalogFilterValue)}>
+            <Select.Trigger id="fp-filter" class="w-full font-normal" aria-label={m.fp_state()}>
+              {states[fingerprint as keyof typeof states]?.() ?? options.availability.allLabel}
+            </Select.Trigger>
+            <Select.Content>
+              <Select.Item value={allCatalogFilterValue}>{options.availability.allLabel}</Select.Item>
+              {#each Object.entries(states) as [value, label] (value)}<Select.Item {value}>
+                  {label()}
+                </Select.Item>{/each}
+            </Select.Content>
+          </Select.Root>
+        </Field.Field>
+        <div class="contents empty:hidden">
+          <ExtensionSlot slot="provider-model-catalog:filters" capabilities={extra.capabilities} props={extra} />
+        </div>
         <Field.FieldSet>
           <Field.FieldLegend>{m.model_specification_title()}</Field.FieldLegend>
           <ModelSpecificationFilter value={specification} onChange={onSpecificationChange} />
