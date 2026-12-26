@@ -18,6 +18,8 @@ pub enum FlowError {
     InvalidLifetime,
     #[error("missing authentication flow credential or binding")]
     InvalidBinding,
+    #[error("authentication flow queue full")]
+    Capacity,
     #[error(transparent)]
     Database(#[from] DbError),
 }
@@ -102,6 +104,8 @@ impl Pg18DomainStore {
                     &binding.user_id,
                     &binding.grant_id,
                     &binding.operation_id,
+                    &binding.project_id,
+                    &binding.target_key,
                     &binding.canonical_body_hash,
                 ]
                 .iter()
@@ -121,12 +125,46 @@ impl Pg18DomainStore {
         if !(1..=max_ttl).contains(&ttl_seconds) {
             return Err(FlowError::InvalidLifetime);
         }
-        Ok(sqlx::query_as("WITH t AS (SELECT clock_timestamp() AS ts)
+        let key = digest(credential)?;
+        // 申请不是热路径。用可串行化事务保护容量谓词，冲突显式返回，不超发或驱逐批准中的申请。
+        let mut tx = self.pool.primary().begin().await.map_err(map_sqlx_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        if let Some(code) = &code {
+            sqlx::query("UPDATE ephemeral_auth_flows SET state='expired',updated_at=clock_timestamp()
+                WHERE user_code=$1 AND flow_kind='cli_device_flow' AND state='pending' AND expires_at<=clock_timestamp()")
+                .bind(code).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        }
+        let (total, user_active): (i64,i64) = sqlx::query_as(
+            "SELECT count(*),count(*) FILTER (WHERE state IN ('pending','approved') AND payload_json->>'user_id'=$2)
+             FROM ephemeral_auth_flows WHERE flow_kind=$1 AND expires_at>clock_timestamp()
+               AND (flow_kind='cli_step_up' OR state<>'consumed')",
+        ).bind(kind.name()).bind(payload["user_id"].as_str()).fetch_one(&mut *tx).await.map_err(map_sqlx_error)?;
+        if user_active >= 8 {
+            return Err(FlowError::Capacity);
+        }
+        if total >= 1024 {
+            if kind == FlowKind::Device {
+                return Err(FlowError::Capacity);
+            }
+            let removed = sqlx::query("DELETE FROM ephemeral_auth_flows WHERE id=(SELECT id FROM ephemeral_auth_flows
+                WHERE flow_kind='cli_step_up' AND state IN ('denied','consumed') AND expires_at>clock_timestamp()
+                ORDER BY updated_at,id LIMIT 1)")
+                .execute(&mut *tx).await.map_err(map_sqlx_error)?;
+            if removed.rows_affected() == 0 {
+                return Err(FlowError::Capacity);
+            }
+        }
+        let status = sqlx::query_as("WITH t AS (SELECT clock_timestamp() AS ts)
             INSERT INTO ephemeral_auth_flows(flow_kind,lookup_key_hash,user_code,state,payload_json,expires_at,created_at,updated_at)
             SELECT $1,$2,$3,'pending',$4,ts+make_interval(secs=>$5::int),ts,ts FROM t
             RETURNING id,state,expires_at")
-            .bind(kind.name()).bind(digest(credential)?).bind(code).bind(payload).bind(ttl_seconds)
-            .fetch_one(self.pool.primary()).await.map_err(map_sqlx_error)?)
+            .bind(kind.name()).bind(key).bind(code).bind(payload).bind(ttl_seconds)
+            .fetch_one(&mut *tx).await.map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(status)
     }
 
     pub async fn auth_flow_status(
@@ -145,17 +183,34 @@ impl Pg18DomainStore {
         .map_err(map_sqlx_error)?)
     }
 
-    pub async fn step_up_prompt(
+    pub async fn step_up_status(
         &self,
         id: Uuid,
         user_id: &str,
+        grant_id: &str,
+    ) -> Result<Option<FlowStatus>, FlowError> {
+        Ok(sqlx::query_as("SELECT id,state,expires_at FROM ephemeral_auth_flows WHERE flow_kind='cli_step_up'
+            AND id=$1 AND payload_json->>'user_id'=$2 AND payload_json->>'grant_id'=$3 AND expires_at>clock_timestamp()")
+            .bind(id).bind(user_id).bind(grant_id).fetch_optional(self.pool.primary()).await.map_err(map_sqlx_error)?)
+    }
+
+    pub async fn step_up_prompt(
+        &self,
+        id: Option<Uuid>,
+        user_id: &str,
     ) -> Result<Option<(FlowStatus, StepUpBinding)>, FlowError> {
-        type PromptRow = (String, DateTime<Utc>, sqlx::types::Json<StepUpBinding>);
+        type PromptRow = (
+            Uuid,
+            String,
+            DateTime<Utc>,
+            sqlx::types::Json<StepUpBinding>,
+        );
         let row: Option<PromptRow> = sqlx::query_as(
-            "SELECT state,expires_at,payload_json FROM ephemeral_auth_flows WHERE flow_kind='cli_step_up'
-             AND id=$1 AND payload_json->>'user_id'=$2 AND expires_at>clock_timestamp()")
+            "SELECT id,state,expires_at,payload_json FROM ephemeral_auth_flows WHERE flow_kind='cli_step_up'
+             AND (id=$1 OR ($1 IS NULL AND state='pending')) AND payload_json->>'user_id'=$2
+             AND expires_at>clock_timestamp() ORDER BY expires_at,id LIMIT 1")
             .bind(id).bind(user_id).fetch_optional(self.pool.primary()).await.map_err(map_sqlx_error)?;
-        Ok(row.map(|(state, expires_at, binding)| {
+        Ok(row.map(|(id, state, expires_at, binding)| {
             (
                 FlowStatus {
                     id,
@@ -277,12 +332,13 @@ impl Pg18DomainStore {
             }
             Some((id, "pending")) => {
                 let slowed: Option<bool> = sqlx::query_scalar("WITH t AS (SELECT clock_timestamp() AS ts),
-                    poll AS (SELECT ts,(payload_json->>'interval')::int +
-                        CASE WHEN (payload_json->>'next_poll')::timestamptz>ts THEN 5 ELSE 0 END AS seconds
+                    poll AS (SELECT ts,LEAST(600,(payload_json->>'interval')::int +
+                        CASE WHEN (payload_json->>'next_poll')::timestamptz>ts THEN 5 ELSE 0 END) AS seconds
                         FROM ephemeral_auth_flows,t WHERE id=$1)
                     UPDATE ephemeral_auth_flows SET updated_at=ts,
                         payload_json=jsonb_build_object('interval',seconds,'next_poll',ts+make_interval(secs=>seconds))
-                    FROM poll WHERE id=$1 AND state='pending' AND expires_at>ts RETURNING seconds>(OLD.payload_json->>'interval')::int")
+                    FROM poll WHERE id=$1 AND state='pending' AND expires_at>ts
+                    RETURNING coalesce((OLD.payload_json->>'next_poll')::timestamptz>ts,false)")
                     .bind(id).fetch_optional(&mut *tx).await.map_err(map_sqlx_error)?;
                 match slowed {
                     Some(true) => DevicePoll::SlowDown,
