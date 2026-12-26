@@ -1,5 +1,5 @@
 import adapter from '@sveltejs/adapter-static'
-import { dirname, isAbsolute, relative, sep } from 'node:path'
+import { dirname, isAbsolute, posix, relative, sep } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import tailwindcss from '@tailwindcss/vite'
@@ -9,27 +9,43 @@ import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite
 import manifest from './package.json' with { type: 'json' }
 
 const libRoot = fileURLToPath(new URL('./src/lib', import.meta.url))
-const hostAliases = Object.fromEntries(
-  Object.entries(manifest.imports)
-    .filter(([name]) => name.startsWith('#host/'))
-    .map(([name, path]) => [
-      name.replace(/\/\*$/, ''),
-      fileURLToPath(new URL(path.replace(/\/\*$/, ''), import.meta.url)),
-    ]),
-)
+const hostAliases = Object.entries(manifest.imports)
+  .filter(([name]) => name.startsWith('#host/'))
+  .map(([name, path]) => ({
+    find: name.endsWith('/*') ? name.slice(0, -2) : new RegExp(`^${name}$`),
+    replacement: fileURLToPath(new URL(path.replace(/\/\*$/, ''), import.meta.url)),
+  }))
 
-// In strict mode this hook owns #lib resolution: Vite aliases otherwise run before user plugins.
+function cleanPath(id: string): string {
+  const path = posix.normalize(id.split(/[?#]/, 1)[0].replaceAll('\\', '/'))
+  return process.platform === 'win32' ? path.toLowerCase() : path
+}
+
+// Vite rewrites aliases before user plugins, so check the resolved file, not just the import spelling.
 export function hostBoundaryPlugin(): Plugin {
-  const sourceRoot = fileURLToPath(new URL('./src/', import.meta.url)).replaceAll('\\', '/')
+  const sourceRoot = cleanPath(fileURLToPath(new URL('./src/', import.meta.url)))
+  const generatedRoot = cleanPath(fileURLToPath(new URL('./.svelte-kit/', import.meta.url)))
+  const allowed = ['lib/host/', 'lib/components/ui/'].map((dir) => sourceRoot + dir)
+  const message = 'External extensions must import #host/* instead of private host sources'
   return {
     name: 'stravia-host-boundary',
     enforce: 'pre',
-    resolveId(source, importer, options) {
-      if (source !== '#lib' && !source.startsWith('#lib/')) return null
-      if (importer && !importer.replaceAll('\\', '/').startsWith(sourceRoot)) {
-        this.error('External extensions must import #host/* instead of #lib/*')
+    async resolveId(source, importer, options) {
+      const from = importer && !importer.startsWith('\0') ? cleanPath(importer) : undefined
+      const external = from && !from.startsWith(sourceRoot) && !from.startsWith(generatedRoot)
+      const resolve = (id: string) => this.resolve(id, importer, { ...options, skipSelf: true })
+      if (/^#lib(?:[/?#]|$)/.test(source)) {
+        if (external) this.error(message)
+        return resolve(libRoot + source.slice(4))
       }
-      return this.resolve(libRoot + source.slice(4), importer, { ...options, skipSelf: true })
+      if (!external) return null
+      if (source.startsWith('#host/') || source.startsWith('#app-css/')) this.error(message)
+      const result = await resolve(source)
+      if (result) {
+        const target = cleanPath(result.id)
+        if (target.startsWith(sourceRoot) && !allowed.some((dir) => target.startsWith(dir))) this.error(message)
+      }
+      return result
     },
   }
 }
@@ -150,12 +166,12 @@ export default defineConfig(({ mode }) => {
   return {
     envDir: repositoryRoot,
     resolve: {
-      alias: {
+      alias: [
         ...hostAliases,
-        ...(strictHost ? {} : { '#lib': libRoot }),
-        '#app-css': fileURLToPath(new URL('./src/app.css', import.meta.url)),
-        '#webui-extensions': extensionsEntry,
-      },
+        ...(strictHost ? [] : [{ find: '#lib', replacement: libRoot }]),
+        { find: /^#app-css$/, replacement: appCssFile },
+        { find: /^#webui-extensions$/, replacement: extensionsEntry },
+      ],
     },
     plugins: [
       ...(strictHost ? [hostBoundaryPlugin()] : []),

@@ -3,44 +3,98 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer as createNetServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createServer, type ViteDevServer } from 'vite'
+import { build, createServer, type ViteDevServer } from 'vite'
 import { parseBackendPort, resolveAvailableBackendPort } from '../scripts/dev-server-port.ts'
 import config, { stripLegacyFontFallbacks } from '../vite.config'
 
-test('strict host boundary rejects private aliases only for external importers', async () => {
-  const previous = process.env.STRAVIA_STRICT_HOST_BOUNDARY
-  process.env.STRAVIA_STRICT_HOST_BOUNDARY = '1'
-  try {
-    if (typeof config !== 'function') throw new Error('Expected a mode-aware Vite config')
-    const { resolve, plugins } = config({ command: 'serve', mode: 'development' })
-    const server = await createServer({
-      configFile: false,
-      resolve,
-      plugins: plugins?.filter((plugin) => plugin && 'name' in plugin && plugin.name === 'stravia-host-boundary'),
-      server: { middlewareMode: true, watch: null },
-      optimizeDeps: { noDiscovery: true },
-    })
+for (const strict of [false, true]) {
+  test(`host boundary: ${strict ? 'strict' : 'default'} resolution and builds`, async () => {
+    const previous = process.env.STRAVIA_STRICT_HOST_BOUNDARY
+    if (strict) process.env.STRAVIA_STRICT_HOST_BOUNDARY = '1'
+    else delete process.env.STRAVIA_STRICT_HOST_BOUNDARY
     try {
-      const resolver = server.environments.client.pluginContainer
-      const external = join(import.meta.dir, '../../custom/index.ts')
-      const blocked = await resolver.resolveId('#lib/auth.js', external).catch((error: unknown) => error)
-      expect(blocked).toBeInstanceOf(Error)
-      expect(String(blocked)).toContain('#host/')
-      expect((await resolver.resolveId('#lib/auth.js', join(import.meta.dir, '../src/app.ts')))?.id).toEndWith(
-        '/src/lib/auth.ts',
+      if (typeof config !== 'function') throw new Error('Expected a mode-aware Vite config')
+      const { resolve, plugins } = config({ command: 'serve', mode: 'development' })
+      const boundary = plugins?.filter(
+        (plugin) => plugin && 'name' in plugin && plugin.name === 'stravia-host-boundary',
       )
-      for (const name of ['slots', 'runtime', 'client', 'i18n', 'components']) {
-        expect((await resolver.resolveId(`#host/${name}`, external))?.id).toEndWith(`/host/${name}.ts`)
+      const external = join(import.meta.dir, '../../custom/index.ts')
+      const server = await createServer({
+        configFile: false,
+        resolve,
+        plugins: boundary,
+        server: { middlewareMode: true, watch: null },
+        optimizeDeps: { noDiscovery: true },
+      })
+      try {
+        const resolver = server.environments.client.pluginContainer
+        if (strict) {
+          for (const source of [
+            '#lib/auth.js',
+            '#lib?raw',
+            '#lib#fragment',
+            '#host/ui/../../auth.js',
+            '#host/slots/../../auth.js',
+            '#app-css/../lib/auth.js',
+            '../stravia-webui/src/lib/auth.js',
+            '/src/lib/auth.ts',
+            join(import.meta.dir, '../src/lib/auth.ts'),
+          ]) {
+            for (const suffix of ['', '?raw']) {
+              const blocked = await resolver.resolveId(source + suffix, external).catch((error: unknown) => error)
+              expect(blocked, source + suffix).toBeInstanceOf(Error)
+              expect(String(blocked)).toContain('#host/')
+            }
+          }
+        } else {
+          expect((await resolver.resolveId('#lib/auth.js', external))?.id).toEndWith('/src/lib/auth.ts')
+        }
+        for (const internal of [join(import.meta.dir, '../.svelte-kit/generated/app.js'), '\0generated']) {
+          expect((await resolver.resolveId('#lib/auth.js', internal))?.id).toEndWith('/src/lib/auth.ts')
+        }
+        expect((await resolver.resolveId('#lib/auth.js', join(import.meta.dir, '../src/app.ts')))?.id).toEndWith(
+          '/src/lib/auth.ts',
+        )
+        for (const name of ['slots', 'runtime', 'client', 'i18n', 'components']) {
+          expect((await resolver.resolveId(`#host/${name}`, external))?.id).toEndWith(`/host/${name}.ts`)
+        }
+        expect((await resolver.resolveId('#host/ui/button/index.js', external))?.id).toEndWith('/ui/button/index.ts')
+      } finally {
+        await server.close()
       }
-      expect((await resolver.resolveId('#host/ui/button/index.js', external))?.id).toEndWith('/ui/button/index.ts')
+      for (const entry of [
+        "import '#lib/auth.js'",
+        "void import('/src/lib/auth.ts?raw')",
+        "void import('#host/ui/../../auth.js')",
+      ]) {
+        const result = await build({
+          configFile: false,
+          logLevel: 'silent',
+          resolve,
+          plugins: [
+            boundary,
+            {
+              name: 'fixture',
+              resolveId(id) {
+                if (id === external) return id
+              },
+              load(id) {
+                if (id === external) return entry
+                if (id.endsWith('/src/lib/auth.ts')) return 'export const value = 1'
+              },
+            },
+          ],
+          build: { write: false, rolldownOptions: { input: external } },
+        }).catch((error: unknown) => error)
+        if (strict) expect(String(result)).toContain('#host/')
+        else expect(result).not.toBeInstanceOf(Error)
+      }
     } finally {
-      await server.close()
+      if (previous === undefined) delete process.env.STRAVIA_STRICT_HOST_BOUNDARY
+      else process.env.STRAVIA_STRICT_HOST_BOUNDARY = previous
     }
-  } finally {
-    if (previous === undefined) delete process.env.STRAVIA_STRICT_HOST_BOUNDARY
-    else process.env.STRAVIA_STRICT_HOST_BOUNDARY = previous
-  }
-})
+  })
+}
 
 const originalPort = process.env.STRAVIA_PORT
 

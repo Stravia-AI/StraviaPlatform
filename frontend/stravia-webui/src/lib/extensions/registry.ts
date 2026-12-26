@@ -9,6 +9,9 @@ export const WORKER_DETAIL_TABS_SLOT = 'worker-detail:tabs' as const
 export const PROJECT_DETAIL_TABS_SLOT = 'project-detail:tabs' as const
 export const PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT = 'project-web-search:fetch-extensions' as const
 export const API_KEY_TOOL_POLICIES_SLOT = 'api-key:tool-policies' as const
+export const FEATURE_DEFAULTS_SECTIONS_SLOT = 'feature-defaults:sections' as const
+export const REQUEST_HISTORY_ACTIONS_SLOT = 'request-history:actions' as const
+export const REQUEST_HISTORY_DETAIL_ACTIONS_SLOT = 'request-history:detail-actions' as const
 
 export interface ExtensionSlotPropsMap {
   [WEB_SEARCH_FETCH_EXTENSIONS_SLOT]: WebSearchFetchExtensionSlotProps
@@ -16,9 +19,9 @@ export interface ExtensionSlotPropsMap {
   [PROJECT_DETAIL_TABS_SLOT]: ProjectDetailTabSlotProps
   [PROJECT_WEB_SEARCH_FETCH_EXTENSIONS_SLOT]: ProjectWebSearchFetchSlotProps
   [API_KEY_TOOL_POLICIES_SLOT]: ApiKeyToolPoliciesSlotProps
-  'feature-defaults:sections': Record<string, never>
-  'request-history:actions': Record<string, never>
-  'request-history:detail-actions': { readonly requestId: string }
+  [FEATURE_DEFAULTS_SECTIONS_SLOT]: Record<string, never>
+  [REQUEST_HISTORY_ACTIONS_SLOT]: Record<string, never>
+  [REQUEST_HISTORY_DETAIL_ACTIONS_SLOT]: { readonly requestId: string }
 }
 
 export type ExtensionSlotName = keyof ExtensionSlotPropsMap
@@ -41,9 +44,9 @@ export interface ProjectDetailTabSlotProps {
 }
 
 export interface ApiKeyToolPoliciesSlotProps {
-  apiKeyId: string | null
-  transparentInjectionEnabled: boolean
-  capabilities: readonly string[]
+  readonly apiKeyId: string | null
+  readonly transparentInjectionEnabled: boolean
+  readonly capabilities: readonly string[]
 }
 
 export type ExtensionNavSection = 'setup' | 'advanced' | 'monitor' | 'system'

@@ -15,6 +15,7 @@ export function workersListQueryOptions() {
 }
 
 export function resolveExtensionHref(path: `/ext/${string}`, query?: Record<string, string>): string {
-  const search = new URLSearchParams(query).toString()
-  return adminPath(path.slice(1)) + (search ? `?${search}` : '')
+  const url = new URL(adminPath(path.slice(1)), 'https://host.invalid')
+  for (const [key, value] of Object.entries(query ?? {})) url.searchParams.set(key, value)
+  return url.pathname + url.search + url.hash
 }

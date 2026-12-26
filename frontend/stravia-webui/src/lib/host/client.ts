@@ -50,25 +50,48 @@ export class HostApiError extends Error {
     if (state === 'none' || state === 'partial' || state === 'committed' || state === 'unknown')
       this.commitState = state
     if (typeof details.retryable === 'boolean') this.retryable = details.retryable
-    if (typeof details.retry_after_ms === 'number') this.retryAfterMs = details.retry_after_ms
+    const retryAfter = details.retry_after_ms
+    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0) this.retryAfterMs = retryAfter
     if (typeof details.field === 'string') this.field = details.field
     if (record(details.params)) this.params = details.params
     this.blockers = parseResourceBlockers({ blockers: details.blockers ?? this.params?.blockers })
   }
 }
 
+function nonBlank(value: unknown): string | undefined {
+  return typeof value === 'string' ? value.trim() || undefined : undefined
+}
+
 export function normalizeApiError(payload: unknown, status = 0): HostApiError {
   if (payload instanceof HostApiError) return payload
   const outer = record(payload) ? payload : {}
   const details = record(outer.error) ? { ...outer, ...outer.error } : outer
-  const legacy = typeof outer.error === 'string' ? outer.error : undefined
-  const code = typeof details.code === 'string' ? details.code : legacy || 'request_failed'
-  const message = typeof details.message === 'string' ? details.message : legacy || code
+  const legacy = nonBlank(outer.error)
+  const code = nonBlank(details.code) ?? legacy ?? 'request_failed'
+  const message = nonBlank(details.message) ?? legacy ?? code
   return new HostApiError(status, code, message, details)
 }
 
+async function adminUrl(path: string): Promise<URL> {
+  // Reject parent segments even when a later segment would re-enter the API base.
+  const parent = /\/(?:\.|%2e){2}(?:\/|$)/i.test(path.split('?', 1)[0])
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\') || path.includes('#') || parent) {
+    throw new TypeError('Invalid admin API path')
+  }
+  const root = await apiBase()
+  const base = root.startsWith('/')
+    ? new URL(root, globalThis.window?.location.origin ?? 'http://localhost')
+    : new URL(root)
+  const url = new URL(base.href + path)
+  if (url.origin !== base.origin || (url.pathname !== base.pathname && !url.pathname.startsWith(`${base.pathname}/`))) {
+    throw new TypeError('Path outside admin API base')
+  }
+  return url
+}
+
 export async function buildAdminWsUrl(path: string): Promise<string> {
-  const url = new URL(`${await apiBase()}${path}`, window.location.origin)
+  const url = await adminUrl(path)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new TypeError('Invalid admin API protocol')
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
   return url.href
 }
@@ -89,15 +112,18 @@ export async function hostRequest<T>(options: HostRequestOptions): Promise<T | H
   else if (body !== undefined) headers.set('Content-Type', 'application/json')
 
   // Cover both authentication/dispatch and response consumption, even when a pending operation ignores abort.
-  const deadline = AbortSignal.timeout(timeoutMs)
-  const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
-  signal.throwIfAborted()
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError('timeoutMs must be positive and finite')
+  options.signal?.throwIfAborted()
+  const deadline = new AbortController()
+  const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal
+  const timer = setTimeout(() => deadline.abort(new DOMException('Request timed out', 'TimeoutError')), timeoutMs)
   let abort!: () => void
   const cancelled = new Promise<never>((_, reject) => {
     abort = () => reject(signal.reason instanceof Error ? signal.reason : new DOMException('Aborted', 'AbortError'))
     signal.addEventListener('abort', abort, { once: true })
   })
   try {
+    await Promise.race([adminUrl(path), cancelled])
     const request = authenticatedFetch(
       path,
       { method, headers, cache, signal, body: form ? body : JSON.stringify(body) },
@@ -113,10 +139,17 @@ export async function hostRequest<T>(options: HostRequestOptions): Promise<T | H
         if (response.ok) throw new HostApiError(response.status, 'invalid_json', 'Invalid API response')
       }
     }
-    if (!response.ok || (record(payload) && payload.error != null)) throw normalizeApiError(payload, response.status)
+    if (
+      !response.ok ||
+      (record(payload) &&
+        (record(payload.error) || nonBlank(payload.error) || ('data' in payload && payload.error != null)))
+    ) {
+      throw normalizeApiError(payload, response.status)
+    }
     const data = (record(payload) && 'data' in payload ? payload.data : payload) as T
     return options.rawEnvelope ? { status: response.status, headers: response.headers, data } : data
   } finally {
+    clearTimeout(timer)
     signal.removeEventListener('abort', abort)
   }
 }

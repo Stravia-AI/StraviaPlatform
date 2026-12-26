@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from 'bun:test'
-import { HostApiError, hostRequest, normalizeApiError } from '#host/client'
+import { afterEach, expect, spyOn, test } from 'bun:test'
+import { buildAdminWsUrl, HostApiError, hostRequest, normalizeApiError } from '#host/client'
 
 const original = globalThis.fetch
 afterEach(() => {
@@ -78,6 +78,134 @@ test('normalizes structured errors and transitional shapes', async () => {
   expect(nested).toBeInstanceOf(HostApiError)
   expect(nested.code).toBe('unknown_item')
   expect(nested.message).toBe('Missing')
+})
+
+async function failure(request: Promise<unknown>): Promise<unknown> {
+  return request.then(
+    () => {
+      throw new Error('Expected request failure')
+    },
+    (error: unknown) => error,
+  )
+}
+
+test('API paths stay inside the admin base for requests and streams', async () => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const location = { origin: 'https://example.org:8080' }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location } })
+  let calls = 0
+  respond(() => {
+    calls++
+    return Response.json({ data: true })
+  })
+  try {
+    for (const path of [
+      'events/ws',
+      '//example.org/ws',
+      '/../../v1/ws',
+      '/%2e%2e/v1/ws',
+      '/\\..\\..\\secret',
+      '/ws?a=1#frag',
+    ]) {
+      expect(await failure(hostRequest({ method: 'POST', path }))).toBeInstanceOf(TypeError)
+      expect(await failure(buildAdminWsUrl(path))).toBeInstanceOf(TypeError)
+    }
+    expect(calls).toBe(0)
+    expect(await hostRequest({ method: 'GET', path: '/api/v1' })).toBeTrue()
+    expect(await buildAdminWsUrl('/events/ws?topic=a%23b')).toBe('wss://example.org:8080/api/v1/events/ws?topic=a%23b')
+    location.origin = 'http://localhost'
+    expect(await buildAdminWsUrl('/')).toBe('ws://localhost/api/v1/')
+    location.origin = 'ftp://example.org'
+    expect(await failure(buildAdminWsUrl('/ws'))).toBeInstanceOf(TypeError)
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
+test('reads omit CSRF and accept empty responses', async () => {
+  respond((init) => {
+    expect(new Headers(init.headers).has('X-Stravia-CSRF')).toBeFalse()
+    return new Response(null, { status: 204 })
+  })
+  for (const method of ['GET', 'HEAD'] as const)
+    expect(await hostRequest({ method, path: '/items?page=2' })).toBeUndefined()
+})
+
+test('non-JSON responses distinguish malformed success from HTTP failure', async () => {
+  for (const [status, body] of [
+    [200, 'bad'],
+    [502, 'bad'],
+    [503, null],
+  ] as const) {
+    respond(() => new Response(body, { status }))
+    expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toMatchObject({
+      status,
+      code: status === 200 ? 'invalid_json' : 'request_failed',
+    })
+  }
+})
+
+test('successful domain records may contain empty error fields but envelopes cannot mix data and errors', async () => {
+  for (const error of ['', '  ', false]) {
+    const item = { id: 'job1', status: 'failed', error }
+    respond(() => Response.json(item))
+    expect(await hostRequest({ method: 'GET', path: '/items' })).toEqual(item)
+  }
+  for (const item of [{ error: 'failure' }, { error: { code: 'failure' } }, { data: {}, error: false }]) {
+    respond(() => Response.json(item))
+    expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toBeInstanceOf(HostApiError)
+  }
+})
+
+test('blank error fields fall back and retry hints and blockers are validated', () => {
+  const blocker = { kind: 'item', id: '1', label: 'Item', detail: null }
+  expect(
+    normalizeApiError({ code: ' ', message: '', error: ' fallback ', retry_after_ms: 0, blockers: [blocker, {}] }),
+  ).toMatchObject({ code: 'fallback', message: 'fallback', retryAfterMs: 0, blockers: [blocker] })
+  for (const retry_after_ms of [NaN, Infinity, -1]) {
+    const error = normalizeApiError({ code: ' ', message: ' ', error: ' ', retry_after_ms })
+    expect(error.retryAfterMs).toBeUndefined()
+    expect(error.code).toBe('request_failed')
+    expect(error.message).toBe(error.code)
+  }
+})
+
+test('invalid deadlines and pre-aborted signals never dispatch', async () => {
+  let calls = 0
+  respond(() => {
+    calls++
+    return Response.json({})
+  })
+  for (const timeoutMs of [0, -1, NaN, Infinity]) {
+    expect(await failure(hostRequest({ method: 'GET', path: '/items', timeoutMs }))).toBeInstanceOf(RangeError)
+  }
+  expect(await failure(hostRequest({ method: 'GET', path: '/items', signal: AbortSignal.abort() }))).toMatchObject({
+    name: 'AbortError',
+  })
+  expect(calls).toBe(0)
+})
+
+test('abort interrupts pending work and releases the deadline on cancellation and success', async () => {
+  const controller = new AbortController()
+  const cleared = spyOn(globalThis, 'clearTimeout')
+  try {
+    respond((init) => {
+      controller.abort()
+      expect(init.signal?.aborted).toBeTrue()
+      return new Promise<Response>(() => {})
+    })
+    expect(await failure(hostRequest({ method: 'GET', path: '/items', signal: controller.signal }))).toMatchObject({
+      name: 'AbortError',
+    })
+    expect(cleared).toHaveBeenCalled()
+    cleared.mockClear()
+    respond(() => Response.json({ data: 'ok' }))
+    expect(await hostRequest({ method: 'GET', path: '/items' })).toBe('ok')
+    expect(cleared).toHaveBeenCalled()
+  } finally {
+    cleared.mockRestore()
+  }
 })
 
 for (const phase of ['dispatch', 'body']) {
