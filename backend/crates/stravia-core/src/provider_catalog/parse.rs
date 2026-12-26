@@ -286,8 +286,11 @@ pub(super) fn ensure_catalog_provider(
     }
 }
 
-pub(super) fn validate_provider_id(provider_id: &str) -> anyhow::Result<()> {
+pub fn validate_provider_id(provider_id: &str) -> anyhow::Result<()> {
     if provider_id.is_empty()
+        || provider_id.starts_with('.')
+        || provider_id.ends_with('.')
+        || provider_id.contains("..")
         || provider_id.len() > 128
         || !provider_id
             .bytes()

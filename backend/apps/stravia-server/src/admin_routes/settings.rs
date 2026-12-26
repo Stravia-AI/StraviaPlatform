@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use stravia_admin::{GatewayAdminExt, settings::PublishError};
@@ -196,7 +197,20 @@ async fn snapshot(gw: &Gateway, key: &str) -> anyhow::Result<SettingSnapshot> {
     let admin = gw.admin();
     let revision = admin.setting_revision(key).await?;
     let raw = admin.get_setting(key).await?;
-    let value = match key {
+    let value = stored_value(gw, key, raw).context(PublishError::Read)?;
+    anyhow::ensure!(
+        admin.setting_revision(key).await? == revision,
+        PublishError::Conflict
+    );
+    Ok(SettingSnapshot {
+        revision,
+        setting: serde_json::from_value(json!({"key":key,"value":value}))
+            .context(PublishError::Read)?,
+    })
+}
+
+fn stored_value(gw: &Gateway, key: &str, raw: Option<String>) -> anyhow::Result<Value> {
+    Ok(match key {
         "outbound_proxy" => {
             let config: stravia_core::outbound_proxy::OutboundProxySettings =
                 serde_json::from_str(raw.as_deref().unwrap_or_default())?;
@@ -239,14 +253,6 @@ async fn snapshot(gw: &Gateway, key: &str) -> anyhow::Result<SettingSnapshot> {
         ),
         "reversible_redaction_enabled" => json!(raw.as_deref() == Some("true")),
         _ => json!(raw),
-    };
-    anyhow::ensure!(
-        admin.setting_revision(key).await? == revision,
-        PublishError::Conflict
-    );
-    Ok(SettingSnapshot {
-        revision,
-        setting: serde_json::from_value(json!({"key":key,"value":value}))?,
     })
 }
 #[utoipa::path(get,path="/settings/{key}",operation_id="settings_get",summary="settings get",tag="settings",params(("key"=String,Path)),

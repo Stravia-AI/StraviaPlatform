@@ -891,11 +891,7 @@ pub(super) async fn catalog_logo_handler(
     uri: axum::extract::OriginalUri,
 ) -> axum::response::Response {
     if !uri.path().ends_with(&format!("/{provider_id}/logo"))
-        || provider_id.is_empty()
-        || provider_id.len() > 128
-        || !provider_id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        || stravia_core::provider_catalog::validate_provider_id(&provider_id).is_err()
     {
         return StatusCode::BAD_REQUEST.into_response();
     }

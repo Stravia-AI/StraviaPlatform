@@ -937,6 +937,21 @@ async fn update_routes_expose_instance_state_and_exact_skip_version() -> anyhow:
 }
 
 #[tokio::test]
+async fn corrupt_setting_is_a_server_failure() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = memory_gateway(dir.path()).await?;
+    gw.storage()
+        .settings()
+        .set("log_retention_days", "broken")
+        .await?;
+    let response = create_unprotected_router(gw)
+        .oneshot(Request::get("/api/v1/settings/log_retention_days").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), 500);
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_typed_round_trip_and_reserved_keys() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     stravia_core::test_support::enable_shared_test_cache();

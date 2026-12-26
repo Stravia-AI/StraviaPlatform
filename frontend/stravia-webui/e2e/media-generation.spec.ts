@@ -26,7 +26,7 @@ test('available models are read-only and concurrent enabled changes preserve bot
       if (writes.length === 1) await firstWriteReady
       if (rejectNext) {
         rejectNext = false
-        await route.fulfill({ status: 503, json: { code: 'media_generation_config_unavailable' } })
+        await route.fulfill({ status: 500, json: { code: 'media_generation_unavailable' } })
         return
       }
       config = { image: next.image, speech: next.speech }
@@ -227,7 +227,7 @@ test('loading and failed candidates stay unavailable until a successful retry', 
     await candidatesReady
     await route.fulfill(
       fail
-        ? { status: 503, json: { code: 'media_generation_config_unavailable' } }
+        ? { status: 500, json: { code: 'media_generation_unavailable' } }
         : { json: { data: [{ id: 'recovered-route', name: 'Recovered image model' }] } },
     )
   })

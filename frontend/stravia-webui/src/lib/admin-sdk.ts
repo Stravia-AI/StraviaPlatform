@@ -9,7 +9,8 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
   const url = new URL(request.url)
   if (url.origin !== origin) throw new Error('Invalid admin operation URL')
   const { method, headers, signal } = request
-  if (method !== 'GET' && method !== 'HEAD') headers.set('X-Stravia-CSRF', '1')
+  const write = method !== 'GET' && method !== 'HEAD'
+  if (write) headers.set('X-Stravia-CSRF', '1')
   // 401 刷新后需原样重发 JSON，不能把只能消费一次的流传给 authenticatedFetch。
   const binary = ['application/wasm', 'application/zstd'].includes(headers.get('content-type') ?? '')
   const body = request.body ? (binary ? await request.arrayBuffer() : await request.text()) : undefined
@@ -23,14 +24,15 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
       /^\/observations\/(interactions|rejections|platform-errors)\/[^/]+\/debug-bundle-tickets$/.test(url.pathname)) ||
     (method === 'DELETE' && ['/observations/debug', '/observations/history'].includes(url.pathname)) ||
     (method === 'PUT' && url.pathname === '/performance/recording')
-  const instance =
+  const instanceWrite =
+    write &&
     /^\/(?:settings\/[^/]+|settings\/outbound-proxy\/(?:system|probe)|updates(?:\/(?:check|notes|channel|skipped-version))?|system\/extensions)$/.test(
       url.pathname,
     )
   const response = await authenticatedFetch(
     url.pathname + url.search,
     { method, headers, signal, body, cache: request.cache },
-    !reset && !approval && !diagnosticWrite && !instance,
+    approval ? false : reset || diagnosticWrite || instanceWrite ? 'renew-only' : true,
     onReplay,
   )
   if (url.pathname === '/observations/contents' && response.status === 304) return response

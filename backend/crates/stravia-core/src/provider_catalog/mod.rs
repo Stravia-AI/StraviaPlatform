@@ -26,8 +26,8 @@ mod source;
 mod tests;
 
 pub(crate) use parse::scoped_reasoning_efforts;
-pub use parse::source_reasoning_efforts;
 use parse::*;
+pub use parse::{source_reasoning_efforts, validate_provider_id};
 use persist::*;
 pub use pricing::{CanonicalModelIndex, OfficialPriceIdentity, has_model_prices};
 pub use source::icon_content_type;

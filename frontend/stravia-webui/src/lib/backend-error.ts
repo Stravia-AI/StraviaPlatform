@@ -554,8 +554,8 @@ function localizeKnownBackendError(error: unknown, locale: Locale = getLocale())
       return m.backend_error_auth_refresh_token_not_supported({}, options)
     case 'media_generation_config_invalid':
       return m.media_generation_config_invalid({}, options)
-    case 'media_generation_config_unavailable':
-      return m.media_generation_config_unavailable({}, options)
+    case 'media_generation_unavailable':
+      return m.media_generation_unavailable({}, options)
     case 'media_generation_no_eligible_routes':
       return m.media_generation_no_eligible_routes({}, options)
     case 'media_generation_route_disabled':

@@ -12,7 +12,7 @@ use stravia_core::storage::MemoryStorage;
 use tower::ServiceExt;
 use tracing_subscriber::layer::SubscriberExt;
 
-async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
+pub(super) async fn memory_gateway(data_dir: &Path) -> anyhow::Result<Gateway> {
     stravia_core::test_support::enable_shared_test_cache();
     Gateway::from_storage(
         GatewayConfig {

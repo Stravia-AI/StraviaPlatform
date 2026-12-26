@@ -419,15 +419,21 @@ export async function restoreAuthentication(state: AuthState): Promise<AuthState
 export async function authenticatedFetch(
   path: string,
   init: RequestInit = {},
-  retryOnUnauthorized = true,
+  unauthorized: boolean | 'renew-only' = true,
   onReplay?: () => void,
 ): Promise<Response> {
   const epoch = sessionEpoch
+  const retryOnUnauthorized = unauthorized === true
   const contents = path.startsWith('/observations/contents?')
   if (contents && refreshFlight) await refreshFlight
   const attempt = async () => {
-    if (init.method && init.method !== 'GET' && init.method !== 'HEAD' && retryOnUnauthorized)
-      return rawFetch(path, init)
+    // 续期会中止旧代次的信号。写请求仍需读取原始 401 正文中的提交状态。
+    if (init.method && init.method !== 'GET' && init.method !== 'HEAD' && unauthorized !== false) {
+      const epoch = authEpoch.signal
+      const response = await rawFetch(path, init)
+      if (!retryOnUnauthorized) epoch.throwIfAborted()
+      return response
+    }
     const epoch = authEpoch.signal
     const signal = init.signal ? AbortSignal.any([epoch, init.signal]) : epoch
     const response = await rawFetch(path, { ...init, signal })
@@ -437,7 +443,7 @@ export async function authenticatedFetch(
     return response
   }
   let response = await attempt()
-  if (response.status !== 401 || !retryOnUnauthorized) return response
+  if (response.status !== 401 || unauthorized === false) return response
   const dispatchSensitive =
     init.method === 'POST' &&
     ['/platform-llm/conversation-title', '/platform-llm/provider-config-group', '/connect-clients/prompts'].includes(
@@ -453,10 +459,12 @@ export async function authenticatedFetch(
   }
   const renewal = renewAuthentication()
   // 只把收到 401 的这次请求绑定到新认证代次，其他在途读取不能借用这次重放。
-  onReplay?.()
+  if (retryOnUnauthorized) onReplay?.()
   const renewed = await renewal
   // 续期由多个请求共享；已关闭的工作区不能在续期完成后重新发出请求。
   checkSession(epoch, init.signal)
+  // 禁止重放的写请求仍返回原始 401 和提交状态，由调用方提示用户核对后手动重试。
+  if (renewed && !retryOnUnauthorized) return response
   if (renewed) response = await attempt()
   if (response.status === 401 && (!dispatchSensitive || (await expiredBeforeDispatch(response)))) {
     checkSession(epoch, init.signal)

@@ -126,7 +126,9 @@ async fn status(gw: &Gateway, write: bool) -> axum::response::Response {
     .await;
     match snapshot {
         Ok(response) => response,
-        Err(_) if write => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(_) if write => {
+            settings::failure(stravia_admin::settings::PublishError::Committed.into())
+        }
         Err(e) => settings::failure(e),
     }
 }
@@ -180,6 +182,35 @@ fn notes_response(
         web_output::project_url(&mut entry.release_url);
     }
     media_response(notes)
+}
+
+#[tokio::test]
+async fn update_readback_failure_preserves_commit() -> anyhow::Result<()> {
+    use tower::ServiceExt;
+    let dir = tempfile::tempdir()?;
+    let gw = super::tests::memory_gateway(dir.path()).await?;
+    gw.storage()
+        .settings()
+        .set("product_update_channel", "broken")
+        .await?;
+    let app = axum::Router::new()
+        .route(
+            "/updates/channel",
+            axum::routing::put(move || async move { status(&gw, true).await }),
+        )
+        .layer(axum::middleware::from_fn(
+            crate::operations::normalize_failure,
+        ));
+    let response = app
+        .oneshot(axum::http::Request::put("/updates/channel").body(axum::body::Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), 500);
+    let body: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["commit_state"], "committed");
+    assert_eq!(body["code"], "OPERATION_COMMITTED");
+    assert_eq!(body["retryable"], false);
+    Ok(())
 }
 
 #[tokio::test]

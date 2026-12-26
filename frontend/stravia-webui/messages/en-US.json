@@ -1222,7 +1222,7 @@
   "media_generation_image_routes_not_loaded": "Available image models could not be loaded.",
   "media_generation_speech_routes_not_loaded": "Available speech models could not be loaded.",
   "media_generation_config_invalid": "The media generation configuration is invalid. Review its enabled states and save again.",
-  "media_generation_config_unavailable": "Media generation configuration is unavailable right now. Retry the request.",
+  "media_generation_unavailable": "Media generation configuration is unavailable right now. Retry the request.",
   "media_generation_no_eligible_routes": "No eligible media generation models. Add an enabled model with a matching purpose and compatible destinations.",
   "media_generation_route_disabled": "The requested media generation model is disabled. Enable it or use another eligible model.",
   "media_generation_image_route_disabled": "The requested image model is disabled. Enable it or use another eligible model.",

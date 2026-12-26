@@ -1303,6 +1303,24 @@ async fn catalog_parity_drives_dynamic_profiles_through_management_http() -> any
     );
     let logo_body = to_bytes(logo.into_body(), usize::MAX).await?;
     assert_eq!(logo_body, CATALOG_TEST_SVG);
+    let dotted = app
+        .clone()
+        .oneshot(Request::get("/api/v1/catalog/providers/wafer.ai/logo").body(Body::empty())?)
+        .await?;
+    assert_eq!(dotted.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(dotted.into_body(), usize::MAX).await?,
+        CATALOG_TEST_SVG
+    );
+    for id in [".", "..", "..%2Fx", "a..b", "a.", ".a", &"x".repeat(129)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/catalog/providers/{id}/logo")).body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{id}");
+    }
 
     // A confirmed refresh removing the entry blocks new creations with the
     // typed catalog miss while the saved provider stays listed.

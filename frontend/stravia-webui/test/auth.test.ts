@@ -1,6 +1,6 @@
 import { admin } from '../src/lib/admin-client'
 import { ObservationContents } from '../src/lib/observation-contents'
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, mock, test } from 'bun:test'
 import {
   authenticatedFetch,
   authenticationRefresh,
@@ -154,6 +154,75 @@ test('401 invalidates sensitive consumers before the authenticated request is re
   }) as typeof fetch
   expect((await authenticatedFetch('/observations/contents?ids=1')).status).toBe(204)
   expect(cached).toBe(false)
+})
+
+function mockRequests(send: (path: string, init?: RequestInit) => Response) {
+  globalThis.fetch = Object.assign(
+    (input: RequestInfo | URL, init?: RequestInit) => Promise.resolve(send(requestUrl(input), init)),
+    { preconnect: originalFetch.preconnect },
+  )
+}
+
+test('instance reads renew and retry once while writes only renew', async () => {
+  let renewals = 0
+  const requests: string[] = []
+  const setting = { key: 'log_retention_days', value: 30 } as const
+  mockRequests((path, init) => {
+    if (path.endsWith('/auth/state')) return stateResponse(signedOut)
+    if (path.endsWith('/auth/refresh')) {
+      renewals++
+      return new Response(null, { status: 204 })
+    }
+    const request = `${init?.method} ${path}`
+    const replay = requests.includes(request)
+    requests.push(request)
+    if (!replay) return Response.json({ code: 'unauthorized', commit_state: 'none' }, { status: 401 })
+    return Response.json({
+      data: path.endsWith('/updates')
+        ? {
+            revision: 3,
+            current_version: '1.0.0',
+            channel: 'release',
+            check_status: 'idle',
+            last_success_at: null,
+            last_failure: null,
+            available_update: null,
+            skipped: false,
+            download_supported: false,
+          }
+        : { revision: 0, setting },
+    })
+  })
+  expect((await admin.settings.get(setting.key)).revision).toBe(0)
+  expect((await admin.updates.get()).revision).toBe(3)
+  for (const write of [
+    () => admin.settings.set(0, setting),
+    () => admin.updates.check('manual', 0),
+    () => admin.settings.probeProxy({ proxy_mode: 'none' }),
+  ]) {
+    const error: unknown = await write().catch((reason: unknown) => reason)
+    expect(error).toMatchObject({ status: 401, commit_state: 'none' })
+  }
+  expect(renewals).toBe(5)
+  expect(requests).toHaveLength(7)
+})
+
+test('expired settings write requires login without replay', async () => {
+  const navigation = Promise.withResolvers<string>()
+  await mock.module('$app/navigation', () => ({ goto: navigation.resolve }))
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { location: { pathname: '/settings' } } })
+  let writes = 0
+  mockRequests((path, init) => {
+    if (path.endsWith('/auth/state')) return stateResponse(signedOut)
+    if (init?.method === 'PUT') writes++
+    return errorResponse(401)
+  })
+  const error: unknown = await admin.settings
+    .set(0, { key: 'log_retention_days', value: 30 })
+    .catch((reason: unknown) => reason)
+  expect(String(error)).toContain('Authentication required')
+  expect(await navigation.promise).toBe('/login')
+  expect(writes).toBe(1)
 })
 
 test('restore refreshes and returns the authenticated state', async () => {

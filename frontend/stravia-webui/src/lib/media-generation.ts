@@ -117,7 +117,7 @@ export function localizeMediaGenerationError(
 function mediaFailure(code: string | undefined | null, locale: Locale): string {
   switch (code) {
     case 'media_generation_config_invalid':
-    case 'media_generation_config_unavailable':
+    case 'media_generation_unavailable':
     case 'CONFIG_CONFLICT':
     case 'OPERATION_COMMITTED':
     case 'unauthorized':

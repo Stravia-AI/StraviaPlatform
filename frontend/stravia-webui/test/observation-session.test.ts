@@ -14,7 +14,9 @@ test('diagnostic writes never replay or echo the error body after a 401', async 
   const calls: string[] = []
   globalThis.fetch = Object.assign(
     (input: RequestInfo | URL, init?: RequestInit) => {
-      calls.push(`${init?.method} ${input instanceof Request ? input.url : input}`)
+      const path = input instanceof Request ? input.url : input.toString()
+      if (path.endsWith('/auth/state')) return Promise.resolve(Response.json({ authenticated: true }))
+      calls.push(`${init?.method} ${path}`)
       expect(new Headers(init?.headers).get('x-stravia-csrf')).toBe('1')
       return Promise.resolve(Response.json({ message: 'private', commit_state: 'none' }, { status: 401 }))
     },

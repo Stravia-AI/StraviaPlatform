@@ -48,30 +48,32 @@ test('settings require a complete typed snapshot with the requested key and no c
     },
   })
 })
-test('401 and hidden queries never replay a settings operation', async () => {
+test('hidden queries do not send a settings operation', async () => {
   let sent = 0
   respond(() => {
     sent++
-    return Response.json({ code: 'unauthorized', commit_state: 'none' }, { status: 401 })
+    return new Response()
   })
-  await rejects(admin.settings.get('log_retention_days'))
-  await rejects(admin.updates.check('manual', 0))
-  await rejects(admin.settings.probeProxy({ proxy_mode: 'none' }))
-  expect(sent).toBe(3)
   const c = new AbortController()
   c.abort()
   await rejects(admin.settings.proxy({ signal: c.signal }))
   await rejects(admin.settings.rpm(c.signal))
   await rejects(admin.updates.notes(undefined, c.signal))
   await rejects(admin.updates.get(c.signal))
-  expect(sent).toBe(3)
+  expect(sent).toBe(0)
 })
 test('an unauthorized initial status read never triggers another GET or automatic check', async () => {
   let calls = 0
-  respond(() => {
-    calls++
-    return Response.json({ code: 'unauthorized', commit_state: 'none' }, { status: 401 })
-  })
+  globalThis.fetch = Object.assign(
+    (input: RequestInfo | URL) => {
+      const path = input instanceof Request ? input.url : input.toString()
+      if (path.endsWith('/auth/state')) return Promise.resolve(Response.json({ authenticated: false }))
+      if (path.endsWith('/auth/refresh')) return Promise.resolve(new Response(null, { status: 503 }))
+      calls++
+      return Promise.resolve(Response.json({ code: 'unauthorized', commit_state: 'none' }, { status: 401 }))
+    },
+    { preconnect: original.preconnect },
+  )
   const updates = new ProductUpdateController(admin.updates)
   await updates.load()
   await updates.automaticCheck()

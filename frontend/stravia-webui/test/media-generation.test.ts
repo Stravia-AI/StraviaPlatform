@@ -21,6 +21,12 @@ test('configuration and candidate reads hide diagnostics from unrelated error do
   }
 })
 
+test('media generation unavailability uses the localized server code', () => {
+  const error = { code: 'media_generation_unavailable', message: 'private' }
+  expect(localizeMediaGenerationError(null, error, 'en-US')).toContain('Media generation configuration is unavailable')
+  expect(localizeMediaGenerationError('speech', error, 'zh-CN')).toContain('媒体生成配置当前不可用')
+})
+
 test('unknown validation diagnostics are not displayed', () => {
   for (const code of [
     null,

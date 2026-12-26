@@ -72,6 +72,80 @@ pub(crate) async fn normalize_extension_failure(request: Request, next: Next) ->
     Response::from_parts(parts, Json(envelope).into_response().into_body())
 }
 
+// HTTP 过滤和 OpenAPI 共享固定错误表，禁止把上游消息或内部上下文拼进响应。
+type PublicFailure = (u16, &'static str, &'static str);
+const NOTES_FAILURES: &[PublicFailure] = &[
+    (503, "UPDATE_CHECK_DISABLED", "Update checks are disabled."),
+    (
+        503,
+        "UPDATE_SOURCE_INVALID",
+        "The update source is invalid.",
+    ),
+    (
+        502,
+        "UPDATE_SETTINGS_UNAVAILABLE",
+        "Update settings are unavailable.",
+    ),
+    (
+        502,
+        "UPDATE_STATE_UNAVAILABLE",
+        "Update status is unavailable.",
+    ),
+    (
+        502,
+        "UPDATE_PROXY_INVALID",
+        "The update proxy configuration is invalid.",
+    ),
+    (
+        502,
+        "UPDATE_CLIENT_FAILED",
+        "The update client could not be initialized.",
+    ),
+    (
+        502,
+        "UPDATE_UPSTREAM_FAILED",
+        "The update service returned an error.",
+    ),
+    (502, "UPDATE_REQUEST_FAILED", "The update request failed."),
+    (
+        502,
+        "UPDATE_RESPONSE_TOO_LARGE",
+        "The update response is too large.",
+    ),
+    (
+        502,
+        "UPDATE_RESPONSE_INVALID",
+        "The update response is invalid.",
+    ),
+    (
+        502,
+        "UPDATE_URL_INVALID",
+        "The release notes URL is invalid.",
+    ),
+];
+const GENERATION_FAILURES: &[PublicFailure] = &[
+    (
+        500,
+        "media_generation_config_invalid",
+        "The media generation configuration is invalid.",
+    ),
+    (
+        500,
+        "media_generation_unavailable",
+        "Media generation is unavailable.",
+    ),
+];
+const UNDERSTANDING_FAILURES: &[PublicFailure] = &[(
+    500,
+    "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+    "Media understanding configuration is unavailable.",
+)];
+const PLATFORM_FAILURES: &[PublicFailure] = &[(
+    502,
+    "platform_llm_execution_failed",
+    "The platform model request failed.",
+)];
+
 /// 仅转换静态操作的错误，覆盖授权、提取器拒绝及既有业务错误。成功响应不缓冲。
 pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response {
     let read = request
@@ -251,6 +325,14 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
             == "STORAGE_ERROR"
         {
             ("STORAGE_ERROR", "Storage operation failed.")
+        } else if let Some(&(_, code, message)) = NOTES_FAILURES
+            .iter()
+            .chain(GENERATION_FAILURES)
+            .chain(UNDERSTANDING_FAILURES)
+            .chain(PLATFORM_FAILURES)
+            .find(|&&(http, code, _)| status.as_u16() == http && payload["code"] == code)
+        {
+            (code, message)
         } else {
             ("INTERNAL_ERROR", "The operation could not be completed.")
         };
@@ -639,6 +721,18 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             codes.extend(["UPDATE_VERSION_INVALID", "UPDATE_NOTES_UNAVAILABLE"]);
         }
     }
+    let failures = match id {
+        "updates_notes" => NOTES_FAILURES,
+        "platform_llm_conversation_title" | "platform_llm_provider_config_group" => {
+            PLATFORM_FAILURES
+        }
+        "media_generation_get" | "media_generation_update" | "media_generation_eligible_routes" => {
+            GENERATION_FAILURES
+        }
+        "media_understanding_get" | "media_understanding_update" => UNDERSTANDING_FAILURES,
+        _ => &[],
+    };
+    codes.extend(failures.iter().map(|&(_, code, _)| code));
     if crate::admin_routes::is_media_operation(id) {
         codes.extend([
             "forbidden",
@@ -1665,6 +1759,101 @@ mod tests {
             );
             assert_eq!(body.get("retryable").and_then(Value::as_bool), Some(retry));
             assert!(!body.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn domain_failures_preserve_only_documented_codes_and_safe_messages() -> Result<()> {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+        let catalog = crate::admin_routes::operations().into_registered()?.1;
+        let [(_, admin), _, _] = documents(None)?;
+        let doc = serde_json::to_value(admin)?;
+        for (path, status, code) in [
+            ("updates/notes", 503, "UPDATE_CHECK_DISABLED"),
+            ("updates/notes", 503, "UPDATE_SOURCE_INVALID"),
+            ("updates/notes", 502, "UPDATE_SETTINGS_UNAVAILABLE"),
+            ("updates/notes", 502, "UPDATE_STATE_UNAVAILABLE"),
+            ("updates/notes", 502, "UPDATE_PROXY_INVALID"),
+            ("updates/notes", 502, "UPDATE_CLIENT_FAILED"),
+            ("updates/notes", 502, "UPDATE_RESPONSE_TOO_LARGE"),
+            ("updates/notes", 502, "UPDATE_REQUEST_FAILED"),
+            ("updates/notes", 502, "UPDATE_RESPONSE_INVALID"),
+            ("updates/notes", 502, "UPDATE_UPSTREAM_FAILED"),
+            ("updates/notes", 502, "UPDATE_URL_INVALID"),
+            ("updates/notes", 502, "UPDATE_UNKNOWN"),
+            (
+                "platform-llm/conversation-title",
+                502,
+                "platform_llm_execution_failed",
+            ),
+            (
+                "media-generation/config",
+                500,
+                "media_generation_unavailable",
+            ),
+            (
+                "media-generation/config",
+                500,
+                "media_generation_config_invalid",
+            ),
+            (
+                "media-understanding",
+                500,
+                "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
+            ),
+            ("web-providers", 503, "upstream_unavailable"),
+        ] {
+            let uri = format!("/api/v1/{path}");
+            let method = if path.starts_with("platform-") {
+                Method::POST
+            } else {
+                Method::GET
+            };
+            let operation = &doc["paths"][format!("/{path}")][method.as_str().to_ascii_lowercase()];
+            let advertised = operation["x-stravia-error-codes"].as_array().unwrap();
+            assert_eq!(
+                advertised.iter().any(|v| v == code),
+                code != "UPDATE_UNKNOWN",
+                "{path}: {code}"
+            );
+            let status = StatusCode::from_u16(status)?;
+            let app = Router::new()
+                .route(
+                    &uri,
+                    axum::routing::any(move || async move {
+                        let payload = serde_json::json!({
+                            "code":code, "source":"web", "error":"private",
+                            "message":"private", "params":{"trace":"private"}
+                        });
+                        (status, Json(payload))
+                    }),
+                )
+                .layer(axum::middleware::from_fn(normalize_failure))
+                .layer(axum::Extension(catalog.clone()));
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert!(!body.to_string().contains("private"));
+            if code == "UPDATE_UNKNOWN" {
+                assert_eq!(body["code"], "INTERNAL_ERROR");
+                assert_eq!(body["message"], "The operation could not be completed.");
+            } else {
+                assert_eq!(body["code"], code);
+                assert!(
+                    body["message"]
+                        .as_str()
+                        .is_some_and(|message| !message.is_empty())
+                );
+            }
         }
         Ok(())
     }

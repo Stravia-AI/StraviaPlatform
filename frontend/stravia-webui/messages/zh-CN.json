@@ -1222,7 +1222,7 @@
   "media_generation_image_routes_not_loaded": "无法加载可用图片模型。",
   "media_generation_speech_routes_not_loaded": "无法加载可用语音模型。",
   "media_generation_config_invalid": "媒体生成配置无效，请检查启停状态并重新保存。",
-  "media_generation_config_unavailable": "媒体生成配置当前不可用，请重试。",
+  "media_generation_unavailable": "媒体生成配置当前不可用，请重试。",
   "media_generation_no_eligible_routes": "没有符合条件的媒体生成模型。请添加用途匹配的已启用模型，并配置兼容的请求目标。",
   "media_generation_route_disabled": "请求的媒体生成模型已禁用，请启用该模型或使用其他符合条件的模型。",
   "media_generation_image_route_disabled": "请求的图片模型已禁用，请启用该模型或使用其他符合条件的模型。",

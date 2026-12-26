@@ -315,7 +315,40 @@ fn is_oauth_assignment_boundary(bytes: &[u8], i: usize) -> bool {
         )
 }
 
+// 只保留明确的短诊断码；未知上下文（包括独立表单）、长值和混合字符令牌仍按凭据处理。
+fn diagnostic_code(prefix: &str, value: &str) -> bool {
+    let mut words = prefix.rsplit(' ');
+    if words.next() != Some("") {
+        return false;
+    }
+    match words.next() {
+        Some("exit" | "status") => value.len() <= 3 && value.bytes().all(|b| b.is_ascii_digit()),
+        Some("error") => {
+            value.len() <= 20
+                && value.contains('_')
+                && value
+                    .split('_')
+                    .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+        }
+        _ => false,
+    }
+}
+
 fn scrub_oauth_code_assignments(input: &str) -> String {
+    // 诊断文本可在普通文字中嵌入 JSON 片段，不一定能作为完整 JSON 解析。
+    static JSON_CODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)("(?:code|code_verifier)"\s*:\s*")(?:[^"\\]|\\.)*""#)
+            .expect("OAuth JSON field pattern")
+    });
+    static OAUTH_CONTEXT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:oauth2?|authorization_code|grant_type|redirect_uri|code_verifier)\b",
+        )
+        .expect("OAuth context pattern")
+    });
+    let oauth = OAUTH_CONTEXT.is_match(input);
+    let json = JSON_CODE.replace_all(input, r#"${1}***""#);
+    let input = json.as_ref();
     let bytes = input.as_bytes();
     let mut output = String::with_capacity(input.len());
     let mut copied_through = 0usize;
@@ -348,7 +381,15 @@ fn scrub_oauth_code_assignments(input: &str) -> String {
                 })
                 .map_or(input.len(), |offset| value_start + offset);
             let value = &input[value_start..value_end];
-            if !value.is_empty() && value != "***" && !value.starts_with("<REDACTED:") {
+            let diagnostic = key_len == 5
+                && !oauth
+                && !input[value_end..].starts_with(['&', ';', '#'])
+                && diagnostic_code(&input[..i], value);
+            if !value.is_empty()
+                && value != "***"
+                && !value.starts_with("<REDACTED:")
+                && !diagnostic
+            {
                 output.push_str(&input[copied_through..value_start]);
                 output.push_str("***");
                 copied_through = value_end;
@@ -529,6 +570,26 @@ mod tests {
         assert!(!String::from_utf8_lossy(&pairs[1].1).contains("key-123"));
         assert!(!String::from_utf8_lossy(&pairs[2].1).contains("goog-456"));
         assert_eq!(pairs[3].1, b"application/json");
+    }
+
+    #[test]
+    fn diagnostic_codes_are_not_oauth_credentials() {
+        let diagnostic = "exit code=1 status code=429 error code=rate_limit_exceeded";
+        assert_eq!(scrub_diagnostic_text(diagnostic), diagnostic);
+        for input in [
+            "?code=sample",
+            "&code=sample",
+            ";code=sample",
+            "code=sample",
+            "request code=sample",
+            "error code=sampleX2398oauthLongValue",
+            "OAuth error code=sample_value",
+            "error code=sample_value&state=ok",
+            "status code_verifier=sample",
+            r#"callback {"code":"sample"}"#,
+        ] {
+            assert!(!scrub_diagnostic_text(input).contains("sample"), "{input}");
+        }
     }
 
     #[test]
