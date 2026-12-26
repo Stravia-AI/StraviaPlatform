@@ -38,6 +38,7 @@ pub(super) struct Running {
     process: Postmaster,
     layout: Layout,
     state: State,
+    pub(super) fingerprint: super::update_guard::PgEndpointFingerprint,
     endpoint: PgEndpoint,
 }
 
@@ -191,6 +192,8 @@ impl PgSidecarSupervisor {
             // 直至配置落盘才释放端口。仅对已退出且 stderr 确认的绑定冲突换端口。
             #[cfg(windows)]
             drop(config.reserve_loopback(data)?);
+            let fingerprint =
+                super::update_guard::PgEndpointFingerprint::capture(&config.endpoint)?;
             let mut process = Postmaster::spawn(cmd).await?;
             match process.ready(data, &config.endpoint).await {
                 Ok(None) => {
@@ -204,6 +207,7 @@ impl PgSidecarSupervisor {
                         process,
                         layout,
                         state,
+                        fingerprint,
                         endpoint: config.endpoint,
                     });
                 }

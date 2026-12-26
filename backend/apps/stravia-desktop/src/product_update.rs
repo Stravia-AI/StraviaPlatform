@@ -447,7 +447,7 @@ impl SidecarPause {
         };
         let rollback = match self {
             Self::WorkerOnly(worker) => worker.rollback().await,
-            Self::WithPostgres(guard) => guard.rollback().await,
+            Self::WithPostgres(guard) => guard.rollback().await.map(|_| ()),
         };
         match rollback {
             Ok(()) => Err(install),
@@ -464,23 +464,6 @@ async fn pause_sidecar_for_update(
     gateway: &Gateway,
 ) -> Result<SidecarPause, String> {
     let pg = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>();
-    // PR-4.2 切流门禁（ADR-0123）：届时必须在 Worker 与 PG 之间排空 HTTP/Gateway，
-    // 失败时以新端点和口令重建 Gateway 后再恢复 Worker。当前不允许带旧连接池原地更新。
-    if pg.is_some()
-        && !matches!(
-            gateway
-                .storage()
-                .bootstrap()
-                .health()
-                .await
-                .map(|health| health.backend),
-            Ok(stravia_core::storage::traits::StorageBackend::Sqlite)
-        )
-    {
-        return Err(
-            "Close Desktop and run the installer to update this database-backed instance.".into(),
-        );
-    }
     let worker = app
         .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
         .pause_for_update()
@@ -489,10 +472,29 @@ async fn pause_sidecar_for_update(
     let Some(pg) = pg else {
         return Ok(SidecarPause::WorkerOnly(worker));
     };
-    pg.pause_with_worker(Some(Box::new(worker)))
-        .await
-        .map(SidecarPause::WithPostgres)
-        .map_err(|error| error.to_string())
+    // Windows 每次启动 PG 都轮换凭据，旧 Gateway 必须在 PG 停机前排空。
+    // 重启事件沿用 lib.rs 的退出清理，释放实例锁后由新进程重建完整运行时。
+    let drain = async {
+        let runtime = app.state::<Arc<crate::DesktopGatewayRuntime>>();
+        runtime.request_shutdown();
+        gateway.request_shutdown();
+        runtime.shutdown().await?;
+        app.state::<crate::commands::NativeAdminSession>()
+            .revoke()
+            .await
+            .map_err(|_| anyhow::anyhow!("cannot revoke desktop administrator session"))?;
+        gateway.shutdown().await;
+        Ok(())
+    };
+    let restart_app = app.clone();
+    pg.pause_with_worker(
+        Some(Box::new(worker)),
+        drain,
+        Some(Box::new(move || restart_app.request_restart())),
+    )
+    .await
+    .map(SidecarPause::WithPostgres)
+    .map_err(|error| format!("{error:#}"))
 }
 
 #[tauri::command]
