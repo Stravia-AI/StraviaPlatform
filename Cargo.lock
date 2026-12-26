@@ -7609,6 +7609,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "url",
  "utoipa",
 ]
 

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use crate::admin_entry::{RequestOrigin, canonical_origin};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -11,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use stravia_admin::identity::{
     AdminAction, AdminAuthProvider, AdminAuthorizer, AdminResourceRef, AuthError, SessionTokens,
 };
+use stravia_api_contract::{AdminOriginContext, ErrorEnvelope, RequestOrigin};
 
 use crate::AdminMode;
 
@@ -86,11 +86,59 @@ pub(crate) fn admin_action(method: &Method) -> AdminAction {
     }
 }
 
+fn ws_origin_rejection(request: &Request) -> Option<Response> {
+    if request.method() != Method::GET
+        || !request
+            .headers()
+            .get_all(header::UPGRADE)
+            .iter()
+            .any(|value| {
+                value
+                    .as_bytes()
+                    .split(|b| *b == b',')
+                    .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"websocket"))
+            })
+    {
+        return None;
+    }
+    let mut values = request.headers().get_all(header::ORIGIN).iter();
+    let origin = values.next().and_then(|value| value.to_str().ok());
+    if values.next().is_none()
+        && request
+            .extensions()
+            .get::<AdminOriginContext>()
+            .is_some_and(|context| context.allows_origin_header(origin))
+    {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(ErrorEnvelope::new(
+                "origin_mismatch",
+                "WebSocket origin is not allowed.",
+            )),
+        )
+            .into_response(),
+    )
+}
+
+pub(crate) async fn protect_public_ws_origin(request: Request, next: Next) -> Response {
+    if let Some(response) = ws_origin_rejection(&request) {
+        return response;
+    }
+    next.run(request).await
+}
+
 pub(crate) async fn require_admin(
     State(state): State<AdminHttpState>,
     mut request: Request,
     next: Next,
 ) -> Response {
+    if let Some(response) = ws_origin_rejection(&request) {
+        return response;
+    }
     if state.mode == AdminMode::Server
         && request.method() != Method::GET
         && let Err(response) = validate_web_request(
@@ -459,8 +507,10 @@ pub(crate) fn validate_web_request(
     let origin = origins
         .next()
         .and_then(|v| v.to_str().ok())
-        .and_then(|value| canonical_origin(value).ok());
-    if origins.next().is_some() || origin.as_deref() != Some(expected_origin) {
+        .and_then(|value| RequestOrigin::parse(value).ok());
+    if origins.next().is_some()
+        || origin.as_ref().map(RequestOrigin::as_str) != Some(expected_origin)
+    {
         return Err(Box::new(auth_error(
             StatusCode::FORBIDDEN,
             "origin_mismatch",

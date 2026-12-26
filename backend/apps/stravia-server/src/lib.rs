@@ -127,7 +127,13 @@ pub fn build_http_app(mut gateway: Gateway, config: HttpAppConfig) -> Router {
         config.extensions.extra_public_routes,
     );
     if config.admin_mode == AdminMode::Desktop {
-        admin_router = admin_router.layer(build_admin_cors_layer(&config.desktop_cors_origins));
+        admin_router = admin_router
+            .layer(build_admin_cors_layer(&config.desktop_cors_origins))
+            .layer(Extension(
+                stravia_api_contract::AdminOriginContext::Desktop {
+                    allowed_origins: config.desktop_cors_origins.into(),
+                },
+            ));
     }
     let worker_router = worker_routes::create_router(gateway.clone());
     let audio_speech_router = audio_speech_routes::create_router(gateway.clone())
@@ -530,8 +536,18 @@ mod tests {
         }
     }
 
+    mod extension_boundary;
+
     async fn desktop_gateway_and_token(
         extensions: crate::MountedHttpRoutes,
+    ) -> (Router, String, tempfile::TempDir) {
+        gateway_and_token(extensions, crate::AdminMode::Desktop, Default::default()).await
+    }
+
+    async fn gateway_and_token(
+        extensions: crate::MountedHttpRoutes,
+        admin_mode: crate::AdminMode,
+        admin_entry: crate::AdminEntryPolicy,
     ) -> (Router, String, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let gateway = stravia_core::GatewayBuilder::new(stravia_core::config::GatewayConfig {
@@ -554,8 +570,8 @@ mod tests {
             gateway,
             crate::HttpAppConfig {
                 admin_auth,
-                admin_mode: crate::AdminMode::Desktop,
-                admin_entry: Default::default(),
+                admin_mode,
+                admin_entry,
                 desktop_cors_origins: crate::desktop_origins(),
                 proxy_cors_origins: Vec::new(),
                 serve_embedded_webui: false,

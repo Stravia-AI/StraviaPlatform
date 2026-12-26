@@ -15,7 +15,7 @@ use stravia_core::Gateway;
 use stravia_core::connect_client_apply::{ConnectClientApplyInput, preview_connect_client_apply};
 
 use super::observations::apply_download_safety_headers;
-use crate::admin_entry::{RequestOrigin, canonical_origin};
+use stravia_api_contract::RequestOrigin;
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,7 +66,7 @@ async fn issue_prompt(
     if !host
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-._:/[]".contains(&b))
-        || canonical_origin(host).as_ref().ok() != Some(host)
+        || !RequestOrigin::parse(host).is_ok_and(|origin| origin.matches_header(host))
         || origin.is_some_and(|origin| origin.as_str() != host)
     {
         return StatusCode::BAD_REQUEST.into_response();

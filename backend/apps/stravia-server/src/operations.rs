@@ -20,6 +20,38 @@ use utoipa::openapi::{
 };
 use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
 
+/// 扩展不在静态操作目录中。只信任完整的契约错误，不透传提取器或内部错误文本。
+pub(crate) async fn normalize_extension_failure(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let envelope = match to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) => serde_json::from_slice::<ErrorEnvelope>(&bytes).ok(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to read extension error");
+            None
+        }
+    }
+    .unwrap_or_else(|| {
+        if status.is_server_error() {
+            ErrorEnvelope::internal_error(CommitState::Unknown)
+        } else {
+            let reason = status.canonical_reason().unwrap_or("Request rejected");
+            ErrorEnvelope::new(reason.replace(' ', "_").to_ascii_uppercase(), reason)
+        }
+    });
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Json(envelope).into_response().into_body())
+}
+
 /// 仅转换静态操作的错误，覆盖授权、提取器拒绝及既有业务错误。成功响应不缓冲。
 pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response {
     let read = request
