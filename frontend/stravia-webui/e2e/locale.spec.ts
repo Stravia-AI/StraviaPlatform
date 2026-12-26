@@ -25,6 +25,7 @@ test('document declares the saved UI language before application modules load an
   await page.route('**/_app/**/*.js', (route) => route.abort())
   await page.goto('/login', { waitUntil: 'domcontentloaded' })
   await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN')
+  await expect(page).toHaveTitle('Stravia')
   await expect(page.locator('html')).toHaveAttribute('translate', 'no')
 })
 
@@ -49,6 +50,19 @@ for (const clientLocale of ['zh-TW', 'zh-HK', 'zh-Hant']) {
     await expect.poll(() => page.evaluate(() => localStorage.getItem('stravia-locale'))).toBe('en-US')
   })
 }
+
+test('global overview title follows language and navigation', async ({ page }) => {
+  await prepareLocalePage(page, ['en-US'])
+  await page.goto('/admin')
+  await expect(page).toHaveTitle('Global overview · Stravia')
+  await page.getByRole('button', { name: 'Personal menu' }).click()
+  await page.getByRole('menuitem', { name: 'Personal settings' }).click()
+  await expect(page).toHaveTitle('Personal settings · Stravia')
+  await page.getByRole('radio', { name: '简体中文', exact: true }).click()
+  await expect(page).toHaveTitle('个人设置 · Stravia')
+  await page.goBack()
+  await expect(page).toHaveTitle('全局概览 · Stravia')
+})
 
 test('saved language takes precedence over the client locale', async ({ page }) => {
   await prepareLocalePage(page, ['zh-CN'], 'en-US')

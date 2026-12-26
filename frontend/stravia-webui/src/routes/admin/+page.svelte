@@ -137,6 +137,8 @@ const ranking = $derived(
 )
 </script>
 
+<svelte:head><title>{m.admin_overview_title()} · Stravia</title></svelte:head>
+
 {#snippet errorLink(label: string, count: number, reading: string, query: string)}
   <a
     class="overview-link group flex min-w-0 items-center gap-2 py-2 text-sm wrap-anywhere hover:text-primary"
