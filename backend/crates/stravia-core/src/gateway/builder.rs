@@ -60,6 +60,7 @@ impl ExtensionSetup {
                 tool_catalog_provider,
                 policy_resolver,
                 window_policy_provider,
+                attempt_usage_sink,
                 worker_entitlement_provider,
                 worker_admission_policy,
                 worker_engine_upstream_source,

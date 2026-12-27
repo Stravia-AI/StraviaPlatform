@@ -1,3 +1,4 @@
+mod attempt_usage;
 mod attribution;
 mod blocks;
 mod bundle;
@@ -34,6 +35,7 @@ pub mod upgrade_normalize;
 mod writer;
 
 pub use crate::flight_recorder::optimize_trace_directory;
+pub use attempt_usage::{AttemptUsage, AttemptUsageSink, AttemptUsageTx};
 pub use attribution::AdmissionFacts;
 pub use bundle::hex;
 pub(crate) use hydrate::{index_events_sqlite, terminal_events_sqlite};
@@ -143,6 +145,7 @@ const MAX_DISCOVERY_LOCATORS: usize = 50;
 
 struct Inner {
     store: ObservationStore,
+    attempt_usage_sink: attempt_usage::SinkSlot,
     writer: writer::WriterSender,
     text_slots: Arc<tokio::sync::Semaphore>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -220,7 +223,9 @@ impl InteractionObservation {
         let live_content = Arc::new(live::LiveState::default());
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
         let model_rollup = Arc::new(tokio::sync::Notify::new());
+        let attempt_usage_sink = attempt_usage::SinkSlot::default();
         let (writer, task) = writer::spawn(writer::WriterDeps {
+            attempt_usage_sink: attempt_usage_sink.clone(),
             model_rollup: Arc::clone(&model_rollup),
             store: store.clone(),
             flight_recorder: flight_recorder.clone(),
@@ -304,6 +309,7 @@ impl InteractionObservation {
         Self {
             inner: Arc::new(Inner {
                 store,
+                attempt_usage_sink,
                 writer,
                 text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
@@ -326,6 +332,17 @@ impl InteractionObservation {
                 stopped: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// 装配期为当前实例的写者安装一次接收器；重复安装返回错误，不回放历史。
+    pub fn install_attempt_usage_sink(
+        &self,
+        sink: Arc<dyn AttemptUsageSink>,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .attempt_usage_sink
+            .set(attempt_usage::InstalledSink::new(sink))
+            .map_err(|_| anyhow::anyhow!("attempt usage sink already installed"))
     }
 
     pub fn flight_recorder(&self) -> &FlightRecorderEngine {
@@ -1861,6 +1878,11 @@ impl RunObserver {
         // Keep concurrently produced activity ordered with Finish without rejecting
         // meaningful background events that arrive after client delivery.
         let _boundary = self.inner.event_boundary.lock();
+        if let RunEvent::TargetAttemptStarted { attempt_id, .. } = &event
+            && let Some(sink) = self.inner.observation.inner.attempt_usage_sink.get()
+        {
+            sink.capture(&self.inner.run_id, attempt_id, occurred_at);
+        }
         if matches!(event, RunEvent::ClientOutputCommitted) {
             // 已确认的提交不能随普通事件队列溢出丢失；最终由保留的 Finish 槽合并落盘。
             // 同一 Run 重复发出的幂等提交信号在入口去重，避免额外入队与 DB 事务。
@@ -2392,6 +2414,9 @@ impl Drop for RunObserverInner {
         if let Some(permit) = self.finalization.get_mut().take() {
             permit.send(command);
         } else if self.observation.inner.writer.try_send(command).is_err() {
+            if let Some(sink) = self.observation.inner.attempt_usage_sink.get() {
+                sink.forget(&self.run_id);
+            }
             tracing::warn!(run_id=%self.run_id, "observation finalization unavailable");
         }
     }
@@ -9205,10 +9230,58 @@ mod snapshot_tests {
     }
 
     async fn interrupted_usage(observation: InteractionObservation) -> anyhow::Result<()> {
+        type UsageReceiptRow = (String, Option<String>, Option<i64>, Option<i64>);
+        #[derive(Default)]
+        struct Sink {
+            current: AtomicI64,
+            receipts: Mutex<Vec<UsageReceiptRow>>,
+        }
+        #[async_trait::async_trait]
+        impl AttemptUsageSink for Sink {
+            fn capture_marker(&self, _: &str, _: &str, _: i64) -> Option<String> {
+                let value = self.current.load(Ordering::Relaxed);
+                (value != 0).then(|| value.to_string())
+            }
+            async fn record_attempt_usage(
+                &self,
+                tx: AttemptUsageTx<'_, '_>,
+                fact: AttemptUsage<'_>,
+            ) -> anyhow::Result<()> {
+                const TERMINAL: &str = "SELECT EXISTS(SELECT 1 FROM observation_events WHERE run_id=$1 AND sequence=$2 AND kind='target_attempt_finished')";
+                let exists: bool = match tx {
+                    AttemptUsageTx::Sqlite(tx) => {
+                        sqlx::query_scalar(TERMINAL)
+                            .bind(fact.run_id)
+                            .bind(fact.source_revision)
+                            .fetch_one(tx)
+                            .await?
+                    }
+                    AttemptUsageTx::Postgres(tx) => {
+                        sqlx::query_scalar(TERMINAL)
+                            .bind(fact.run_id)
+                            .bind(fact.source_revision)
+                            .fetch_one(tx)
+                            .await?
+                    }
+                };
+                anyhow::ensure!(exists && fact.confirmed_at_ms >= fact.started_at_ms);
+                self.receipts.lock().push((
+                    fact.attempt_id.to_owned(),
+                    fact.marker,
+                    fact.input_tokens,
+                    fact.output_tokens,
+                ));
+                Ok(())
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        observation.install_attempt_usage_sink(sink.clone())?;
         let run = test_run(&observation, "gap", facts(Vec::new()));
         run.record(flow_turn_started("turn"));
-        for id in ["first", "second"] {
+        for (id, marker) in [("first", 10), ("second", 0)] {
+            sink.current.store(marker, Ordering::Relaxed);
             run.record(flow_attempt_started("turn", id));
+            sink.current.store(42, Ordering::Relaxed);
             run.record(RunEvent::UsageConfirmed {
                 model_turn_id: "turn".into(),
                 attempt_id: id.into(),
@@ -9220,6 +9293,7 @@ mod snapshot_tests {
             });
         }
         observation.flush().await?;
+        assert!(sink.receipts.lock().is_empty());
         let terminal = |event: &ObservationEvent| event.kind == "target_attempt_finished";
         assert!(
             !observation
@@ -9233,6 +9307,13 @@ mod snapshot_tests {
         drop(run);
         observation.flush().await?;
         let events = observation.inner.store.replay(0).await?;
+        assert_eq!(
+            *sink.receipts.lock(),
+            [
+                ("first".into(), Some("10".into()), Some(7), Some(0)),
+                ("second".into(), None, Some(7), Some(0)),
+            ]
+        );
         let attempts: Vec<_> = events.into_iter().filter(terminal).collect();
         assert_eq!(attempts.len(), 2);
         for (event, id) in attempts.iter().zip(["first", "second"]) {
@@ -9274,14 +9355,48 @@ mod snapshot_tests {
     }
 
     #[tokio::test]
-    async fn attempt_usage_revises_raw_totals_atomically() -> anyhow::Result<()> {
+    async fn attempt_usage_sink_settles_once_and_revises_raw_totals_atomically()
+    -> anyhow::Result<()> {
+        struct Sink(AtomicI64);
+        #[async_trait::async_trait]
+        impl AttemptUsageSink for Sink {
+            fn capture_marker(&self, _: &str, _: &str, _: i64) -> Option<String> {
+                Some(self.0.load(Ordering::Relaxed).to_string())
+            }
+            async fn record_attempt_usage(
+                &self,
+                tx: AttemptUsageTx<'_, '_>,
+                fact: AttemptUsage<'_>,
+            ) -> anyhow::Result<()> {
+                let AttemptUsageTx::Sqlite(tx) = tx else {
+                    unreachable!()
+                };
+                anyhow::ensure!(fact.marker.as_deref() == Some("21"));
+                sqlx::query("INSERT INTO usage_receipts VALUES (?,?,?,?,?,?,?)")
+                    .bind(fact.run_id)
+                    .bind(fact.attempt_id)
+                    .bind(fact.source_revision)
+                    .bind(fact.started_at_ms)
+                    .bind(fact.confirmed_at_ms)
+                    .bind(fact.input_tokens)
+                    .bind(fact.output_tokens)
+                    .execute(tx)
+                    .await?;
+                anyhow::ensure!(fact.output_tokens != Some(98), "sink rejected revision");
+                Ok(())
+            }
+        }
         for merged in [false, true] {
             let directory = tempfile::tempdir()?;
             let pool = crate::test_db::migrated_sqlite_pool().await?;
+            write_fixture(&pool, "CREATE TABLE usage_receipts(run_id,attempt_id,rev INTEGER PRIMARY KEY,started_at,confirmed_at,i,o)").await?;
             let observation = test_observation(&pool, directory.path(), false).await;
+            let sink = Arc::new(Sink(AtomicI64::new(21)));
+            observation.install_attempt_usage_sink(sink.clone())?;
             let run = test_run(&observation, "source", facts(Vec::new()));
             run.record(flow_turn_started("turn"));
             run.record(flow_attempt_started("turn", "attempt"));
+            sink.0.store(22, Ordering::Relaxed);
             let confirm = |input_tokens, output_tokens| RunEvent::UsageConfirmed {
                 model_turn_id: "turn".into(),
                 attempt_id: "attempt".into(),
@@ -9302,9 +9417,15 @@ mod snapshot_tests {
                 .await?,
                 0
             );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM usage_receipts")
+                    .fetch_one(&pool)
+                    .await?,
+                0
+            );
             let terminal = flow_attempt_finished("turn", "attempt", "failed");
             if merged {
-                // 同批多次补报，按入队顺序合并到终态。
+                // 同批多次补报，最后入队的时间更早，不能把确认时间倒退到较早的修订。
                 let at = writer::now();
                 for (event, occurred_at) in [
                     (terminal, at),
@@ -9325,6 +9446,12 @@ mod snapshot_tests {
                 }
                 run.record(flow_turn_finished("turn", "failed"));
                 observation.flush().await?;
+                assert_eq!(
+                    sqlx::query_scalar::<_, i64>("SELECT confirmed_at FROM usage_receipts")
+                        .fetch_one(&pool)
+                        .await?,
+                    at + 2
+                );
             } else {
                 run.record(terminal);
                 observation.flush().await?;
@@ -9334,18 +9461,105 @@ mod snapshot_tests {
             run.record(confirm(None, Some(30)));
             run.record(confirm(None, Some(0)));
             observation.flush().await?;
-            let totals: (i64, i64) = sqlx::query_as("SELECT input_tokens,output_tokens FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
+            let totals: (i64,i64) = sqlx::query_as("SELECT input_tokens,output_tokens FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
             assert_eq!(totals, (100, 0));
-            write_fixture(&pool, "CREATE TRIGGER fail_revision BEFORE INSERT ON observation_events BEGIN SELECT RAISE(ABORT,'rollback'); END;").await?;
-            run.record(confirm(None, Some(99)));
+            let receipts: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT i,o FROM usage_receipts u JOIN target_attempt_observations a ON a.id=u.attempt_id AND a.run_id=u.run_id AND a.started_at=u.started_at WHERE u.confirmed_at>=u.started_at ORDER BY rev",
+            ).fetch_all(&pool).await?;
+            assert_eq!(receipts, [(100, None), (100, Some(30)), (100, Some(0))]);
+            if merged {
+                run.record(confirm(None, Some(98)));
+            } else {
+                write_fixture(&pool, "CREATE TRIGGER fail_revision BEFORE INSERT ON observation_events BEGIN SELECT RAISE(ABORT,'rollback'); END;").await?;
+                run.record(confirm(None, Some(99)));
+            }
             assert!(observation.flush().await.is_err());
-            let persisted: (i64, i64) = sqlx::query_as("SELECT input_tokens,output_tokens FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
-            assert_eq!(persisted, totals);
+            let persisted: (i64, i64, i64) = sqlx::query_as("SELECT input_tokens,output_tokens, (SELECT count(*) FROM usage_receipts) FROM target_attempt_observations WHERE id='attempt'").fetch_one(&pool).await?;
+            assert_eq!(persisted, (100, 0, 3));
             observation.stop_background();
             drop(run);
             drop(observation);
             pool.close().await;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_attempt_usage_sink_rolls_back_rejected_revision() -> anyhow::Result<()> {
+        struct Sink;
+        #[async_trait::async_trait]
+        impl AttemptUsageSink for Sink {
+            async fn record_attempt_usage(
+                &self,
+                tx: AttemptUsageTx<'_, '_>,
+                fact: AttemptUsage<'_>,
+            ) -> anyhow::Result<()> {
+                let AttemptUsageTx::Postgres(tx) = tx else {
+                    unreachable!()
+                };
+                sqlx::query("INSERT INTO usage_receipts VALUES ($1,$2)")
+                    .bind(fact.source_revision)
+                    .bind(fact.output_tokens)
+                    .execute(tx)
+                    .await?;
+                anyhow::ensure!(fact.output_tokens != Some(99), "sink rejected revision");
+                Ok(())
+            }
+        }
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(db.database_url())
+            .await?;
+        sqlx::query("CREATE TABLE usage_receipts(rev bigint PRIMARY KEY, output bigint)")
+            .execute(&pool)
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        observation.install_attempt_usage_sink(Arc::new(Sink))?;
+        let run = test_run(&observation, "source", facts(Vec::new()));
+        run.record(flow_turn_started("turn"));
+        run.record(flow_attempt_started("turn", "attempt"));
+        let confirm = |output| RunEvent::UsageConfirmed {
+            model_turn_id: "turn".into(),
+            attempt_id: "attempt".into(),
+            usage: ConfirmedUsage {
+                output_tokens: Some(output),
+                ..Default::default()
+            },
+        };
+        run.record(confirm(10));
+        run.record(flow_attempt_finished("turn", "attempt", "failed"));
+        observation.flush().await?;
+        run.record(confirm(20));
+        observation.flush().await?;
+        run.record(confirm(99));
+        assert!(observation.flush().await.is_err());
+        let receipts: Vec<i64> =
+            sqlx::query_scalar("SELECT output FROM usage_receipts ORDER BY rev")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(receipts, [10, 20]);
+        let persisted: i64 = sqlx::query_scalar(
+            "SELECT output_tokens FROM target_attempt_observations WHERE id='attempt'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(persisted, 20);
+        observation.stop_background();
+        drop(run);
+        drop(observation);
+        pool.close().await;
+        db.cleanup().await?;
         Ok(())
     }
 

@@ -2474,9 +2474,18 @@ impl ObservationStore {
                 let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=? AND status='running' ORDER BY id")
                 .bind(run_id)
                 .fetch_all(&mut *tx).await?;
+                let sink = super::attempt_usage::sink();
+                let mut deliveries = Vec::new();
                 for attempt in attempts {
-                    let terminal_payload = attempt.terminal_payload(at)?;
                     let terminal_sequence: i64 = next_sqlite(&mut tx).await?;
+                    if attempt.usage_recorded && sink.is_some() {
+                        deliveries.push((
+                            attempt.id.clone(),
+                            terminal_sequence,
+                            at.max(attempt.started_at),
+                        ));
+                    }
+                    let terminal_payload = attempt.terminal_payload(at)?;
                     insert_event_sqlite(
                         &mut tx,
                         EventInsert {
@@ -2494,6 +2503,17 @@ impl ObservationStore {
 
                 let seq = next_sqlite(&mut tx).await?;
                 sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=MAX(started_at,?),last_event_sequence=? WHERE run_id=? AND status='running'").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
+                if let Some(sink) = sink {
+                    for (id, revision, finished_at) in deliveries {
+                        Box::pin(super::AttemptUsageTx::Sqlite(&mut tx).deliver(
+                            sink.as_ref(),
+                            &id,
+                            revision,
+                            finished_at,
+                        ))
+                        .await?;
+                    }
+                }
                 sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=MAX(started_at,?),last_event_sequence=? WHERE run_id=? AND status='running'").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=? WHERE id=?").bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET observation_gap=1 WHERE id=?")
@@ -2519,9 +2539,13 @@ impl ObservationStore {
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,(extract(epoch from started_at)*1000)::bigint AS started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
+                let sink = super::attempt_usage::sink();
+                let mut deliveries = Vec::new();
                 for attempt in attempts {
+                    let delivery = (attempt.usage_recorded && sink.is_some())
+                        .then(|| (attempt.id.clone(), at.max(attempt.started_at)));
                     let terminal_payload = attempt.terminal_payload(at)?;
-                    append_postgres(
+                    let revision = append_postgres(
                         &mut tx,
                         interaction_id,
                         run_id,
@@ -2530,6 +2554,9 @@ impl ObservationStore {
                         &terminal_payload,
                     )
                     .await?;
+                    if let Some((id, finished_at)) = delivery {
+                        deliveries.push((id, revision, finished_at));
+                    }
                 }
 
                 let seq = append_postgres(
@@ -2542,6 +2569,17 @@ impl ObservationStore {
                 )
                 .await?;
                 sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
+                if let Some(sink) = sink {
+                    for (id, revision, finished_at) in deliveries {
+                        Box::pin(super::AttemptUsageTx::Postgres(&mut tx).deliver(
+                            sink.as_ref(),
+                            &id,
+                            revision,
+                            finished_at,
+                        ))
+                        .await?;
+                    }
+                }
                 sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=$1 WHERE id=$2").bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1")
@@ -4128,6 +4166,9 @@ macro_rules! finish_attempt {
 
             let row=query.bind(seq).bind(attempt_id).fetch_optional(&mut *tx).await?;
             if row.is_some(){settle_attempt!($backend,&mut *tx,attempt_id,amounts);}
+            if row.as_ref().is_some_and(|row| row.0) && let Some(sink) = super::attempt_usage::sink() {
+                Box::pin(super::AttemptUsageTx::$backend(tx).deliver(sink.as_ref(), attempt_id, seq, now)).await?;
+            }
             Ok(row.and_then(|(recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms)| recorded.then(|| ConfirmedUsage {
                 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,coverage:usage.and_then(|v|v.coverage.clone()),
             })))
@@ -5203,6 +5244,7 @@ finish_ordered!(
 macro_rules! backend_ordered_writer {
     (
         $write:ident,
+        $backend:ident,
         $db:ty,
         $record:ident,
         $usage:ident,
@@ -5311,6 +5353,15 @@ macro_rules! backend_ordered_writer {
                         $gap(tx, interaction_id).await?;
                     } else {
                         $usage(tx, attempt_id, usage, sequence).await?;
+                        if let Some(sink) = super::attempt_usage::sink() {
+                            Box::pin(super::AttemptUsageTx::$backend(tx).deliver(
+                                sink.as_ref(),
+                                attempt_id,
+                                sequence,
+                                at,
+                            ))
+                            .await?;
+                        }
                     }
                     writes.push_event(sequence, at, &kind, &payload)?;
                     result.push(event(
@@ -5432,6 +5483,7 @@ macro_rules! backend_ordered_writer {
 
 backend_ordered_writer!(
     write_ordered_sqlite,
+    Sqlite,
     sqlx::Sqlite,
     record_event_sqlite,
     usage_sqlite,
@@ -5445,6 +5497,7 @@ backend_ordered_writer!(
 );
 backend_ordered_writer!(
     write_ordered_postgres,
+    Postgres,
     sqlx::Postgres,
     record_event_postgres,
     usage_postgres,
