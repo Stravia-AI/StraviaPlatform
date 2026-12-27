@@ -1090,44 +1090,55 @@ fn test_parse_response_preserves_registered_items() {
 
 #[test]
 fn test_parse_response_rejects_unregistered_namespaced_items() {
-    let resp = dated_response(serde_json::json!({
-        "output": [{
-            "id": "unknown_1",
-            "type": "provider:future_item",
-            "status": "completed",
-            "payload": "must not cross the protocol boundary"
-        }]
-    }));
-
-    let error = ResponsesResponseParser
-        .parse_response(resp)
-        .expect_err("unregistered output extension");
-    assert!(
-        error
-            .to_string()
-            .contains("unregistered Open Responses output extension")
-    );
+    for (case, item) in [
+        (
+            "unregistered output extension",
+            serde_json::json!({
+                "id": "unknown_1",
+                "type": "provider:future_item",
+                "status": "completed",
+                "payload": "must not cross the protocol boundary"
+            }),
+        ),
+        (
+            "deleted media result extension",
+            serde_json::json!({
+                "id": "media_1",
+                "type": "stravia:media_result",
+                "status": "completed",
+                "path": "stravia://turns/bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            }),
+        ),
+    ] {
+        let resp = dated_response(serde_json::json!({"output": [item]}));
+        let error = ResponsesResponseParser
+            .parse_response(resp)
+            .expect_err(case);
+        assert!(
+            error
+                .to_string()
+                .contains("unregistered Open Responses output extension"),
+            "{case}: {error}"
+        );
+    }
 }
 
 #[test]
-fn test_parse_response_rejects_deleted_media_result_extension() {
-    let resp = dated_response(serde_json::json!({
-        "output": [{
-            "id": "media_1",
-            "type": "stravia:media_result",
-            "status": "completed",
-            "path": "stravia://turns/bbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        }]
-    }));
-
-    let error = ResponsesResponseParser
-        .parse_response(resp)
-        .expect_err("deleted media result extension");
-    assert!(
-        error
-            .to_string()
-            .contains("unregistered Open Responses output extension")
-    );
+fn reasoning_output_preserves_empty_and_missing_encrypted_content() {
+    for signature in [None, Some(""), Some("opaque")] {
+        let mut item = serde_json::json!({"type":"reasoning", "id":"rs_1", "summary":[]});
+        if let Some(value) = signature {
+            item["encrypted_content"] = value.into();
+        }
+        let resp = dated_response(serde_json::json!({"output":[item]}));
+        let parsed = ResponsesResponseParser.parse_response(resp).unwrap();
+        assert_eq!(parsed.items[0].canonical_id().unwrap().as_str(), "rs_1");
+        assert_eq!(
+            parsed.items[0].reasoning_ref().unwrap().2,
+            signature,
+            "{signature:?}"
+        );
+    }
 }
 
 #[test]

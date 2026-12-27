@@ -4072,36 +4072,55 @@ mod tests {
         ));
         let rpm = TargetAdmission::default();
 
-        // 1. CapacityUpdate wakes queued waiter immediately.
-        let selector_clone = f.selector.clone();
-        let cache_clone = cache.clone();
-        let rpm_clone = rpm.clone();
-        let waiter = tokio::spawn(async move {
-            selector_clone
-                .select_independent_with_worker_queue(
-                    &cache_clone,
-                    &rpm_clone,
-                    &RootRequest::default(),
-                    &principal(),
-                    "route-id",
-                    0,
-                    false,
-                    None,
-                    &HashSet::new(),
-                    &HashSet::new(),
-                    &CancellationToken::new(),
-                    &Deadline::from_now(Duration::from_secs(10)),
-                )
-                .await
+        rpm.configure(crate::rpm::RpmConfig {
+            queue_capacity: 1,
+            ..Default::default()
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !waiter.is_finished(),
-            "waiter must block while solo worker is busy"
-        );
+        let queued_waiter = async || {
+            let selector = f.selector.clone();
+            let cache = cache.clone();
+            let admission = rpm.clone();
+            let (ready, pending) = tokio::sync::oneshot::channel();
+            let waiter = tokio::spawn(async move {
+                let mut selection = std::pin::pin!(async {
+                    selector
+                        .select_independent_with_worker_queue(
+                            &cache,
+                            &admission,
+                            &RootRequest::default(),
+                            &principal(),
+                            "route-id",
+                            0,
+                            false,
+                            None,
+                            &HashSet::new(),
+                            &HashSet::new(),
+                            &CancellationToken::new(),
+                            &Deadline::from_now(Duration::from_secs(10)),
+                        )
+                        .await
+                });
+                assert!(futures::poll!(selection.as_mut()).is_pending());
+                ready.send(()).unwrap();
+                selection.await
+            });
+            pending.await.expect("selection pending");
+            assert!(
+                rpm.try_acquire_worker_wait_slot().is_err(),
+                "waiter must occupy the queue slot"
+            );
+            waiter
+        };
+
+        // 1. CapacityUpdate wakes queued waiter immediately.
+        let waiter = queued_waiter().await;
         registry.update_slots(&w_solo, 1, 1, WorkerCapability::Tts, "kokoro");
 
-        let mut policy = waiter.await.unwrap().expect("woken by CapacityUpdate");
+        let mut policy = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("capacity wakeup")
+            .unwrap()
+            .expect("woken by CapacityUpdate");
         assert_eq!(
             policy.next_healthy().unwrap().worker_id().unwrap().as_str(),
             w_solo
@@ -4109,35 +4128,11 @@ mod tests {
 
         // 2. While `policy` holds the 1 effective slot in RoutePolicyState (no CapacityUpdate yet),
         //    a second waiter blocks, then wakes immediately when `policy` drops locally!
-        let selector_clone = f.selector.clone();
-        let cache_clone = cache.clone();
-        let rpm_clone = rpm.clone();
-        let waiter2 = tokio::spawn(async move {
-            selector_clone
-                .select_independent_with_worker_queue(
-                    &cache_clone,
-                    &rpm_clone,
-                    &RootRequest::default(),
-                    &principal(),
-                    "route-id",
-                    0,
-                    false,
-                    None,
-                    &HashSet::new(),
-                    &HashSet::new(),
-                    &CancellationToken::new(),
-                    &Deadline::from_now(Duration::from_secs(10)),
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(
-            !waiter2.is_finished(),
-            "waiter2 must block while local reservation consumes the 1 slot"
-        );
+        let waiter2 = queued_waiter().await;
         drop(policy);
-        let mut policy2 = waiter2
+        let mut policy2 = tokio::time::timeout(Duration::from_secs(2), waiter2)
             .await
+            .expect("local release wakeup")
             .unwrap()
             .expect("woken by local reservation drop");
         assert_eq!(
@@ -4290,15 +4285,11 @@ mod tests {
 
         // 1. Waiter 1 occupies the single queue slot; Waiter 2 immediately gets `worker_queue_full`.
         let cancel1 = CancellationToken::new();
-        let selector1 = f.selector.clone();
-        let cache1 = cache.clone();
-        let rpm1 = rpm.clone();
-        let cancel1_clone = cancel1.clone();
-        let waiter1 = tokio::spawn(async move {
-            selector1
+        let mut waiter1 = std::pin::pin!(async {
+            f.selector
                 .select_independent_with_worker_queue(
-                    &cache1,
-                    &rpm1,
+                    &cache,
+                    &rpm,
                     &RootRequest::default(),
                     &principal(),
                     "route-id",
@@ -4307,12 +4298,13 @@ mod tests {
                     None,
                     &HashSet::new(),
                     &HashSet::new(),
-                    &cancel1_clone,
+                    &cancel1,
                     &Deadline::from_now(Duration::from_secs(10)),
                 )
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(futures::poll!(waiter1.as_mut()).is_pending());
+        assert!(rpm.try_acquire_worker_wait_slot().is_err());
 
         let err2 = f
             .selector
@@ -4337,7 +4329,7 @@ mod tests {
 
         // 2. Cancelling waiter 1 returns `cancelled` and releases its queue slot.
         cancel1.cancel();
-        let err1 = waiter1.await.unwrap().err().expect("waiter 1 cancelled");
+        let err1 = waiter1.await.err().expect("waiter 1 cancelled");
         assert_eq!(err1.code, "cancelled");
 
         // 3. Waiter 3 enters the freed slot and hits max_queue_wait_ms = 80ms -> `worker_slot_busy`.
@@ -4451,6 +4443,7 @@ mod tests {
                 vec![worker_target(&w_busy, "whisper", "large-v3", 10, Some(0))],
             ),
         ])));
+        tokio::time::pause();
         let started = Instant::now();
         let err5 = f
             .selector
@@ -4472,7 +4465,7 @@ mod tests {
             .err()
             .expect("explicit max_queue_wait_ms=0 must fail immediately");
         assert_eq!(err5.code, "worker_slot_busy");
-        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test]

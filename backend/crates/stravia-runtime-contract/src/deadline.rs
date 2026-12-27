@@ -251,14 +251,19 @@ mod tests {
     async fn wait_respects_reset_to_earlier_instant() {
         let deadline = Deadline::from_now(Duration::from_secs(60));
         let shorter = deadline.clone();
-        let reset = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            shorter.reset(Instant::now() + Duration::from_millis(20));
+        let (ready, pending) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let mut waiting = std::pin::pin!(shorter.wait());
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+            ready.send(()).unwrap();
+            waiting.await;
         });
-        tokio::time::timeout(Duration::from_secs(2), deadline.wait())
+        pending.await.expect("waiter armed");
+        deadline.reset(Instant::now() - Duration::from_millis(1));
+        tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
-            .expect("reset deadline should fire");
-        reset.await.expect("reset task panicked");
+            .expect("reset must wake the waiter")
+            .expect("waiter panicked");
         assert!(deadline.is_exceeded());
     }
 
