@@ -769,31 +769,7 @@ fn encode_state(state: &PrivateState) -> Result<Vec<u8>, PluginError> {
     })
 }
 
-trait BusinessCell {
-    fn load(&self)
-    -> Result<stravia_vendor_sdk::state::Snapshot, stravia_vendor_sdk::state::Error>;
-    fn compare_exchange(
-        &self,
-        revision: u64,
-        bytes: &[u8],
-    ) -> Result<(), stravia_vendor_sdk::state::Error>;
-}
-
-impl BusinessCell for stravia_vendor_sdk::state::Cell {
-    fn load(
-        &self,
-    ) -> Result<stravia_vendor_sdk::state::Snapshot, stravia_vendor_sdk::state::Error> {
-        stravia_vendor_sdk::state::Cell::load(self)
-    }
-
-    fn compare_exchange(
-        &self,
-        revision: u64,
-        bytes: &[u8],
-    ) -> Result<(), stravia_vendor_sdk::state::Error> {
-        stravia_vendor_sdk::state::Cell::compare_exchange(self, revision, Some(bytes))
-    }
-}
+use stravia_vendor_sdk::state::{AtomicCell, Update};
 
 fn read_state() -> Result<stravia_vendor_sdk::state::Cell, PluginError> {
     use stravia_vendor_sdk::state::{self, Scope};
@@ -804,7 +780,7 @@ fn read_state() -> Result<stravia_vendor_sdk::state::Cell, PluginError> {
 }
 
 fn prepare_session(
-    cell: &impl BusinessCell,
+    cell: &impl AtomicCell,
     provider: &ProviderSnapshot,
     seed: &str,
     router: &str,
@@ -817,27 +793,18 @@ fn prepare_session(
 }
 
 fn update_state<T>(
-    cell: &impl BusinessCell,
+    cell: &impl AtomicCell,
     mut update: impl FnMut(&mut PrivateState) -> T,
 ) -> Result<T, PluginError> {
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        let mut state = decode_state(snapshot.payload.as_deref())?;
+    cell.update(|payload| {
+        let mut state = decode_state(payload)?;
         let result = update(&mut state);
-        let bytes = encode_state(&state)?;
-        if snapshot.payload.as_deref() == Some(bytes.as_slice()) {
-            return Ok(result);
-        }
-        match cell.compare_exchange(snapshot.revision, &bytes) {
-            Ok(()) => return Ok(result),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(encode_state(&state)?), result))
+    })
 }
 
 fn advance_session(
-    cell: &impl BusinessCell,
+    cell: &impl AtomicCell,
     shape: SessionShape,
     turn: Option<&str>,
 ) -> Result<SessionShape, PluginError> {
@@ -956,7 +923,7 @@ mod session_tests {
         }
     }
 
-    impl BusinessCell for TestCell {
+    impl AtomicCell for TestCell {
         fn load(
             &self,
         ) -> Result<stravia_vendor_sdk::state::Snapshot, stravia_vendor_sdk::state::Error> {
@@ -966,7 +933,7 @@ mod session_tests {
         fn compare_exchange(
             &self,
             revision: u64,
-            bytes: &[u8],
+            bytes: Option<&[u8]>,
         ) -> Result<(), stravia_vendor_sdk::state::Error> {
             let mut snapshot = self.snapshot.borrow_mut();
             if let Some(payload) = self.concurrent_payload.borrow_mut().take() {
@@ -977,7 +944,7 @@ mod session_tests {
                 return Err(stravia_vendor_sdk::state::Error::Conflict);
             }
             snapshot.revision += 1;
-            snapshot.payload = Some(bytes.to_vec());
+            snapshot.payload = bytes.map(<[u8]>::to_vec);
             Ok(())
         }
     }

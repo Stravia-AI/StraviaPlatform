@@ -8,11 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use stravia_vendor_common::common;
+pub(crate) use stravia_vendor_common::oauth::pkce_s256_challenge;
+use stravia_vendor_common::{common, oauth};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
     read_http_body,
@@ -83,7 +82,7 @@ pub(crate) fn execute(
 
 fn start_deep_control(host: &GuestHost) -> Result<AuthResponse, PluginError> {
     let uuid = uuid::Uuid::new_v4().to_string();
-    let verifier = generate_pkce_verifier();
+    let verifier = oauth::random_base64url::<32>();
     let challenge = pkce_s256_challenge(&verifier);
     let login_url = format!(
         "{CURSOR_LOGIN_BASE_URL}/loginDeepControl?challenge={}&uuid={}&mode=login&redirectTarget=cli&surface=grok-build",
@@ -332,31 +331,8 @@ fn build_credentials(
     }
 }
 
-fn generate_pkce_verifier() -> String {
-    let mut bytes = [0u8; 32];
-    let first = uuid::Uuid::new_v4();
-    let second = uuid::Uuid::new_v4();
-    bytes[0..16].copy_from_slice(first.as_bytes());
-    bytes[16..32].copy_from_slice(second.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub(crate) fn pkce_s256_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-}
-
 fn decode_jwt_claims(token: &str) -> JwtClaims {
-    let Some(payload_b64) = token.split('.').nth(1) else {
-        return JwtClaims::default();
-    };
-    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
-    else {
-        return JwtClaims::default();
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+    let Some(value) = oauth::unverified_jwt_claims(token, true) else {
         return JwtClaims::default();
     };
     JwtClaims {

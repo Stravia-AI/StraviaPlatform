@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stravia_vendor_sdk::{
     PluginError,
-    state::{self, Cell, Error, Scope},
+    state::{self, AtomicCell, Cell, Scope, Update},
 };
 
 const UNKNOWN: &str = "unreadable-tools-used-before-summary";
@@ -75,9 +75,8 @@ pub(crate) fn open() -> Result<Cell, PluginError> {
 }
 
 fn merge(cell: &Cell, names: &[String]) -> Result<Ledger, PluginError> {
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        let mut ledger: Ledger = match snapshot.payload.as_deref() {
+    cell.update(|payload| {
+        let mut ledger: Ledger = match payload {
             Some(bytes) => serde_json::from_slice(bytes)
                 .map_err(|_| crate::invalid("invalid Claude tool provenance state"))?,
             None => Ledger::default(),
@@ -87,12 +86,8 @@ fn merge(cell: &Cell, names: &[String]) -> Result<Ledger, PluginError> {
         }
         let bytes = serde_json::to_vec(&ledger)
             .map_err(|_| crate::invalid("cannot encode Claude tool provenance"))?;
-        match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
-            Ok(()) => return Ok(ledger),
-            Err(Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(bytes), ledger))
+    })
 }
 
 /// Native transcript seeding extracts tool-use names and sorts the seed before insertion.

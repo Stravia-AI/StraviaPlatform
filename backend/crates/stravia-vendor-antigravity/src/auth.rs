@@ -1,11 +1,11 @@
 use crate::client;
+#[cfg(test)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use stravia_vendor_common::common::{oauth_token_error, plugin_error};
+use stravia_vendor_common::oauth;
 use stravia_vendor_sdk::guest::auth_failure;
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
@@ -89,8 +89,8 @@ fn invalid(message: &str) -> PluginError {
 fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, PluginError> {
     let session = Session {
         version: 1,
-        state: random(),
-        verifier: random(),
+        state: oauth::random_hex(2),
+        verifier: oauth::random_hex(2),
         redirect_uri: REDIRECT_URI.into(),
         values: BTreeMap::new(),
         expires_at_unix_ms: None,
@@ -99,8 +99,7 @@ fn start(host: &GuestHost, provider: &ProviderSnapshot) -> Result<AuthResponse, 
         retired_business: false,
         login_step: None,
     };
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(session.verifier.as_bytes()));
+    let challenge = oauth::pkce_s256_challenge(&session.verifier);
     let mut authorize = url::Url::parse(AUTHORIZE_URL)
         .map_err(|_| invalid("OAuth authorization endpoint is invalid"))?;
     authorize.query_pairs_mut().extend_pairs([
@@ -491,7 +490,7 @@ fn token_values(
     if let Some(claims) = token
         .get("id_token")
         .and_then(Value::as_str)
-        .and_then(identity_claims)
+        .and_then(|token| oauth::unverified_jwt_claims(token, false))
     {
         for (claim, key) in [("sub", "account_id"), ("email", "email"), ("name", "name")] {
             if let Some(value) = claims
@@ -517,20 +516,12 @@ fn token_values(
                         "Google OAuth token expiry is malformed",
                     )
                 })?;
-            Some(now().saturating_add(seconds.saturating_mul(1000)))
+            Some(oauth::unix_millis().saturating_add(seconds.saturating_mul(1000)))
         }
         None => None,
     };
     Ok((values, expires))
 }
-fn identity_claims(token: &str) -> Option<Value> {
-    let part = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(part)
-        .ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
 pub(crate) fn bound_project(
     host: &GuestHost,
     provider: &ProviderSnapshot,
@@ -700,19 +691,6 @@ pub(crate) fn save(host: &GuestHost, session: &Session) -> Result<(), PluginErro
         &serde_json::to_vec(session)
             .map_err(|_| invalid("Antigravity OAuth state could not be encoded"))?,
     )
-}
-fn random() -> String {
-    format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    )
-}
-fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

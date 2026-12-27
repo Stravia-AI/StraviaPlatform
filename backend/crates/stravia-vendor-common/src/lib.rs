@@ -8,6 +8,7 @@ pub mod allowance;
 pub mod common;
 pub mod connection_check;
 pub mod gemini;
+pub mod oauth;
 pub mod origin;
 pub mod plan;
 pub mod thinking;

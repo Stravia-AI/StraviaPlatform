@@ -1320,28 +1320,22 @@ fn record_sticky_turn_state(
         stravia_vendor_sdk::state::Scope::Conversation,
         "codex-turn-state",
     )?;
-    loop {
-        let current = cell.load()?;
-        let prior: Option<StickyTurnState> = current
-            .payload
-            .as_deref()
+    use stravia_vendor_sdk::state::{AtomicCell, Update};
+    cell.update(|payload| {
+        let prior: Option<StickyTurnState> = payload
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| invalid("Codex turn state is invalid"))?;
         if prior.as_ref().is_some_and(|state| state.key == key) {
-            return Ok(());
+            return Ok(Update::Keep(()));
         }
         let payload = serde_json::to_vec(&StickyTurnState {
             key: key.clone(),
             value: value.to_owned(),
         })
         .map_err(|_| invalid("Codex turn state could not be encoded"))?;
-        match cell.compare_exchange(current.revision, Some(&payload)) {
-            Ok(()) => return Ok(()),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(payload), ()))
+    })
 }
 
 pub(super) fn start_responses_http(
@@ -1517,20 +1511,11 @@ fn save_websocket_snapshot(
         snapshot: &snapshot,
     })
     .map_err(|_| invalid("Codex WebSocket handshake tip could not be encoded"))?;
-    loop {
-        let current = tip.load()?;
-        match tip.compare_exchange(current.revision, Some(&payload)) {
-            Ok(()) => break,
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+    use stravia_vendor_sdk::state::{AtomicCell, Update};
+    tip.update(|_| Ok(Update::Write(Some(payload.clone()), ())))?;
     let cell = stravia_vendor_sdk::state::open_volatile("codex-ws-handshakes")?;
-    loop {
-        let current = cell.load()?;
-        let mut snapshots: WebSocketHandshakeSnapshots = current
-            .payload
-            .as_deref()
+    cell.update(|payload| {
+        let mut snapshots: WebSocketHandshakeSnapshots = payload
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| invalid("Codex WebSocket handshake state is invalid"))?
@@ -1567,12 +1552,8 @@ fn save_websocket_snapshot(
             serde_json::to_writer(&mut payload, &snapshots)
                 .map_err(|_| invalid("Codex WebSocket handshake state could not be encoded"))?;
         }
-        match cell.compare_exchange(current.revision, Some(&payload)) {
-            Ok(()) => return Ok(()),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(payload), ()))
+    })
 }
 
 /// The native continuation the frame actually asks the upstream to resume.

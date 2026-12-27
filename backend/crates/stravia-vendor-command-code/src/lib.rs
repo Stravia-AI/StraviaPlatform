@@ -540,23 +540,21 @@ fn ensure_initialized(
     installation_id: &str,
     session_id: &str,
 ) -> Result<(), PluginError> {
-    use stravia_vendor_sdk::state::{self, Error as StateError, Scope};
+    use stravia_vendor_sdk::state::{self, AtomicCell, Scope, Update};
 
     // The cell is bound by the host to this conversation checkpoint; it never
     // stores credentials, and its fixed-size payload does not grow with turns.
     let cell = state::open(Scope::Conversation, "command-code-startup-attempted-v1")
         .map_err(PluginError::from)?;
     let identity = format!("{installation_id}:{session_id}");
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        if snapshot.payload.as_deref() == Some(identity.as_bytes()) {
-            return Ok(());
+    let claimed = cell.update(|payload| {
+        if payload == Some(identity.as_bytes()) {
+            return Ok(Update::Keep(false));
         }
-        match cell.compare_exchange(snapshot.revision, Some(identity.as_bytes())) {
-            Ok(()) => break,
-            Err(StateError::Conflict) => continue,
-            Err(err) => return Err(err.into()),
-        }
+        Ok(Update::Write(Some(identity.as_bytes().to_vec()), true))
+    })?;
+    if !claimed {
+        return Ok(());
     }
     // Network I/O is deliberately outside the CAS reducer. The CLI likewise
     // marks fingerprint initialization before its best-effort request.

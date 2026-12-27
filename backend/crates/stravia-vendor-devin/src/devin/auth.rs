@@ -5,6 +5,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use stravia_vendor_common::oauth::{self, build_url};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
     read_http_body,
@@ -80,8 +81,7 @@ fn start(
     }
     let manual = redirect_uri == MANUAL_REDIRECT_URI;
     let code_verifier = derive_verifier(&state, &redirect_uri);
-    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(code_verifier.as_bytes()));
+    let challenge = oauth::pkce_s256_challenge(&code_verifier);
     let auth_url = if manual {
         // 与 `devin auth login --force-manual-token-flow` 打印的链接一致：不带 redirect_uri，
         // 页面登录后直接展示授权码，由用户粘贴回来再用 code_verifier 兑换。
@@ -138,7 +138,7 @@ fn exchange(
     provider: &ProviderSnapshot,
     callback_url: &str,
 ) -> Result<AuthResponse, PluginError> {
-    let pending = read_pending(host)?;
+    let pending: PendingAuth = oauth::read_state(host, "Devin auth", ErrorKind::Invalid)?;
     if pending.manual {
         let code = manual_code(callback_url).ok_or_else(|| {
             error(
@@ -367,14 +367,6 @@ fn credentials_response(
     }
 }
 
-fn read_pending(host: &GuestHost) -> Result<PendingAuth, PluginError> {
-    let bytes = host
-        .read_private_state()?
-        .ok_or_else(|| error(ErrorKind::Invalid, "Devin auth session state is missing"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|_| error(ErrorKind::Invalid, "Devin auth session state is invalid"))
-}
-
 fn credential<'a>(provider: &'a ProviderSnapshot, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| {
         provider
@@ -399,13 +391,6 @@ fn derive_verifier(state: &str, redirect_uri: &str) -> String {
     digest.update([0]);
     digest.update(redirect_uri.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.finalize())
-}
-
-fn build_url(base: &str, params: &[(&str, &str)]) -> String {
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(params.iter().copied())
-        .finish();
-    format!("{base}?{query}")
 }
 
 /// 手动模式粘贴的内容：授权页展示的授权码本身，或包含 `code=` 的回调 URL/查询串。
