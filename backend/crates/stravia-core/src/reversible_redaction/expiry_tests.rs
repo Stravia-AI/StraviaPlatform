@@ -59,10 +59,12 @@ async fn agent_message_generated_header_cannot_bypass_credential_protection() {
         ("agent", "body", false),
         ("synthetic-sensitive-label", "body", true),
         ("known-label", "body", true),
+        // 正文自带 From/To 时不会补头，但原生出站仍会发送 author。
+        ("agent", "From: a\nTo: b\nPayload: hi", false),
         (
             "synthetic-sensitive-label",
             "From: a\nTo: b\nPayload: hi",
-            false,
+            true,
         ),
     ] {
         let agent = AgentMessageBlock {
