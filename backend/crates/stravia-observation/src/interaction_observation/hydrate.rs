@@ -300,13 +300,6 @@ terminal_events!(
     super::query::map_sqlite_events,
     hydrate_sqlite_transaction
 );
-terminal_events!(
-    terminal_events_postgres,
-    sqlx::PgConnection<'_>,
-    sqlx::Postgres,
-    super::query::map_postgres_events,
-    hydrate_postgres_transaction
-);
 
 /// 在建索引事务内回填可检索事件的载荷；行与池读取共用同一份查询。
 macro_rules! transaction_hydrator {

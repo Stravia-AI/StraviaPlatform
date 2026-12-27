@@ -3,7 +3,6 @@
 //! 索引只存规范化词元；进度与段一起提交，正文回填或写入失败时保留原索引。
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use sqlx::{PgPool, SqlitePool};
@@ -13,8 +12,7 @@ use super::{
     search_text::{Token, tokenize},
 };
 use crate::interaction_observation::{
-    ObservationEvent, eligible, index_events_postgres, index_events_sqlite,
-    terminal_events_postgres, terminal_events_sqlite,
+    ObservationEvent, eligible, index_events_sqlite, terminal_events_sqlite,
 };
 
 const EVENT_BATCH: i64 = 500;
@@ -185,150 +183,6 @@ async fn write_segments(
     Ok(())
 }
 
-struct PostgresSegment {
-    sequence: i64,
-    occurred_at: i64,
-    weight: i32,
-    ordinal: i64,
-    start: i64,
-    end: i64,
-    tokens: String,
-}
-
-impl PostgresSegment {
-    fn new(event: &IndexText, segment: &Segment<'_>) -> Self {
-        // 词元只含字母与数字；显式位置保留短语相邻关系，不依赖 PostgreSQL 文本检索配置。
-        let cap = segment
-            .tokens
-            .iter()
-            .map(|token| token.text.len() + 7)
-            .sum();
-        let mut tokens = String::with_capacity(cap);
-        for (position, token) in segment.tokens.iter().enumerate() {
-            if position != 0 {
-                tokens.push(' ');
-            }
-            write!(tokens, "'{}':{}", token.text, position + 1)
-                .expect("writing to a String cannot fail");
-        }
-        Self {
-            sequence: event.sequence,
-            occurred_at: event.occurred_at,
-            weight: event.weight,
-            ordinal: segment.ordinal,
-            start: segment.start,
-            end: segment.end,
-            tokens,
-        }
-    }
-}
-
-enum PostgresPage {
-    Prepared(Vec<PostgresSegment>),
-    Events(Vec<ObservationEvent>),
-}
-
-// 每批 128 段以固定 10 个数组参数 UNNEST 写入，复用单条 prepared statement 并限制单次包体与内存占用。
-const PG_SEGMENTS_PER_INSERT: usize = 128;
-
-async fn write_postgres_segments(
-    tx: &mut sqlx::PgConnection<'_>,
-    pages: &[(&str, &str, &str, &[PostgresSegment])],
-) -> anyhow::Result<()> {
-    let mut remaining: usize = pages.iter().map(|page| page.3.len()).sum();
-    if remaining == 0 {
-        return Ok(());
-    }
-    const SQL: &str = "INSERT INTO history_search_segments \
-        (interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) \
-        SELECT interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens::tsvector \
-        FROM UNNEST($1::text[],$2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::integer[],$7::bigint[],$8::bigint[],$9::bigint[],$10::text[]) \
-        AS t(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)";
-    let cap = remaining.min(PG_SEGMENTS_PER_INSERT);
-    let mut interaction_ids = Vec::with_capacity(cap);
-    let mut principals = Vec::with_capacity(cap);
-    let mut roots = Vec::with_capacity(cap);
-    let mut sequences = Vec::with_capacity(cap);
-    let mut ordinals = Vec::with_capacity(cap);
-    let mut weights = Vec::with_capacity(cap);
-    let mut occurred_ats = Vec::with_capacity(cap);
-    let mut starts = Vec::with_capacity(cap);
-    let mut ends = Vec::with_capacity(cap);
-    let mut tokens = Vec::with_capacity(cap);
-    for &(interaction, principal, root, segments) in pages {
-        for segment in segments {
-            interaction_ids.push(interaction);
-            principals.push(principal);
-            roots.push(root);
-            sequences.push(segment.sequence);
-            ordinals.push(segment.ordinal);
-            weights.push(segment.weight);
-            occurred_ats.push(segment.occurred_at);
-            starts.push(segment.start);
-            ends.push(segment.end);
-            tokens.push(segment.tokens.as_str());
-            remaining -= 1;
-            if remaining != 0 && tokens.len() < cap {
-                continue;
-            }
-            sqlx::query(SQL)
-                .bind(&interaction_ids)
-                .bind(&principals)
-                .bind(&roots)
-                .bind(&sequences)
-                .bind(&ordinals)
-                .bind(&weights)
-                .bind(&occurred_ats)
-                .bind(&starts)
-                .bind(&ends)
-                .bind(&tokens)
-                .execute(&mut *tx)
-                .await?;
-            interaction_ids.clear();
-            principals.clear();
-            roots.clear();
-            sequences.clear();
-            ordinals.clear();
-            weights.clear();
-            occurred_ats.clear();
-            starts.clear();
-            ends.clear();
-            tokens.clear();
-        }
-    }
-    Ok(())
-}
-
-async fn insert_postgres(
-    tx: &mut sqlx::PgConnection<'_>,
-    interaction: &str,
-    principal: &str,
-    root: &str,
-    page: PostgresPage,
-) -> anyhow::Result<()> {
-    let events = match page {
-        PostgresPage::Prepared(rows) => {
-            return write_postgres_segments(tx, &[(interaction, principal, root, rows.as_slice())])
-                .await;
-        }
-        PostgresPage::Events(events) => events,
-    };
-    // 活动页、超预算重建和过期快照按小批写出，避免整轮的分词结果同时驻留。
-    let mut rows = Vec::with_capacity(PG_SEGMENTS_PER_INSERT);
-    for event in index_texts(events) {
-        let tokens = tokenize(&event.text);
-        for segment in segments(&tokens) {
-            rows.push(PostgresSegment::new(&event, &segment));
-            if rows.len() == PG_SEGMENTS_PER_INSERT {
-                write_postgres_segments(tx, &[(interaction, principal, root, rows.as_slice())])
-                    .await?;
-                rows.clear();
-            }
-        }
-    }
-    write_postgres_segments(tx, &[(interaction, principal, root, rows.as_slice())]).await
-}
-
 fn is_terminal_status(status: &str) -> bool {
     status != "running" && status != "waiting_client"
 }
@@ -446,106 +300,6 @@ async fn sqlite_work(
     ))
 }
 
-// 集合式无锁预检与锁后复核共用同一份查询；仅在已持进度行锁后复核才用于决定写入，避免多实例倒退。
-async fn postgres_read_work(
-    conn: &mut sqlx::PgConnection<'_>,
-    interactions: &[&str],
-) -> anyhow::Result<Vec<(String, IndexWork)>> {
-    if interactions.is_empty() {
-        return Ok(Vec::new());
-    }
-    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT i.id,i.principal,i.root_id,i.status,i.last_event_sequence,({}), \
-                    p.last_event_sequence,p.indexed_terminal, \
-                    COALESCE((SELECT MAX(e.sequence) FROM observation_events e WHERE e.interaction_id=i.id),0), \
-                    CASE WHEN p.interaction_id IS NULL THEN EXISTS(SELECT 1 FROM history_search_segments s WHERE s.interaction_id=i.id) ELSE FALSE END \
-             FROM interaction_observations i \
-             LEFT JOIN history_search_progress p ON p.interaction_id=i.id \
-             WHERE i.id = ANY($1) \
-             ORDER BY i.id",
-            eligible("i")
-        )
-    });
-    type Row = (
-        String,
-        String,
-        String,
-        String,
-        i64,
-        bool,
-        Option<i64>,
-        Option<bool>,
-        i64,
-        bool,
-    );
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(SQL.as_str()))
-        .bind(interactions)
-        .fetch_all(conn)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, principal, root, status, end, member, last, indexed, latest, orphan_segments)| {
-                let work = if !member {
-                    if last.is_some() || orphan_segments {
-                        IndexWork::Remove
-                    } else {
-                        IndexWork::Current
-                    }
-                } else {
-                    index_work(
-                        principal,
-                        root,
-                        &status,
-                        end,
-                        last.unwrap_or(0),
-                        indexed.unwrap_or(false),
-                        latest,
-                    )
-                };
-                (id, work)
-            },
-        )
-        .collect())
-}
-
-// 清理先锁 Interaction，再锁进度。KEY SHARE 不阻塞前台普通 UPDATE；即便要清理
-// 的孤儿段没有进度，也必须和同一 Interaction 的重建互斥。PostgreSQL 会先锁住
-// ON CONFLICT 的目标行再判断 WHERE；恒假条件只取锁，不创建重复版本。RETURNING
-// 因而只给出新建的行，读写快照漂移时可在移交单项重建前撤掉这些临时进度。
-async fn lock_postgres_work(
-    tx: &mut sqlx::PgConnection<'_>,
-    ids: &[&str],
-) -> anyhow::Result<(Vec<(String, IndexWork)>, HashSet<String>)> {
-    let locked: Vec<String> = sqlx::query_scalar(
-        "SELECT i.id FROM interaction_observations i WHERE i.id = ANY($1) ORDER BY i.id FOR KEY SHARE OF i",
-    ).bind(ids).fetch_all(&mut *tx).await?;
-    if locked.is_empty() {
-        return Ok((Vec::new(), HashSet::new()));
-    }
-    let inserted: Vec<String> = sqlx::query_scalar(
-        "INSERT INTO history_search_progress AS p (interaction_id) \
-         SELECT id FROM UNNEST($1::text[]) AS id ORDER BY id \
-         ON CONFLICT (interaction_id) DO UPDATE SET last_event_sequence = p.last_event_sequence \
-         WHERE FALSE RETURNING interaction_id",
-    )
-    .bind(&locked)
-    .fetch_all(&mut *tx)
-    .await?;
-    let ids: Vec<_> = locked.iter().map(String::as_str).collect();
-    let work = postgres_read_work(tx, &ids).await?;
-    Ok((work, inserted.into_iter().collect()))
-}
-
-async fn postgres_work(
-    tx: &mut sqlx::PgConnection<'_>,
-    interaction: &str,
-) -> anyhow::Result<IndexWork> {
-    let (mut work, _) = lock_postgres_work(tx, &[interaction]).await?;
-    Ok(work.pop().map_or(IndexWork::Current, |(_, work)| work))
-}
-
 // 返回值表示本批之后是否还需再调用一次。进度统一记录 Interaction 的末事件序号，
 // 避免状态重算写入的无事件序号让对账永不收敛。
 macro_rules! index_in_tx {
@@ -621,16 +375,6 @@ index_in_tx!(
     SqlitePage::Events,
     SqlitePage,
     insert_sqlite
-);
-index_in_tx!(
-    index_postgres_in_tx,
-    sqlx::PgConnection<'_>,
-    postgres_work,
-    "UPDATE history_search_progress SET last_event_sequence=$2,indexed_terminal=$3 WHERE interaction_id=$1",
-    index_events_postgres,
-    PostgresPage::Events,
-    PostgresPage,
-    insert_postgres
 );
 
 /// 预检后在写事务内复核并推进一次索引。返回是否仍需分页；失败时段和进度一起回滚。
@@ -739,13 +483,6 @@ macro_rules! prepare_events {
         }
     };
 }
-prepare_events!(
-    prepare_postgres,
-    sqlx::PgConnection<'_>,
-    "substr(e.attrs,GREATEST(1,octet_length(e.attrs)-$3+1))",
-    "substr(e.envelope,GREATEST(1,octet_length(e.envelope)-$3+1))",
-    terminal_events_postgres
-);
 prepare_events!(
     prepare_sqlite,
     sqlx::SqliteConnection<'_>,
@@ -860,214 +597,58 @@ pub async fn index_sqlite_batch(
     Ok(more)
 }
 
-/// 预检并在预算内于事务外准备终态分词向量，再在短写事务内复核并推进一次索引。
-/// 返回是否仍需分页；失败时段和进度一起回滚。
+/// 使用 PG18 事务水位消费同一交互；按项目授权的检索仍由 search_store 负责。
 pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<bool> {
-    let mut reader = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    use crate::pg18::history_search::{BATCH, InteractionKey, PgTsvectorSearchBackend};
+    let sql = format!(
+        "SELECT i.partition_day,i.principal FROM interaction_observations i WHERE i.id=$1 AND ({})",
+        eligible("i")
+    );
+    let key: Option<(chrono::NaiveDate, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(interaction)
+        .fetch_optional(pool)
         .await?;
-    let mut work = postgres_read_work(&mut reader, &[interaction]).await?;
-    let mut pages = prepare_postgres(&mut reader, &work).await?;
-    reader.commit().await?;
-    let Some((_, work)) = work.pop() else {
+    let Some((day, principal)) = key else {
+        let mut tx = pool.begin().await?;
+        sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
+            .bind(interaction)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM history_search_interactions WHERE interaction_id=$1")
+            .bind(interaction)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         return Ok(false);
     };
-    if matches!(work, IndexWork::Current) {
-        return Ok(false);
-    }
-    let mut budget = PREPARE_BYTES;
-    let rebuild = pages
-        .remove(interaction)
-        .and_then(|events| Rebuild::within_budget(work, events, &mut budget));
-    let prepared = match rebuild {
-        Some(rebuild) => {
-            let (snapshot, rows) = rebuild.prepare(PostgresSegment::new).await?;
-            Some((snapshot, PostgresPage::Prepared(rows)))
-        }
-        None => None,
-    };
-    let mut tx = pool.begin_write().await?;
-    let more = index_postgres_in_tx(&mut tx, interaction, prepared).await?;
-    tx.commit().await?;
-    Ok(more)
+    let n = PgTsvectorSearchBackend::consume(
+        pool,
+        InteractionKey {
+            principal: &principal,
+            day,
+            interaction_id: interaction,
+        },
+    )
+    .await?;
+    Ok(n >= BATCH)
 }
 
-/// 批量维护多个 PostgreSQL Interaction 的历史检索索引：
-/// 1. 事务外以只读快照集合式预检并跳过已终结且无变化的项，避免无谓行锁与事务；
-/// 2. 预算内的终态重建在事务外并行分词并打包为 tsvector，随后在单次短写事务内按
-///    `interaction_observations (ORDER BY id FOR KEY SHARE)` → `history_search_progress (ORDER BY interaction_id FOR UPDATE)`
-///    顺序加锁复核并集合式落盘（段与进度同事务原子提交）；
-/// 3. 超出预处理预算的大交互、活动态分页或快照漂移项各自走独立短事务流式写入，不让慢项持有同批其它行的锁。
-///
-/// 返回仍需继续分页的 Interaction ID 列表。空批次不占连接。
 pub(crate) async fn index_postgres_batch(
     pool: &PgPool,
     interactions: &[String],
 ) -> anyhow::Result<Vec<String>> {
-    if interactions.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut unique: Vec<&str> = interactions.iter().map(String::as_str).collect();
-    unique.sort_unstable();
-    unique.dedup();
-
-    let mut reader = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
-    let prechecked = postgres_read_work(&mut reader, &unique).await?;
-    let mut pages = prepare_postgres(&mut reader, &prechecked).await?;
-    let mut fast_removals = Vec::new();
-    let mut to_prepare = Vec::new();
-    let mut fallback_ids = Vec::new();
-    let mut budget = PREPARE_BYTES;
-    for (id, work) in prechecked {
-        match work {
-            IndexWork::Current => {}
-            IndexWork::Remove => fast_removals.push(id),
-            IndexWork::Write { terminal: true, .. } => {
-                if let Some(events) = pages.remove(&id) {
-                    match Rebuild::within_budget(work, events, &mut budget) {
-                        Some(rebuild) => to_prepare.push((id, rebuild)),
-                        None => fallback_ids.push(id),
-                    }
-                } else {
-                    fallback_ids.push(id);
-                }
-            }
-            IndexWork::Write {
-                terminal: false, ..
-            } => fallback_ids.push(id),
+    let mut remaining = Vec::new();
+    let mut seen = HashSet::new();
+    for id in interactions {
+        if seen.insert(id) && index_postgres(pool, id).await? {
+            remaining.push(id.clone());
         }
     }
-    // 事件、主体及进度来自同一只读快照。先归还连接，分词不占连接或行锁。
-    reader.commit().await?;
-
-    if fast_removals.is_empty() && to_prepare.is_empty() && fallback_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let prepared: HashMap<String, (IndexWork, Vec<PostgresSegment>)> = stream::iter(to_prepare)
-        .map(|(id, rebuild)| async move {
-            Ok::<_, anyhow::Error>((id, rebuild.prepare(PostgresSegment::new).await?))
-        })
-        .buffered(4)
-        .try_collect()
-        .await?;
-
-    if !fast_removals.is_empty() || !prepared.is_empty() {
-        let mut fast_ids: Vec<&str> = Vec::with_capacity(fast_removals.len() + prepared.len());
-        fast_ids.extend(fast_removals.iter().map(String::as_str));
-        fast_ids.extend(prepared.keys().map(String::as_str));
-
-        let mut tx = pool.begin_write().await?;
-        let (fresh, inserted) = lock_postgres_work(&mut tx, &fast_ids).await?;
-        if !fresh.is_empty() {
-            let mut delete_seg_ids: Vec<String> = Vec::new();
-            let mut delete_prog_ids: Vec<String> = Vec::new();
-            let mut progress_ids: Vec<String> = Vec::new();
-            let mut progress_seqs: Vec<i64> = Vec::new();
-            let mut progress_terminals: Vec<bool> = Vec::new();
-            let mut write_entries: Vec<(String, String, String)> = Vec::new();
-
-            for (id, work) in fresh {
-                match work {
-                    IndexWork::Current => {}
-                    IndexWork::Remove => {
-                        delete_prog_ids.push(id.clone());
-                        delete_seg_ids.push(id);
-                    }
-                    ref write_work @ IndexWork::Write {
-                        ref principal,
-                        ref root,
-                        last_event_sequence,
-                        latest,
-                        terminal,
-                        rebuild,
-                        ..
-                    } => {
-                        let matches_prepared = prepared
-                            .get(&id)
-                            .is_some_and(|(snapshot, _)| snapshot == write_work);
-                        if matches_prepared {
-                            if rebuild {
-                                delete_seg_ids.push(id.clone());
-                            }
-                            progress_ids.push(id.clone());
-                            progress_seqs.push(last_event_sequence.max(latest));
-                            progress_terminals.push(terminal);
-                            write_entries.push((id, principal.clone(), root.clone()));
-                        } else {
-                            // 读写间状态或资格漂移：交由独立短事务重读，避免写入过期预处理结果。
-                            if inserted.contains(&id) {
-                                delete_prog_ids.push(id.clone());
-                            }
-                            fallback_ids.push(id);
-                        }
-                    }
-                }
-            }
-
-            if !delete_seg_ids.is_empty() {
-                sqlx::query("DELETE FROM history_search_segments WHERE interaction_id = ANY($1)")
-                    .bind(&delete_seg_ids)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            if !delete_prog_ids.is_empty() {
-                sqlx::query("DELETE FROM history_search_progress WHERE interaction_id = ANY($1)")
-                    .bind(&delete_prog_ids)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            if !write_entries.is_empty() {
-                let pages: Vec<_> = write_entries
-                    .iter()
-                    .map(|(id, principal, root)| {
-                        (
-                            id.as_str(),
-                            principal.as_str(),
-                            root.as_str(),
-                            prepared[id].1.as_slice(),
-                        )
-                    })
-                    .collect();
-                write_postgres_segments(&mut tx, &pages).await?;
-                sqlx::query(
-                    "UPDATE history_search_progress AS p \
-                     SET last_event_sequence = u.last_event_sequence, \
-                         indexed_terminal = u.indexed_terminal \
-                     FROM UNNEST($1::text[],$2::bigint[],$3::boolean[]) \
-                         AS u(interaction_id,last_event_sequence,indexed_terminal) \
-                     WHERE p.interaction_id = u.interaction_id",
-                )
-                .bind(&progress_ids)
-                .bind(&progress_seqs)
-                .bind(&progress_terminals)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-        tx.commit().await?;
-    }
-
-    let mut more = Vec::new();
-    for id in fallback_ids {
-        let mut tx = pool.begin_write().await?;
-        let needs_more = index_postgres_in_tx(&mut tx, &id, None).await?;
-        tx.commit().await?;
-        if needs_more {
-            more.push(id);
-        }
-    }
-    Ok(more)
+    Ok(remaining)
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        IndexText, IndexWork, PREPARE_BYTES, PostgresSegment, Rebuild, index_postgres_batch,
-        segments,
-    };
+    use super::{IndexWork, PREPARE_BYTES, Rebuild, index_postgres_batch, segments};
     use crate::interaction_observation::ObservationEvent;
 
     #[test]
@@ -1088,27 +669,6 @@ mod tests {
             let excerpt = &text[segment.start as usize..segment.end as usize];
             assert_eq!(super::tokenize(excerpt).len(), segment.tokens.len());
         }
-    }
-
-    #[test]
-    fn postgres_segment_formats_positional_tsvector() {
-        let event = IndexText {
-            sequence: 7,
-            occurred_at: 42,
-            weight: 3,
-            text: "alpha beta gamma".into(),
-        };
-        let tokens = super::tokenize(&event.text);
-        let segs = segments(&tokens);
-        assert_eq!(segs.len(), 1);
-        let pg = PostgresSegment::new(&event, &segs[0]);
-        assert_eq!(pg.sequence, 7);
-        assert_eq!(pg.occurred_at, 42);
-        assert_eq!(pg.weight, 3);
-        assert_eq!(pg.ordinal, 0);
-        assert_eq!(pg.start, 0);
-        assert_eq!(pg.end, 16);
-        assert_eq!(pg.tokens, "'alpha':1 'beta':2 'gamma':3");
     }
 
     #[test]
@@ -1354,22 +914,6 @@ mod tests {
         ).fetch_all(pool).await?;
         assert_eq!(indexed, [504, 505]);
 
-        // 媒体外壳和重复短引用不能依赖压缩后大小或去重后的正文长度限流。
-        let mut tx = pool.begin_write().await?;
-        let large = crate::storage_codec::encode(std::borrow::Cow::Owned(serde_json::to_vec(
-            &serde_json::json!({"role":"assistant", "content":"a".repeat(PREPARE_BYTES)}),
-        )?))?;
-        sqlx::query("INSERT INTO observation_events(sequence,occurred_at,interaction_id,run_id,kind,item_ordinal,complete,envelope) \
-            VALUES(506,506,'small','run-small','client_visible_content',0,TRUE,$1)").bind(large).execute(&mut *tx).await?;
-        sqlx::raw_sql("UPDATE interaction_observations SET last_event_sequence=506 WHERE id='small'; \
-            UPDATE interaction_observations SET last_event_sequence=507 WHERE id='peer'; \
-            INSERT INTO observation_events(sequence,occurred_at,interaction_id,kind) VALUES(507,507,'peer','user_input_recorded'); \
-            INSERT INTO observation_event_contents(sequence,ordinal,content_id) SELECT 507,n,content_id FROM observation_event_contents \
-            CROSS JOIN generate_series(0,9999) n WHERE sequence=505;").execute(&mut *tx).await?;
-        let work = super::postgres_read_work(&mut tx, &["small", "peer"]).await?;
-        assert!(super::prepare_postgres(&mut tx, &work).await?.is_empty());
-        tx.rollback().await?;
-
         // 极易压缩的工具参数物理体积很小，仍须走超大交互路径，正文不能丢失。
         let attrs = crate::storage_codec::encode(std::borrow::Cow::Owned(serde_json::to_vec(
             &serde_json::json!({"name":"bigtool", "input":"word ".repeat(PREPARE_BYTES / 4)}),
@@ -1385,14 +929,6 @@ mod tests {
         sqlx::query("UPDATE interaction_observations SET last_event_sequence=506 WHERE id='peer'")
             .execute(pool)
             .await?;
-        let mut reader = pool.begin().await?;
-        let work = super::postgres_read_work(&mut reader, &["peer"]).await?;
-        assert!(
-            super::prepare_postgres(&mut reader, &work)
-                .await?
-                .is_empty()
-        );
-        reader.commit().await?;
         assert!(index_postgres_batch(pool, &forward).await?.is_empty());
         let hits: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_search_segments WHERE event_sequence=506 AND tokens @@ to_tsquery('simple','bigtool')")
             .fetch_one(pool).await?;

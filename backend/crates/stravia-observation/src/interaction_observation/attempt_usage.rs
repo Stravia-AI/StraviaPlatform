@@ -113,7 +113,7 @@ impl AttemptUsageTx<'_, '_> {
                     .await?
             }
             Self::Postgres(tx) => {
-                sqlx::query_as(SQL)
+                sqlx::query_as("SELECT run_id,(extract(epoch from started_at)*1000)::bigint,input_tokens,output_tokens FROM target_attempt_observations WHERE id=$1 AND usage_recorded AND finished_at IS NOT NULL")
                     .bind(attempt_id)
                     .fetch_one(&mut **tx)
                     .await?

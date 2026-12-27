@@ -1,4 +1,4 @@
-//! PostgreSQL 18 并行存储路径。观测事务不得复用于结算。
+//! PostgreSQL 18 存储路径。包含结算的事务必须同步提交。
 pub mod batcher;
 pub mod billing;
 pub mod events;

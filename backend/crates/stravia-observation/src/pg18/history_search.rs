@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgTransaction, Row};
+use sqlx::{FromRow, PgPool, Row};
 use stravia_db::{CE_GIN_PARTITION_TABLES, DbPool, PartitionMaintainer};
 use stravia_runtime_contract::protocol::ir::{AiItem, content::item_content_units};
 
@@ -29,7 +29,7 @@ use crate::{
 #[path = "../history_recall/search_text.rs"]
 mod search_text;
 
-const BATCH: usize = 512;
+pub(crate) const BATCH: usize = 512;
 const SEGMENT: usize = 256;
 const OVERLAP: usize = 15;
 const VECTOR_LIMIT: usize = 1 << 20;
@@ -119,7 +119,7 @@ fn decode(frame: &[u8]) -> Result<Value> {
 
 // 正文引用按原顺序回填。LEFT JOIN 使越界、缺失或非本地正文均显式失败，不能跳过并推进水位。
 async fn bodies(
-    conn: &mut PgTransaction<'_>,
+    conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     key: InteractionKey<'_>,
     events: &[Event],
 ) -> Result<HashMap<i64, Vec<Body>>> {
@@ -278,18 +278,19 @@ impl PgTsvectorSearchBackend {
         PartitionMaintainer::new(self.pool.direct().clone())
     }
 
-    async fn consume(&self, key: InteractionKey<'_>) -> Result<usize> {
+    pub(crate) async fn consume(pool: &PgPool, key: InteractionKey<'_>) -> Result<usize> {
         // 竞争者可能只看到了当前批次的前缀。必须从胜者留下的水位重读，不能误报已追平。
         for _ in 0..3 {
-            if let Some(n) = self.try_consume(key).await? {
+            if let Some(n) = Self::try_consume(pool, key).await? {
                 return Ok(n);
             }
         }
         anyhow::bail!("history indexing progress changed concurrently")
     }
 
-    async fn try_consume(&self, key: InteractionKey<'_>) -> Result<Option<usize>> {
-        let mut tx = super::tier_b(&self.pool).await?;
+    async fn try_consume(pool: &PgPool, key: InteractionKey<'_>) -> Result<Option<usize>> {
+        let mut tx = pool.begin().await?;
+        sqlx::query(super::TIER_B).execute(&mut *tx).await?;
         let state = sqlx::query_as::<_,(String,String,i32,bool,DateTime<Utc>,i64)>("SELECT i.root_id,coalesce(h.last_commit_xid::text,'0'),coalesce(pg_column_size(strip(h.merged_tokens)),0),
                 (i.status NOT IN ('running','waiting_client')) IS DISTINCT FROM coalesce(h.indexed_terminal,false),i.started_at,coalesce(h.last_event_sequence,0)
             FROM interaction_observations i LEFT JOIN history_search_interactions h
@@ -379,19 +380,21 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
     async fn index_interaction(&self, key: InteractionKey<'_>) -> Result<usize> {
         validate_principal(key.principal)?;
         ensure!(valid(key.interaction_id), "invalid history interaction");
-        self.consume(key).await.map_err(|source| {
-            if let Some(sqlx::Error::Database(e)) = source.downcast_ref::<sqlx::Error>()
-                && e.code().as_deref() == Some("23514")
-                && e.constraint().is_none()
-            {
-                return MissingPartition {
-                    day: key.day,
-                    source,
+        Self::consume(&PgPool::from_native(self.pool.primary().clone()), key)
+            .await
+            .map_err(|source| {
+                if let Some(sqlx::Error::Database(e)) = source.downcast_ref::<sqlx::Error>()
+                    && e.code().as_deref() == Some("23514")
+                    && e.constraint().is_none()
+                {
+                    return MissingPartition {
+                        day: key.day,
+                        source,
+                    }
+                    .into();
                 }
-                .into();
-            }
-            source
-        })
+                source
+            })
     }
 
     async fn search_interactions(&self, s: Search<'_>) -> Result<Vec<Hit>> {

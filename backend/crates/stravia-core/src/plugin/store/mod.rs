@@ -265,6 +265,10 @@ impl PluginStore {
         }
     }
 
+    pub(crate) fn pg18_pool(&self) -> Option<&stravia_db::DbPool> {
+        self.pg18_pool.as_deref()
+    }
+
     pub(crate) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
         let db = self
             .pg18_pool

@@ -3,12 +3,17 @@ use super::*;
 // 上游错误按 Target 尝试计：尝试终态失败且错误来源为上游，含 capability 尝试。
 // 本地准备失败、未发送、取消、中断与观察丢失的尝试 error_source 不是上游或状态
 // 不是 failed，因此不会出现。明细随所属运行由保留期扫描删除。
-pub(super) fn upstream_error_select() -> String {
+pub(super) fn upstream_error_select(pg: bool) -> String {
+    let started = if pg {
+        "(extract(epoch from a.started_at)*1000)::bigint AS started_at"
+    } else {
+        "a.started_at"
+    };
     format!(
         "
 SELECT a.id,a.run_id,a.interaction_id,i.root_id,r.route_id,
 r.request_model AS model,r.model_display_name,
-a.started_at,a.duration_ms,a.backend_kind,a.provider_id,a.provider_name,
+{started},a.duration_ms,a.backend_kind,a.provider_id,a.provider_name,
 a.worker_id,a.worker_name,a.engine_id,a.upstream_model,
 a.image_count,a.input_characters,a.audio_duration_ms,
 i.api_key_id,i.api_key_name,COALESCE(NULLIF(a.project_id,''),i.project_id) AS project_id,i.project_name,
@@ -127,7 +132,7 @@ macro_rules! upstream_error_rows {
         let q: &UpstreamErrorQuery = $query;
         let window: &QueryWindow = $window;
         let identity: Option<&str> = $identity;
-        let select = upstream_error_select();
+        let select = upstream_error_select(<$db as sqlx::Database>::NAME == "PostgreSQL");
         let filtered = |columns: &str| {
             let mut sql = QueryBuilder::<$db>::new("SELECT ");
             sql.push(columns)
@@ -326,7 +331,7 @@ impl ObservationStore {
         let rows: Vec<UpstreamAttemptTiming> = match self {
             Self::Sqlite(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,image_count,input_characters,audio_duration_ms,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=? ORDER BY started_at,id")
                 .bind(run_id).fetch_all(pool).await?,
-            Self::Postgres(pool, _) => sqlx::query_as("SELECT id,started_at,duration_ms,status,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,image_count,input_characters,audio_duration_ms,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=$1 ORDER BY started_at,id")
+            Self::Postgres(pool, _) => sqlx::query_as("SELECT id,(extract(epoch from started_at)*1000)::bigint AS started_at,duration_ms,status,backend_kind,provider_id,provider_name,worker_id,worker_name,engine_id,upstream_model,image_count,input_characters,audio_duration_ms,CAST(status_code AS BIGINT) AS status_code,error_code,error_source FROM target_attempt_observations WHERE run_id=$1 ORDER BY started_at,id")
                 .bind(run_id).fetch_all(pool).await?,
         };
         Ok(rows)
@@ -342,18 +347,26 @@ impl ObservationStore {
         let (active, timestamp, id) = after.unwrap_or((false, 0, ""));
         let limit = limit.clamp(1, 500);
         // 同一语句共享快照。空页仍保留一行总数，避免越过末尾时把总数误报为零。
-        const SQL: &str = "WITH page AS (
-            SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,started_at,duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message
+        let (started, cursor) = if matches!(self, Self::Postgres(..)) {
+            (
+                "(extract(epoch from started_at)*1000)::bigint AS started_at",
+                "to_timestamp($4::bigint/1000.0)",
+            )
+        } else {
+            ("started_at", "$4")
+        };
+        let sql=format!("WITH page AS (
+            SELECT id,interaction_id,run_id,worker_id,engine_id,upstream_model,route_purpose,status,{started},duration_ms,image_count,input_characters,audio_duration_ms,error_code,error_message
             FROM target_attempt_observations
             WHERE backend_kind='worker' AND worker_id=$1
-              AND ($2 OR (status='running',started_at,id) < ($3,$4,$5))
+              AND ($2 OR (status='running',started_at,id) < ($3,{cursor},$5))
             ORDER BY (status='running') DESC,started_at DESC,id DESC LIMIT $6
         ) SELECT totals.total, page.* FROM (
             SELECT COUNT(*) AS total FROM target_attempt_observations WHERE backend_kind='worker' AND worker_id=$1
-        ) totals LEFT JOIN page ON TRUE ORDER BY (page.status='running') DESC,page.started_at DESC,page.id DESC";
+        ) totals LEFT JOIN page ON TRUE ORDER BY (page.status='running') DESC,page.started_at DESC,page.id DESC");
         macro_rules! page {
             ($pool:expr) => {{
-                let rows = sqlx::query(SQL)
+                let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(worker_id)
                     .bind(after.is_none())
                     .bind(active)

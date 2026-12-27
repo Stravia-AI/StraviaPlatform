@@ -155,57 +155,94 @@ pub fn eligible(alias: &str) -> String {
 // 所有授权列表与查询共享同一成员定义：`$1` 是交互发生时的项目，`$2` 是保留期截止时间。
 // 清理删除截止时间及以前的记录，因此回看使用严格大于的边界。
 // 清理保留运行中的记录，回看则仍会过滤已过期的运行中记录。
-fn listed(alias: &str, root: Option<&str>) -> String {
+fn listed(pg: bool, alias: &str, root: Option<&str>) -> String {
     let root = root
         .map(|root| format!(" AND {alias}.root_id={root}"))
         .unwrap_or_default();
+    let cutoff = if pg {
+        "to_timestamp($2::bigint/1000.0)"
+    } else {
+        "$2"
+    };
     format!(
-        "{alias}.project_id=$1 AND {alias}.last_active_at>$2{root} AND {}",
+        "{alias}.project_id=$1 AND {alias}.last_active_at>{cutoff}{root} AND {}",
         eligible(alias)
     )
 }
 
 /// 链路总数仍随保留期内的成员数线性增长：逐个链路找到一个可列成员即计入。
-pub(super) fn chain_count_sql() -> String {
+pub(super) fn chain_count_sql(pg: bool) -> String {
+    let cutoff = if pg {
+        "to_timestamp($2::bigint/1000.0)"
+    } else {
+        "$2"
+    };
     format!(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT root_id FROM interaction_observations WHERE project_id=$1 AND last_active_at>$2) d WHERE EXISTS (SELECT 1 FROM interaction_observations m WHERE {})",
-        listed("m", Some("d.root_id"))
+        "SELECT COUNT(*) FROM (SELECT DISTINCT root_id FROM interaction_observations WHERE project_id=$1 AND last_active_at>{cutoff}) d WHERE EXISTS (SELECT 1 FROM interaction_observations m WHERE {})",
+        listed(pg, "m", Some("d.root_id"))
     )
 }
 
 /// 每条链路由项目内最近活动的可列成员代表（同一时刻取 id 最小者）。
 /// 首成员与成员数只为本页链路计算，游标是代表成员的 (last_active_at, id)。
-pub(super) fn chain_page_sql() -> String {
+pub(super) fn chain_page_sql(pg: bool) -> String {
+    let (last, cursor, upper) = if pg {
+        (
+            "(extract(epoch from chains.last_active_at)*1000)::bigint",
+            "to_timestamp($3::bigint/1000.0)",
+            "'infinity'::timestamptz",
+        )
+    } else {
+        ("chains.last_active_at", "$3", "9223372036854775807")
+    };
     format!(
-        "WITH page AS MATERIALIZED (SELECT i.id,i.root_id,i.last_active_at,i.status FROM interaction_observations i WHERE {} AND i.last_active_at<=COALESCE($3,9223372036854775807) AND ($3 IS NULL OR i.last_active_at<$3 OR (i.last_active_at=$3 AND i.id>$4)) AND NOT EXISTS (SELECT 1 FROM interaction_observations n WHERE {} AND (n.last_active_at>i.last_active_at OR (n.last_active_at=i.last_active_at AND n.id<i.id))) ORDER BY i.last_active_at DESC,i.id LIMIT $5), chains AS MATERIALIZED (SELECT page.*,(SELECT h.id FROM interaction_observations h WHERE {} ORDER BY h.started_at,h.id LIMIT 1) AS head_id,(SELECT COUNT(*) FROM interaction_observations c WHERE {}) AS interactions FROM page) SELECT chains.root_id,chains.head_id,chains.last_active_at,chains.interactions,{},h.first_model_display_name,chains.id,h.principal FROM chains JOIN interaction_observations h ON h.id=chains.head_id ORDER BY chains.last_active_at DESC,chains.id",
-        listed("i", None),
-        listed("n", Some("i.root_id")),
-        listed("h", Some("page.root_id")),
-        listed("c", Some("page.root_id")),
+        "WITH page AS MATERIALIZED (SELECT i.id,i.root_id,i.last_active_at,i.status FROM interaction_observations i WHERE {} AND i.last_active_at<=COALESCE({cursor},{upper}) AND ({cursor} IS NULL OR i.last_active_at<{cursor} OR (i.last_active_at={cursor} AND i.id>$4)) AND NOT EXISTS (SELECT 1 FROM interaction_observations n WHERE {} AND (n.last_active_at>i.last_active_at OR (n.last_active_at=i.last_active_at AND n.id<i.id))) ORDER BY i.last_active_at DESC,i.id LIMIT $5), chains AS MATERIALIZED (SELECT page.*,(SELECT h.id FROM interaction_observations h WHERE {} ORDER BY h.started_at,h.id LIMIT 1) AS head_id,(SELECT COUNT(*) FROM interaction_observations c WHERE {}) AS interactions FROM page) SELECT chains.root_id,chains.head_id,{last},chains.interactions,{},h.first_model_display_name,chains.id,h.principal FROM chains JOIN interaction_observations h ON h.id=chains.head_id ORDER BY chains.last_active_at DESC,chains.id",
+        listed(pg, "i", None),
+        listed(pg, "n", Some("i.root_id")),
+        listed(pg, "h", Some("page.root_id")),
+        listed(pg, "c", Some("page.root_id")),
         display_status("chains.id", "chains.status")
     )
 }
 
-pub(super) fn member_count_sql() -> String {
+pub(super) fn member_count_sql(pg: bool) -> String {
+    let started = if pg {
+        "(extract(epoch from MIN(i.started_at))*1000)::bigint"
+    } else {
+        "MIN(i.started_at)"
+    };
     format!(
-        "SELECT COUNT(*),MIN(i.started_at) FROM interaction_observations i WHERE {}",
-        listed("i", Some("$3"))
+        "SELECT COUNT(*),{started} FROM interaction_observations i WHERE {}",
+        listed(pg, "i", Some("$3"))
     )
 }
 
-pub(super) fn member_page_sql() -> String {
+pub(super) fn member_page_sql(pg: bool) -> String {
+    let (started, cursor) = if pg {
+        (
+            "(extract(epoch from page.started_at)*1000)::bigint",
+            "to_timestamp($4::bigint/1000.0)",
+        )
+    } else {
+        ("page.started_at", "$4")
+    };
     format!(
-        "WITH page AS MATERIALIZED (SELECT i.id,i.principal,i.parent_interaction_id,i.started_at,i.status,i.first_model_display_name FROM interaction_observations i WHERE {} AND ($4 IS NULL OR i.started_at>$4 OR (i.started_at=$4 AND i.id>$5)) ORDER BY i.started_at,i.id LIMIT $6) SELECT page.id,p.id,COALESCE(({}),false),page.started_at,{},page.first_model_display_name,page.principal FROM page LEFT JOIN interaction_observations p ON p.id=page.parent_interaction_id AND p.project_id=$1 ORDER BY page.started_at,page.id",
-        listed("i", Some("$3")),
-        listed("p", Some("$3")),
+        "WITH page AS MATERIALIZED (SELECT i.id,i.principal,i.parent_interaction_id,i.started_at,i.status,i.first_model_display_name FROM interaction_observations i WHERE {} AND ({cursor} IS NULL OR i.started_at>{cursor} OR (i.started_at={cursor} AND i.id>$5)) ORDER BY i.started_at,i.id LIMIT $6) SELECT page.id,p.id,COALESCE(({}),false),{started},{},page.first_model_display_name,page.principal FROM page LEFT JOIN interaction_observations p ON p.id=page.parent_interaction_id AND p.project_id=$1 ORDER BY page.started_at,page.id",
+        listed(pg, "i", Some("$3")),
+        listed(pg, "p", Some("$3")),
         display_status("page.id", "page.status")
     )
 }
 
-pub(super) fn interaction_sql() -> String {
+pub(super) fn interaction_sql(pg: bool) -> String {
+    let started = if pg {
+        "(extract(epoch from i.started_at)*1000)::bigint"
+    } else {
+        "i.started_at"
+    };
     format!(
-        "SELECT i.id,i.root_id,p.id,i.started_at,r.ingress_protocol,i.principal FROM interaction_observations i LEFT JOIN interaction_observations p ON p.id=i.parent_interaction_id AND p.project_id=$1 JOIN inference_run_observations r ON r.id=i.root_run_id WHERE i.id=$4 AND {}",
-        listed("i", Some("$3"))
+        "SELECT i.id,i.root_id,p.id,{started},r.ingress_protocol,i.principal FROM interaction_observations i LEFT JOIN interaction_observations p ON p.id=i.parent_interaction_id AND p.project_id=$1 JOIN inference_run_observations r ON r.id=i.root_run_id WHERE i.id=$4 AND {}",
+        listed(pg, "i", Some("$3"))
     )
 }
 
@@ -271,9 +308,15 @@ where
     ids.push_unseparated(
         "), eligible_ids AS MATERIALIZED (SELECT DISTINCT i.id FROM requested req CROSS JOIN interaction_observations i WHERE i.id=req.id AND i.project_id=",
     );
-    sql.push_bind(project_id)
-        .push(" AND i.last_active_at>")
-        .push_bind(active_since)
+    sql.push_bind(project_id);
+    if DB::NAME == "PostgreSQL" {
+        sql.push(" AND i.last_active_at>to_timestamp(")
+            .push_bind(active_since)
+            .push("::bigint/1000.0)");
+    } else {
+        sql.push(" AND i.last_active_at>").push_bind(active_since);
+    }
+    sql
         .push(" AND (")
         .push(eligible("i"))
         .push(")) SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM (SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,e.rejection_id,e.kind,e.attrs,ROW_NUMBER() OVER (PARTITION BY e.interaction_id ORDER BY CASE WHEN e.kind='user_input_recorded' THEN 0 ELSE 1 END,e.sequence) AS rn FROM eligible_ids m JOIN observation_events e ON e.interaction_id=m.id WHERE e.kind='user_input_recorded' OR (e.kind='client_visible_content' AND e.item_ordinal IS NOT NULL AND e.complete)) ranked WHERE rn=1");
@@ -298,12 +341,12 @@ impl<'a> RecallScope<'a> {
         limit: usize,
     ) -> anyhow::Result<RecallChainPage> {
         let store = self.store;
-        let count_sql = chain_count_sql();
+        let count_sql = chain_count_sql(matches!(store, ObservationStore::Postgres(..)));
         let counts: Option<(i64,)> =
             fetch_optional!(store, count_sql, self.project_id, self.active_since);
         let (total,) =
             counts.ok_or_else(|| anyhow::anyhow!("recall chain count returned no row"))?;
-        let sql = chain_page_sql();
+        let sql = chain_page_sql(matches!(store, ObservationStore::Postgres(..)));
         let rows: Vec<ChainRow> = fetch_all!(
             store,
             sql,
@@ -355,7 +398,7 @@ impl<'a> RecallScope<'a> {
         limit: usize,
     ) -> anyhow::Result<Option<RecallMemberPage>> {
         let store = self.store;
-        let sql = member_count_sql();
+        let sql = member_count_sql(matches!(store, ObservationStore::Postgres(..)));
         let counts: Option<(i64, Option<i64>)> =
             fetch_optional!(store, sql, self.project_id, self.active_since, root_id);
         let (total, started_at) =
@@ -363,7 +406,7 @@ impl<'a> RecallScope<'a> {
         let Some(started_at) = started_at else {
             return Ok(None);
         };
-        let sql = member_page_sql();
+        let sql = member_page_sql(matches!(store, ObservationStore::Postgres(..)));
         let rows: Vec<MemberRow> = fetch_all!(
             store,
             sql,
@@ -406,7 +449,7 @@ impl<'a> RecallScope<'a> {
         interaction_id: &str,
     ) -> anyhow::Result<Option<RecallInteraction<'a>>> {
         let store = self.store;
-        let sql = interaction_sql();
+        let sql = interaction_sql(matches!(store, ObservationStore::Postgres(..)));
         let row: Option<InteractionRow> = fetch_optional!(
             store,
             sql,
@@ -418,7 +461,14 @@ impl<'a> RecallScope<'a> {
         let Some((id, root_id, parent_id, started_at, protocol, principal)) = row else {
             return Ok(None);
         };
-        let sql = "SELECT id,model_display_name,started_at FROM inference_run_observations WHERE interaction_id=$1".to_string();
+        let started = if matches!(store, ObservationStore::Postgres(..)) {
+            "(extract(epoch from started_at)*1000)::bigint"
+        } else {
+            "started_at"
+        };
+        let sql = format!(
+            "SELECT id,model_display_name,{started} FROM inference_run_observations WHERE interaction_id=$1"
+        );
         let rows: Vec<(String, Option<String>, i64)> = fetch_all!(store, sql, interaction_id);
         let runs = rows
             .into_iter()

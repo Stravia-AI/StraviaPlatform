@@ -155,7 +155,7 @@ impl ObservationStore {
             Self::Postgres(p, _) => {
                 let mut tx = p.begin().await?;
                 let rejected = sqlx::query("DELETE FROM rejected_request_observations WHERE occurred_at<=$1 AND id IN (SELECT id FROM rejected_request_observations WHERE occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2)")
-                    .bind(cutoff)
+                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
                     .bind(REJECTION_BATCH_SIZE)
                     .execute(&mut *tx)
                     .await?
@@ -163,7 +163,7 @@ impl ObservationStore {
                 // 锁住通过资格核验的父记录，直到子记录与父记录一起提交；
                 // 等待行锁后的 READ COMMITTED 重查保留已经续接的交互。
                 let interaction: Option<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE")
-                    .bind(cutoff)
+                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
                     .fetch_optional(&mut *tx)
                     .await?;
                 if let Some(id) = &interaction {
@@ -174,13 +174,12 @@ impl ObservationStore {
                     .fetch_all(&mut *tx)
                     .await?;
                     for sql in [
-                        "DELETE FROM history_search_progress WHERE interaction_id=$1",
+                        "DELETE FROM history_search_interactions WHERE interaction_id=$1",
                         "DELETE FROM history_search_segments WHERE interaction_id=$1",
                         "DELETE FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
                         "DELETE FROM observation_events WHERE interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE interaction_id=$1",
-                        "DELETE FROM observation_pending_tools WHERE interaction_id=$1",
-                        "DELETE FROM observation_delivered_markers WHERE interaction_id=$1",
+                        "DELETE FROM observation_ephemeral_refs WHERE interaction_id=$1",
                         "DELETE FROM observation_tail_sources WHERE interaction_id=$1",
                         "DELETE FROM target_attempt_observations WHERE interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE interaction_id=$1",
@@ -344,10 +343,12 @@ impl ObservationStore {
                     .fetch_all(&mut *tx)
                     .await?;
                 // 叶子显式清理；外键级联只是兜底，不能让登记行先于父行留下孤儿。
-                sqlx::query("DELETE FROM history_search_progress WHERE interaction_id = ANY($1)")
-                    .bind(&interaction_ids)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM history_search_interactions WHERE interaction_id = ANY($1)",
+                )
+                .bind(&interaction_ids)
+                .execute(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM history_search_segments WHERE interaction_id = ANY($1)")
                     .bind(&interaction_ids)
                     .execute(&mut *tx)

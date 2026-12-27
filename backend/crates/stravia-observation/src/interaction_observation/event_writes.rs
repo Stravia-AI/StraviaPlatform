@@ -315,10 +315,77 @@ flush_writes!(
     false,
     project_touched_sqlite
 );
-flush_writes!(
-    flush_postgres,
-    push_postgres,
-    sqlx::Postgres,
-    true,
-    project_touched_postgres
-);
+impl EventWrites<'_> {
+    // PG 的事件头已在应用投影前 INSERT RETURNING；补全事实后才写引用。
+    pub(super) async fn flush_postgres(
+        &mut self,
+        tx: &mut sqlx::PgConnection<'_>,
+        progress: Option<Progress>,
+    ) -> anyhow::Result<()> {
+        for event in self.events.drain(..) {
+            if event.attrs.is_none() && event.block.is_none() {
+                continue;
+            }
+            let b = event.block;
+            sqlx::query("UPDATE observation_events SET attrs=$2,tool_id=$3,operation_id=$4,model_turn_id=$5,attempt_id=$6,item_ordinal=$7,complete=$8,envelope=$9 WHERE sequence=$1 AND run_id=$10 RETURNING sequence")
+              .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).fetch_one(&mut *tx).await?;
+        }
+        if !self.refs.is_empty() {
+            let day: chrono::NaiveDate = sqlx::query_scalar(
+                "SELECT partition_day FROM inference_run_observations WHERE id=$1",
+            )
+            .bind(self.run_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            for refs in self.refs.chunks(REF_ROWS_PER_INSERT) {
+                let mut q = QueryBuilder::<sqlx::Postgres>::new(
+                    "INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id,tool_id,is_error) ",
+                );
+                q.push_values(refs, |mut row, r| {
+                    row.push_bind(day)
+                        .push_bind(r.sequence)
+                        .push_bind(r.ordinal)
+                        .push_bind(r.content_id)
+                        .push_bind(r.tool.as_ref().map(|t| t.0.as_str()))
+                        .push_bind(r.tool.as_ref().map(|t| t.1));
+                });
+                q.build().execute(&mut *tx).await?;
+            }
+            self.refs.clear();
+        }
+        let Some(progress) = progress else {
+            return Ok(());
+        };
+        let (sequence, at, delta) = match progress {
+            Progress::RestoreAdmission(seq) => {
+                sqlx::query("UPDATE interaction_observations SET last_event_sequence=GREATEST(last_event_sequence,$1) WHERE id=$2").bind(seq).bind(self.interaction_id).execute(&mut *tx).await?;
+                (seq, None, 0)
+            }
+            Progress::Activity { sequence, at } => (sequence, Some(at), 0),
+            Progress::Refresh {
+                sequence,
+                at,
+                background_delta,
+                ..
+            } => (sequence, Some(at), i64::from(background_delta)),
+        };
+        let row=sqlx::query_as("UPDATE inference_run_observations SET last_event_sequence=GREATEST(last_event_sequence,$1),last_active_at=GREATEST(last_active_at,$2),background_active=GREATEST(0,background_active+$3) WHERE id=$4 RETURNING status,background_active,(extract(epoch FROM last_active_at)*1000)::bigint").bind(sequence).bind(at.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)).bind(delta).bind(self.run_id).fetch_optional(&mut *tx).await?;
+        if let Progress::Refresh {
+            input_sequence,
+            defer_projection,
+            ..
+        } = progress
+        {
+            super::store::project_touched_postgres(
+                tx,
+                self.interaction_id,
+                sequence,
+                input_sequence,
+                row,
+                defer_projection,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}

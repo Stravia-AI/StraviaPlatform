@@ -132,9 +132,16 @@ fn common_predicates<DB: Database>(
     builder
         .push(" AND i.project_id=")
         .push_bind(project_id.to_owned());
-    builder
-        .push(" AND i.last_active_at>")
-        .push_bind(active_since);
+    if DB::NAME == "PostgreSQL" {
+        builder
+            .push(" AND i.last_active_at>to_timestamp(")
+            .push_bind(active_since)
+            .push("::bigint/1000.0)");
+    } else {
+        builder
+            .push(" AND i.last_active_at>")
+            .push_bind(active_since);
+    }
     builder.push(" AND (").push(eligible("i")).push(")");
     match scope {
         SearchScope::Root => {}
@@ -176,7 +183,7 @@ fn term_query<DB: Database>(
                 .push(") SELECT s.interaction_id,s.root_id,CAST(MAX(s.role_weight) AS BIGINT) AS weight,MAX(s.occurred_at) AS latest_hit_at FROM hits CROSS JOIN history_search_segments s ON s.id=hits.rowid JOIN interaction_observations i ON i.id=s.interaction_id WHERE 1=1");
         }
         SearchBackend::Postgres => {
-            builder.push("SELECT s.interaction_id,s.root_id,CAST(MAX(s.role_weight) AS BIGINT) AS weight,MAX(s.occurred_at) AS latest_hit_at FROM history_search_segments s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.tokens @@ ")
+            builder.push("SELECT s.interaction_id,s.root_id,CAST(MAX(s.role_weight) AS BIGINT) AS weight,(extract(epoch from MAX(s.occurred_at))*1000)::bigint AS latest_hit_at FROM history_search_interactions h JOIN history_search_segments s USING(partition_day,interaction_id,principal) JOIN interaction_observations i ON i.partition_day=s.partition_day AND i.id=s.interaction_id AND i.principal=s.principal WHERE s.tokens @@ ")
                 .push_bind(postgres_tsquery(term))
                 .push("::tsquery");
         }
@@ -237,14 +244,29 @@ fn count_unindexed_query<DB: Database>(
     String: for<'q> Encode<'q, DB> + Type<DB>,
     i64: for<'q> Encode<'q, DB> + Type<DB>,
 {
-    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN history_search_progress p ON p.interaction_id=i.id WHERE i.project_id=").push_bind(project_id.to_owned());
-    builder
-        .push(" AND i.last_active_at>")
-        .push_bind(active_since);
-    builder
-        .push(" AND (")
-        .push(index_progress_inconsistent("i", "p"))
-        .push(")");
+    let (progress, behind) = if DB::NAME == "PostgreSQL" {
+        (
+            "history_search_interactions p ON p.partition_day=i.partition_day AND p.interaction_id=i.id",
+            crate::interaction_observation::search_index_task::PG_BEHIND.to_owned(),
+        )
+    } else {
+        (
+            "history_search_progress p ON p.interaction_id=i.id",
+            index_progress_inconsistent("i", "p"),
+        )
+    };
+    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN ").push(progress).push(" WHERE i.project_id=").push_bind(project_id.to_owned());
+    if DB::NAME == "PostgreSQL" {
+        builder
+            .push(" AND i.last_active_at>to_timestamp(")
+            .push_bind(active_since)
+            .push("::bigint/1000.0)");
+    } else {
+        builder
+            .push(" AND i.last_active_at>")
+            .push_bind(active_since);
+    }
+    builder.push(" AND (").push(behind).push(")");
     match scope {
         SearchScope::Root => {}
         SearchScope::Chain(root) => {
@@ -568,7 +590,7 @@ async fn postgres_segments(
     let mut result = Vec::new();
     for (index, term) in query.terms.iter().enumerate() {
         let mut builder = QueryBuilder::<sqlx::Postgres>::new(
-            "SELECT s.id,s.role_weight,s.interaction_id,s.event_sequence,s.segment_ordinal,s.occurred_at,s.byte_start,s.byte_end FROM history_search_segments s JOIN interaction_observations i ON i.id=s.interaction_id WHERE s.tokens @@ ",
+            "SELECT s.id,s.role_weight,s.interaction_id,s.event_sequence,s.segment_ordinal,(extract(epoch from s.occurred_at)*1000)::bigint AS occurred_at,s.byte_start,s.byte_end FROM history_search_segments s JOIN interaction_observations i ON i.partition_day=s.partition_day AND i.id=s.interaction_id AND i.principal=s.principal WHERE s.tokens @@ ",
         );
         builder.push_bind(postgres_tsquery(term)).push("::tsquery");
         segment_query(&mut builder, project_id, active_since, scope, ids);
@@ -813,4 +835,65 @@ mod tests {
         candidate_cap_contract(&fixture).await?;
         fixture.close().await
     }
+}
+
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> {
+    use crate::pg18::{
+        events::{Event, Payload, Source},
+        observations::ObservationTx,
+    };
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = PgPool::from_native(db.pool().primary().clone());
+    let now = chrono::Utc::now();
+    let mut tx = ObservationTx::begin(db.pool()).await?;
+    let interaction = tx
+        .interaction("i", "principal", "i", "run", "route", now)
+        .await?;
+    let run = tx
+        .run(&interaction, "run", "http", "route", now, false)
+        .await?;
+    let seq = tx
+        .append(
+            Source::Run(&run),
+            Event {
+                occurred_at: now,
+                kind: "user_input_recorded",
+                attrs: Some(Payload::Plain(br#"{"text":"alpha beta gamma"}"#)),
+                item: None,
+                contents: &[],
+            },
+        )
+        .await?;
+    tx.commit().await?;
+    sqlx::query("UPDATE interaction_observations SET project_id='project' WHERE id='i'")
+        .execute(&pool)
+        .await?;
+    super::index::index_postgres(&pool, "i").await?;
+    let query = parse_query("alpha beta").map_err(anyhow::Error::msg)?;
+    let since = now.timestamp_millis() - 1;
+    let hits =
+        postgres_term_hits(&pool, "project", since, SearchScope::Root, &query.terms[0]).await?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].interaction_id, "i");
+    assert!(
+        postgres_term_hits(&pool, "other", since, SearchScope::Root, &query.terms[0])
+            .await?
+            .is_empty()
+    );
+    let segments = postgres_segments(
+        &pool,
+        "project",
+        since,
+        SearchScope::Root,
+        &query,
+        &["i".into()],
+    )
+    .await?;
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].0.event_sequence, seq);
+    assert_eq!(segments[0].1, [0, 1]);
+    db.cleanup().await?;
+    Ok(())
 }

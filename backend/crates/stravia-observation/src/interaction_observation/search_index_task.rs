@@ -185,11 +185,22 @@ pub fn index_progress_inconsistent(interaction: &str, progress: &str) -> String 
     )
 }
 
-fn reconcile_sql() -> String {
+pub(crate) const PG_BEHIND: &str = "p.interaction_id IS NULL OR (i.status NOT IN ('running','waiting_client'))<>p.indexed_terminal OR EXISTS (SELECT FROM observation_events e WHERE e.partition_day=i.partition_day AND e.interaction_id=i.id AND e.commit_xid>p.last_commit_xid)";
+fn reconcile_sql(pg: bool) -> String {
     let member = eligible("i");
-    let inconsistent = index_progress_inconsistent("i", "p");
+    let (progress, inconsistent) = if pg {
+        (
+            "history_search_interactions p ON p.partition_day=i.partition_day AND p.interaction_id=i.id",
+            PG_BEHIND.to_owned(),
+        )
+    } else {
+        (
+            "history_search_progress p ON p.interaction_id=i.id",
+            index_progress_inconsistent("i", "p"),
+        )
+    };
     format!(
-        "SELECT i.id FROM interaction_observations i LEFT JOIN history_search_progress p ON p.interaction_id=i.id WHERE i.id>$1 AND ((({member}) AND ({inconsistent})) OR (NOT ({member}) AND (p.interaction_id IS NOT NULL OR EXISTS (SELECT 1 FROM history_search_segments s WHERE s.interaction_id=i.id)))) ORDER BY i.id LIMIT $2"
+        "SELECT i.id FROM interaction_observations i LEFT JOIN {progress} WHERE i.id>$1 AND ((({member}) AND ({inconsistent})) OR (NOT ({member}) AND (p.interaction_id IS NOT NULL OR EXISTS (SELECT 1 FROM history_search_segments s WHERE s.interaction_id=i.id)))) ORDER BY i.id LIMIT $2"
     )
 }
 
@@ -430,7 +441,7 @@ async fn reconcile_with_slots(
     slots: &Semaphore,
     pressure: &(dyn Fn() -> bool + Send + Sync),
 ) -> anyhow::Result<()> {
-    let sql = reconcile_sql();
+    let sql = reconcile_sql(matches!(db, ObservationStore::Postgres(..)));
     let mut cursor = String::new();
     loop {
         if !wait_reconcile_pressure(cancellation, pressure).await {

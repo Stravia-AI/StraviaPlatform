@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{PgTransaction, Row, types::Json};
+use sqlx::{Executor, Postgres, Row, types::Json};
 use std::collections::BTreeMap;
 use stravia_db::DbPool;
 
@@ -145,11 +145,21 @@ pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
     if entries.is_empty() {
         return Ok(0);
     }
+    let mut tx = pool.primary().begin().await?;
+    let n = settle_in_tx(&mut *tx, entries).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+pub(crate) async fn settle_in_tx<C>(tx: &mut C, entries: &[AttemptUsage]) -> Result<usize>
+where
+    for<'a> &'a mut C: Executor<'a, Database = Postgres>,
+{
     let payloads = entries
         .iter()
         .map(AttemptUsage::payload)
         .collect::<Result<Vec<_>>>()?;
-    let mut tx = pool.primary().begin().await?;
+
     sqlx::query("SET LOCAL synchronous_commit = on")
         .execute(&mut *tx)
         .await?;
@@ -177,24 +187,23 @@ pub async fn settle(pool: &DbPool, entries: &[AttemptUsage]) -> Result<usize> {
         }
     }
     if !deltas.is_empty() {
-        credit(&mut tx, deltas).await?;
+        credit(tx, deltas).await?;
     }
-    tx.commit().await?;
     Ok(accepted.len())
 }
 
-async fn credit(
-    tx: &mut PgTransaction<'_>,
-    deltas: BTreeMap<(i16, &str), (i64, i64)>,
-) -> Result<()> {
+async fn credit<C>(tx: &mut C, deltas: BTreeMap<(i16, &str), (i64, i64)>) -> Result<()>
+where
+    for<'a> &'a mut C: Executor<'a, Database = Postgres>,
+{
     let ((kinds, ids), (custom, usd)): ((Vec<_>, Vec<_>), (Vec<_>, Vec<_>)) =
         deltas.into_iter().unzip();
     // MERGE 对并发创建没有 ON CONFLICT 语义。先按数据库排序补齐空行，再按相同顺序锁定全部目标。
     sqlx::query("INSERT INTO spend_ledgers (owner_kind,owner_id) SELECT * FROM unnest($1::smallint[],$2::text[])
-        ORDER BY 1,2 ON CONFLICT (owner_kind,owner_id) DO NOTHING").bind(&kinds).bind(&ids).execute(&mut **tx).await?;
+        ORDER BY 1,2 ON CONFLICT (owner_kind,owner_id) DO NOTHING").bind(&kinds).bind(&ids).execute(&mut *tx).await?;
     let locked=sqlx::query("SELECT n,reset_policy,next_reset_at,now() AS at FROM spend_ledgers s
         JOIN unnest($1::smallint[],$2::text[]) WITH ORDINALITY d(owner_kind,owner_id,n) USING(owner_kind,owner_id)
-        ORDER BY owner_kind,owner_id FOR UPDATE OF s").bind(&kinds).bind(&ids).fetch_all(&mut **tx).await?;
+        ORDER BY owner_kind,owner_id FOR UPDATE OF s").bind(&kinds).bind(&ids).fetch_all(&mut *tx).await?;
     ensure!(
         locked.len() == ids.len(),
         "spend ledger disappeared during settlement"
@@ -229,7 +238,7 @@ async fn credit(
         RETURNING merge_action()='UPDATE' AND (OLD.owner_kind,OLD.owner_id)=(NEW.owner_kind,NEW.owner_id)
           AND NEW.spent_custom_nanos-d.custom=CASE WHEN d.reset IS NULL THEN OLD.spent_custom_nanos ELSE 0 END
           AND NEW.spent_usd_unconverted_nanos-d.usd=CASE WHEN d.reset IS NULL THEN OLD.spent_usd_unconverted_nanos ELSE 0 END")
-        .bind(&kinds).bind(&ids).bind(custom).bind(usd).bind(resets).bind(next).fetch_all(&mut **tx).await?;
+        .bind(&kinds).bind(&ids).bind(custom).bind(usd).bind(resets).bind(next).fetch_all(&mut *tx).await?;
     ensure!(
         changes.len() == ids.len() && changes.iter().all(|&valid| valid),
         "incomplete spend merge"

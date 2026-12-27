@@ -5,15 +5,28 @@ use super::*;
 // 区分“错误的请求”（上游发送前的请求校验拒绝）与“失败的请求”。
 // 取消类终止原因（`CANCELLED_TERMINAL_REASONS`）既不是失败的请求也不是
 // 错误的请求，与运行终态事件的排除规则保持一致。
-pub(super) fn client_error_select() -> String {
+pub(super) fn client_error_select(pg: bool) -> String {
+    let (rejected, started, duration) = if pg {
+        (
+            "(extract(epoch from COALESCE(r.started_at,r.occurred_at))*1000)::bigint",
+            "(extract(epoch from r.started_at)*1000)::bigint AS started_at",
+            "(extract(epoch from r.finished_at-r.started_at)*1000)::bigint",
+        )
+    } else {
+        (
+            "COALESCE(r.started_at,r.occurred_at)",
+            "r.started_at",
+            "r.finished_at-r.started_at",
+        )
+    };
     format!(
         "
 SELECT r.id,'rejection' AS kind,'rejected' AS error_type,
-COALESCE(r.started_at,r.occurred_at) AS started_at,
+{rejected} AS started_at,
 r.duration_ms,r.api_key_id,r.api_key_name,r.project_id,r.project_name,r.request_model AS model,
 (SELECT id FROM models WHERE model_id=r.request_model) AS route_id,
 NULL AS model_display_name,NULL AS interaction_id,NULL AS root_id,NULL AS run_id,
-r.failure_json,r.code,CAST(r.status_code AS BIGINT) AS status_code,
+CAST(r.failure_json AS TEXT) AS failure_json,r.code,CAST(r.status_code AS BIGINT) AS status_code,
 CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END AS debug_status,
 r.started_at IS NULL AS observation_gap
 FROM rejected_request_observations r
@@ -21,9 +34,9 @@ WHERE r.status_code<>499 AND r.code NOT IN ('request_aborted','cancelled','clien
 UNION ALL
 SELECT r.id,'run' AS kind,
 CASE WHEN r.rejected_before_target THEN 'rejected' ELSE 'failed' END AS error_type,
-r.started_at,r.finished_at-r.started_at AS duration_ms,
+{started},{duration} AS duration_ms,
 i.api_key_id,i.api_key_name,i.project_id,i.project_name,r.request_model AS model,r.route_id,r.model_display_name,
-i.id AS interaction_id,i.root_id,r.id AS run_id,r.failure_json,r.terminal_reason AS code,
+i.id AS interaction_id,i.root_id,r.id AS run_id,CAST(r.failure_json AS TEXT) AS failure_json,r.terminal_reason AS code,
 CAST(NULL AS BIGINT) AS status_code,
 CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END AS debug_status,
 i.observation_gap OR r.failure_json IS NULL AS observation_gap
@@ -314,7 +327,7 @@ macro_rules! client_error_rows {
         let filters = ClientErrorFilters::from($query);
         let window: &QueryWindow = $window;
         let identity: Option<(&str, &str)> = $identity;
-        let select = client_error_select();
+        let select = client_error_select(<$db as sqlx::Database>::NAME == "PostgreSQL");
         let filtered = |columns: &str| {
             let mut sql = QueryBuilder::<$db>::new("SELECT ");
             sql.push(columns)
@@ -477,7 +490,7 @@ impl ObservationStore {
             worker: q.worker.as_deref(),
             request_type: q.request_type.as_deref(),
         };
-        let select = client_error_select();
+        let select = client_error_select(matches!(self, Self::Postgres(..)));
         let rows: Vec<ClientErrorGroupRow> = match self {
             Self::Sqlite(pool, _) => {
                 let mut sql = build_client_error_groups_query::<sqlx::Sqlite>(

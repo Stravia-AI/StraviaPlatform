@@ -572,11 +572,11 @@ async fn sqlite_recall_queries_only_use_keyed_lookups() -> anyhow::Result<()> {
             .as_str()
             .to_owned();
     for (is_previews, sql) in [
-        (false, super::recall::chain_count_sql()),
-        (false, super::recall::chain_page_sql()),
-        (false, super::recall::member_count_sql()),
-        (false, super::recall::member_page_sql()),
-        (false, super::recall::interaction_sql()),
+        (false, super::recall::chain_count_sql(false)),
+        (false, super::recall::chain_page_sql(false)),
+        (false, super::recall::member_count_sql(false)),
+        (false, super::recall::member_page_sql(false)),
+        (false, super::recall::interaction_sql(false)),
         (true, previews_sql),
     ] {
         let plan: Vec<(i64, i64, i64, String)> =

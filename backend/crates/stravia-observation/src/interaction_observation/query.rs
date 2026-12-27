@@ -62,8 +62,7 @@ const ROOT_RUN_COUNT_SQL: &str = concat!(
 // 按 400 分批，避免 UNION ALL 候选根触顶，同时远低于绑定变量上限。
 const ROOT_QUERY_CHUNK: usize = 400;
 // 直接从当前窗口的 attempts 派生累计与覆盖信息，旧版持久化的 NULL 汇总无需回填。
-const INTERACTION_SELECT: &str = "SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.project_id,i.project_name,i.status,i.started_at,i.last_active_at,
-i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM personal_key_owners WHERE api_key_id = i.api_key_id) AS key_owner,
+macro_rules! interaction_select { ($columns:literal)=>{concat!("SELECT i.id,i.root_id,i.parent_interaction_id,i.generation_root_id,i.first_route_id,i.first_model_display_name,i.project_id,i.project_name,i.status,",$columns,"
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
@@ -79,9 +78,13 @@ i.observation_gap,i.last_event_sequence,
 CAST(MAX(CASE WHEN r.status='failed' AND r.finished_at IS NOT NULL AND (r.failure_json IS NOT NULL OR COALESCE(r.terminal_reason,'') NOT IN ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted')) THEN 1 ELSE 0 END) AS BIGINT) failed_request,
 CAST(MAX(CASE WHEN r.client_output_committed THEN 1 ELSE 0 END) AS BIGINT) client_output_delivered,
 CASE WHEN SUM(CASE WHEN r.debug_enabled THEN 1 ELSE 0 END)=0 THEN 'none' ELSE 'partial' END debug_status,
-MAX(CASE WHEN r.id=i.root_run_id THEN r.grouping_reason END) root_grouping_reason FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id LEFT JOIN target_attempt_observations a ON a.run_id=r.id ";
+MAX(CASE WHEN r.id=i.root_run_id THEN r.grouping_reason END) root_grouping_reason FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id LEFT JOIN target_attempt_observations a ON a.run_id=r.id ")};}
+const INTERACTION_SELECT:&str=interaction_select!("i.started_at,i.last_active_at,
+i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM personal_key_owners WHERE api_key_id = i.api_key_id) AS key_owner,");
+const PG_INTERACTION_SELECT:&str=interaction_select!("(extract(epoch from i.started_at)*1000)::bigint AS started_at,(extract(epoch from i.last_active_at)*1000)::bigint AS last_active_at,
+i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM api_keys WHERE id = i.api_key_id) AS key_owner,");
 // PostgreSQL promotes SUM(BIGINT) to NUMERIC; keep the public usage contract i64.
-const RUN_SELECT: &str = "SELECT r.id,r.parent_run_id,r.generation_node_id,r.generation_parent_id,r.route_id,r.model_display_name,r.ingress_protocol,r.status,r.terminal_reason,r.user_interrupted,r.debug_enabled,r.client_output_committed,r.started_at,r.finished_at,r.delivery_completed_at,
+macro_rules! run_select { ($columns:literal)=>{concat!("SELECT r.id,r.parent_run_id,r.generation_node_id,r.generation_parent_id,r.route_id,r.model_display_name,r.ingress_protocol,r.status,r.terminal_reason,r.user_interrupted,r.debug_enabled,r.client_output_committed,",$columns,"
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,
 CAST(SUM(a.output_tokens) AS BIGINT) output_tokens,
 CAST(SUM(a.cache_read_tokens) AS BIGINT) cache_read_tokens,
@@ -93,7 +96,11 @@ COUNT(a.id)-COUNT(a.output_tokens) missing_output_tokens,
 COUNT(a.id)-COUNT(a.cache_read_tokens) missing_cache_read_tokens,
 COUNT(a.id)-COUNT(a.cache_write_tokens) missing_cache_write_tokens,
 COUNT(a.id)-COUNT(a.reasoning_tokens) missing_reasoning_tokens
-FROM inference_run_observations r LEFT JOIN target_attempt_observations a ON a.run_id=r.id WHERE r.interaction_id=";
+FROM inference_run_observations r LEFT JOIN target_attempt_observations a ON a.run_id=r.id WHERE r.interaction_id=")};}
+const RUN_SELECT: &str = run_select!("r.started_at,r.finished_at,r.delivery_completed_at,");
+const PG_RUN_SELECT: &str = run_select!(
+    "(extract(epoch from r.started_at)*1000)::bigint AS started_at,(extract(epoch from r.finished_at)*1000)::bigint AS finished_at,(extract(epoch from r.delivery_completed_at)*1000)::bigint AS delivery_completed_at,"
+);
 
 /// 管理读取边界把 attempt 用量里的总输入投影为净输入（总输入 − cache-read，cache-read 未知
 /// 则为 null），与摘要由 attempt 行列聚合的口径一致。
@@ -503,10 +510,16 @@ impl super::InteractionObservation {
             ObservationTarget::Rejection => {
                 "SELECT id, '' AS kind, project_id FROM rejected_request_observations".to_owned()
             }
-            ObservationTarget::ClientError => client_errors::client_error_select(),
+            ObservationTarget::ClientError => client_errors::client_error_select(matches!(
+                self.inner.store,
+                ObservationStore::Postgres(..)
+            )),
             ObservationTarget::UpstreamError => format!(
                 "SELECT id, '' AS kind, project_id FROM ({}) AS attempts",
-                upstream::upstream_error_select()
+                upstream::upstream_error_select(matches!(
+                    self.inner.store,
+                    ObservationStore::Postgres(..)
+                ))
             ),
         };
         macro_rules! page {
@@ -608,11 +621,14 @@ impl super::InteractionObservation {
                     .await?
             }
             ObservationStore::Postgres(pool, _) => {
-                sqlx::query_as(SQL)
-                    .bind(&record.interaction_id)
-                    .bind(run)
-                    .fetch_all(pool)
-                    .await?
+                sqlx::query_as(sqlx::AssertSqlSafe(SQL.replace(
+                    "e.occurred_at",
+                    "(extract(epoch from e.occurred_at)*1000)::bigint AS occurred_at",
+                )))
+                .bind(&record.interaction_id)
+                .bind(run)
+                .fetch_all(pool)
+                .await?
             }
         };
         let Some((_, _, Some(receipt))) = rows.first() else {
@@ -759,9 +775,13 @@ fn push_reuse_cursor_postgres(
     };
     builder
         .push(" AND (r.last_reused_at<")
-        .push_bind(*last_reused_at)
+        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            *last_reused_at,
+        ))
         .push(" OR (r.last_reused_at=")
-        .push_bind(*last_reused_at)
+        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            *last_reused_at,
+        ))
         .push(" AND (r.interaction_id>")
         .push_bind(interaction_id.as_str())
         .push(" OR (r.interaction_id=")
@@ -904,13 +924,17 @@ fn discovery_event_sql_postgres(
     end_at: Option<i64>,
 ) {
     builder
-        .push("SELECT e.sequence,e.occurred_at,e.interaction_id,e.run_id,i.api_key_name,e.attrs FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE e.kind='credential_mappings_created'");
+        .push("SELECT e.sequence,(extract(epoch from e.occurred_at)*1000)::bigint AS occurred_at,e.interaction_id,e.run_id,i.api_key_name,e.attrs FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE e.kind='credential_mappings_created'");
     // 与 SQLite 版保持同一谓词。
     if let Some(start) = start_at {
-        builder.push(" AND e.occurred_at>=").push_bind(start);
+        builder.push(" AND e.occurred_at>=").push_bind(
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(start),
+        );
     }
     if let Some(end) = end_at {
-        builder.push(" AND e.occurred_at<").push_bind(end);
+        builder
+            .push(" AND e.occurred_at<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     builder
         .push(" AND e.sequence<=")
@@ -1044,7 +1068,7 @@ impl ObservationStore {
             .fetch_optional(pool)
             .await?,
             Self::Postgres(pool, _) => sqlx::query_as(
-                "SELECT e.occurred_at,e.interaction_id,e.run_id,i.principal,i.api_key_name,e.attrs FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE e.sequence=$1 AND e.kind='credential_mappings_created'"
+                "SELECT (extract(epoch from e.occurred_at)*1000)::bigint AS occurred_at,e.interaction_id,e.run_id,i.principal,i.api_key_name,e.attrs FROM observation_events e JOIN interaction_observations i ON i.id=e.interaction_id WHERE e.sequence=$1 AND e.kind='credential_mappings_created'"
             )
             .bind(sequence)
             .fetch_optional(pool)
@@ -1433,7 +1457,7 @@ impl ObservationStore {
             }
             Self::Postgres(pool, _) => {
                 let mut builder = QueryBuilder::<sqlx::Postgres>::new(
-                    "SELECT r.interaction_id,r.run_id,i.api_key_name,r.source_type,r.tool_id,r.latest_input,r.last_reused_at FROM credential_mapping_reuses r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.marker=",
+                    "SELECT r.interaction_id,r.run_id,i.api_key_name,r.source_type,r.tool_id,r.latest_input,(extract(epoch from r.last_reused_at)*1000)::bigint AS last_reused_at FROM credential_mapping_reuses r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.marker=",
                 );
                 builder
                     .push_bind(marker)
@@ -2227,9 +2251,9 @@ impl ObservationStore {
                 Ok(b.build_query_as().fetch_all(p).await?)
             }
             Self::Postgres(p, _) => {
-                let mut b = QueryBuilder::<sqlx::Postgres>::new(RUN_SELECT);
+                let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_RUN_SELECT);
                 b.push_bind(id)
-                    .push(" GROUP BY r.id ORDER BY r.started_at,r.id");
+                    .push(" GROUP BY r.partition_day,r.id ORDER BY r.started_at,r.id");
                 Ok(b.build_query_as().fetch_all(p).await?)
             }
         }
@@ -2502,13 +2526,16 @@ async fn forest_roots_postgres(
             .await;
     };
     let mut b = QueryBuilder::<sqlx::Postgres>::new(
-        "WITH scope_roots AS (SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE TRUE",
+        "WITH scope_roots AS (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
     );
     add_root_filters_postgres(&mut b, q);
     b.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(start);
+        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            start,
+        ));
     if bounded_end {
-        b.push(" AND MAX(i.last_active_at)<").push_bind(end);
+        b.push(" AND MAX(i.last_active_at)<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
     if let Some(project) = &q.project_id {
@@ -2544,9 +2571,12 @@ async fn forest_roots_unfiltered_postgres(
     );
     add_root_filters_postgres(&mut base, q);
     base.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(start);
+        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            start,
+        ));
     if bounded_end {
-        base.push(" AND MAX(i.last_active_at)<").push_bind(end);
+        base.push(" AND MAX(i.last_active_at)<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     base.push(") matched_roots");
     let total = base
@@ -2554,13 +2584,16 @@ async fn forest_roots_unfiltered_postgres(
         .fetch_one(&mut *connection)
         .await?;
     let mut page = QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT root_id,latest FROM (SELECT i.root_id,MAX(i.last_active_at) latest FROM interaction_observations i WHERE TRUE",
+        "SELECT root_id,latest FROM (SELECT i.root_id,(extract(epoch from MAX(i.last_active_at))*1000)::bigint latest FROM interaction_observations i WHERE TRUE",
     );
     add_root_filters_postgres(&mut page, q);
     page.push(" GROUP BY i.root_id HAVING MAX(i.last_active_at)>=")
-        .push_bind(start);
+        .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            start,
+        ));
     if bounded_end {
-        page.push(" AND MAX(i.last_active_at)<").push_bind(end);
+        page.push(" AND MAX(i.last_active_at)<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     page.push(") matched_roots");
     forest_page!(page, q, limit);
@@ -2654,7 +2687,7 @@ async fn interactions_for_roots_postgres(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut b = QueryBuilder::<sqlx::Postgres>::new(INTERACTION_SELECT);
+    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_INTERACTION_SELECT);
     b.push("WHERE i.root_id IN (");
     let mut s = b.separated(",");
     for id in ids {
@@ -2664,7 +2697,7 @@ async fn interactions_for_roots_postgres(
     if let Some(project) = project_id {
         b.push(" AND i.project_id=").push_bind(project);
     }
-    b.push(" GROUP BY i.id");
+    b.push(" GROUP BY i.partition_day,i.id");
     Ok(b.build_query_as().fetch_all(p).await?)
 }
 async fn interaction_sqlite(
@@ -2679,8 +2712,10 @@ async fn interaction_postgres(
     p: &sqlx::PgPool,
     id: &str,
 ) -> anyhow::Result<Option<InteractionRow>> {
-    let mut b = QueryBuilder::<sqlx::Postgres>::new(INTERACTION_SELECT);
-    b.push("WHERE i.id=").push_bind(id).push(" GROUP BY i.id");
+    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_INTERACTION_SELECT);
+    b.push("WHERE i.id=")
+        .push_bind(id)
+        .push(" GROUP BY i.partition_day,i.id");
     Ok(b.build_query_as().fetch_optional(p).await?)
 }
 async fn matching_in_roots_sqlite(
@@ -2730,7 +2765,17 @@ async fn matching_in_roots_postgres(
         .collect())
 }
 
-const REJECTION_SELECT: &str = "SELECT r.id,r.occurred_at,r.method,r.path,r.ingress_protocol,r.stage,r.code,r.status_code,r.project_id,r.project_name,r.debug_enabled,CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END debug_status FROM rejected_request_observations r ";
+macro_rules! rejection_select {
+    ($columns:literal) => {
+        concat!("SELECT r.id,", $columns, "")
+    };
+}
+const REJECTION_SELECT: &str = rejection_select!(
+    "r.occurred_at,r.method,r.path,r.ingress_protocol,r.stage,r.code,r.status_code,r.project_id,r.project_name,r.debug_enabled,CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END debug_status FROM rejected_request_observations r "
+);
+const PG_REJECTION_SELECT: &str = rejection_select!(
+    "(extract(epoch from r.occurred_at)*1000)::bigint AS occurred_at,r.method,r.path,r.ingress_protocol,r.stage,r.code,r.status_code,r.project_id,r.project_name,r.debug_enabled,CASE WHEN NOT r.debug_enabled THEN 'none' ELSE 'partial' END debug_status FROM rejected_request_observations r "
+);
 async fn rejections_sqlite(
     p: &sqlx::SqlitePool,
     q: &RejectionQuery,
@@ -2775,18 +2820,25 @@ async fn rejections_postgres(
     let mut count_b = QueryBuilder::<sqlx::Postgres>::new(
         "SELECT COUNT(*) FROM rejected_request_observations r WHERE r.occurred_at>=",
     );
-    count_b.push_bind(start);
+    count_b.push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        start,
+    ));
     if bounded_end {
-        count_b.push(" AND r.occurred_at<").push_bind(end);
+        count_b
+            .push(" AND r.occurred_at<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     if let Some(v) = &q.project_id {
         count_b.push(" AND r.project_id=").push_bind(v);
     }
     let total: i64 = count_b.build_query_scalar().fetch_one(p).await?;
-    let mut b = QueryBuilder::<sqlx::Postgres>::new(REJECTION_SELECT);
-    b.push("WHERE r.occurred_at>=").push_bind(start);
+    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_REJECTION_SELECT);
+    b.push("WHERE r.occurred_at>=").push_bind(
+        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(start),
+    );
     if bounded_end {
-        b.push(" AND r.occurred_at<").push_bind(end);
+        b.push(" AND r.occurred_at<")
+            .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
     }
     if let Some(v) = &q.project_id {
         b.push(" AND r.project_id=").push_bind(v);
@@ -2803,7 +2855,7 @@ async fn rejection_sqlite(p: &sqlx::SqlitePool, id: &str) -> anyhow::Result<Opti
     Ok(b.build_query_as().fetch_optional(p).await?)
 }
 async fn rejection_postgres(p: &sqlx::PgPool, id: &str) -> anyhow::Result<Option<RejectionRow>> {
-    let mut b = QueryBuilder::<sqlx::Postgres>::new(REJECTION_SELECT);
+    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_REJECTION_SELECT);
     b.push("WHERE r.id=").push_bind(id);
     Ok(b.build_query_as().fetch_optional(p).await?)
 }
@@ -3568,7 +3620,8 @@ pub(super) fn map_postgres_events(
         .map(|r| {
             super::store::observation_event_from_row(
                 r.try_get(0)?,
-                r.try_get(1)?,
+                r.try_get::<chrono::DateTime<chrono::Utc>, _>(1)?
+                    .timestamp_millis(),
                 r.try_get(2)?,
                 r.try_get(3)?,
                 r.try_get(4)?,

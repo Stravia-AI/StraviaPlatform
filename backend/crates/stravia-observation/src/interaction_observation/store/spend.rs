@@ -34,39 +34,71 @@ const RESET_USER: &str =
     "UPDATE user_spend SET spent_custom_nanos=0, spent_usd_unconverted_nanos=0,
     reset_at=$1, next_reset_at=$2 WHERE user_id=$3 AND next_reset_at=$4";
 
-macro_rules! rollover {
-    ($name:ident, $conn:ty) => {
-        pub(super) async fn $name(
-            tx: &mut $conn,
-            attempt_id: &str,
-            now: i64,
-        ) -> anyhow::Result<()> {
-            let due = sqlx::query_as::<_, (i32, String, Json<SpendResetPolicy>, i64)>(DUE)
-                .bind(attempt_id)
-                .bind(now)
-                .fetch_all(&mut *tx)
-                .await?;
-            for (owner, id, policy, deadline) in due {
-                let (reset, next) = policy.rollover(deadline, now)?;
-                // PostgreSQL 等锁期间若已清零或修改计划，不可清掉另一个写者的新消费。
-                let update = match owner {
-                    0 => RESET_KEY,
-                    1 => RESET_PROJECT,
-                    2 => RESET_USER,
-                    _ => unreachable!("unexpected spend owner"),
-                };
-                sqlx::query(update)
-                    .bind(reset)
-                    .bind(next)
-                    .bind(id)
-                    .bind(deadline)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Ok(())
-        }
-    };
+pub(super) async fn sqlite(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    attempt_id: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let due = sqlx::query_as::<_, (i32, String, Json<SpendResetPolicy>, i64)>(DUE)
+        .bind(attempt_id)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+    for (owner, id, policy, deadline) in due {
+        let (reset, next) = policy.rollover(deadline, now)?;
+        let update = match owner {
+            0 => RESET_KEY,
+            1 => RESET_PROJECT,
+            2 => RESET_USER,
+            _ => unreachable!("unexpected spend owner"),
+        };
+        sqlx::query(update)
+            .bind(reset)
+            .bind(next)
+            .bind(id)
+            .bind(deadline)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
 }
 
-rollover!(sqlite, sqlx::SqliteConnection<'_>);
-rollover!(postgres, sqlx::PgConnection<'_>);
+pub(super) async fn postgres(
+    tx: &mut sqlx::PgConnection<'_>,
+    attempt_id: &str,
+    amounts: &crate::billing::AttemptAmounts,
+) -> anyhow::Result<()> {
+    use crate::pg18::billing::{AttemptUsage, Backend, settle_in_tx};
+    use sqlx::Row;
+    // 尝试开始时间不会随终态重发而变化，和 attempt_id 共同构成结算幂等键。
+    let r=sqlx::query("SELECT a.started_at,a.interaction_id,a.run_id,t.api_key_id,COALESCE(NULLIF(a.project_id,''),NULLIF(t.project_id,''),k.project_id) AS project_id,COALESCE(i.cli_user_id,k.owner_user_id) AS owner_user_id,a.provider_id,a.worker_id,t.route_id,a.upstream_model,a.input_tokens,a.output_tokens,a.cache_read_tokens,a.cache_write_tokens
+ FROM target_attempt_observations a JOIN model_turn_observations t ON t.partition_day=a.partition_day AND t.id=a.model_turn_id JOIN interaction_observations i ON i.partition_day=a.partition_day AND i.id=a.interaction_id LEFT JOIN api_keys k ON k.id=t.api_key_id WHERE a.id=$1").bind(attempt_id).fetch_one(&mut *tx).await?;
+    let backend = match r.try_get("provider_id")? {
+        Some(provider_id) => Backend::Provider { provider_id },
+        None => Backend::Worker {
+            worker_id: r.try_get("worker_id")?,
+        },
+    };
+    settle_in_tx(
+        tx,
+        &[AttemptUsage {
+            charged_at: r.try_get("started_at")?,
+            attempt_id: attempt_id.to_owned(),
+            backend,
+            amounts: amounts.clone(),
+            interaction_id: r.try_get("interaction_id")?,
+            run_id: r.try_get("run_id")?,
+            api_key_id: r.try_get("api_key_id")?,
+            project_id: r.try_get("project_id")?,
+            owner_user_id: r.try_get("owner_user_id")?,
+            route_id: r.try_get("route_id")?,
+            upstream_model: r.try_get("upstream_model")?,
+            input_tokens: r.try_get("input_tokens")?,
+            output_tokens: r.try_get("output_tokens")?,
+            cache_read_tokens: r.try_get("cache_read_tokens")?,
+            cache_write_tokens: r.try_get("cache_write_tokens")?,
+        }],
+    )
+    .await?;
+    Ok(())
+}
