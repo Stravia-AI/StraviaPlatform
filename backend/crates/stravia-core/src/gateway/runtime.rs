@@ -1643,9 +1643,12 @@ fn pg_config(config: &SqlStorageConfig) -> anyhow::Result<stravia_db::PgPoolConf
 
 async fn connect_pg_target(config: &SqlStorageConfig) -> anyhow::Result<stravia_db::DbPool> {
     let db = stravia_db::DbPool::connect(pg_config(config)?).await?;
-    check_pg_target(&sqlx::PgPool::from_native(db.primary().clone())).await?;
-    if db.has_dedicated_direct_pool() {
-        check_pg_target(&sqlx::PgPool::from_native(db.direct().clone())).await?;
+    let direct = db.has_dedicated_direct_pool().then(|| db.direct());
+    for pool in std::iter::once(db.primary()).chain(direct) {
+        if let Err(error) = check_pg_target(&sqlx::PgPool::from_native(pool.clone())).await {
+            db.close().await;
+            return Err(error);
+        }
     }
     Ok(db)
 }

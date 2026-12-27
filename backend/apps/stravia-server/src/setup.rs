@@ -357,6 +357,14 @@ pub(crate) async fn prepare_with_shutdown(
         }
     }
 
+    Ok(prepare_setup(startup, upgraded_database, sidecar).await)
+}
+
+async fn prepare_setup(
+    startup: ServerStartupConfig,
+    upgraded_database: Option<DatabaseConfig>,
+    sidecar: Option<stravia_pg_sidecar::PgSidecarSupervisor>,
+) -> PreparedServerApp {
     let setup_token = Uuid::new_v4().simple().to_string();
     let current = Arc::new(RwLock::new(Router::new()));
     let shutdown = Arc::new(Mutex::new(None));
@@ -372,12 +380,12 @@ pub(crate) async fn prepare_with_shutdown(
     let setup = setup_router(runtime.clone());
     *current.write().await = setup;
     let app = Router::new().fallback(dispatch_current).with_state(runtime);
-    Ok(PreparedServerApp {
+    PreparedServerApp {
         app,
         setup_token: Some(setup_token),
         sidecar,
         shutdown,
-    })
+    }
 }
 
 #[derive(Debug)]
@@ -674,7 +682,10 @@ async fn test_database(
     }
     match Gateway::check_postgres_storage(&config.storage.postgres).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(_) => auth_error(StatusCode::BAD_REQUEST, "database_unavailable"),
+        Err(error) => {
+            tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
+            auth_error(StatusCode::BAD_REQUEST, "database_unavailable")
+        }
     }
 }
 
@@ -722,10 +733,8 @@ async fn complete_setup(
         tracing::warn!(error = %error, "runtime cache preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
     }
-    if Gateway::check_postgres_storage(&gateway_config.storage.postgres)
-        .await
-        .is_err()
-    {
+    if let Err(error) = Gateway::check_postgres_storage(&gateway_config.storage.postgres).await {
+        tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
     }
 
@@ -1044,6 +1053,58 @@ mod tests {
         std::fs::write(&config.config_path, "[database]\nbackend='sqlite'\n")?;
         assert!(prepare_server_app(config.clone()).await.is_err());
         assert!(!DataPaths::new(&config.gateway.data_dir).database().exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upgraded_setup_uses_only_the_runtime_database_and_preserves_config()
+    -> anyhow::Result<()> {
+        // 从升级完成、尚无管理员的交接点开始，使用真实 PostgreSQL 连接走完整设置路由。
+        for supplied in [Value::Null, json!({"backend": "sqlite"})] {
+            let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+            let directory = tempfile::tempdir()?;
+            let config = startup(directory.path());
+            let original = "[database]\nbackend='sqlite'\n[cache]\ncapacity_mb=7\n";
+            std::fs::write(&config.config_path, original)?;
+            let target = serde_json::from_value(pg_target(&db))?;
+            let prepared = prepare_setup(config.clone(), Some(target), None).await;
+            let session = claim(&prepared).await?;
+            let current = state(&prepared.app, &session).await?;
+            assert_eq!(current["database_configured"], true);
+            assert!(current.get("database").is_none());
+            let response = prepared
+                .app
+                .clone()
+                .oneshot(post(
+                    "/api/v1/setup/test",
+                    json!({"database": supplied}),
+                    &session,
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            let response = prepared
+                .app
+                .clone()
+                .oneshot(post(
+                    "/api/v1/setup/complete",
+                    completion(supplied),
+                    &session,
+                )?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            prepared.shutdown().await;
+            // 不在断言失败时打印可能含临时连接地址的配置。
+            assert!(std::fs::read_to_string(&config.config_path)? == original);
+            assert!(!DataPaths::new(&config.gateway.data_dir).database().exists());
+            let storage = stravia_core::storage::pg18::Pg18DomainStore::new(db.pool().clone());
+            assert!(
+                AdminAuth::new(Arc::new(storage))
+                    .has_admin()
+                    .await
+                    .map_err(auth_to_anyhow)?
+            );
+            db.cleanup().await?;
+        }
         Ok(())
     }
 

@@ -480,6 +480,7 @@ test('setup prefills its entry and preserves an edited complete client address a
         mode: completed ? 'server' : 'setup',
         authenticated: false,
         setup_authorized: !completed,
+        database_configured: !completed,
         username: null,
       },
     }),
