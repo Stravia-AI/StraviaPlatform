@@ -82,6 +82,7 @@ macro_rules! backend {
     ) => {
         pub mod $module {
             use super::*;
+            const PG: bool = !$key_share.is_empty();
 
             /// 取得 Principal 的 scope；不存在时插入。调用方持有写事务。
             ///
@@ -461,12 +462,16 @@ macro_rules! backend {
                 bind_read_ids(&mut query, ids);
                 if let Some(scope_id) = scope_id {
                     query.push(" AND scope_id = ").push_bind(scope_id);
-                } else if let Some(project) = project_id {
-                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence JOIN interaction_observations i ON i.id=e.interaction_id WHERE ec.content_id=contents.id AND i.project_id=")
-                        .push_bind(project)
-                        .push(")");
                 } else {
-                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL)");
+                    query.push(" AND EXISTS(SELECT 1 FROM observation_event_contents ec JOIN observation_events e ON e.sequence=ec.sequence");
+                    if PG { query.push(" AND e.partition_day=ec.partition_day"); }
+                    if let Some(project) = project_id {
+                        query.push(" JOIN interaction_observations i ON i.id=e.interaction_id");
+                        if PG { query.push(" AND i.partition_day=e.partition_day"); }
+                        query.push(" WHERE ec.content_id=contents.id AND i.project_id=").push_bind(project).push(")");
+                    } else {
+                        query.push(" WHERE ec.content_id=contents.id AND e.interaction_id IS NOT NULL)");
+                    }
                 }
                 query.push(" ORDER BY id");
                 Ok(query.build_query_as().fetch_all(&mut *connection).await?)
@@ -504,9 +509,11 @@ macro_rules! backend {
                         lock.push($no_key_update);
                         lock.build().execute(&mut *connection).await?;
                     }
-                    let mut query = sqlx::QueryBuilder::<$db>::new(
-                        "INSERT INTO content_gc(content_id) SELECT c.id FROM contents c WHERE c.id IN (",
-                    );
+                    let mut query = sqlx::QueryBuilder::<$db>::new(if PG {
+                        "UPDATE contents c SET gc_candidate_at=now() WHERE c.gc_candidate_at IS NULL AND c.id IN ("
+                    } else {
+                        "INSERT INTO content_gc(content_id) SELECT c.id FROM contents c WHERE c.id IN ("
+                    });
                     let mut list = query.separated(",");
                     for id in chunk {
                         list.push_bind(*id);
@@ -517,7 +524,7 @@ macro_rules! backend {
                     if journal_exists {
                         query.push(" AND NOT EXISTS(SELECT 1 FROM vendor_atomic_journal_nodes r WHERE r.content_id=c.id)");
                     }
-                    query.push(" ON CONFLICT(content_id) DO NOTHING");
+                    if !PG { query.push(" ON CONFLICT(content_id) DO NOTHING"); }
                     enqueued += query
                         .build()
                         .execute(&mut *connection)
@@ -626,7 +633,11 @@ macro_rules! backend {
                         .rows_affected();
                     // 仍被引用的候选只移出队列；最后一条引用删除时会再次入队。
                     let mut queue =
-                        sqlx::QueryBuilder::<$db>::new("DELETE FROM content_gc WHERE content_id IN (");
+                        sqlx::QueryBuilder::<$db>::new(if PG {
+                            "UPDATE contents SET gc_candidate_at=NULL WHERE id IN ("
+                        } else {
+                            "DELETE FROM content_gc WHERE content_id IN ("
+                        });
                     let mut list = queue.separated(",");
                     for row in &selected {
                         list.push_bind(row.0);
@@ -671,7 +682,7 @@ backend!(
     "SELECT to_regclass('vendor_atomic_journal_nodes') IS NOT NULL",
     concat!(
         claim_columns!("CAST(octet_length(c.body) AS BIGINT)"),
-        " FROM content_gc g JOIN contents c ON c.id=g.content_id ORDER BY c.id LIMIT "
+        " FROM contents c WHERE gc_candidate_at IS NOT NULL ORDER BY gc_candidate_at,c.id LIMIT "
     ),
     " FOR UPDATE OF c SKIP LOCKED"
 );

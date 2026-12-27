@@ -1,6 +1,5 @@
 //! 同一事务内删除已认领增量并更新两类桶。提交前失败会恢复队列和两个桶，提交后重启不会重复折叠。
-use super::tier_b;
-use sqlx::{Acquire, PgTransaction};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use stravia_db::DbPool;
 use tokio::sync::watch;
@@ -78,18 +77,25 @@ ON CONFLICT (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_ke
 
 #[derive(Clone)]
 pub struct StatsRollupWorker {
-    pool: DbPool,
+    pool: PgPool,
 }
 
 impl StatsRollupWorker {
     pub fn new(pool: DbPool) -> Self {
+        Self {
+            pool: PgPool::from_native(pool.primary().clone()),
+        }
+    }
+
+    pub(crate) fn from_pool(pool: PgPool) -> Self {
         Self { pool }
     }
 
     /// 只消费本模块生成的 attempt。失败时在保存点内二分定位，单次事务仅提交一个成功子批或一条错误，
     /// 避免跨子批乱序加桶锁；原始 payload 与 SQLSTATE 留在队列，可修复后清除重试标记再投递。
     pub async fn fold_once(&self) -> Result<usize, sqlx::Error> {
-        let mut tx = tier_b(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(super::TIER_B).execute(&mut *tx).await?;
         let ids: Vec<i64> = sqlx::query_scalar(CLAIM).fetch_all(&mut *tx).await?;
         let mut batch = &ids[..];
         while !batch.is_empty() {
@@ -145,7 +151,11 @@ impl StatsRollupWorker {
     }
 }
 
-async fn record_error(tx: &mut PgTransaction<'_>, id: i64, code: &str) -> Result<(), sqlx::Error> {
+async fn record_error(
+    tx: &mut Transaction<'_, Postgres>,
+    id: i64,
+    code: &str,
+) -> Result<(), sqlx::Error> {
     let tries:i32=sqlx::query_scalar("WITH retry AS (SELECT coalesce((payload->>'_tries')::integer,0)+1 AS n FROM stats_rollup_outbox WHERE id=$1)
         UPDATE stats_rollup_outbox SET payload=payload || jsonb_build_object('_tries',n,'_sqlstate',$2::text,
             '_retry_at',now()+make_interval(secs=>power(2,n))) || CASE WHEN n>=5 THEN '{\"_dead\":true}'::jsonb ELSE '{}'::jsonb END

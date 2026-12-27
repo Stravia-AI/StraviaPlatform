@@ -263,25 +263,13 @@ async fn sqlite_history_marker_store_contract() {
 }
 
 #[tokio::test]
-async fn postgres_history_marker_store_contract_when_configured() {
-    let Some(url) = std::env::var("DB_URL")
-        .ok()
-        .or_else(|| std::env::var("DATABASE_URL").ok())
-    else {
-        return;
-    };
-    let isolated =
-        crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker_test", 2)
-            .await
-            .expect("isolated PostgreSQL schema");
-    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(
-        isolated.pool.clone(),
-    )))
-    .await;
-    isolated
-        .close()
-        .await
-        .expect("drop isolated PostgreSQL schema");
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_history_marker_store_contract() -> anyhow::Result<()> {
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    assert_store_contract(Arc::new(SqlHistoryMarkerStore::postgres(pool))).await;
+    db.cleanup().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1798,20 +1786,70 @@ async fn sqlite_marker_reclaims_only_after_pending_or_published_floor() {
 }
 
 #[tokio::test]
-#[ignore = "requires DATABASE_URL pointing at PostgreSQL"]
-async fn postgres_marker_reclaims_only_after_pending_or_published_floor() {
-    let url = std::env::var("DATABASE_URL")
-        .or_else(|_| std::env::var("DB_URL"))
-        .expect("DATABASE_URL");
-    let isolated =
-        crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "stravia_marker", 2)
-            .await
-            .expect("isolated schema");
-    assert_marker_retention_floor(Arc::new(SqlHistoryMarkerStore::postgres(
-        isolated.pool.clone(),
-    )))
-    .await;
-    isolated.close().await.expect("drop schema");
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_marker_reclaims_only_after_pending_or_published_floor() -> anyhow::Result<()> {
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let store = Arc::new(SqlHistoryMarkerStore::postgres(pool.clone()));
+    assert_marker_retention_floor(store.clone()).await;
+    let owner = principal("public-owner");
+    let marker = store
+        .create_platform(
+            &owner,
+            PlatformMarkerInput {
+                tool_id: "web_search".into(),
+                call: call("restart"),
+                activity: "Searching".into(),
+                execution_limit: Duration::from_secs(120),
+            },
+        )
+        .await?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let id = store
+        .create_public_execution(
+            &owner,
+            &marker.reference,
+            PublicExecutionInput {
+                source_run_id: None,
+                retention: Duration::from_secs(60),
+                deadline_unix_ms: now + 60_000,
+            },
+        )
+        .await?;
+    store
+        .handoff_public_execution(&owner, &id, &|| true)
+        .await?;
+    sqlx::query("UPDATE public_tool_executions SET owner_replica_id='other' WHERE id=$1")
+        .bind(&id)
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO replica_leases(replica_id,role,expires_at) VALUES ('other','gateway',now()+interval '1 hour')").execute(&pool).await?;
+    store.recover_public_executions().await?;
+    assert_eq!(
+        store
+            .resolve_public_execution(&owner, &id)
+            .await?
+            .expect("live execution")
+            .state,
+        PlatformExecutionState::Pending
+    );
+    sqlx::query("DELETE FROM replica_leases WHERE replica_id='other'")
+        .execute(&pool)
+        .await?;
+    store.recover_public_executions().await?;
+    assert_eq!(
+        store
+            .resolve_public_execution(&owner, &id)
+            .await?
+            .expect("retained execution")
+            .state,
+        PlatformExecutionState::Interrupted
+    );
+    assert_eq!(store.sweep(now + 8 * 86_400_000, Duration::ZERO).await?, 1);
+    assert!(store.resolve_public_execution(&owner, &id).await?.is_none());
+    assert!(crate::content_store::sweep_postgres(&pool).await? > 0);
+    db.cleanup().await?;
+    Ok(())
 }
 
 /// 不经本 Gateway 写门协调的写者（例如另一进程）短暂持有写锁，期间执行 `operation`。

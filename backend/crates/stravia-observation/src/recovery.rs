@@ -23,7 +23,8 @@ pub async fn refresh_sqlite(
     Ok(())
 }
 
-/// 调用方持有写事务，确保来源 checkpoint 与触发器结转的长期桶原子更新；错误原样向上传播。
+/// 仅供 Core 的旧 PostgreSQL 统计夹具验证 v1 触发器；v2 不维护 checkpoint。
+#[cfg(feature = "test-support")]
 pub async fn refresh_postgres(
     connection: &mut sqlx::PgConnection<'_>,
     interaction_id: &str,

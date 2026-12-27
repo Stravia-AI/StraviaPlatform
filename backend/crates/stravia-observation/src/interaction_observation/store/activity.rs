@@ -64,7 +64,7 @@ const APPLY: &str = ") UPDATE interaction_observations AS i SET
         OR d.status_seq >= i.last_event_sequence OR (d.input_seq IS NOT NULL AND (i.input_sequence IS NULL OR d.input_seq > i.input_sequence)))";
 
 macro_rules! commit_activity {
-    ($commit:ident, $db:ty) => {
+    ($commit:ident, $db:ty, $sqlite:literal, $time:expr) => {
         pub(super) async fn $commit(
             mut tx: sqlx::WriteTransaction<$db>,
             batch: ActivityBatch,
@@ -76,7 +76,7 @@ macro_rules! commit_activity {
                 );
                 query.push_values(batch.changes, |mut row, (id, activity)| {
                     row.push_bind(id)
-                        .push_bind(activity.at)
+                        .push_bind(($time)(activity.at))
                         .push_bind(activity.sequence)
                         .push_bind(activity.status.map(|s| s.0))
                         .push_bind(activity.status.map(|s| s.1))
@@ -89,7 +89,8 @@ macro_rules! commit_activity {
                 }
             }
             // 结算与事实、水位和消费同事务提交。标记不存在也不能发布该批事件。
-            if batch_usage
+            if $sqlite
+                && batch_usage
                 && let Err(error) =
                     sqlx::query("DELETE FROM stats_usage_batch WHERE id = 1 RETURNING id")
                         .fetch_one(&mut *tx)
@@ -104,7 +105,7 @@ macro_rules! commit_activity {
     };
 }
 
-commit_activity!(apply_sqlite, sqlx::Sqlite);
+commit_activity!(apply_sqlite, sqlx::Sqlite, true, std::convert::identity);
 
 pub(super) async fn commit_sqlite(
     mut tx: sqlx::WriteTransaction<sqlx::Sqlite>,
@@ -122,4 +123,9 @@ pub(super) async fn commit_sqlite(
     apply_sqlite(tx, batch, batch_usage).await
 }
 
-commit_activity!(commit_postgres, sqlx::Postgres);
+commit_activity!(
+    commit_postgres,
+    sqlx::Postgres,
+    false,
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis
+);

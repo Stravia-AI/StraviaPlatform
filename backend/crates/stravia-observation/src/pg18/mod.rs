@@ -10,10 +10,10 @@ pub mod rollup_worker;
 use sqlx::PgTransaction;
 use stravia_db::DbPool;
 
+const TIER_B: &str = "SET LOCAL synchronous_commit = off";
+
 async fn tier_b(pool: &DbPool) -> Result<PgTransaction<'static>, sqlx::Error> {
     let mut tx = pool.primary().begin().await?;
-    sqlx::query("SET LOCAL synchronous_commit = off")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(TIER_B).execute(&mut *tx).await?;
     Ok(tx)
 }

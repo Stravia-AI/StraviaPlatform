@@ -1,24 +1,64 @@
 use super::*;
 
+use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
+fn pg_time(ms: i64) -> Result<DateTime<Utc>, HistoryMarkerError> {
+    DateTime::from_timestamp_millis(ms).ok_or(HistoryMarkerError::InvalidPayload)
+}
+
+const PG_SELECT: &str = "SELECT reference, kind, activity, call_payload::text AS call_payload, segment_payload, execution_state,
+    (extract(epoch FROM lease_expires_at)*1000)::bigint AS lease_expires_at,
+    (extract(epoch FROM execution_deadline)*1000)::bigint AS execution_deadline,
+    (extract(epoch FROM published_at)*1000)::bigint AS published_at
+    FROM history_markers WHERE principal = ";
+
+// v2 不再有启动公开执行保留期的触发器；与终态一起提交。
+async fn start_retention(
+    tx: &mut sqlx::PgConnection<'_>,
+    reference: &str,
+    now: i64,
+) -> Result<(), HistoryMarkerError> {
+    sqlx::query(
+        "WITH policy AS (SELECT value::bigint * 86400000 AS ms FROM settings WHERE name='log_retention_days')
+        UPDATE public_tool_executions SET terminal_at=$2, retention_started_at=$2,
+        retention_ms=COALESCE((SELECT ms FROM policy),retention_ms),
+        expires_at=$2::timestamptz + COALESCE((SELECT ms FROM policy),retention_ms) * interval '1 millisecond'
+        WHERE marker_reference=$1 AND retention_started_at IS NULL",
+    )
+    .bind(reference)
+    .bind(pg_time(now)?)
+    .execute(tx)
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
 macro_rules! backend {
-    ($store:expr, $pool:ident, $transaction:ident, $body:block) => {
+    ($store:expr, $pool:ident, $transaction:ident, $time:ident, $body:block) => {
         match $store {
             SqlHistoryMarkerStore::Sqlite($pool) => {
+                let $time = |ms: i64| Ok::<_, HistoryMarkerError>(ms);
                 let mut $transaction = $pool.begin_write().await.map_err(storage)?;
                 $body
             }
             SqlHistoryMarkerStore::Postgres($pool) => {
+                let $time = pg_time;
                 let mut $transaction = $pool.begin_write().await.map_err(storage)?;
                 $body
             }
         }
     };
-    ($store:expr, $pool:ident, $body:block) => {
+    ($store:expr, $pool:ident, $time:ident, $body:block) => {
         match $store {
-            SqlHistoryMarkerStore::Sqlite($pool) => $body,
-            SqlHistoryMarkerStore::Postgres($pool) => $body,
+            SqlHistoryMarkerStore::Sqlite($pool) => {
+                let $time = |ms: i64| Ok::<_, HistoryMarkerError>(ms);
+                $body
+            }
+            SqlHistoryMarkerStore::Postgres($pool) => {
+                let $time = pg_time;
+                $body
+            }
         }
     };
 }
@@ -128,8 +168,8 @@ impl SqlHistoryMarkerStore {
                 .bind(principal)
                 .bind(&input.activity)
                 .bind(&envelope)
-                .bind(now)
-                .bind(pending_until)
+                .bind(pg_time(now)?)
+                .bind(pg_time(pending_until)?)
                 .execute(&mut *transaction)
                 .await
                 .map_err(storage)?;
@@ -163,15 +203,10 @@ impl SqlHistoryMarkerStore {
             .bind(Self::now())
             .fetch_optional(pool)
             .await,
-            Self::Postgres(pool) => sqlx::query_as::<_, MarkerRow>(
-                "SELECT reference, kind, activity, call_payload, segment_payload, execution_state, \
-         lease_expires_at, execution_deadline, published_at \
-         FROM history_markers WHERE principal = $1 AND reference = $2 \
-         AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference = history_markers.reference AND p.expires_at <= $3)",
-            )
-            .bind(principal)
-            .bind(reference)
-            .bind(Self::now())
+            Self::Postgres(pool) => sqlx::QueryBuilder::<sqlx::Postgres>::new(PG_SELECT)
+                .push_bind(principal).push(" AND reference = ").push_bind(reference)
+                .push(" AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference = history_markers.reference AND p.expires_at <= ")
+                .push_bind(pg_time(Self::now())?).push(")").build_query_as::<MarkerRow>()
             .fetch_optional(pool)
             .await,
         };
@@ -204,7 +239,8 @@ impl SqlHistoryMarkerStore {
                 query.build_query_as::<MarkerRow>().fetch_all(pool).await
             }
             Self::Postgres(pool) => {
-                let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(SELECT);
+                let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(PG_SELECT);
+                let now = pg_time(now)?;
                 query.push_bind(&principal).push(" AND reference IN (");
                 let mut separated = query.separated(", ");
                 for reference in references {
@@ -379,17 +415,18 @@ impl SqlHistoryMarkerStore {
                 )
                 .bind(terminal_state)
                 .bind(&envelope)
-                .bind(now)
+                .bind(pg_time(now)?)
                 .bind(principal)
                 .bind(reference)
                 .bind(row.execution_state.as_deref().expect("stale execution state"))
                 .bind(deadline_expired)
-                .bind(now)
+                .bind(pg_time(now)?)
                 .execute(&mut *transaction)
                 .await
                 .map_err(storage)?
                 .rows_affected();
                 if updated == 1 {
+                    start_retention(&mut transaction, reference, now).await?;
                     super::payload::postgres::replace_refs(&mut transaction, reference, &ids)
                         .await
                         .map_err(segment_storage)?;
@@ -512,24 +549,28 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         if input.deadline_unix_ms <= now {
             return Err(HistoryMarkerError::TerminalConflict);
         }
-        backend!(self, pool, tx, {
+        backend!(self, pool, tx, time, {
             // Preserve the original absolute acceptance deadline.
             sqlx::query(
                 "UPDATE history_markers SET execution_deadline = CASE WHEN execution_deadline < $1 \
                  THEN execution_deadline ELSE $1 END WHERE reference = $2 AND principal = $3 AND kind = 'platform'",
             )
-            .bind(input.deadline_unix_ms)
+            .bind(time(input.deadline_unix_ms)?)
             .bind(marker_reference)
             .bind(&principal)
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
-            let updated = sqlx::query(
+            let owner_column = match self {
+                Self::Sqlite(_) => "process_id",
+                Self::Postgres(_) => "owner_replica_id",
+            };
+            let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO public_tool_executions \
-                 (id, marker_reference, principal, source_kind, source_run_id, process_id, retention_ms) \
+                 (id, marker_reference, principal, source_kind, source_run_id, {owner_column}, retention_ms) \
                  SELECT $1, reference, principal, $2, $3, $4, $5 FROM history_markers \
                  WHERE reference = $6 AND principal = $7 AND kind = 'platform' AND execution_state IN ('pending', 'running') AND execution_deadline > $8",
-            )
+            )))
             .bind(&id)
             .bind(if input.source_run_id.is_some() { "inference_run" } else { "mcp" })
             .bind(&input.source_run_id)
@@ -537,7 +578,7 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             .bind(retention_ms)
             .bind(marker_reference)
             .bind(&principal)
-            .bind(Self::now())
+            .bind(time(Self::now())?)
             .execute(&mut *tx)
             .await
             .map_err(storage)?
@@ -556,14 +597,14 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         id: &str,
     ) -> Result<Option<PublicExecution>, HistoryMarkerError> {
         let key = principal.continuation_key();
-        let reference: Option<String> = backend!(self, pool, {
+        let reference: Option<String> = backend!(self, pool, time, {
             sqlx::query_scalar(
                 "SELECT marker_reference FROM public_tool_executions WHERE id = $1 AND principal = $2 \
                  AND (expires_at IS NULL OR expires_at > $3)",
             )
             .bind(id)
             .bind(&key)
-            .bind(Self::now())
+            .bind(time(Self::now())?)
             .fetch_optional(pool)
             .await
             .map_err(storage)?
@@ -575,14 +616,14 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             return Ok(None);
         };
         // Recheck expiry after resolving a stale owner into a terminal result.
-        let exists: i64 = backend!(self, pool, {
+        let exists: i64 = backend!(self, pool, time, {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM public_tool_executions WHERE id = $1 AND principal = $2 \
                  AND (expires_at IS NULL OR expires_at > $3)",
             )
             .bind(id)
             .bind(&key)
-            .bind(Self::now())
+            .bind(time(Self::now())?)
             .fetch_one(pool)
             .await
             .map_err(storage)?
@@ -610,13 +651,13 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         before_commit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<(), HistoryMarkerError> {
         let key = principal.continuation_key();
-        backend!(self, pool, transaction, {
+        backend!(self, pool, transaction, time, {
             let updated = sqlx::query(
                 "UPDATE public_tool_executions SET handed_off_at = COALESCE(handed_off_at, $1) \
                  WHERE id = $2 AND principal = $3 AND id IN \
                  (SELECT id FROM public_tool_executions WHERE expires_at IS NULL OR expires_at > $1)",
             )
-            .bind(Self::now())
+            .bind(time(Self::now())?)
             .bind(id)
             .bind(&key)
             .execute(&mut *transaction)
@@ -654,7 +695,7 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
 
     async fn recover_public_executions(&self) -> Result<(), HistoryMarkerError> {
         macro_rules! recover {
-            ($pool:expr, $lock:expr) => {{
+            ($pool:expr, $lock:expr, $expiry:literal, $stale:literal) => {{
                 let mut transaction = $pool.begin_write().await.map_err(storage)?;
                 // 多行更新 Marker：PostgreSQL 上与回收事务互斥（共享模式），行锁顺序不与
                 // 回收的释放触发器交叉。
@@ -666,12 +707,12 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
                 }
                 // Reuse the existing stale-owner transition and payload construction.
                 // No owner from another process may finish or reclaim these markers.
-                let interrupted: Vec<(String, String)> = sqlx::query_as(
-                    "UPDATE history_markers SET execution_state = 'running', lease_expires_at = 0, \
+                let interrupted: Vec<(String, String)> = sqlx::query_as(concat!(
+                    "UPDATE history_markers SET execution_state = 'running', lease_expires_at = ", $expiry, ", \
                      execution_owner = NULL WHERE execution_state IN ('pending', 'running') \
-                     AND reference IN (SELECT marker_reference FROM public_tool_executions WHERE process_id <> $1) \
+                     AND reference IN (SELECT marker_reference FROM public_tool_executions WHERE ", $stale, ") \
                      RETURNING principal, reference",
-                )
+                ))
                 .bind(process_id())
                 .fetch_all(&mut *transaction)
                 .await
@@ -681,9 +722,14 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             }};
         }
         let interrupted: Vec<(String, String)> = match self {
-            Self::Sqlite(pool) => recover!(pool, ""),
+            Self::Sqlite(pool) => recover!(pool, "", "0", "process_id <> $1"),
             Self::Postgres(pool) => {
-                recover!(pool, crate::history_retention::PG_GC_LOCK_SHARED)
+                recover!(
+                    pool,
+                    crate::history_retention::PG_GC_LOCK_SHARED,
+                    "'epoch'::timestamptz",
+                    "owner_replica_id <> $1 AND NOT EXISTS (SELECT 1 FROM replica_leases WHERE replica_id=owner_replica_id AND expires_at>now())"
+                )
             }
         };
         for (principal, reference) in interrupted {
@@ -744,10 +790,10 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
                 .bind(principal)
                 .bind(&input.activity)
                 .bind(input.tool_id)
-                .bind(call_payload)
-                .bind(deadline)
-                .bind(now)
-                .bind(pending_until)
+                .bind(sqlx::types::Json(&input.call))
+                .bind(pg_time(deadline)?)
+                .bind(pg_time(now)?)
+                .bind(pg_time(pending_until)?)
                 .execute(pool)
                 .await
                 .map_err(storage)?;
@@ -891,8 +937,8 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
      AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference = history_markers.reference AND p.expires_at <= $3)",
             )
             .bind(owner_id)
-            .bind(lease_expires_at)
-            .bind(now)
+            .bind(pg_time(lease_expires_at)?)
+            .bind(pg_time(now)?)
             .bind(principal_key)
             .bind(reference)
             .execute(pool)
@@ -1018,7 +1064,7 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             )
             .bind(state_to_db(state))
             .bind(&envelope)
-            .bind(now)
+            .bind(pg_time(now)?)
             .bind(&principal_key)
             .bind(reference)
             .bind(owner_id)
@@ -1027,6 +1073,7 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             .map_err(storage)?
             .rows_affected();
                 if updated == 1 {
+                    start_retention(&mut transaction, reference, now).await?;
                     super::payload::postgres::replace_refs(&mut transaction, reference, &ids)
                         .await
                         .map_err(segment_storage)?;
@@ -1040,14 +1087,14 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         if updated == 1 {
             return Ok(());
         }
-        let exists: Option<i32> = backend!(self, pool, {
+        let exists: Option<i32> = backend!(self, pool, time, {
             sqlx::query_scalar(
                 "SELECT 0 FROM history_markers WHERE reference = $1 AND principal = $2 \
                  AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference = history_markers.reference AND p.expires_at <= $3)",
             )
             .bind(reference)
             .bind(principal.continuation_key())
-            .bind(Self::now())
+            .bind(time(Self::now())?)
             .fetch_optional(pool)
             .await
             .map_err(storage)?
@@ -1100,7 +1147,8 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
         let principal = principal.continuation_key();
         let now = Self::now();
         macro_rules! publish {
-            ($pool:expr, $lock:expr) => {{
+            ($pool:expr, $lock:expr, $now:expr) => {{
+                let now = $now;
                 let mut transaction = $pool.begin_write().await.map_err(storage)?;
                 if !$lock.is_empty() {
                     sqlx::query($lock)
@@ -1131,9 +1179,13 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
             }};
         }
         match self {
-            Self::Sqlite(pool) => publish!(pool, ""),
+            Self::Sqlite(pool) => publish!(pool, "", now),
             Self::Postgres(pool) => {
-                publish!(pool, crate::history_retention::PG_GC_LOCK_SHARED)
+                publish!(
+                    pool,
+                    crate::history_retention::PG_GC_LOCK_SHARED,
+                    pg_time(now)?
+                )
             }
         }
         Ok(())
@@ -1236,12 +1288,68 @@ impl HistoryMarkerStore for SqlHistoryMarkerStore {
                 "",
                 crate::content_store::sqlite::enqueue_unreferenced
             ),
-            Self::Postgres(pool) => sweep!(
-                pool,
-                crate::history_retention::PG_GC_LOCK,
-                " FOR UPDATE OF g, m SKIP LOCKED",
-                crate::content_store::postgres::enqueue_unreferenced
-            ),
+            Self::Postgres(pool) => {
+                let now = pg_time(now)?;
+                let threshold = pg_time(threshold)?;
+                let mut tx = pool.begin_write().await.map_err(storage)?;
+                sqlx::query(crate::history_retention::PG_GC_LOCK)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                sqlx::query("DELETE FROM public_tool_executions WHERE expires_at <= $1")
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                // v2 没有释放引用的触发器。每轮也要覆盖过期后才解除引用的标记。
+                sqlx::query("UPDATE history_markers m SET gc_candidate_at=$1
+                    WHERE gc_candidate_at IS NULL AND (pending_until <= $1 OR published_at <= $2)
+                    AND NOT EXISTS (SELECT 1 FROM turn_node_markers r WHERE r.reference=m.reference)
+                    AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference=m.reference)")
+                    .bind(now).bind(threshold).execute(&mut *tx).await.map_err(storage)?;
+                tx.commit().await.map_err(storage)?;
+                let mut removed = 0;
+                loop {
+                    let mut tx = pool.begin_write().await.map_err(storage)?;
+                    sqlx::query(crate::history_retention::PG_GC_LOCK)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(storage)?;
+                    let claimed: Vec<String> = sqlx::query_scalar(
+                        "SELECT reference FROM history_markers WHERE gc_candidate_at IS NOT NULL
+                        ORDER BY gc_candidate_at, reference LIMIT $1 FOR UPDATE SKIP LOCKED",
+                    )
+                    .bind(SWEEP_BATCH)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    if claimed.is_empty() {
+                        tx.commit().await.map_err(storage)?;
+                        return Ok(removed);
+                    }
+                    // 在同一语句快照读取级联删除前的正文引用。
+                    let (count, released): (i64, Vec<i64>) = sqlx::query_as("WITH deleted AS (
+                        DELETE FROM history_markers m WHERE reference=ANY($1)
+                        AND (pending_until <= $2 OR published_at <= $3)
+                        AND NOT EXISTS (SELECT 1 FROM turn_node_markers r WHERE r.reference=m.reference)
+                        AND NOT EXISTS (SELECT 1 FROM public_tool_executions p WHERE p.marker_reference=m.reference)
+                        RETURNING reference)
+                        SELECT count(*), ARRAY(SELECT content_id FROM history_marker_contents JOIN deleted USING(reference)) FROM deleted")
+                        .bind(&claimed).bind(now).bind(threshold).fetch_one(&mut *tx).await.map_err(storage)?;
+                    sqlx::query(
+                        "UPDATE history_markers SET gc_candidate_at=NULL WHERE reference=ANY($1)",
+                    )
+                    .bind(&claimed)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    crate::content_store::postgres::enqueue_unreferenced(&mut tx, &released)
+                        .await
+                        .map_err(segment_storage)?;
+                    tx.commit().await.map_err(storage)?;
+                    removed += count as u64;
+                }
+            }
         }
     }
 }

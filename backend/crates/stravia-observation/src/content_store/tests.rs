@@ -38,13 +38,11 @@ async fn scoped_intern_preserves_order_and_isolation_across_chunks() -> anyhow::
 }
 
 #[tokio::test]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
-async fn postgres_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow::Result<()> {
-    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let isolated =
-        crate::test_db::IsolatedPostgresSchema::connect_latest(&url, "intern_gc", 2).await?;
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow::Result<()> {
+    let (_cluster, isolated) = crate::test_db::pg18().await?;
     let result = async {
-        let pool = &isolated.pool;
+        let pool = &sqlx::PgPool::from_native(isolated.pool().primary().clone());
         let mut tx = pool.begin_write().await?;
         let mut body = [Content::text("candidate")];
         let ids = postgres::intern_principal(&mut tx, "api-key:a", &mut body).await?;
@@ -62,7 +60,7 @@ async fn postgres_scoped_intern_protects_gc_candidate_until_rollback() -> anyhow
         Ok(())
     }
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }
 

@@ -203,13 +203,13 @@ impl InteractionObservation {
         };
         let store = ObservationStore::new(sqlite, postgres, flight_recorder.clone())
             .expect("Gateway provides exactly one observation SQL backend");
-        if store.recover_after_restart().await.is_err() {
-            tracing::warn!("observation restart recovery unavailable");
+        if let Err(error) = store.recover_after_restart().await {
+            tracing::warn!(cause=%writer::redacted_persist_cause(&error), "observation restart recovery unavailable");
         }
         let trace_sequence = Arc::new(AtomicI64::new(match store.max_sequence().await {
             Ok(sequence) => sequence,
-            Err(_) => {
-                tracing::warn!("observation sequence recovery unavailable");
+            Err(error) => {
+                tracing::warn!(cause=%writer::redacted_persist_cause(&error), "observation sequence recovery unavailable");
                 0
             }
         }));

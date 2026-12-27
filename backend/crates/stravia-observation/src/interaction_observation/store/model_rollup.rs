@@ -59,18 +59,6 @@ const SQLITE_MARK: &str = concat!(
     candidates!(),
     ")"
 );
-// 同一条 PostgreSQL 语句只消费本实例实际标记的键。读侧仍见语句开始时未标记的版本。
-const PG_FOLD: &str = concat!(
-    "WITH candidates AS MATERIALIZED (",
-    candidates!(),
-    " FOR UPDATE SKIP LOCKED
-), claimed AS (
-    UPDATE stats_model_facts f SET folded = TRUE FROM candidates c
-    WHERE f.source_kind=c.source_kind AND f.source_id=c.source_id AND f.model_kind=c.model_kind
-    RETURNING f.source_kind, f.source_id, f.model_kind
-)",
-    credit!()
-);
 
 impl ObservationStore {
     pub(in crate::interaction_observation) async fn fold_model_facts(
@@ -98,25 +86,8 @@ impl ObservationStore {
                 Ok(result.rows_affected() > 0)
             }
             Self::Postgres(pool, _) => {
-                if !sqlx::query_scalar::<_, bool>(HAS_PENDING)
-                    .fetch_one(pool)
-                    .await?
-                {
-                    return Ok(false);
-                }
-                let mut tx = pool.begin_write().await?;
-                // 与 0090 修订、回收触发器的共享锁配对；后台不排队，前台事务优先。
-                let claimed:bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()),hashtext('stats_model_facts'))").fetch_one(&mut *tx).await?;
-                if !claimed {
-                    tx.commit().await?;
-                    return Ok(false);
-                }
-                let result = sqlx::query(PG_FOLD)
-                    .bind(FACTS_PER_BATCH)
-                    .execute(&mut *tx)
-                    .await?;
-                tx.commit().await?;
-                Ok(result.rows_affected() > 0)
+                let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
+                Ok(worker.fold_once().await? > 0)
             }
         }
     }
