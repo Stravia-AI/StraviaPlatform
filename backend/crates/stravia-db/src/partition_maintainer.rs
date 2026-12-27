@@ -1300,20 +1300,7 @@ fn validate_skewed_columns(cols: &[&str]) -> Result<(), DbError> {
 }
 
 fn add_months(year: i32, month_1_based: u32, delta_months: u32) -> Result<(i32, u32), DbError> {
-    if !(1..=12).contains(&month_1_based) {
-        return Err(DbError::Other(format!(
-            "invalid month_1_based: {month_1_based}"
-        )));
-    }
-    let total = i64::from(year)
-        .checked_mul(12)
-        .and_then(|v| v.checked_add(i64::from(month_1_based - 1)))
-        .and_then(|v| v.checked_add(i64::from(delta_months)))
-        .ok_or_else(|| DbError::Other("month arithmetic overflow".to_owned()))?;
-    let new_year = i32::try_from(total.div_euclid(12))
-        .map_err(|_| DbError::Other("year arithmetic overflow".to_owned()))?;
-    let new_month = (total.rem_euclid(12) as u32) + 1;
-    Ok((new_year, new_month))
+    shift_months(year, month_1_based, i64::from(delta_months))
 }
 
 fn subtract_months(
@@ -1321,18 +1308,21 @@ fn subtract_months(
     month_1_based: u32,
     delta_months: u32,
 ) -> Result<(i32, u32), DbError> {
+    shift_months(year, month_1_based, -i64::from(delta_months))
+}
+
+fn shift_months(year: i32, month_1_based: u32, delta: i64) -> Result<(i32, u32), DbError> {
     if !(1..=12).contains(&month_1_based) {
         return Err(DbError::Other(format!(
             "invalid month_1_based: {month_1_based}"
         )));
     }
-    let total = i64::from(year)
-        .checked_mul(12)
-        .and_then(|v| v.checked_add(i64::from(month_1_based - 1)))
-        .and_then(|v| v.checked_sub(i64::from(delta_months)))
-        .ok_or_else(|| DbError::Other("month arithmetic underflow".to_owned()))?;
-    let new_year = i32::try_from(total.div_euclid(12))
-        .map_err(|_| DbError::Other("year arithmetic underflow".to_owned()))?;
+    // i32 年份换算成月后加减 u32 月偏移，只有转回 i32 年份时可能越界。
+    let total = i64::from(year) * 12 + i64::from(month_1_based - 1) + delta;
+    let new_year = i32::try_from(total.div_euclid(12)).map_err(|_| {
+        let reason = if delta < 0 { "underflow" } else { "overflow" };
+        DbError::Other(format!("year arithmetic {reason}"))
+    })?;
     let new_month = (total.rem_euclid(12) as u32) + 1;
     Ok((new_year, new_month))
 }
@@ -1409,6 +1399,9 @@ mod tests {
         assert_eq!(subtract_months(2026, 2, 3).expect("sub"), (2025, 11));
         assert_eq!(subtract_months(2026, 1, 1).expect("sub"), (2025, 12));
         assert_eq!(subtract_months(2026, 6, 0).expect("sub0"), (2026, 6));
+        assert_eq!(subtract_months(0, 1, 1).unwrap(), (-1, 12));
+        assert_eq!(subtract_months(0, 1, u32::MAX).unwrap(), (-357_913_942, 10));
+        assert!(subtract_months(i32::MIN, 1, 1).is_err());
         assert!(subtract_months(2026, 13, 1).is_err());
     }
 

@@ -5,6 +5,7 @@ use bytes::Bytes;
 use sqlx::{PgPool, SqlitePool};
 use tokio::io::AsyncReadExt;
 
+use crate::documents::DocumentManifest;
 use crate::host::MediaArtifactHost;
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::artifact::{ArtifactError, ArtifactId, ArtifactRef, ArtifactSource};
@@ -161,6 +162,17 @@ impl MediaDerivativeStore {
         principal: &Principal,
         source_id: &ArtifactId,
     ) -> Result<Option<MediaDerivative>, MediaStoreError> {
+        Ok(self
+            .find_verified_derivative(principal, source_id)
+            .await?
+            .map(|(derivative, _)| MediaDerivative { derivative }))
+    }
+
+    pub(crate) async fn find_verified_derivative(
+        &self,
+        principal: &Principal,
+        source_id: &ArtifactId,
+    ) -> Result<Option<(ArtifactRef, Option<DocumentManifest>)>, MediaStoreError> {
         self.artifacts
             .open(principal, source_id)
             .await
@@ -171,8 +183,9 @@ impl MediaDerivativeStore {
         else {
             return Ok(None);
         };
-        let derivative = self.verified_derivative(principal, &derivative_id).await?;
-        Ok(Some(MediaDerivative { derivative }))
+        self.verified_derivative(principal, &derivative_id)
+            .await
+            .map(Some)
     }
 
     /// Looks up a cached derivative or keep-original marker under a specific
@@ -248,7 +261,7 @@ impl MediaDerivativeStore {
             .mapped_derivative(principal, source_id, MEDIA_UNDERSTANDING_PROFILE_KEY)
             .await?
             .ok_or(MediaStoreError::Corrupt)?;
-        let derivative = self.verified_derivative(principal, &derivative_id).await?;
+        let (derivative, _) = self.verified_derivative(principal, &derivative_id).await?;
         Ok(MediaDerivative { derivative })
     }
 
@@ -459,7 +472,10 @@ impl MediaDerivativeStore {
         profile_key: &str,
     ) -> Result<ArtifactRef, MediaStoreError> {
         if profile_key == MEDIA_UNDERSTANDING_PROFILE_KEY {
-            return self.verified_derivative(principal, id).await;
+            return self
+                .verified_derivative(principal, id)
+                .await
+                .map(|(artifact, _)| artifact);
         }
         let artifact = self
             .inspect_artifact(principal, id)
@@ -475,19 +491,20 @@ impl MediaDerivativeStore {
         &self,
         principal: &Principal,
         id: &ArtifactId,
-    ) -> Result<ArtifactRef, MediaStoreError> {
+    ) -> Result<(ArtifactRef, Option<DocumentManifest>), MediaStoreError> {
         let (artifact, bytes) = self
             .read_artifact_bounded(principal, id, super::MAX_DERIVATIVE_BYTES as u64)
             .await
             .map_err(|_| MediaStoreError::Corrupt)?;
-        match artifact.mime_type.as_str() {
+        let manifest = match artifact.mime_type.as_str() {
             "image/jpeg" => {
                 if image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).is_err() {
                     return Err(MediaStoreError::Corrupt);
                 }
+                None
             }
             mime if mime == crate::documents::DOCUMENT_MANIFEST_MIME => {
-                let manifest = crate::documents::DocumentManifest::parse(&bytes)?;
+                let manifest = DocumentManifest::parse(&bytes)?;
                 // A manifest is only trustworthy when every Artifact it
                 // references is readable by this principal.
                 for referenced in manifest.referenced_artifact_ids() {
@@ -495,10 +512,11 @@ impl MediaDerivativeStore {
                         .await
                         .map_err(|_| MediaStoreError::Corrupt)?;
                 }
+                Some(manifest)
             }
             _ => return Err(MediaStoreError::Corrupt),
-        }
-        Ok(artifact)
+        };
+        Ok((artifact, manifest))
     }
 }
 

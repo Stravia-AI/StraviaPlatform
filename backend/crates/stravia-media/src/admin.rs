@@ -280,6 +280,23 @@ impl MediaAdmin {
         update: &MediaUnderstandingConfigUpdate,
         fallback_audio_mode: Option<AudioUnderstandingMode>,
     ) -> Result<Option<AudioUnderstandingConfig>, MediaUnderstandingConfigError> {
+        self.validate_with_models(kind, update, fallback_audio_mode)
+            .await
+            .map(|(audio, _)| audio)
+    }
+
+    async fn validate_with_models(
+        &self,
+        kind: MediaKind,
+        update: &MediaUnderstandingConfigUpdate,
+        fallback_audio_mode: Option<AudioUnderstandingMode>,
+    ) -> Result<
+        (
+            Option<AudioUnderstandingConfig>,
+            Option<Vec<MediaAdminModel>>,
+        ),
+        MediaUnderstandingConfigError,
+    > {
         if [
             update.default_prompt.as_deref(),
             update.default_language.as_deref(),
@@ -336,7 +353,7 @@ impl MediaAdmin {
             None
         };
 
-        if update.enabled {
+        let models = if update.enabled {
             let models = self.host.models().await.map_err(|_| config_unavailable())?;
             let is_stt_bridge = effective_audio_cfg
                 .as_ref()
@@ -352,8 +369,10 @@ impl MediaAdmin {
                             "Audio Understanding in STT bridge mode requires an audio_transcription Route",
                         )
                     })?;
-                let eligible_stt = eligible_stt_routes(&models);
-                if !eligible_stt.iter().any(|route| route.id == stt_route_id) {
+                if !models.iter().any(|model| {
+                    model.view.id == stt_route_id
+                        && crate::platform::model_is_stt_eligible(&model.route)
+                }) {
                     return Err(MediaUnderstandingConfigError::new(
                         "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE",
                         "The selected STT Route is unavailable or does not have purpose audio_transcription",
@@ -367,14 +386,16 @@ impl MediaAdmin {
                     "Media Understanding requires a logical Model",
                 )
             })?;
-            let candidates = if is_stt_bridge {
-                eligible_text_models(&models)
-            } else {
-                eligible_models(kind, &models)
-            };
-            let model = candidates
+            let model = models
                 .iter()
-                .find(|model| model.id == model_id)
+                .find(|model| {
+                    model.view.id == model_id
+                        && if is_stt_bridge {
+                            crate::platform::model_is_text_inference_eligible(&model.route)
+                        } else {
+                            crate::platform::model_is_eligible(&model.route, kind)
+                        }
+                })
                 .ok_or_else(|| {
                     MediaUnderstandingConfigError::new(
                         "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE",
@@ -387,14 +408,21 @@ impl MediaAdmin {
                     "Media Understanding requires a Thinking Level",
                 )
             })?;
-            if !model.supported_thinking_levels.contains(&thinking_level) {
+            if !model
+                .view
+                .supported_thinking_levels
+                .contains(&thinking_level)
+            {
                 return Err(MediaUnderstandingConfigError::new(
                     "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE",
                     "The selected Thinking Level is unavailable on the selected Model",
                 ));
             }
-        }
-        Ok(effective_audio_cfg)
+            Some(models)
+        } else {
+            None
+        };
+        Ok((effective_audio_cfg, models))
     }
 
     pub async fn update_media_understanding_config(
@@ -430,8 +458,8 @@ impl MediaAdmin {
                 "Configuration changed. Reload before saving.",
             ));
         }
-        let effective_audio_cfg = self
-            .validate_media_understanding_update(kind, &update, Some(current.audio.mode))
+        let (effective_audio_cfg, models) = self
+            .validate_with_models(kind, &update, Some(current.audio.mode))
             .await?;
         let config = AgentDefinitionConfig {
             enabled: update.enabled,
@@ -439,7 +467,10 @@ impl MediaAdmin {
             thinking_level: update.thinking_level,
         };
         // 先准备另一模态和候选项。CAS 后只能使用这次写入的绑定和存储返回的版本。
-        let models = self.host.models().await.map_err(|_| config_unavailable())?;
+        let models = match models {
+            Some(models) => models,
+            None => self.host.models().await.map_err(|_| config_unavailable())?,
+        };
         let other = self
             .kind_view(
                 match kind {
@@ -483,24 +514,23 @@ impl MediaAdmin {
 
 /// 候选模型按模态过滤：必须启用、文本输出，且每个 Target 都接受该模态输入。
 fn eligible_models(kind: MediaKind, models: &[MediaAdminModel]) -> Vec<EligibleMediaModel> {
-    let mut eligible = models
-        .iter()
-        .filter(|model| crate::platform::model_is_eligible(&model.route, kind))
-        .map(|model| model.view.clone())
-        .collect::<Vec<_>>();
-    eligible.sort_by(|left, right| {
-        left.display_name
-            .cmp(&right.display_name)
-            .then(left.model_id.cmp(&right.model_id))
-    });
-    eligible
+    sorted_candidates(models, |route| {
+        crate::platform::model_is_eligible(route, kind)
+    })
 }
 
 /// `stt_bridge` 模式下的文本推理候选路由：已启用、用途为 `inference`、至少有一个有效 Target。
 fn eligible_text_models(models: &[MediaAdminModel]) -> Vec<EligibleMediaModel> {
+    sorted_candidates(models, crate::platform::model_is_text_inference_eligible)
+}
+
+fn sorted_candidates(
+    models: &[MediaAdminModel],
+    eligible_route: impl Fn(&crate::host::MediaRoute) -> bool,
+) -> Vec<EligibleMediaModel> {
     let mut eligible = models
         .iter()
-        .filter(|model| crate::platform::model_is_text_inference_eligible(&model.route))
+        .filter(|model| eligible_route(&model.route))
         .map(|model| model.view.clone())
         .collect::<Vec<_>>();
     eligible.sort_by(|left, right| {
@@ -604,18 +634,27 @@ mod tests {
 
     #[tokio::test]
     async fn audio_receipt_cannot_adopt_a_later_writers_revision() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        struct Race(AtomicBool);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct Race {
+            written: AtomicBool,
+            loads: AtomicUsize,
+        }
         #[async_trait]
         impl MediaAdminHost for Race {
             fn storage_available(&self) -> bool {
                 true
             }
             async fn models(&self) -> Result<Vec<MediaAdminModel>, ()> {
-                Ok(vec![])
+                let id = if self.loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "original"
+                } else {
+                    "replacement"
+                };
+                Ok(vec![admin_model(id, true, &["text", "audio"])])
             }
             async fn snapshot(&self, kind: MediaKind) -> Result<MediaSnapshot, ()> {
-                let later = kind == MediaKind::Audio && self.0.load(Ordering::SeqCst);
+                let later = kind == MediaKind::Audio && self.written.load(Ordering::SeqCst);
                 Ok(MediaSnapshot {
                     config: Default::default(),
                     revision: if later { 9 } else { 1 },
@@ -632,15 +671,24 @@ mod tests {
                 _: &AgentDefinitionConfig,
                 _: Option<&AudioUnderstandingConfig>,
             ) -> Result<Option<i64>, MediaWriteError> {
-                self.0.store(true, Ordering::SeqCst);
+                self.written.store(true, Ordering::SeqCst);
                 Ok(Some(7))
             }
         }
-        let admin = MediaAdmin::new(Arc::new(Race(AtomicBool::new(false))));
+        let host = Arc::new(Race::default());
+        let admin = MediaAdmin::new(host.clone());
+        admin
+            .validate_media_understanding_update(MediaKind::Image, &Default::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(host.loads.load(Ordering::SeqCst), 0);
         let saved = admin
             .compare_and_update(
                 MediaKind::Audio,
                 MediaUnderstandingConfigUpdate {
+                    enabled: true,
+                    model_id: Some("original".into()),
+                    thinking_level: Some(ThinkingLevel::Medium),
                     default_language: Some("en".into()),
                     ..Default::default()
                 },
@@ -648,6 +696,9 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(host.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(saved.audio.state, MediaUnderstandingState::Available);
+        assert_eq!(saved.audio.eligible_models[0].id, "original");
         assert_eq!(saved.audio.revision, Some(7));
         assert_eq!(saved.audio.default_language.as_deref(), Some("en"));
         assert_eq!(
