@@ -344,7 +344,11 @@ async fn search_report_delivery_keeps_sources_and_continues_only_the_answer() {
         }
     });
     let projected = reader
-        .paginate_report(output(complete.clone()), text::Origin::Query, &context)
+        .paginate_report(
+            PlatformToolOutput::ok(complete.clone()),
+            text::Origin::Query,
+            &context,
+        )
         .await
         .unwrap();
     let (first, _) = crate::hook::tool::blocks_to_value(projected.content).unwrap();

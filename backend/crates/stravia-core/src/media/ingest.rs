@@ -483,10 +483,10 @@ fn store(gateway: &crate::Gateway) -> Result<&dyn ArtifactStore, ArtifactError> 
 }
 
 /// Artifact Reference 的 scheme；以它开头但不是精确 Artifact Reference 的值一律无效。
-const ARTIFACT_SCHEME: &str = "stravia://";
+pub(super) const ARTIFACT_SCHEME: &str = "stravia://";
 
 /// 来源中的 Artifact Reference：`Url` 与 Artifact 形式的 `FileId` 走同一条交付路径。
-fn artifact_reference(source: &MediaSource) -> Option<&str> {
+pub(super) fn artifact_reference(source: &MediaSource) -> Option<&str> {
     match source {
         MediaSource::Url(reference) => Some(reference),
         MediaSource::FileId { file_id, .. } if file_id.starts_with(ARTIFACT_SCHEME) => {

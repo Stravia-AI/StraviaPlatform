@@ -126,17 +126,6 @@ impl AgentCallPublicTool {
         }
     }
 
-    async fn resolve_project_id(&self, context: &ToolContext, principal: &Principal) -> String {
-        let trimmed = context.project_id.trim();
-        if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
-            return trimmed.to_owned();
-        }
-        self.gateway
-            .effective_project_config()
-            .resolve_project_id_for_principal(principal)
-            .await
-    }
-
     async fn effective_model_id(
         &self,
         project_id: &str,
@@ -247,7 +236,11 @@ impl PublicTool for AgentCallPublicTool {
         if !crate::public_tools::bridge::principal_available(&self.gateway, principal).await? {
             return Ok(false);
         }
-        let project_id = self.resolve_project_id(context, principal).await;
+        let project_id = self
+            .gateway
+            .effective_project_config()
+            .resolve_tool_project_id(&context.project_id, principal)
+            .await;
         let Some(model_id) = self.effective_model_id(&project_id, Some(principal)).await else {
             return Ok(false);
         };

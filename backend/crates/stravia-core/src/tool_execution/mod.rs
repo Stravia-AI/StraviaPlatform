@@ -234,14 +234,6 @@ fn failure(message: impl Into<String>) -> PlatformToolError {
     PlatformToolError::new(message)
 }
 
-fn output(value: Value) -> PlatformToolOutput {
-    PlatformToolOutput {
-        content: vec![ContentBlock::Unknown { raw: value }],
-        is_error: false,
-        metadata: Default::default(),
-    }
-}
-
 fn cancelled_output() -> PlatformToolOutput {
     PlatformToolOutput {
         content: vec![ContentBlock::Unknown {
@@ -822,7 +814,7 @@ impl Gateway {
                 let execution = self.history_markers.resolve_public_execution(&principal, &id).await.map_err(|error| failure(error.to_string()))?.ok_or_else(|| failure("Tool execution is unavailable"))?;
                 // 到期与完成竞争时仍交付原快速结果，不丢弃已完成的领域输出。
                 if let Ok(result) = rx.try_recv() { return result; }
-                Ok(ToolExecutionOutput::ordinary(output(snapshot(execution, &principal)?.value)))
+                Ok(ToolExecutionOutput::ordinary(PlatformToolOutput::ok(snapshot(execution, &principal)?.value)))
             }
         }
     }

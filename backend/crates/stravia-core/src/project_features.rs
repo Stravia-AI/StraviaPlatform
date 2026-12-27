@@ -305,6 +305,18 @@ impl EffectiveProjectConfigResolver {
         Self { gateway }
     }
 
+    pub(crate) async fn resolve_tool_project_id(
+        &self,
+        project_id: &str,
+        principal: &Principal,
+    ) -> String {
+        let trimmed = project_id.trim();
+        if !trimmed.is_empty() && trimmed != DEFAULT_PROJECT_ID {
+            return trimmed.to_owned();
+        }
+        self.resolve_project_id_for_principal(principal).await
+    }
+
     /// CLI 使用授权项目；Key 从当前绑定解析，
     /// Key 在没有认证存储时回退到 [`DEFAULT_PROJECT_ID`]。
     pub async fn resolve_project_id_for_principal(&self, principal: &Principal) -> String {
@@ -830,6 +842,30 @@ pub(crate) fn merge_reversible_redaction(
                 global_custom_rule_overrides: cfg.global_custom_rule_overrides.clone(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn tool_project_resolution_prefers_explicit_non_default_project() {
+    let directory = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: directory.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let resolver = gateway.effective_project_config();
+    let principal = Principal::cli("owner".into(), "bound".into());
+    for (context, expected) in [
+        ("  ", "bound"),
+        (format!(" {DEFAULT_PROJECT_ID} ").as_str(), "bound"),
+        (" explicit ", "explicit"),
+    ] {
+        assert_eq!(
+            resolver.resolve_tool_project_id(context, &principal).await,
+            expected
+        );
     }
 }
 
