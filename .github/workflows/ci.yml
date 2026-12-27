@@ -792,6 +792,16 @@ jobs:
 
   backend-e2e:
     name: Backend E2E (${{ matrix.suite }})
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
@@ -839,6 +849,7 @@ jobs:
       - name: Run proxy E2E suite
         if: matrix.suite == 'proxy'
         env:
+          STRAVIA_TEST_POSTGRES_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
           STRAVIA_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-server
           STRAVIA_TOOLS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-tools
         run: bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest tests/e2e/proxy -q -m proxy
@@ -846,6 +857,16 @@ jobs:
 
   admin-e2e:
     name: Backend E2E (admin)
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
@@ -887,6 +908,7 @@ jobs:
 
       - name: Run admin E2E suite
         env:
+          STRAVIA_TEST_POSTGRES_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
           STRAVIA_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-server
           STRAVIA_STORAGE_HARNESS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-storage-test-harness
         run: |
@@ -896,6 +918,16 @@ jobs:
   # Isolated dev:server origin regression: runs in parallel from T=0 without blocking the main admin E2E suite.
   admin-dev-origin-e2e:
     name: Backend E2E (admin dev:server origin)
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
@@ -986,6 +1018,7 @@ jobs:
 
       - name: Prepare development-origin server profile & run dev:server origin E2E
         env:
+          STRAVIA_TEST_POSTGRES_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: |
           bash .github/scripts/prepare_cargo_deps.sh
@@ -1171,6 +1204,16 @@ jobs:
 
   webui-e2e:
     name: WebUI E2E
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     needs: [changes, build-e2e-services]
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.full == 'true'
     runs-on: ubuntu-latest
@@ -1243,6 +1286,8 @@ jobs:
 
       - name: Run WebUI E2E tests
         env:
+          # The fixture must submit setup via native fetch, outside Playwright traces.
+          STRAVIA_TEST_POSTGRES_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
           PLAYWRIGHT_USE_PREBUILT: "1"
           STRAVIA_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-server
         run: bun tests/common/run-in-tempdir.ts bun run --filter stravia-webui test:e2e --workers 4
