@@ -21,7 +21,7 @@ use stravia_vendor_sdk::{
 };
 
 use crate::metadata::ACCOUNT_DISCOVERY_PROVIDER_IDS;
-use crate::official_origin::GOOGLE;
+use stravia_vendor_common::origin::GOOGLE;
 
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 const OPENAI_CHAT_PROTOCOL: &str = "openai-compatible/chat-completions/v1";

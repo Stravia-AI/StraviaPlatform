@@ -253,6 +253,10 @@ pub fn descriptor() -> VendorDescriptor {
                 consumes_catalog_models: false,
                 capabilities: capabilities.clone(),
                 client_header_names: BTreeSet::new(),
+                inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+                    [],
+                    stravia_vendor_sdk::CapabilitySupport::Unsupported,
+                ),
                 supports_native_agent_message: false,
                 model_capabilities: BTreeSet::new(),
             }],
@@ -413,10 +417,7 @@ fn infer(
         .map(thinking::summary_display);
     use stravia_protocol_contract::protocol::ids::MidConversationSystem;
     let mut caps = capabilities::ModelCapabilities::from_snapshot(provider);
-    if !matches!(
-        provider.base_url.trim_end_matches('/'),
-        DEFAULT_BASE_URL | "https://api.anthropic.com/v1"
-    ) {
+    if !stravia_vendor_common::origin::ANTHROPIC.matches_base(&provider.base_url) {
         caps.mid_conversation_system = Some(false);
     }
     let capability = if caps.mid_conversation_system == Some(false) {

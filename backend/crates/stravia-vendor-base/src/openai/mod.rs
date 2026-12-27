@@ -1,7 +1,7 @@
-use crate::official_origin::{OPENAI, official_openai_origin, official_openai_transport};
 use std::collections::{BTreeMap, BTreeSet};
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
+use stravia_vendor_common::origin::{OPENAI, official_openai_origin, official_openai_transport};
 
 use serde_json::Value;
 use stravia_protocol_contract::protocol::ids::{
@@ -58,6 +58,10 @@ fn openai_descriptor() -> ProviderDescriptor {
             consumes_catalog_models: false,
             capabilities: capabilities.clone(),
             client_header_names: BTreeSet::new(),
+            inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+                [],
+                stravia_vendor_sdk::CapabilitySupport::Supported,
+            ),
             supports_native_agent_message: true,
             model_capabilities: BTreeSet::new(),
         }],

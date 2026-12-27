@@ -234,6 +234,68 @@ pub enum StaticProtocol {
     Fixed(String),
 }
 
+/// Coarse declaration of whether a capability is available.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilitySupport {
+    #[default]
+    Unknown,
+    Unsupported,
+    Supported,
+}
+
+/// Channel-specific inference feature, with forward-compatible unknown values.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum ChannelFeature {
+    NativeCustomTool,
+    ToolFeedback,
+    Other(String),
+}
+
+impl Serialize for ChannelFeature {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::NativeCustomTool => "native_custom_tool",
+            Self::ToolFeedback => "tool_feedback",
+            Self::Other(value) => value,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ChannelFeature {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "native_custom_tool" => Self::NativeCustomTool,
+            "tool_feedback" => Self::ToolFeedback,
+            _ => Self::Other(value),
+        })
+    }
+}
+
+/// Capabilities specific to one inference channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ChannelInferenceCaps {
+    #[serde(default)]
+    pub features: BTreeSet<ChannelFeature>,
+    #[serde(default)]
+    pub responses_image_generation: CapabilitySupport,
+}
+
+impl ChannelInferenceCaps {
+    pub fn new(
+        features: impl IntoIterator<Item = ChannelFeature>,
+        responses_image_generation: CapabilitySupport,
+    ) -> Self {
+        Self {
+            features: features.into_iter().collect(),
+            responses_image_generation,
+        }
+    }
+}
+
 /// One channel = one auth/service entry point under the same vendor identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelDescriptor {
@@ -286,6 +348,9 @@ pub struct ChannelDescriptor {
     /// remain forbidden even when declared. An omitted set grants no access.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub client_header_names: BTreeSet<String>,
+    /// Channel-specific capability declarations. Omitted by older plugins.
+    #[serde(default)]
+    pub inference_caps: ChannelInferenceCaps,
     /// Channel accepts structured agent messages and handles target-specific projection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_native_agent_message: bool,
@@ -296,11 +361,59 @@ pub struct ChannelDescriptor {
 }
 
 impl ChannelDescriptor {
+    pub fn has_feature(&self, vendor: &VendorDescriptor, feature: &ChannelFeature) -> bool {
+        if self.inference_caps.features.contains(feature) {
+            return true;
+        }
+        match feature {
+            ChannelFeature::NativeCustomTool => vendor.native_custom_tool,
+            ChannelFeature::ToolFeedback => vendor.supports_tool_feedback,
+            ChannelFeature::Other(_) => false,
+        }
+    }
+
+    pub fn responses_image_generation_support(
+        &self,
+        vendor: &VendorDescriptor,
+    ) -> CapabilitySupport {
+        match self.inference_caps.responses_image_generation {
+            CapabilitySupport::Unknown => match vendor.forwards_responses_image_generation {
+                Some(true) => CapabilitySupport::Supported,
+                Some(false) => CapabilitySupport::Unsupported,
+                None => CapabilitySupport::Unknown,
+            },
+            support => support,
+        }
+    }
+
     /// Whether this channel may read an additional client header. Rechecks the
     /// safety policy so unvalidated descriptors cannot grant unsafe access.
     pub fn allows_client_header(&self, lowercase_name: &str) -> bool {
         self.client_header_names.contains(lowercase_name)
             && valid_client_header_name(lowercase_name)
+    }
+}
+
+impl Default for ChannelDescriptor {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            catalog_id: None,
+            name: LocalizedText::english("Default"),
+            description: None,
+            auth: None,
+            protocol: None,
+            protocols: Vec::new(),
+            static_protocol: None,
+            default_base_url: None,
+            default_models_source: None,
+            consumes_catalog_models: false,
+            capabilities: BTreeSet::new(),
+            client_header_names: BTreeSet::new(),
+            inference_caps: ChannelInferenceCaps::default(),
+            supports_native_agent_message: false,
+            model_capabilities: BTreeSet::new(),
+        }
     }
 }
 
@@ -601,7 +714,7 @@ pub enum VendorKind {
 pub const MAX_PROVIDER_ICON_BYTES: usize = 512 * 1024;
 
 /// One provider profile implemented by a vendor package.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderDescriptor {
     /// Stable supplier profile identity. This is not a saved connection UUID.
     pub provider_id: String,
@@ -694,6 +807,26 @@ pub struct VendorDescriptor {
     pub egress_shapes: Vec<crate::net::EgressShape>,
 }
 
+impl Default for VendorDescriptor {
+    fn default() -> Self {
+        Self {
+            vendor_id: String::new(),
+            version: semver::Version::new(0, 0, 0),
+            display_name: String::new(),
+            description: None,
+            icon_svg: None,
+            authors: Vec::new(),
+            canonical_format_version: crate::CANONICAL_FORMAT_VERSION,
+            kind: VendorKind::Dedicated,
+            providers: Vec::new(),
+            supports_tool_feedback: false,
+            native_custom_tool: false,
+            forwards_responses_image_generation: None,
+            egress_shapes: Vec::new(),
+        }
+    }
+}
+
 /// Maximum number of transport shapes declared by one component.
 pub const MAX_EGRESS_SHAPES: usize = 64;
 
@@ -768,6 +901,65 @@ impl VendorDescriptor {
 mod tests {
     use super::*;
 
+    #[test]
+    fn channel_features_round_trip_without_loss() {
+        let wire = serde_json::json!(["native_custom_tool", "tool_feedback", "Future-feature.1"]);
+        let features: Vec<ChannelFeature> = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            features,
+            [
+                ChannelFeature::NativeCustomTool,
+                ChannelFeature::ToolFeedback,
+                ChannelFeature::Other("Future-feature.1".into())
+            ]
+        );
+        assert_eq!(serde_json::to_value(features).unwrap(), wire);
+    }
+
+    #[test]
+    fn legacy_capabilities_and_channel_overrides() {
+        for (legacy, expected) in [
+            (None, CapabilitySupport::Unknown),
+            (Some(true), CapabilitySupport::Supported),
+            (Some(false), CapabilitySupport::Unsupported),
+        ] {
+            let vendor = VendorDescriptor {
+                providers: vec![provider("test")],
+                native_custom_tool: true,
+                supports_tool_feedback: true,
+                forwards_responses_image_generation: legacy,
+                ..Default::default()
+            };
+            let mut wire = serde_json::to_value(vendor).unwrap();
+            wire["providers"][0]["channels"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("inference_caps");
+            let vendor: VendorDescriptor = serde_json::from_value(wire).unwrap();
+            let mut channel = vendor.providers[0].channels[0].clone();
+            assert_eq!(
+                channel.responses_image_generation_support(&vendor),
+                expected
+            );
+            assert!(channel.has_feature(&vendor, &ChannelFeature::NativeCustomTool));
+            assert!(channel.has_feature(&vendor, &ChannelFeature::ToolFeedback));
+            let feature = ChannelFeature::Other("future".into());
+            assert!(!channel.has_feature(&vendor, &feature));
+            channel.inference_caps = ChannelInferenceCaps::new(
+                [feature.clone(), ChannelFeature::ToolFeedback],
+                CapabilitySupport::Unsupported,
+            );
+            assert!(channel.has_feature(&vendor, &feature));
+            assert!(
+                channel.has_feature(&VendorDescriptor::default(), &ChannelFeature::ToolFeedback)
+            );
+            assert_eq!(
+                channel.responses_image_generation_support(&vendor),
+                CapabilitySupport::Unsupported
+            );
+        }
+    }
+
     fn provider(provider_id: &str) -> ProviderDescriptor {
         let capabilities = BTreeSet::from([Capability::Infer]);
         ProviderDescriptor {
@@ -790,6 +982,7 @@ mod tests {
                 consumes_catalog_models: false,
                 capabilities: capabilities.clone(),
                 client_header_names: BTreeSet::new(),
+                inference_caps: Default::default(),
                 supports_native_agent_message: false,
                 model_capabilities: BTreeSet::new(),
             }],

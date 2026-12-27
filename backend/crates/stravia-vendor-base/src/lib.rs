@@ -10,7 +10,6 @@ mod generic;
 mod image_models;
 mod metadata;
 mod minimax;
-mod official_origin;
 mod parameters;
 mod volcengine;
 mod messages {
@@ -180,7 +179,7 @@ pub fn descriptor() -> VendorDescriptor {
     VendorDescriptor {
         supports_tool_feedback: false,
         native_custom_tool: false,
-        forwards_responses_image_generation: Some(true),
+        forwards_responses_image_generation: None,
         egress_shapes: Vec::new(),
         vendor_id: "base".into(),
         version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -748,6 +747,24 @@ mod tests {
             .expect_err("excess references must never reach the host send boundary");
         assert!(matches!(error.kind, ErrorKind::Invalid));
         assert_eq!(error.message, expected);
+    }
+
+    #[test]
+    fn image_generation_is_not_a_vendor_wide_claim() {
+        use stravia_vendor_sdk::CapabilitySupport;
+        let vendor = descriptor();
+        assert_eq!(vendor.forwards_responses_image_generation, None);
+        for (id, expected) in [
+            ("openai", CapabilitySupport::Supported),
+            ("anthropic", CapabilitySupport::Unsupported),
+        ] {
+            let channel = &vendor.provider(id).unwrap().channels[0];
+            assert_eq!(
+                channel.responses_image_generation_support(&vendor),
+                expected,
+                "{id}"
+            );
+        }
     }
 
     #[test]

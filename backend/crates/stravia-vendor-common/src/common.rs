@@ -1,6 +1,6 @@
 //! Thin guest-side request/response/stream/error/URL helpers delegating codec
 //! and classification logic to host WIT imports (`stravia:codec@1.0.0` and
-//! `stravia:platform@1.0.0`).
+//! `stravia:platform@2.0.0`).
 //!
 //! Standard streaming and unary inference forward host-decoded canonical JSON
 //! bytes opaquely via `emit_raw_delta` / `push_raw_deltas` / `emit_raw_completed`

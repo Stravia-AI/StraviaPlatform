@@ -1,6 +1,6 @@
 //! Host-native shared platform helpers.
 //!
-//! On `wasm32`, timeless vendor-agnostic helpers invoke `stravia:platform/helpers@1.0.0`
+//! On `wasm32`, timeless vendor-agnostic helpers invoke `stravia:platform/helpers@2.0.0`
 //! and optional vendor/model-era compatibility helpers invoke
 //! `stravia:platform/anthropic-thinking@2.0.0`. On native targets (unit tests), calls
 //! dispatch to a registered [`NativePlatformBackend`] supplied by
@@ -199,7 +199,7 @@ mod imp {
         }
     }
 
-    // ── stravia:platform/helpers@1.0.0 ───────────────────────────────────────
+    // ── stravia:platform/helpers@2.0.0 ───────────────────────────────────────
 
     pub fn classify_upstream_error(status: u16, headers: &Fields, body: &[u8]) -> PluginError {
         map_err(helpers::classify_upstream_error(

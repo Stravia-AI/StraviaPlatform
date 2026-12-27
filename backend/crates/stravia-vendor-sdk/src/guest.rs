@@ -1967,6 +1967,7 @@ mod profile_admission_tests {
                 consumes_catalog_models: false,
                 capabilities: capabilities.clone(),
                 client_header_names: BTreeSet::new(),
+                inference_caps: Default::default(),
                 supports_native_agent_message: false,
                 model_capabilities: BTreeSet::new(),
             }],

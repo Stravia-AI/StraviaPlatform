@@ -157,6 +157,7 @@ impl VendorGuest for CapabilityContractVendor {
                     client_header_names: BTreeSet::new(),
                     supports_native_agent_message: false,
                     model_capabilities: BTreeSet::new(),
+                    ..Default::default()
                 }],
                 capabilities,
                 website: None,

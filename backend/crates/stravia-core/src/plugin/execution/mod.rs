@@ -410,16 +410,22 @@ impl PreparedVendorExecution {
         &self.vendor_id
     }
 
-    pub fn supports_tool_feedback(&self) -> bool {
-        self.plugin.component.descriptor().supports_tool_feedback
+    fn channel(&self) -> &stravia_vendor_sdk::ChannelDescriptor {
+        snapshot::selected_channel(self.descriptor(), &self.provider.channel)
+            .expect("prepared execution retains its admitted channel")
+    }
+
+    pub(crate) fn has_feature(&self, feature: &stravia_vendor_sdk::ChannelFeature) -> bool {
+        self.channel()
+            .has_feature(self.plugin.component.descriptor(), feature)
     }
 
     /// 不以独立 MediaImage 操作或图片输入能力推断推理工具的编码能力。
-    pub(crate) fn forwards_responses_image_generation(&self) -> Option<bool> {
-        self.plugin
-            .component
-            .descriptor()
-            .forwards_responses_image_generation
+    pub(crate) fn responses_image_generation_support(
+        &self,
+    ) -> stravia_vendor_sdk::CapabilitySupport {
+        self.channel()
+            .responses_image_generation_support(self.plugin.component.descriptor())
     }
 
     pub fn pinned_component(&self) -> LoadedPlugin {

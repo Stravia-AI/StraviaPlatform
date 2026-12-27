@@ -546,6 +546,9 @@ fn custom_standard() -> (
         .insert(Capability::ConfigValidation);
     // The merged Custom profile owns the four selectable egress protocols the
     // retired `protocol-*` vendors used to expose as separate profiles.
+    // The host also checks the selected egress before forwarding the tool.
+    descriptor.1[0].inference_caps.responses_image_generation =
+        stravia_vendor_sdk::CapabilitySupport::Supported;
     descriptor.1[0].protocols = CUSTOM_PROTOCOLS
         .iter()
         .map(|(value, label)| stravia_vendor_sdk::EnumOption {
@@ -737,6 +740,14 @@ fn channel(
         consumes_catalog_models: false,
         capabilities,
         client_header_names: BTreeSet::new(),
+        inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+            [],
+            if protocol == Some("open-responses") {
+                stravia_vendor_sdk::CapabilitySupport::Supported
+            } else {
+                stravia_vendor_sdk::CapabilitySupport::Unsupported
+            },
+        ),
         supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     }

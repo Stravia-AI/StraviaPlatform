@@ -1,6 +1,6 @@
 //! Thin guest-side wrappers forwarding protocol codec, streaming, error
 //! classification, URL, thinking, and shared vendor helper calls to the Stravia
-//! host via `stravia:codec@1.0.0` and `stravia:platform@1.0.0`.
+//! host via `stravia:codec@1.0.0` and `stravia:platform@2.0.0`.
 
 pub mod account;
 pub mod account_hold;
@@ -8,6 +8,7 @@ pub mod allowance;
 pub mod common;
 pub mod connection_check;
 pub mod gemini;
+pub mod origin;
 pub mod plan;
 pub mod thinking;
 

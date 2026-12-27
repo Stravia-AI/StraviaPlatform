@@ -1802,7 +1802,8 @@ async fn prepare_attempt(
             use_previous_response_id,
             allow_responses_websocket: input.allow_responses_websocket,
             transport_preference,
-            supports_tool_feedback: execution.supports_tool_feedback(),
+            supports_tool_feedback: execution
+                .has_feature(&stravia_vendor_sdk::ChannelFeature::ToolFeedback),
             tool_feedback_alias: input.tool_feedback_alias.as_deref(),
         })
         .prepare()
@@ -3312,11 +3313,16 @@ impl super::ClientToolPlan {
             return Ok(generate);
         }
         let model = execution.provider().model_metadata.as_ref();
-        let delivery = match (execution.forwards_responses_image_generation(), egress) {
+        use stravia_vendor_sdk::CapabilitySupport;
+        let delivery = match (execution.responses_image_generation_support(), egress) {
             _ if model.is_some_and(vendor_metadata_declares_only_image_operation) => None,
-            (Some(false), _) => Some(false),
-            (Some(true), Some(protocol)) if protocol != OPEN_RESPONSES_2026_04_24 => Some(false),
-            (Some(true), Some(_)) => model.map(|_| true),
+            (CapabilitySupport::Unsupported, _) => Some(false),
+            (CapabilitySupport::Supported, Some(protocol))
+                if protocol != OPEN_RESPONSES_2026_04_24 =>
+            {
+                Some(false)
+            }
+            (CapabilitySupport::Supported, Some(_)) => model.map(|_| true),
             _ => None,
         };
         match delivery {

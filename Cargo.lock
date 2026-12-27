@@ -8365,6 +8365,7 @@ dependencies = [
  "stravia-protocol-contract",
  "stravia-vendor-platform",
  "stravia-vendor-sdk",
+ "url",
 ]
 
 [[package]]

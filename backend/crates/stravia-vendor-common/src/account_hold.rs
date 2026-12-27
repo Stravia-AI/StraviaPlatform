@@ -5,6 +5,7 @@
 //! first-party host so third-party relays passing through upstream error prose
 //! never falsely hold a user's relay provider.
 
+use crate::origin::OfficialOriginMatcher;
 use serde_json::Value;
 use stravia_vendor_sdk::{AccountHoldReason, AccountHoldSignal, ErrorKind, PluginError};
 
@@ -20,29 +21,16 @@ pub fn account_hold_error(
     }
 }
 
-/// Checks whether `base_url` targets one of the exact official hosts (ASCII
-/// case-insensitive, ignoring an explicit port). Any custom/relay host returns
-/// `false`.
+/// Official HTTPS endpoints must not carry a query or fragment.
 pub fn is_official_host(base_url: &str, allowed_hosts: &[&str]) -> bool {
-    let trimmed = base_url.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
+    url::Url::parse(base_url.trim())
+        .is_ok_and(|url| url.query().is_none() && matches_allowed_host(&url, allowed_hosts))
+}
+
+fn matches_allowed_host(url: &url::Url, allowed_hosts: &[&str]) -> bool {
     allowed_hosts
         .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+        .any(|host| OfficialOriginMatcher(host).matches_https(url))
 }
 
 fn extract_error_message(body: &[u8]) -> (Option<Value>, String) {
@@ -73,7 +61,11 @@ fn extract_https_url_matching(text: &str, allowed_hosts: &[&str]) -> Option<Stri
             })
             .unwrap_or(candidate.len());
         let url = candidate[..end].trim_end_matches(['.', ',', ';', ':']);
-        if is_official_host(url, allowed_hosts) {
+        // Browser action links may use fragment routing (e.g. AWS Support).
+        if url::Url::parse(url).is_ok_and(|mut link| {
+            link.set_fragment(None);
+            matches_allowed_host(&link, allowed_hosts)
+        }) {
             return Some(url.to_owned());
         }
         rest = &candidate[end.max(8)..];
@@ -276,7 +268,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn official_host_rejects_relays_and_accepts_ports() {
+    fn official_host_requires_https_and_default_port() {
+        for url in [
+            "http://api.anthropic.com",
+            "https://api.anthropic.com:444",
+            "https://user@api.anthropic.com",
+            "https://api.anthropic.com/?query",
+            "https://api.anthropic.com/#fragment",
+        ] {
+            assert!(!is_official_host(url, &["api.anthropic.com"]), "{url}");
+        }
         assert!(is_official_host(
             "https://api.anthropic.com/v1",
             &["api.anthropic.com"]

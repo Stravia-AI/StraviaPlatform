@@ -5,11 +5,11 @@
 //! https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CachePointBlock.html .
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
-use crate::official_origin::{ANTHROPIC, official_openai_origin, official_openai_transport};
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, ProtocolEndpoint};
 use stravia_protocol_contract::protocol::ir::AiRequest;
 use stravia_vendor_common::EncodedRequest;
+use stravia_vendor_common::origin::{ANTHROPIC, official_openai_origin, official_openai_transport};
 use stravia_vendor_sdk::{PluginError, ProviderSnapshot};
 
 fn instruction_capability(

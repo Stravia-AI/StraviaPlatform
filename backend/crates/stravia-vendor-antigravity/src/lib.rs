@@ -92,6 +92,10 @@ fn cli_channel(capabilities: BTreeSet<Capability>) -> ChannelDescriptor {
         consumes_catalog_models: false,
         capabilities,
         client_header_names: BTreeSet::new(),
+        inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+            [stravia_vendor_sdk::ChannelFeature::ToolFeedback],
+            stravia_vendor_sdk::CapabilitySupport::Unsupported,
+        ),
         supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     }
@@ -183,6 +187,10 @@ pub fn descriptor() -> VendorDescriptor {
                     consumes_catalog_models: false,
                     capabilities: ultra_capabilities,
                     client_header_names: BTreeSet::new(),
+                    inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+                        [stravia_vendor_sdk::ChannelFeature::ToolFeedback],
+                        stravia_vendor_sdk::CapabilitySupport::Unsupported,
+                    ),
                     supports_native_agent_message: false,
                     model_capabilities: BTreeSet::new(),
                 },
