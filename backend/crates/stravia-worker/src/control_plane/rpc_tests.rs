@@ -2,7 +2,8 @@ use super::*;
 use crate::seams::{
     CeSingleWorkerAdmissionPolicy, CeWorkerEntitlementProvider, WorkerExtensionRegistry,
 };
-use crate::store::{SettingsStore, WorkerStorage, WorkerStore};
+use crate::store::{WorkerStorage, WorkerStore};
+use stravia_runtime_contract::SettingsStore;
 
 struct NoStorage;
 impl WorkerStorage for NoStorage {
