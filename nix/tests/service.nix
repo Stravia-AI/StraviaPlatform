@@ -62,7 +62,10 @@ let
         assert status == 204, status
         status, body = request("POST", "/api/v1/setup/complete", {
             "client_base_url": origin,
-            "database": {"backend": "sqlite"},
+            "database": {
+                "backend": "postgres",
+                "url": "postgresql://postgres@127.0.0.1:5432/stravia",
+            },
             "username": "vm-owner", "password": "isolated VM test password",
         })
         assert status == 200, body
@@ -89,6 +92,19 @@ let
     services.stravia = {
       enable = true;
       package = serverPackage;
+    };
+    services.postgresql = {
+      enable = true;
+      package = pkgs.postgresql_18;
+      ensureDatabases = [ "stravia" ];
+      authentication = ''
+        host all all 127.0.0.1/32 trust
+        host all all ::1/128 trust
+      '';
+    };
+    systemd.services.stravia = {
+      after = [ "postgresql.service" ];
+      requires = [ "postgresql.service" ];
     };
     environment.systemPackages = [
       pkgs.python3

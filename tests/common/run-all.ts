@@ -338,7 +338,7 @@ try {
     JSON.stringify({
       services: {
         postgres: {
-          image: "postgres:16",
+          image: "postgres:18",
           pull_policy: "never",
           command: [
             "postgres",

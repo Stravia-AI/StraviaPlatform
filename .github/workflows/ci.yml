@@ -792,7 +792,6 @@ jobs:
       matrix:
         suite:
           - proxy
-          - storage:sqlite
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -830,13 +829,6 @@ jobs:
           STRAVIA_TOOLS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-tools
         run: bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest tests/e2e/proxy -q -m proxy
 
-      - name: Run SQLite storage E2E suite
-        if: matrix.suite == 'storage:sqlite'
-        env:
-          STRAVIA_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-server
-          STRAVIA_TOOLS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-tools
-          STRAVIA_STORAGE_HARNESS_BINARY: ${{ github.workspace }}/target/test-artifacts/services/stravia-storage-test-harness
-        run: bun tests/common/run-in-tempdir.ts uv run --locked --group test python -m pytest tests/e2e/storage -q -n 4 --dist loadgroup --durations=0 -m storage -k sqlite
 
   admin-e2e:
     name: Backend E2E (admin)
@@ -1035,7 +1027,7 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: stravia
           POSTGRES_PASSWORD: stravia

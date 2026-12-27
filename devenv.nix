@@ -56,8 +56,8 @@ let
   winVm = lib.optionalAttrs isX86Linux (import ./nix/win-vm { inherit pkgs; });
   patchCrate = pkgs.callPackage ./nix/patch-crate.nix { };
   # 运行期读取 PGHOST / PGDATA / PGPORT，不将工作区专属路径写入 Nix store，消除 devenv-profile 哈希漂移。
-  # 使用 lib.getBin 避免把 postgresql_16-dev / doc 等输出拖入 devenv-profile 闭包。
-  postgresBin = lib.getBin pkgs.postgresql_16;
+  # 使用 lib.getBin 避免把 postgresql_18-dev / doc 等输出拖入 devenv-profile 闭包。
+  postgresBin = lib.getBin pkgs.postgresql_18;
   startPostgres = pkgs.writeShellScriptBin "start-postgres" ''
     export PATH="${lib.makeBinPath [ postgresBin pkgs.coreutils pkgs.gnused ]}:$PATH"
     exec ${pkgs.runtimeShell} ${./nix/start-postgres.sh} "$@"
@@ -197,7 +197,7 @@ in
       cmake
       openssl
       docker-client
-      (lib.getBin postgresql_16)
+      (lib.getBin postgresql_18)
     ] ++ [ patchCrate startPostgres ] ++ cDevelopmentPackages
       ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux ([ pkgs.mold pkgs.perf straviaRsvelteLoader ] ++ desktopPackages)
       ++ lib.optionals isX86Linux [

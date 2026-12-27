@@ -189,8 +189,7 @@ pub async fn prepare_server_app(startup: ServerStartupConfig) -> anyhow::Result<
     prepare_with_shutdown(startup, receiver).await
 }
 
-// PR-4.3 移除 v1 时将此开关翻转为 false。
-const ALLOW_V1_SQLITE: bool = true;
+const ALLOW_V1_SQLITE: bool = false;
 
 fn external_target(
     database: &DatabaseConfig,
