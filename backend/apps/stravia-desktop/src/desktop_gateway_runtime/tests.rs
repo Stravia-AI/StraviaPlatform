@@ -1036,7 +1036,12 @@ async fn stale_owner_results_cannot_overwrite_a_new_fixed_state() {
         .await
         .unwrap();
     owners.release();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.owner_lookup_finished.notified(),
+    )
+    .await
+    .expect("stale owner lookup result should be processed");
 
     let state = runtime.snapshot().await;
     assert_eq!(state.mode, DesktopPortMode::Fixed);

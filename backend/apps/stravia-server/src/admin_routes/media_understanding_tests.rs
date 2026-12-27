@@ -15,10 +15,10 @@ use serde_json::{Value, json};
 use stravia_admin::identity::AdminAuth;
 use stravia_core::config::GatewayConfig;
 use stravia_core::db::models::{
-    CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, RoutePurpose,
+    CreateApiKey, CreateProviderRecord, CreateRoute, CreateTarget, RouteConfig, RoutePurpose,
 };
 use stravia_core::provider_models::CreateManualProviderModel;
-use stravia_core::{GatewayBuilder, WorkerControlPlaneConfig};
+use stravia_core::{Gateway, GatewayBuilder, WorkerControlPlaneConfig};
 use stravia_media::types::{MediaArtifactInput, MediaUnderstandingInput};
 use stravia_runtime_contract::thinking::ThinkingLevel;
 use stravia_runtime_contract::{CancellationToken, Principal};
@@ -232,6 +232,73 @@ async fn send_json(
     (status, val)
 }
 
+async fn create_text_route(
+    gateway: &Gateway,
+    base_url: String,
+    model_id: &str,
+    display_name: &str,
+) -> anyhow::Result<RouteConfig> {
+    let provider = gateway
+        .storage
+        .providers()
+        .create(CreateProviderRecord {
+            name: "Text Provider".into(),
+            vendor: Some("custom".into()),
+            protocol: "openai-compatible".into(),
+            base_url,
+            preset_key: None,
+            channel: Some("default".into()),
+            models_source: None,
+            static_models: None,
+            api_key: "sk-test".into(),
+            adapter_credentials: r#"{"apiKey":"sk-test"}"#.into(),
+            vendor_options: "{}".into(),
+            auth_mode: "apikey".into(),
+            proxy_mode: "none".into(),
+        })
+        .await?;
+    gateway
+        .admin()
+        .create_manual_provider_model(
+            &provider.id,
+            "text-llm",
+            CreateManualProviderModel {
+                metadata: json!({
+                    "id": "text-llm",
+                    "reasoning_efforts": ["medium"],
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }),
+                template_id: None,
+            },
+        )
+        .await?;
+    gateway
+        .admin()
+        .create_model(CreateRoute {
+            purpose: RoutePurpose::Inference,
+            model_id: model_id.into(),
+            display_name: Some(display_name.into()),
+            balance: Some("traffic_equalization".into()),
+            targets: vec![CreateTarget {
+                provider_id: provider.id.clone(),
+                worker_id: None,
+                worker_engine_id: None,
+                model: "text-llm".into(),
+                enabled: true,
+                priority: None,
+                first_token_timeout_ms: None,
+                target_retry_budget: None,
+                target_cooldown_ms: None,
+                max_queue_wait_ms: None,
+                config_mode: None,
+                thinking_level_map: Vec::new(),
+            }],
+            default_thinking_level: Some(ThinkingLevel::Medium),
+            billing: None,
+        })
+        .await
+}
+
 #[tokio::test]
 async fn admin_http_media_understanding_audio_stt_bridge_roundtrip_and_409_blockers()
 -> anyhow::Result<()> {
@@ -263,65 +330,13 @@ async fn admin_http_media_understanding_audio_stt_bridge_roundtrip_and_409_block
     );
 
     // Seed a text provider + inference route + worker + STT route.
-    let provider = gateway
-        .storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Text Provider".into(),
-            vendor: Some("custom".into()),
-            protocol: "openai-compatible".into(),
-            base_url: "https://example.com/v1".into(),
-            preset_key: None,
-            channel: Some("default".into()),
-            models_source: None,
-            static_models: None,
-            api_key: "sk-test".into(),
-            adapter_credentials: r#"{"apiKey":"sk-test"}"#.into(),
-            vendor_options: "{}".into(),
-            auth_mode: "apikey".into(),
-            proxy_mode: "none".into(),
-        })
-        .await?;
-    gateway
-        .admin()
-        .create_manual_provider_model(
-            &provider.id,
-            "text-llm",
-            CreateManualProviderModel {
-                metadata: json!({
-                    "id": "text-llm",
-                    "reasoning_efforts": ["medium"],
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                }),
-                template_id: None,
-            },
-        )
-        .await?;
-    let text_route = gateway
-        .admin()
-        .create_model(CreateRoute {
-            purpose: RoutePurpose::Inference,
-            model_id: "text-route".into(),
-            display_name: Some("Text Route".into()),
-            balance: Some("traffic_equalization".into()),
-            targets: vec![CreateTarget {
-                provider_id: provider.id.clone(),
-                worker_id: None,
-                worker_engine_id: None,
-                model: "text-llm".into(),
-                enabled: true,
-                priority: None,
-                first_token_timeout_ms: None,
-                target_retry_budget: None,
-                target_cooldown_ms: None,
-                max_queue_wait_ms: None,
-                config_mode: None,
-                thinking_level_map: Vec::new(),
-            }],
-            default_thinking_level: Some(ThinkingLevel::Medium),
-            billing: None,
-        })
-        .await?;
+    let text_route = create_text_route(
+        &gateway,
+        "https://example.com/v1".into(),
+        "text-route",
+        "Text Route",
+    )
+    .await?;
 
     let worker = gateway
         .storage
@@ -578,65 +593,13 @@ async fn audio_understanding_stt_bridge_e2e_cache_miss_hit_route_switch_and_isol
     });
 
     // Create Mock Text LLM Provider + Inference Route + two STT Routes (`stt-route-a`, `stt-route-b`).
-    let provider = gateway
-        .storage
-        .providers()
-        .create(CreateProviderRecord {
-            name: "Mock Text LLM".into(),
-            vendor: Some("custom".into()),
-            protocol: "openai-compatible".into(),
-            base_url: format!("http://{llm_addr}/v1"),
-            preset_key: None,
-            channel: Some("default".into()),
-            models_source: None,
-            static_models: None,
-            api_key: "sk-mock".into(),
-            adapter_credentials: r#"{"apiKey":"sk-mock"}"#.into(),
-            vendor_options: "{}".into(),
-            auth_mode: "apikey".into(),
-            proxy_mode: "none".into(),
-        })
-        .await?;
-    gateway
-        .admin()
-        .create_manual_provider_model(
-            &provider.id,
-            "text-llm",
-            CreateManualProviderModel {
-                metadata: json!({
-                    "id": "text-llm",
-                    "reasoning_efforts": ["medium"],
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                }),
-                template_id: None,
-            },
-        )
-        .await?;
-    let text_route = gateway
-        .admin()
-        .create_model(CreateRoute {
-            purpose: RoutePurpose::Inference,
-            model_id: "text-analysis".into(),
-            display_name: Some("Text Analysis".into()),
-            balance: Some("traffic_equalization".into()),
-            targets: vec![CreateTarget {
-                provider_id: provider.id.clone(),
-                worker_id: None,
-                worker_engine_id: None,
-                model: "text-llm".into(),
-                enabled: true,
-                priority: None,
-                first_token_timeout_ms: None,
-                target_retry_budget: None,
-                target_cooldown_ms: None,
-                max_queue_wait_ms: None,
-                config_mode: None,
-                thinking_level_map: Vec::new(),
-            }],
-            default_thinking_level: Some(ThinkingLevel::Medium),
-            billing: None,
-        })
-        .await?;
+    let text_route = create_text_route(
+        &gateway,
+        format!("http://{llm_addr}/v1"),
+        "text-analysis",
+        "Text Analysis",
+    )
+    .await?;
 
     let make_stt_route = |route_name: &str, model_name: &str| CreateRoute {
         purpose: RoutePurpose::AudioTranscription,

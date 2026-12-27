@@ -305,19 +305,25 @@ async fn setup_stt_env(
     })
 }
 
-fn count_ephemeral_files(gateway: &Gateway) -> usize {
+fn count_ephemeral_files(gateway: &Gateway) -> std::io::Result<usize> {
     let root = gateway.ephemeral_transfer_store().root();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return 0;
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        // The store creates its root lazily when staging the first upload.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
     };
-    entries
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("eph_") && n.ends_with(".bin"))
-        })
-        .count()
+    let mut count = 0;
+    for entry in entries {
+        if entry?
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("eph_") && name.ends_with(".bin"))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 async fn recv_task_submit(ws: &mut WebSocketStream<TcpStream>) -> TaskSubmit {
@@ -367,7 +373,7 @@ async fn exact_25mb_boundary_ephemeral_cleanup_and_invalid_bytes_rejected() -> a
         .send()
         .await?;
     assert_eq!(resp.status(), 400);
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    assert_eq!(count_ephemeral_files(&env.gateway)?, 0);
 
     // 2. 25 MB + 1 byte -> 413 Payload Too Large + zero ephemeral files left behind
     let mut over_wav = sample_wav_with_payload(1000, &[]);
@@ -388,7 +394,7 @@ async fn exact_25mb_boundary_ephemeral_cleanup_and_invalid_bytes_rejected() -> a
         .send()
         .await?;
     assert_eq!(resp.status(), 413);
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    assert_eq!(count_ephemeral_files(&env.gateway)?, 0);
 
     // 3. Exact 25 MB (25 * 1024 * 1024 bytes) -> 200 OK, downloaded by worker via GET /worker/v1/transfers/{token},
     //    NEVER enters artifacts table, and ephemeral file deleted immediately after terminal state!
@@ -465,7 +471,7 @@ async fn exact_25mb_boundary_ephemeral_cleanup_and_invalid_bytes_rejected() -> a
     assert_eq!(json_body["text"], "hello exact 25mb");
 
     // Ephemeral file MUST be deleted immediately on terminal state
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    assert_eq!(count_ephemeral_files(&env.gateway)?, 0);
 
     // Uploaded audio MUST NEVER enter the `artifacts` table
     let pool = env.gateway.sqlite_pool().expect("sqlite pool");
@@ -687,7 +693,7 @@ async fn strict_400_matrix_rejects_unsupported_capabilities_and_cleans_up() -> a
             "case {fields:?} must return unsupported_parameter, got {err_json}"
         );
         assert_eq!(
-            count_ephemeral_files(&env.gateway),
+            count_ephemeral_files(&env.gateway)?,
             0,
             "ephemeral file must be cleaned up after 400 rejection"
         );
@@ -792,7 +798,7 @@ async fn streaming_sse_task_progress_and_caller_disconnect_cancel() -> anyhow::R
     assert!(sse_text.contains("event: transcript.text.segment"));
     assert!(sse_text.contains("event: transcript.text.done"));
     assert!(sse_text.contains("\"Hello world\""));
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    assert_eq!(count_ephemeral_files(&env.gateway)?, 0);
 
     // Part B: Caller disconnect mid-stream immediately sends TaskCancel { reason: caller_disconnected }
     let body2 = build_multipart_body(
@@ -860,8 +866,18 @@ async fn streaming_sse_task_progress_and_caller_disconnect_cancel() -> anyhow::R
     );
     assert_eq!(env.gateway.instance_window_status().await?.total, 2);
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = count_ephemeral_files(&env.gateway)?;
+        if remaining == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{remaining} ephemeral files still present after caller disconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     env.server.shutdown().await?;
     Ok(())
@@ -946,7 +962,7 @@ async fn long_transcript_over_2mib_delivered_via_transfer_upload_fallback() -> a
     let resp_bytes = resp.bytes().await?;
     assert_eq!(resp_bytes.len(), big_json.len());
     assert_eq!(resp_bytes.as_ref(), big_json.as_slice());
-    assert_eq!(count_ephemeral_files(&env.gateway), 0);
+    assert_eq!(count_ephemeral_files(&env.gateway)?, 0);
 
     env.server.shutdown().await?;
     Ok(())

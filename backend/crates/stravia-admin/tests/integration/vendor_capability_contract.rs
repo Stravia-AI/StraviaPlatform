@@ -2424,9 +2424,20 @@ async fn mixed_capability_channel_keeps_image_only_models_out_of_chat() -> anyho
     Ok(())
 }
 
-#[tokio::test]
-async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_component()
--> anyhow::Result<()> {
+struct PendingCapabilityRetries {
+    harness: TestHarness,
+    upstream: LocalUpstream,
+    search_release: oneshot::Sender<()>,
+    image_release: oneshot::Sender<()>,
+    search_responded: oneshot::Receiver<()>,
+    image_responded: oneshot::Receiver<()>,
+    search_task: tokio::task::JoinHandle<WebSearchEvent>,
+    image_task: tokio::task::JoinHandle<ToolOutput>,
+}
+
+async fn start_capability_retries(
+    retry_after_seconds: u64,
+) -> anyhow::Result<PendingCapabilityRetries> {
     let harness = TestHarness::new().await?;
     install_fixture(&harness.gateway, "capability-multi.wasm", false).await?;
     let upstream = LocalUpstream::start().await?;
@@ -2464,7 +2475,7 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
         .push_retry_barrier(
             "/search",
             json!({"error":{"message":"retry pinned Search"}}),
-            1,
+            retry_after_seconds,
         )
         .await;
     upstream
@@ -2478,7 +2489,7 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
         .push_retry_barrier(
             "/image",
             json!({"error":{"message":"retry pinned image"}}),
-            1,
+            retry_after_seconds,
         )
         .await;
     upstream
@@ -2492,7 +2503,7 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
             terminal_search(
                 &gateway,
                 principal,
-                "compatible update during Search retry",
+                "update during Search retry",
                 None,
                 CancellationToken::new(),
             )
@@ -2506,13 +2517,39 @@ async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_componen
             call_generate(
                 &client,
                 &image_model,
-                json!({"type":"image","input":{"prompt":"compatible retry image"}}),
+                json!({"type":"image","input":{"prompt":"retry image"}}),
             )
             .await
         })
     };
     search_entered.await.expect("Search reached old component");
     image_entered.await.expect("image reached old component");
+
+    Ok(PendingCapabilityRetries {
+        harness,
+        upstream,
+        search_release,
+        image_release,
+        search_responded,
+        image_responded,
+        search_task,
+        image_task,
+    })
+}
+
+#[tokio::test]
+async fn compatible_update_keeps_search_and_image_retries_on_the_pinned_component()
+-> anyhow::Result<()> {
+    let PendingCapabilityRetries {
+        harness,
+        upstream,
+        search_release,
+        image_release,
+        search_responded,
+        image_responded,
+        search_task,
+        image_task,
+    } = start_capability_retries(1).await?;
 
     let preview = preview_fixture(&harness.gateway, "capability-removed.wasm").await?;
     assert!(!preview.cancels_active_operations);
@@ -2689,92 +2726,17 @@ async fn compatible_update_keeps_search_and_image_failover_on_the_supplier_compo
 #[tokio::test]
 async fn incompatible_update_cancels_search_and_image_retry_backoff_without_replay()
 -> anyhow::Result<()> {
-    let harness = TestHarness::new().await?;
-    install_fixture(&harness.gateway, "capability-multi.wasm", false).await?;
-    let upstream = LocalUpstream::start().await?;
-    let provider = create_provider(
-        &harness.gateway,
-        "Cancelled retry Provider",
-        "fixture.capability-contract",
-        &upstream.url,
-        "fixture-multi",
-    )
-    .await?;
-    let search_route = create_route(
-        &harness.gateway,
-        "cancelled-retry-search",
-        vec![(&provider, "research-model", 10)],
-        1,
-        stravia_core::db::models::RoutePurpose::WebSearch,
-    )
-    .await?;
-    let image_route = create_route(
-        &harness.gateway,
-        "cancelled-retry-image",
-        vec![(&provider, "multi-image", 10)],
-        1,
-        stravia_core::db::models::RoutePurpose::ImageGeneration,
-    )
-    .await?;
-    configure_external_search(&harness.gateway, &search_route.model_id).await?;
-    configure_image_generation(&harness.gateway, &image_route.model_id).await?;
-    harness
-        .allow_routes(vec![image_route.id.to_string()])
-        .await?;
+    let PendingCapabilityRetries {
+        harness,
+        upstream,
+        search_release,
+        image_release,
+        search_responded,
+        image_responded,
+        search_task,
+        image_task,
+    } = start_capability_retries(2).await?;
 
-    let (search_entered, search_release, search_responded) = upstream
-        .push_retry_barrier(
-            "/search",
-            json!({"error":{"message":"cancel Search retry backoff"}}),
-            2,
-        )
-        .await;
-    upstream
-        .push_json(
-            "/search",
-            StatusCode::OK,
-            search_response("Replayed Search must not publish [sc:fixture-source]"),
-        )
-        .await;
-    let (image_entered, image_release, image_responded) = upstream
-        .push_retry_barrier(
-            "/image",
-            json!({"error":{"message":"cancel image retry backoff"}}),
-            2,
-        )
-        .await;
-    upstream
-        .push_json("/image", StatusCode::OK, image_response())
-        .await;
-
-    let search_task = {
-        let gateway = harness.gateway.clone();
-        let principal = Principal::new(harness.key_id.clone());
-        tokio::spawn(async move {
-            terminal_search(
-                &gateway,
-                principal,
-                "incompatible update during Search retry backoff",
-                None,
-                CancellationToken::new(),
-            )
-            .await
-        })
-    };
-    let image_task = {
-        let client = harness.tools().await;
-        let image_model = image_route.model_id.clone();
-        tokio::spawn(async move {
-            call_generate(
-                &client,
-                &image_model,
-                json!({"type":"image","input":{"prompt":"cancelled retry image"}}),
-            )
-            .await
-        })
-    };
-    search_entered.await.expect("Search reached first attempt");
-    image_entered.await.expect("image reached first attempt");
     // Wasm compilation belongs outside the retry window; both operations are
     // already active while their first upstream responses remain blocked.
     let preview = preview_fixture(&harness.gateway, "capability-incompatible.wasm").await?;
