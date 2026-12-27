@@ -473,6 +473,7 @@ impl TargetAdmission {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn try_record_worker_send_if_limited(
         &self,
         destination: &crate::db::identity::TargetDestination,

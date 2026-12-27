@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{
     AiItem, AiRequest, CacheControl, LEGACY_HISTORY_MARKER_PREFIX, LEGACY_HISTORY_MARKER_SUFFIX,
     MessageContent, Role, STRAVIA_HISTORY_REF_BADGE_PREFIX, STRAVIA_HISTORY_REF_BADGE_SUFFIX,
@@ -1701,11 +1702,7 @@ async fn resolve_markers(
     }
     request.items = resolved_items;
     if items_modified {
-        request
-            .meta
-            .vendor
-            .ingress
-            .remove("__anthropic_raw_messages");
+        IngressCarrier::AnthropicMessages.take(&mut request.meta.vendor.ingress);
     }
     Ok(summary)
 }

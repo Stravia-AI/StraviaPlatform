@@ -1,6 +1,7 @@
 //! 客户端 ID 携带 Principal 隔离的历史引用和调用随机量。引用只供投影，不能据此认领等待者。
 use super::*;
 use crate::{generation_chain::GenerationChainWrite, history_marker};
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{AiItem, ContentBlock, MessageContent, Role};
 
 pub(super) fn wire_id(reference: &str) -> String {
@@ -276,11 +277,7 @@ pub(crate) async fn project(
         }
         projection.gaps.push(request.items.len());
     }
-    request
-        .meta
-        .vendor
-        .ingress
-        .remove("__anthropic_raw_messages");
+    IngressCarrier::AnthropicMessages.take(&mut request.meta.vendor.ingress);
     crate::router::clear_previous_response_id(request);
     Ok(projection)
 }
