@@ -546,7 +546,7 @@ pub(super) async fn delete_api_key_handler(
         )
         .await
     {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(()) => Json(KeyDeleted { ok: true }).into_response(),
         Err(e) => err(e),
     }
 }

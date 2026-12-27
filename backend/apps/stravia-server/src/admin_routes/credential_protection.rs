@@ -195,8 +195,9 @@ async fn set_disabled_credential_rules(
     }
 }
 
-#[derive(Serialize)]
-struct CredentialTestResult {
+#[derive(Serialize, ToSchema)]
+struct RedactionMatches {
+    #[schema(value_type = Vec<CredentialMatch>)]
     matches: Vec<stravia_credential_protection::CredentialMatch>,
 }
 
@@ -208,7 +209,7 @@ async fn test_credentials(
     Json(input): Json<CredentialTestInput>,
 ) -> Response {
     match gateway.admin().test_credential_protection(input.text).await {
-        Ok(matches) => data(CredentialTestResult { matches }),
+        Ok(matches) => data(RedactionMatches { matches }),
         Err(_) => unavailable("credential_test_failed"),
     }
 }

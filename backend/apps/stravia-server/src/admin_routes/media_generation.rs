@@ -39,7 +39,7 @@ request_body=GenerationUpdate,responses((status=200,description="media generatio
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn update_media_generation_config(
     State(gw): State<Gateway>,
-    Json(input): Json<GenerationRequest>,
+    Json(input): Json<GenerationUpdate>,
 ) -> impl IntoResponse {
     let config = MediaGenerationConfig {
         image: input.image,
@@ -72,11 +72,13 @@ async fn eligible_media_generation_routes(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct GenerationRequest {
+struct GenerationUpdate {
     revision: u64,
+    #[schema(value_type = GenerationSwitch)]
     image: stravia_core::media_generation::ImageGenerationConfig,
+    #[schema(value_type = GenerationSwitch)]
     speech: stravia_core::media_generation::SpeechGenerationConfig,
 }
 fn generation_error(error: GenerationError) -> axum::response::Response {

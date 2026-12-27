@@ -66,6 +66,37 @@ async fn send_json(
 }
 
 #[tokio::test]
+async fn admin_json_responses_match_exported_schemas() -> anyhow::Result<()> {
+    let (_dir, _gateway, app, token) = sqlite_app_fixture().await?;
+    let [(_, admin), ..] = crate::operations::documents(None)?;
+    let doc = serde_json::to_value(admin)?;
+    for path in [
+        "/capabilities",
+        "/observations/debug",
+        "/media-generation/config",
+        "/web-provider-kinds",
+        "/workers",
+    ] {
+        let (status, body) =
+            send_json(&app, &token, Method::GET, &format!("/api/v1{path}"), None).await?;
+        assert_eq!(status, StatusCode::OK, "GET {path}");
+        let mut schema =
+            doc["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+                .clone();
+        assert!(schema.is_object(), "missing response schema for GET {path}");
+        schema["components"] = doc["components"].clone();
+        if let Err(error) = jsonschema::validator_for(&schema)?.validate(&body) {
+            anyhow::bail!(
+                "GET {path}: {} violates {}",
+                error.instance_path(),
+                error.schema_path()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_resources_observe_the_running_instance_without_performance_recording()
 -> anyhow::Result<()> {
     use stravia_core::runtime_resources::ResourceRange;

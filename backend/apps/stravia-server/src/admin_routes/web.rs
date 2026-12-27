@@ -111,7 +111,7 @@ fn public_settings(mut data: WebAccessSettings) -> Response {
     {
         web_output::text(id, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 fn public_search(mut data: stravia_web_search::WebSearchConfig) -> Response {
     if let Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) =
@@ -119,7 +119,7 @@ fn public_search(mut data: stravia_web_search::WebSearchConfig) -> Response {
     {
         web_output::text(id, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 use crate::operations::OperationRegistry;
 use axum::response::Response;
@@ -283,8 +283,8 @@ pub(super) fn operations() -> OperationRegistry {
     registry
 }
 
-#[derive(serde::Serialize)]
-struct Data<T> {
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct WebData<T> {
     data: T,
 }
 
@@ -298,7 +298,7 @@ async fn web_provider_kind_list(State(gw): State<Gateway>) -> Response {
     for provider in &mut data {
         web_output::text(&mut provider.kind, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 
 #[utoipa::path(get,path="/web-providers",operation_id="web_provider_list",summary="web provider list",tag="web",
@@ -310,7 +310,7 @@ async fn web_provider_list(State(gw): State<Gateway>) -> Response {
     match gw.admin().list_web_provider_views().await {
         Ok(mut data) => {
             data.iter_mut().for_each(public_view);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -331,7 +331,7 @@ async fn web_provider_create(
         Ok(data) => {
             let mut data = gw.admin().web_provider_view(data).await;
             public_view(&mut data);
-            (StatusCode::CREATED, Json(Data { data })).into_response()
+            (StatusCode::CREATED, Json(WebData { data })).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -355,7 +355,7 @@ async fn web_provider_get(
     match gw.admin().get_web_provider_view(&id).await {
         Ok(mut data) => {
             public_view(&mut data);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -381,7 +381,7 @@ async fn web_provider_update(
         Ok(data) => {
             let mut data = gw.admin().web_provider_view(data).await;
             public_view(&mut data);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -424,7 +424,7 @@ async fn web_provider_test(
         return status.into_response();
     }
     match gw.admin().test_web_provider(&id).await {
-        Ok(data) => Json(Data { data }).into_response(),
+        Ok(data) => Json(WebData { data }).into_response(),
         Err(error) => provider_error(error),
     }
 }
@@ -500,7 +500,7 @@ async fn web_search_external_routes(State(gw): State<Gateway>) -> Response {
                     web_output::text(value, redact_url);
                 }
             }
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => search_error(error, true),
     }

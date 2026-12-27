@@ -348,13 +348,13 @@ struct BundleTicketInput {
 }
 
 fn observation_json(data: impl serde::Serialize) -> Response {
-    Json(serde_json::json!({ "data": data })).into_response()
+    Json(schema::ObservationResult { data }).into_response()
 }
 
 /// 平台级错误（OAuth、插件网络、节点诊断等）不走 ADR-0088 用户正文脱敏链路，
 /// HTTP 出口保留诊断脱敏防线，避免 flight_recorder 原始诊断文本直出。
 fn platform_error_json(data: impl serde::Serialize) -> Response {
-    let mut value = serde_json::json!({ "data": data });
+    let mut value = serde_json::json!(schema::ObservationResult { data });
     super::observation_output::scrub(&mut value);
     Json(value).into_response()
 }
@@ -783,7 +783,7 @@ async fn interaction_live(
     tag="observation",
 responses((status=200,description="debug",body=schema::ObservationResult<schema::DebugState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn observation_debug(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
-    Json(serde_json::json!({ "data": gateway.admin().observation_debug() })).into_response()
+    observation_json(gateway.admin().observation_debug())
 }
 
 #[utoipa::path(delete,path="/observations/debug",operation_id="observation_debug_clear",
@@ -795,7 +795,7 @@ async fn clear_observation_debug(
     State(gateway): State<Gateway>,
 ) -> Response {
     match gateway.admin().clear_observation_debug().await {
-        Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+        Ok(data) => observation_json(data),
         Err(_) => observation_unavailable(),
     }
 }
@@ -867,7 +867,7 @@ async fn clear_observation_history(
     State(gateway): State<Gateway>,
 ) -> Response {
     match gateway.admin().clear_observation_history().await {
-        Ok(data) => Json(serde_json::json!({ "data": data })).into_response(),
+        Ok(data) => observation_json(data),
         Err(_) => observation_unavailable(),
     }
 }
@@ -943,7 +943,7 @@ async fn issue_bundle_ticket(
             .map(Some),
     };
     let mut response = match ticket {
-        Ok(Some(data)) => Json(serde_json::json!({ "data": data })).into_response(),
+        Ok(Some(data)) => observation_json(data),
         Ok(None) => not_found(),
         Err(_) => bundle_unavailable(),
     };
@@ -957,13 +957,12 @@ pub(crate) fn public_download() -> utoipa_axum::router::UtoipaMethodRouter<Gatew
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-#[allow(dead_code)]
 struct BundleUnavailable {
     error: String,
     code: String,
 }
 
-#[utoipa::path(get,path="/observations/debug-bundles/{ticket}",operation_id="download_observation_bundle",tag="observation",params(("ticket"=String,Path)),responses((status=200,description="One-time diagnostic archive",body=inline(schema::DiagnosticArchive),content_type="application/zip"),(status=404,description="Ticket unavailable",body=BundleUnavailable)))]
+#[utoipa::path(get,path="/observations/debug-bundles/{ticket}",operation_id="download_observation_bundle",tag="observation",params(("ticket"=String,Path)),responses((status=200,description="One-time diagnostic archive",body=inline(super::BinaryBody),content_type="application/zip"),(status=404,description="Ticket unavailable",body=BundleUnavailable)))]
 async fn consume_bundle_ticket(
     State(gateway): State<Gateway>,
     Query(scope): Query<ProjectQuery>,
@@ -1013,10 +1012,10 @@ pub(super) fn apply_download_safety_headers(headers: &mut HeaderMap) {
 fn bundle_unavailable() -> Response {
     (
         StatusCode::NOT_FOUND,
-        Json(serde_json::json!({
-            "error": "bundle_unavailable",
-            "code": "bundle_unavailable",
-        })),
+        Json(BundleUnavailable {
+            error: "bundle_unavailable".into(),
+            code: "bundle_unavailable".into(),
+        }),
     )
         .into_response()
 }

@@ -219,13 +219,7 @@ pub(super) fn operations() -> OperationRegistry {
     registry
 }
 
-#[derive(utoipa::ToSchema)]
-#[schema(value_type=String,format=Binary)]
-#[allow(dead_code)]
-struct BinaryPlugin(Vec<u8>);
-
-#[allow(dead_code)]
-#[derive(utoipa::ToSchema)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
 struct PluginDeleted {
     data: (),
 }
@@ -441,7 +435,10 @@ responses((status=200,description="Source delete (plugin source)",body=PluginDel
 (status=503,description="Service unavailable",body=ErrorEnvelope),
 (status="default",description="Operation failed",body=ErrorEnvelope)))]
 async fn delete_source(State(gw): State<Gateway>, Path(id): Path<String>) -> Response {
-    market_result(gw.marketplace.delete_source(&id).await)
+    match gw.marketplace.delete_source(&id).await {
+        Ok(()) => Json(PluginDeleted { data: () }).into_response(),
+        Err(error) => market_error(error),
+    }
 }
 #[utoipa::path(post,path="/plugin-sources/{source_id}/trust-preview",operation_id="plugin_source_trust_preview",summary="Source trust-preview (plugin source)",
 params(("source_id"=String,Path)),
@@ -571,7 +568,7 @@ async fn list_vendor_plugins(State(gateway): State<Gateway>) -> Response {
 #[utoipa::path(post,path="/vendor-plugins/import",operation_id="plugin_import",
     extensions(("x-stravia-domain-errors" = json!(["HTTP_415", "HTTP_413", "VENDOR_PLUGIN_INCOMPATIBLE_ABI", "VENDOR_PLUGIN_REQUIRES_NEWER_HOST"]))),
     summary="Preview a Wasm plugin from a .wasm or .wasm.zst file",
-request_body(content((inline(BinaryPlugin)="application/wasm"),(inline(BinaryPlugin)="application/zstd"))),
+request_body(content((inline(super::BinaryBody)="application/wasm"),(inline(super::BinaryBody)="application/zstd"))),
 responses((status=200,description="Preview a Wasm plugin from a .wasm or .wasm.zst file",body=PluginData<PluginPreview>),
 (status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
 (status=503,description="Service unavailable",body=ErrorEnvelope),
@@ -656,7 +653,7 @@ async fn uninstall_vendor_plugin(
     Path(vendor_id): Path<String>,
 ) -> Response {
     match gateway.admin().uninstall_vendor_plugin(&vendor_id).await {
-        Ok(()) => plugin_json(()),
+        Ok(()) => Json(PluginDeleted { data: () }).into_response(),
         Err(error) => write_error(error),
     }
 }
@@ -685,10 +682,9 @@ fn plugin_json<T>(value: T) -> Response
 where
     T: serde::Serialize,
 {
-    Json(std::collections::BTreeMap::from([(
-        "data",
-        public_data(value),
-    )]))
+    Json(PluginData {
+        data: public_data(value),
+    })
     .into_response()
 }
 fn public_data(value: impl serde::Serialize) -> serde_json::Value {

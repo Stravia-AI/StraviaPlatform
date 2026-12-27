@@ -893,11 +893,7 @@ pub(super) async fn catalog_refresh_handler(
     }
 }
 
-#[derive(utoipa::ToSchema)]
-#[schema(value_type=String,format=Binary)]
-#[allow(dead_code)]
-struct ProviderImage(Vec<u8>);
-#[utoipa::path(get,path="/catalog/providers/{provider_id}/logo",operation_id="catalog_provider_logo",tag="catalog",params(("provider_id"=String,Path)),responses((status=200,description="Provider icon",content((inline(ProviderImage)="image/png"),(inline(ProviderImage)="image/svg+xml"),(inline(ProviderImage)="image/jpeg"),(inline(ProviderImage)="image/webp"),(inline(ProviderImage)="image/gif"),(inline(ProviderImage)="image/x-icon"))),(status=404,description="Provider logo unavailable"),(status=400,description="Invalid provider ID")))]
+#[utoipa::path(get,path="/catalog/providers/{provider_id}/logo",operation_id="catalog_provider_logo",tag="catalog",params(("provider_id"=String,Path)),responses((status=200,description="Provider icon",content((inline(BinaryBody)="image/png"),(inline(BinaryBody)="image/svg+xml"),(inline(BinaryBody)="image/jpeg"),(inline(BinaryBody)="image/webp"),(inline(BinaryBody)="image/gif"),(inline(BinaryBody)="image/x-icon"))),(status=404,description="Provider logo unavailable"),(status=400,description="Invalid provider ID")))]
 pub(super) async fn catalog_logo_handler(
     State(gw): State<Gateway>,
     Path(provider_id): Path<String>,
@@ -1042,12 +1038,14 @@ pub(super) async fn preview_provider_configuration_handler(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ConnectCopyRequest {
+pub(super) struct CopyInput {
+    #[schema(value_type = String, format = "uuid")]
     request_id: uuid::Uuid,
     copy_targets: bool,
     session_id: Option<String>,
+    #[schema(value_type = NewProvider)]
     input: CreateProvider,
 }
 
@@ -1059,7 +1057,7 @@ pub(super) async fn connect_provider_copy_handler(
     access: Access,
     State(gw): State<Gateway>,
     Path(source): Path<String>,
-    Json(request): Json<ConnectCopyRequest>,
+    Json(request): Json<CopyInput>,
 ) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Write, Some(&source)).await {
         return err(e);
@@ -1272,7 +1270,7 @@ pub(super) async fn provider_models_handler(
 }
 
 #[utoipa::path(delete,path="/providers/{provider_id}/model-allowance-suspension",operation_id="provider_model_unpause",tag="provider",
-params(("provider_id"=String,Path),("model_id"=String,Query)),
+params(("provider_id"=String,Path),ProviderModelQuery),
 responses((status=204,description="Completed"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn clear_provider_model_allowance_suspensions_handler(
     access: Access,
@@ -1427,7 +1425,7 @@ pub(super) async fn prepare_provider_model_handler(
 }
 
 #[utoipa::path(get,path="/providers/{provider_id}/model",operation_id="provider_model_get",tag="provider",
-params(("provider_id"=String,Path),("model_id"=String,Query)),
+params(("provider_id"=String,Path),ProviderModelQuery),
 responses((status=200,description="Provider model get",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn get_provider_model_handler(
     access: Access,
@@ -1567,7 +1565,7 @@ pub(super) async fn restore_provider_model_sync_handler(
 }
 
 #[utoipa::path(delete,path="/providers/{provider_id}/model",operation_id="provider_model_delete",tag="provider",
-params(("provider_id"=String,Path),("model_id"=String,Query)),
+params(("provider_id"=String,Path),ProviderModelQuery),
 responses((status=204,description="Completed"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn delete_provider_model_handler(
     access: Access,
@@ -1588,7 +1586,8 @@ pub(super) async fn delete_provider_model_handler(
     }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderModelQuery {
     model_id: String,
@@ -1640,7 +1639,7 @@ pub(super) struct RestoreProviderModelSyncRequest {
 }
 
 #[utoipa::path(get,path="/providers/{provider_id}/model-capabilities",operation_id="provider_model_capabilities",tag="provider",
-params(("provider_id"=String,Path),("model_id"=String,Query)),
+params(("provider_id"=String,Path),ProviderModelQuery),
 responses((status=200,description="Provider model capabilities",body=Capabilities),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn provider_model_capabilities_handler(
     access: Access,
@@ -1661,17 +1660,18 @@ pub(super) async fn provider_model_capabilities_handler(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct InitOAuthSessionRequest {
+pub(super) struct SessionInput {
     vendor_id: String,
     channel: String,
     #[serde(default = "stravia_core::outbound_proxy::default_proxy_mode")]
     proxy_mode: String,
+    base_url: String,
+    #[schema(value_type = CallbackMode)]
     callback_mode: OAuthCallbackMode,
     locale: Option<String>,
     provider_id: Option<String>,
-    base_url: String,
     protocol: Option<String>,
     #[serde(default)]
     options: std::collections::BTreeMap<String, serde_json::Value>,
@@ -1679,9 +1679,9 @@ pub(super) struct InitOAuthSessionRequest {
     credentials: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RefreshTokenOAuthSessionRequest {
+pub(super) struct RefreshInput {
     vendor_id: String,
     channel: String,
     #[serde(default = "stravia_core::outbound_proxy::default_proxy_mode")]
@@ -1696,10 +1696,11 @@ pub(super) struct RefreshTokenOAuthSessionRequest {
     refresh_token: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CreateOAuthProviderRequest {
+pub(super) struct NewOAuthProvider {
     session_id: String,
+    #[schema(value_type = NewProvider)]
     input: CreateProvider,
 }
 
@@ -1709,7 +1710,7 @@ responses((status=200,description="OAuth init",body=OAuthInitResult),(status="de
 pub(super) async fn init_oauth_session_handler(
     access: Access,
     Extension(callbacks): Extension<OAuthCallbackManager>,
-    Json(input): Json<InitOAuthSessionRequest>,
+    Json(input): Json<SessionInput>,
 ) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Write, None).await {
         return err(e);
@@ -1744,7 +1745,7 @@ responses((status=200,description="OAuth refresh token",body=OAuthReadyResult),(
 pub(super) async fn refresh_token_oauth_session_handler(
     access: Access,
     State(gw): State<Gateway>,
-    Json(input): Json<RefreshTokenOAuthSessionRequest>,
+    Json(input): Json<RefreshInput>,
 ) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Write, None).await {
         return err(e);
@@ -1882,7 +1883,7 @@ responses((status=200,description="Consumes a ready session and creates the conn
 pub(super) async fn create_oauth_provider_handler(
     access: Access,
     State(gw): State<Gateway>,
-    Json(input): Json<CreateOAuthProviderRequest>,
+    Json(input): Json<NewOAuthProvider>,
 ) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Write, None).await {
         return err(e);
@@ -1977,10 +1978,11 @@ pub(super) async fn bind_provider_oauth_handler(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct UpdateOAuthProviderRequest {
+pub(super) struct OAuthProviderPatch {
     session_id: String,
+    #[schema(value_type = ProviderPatch)]
     input: UpdateProvider,
 }
 
@@ -1994,7 +1996,7 @@ pub(super) async fn update_oauth_provider_handler(
     access: Access,
     State(gw): State<Gateway>,
     Path(id): Path<String>,
-    Json(input): Json<UpdateOAuthProviderRequest>,
+    Json(input): Json<OAuthProviderPatch>,
 ) -> impl IntoResponse {
     if let Err(e) = authorize(&access, AdminAction::Write, Some(&id)).await {
         return err(e);

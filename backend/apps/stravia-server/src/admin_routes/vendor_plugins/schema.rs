@@ -2,9 +2,9 @@
 #![allow(dead_code)]
 use utoipa::ToSchema;
 
-#[derive(ToSchema)]
+#[derive(serde::Serialize, ToSchema)]
 pub(super) struct PluginData<T> {
-    data: T,
+    pub(super) data: T,
 }
 
 #[derive(ToSchema)]

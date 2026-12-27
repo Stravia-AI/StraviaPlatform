@@ -367,13 +367,6 @@ pub enum RouteTargetStatusView {
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RouteBindings {
-    #[schema(min_items = 1, max_items = 1024)]
-    items: Vec<RouteBindInput>,
-}
-
-#[derive(Serialize, serde::Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RouteSnapshotInput {
     provider_id: String,
     model: String,
@@ -447,12 +440,6 @@ pub struct ManagedRoute {
     default_thinking_level: Option<RouteLevel>,
     #[schema(required)]
     billing: Option<RouteBilling>,
-}
-
-#[derive(Serialize, serde::Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ResetRouteLevel {
-    level: RouteLevel,
 }
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]

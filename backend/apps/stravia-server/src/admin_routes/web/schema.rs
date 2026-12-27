@@ -6,10 +6,6 @@ use stravia_web_search::{WebSearchBackendDraft, WebSearchConfig};
 use utoipa::ToSchema;
 
 #[derive(ToSchema)]
-pub(super) struct WebData<T> {
-    data: T,
-}
-#[derive(ToSchema)]
 struct WebCapabilities {
     search: bool,
     fetch: bool,
