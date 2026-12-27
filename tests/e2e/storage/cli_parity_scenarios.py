@@ -44,8 +44,7 @@ def session(cli, env, home, tmp):
     initial = json.loads(path.read_bytes())
     assert path.stat().st_mode & 0o777 == 0o600
     # 只推进隔离登录的访问期限；两个终端使用真实刷新与本机锁。
-    slot = "%s" if env["backend"] == "postgres" else "?"
-    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=1 WHERE id=" + slot, (initial["device_id"],))])
+    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=now() WHERE id=%s", (initial["device_id"],))])
     with ThreadPoolExecutor(2) as pool:
         pending = [pool.submit(cli, "status") for _ in range(2)]
         assert all(success(run.result()) == status for run in pending)

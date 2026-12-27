@@ -17,6 +17,13 @@ from tests.common.helpers import (
     wait_for_setup_token,
     wait_until_ready,
 )
+from tests.common.postgres import isolated_postgres
+
+
+@pytest.fixture
+def pg_database():
+    with isolated_postgres() as database:
+        yield database
 
 
 @pytest.fixture(scope="module")
@@ -26,7 +33,7 @@ def admin_env(stravia_binary: Path) -> dict[str, Any]:
     proxy_cors_origin = "https://trusted-client.example"
 
     try:
-        with tempfile.TemporaryDirectory(prefix="stravia-admin-e2e-") as data_dir:
+        with isolated_postgres() as pg_database, tempfile.TemporaryDirectory(prefix="stravia-admin-e2e-") as data_dir:
             proc, logs = start_stravia_server(
                 stravia_binary=stravia_binary,
                 args=[
@@ -66,7 +73,7 @@ def admin_env(stravia_binary: Path) -> dict[str, Any]:
                 session = initialize_server(
                     admin_base,
                     setup_token,
-                    {"backend": "sqlite"},
+                    pg_database,
                 )
                 environment.update({
                     "admin": admin_base,
@@ -78,6 +85,7 @@ def admin_env(stravia_binary: Path) -> dict[str, Any]:
                     "username": "admin",
                     "password": "correct horse battery staple",
                     "data_dir": Path(data_dir),
+                    "dsn": pg_database["url"],
                 })
                 yield environment
             finally:

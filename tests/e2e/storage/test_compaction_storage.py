@@ -18,19 +18,16 @@ from tests.e2e.admin.test_observations import _detail, _route_interactions
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_native_client_and_effective_windows_survive_restart_and_observation_clear(
     stravia_binary: Path, storage_runtime, tmp_path: Path, backend, compaction_provider,
 ):
     pg_url = storage_runtime["pg_url"]
-    if backend == "postgres" and not pg_url:
+    if not pg_url:
         pytest.skip("postgres backend requires DB_URL")
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_compaction_restart")
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+    schema = storage_runtime["make_isolated_schema"]("stravia_compaction_restart")
+    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     process = None
     logs = []
     port = find_free_port()
@@ -108,5 +105,4 @@ def test_native_client_and_effective_windows_survive_restart_and_observation_cle
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)

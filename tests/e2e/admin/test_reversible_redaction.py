@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import re
-import sqlite3
+import psycopg
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator
 from urllib.request import Request, urlopen
@@ -146,8 +146,9 @@ def set_enabled(env: dict[str, Any], enabled: bool) -> None:
 
 
 def mapping_sql(env: dict[str, Any], sql: str, *parameters: Any) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(env["data_dir"] / "db" / "gateway.db", isolation_level=None)) as database:
-        return database.execute(sql, parameters).fetchall()
+    with psycopg.connect(env["dsn"]) as database:
+        cursor = database.execute(sql, parameters or None)
+        return cursor.fetchall() if cursor.description else []
 
 
 @pytest.mark.e2e
@@ -277,11 +278,13 @@ def test_redaction_storage_failures_never_bypass_protection(
             mapping_sql(env, "ALTER TABLE reversible_redaction_mappings RENAME TO redaction_e2e_unavailable")
         else:
             operation = "INSERT" if failure == "intern" else "UPDATE"
-            condition = "" if failure == "intern" else "WHEN NEW.published_at IS NOT NULL"
+            condition = "" if failure == "intern" else "WHEN (NEW.published_at IS NOT NULL)"
             mapping_sql(env, f"""
+                CREATE OR REPLACE FUNCTION redaction_e2e_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'injected mapping failure'; END $$;
                 CREATE TRIGGER redaction_e2e_failure BEFORE {operation}
-                ON reversible_redaction_mappings {condition}
-                BEGIN SELECT RAISE(FAIL, 'injected mapping failure'); END
+                ON reversible_redaction_mappings FOR EACH ROW {condition}
+                EXECUTE FUNCTION redaction_e2e_failure()
             """)
         try:
             text = SECRET if failure != "read" else "<!--sr:aaaaaaaaaaaaaaaaaaaaaaaaaaaa-->"
@@ -351,7 +354,7 @@ def test_redaction_storage_failures_never_bypass_protection(
                 reference = REFERENCE.search(wire)
                 assert reference is not None
                 assert mapping_sql(
-                    env, "SELECT published_at FROM reversible_redaction_mappings WHERE reference = ?",
+                    env, "SELECT published_at FROM reversible_redaction_mappings WHERE reference = %s",
                     reference.group(),
                 ) == [(None,)]
             assert mapping_sql(env, "SELECT COUNT(*) FROM turn_nodes") == committed_before
@@ -363,7 +366,7 @@ def test_redaction_storage_failures_never_bypass_protection(
             if mapping_unavailable:
                 mapping_sql(env, "ALTER TABLE redaction_e2e_unavailable RENAME TO reversible_redaction_mappings")
             elif failure != "read":
-                mapping_sql(env, "DROP TRIGGER redaction_e2e_failure")
+                mapping_sql(env, "DROP TRIGGER redaction_e2e_failure ON reversible_redaction_mappings")
             set_enabled(env, False)
 
 
@@ -384,18 +387,18 @@ def age_out_mapping(env: dict[str, Any], reference: str) -> None:
     old = int(time.time() * 1000) - 20 * 86_400_000
     mapping_sql(
         env,
-        "UPDATE turn_nodes SET created_at = ? WHERE node_pk IN "
-        "(SELECT node_pk FROM turn_node_redaction_mappings WHERE reference = ?)",
+        "UPDATE turn_nodes SET created_at = to_timestamp(%s / 1000.0) WHERE node_pk IN "
+        "(SELECT node_pk FROM turn_node_redaction_mappings WHERE reference = %s)",
         old, reference,
     )
     mapping_sql(
         env,
-        "UPDATE reversible_redaction_mappings SET published_at = ?, last_detected_at = ? WHERE reference = ?",
+        "UPDATE reversible_redaction_mappings SET published_at = to_timestamp(%s / 1000.0), last_detected_at = to_timestamp(%s / 1000.0) WHERE reference = %s",
         old, old, reference,
     )
     save_retention_days(env, "10")
     assert mapping_sql(
-        env, "SELECT COUNT(*) FROM reversible_redaction_mappings WHERE reference = ?", reference,
+        env, "SELECT COUNT(*) FROM reversible_redaction_mappings WHERE reference = %s", reference,
     ) == [(0,)]
 
 
@@ -423,7 +426,7 @@ def test_expired_reference_stays_literal_and_is_not_revived(admin_env: dict[str,
             assert status == 200, body
             assert body["choices"][0]["message"]["content"] == reference
             assert mapping_sql(
-                env, "SELECT COUNT(*) FROM reversible_redaction_mappings WHERE reference = ?", reference,
+                env, "SELECT COUNT(*) FROM reversible_redaction_mappings WHERE reference = %s", reference,
             ) == [(0,)]
             set_enabled(env, True)
             status, body = _proxy(env, key, model, [{"role": "user", "content": SECRET}])

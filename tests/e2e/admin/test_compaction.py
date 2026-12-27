@@ -653,10 +653,10 @@ def test_chat_target_omits_unrepresentable_inline_compaction_and_preserves_busin
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_observation_trace_failure_cannot_break_native_continuation(stravia_binary, tmp_path, compaction_provider):
+def test_observation_trace_failure_cannot_break_native_continuation(pg_database, stravia_binary, tmp_path, compaction_provider):
     from tests.common.helpers import stop_stravia_server
     from tests.e2e.admin.test_observation_failures import _start_initialized
-    env, process, logs = _start_initialized(stravia_binary, tmp_path, compaction_provider[0])
+    env, process, logs = _start_initialized(pg_database, stravia_binary, tmp_path, compaction_provider[0])
     try:
         model = "native-trace-failure"
         route, key = _native_route(env, compaction_provider[0], model)

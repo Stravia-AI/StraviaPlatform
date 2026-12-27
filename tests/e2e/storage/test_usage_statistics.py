@@ -3,11 +3,11 @@ from __future__ import annotations
 import base64
 import json
 import socket
-import sqlite3
+import psycopg
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.postgres import suspend_provider_allowance
 from tests.common.helpers import save_setting
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
@@ -193,14 +194,11 @@ def usage_upstream():
 
 @contextmanager
 def _usage_server(backend, stravia_binary: Path, storage_runtime: dict[str, Any], data_dir: Path):
-    schema = None
-    database: dict[str, Any] = {"backend": "sqlite"}
-    if backend == "postgres":
-        if not storage_runtime["pg_url"]:
-            pytest.fail("PostgreSQL stats contracts require isolated DB_URL")
-        schema = storage_runtime["make_isolated_schema"]("stravia_usage_contract")
-        storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
+    if not storage_runtime["pg_url"]:
+        pytest.fail("PostgreSQL stats contracts require isolated DB_URL")
+    schema = storage_runtime["make_isolated_schema"]("stravia_usage_contract")
+    storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
     process = None
     logs = []
     try:
@@ -214,22 +212,21 @@ def _usage_server(backend, stravia_binary: Path, storage_runtime: dict[str, Any]
                    "mock": f"http://127.0.0.1:{upstream.server_port}", "entered": entered, "release": release,
                    "upstream": upstream,
                    "attempts": attempts,
-                   "backend": backend, "data_dir": data_dir, "schema": schema,
+                   "backend": backend, "data_dir": data_dir, "schema": schema, "dsn": database["url"],
                    "storage_runtime": storage_runtime, "process": process}
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)
 
 
-@pytest.fixture(params=["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.fixture(params=["postgres"], ids=["postgres"])
 def usage_env(request, stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path):
     with _usage_server(request.param, stravia_binary, storage_runtime, tmp_path) as env:
         yield env
 
 
-@pytest.fixture(scope="module", params=["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.fixture(scope="module", params=["postgres"], ids=["postgres"])
 def usage_env_shared(request, stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path_factory):
     # Shared cases must scope queries to their own resources or compare counter deltas.
     with _usage_server(request.param, stravia_binary, storage_runtime, tmp_path_factory.mktemp("usage")) as env:
@@ -239,37 +236,13 @@ def usage_env_shared(request, stravia_binary: Path, storage_runtime: dict[str, A
 @contextmanager
 def terminal_attempt_stats_fault(env):
     """Reject only the real summary credit for successful upstream attempts."""
-    if env["backend"] == "postgres":
-        runtime = env["storage_runtime"]
-        arguments = {"pg_url": runtime["pg_url"], "schema": env["schema"]}
-        runtime["run_schema_action"]("stats-attempt-fault-install", **arguments)
-        try:
-            yield
-        finally:
-            runtime["run_schema_action"]("stats-attempt-fault-remove", **arguments)
-    else:
-        # usage_env starts --data-dir=tmp_path; DataPaths::database derives db/gateway.db.
-        database_path = env["data_dir"] / "db" / "gateway.db"
-        assert database_path.is_file(), "initialized isolated SQLite database missing"
-        with closing(sqlite3.connect(database_path)) as database:
-            database.executescript("""
-                CREATE TRIGGER stravia_test_stats_attempt_insert
-                BEFORE INSERT ON stats_usage_buckets
-                WHEN NEW.successful_attempt_count > 0
-                BEGIN SELECT RAISE(ABORT, 'injected terminal attempt stats failure'); END;
-                CREATE TRIGGER stravia_test_stats_attempt_update
-                BEFORE UPDATE ON stats_usage_buckets
-                WHEN NEW.successful_attempt_count > OLD.successful_attempt_count
-                BEGIN SELECT RAISE(ABORT, 'injected terminal attempt stats failure'); END;
-            """)
-        try:
-            yield
-        finally:
-            with closing(sqlite3.connect(database_path)) as database:
-                database.executescript("""
-                    DROP TRIGGER IF EXISTS stravia_test_stats_attempt_insert;
-                    DROP TRIGGER IF EXISTS stravia_test_stats_attempt_update;
-                """)
+    runtime = env["storage_runtime"]
+    arguments = {"pg_url": runtime["pg_url"], "schema": env["schema"]}
+    runtime["run_schema_action"]("stats-attempt-fault-install", **arguments)
+    try:
+        yield
+    finally:
+        runtime["run_schema_action"]("stats-attempt-fault-remove", **arguments)
 
 
 def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_env):
@@ -428,47 +401,20 @@ def provider_id(env, name):
 
 def _run_sql(env, statements):
     """直接操作隔离数据库，仅用于触发公开 API 无法构造的过期/额度场景。"""
-    if env["backend"] == "postgres":
-        import psycopg
-        runtime = env["storage_runtime"]
-        dsn = runtime["postgres_dsn_for_schema"](runtime["pg_url"], env["schema"])
-        with psycopg.connect(dsn) as connection, connection.cursor() as cursor:
-            for sql, params in statements:
-                cursor.execute(sql, params)
-            connection.commit()
-    else:
-        database = env["data_dir"] / "db" / "gateway.db"
-        with closing(sqlite3.connect(database)) as connection:
-            for sql, params in statements:
-                connection.execute(sql, params)
-            connection.commit()
+    with psycopg.connect(env["dsn"]) as connection, connection.cursor() as cursor:
+        for sql, params in statements:
+            cursor.execute(sql, params)
+        connection.commit()
 
 
 def age_observations(env):
     """把观察明细的时间推到保留期外；统计桶按原始起点保留，不受影响。"""
     old = int(time.time() * 1000) - 2 * 86_400_000
-    placeholder = "%s" if env["backend"] == "postgres" else "?"
     _run_sql(env, [
-        (f"UPDATE interaction_observations SET last_active_at={placeholder}", (old,)),
-        (f"UPDATE inference_run_observations SET last_active_at={placeholder}", (old,)),
-        (f"UPDATE rejected_request_observations SET occurred_at={placeholder}", (old,)),
+        ("UPDATE interaction_observations SET last_active_at=to_timestamp(%s / 1000.0)", (old,)),
+        ("UPDATE inference_run_observations SET last_active_at=to_timestamp(%s / 1000.0)", (old,)),
+        ("UPDATE rejected_request_observations SET occurred_at=to_timestamp(%s / 1000.0)", (old,)),
     ])
-
-
-def suspend_provider_allowance(env, provider):
-    now = int(time.time() * 1000)
-    if env["backend"] == "postgres":
-        sql = (
-            "INSERT INTO provider_allowance_suspensions(provider_id,suspended,triggered_keys,evidence_completed_at) "
-            "VALUES(%s,TRUE,'[]',%s) ON CONFLICT (provider_id) DO UPDATE SET "
-            "suspended=TRUE,triggered_keys='[]',evidence_completed_at=EXCLUDED.evidence_completed_at"
-        )
-    else:
-        sql = (
-            "INSERT OR REPLACE INTO provider_allowance_suspensions(provider_id,suspended,triggered_keys,evidence_completed_at) "
-            "VALUES(?,1,'[]',?)"
-        )
-    _run_sql(env, [(sql, (provider, now))])
 
 
 def set_retention_days(env, days):
@@ -624,7 +570,6 @@ def test_clear_during_inflight_request_keeps_both_contributions(usage_env):
 
 
 @SHARED_USAGE
-@pytest.mark.parametrize("usage_env_shared", ["sqlite"], indirect=True)
 def test_every_stats_view_rejects_invalid_absolute_window(usage_env_shared):
     env = usage_env_shared
     invalid_windows = [

@@ -80,8 +80,7 @@ class HostLog:
 def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, controls):
     __tracebackhide__ = True
     schema = None
-    database = {'backend': 'sqlite'}
-    if backend == 'postgres':
+    if host == 'server':
         schema = storage_runtime['make_isolated_schema']('stravia_capacity_scenarios')
         storage_runtime['run_schema_action']('create', pg_url=storage_runtime['pg_url'], schema=schema)
         database = {'backend': 'postgres', 'url': storage_runtime['postgres_dsn_for_schema'](
@@ -167,7 +166,8 @@ def isolated_host(host, backend, stravia_binary, storage_runtime, tmp_path, cont
             storage_runtime['run_schema_action']('drop', pg_url=storage_runtime['pg_url'], schema=schema)
 
 
-HOST_DATABASES = [('server', 'sqlite'), ('server', 'postgres'), ('desktop', 'sqlite')]
+# 桌面宿主自行启动内置 PG 18，不走服务端首次设置或外部 schema。
+HOST_DATABASES = [('server', 'postgres'), ('desktop', 'embedded')]
 
 
 @contextmanager
@@ -217,7 +217,7 @@ def streaming_upstream():
         thread.join()
 
 
-@pytest.mark.parametrize('backend', ['sqlite', 'postgres'])
+@pytest.mark.parametrize('backend', ['postgres'])
 def test_observation_queue_preserves_model_event_times(
     backend, stravia_binary, storage_runtime, tmp_path,
 ):
@@ -353,9 +353,7 @@ LOCAL_FAILURES = [
     for host, backend in HOST_DATABASES
     for source in ('observation', 'debug', 'artifact')
     for kind in ('io-full', 'ordinary-io')
-] + [('server', 'postgres', 'observation', 'postgres-full'),
-     ('server', 'sqlite', 'observation', 'sqlite-full'),
-     ('desktop', 'sqlite', 'observation', 'sqlite-full')]
+] + [(host, backend, 'observation', 'postgres-full') for host, backend in HOST_DATABASES]
 
 
 @pytest.mark.parametrize('host,backend,source,kind', LOCAL_FAILURES)

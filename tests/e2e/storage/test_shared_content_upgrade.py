@@ -14,6 +14,7 @@ Observation 事件，外加少量由真实行克隆的“未发布 / 续期 / �
 旧 ``expires_at`` 不再决定其寿命；未发布映射仍受 pending 期限约束。
 """
 
+# SQLite 仅用于旧版本离线升级源或历史二进制录制，不是新实例的首次设置默认值。
 from __future__ import annotations
 
 import json

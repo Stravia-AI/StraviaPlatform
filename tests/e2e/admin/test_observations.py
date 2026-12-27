@@ -5,9 +5,8 @@ import io
 import json
 import os
 import socket
-import sqlite3
+import psycopg
 import struct
-from contextlib import closing
 import tempfile
 import threading
 import time
@@ -880,17 +879,16 @@ def test_observation_history_pages_decode_preserve_snapshot_and_do_not_write(adm
     initial = _wait_for("completed history fixture", finished)
     interaction_id = initial["interaction"]["id"]
     run_id = initial["runs"][0]["id"]
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
-    with closing(sqlite3.connect(database)) as connection:
-        connection.executemany(
-            "INSERT INTO observation_events(occurred_at,interaction_id,run_id,kind,attrs) VALUES(?,?,?,?,?)",
-            [(int(time.time() * 1000), interaction_id, run_id, "client_tool_handoff",
+    database = admin_env["dsn"]
+    with psycopg.connect(database) as connection:
+        connection.cursor().executemany(
+            "INSERT INTO observation_events(partition_day,occurred_at,interaction_id,run_id,kind,attrs) VALUES((now() AT TIME ZONE 'UTC')::date,now(),%s,%s,%s,%s)",
+            [(interaction_id, run_id, "client_tool_handoff",
               encode_storage_json({"kind": "client_tool_handoff", "tool_id": f"part-{index}", "name": "probe"}))
              for index in range(430)],
         )
-        connection.execute("UPDATE observation_sequence SET next_sequence=(SELECT MAX(sequence)+1 FROM observation_events) WHERE singleton_id=1")
         connection.commit()
-        stored = connection.execute("SELECT sequence,attrs FROM observation_events WHERE interaction_id=? ORDER BY sequence", (interaction_id,)).fetchall()
+        stored = connection.execute("SELECT sequence,attrs FROM observation_events WHERE interaction_id=%s ORDER BY sequence", (interaction_id,)).fetchall()
     status, body = http_request("GET", f"{admin_env['admin']}/api/v1/observations/interactions/{interaction_id}", headers=admin_env["auth"])
     assert status == 200, body
     bounded = body["data"]
@@ -899,11 +897,10 @@ def test_observation_history_pages_decode_preserve_snapshot_and_do_not_write(adm
     assert bounded["older_events_cursor"] == latest[0]
     through = bounded["snapshot_sequence"]
     # Arrivals after the first page must not leak into this traversal.
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute("INSERT INTO observation_events(occurred_at,interaction_id,run_id,kind,attrs) VALUES(?,?,?,?,?)",
-                           (int(time.time() * 1000), interaction_id, run_id, "client_tool_handoff",
+    with psycopg.connect(database) as connection:
+        connection.execute("INSERT INTO observation_events(partition_day,occurred_at,interaction_id,run_id,kind,attrs) VALUES((now() AT TIME ZONE 'UTC')::date,now(),%s,%s,%s,%s)",
+                           (interaction_id, run_id, "client_tool_handoff",
                             encode_storage_json({"kind": "client_tool_handoff", "tool_id": "late", "name": "probe"})))
-        connection.execute("UPDATE observation_sequence SET next_sequence=(SELECT MAX(sequence)+1 FROM observation_events) WHERE singleton_id=1")
         connection.commit()
     for direction in ("after_sequence", "before_sequence"):
         cursor = 0 if direction == "after_sequence" else None
@@ -922,8 +919,8 @@ def test_observation_history_pages_decode_preserve_snapshot_and_do_not_write(adm
         assert [event["sequence"] for event in seen] == expected
     full = _detail(admin_env, interaction_id)
     assert any(event["kind"] == "run_admitted" for run in full["runs"] for event in run["events"])
-    with closing(sqlite3.connect(database)) as connection:
-        unchanged = connection.execute("SELECT sequence,attrs FROM observation_events WHERE interaction_id=? AND sequence<=? ORDER BY sequence", (interaction_id, through)).fetchall()
+    with psycopg.connect(database) as connection:
+        unchanged = connection.execute("SELECT sequence,attrs FROM observation_events WHERE interaction_id=%s AND sequence<=%s ORDER BY sequence", (interaction_id, through)).fetchall()
     assert unchanged == stored
     _, _, downloaded = download_observation_bundle(admin_env, bounded)
     with zipfile.ZipFile(io.BytesIO(downloaded)) as bundle:

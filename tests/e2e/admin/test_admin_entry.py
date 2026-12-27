@@ -4,7 +4,7 @@ import json
 import os
 import re
 import socket
-import sqlite3
+import psycopg
 import subprocess
 import threading
 from contextlib import contextmanager
@@ -117,10 +117,10 @@ def _request(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_nonloopback_http_without_entry_configuration_supports_management(
-    stravia_binary: Path, tmp_path: Path,
+    pg_database, stravia_binary: Path, tmp_path: Path,
 ) -> None:
     with _server(stravia_binary, tmp_path) as (base, token):
-        first = initialize_server(base, token, {"backend": "sqlite"})
+        first = initialize_server(base, token, pg_database)
         assert first.request("GET", "/api/v1/status")[0] == 200
         assert first.request("PUT", "/api/v1/settings/log_retention_days", {"revision":0,"setting":{"key":"log_retention_days","value":9}})[0] == 200
         assert first.request("GET", "/api/v1/settings/log_retention_days")[1]["data"]["setting"]["value"] == 9
@@ -285,10 +285,10 @@ def test_removed_origin_environment_cannot_silently_remove_entry_restrictions(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_api(
-    stravia_binary: Path, tmp_path: Path,
+    pg_database, stravia_binary: Path, tmp_path: Path,
 ) -> None:
     with _server(stravia_binary, tmp_path) as (base, token):
-        operator = initialize_server(base, token, {"backend": "sqlite"})
+        operator = initialize_server(base, token, pg_database)
         status, key = operator.request("POST", "/api/v1/api-keys", {
             "name": "protocol-client", "project_id": create_scoped_project(base, operator.auth_headers(), []),
         })
@@ -338,28 +338,28 @@ def test_restarting_with_entry_list_gates_existing_admin_without_gating_model_ap
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_unavailable_transition_keeps_the_entire_management_entry_guard(
-    stravia_binary: Path, tmp_path: Path,
+    pg_database, stravia_binary: Path, tmp_path: Path,
 ) -> None:
     with _server(stravia_binary, tmp_path, "--admin-origin", "http://entry.test") as (base, token):
         operator = WebSession(base)
         headers = {"host": "entry.test", "origin": "http://entry.test"}
         assert operator.request("POST", "/api/v1/setup/claim", {"token": token}, headers=headers)[0] == 204
-        database_path = tmp_path / "db" / "gateway.db"
         setup = {
-            "database": {"backend": "sqlite"},
+            "database": pg_database,
             "username": "admin", "password": "", "client_base_url": "http://entry.test",
         }
         assert operator.request("POST", "/api/v1/setup/complete", setup, headers=headers)[0] == 400
         # 注入管理员创建后才显现的存储损坏；结果仅通过真实 HTTP 表面断言。
-        with sqlite3.connect(database_path) as database:
-            for operation in ("INSERT", "UPDATE OF username"):
-                name = "insert" if operation == "INSERT" else "update"
-                database.execute(f"""
-                    CREATE TRIGGER corrupt_artifact_settings_{name} AFTER {operation} ON admin_identity
-                    WHEN NEW.username IS NOT NULL
-                    BEGIN UPDATE settings SET value = 'invalid-json' WHERE name = 'artifact_settings'; END
-                """)
-        database.close()
+        with psycopg.connect(pg_database["url"]) as database:
+            database.execute("""
+                CREATE FUNCTION corrupt_artifact_settings() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    UPDATE settings SET value = 'invalid-json' WHERE name = 'artifact_settings';
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER corrupt_artifact_settings AFTER INSERT OR UPDATE OF username ON admin_identity
+                FOR EACH ROW WHEN (NEW.username IS NOT NULL) EXECUTE FUNCTION corrupt_artifact_settings()
+            """)
         setup["password"] = "correct horse battery staple"
         assert operator.request("POST", "/api/v1/setup/complete", setup, headers=headers)[0] == 503
         status, state = operator.request("GET", "/api/v1/auth/state", headers=headers)

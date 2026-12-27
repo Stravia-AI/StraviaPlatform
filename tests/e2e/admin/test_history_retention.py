@@ -7,10 +7,9 @@
 
 from __future__ import annotations
 
-import sqlite3
+import psycopg
 import tempfile
 import time
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +32,9 @@ def save_retention(env: dict[str, Any], days: str) -> tuple[int, Any]:
 
 
 def gateway_sql(env: dict[str, Any], sql: str, *parameters: Any) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(env["data_dir"] / "db" / "gateway.db", timeout=10)) as connection:
-        rows = connection.execute(sql, parameters).fetchall()
-        connection.commit()
-        return rows
+    with psycopg.connect(env["dsn"]) as connection:
+        cursor = connection.execute(sql, parameters or None)
+        return cursor.fetchall() if cursor.description else []
 
 
 def interaction_status(env: dict[str, Any], interaction_id: str) -> int:
@@ -58,12 +56,12 @@ def settle(env: dict[str, Any], interaction_id: str) -> None:
 
 
 @pytest.fixture
-def isolated(stravia_binary: Path):
+def isolated(pg_database, stravia_binary: Path):
     """独立服务端：清扫只作用于本测试的数据。"""
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
     with tempfile.TemporaryDirectory(prefix="stravia-retention-e2e-") as temporary:
-        env, process, logs = _start_initialized(stravia_binary, Path(temporary), f"http://127.0.0.1:{mock_port}")
+        env, process, logs = _start_initialized(pg_database, stravia_binary, Path(temporary), f"http://127.0.0.1:{mock_port}")
         try:
             yield env
         finally:
@@ -90,8 +88,11 @@ def test_retention_days_below_one_is_rejected(isolated: dict[str, Any]) -> None:
 
 
 def test_retention_sweep_failure_is_committed(isolated: dict[str, Any]) -> None:
-    gateway_sql(isolated, """CREATE TRIGGER block_sweep BEFORE UPDATE ON history_retention_watermarks
-        BEGIN SELECT RAISE(ABORT, 'sweep blocked'); END""")
+    gateway_sql(isolated, """
+        CREATE FUNCTION block_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'sweep blocked'; END $$;
+        CREATE TRIGGER block_sweep BEFORE UPDATE ON history_retention_watermarks
+        FOR EACH ROW EXECUTE FUNCTION block_sweep()""")
     status, body = save_retention(isolated, "1")
     assert status == 500 and body["commit_state"] == "committed", body
     assert body["code"] == "OPERATION_COMMITTED" and "sweep blocked" not in str(body)
@@ -129,9 +130,9 @@ def test_saving_retention_days_sweeps_aged_history_immediately(isolated: dict[st
 
     # 回拨到 N 天之外（默认 N=7），再保存同一个 N：清扫是保存的同步后果，不依赖定时器。
     old = int(time.time() * 1000) - 40 * DAY_MS
-    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = ? WHERE id = ?", old, aged_id)
-    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = ? WHERE interaction_id = ?", old, aged_id)
-    gateway_sql(env, "UPDATE rejected_request_observations SET occurred_at = ?", old)
+    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s", old, aged_id)
+    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s", old, aged_id)
+    gateway_sql(env, "UPDATE rejected_request_observations SET occurred_at = to_timestamp(%s / 1000.0)", old)
     assert interaction_status(env, aged_id) == 200
 
     status, body = save_retention(env, "7")
@@ -160,8 +161,8 @@ def test_longer_retention_keeps_what_the_shorter_one_would_remove(isolated: dict
     )
     settle(env, interaction_id)
     old = int(time.time() * 1000) - 20 * DAY_MS
-    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = ? WHERE id = ?", old, interaction_id)
-    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = ? WHERE interaction_id = ?", old, interaction_id)
+    gateway_sql(env, "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s", old, interaction_id)
+    gateway_sql(env, "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s", old, interaction_id)
 
     status, body = save_retention(env, "30")
     assert status == 200, body

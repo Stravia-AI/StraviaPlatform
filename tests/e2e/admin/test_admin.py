@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import subprocess
-import sqlite3
+import psycopg
 import tempfile
 import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -266,7 +266,7 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
 
     original = read("outbound_proxy")
     original_update = read("update_proxy_mode") or "system"
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
+    database = admin_env["dsn"]
     with _model_probe_endpoint() as (origin, upstream), _model_probe_endpoint() as (proxy, proxied):
         config = {"proxies": [{"id": "atomic-p1", "name": "Atomic Proxy", "url": proxy}]}
         provider: str | None = None
@@ -281,22 +281,21 @@ def test_outbound_proxy_atomic_save_and_independent_consumers(admin_env: dict[st
                 assert read("outbound_proxy") == confirmed
 
             # Force the real single-row persistence operation to fail, not just validation.
-            with closing(sqlite3.connect(database)) as connection, connection:
-                for operation in ("INSERT", "UPDATE"):
-                    connection.execute(f"""
-                        CREATE TRIGGER reject_outbound_proxy_{operation.lower()}
-                        BEFORE {operation} ON settings WHEN NEW.name = 'outbound_proxy'
-                        BEGIN SELECT RAISE(ABORT, 'local proxy write failure'); END
-                    """)
+            with psycopg.connect(database) as connection:
+                connection.execute("""
+                    CREATE FUNCTION reject_outbound_proxy() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'local proxy write failure'; END $$;
+                    CREATE TRIGGER reject_outbound_proxy BEFORE INSERT OR UPDATE ON settings
+                    FOR EACH ROW WHEN (NEW.name = 'outbound_proxy') EXECUTE FUNCTION reject_outbound_proxy()
+                """)
             try:
                 status, body = save("outbound_proxy", {"proxies": [{"id": "atomic-p1", "name": "Origin", "url": origin}]})
                 assert status == 500 and body.get("message") and "data" not in body, (status, body)
                 assert body["commit_state"] == "unknown"
                 assert read("outbound_proxy") == confirmed
             finally:
-                with closing(sqlite3.connect(database)) as connection, connection:
-                    for operation in ("insert", "update"):
-                        connection.execute(f"DROP TRIGGER reject_outbound_proxy_{operation}")
+                with psycopg.connect(database) as connection:
+                    connection.execute("DROP TRIGGER reject_outbound_proxy ON settings; DROP FUNCTION reject_outbound_proxy()")
 
             provider = _create_probe_provider(admin_env, "independent-proxy-provider", f"{origin}/models", base_url=origin, proxy_mode="atomic-p1")
             status, body = http_request(

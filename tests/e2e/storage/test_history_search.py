@@ -38,7 +38,7 @@ from tests.e2e.admin.test_observations import (
 )
 
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
-BACKENDS = pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+BACKENDS = pytest.mark.parametrize("backend", ["postgres"])
 
 ROOT = "stravia://history/"
 ANSWER = "The earlier conversation has been answered."
@@ -170,14 +170,12 @@ class HistoryServer:
                      "--port", self.base.rsplit(":", 1)[1], *storage_runtime["server_args"](backend)]
         self.process: Any = None
         self.logs: list[str] = []
-        self.dsn: str | None = None
-        if backend == "postgres":
-            pg_url = storage_runtime["pg_url"]
-            if not pg_url:
-                pytest.fail("PostgreSQL history search E2E requires isolated DB_URL", pytrace=False)
-            self.schema = storage_runtime["make_isolated_schema"]("stravia_history_search")
-            storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=self.schema)
-            self.dsn = storage_runtime["postgres_dsn_for_schema"](pg_url, self.schema)
+        pg_url = storage_runtime["pg_url"]
+        if not pg_url:
+            pytest.fail("PostgreSQL history search E2E requires isolated DB_URL", pytrace=False)
+        self.schema = storage_runtime["make_isolated_schema"]("stravia_history_search")
+        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=self.schema)
+        self.dsn = storage_runtime["postgres_dsn_for_schema"](pg_url, self.schema)
 
     def start(self) -> None:
         self.process, self.logs = start_stravia_server(stravia_binary=self.binary, args=self.args)
@@ -196,14 +194,13 @@ def history_server(
     server = HistoryServer(stravia_binary, storage_runtime, tmp_path, backend)
     try:
         server.start()
-        database = {"backend": "postgres", "url": server.dsn} if server.dsn else {"backend": "sqlite"}
+        database = {"backend": "postgres", "url": server.dsn}
         session = initialize_server(server.base, wait_for_setup_token(server.logs, server.process), database)
         yield server, {"admin": server.base, "proxy": server.base, "auth": session.auth_headers(),
                        "mock": upstream.base_url}
     finally:
         server.stop()
-        if server.dsn is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=server.schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=server.schema)
 
 
 def hit_paths(page: dict[str, Any]) -> list[str]:
@@ -694,6 +691,7 @@ def downgrade_to_pre_search_schema(server: HistoryServer) -> None:
             [(latest,)] = connection.execute("SELECT MAX(version) FROM _sqlx_migrations").fetchall()
     else:
         # 0012 定义的 Target 表正是 0054 之前的形态；复用其建表、复制和约束。
+        # 保留旧 SQLite 快照的离线降级逻辑，首次设置不再创建 SQLite 库。
         migration = (migrations_dir / "sqlite/0012_remove_provider_only_targets.sql").read_text()
         target_schema = migration[migration.index("CREATE TABLE model_backends_new"):migration.index("-- RPM")]
         sqlite_0036 = (migrations_dir / "sqlite/0036_request_recovery.sql").read_text()

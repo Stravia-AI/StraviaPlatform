@@ -30,12 +30,13 @@ from tests.common.helpers import (
     wait_for_setup_token,
     wait_until_ready,
 )
+from tests.common.postgres import isolated_postgres
 
 
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_development_task_accepts_vite_origin_without_bypassing_csrf(
-    repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pg_database, repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Network URLs are local interfaces, not requests for an environment HTTP proxy.
     monkeypatch.setenv("NO_PROXY", "*")
@@ -153,7 +154,7 @@ def test_development_task_accepts_vite_origin_without_bypassing_csrf(
             "POST", "/api/v1/setup/complete",
             {
                 "client_base_url": origin,
-                "database": {"backend": "sqlite"},
+                "database": pg_database,
                 "username": "owner", "password": "correct horse battery staple",
             },
             headers={"origin": origin}, timeout=development_setup_timeout,
@@ -201,8 +202,8 @@ def test_development_task_accepts_vite_origin_without_bypassing_csrf(
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_sqlite_uses_data_root_across_external_config_and_restart(
-    stravia_binary: Path, tmp_path: Path,
+def test_postgres_uses_external_config_across_restart(
+    pg_database, stravia_binary: Path, tmp_path: Path,
 ) -> None:
     data_dir = tmp_path / ".stravia-dev"
     config_path = tmp_path / "external-config" / "server.toml"
@@ -231,10 +232,9 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
             assert status == 422
         assert not (data_dir / "db").exists()
         assert not (tmp_path / "gateway.db").exists()
-        database = {"backend": "sqlite"}
+        database = pg_database
         status, body = operator.request("POST", "/api/v1/setup/test", {"database": database})
         assert status == 204, body
-        assert (data_dir / "db").is_dir()
         assert not (data_dir / "db" / "gateway.db").exists()
         assert not (tmp_path / "db" / "gateway.db").exists()
         status, body = operator.request(
@@ -247,7 +247,8 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
             timeout=SERVER_STARTUP_TIMEOUT,
         )
         assert status == 200, body
-        assert (data_dir / "db" / "gateway.db").is_file()
+        assert config_path.is_file()
+        assert not (data_dir / "db" / "gateway.db").exists()
         assert not (tmp_path / "db" / "gateway.db").exists()
     finally:
         stop_stravia_server(proc, logs)
@@ -277,7 +278,7 @@ def test_sqlite_uses_data_root_across_external_config_and_restart(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_fresh_server_is_claimed_once_then_completed_and_logged_in(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     """Exercise the smallest complete Server setup/auth journey at the HTTP seam."""
     with tempfile.TemporaryDirectory(prefix="stravia-auth-tracer-") as data_dir:
@@ -312,9 +313,7 @@ def test_fresh_server_is_claimed_once_then_completed_and_logged_in(
                 "/api/v1/setup/complete",
                 {
                     "client_base_url": base,
-                    "database": {
-                        "backend": "sqlite",
-                    },
+                    "database": pg_database,
                     "username": "owner",
                     "password": "correct horse battery staple",
                 },
@@ -337,9 +336,7 @@ def test_fresh_server_is_claimed_once_then_completed_and_logged_in(
                 "/api/v1/setup/complete",
                 {
                     "client_base_url": base,
-                    "database": {
-                        "backend": "sqlite",
-                    },
+                    "database": pg_database,
                     "username": "owner",
                     "password": "correct horse battery staple",
                 },
@@ -387,7 +384,7 @@ def test_fresh_server_is_claimed_once_then_completed_and_logged_in(
 
 @contextmanager
 def _initialized_server(stravia_binary: Path) -> Iterator[dict[str, object]]:
-    with tempfile.TemporaryDirectory(prefix="stravia-auth-e2e-") as data_dir:
+    with isolated_postgres() as pg_database, tempfile.TemporaryDirectory(prefix="stravia-auth-e2e-") as data_dir:
         port = find_free_port()
         base = f"http://127.0.0.1:{port}"
         proc, logs = start_stravia_server(
@@ -400,13 +397,14 @@ def _initialized_server(stravia_binary: Path) -> Iterator[dict[str, object]]:
             session = initialize_server(
                 base,
                 token,
-                {"backend": "sqlite"},
+                pg_database,
                 username="owner",
                 password="correct horse battery staple",
             )
             yield {
                 "base": base,
                 "data_dir": Path(data_dir),
+                "dsn": pg_database["url"],
                 "config": Path(data_dir) / "server.toml",
                 "proc": proc,
                 "logs": logs,
@@ -430,7 +428,7 @@ def _login(base: str, username: str = "owner", password: str = "correct horse ba
 def test_storage_outage_does_not_report_logout_success_or_discard_the_session(
     stravia_binary: Path,
 ) -> None:
-    import sqlite3
+    import psycopg
 
     with _initialized_server(stravia_binary) as server:
         session = server["session"]
@@ -441,7 +439,7 @@ def test_storage_outage_does_not_report_logout_success_or_discard_the_session(
         refresh_only.cookies.clear(
             access_cookie.domain, access_cookie.path, access_cookie.name
         )
-        database = sqlite3.connect(server["data_dir"] / "db" / "gateway.db")
+        database = psycopg.connect(server["dsn"])
         try:
             database.execute("ALTER TABLE admin_sessions RENAME TO unavailable_sessions")
             database.commit()
@@ -543,7 +541,7 @@ def test_removed_database_and_admin_token_environment_does_not_bypass_setup(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_setup_connection_failure_can_be_corrected_in_same_session(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="stravia-auth-correct-") as data_dir:
         port = find_free_port()
@@ -567,7 +565,7 @@ def test_setup_connection_failure_can_be_corrected_in_same_session(
                 timeout=40.0,
             )
             assert status >= 400
-            database = {"backend": "sqlite"}
+            database = pg_database
             status, body = operator.request(
                 "POST", "/api/v1/setup/test", {"database": database}
             )
@@ -592,7 +590,7 @@ def test_setup_connection_failure_can_be_corrected_in_same_session(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_concurrent_setup_completion_never_overwrites_the_admin(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="stravia-auth-complete-") as data_dir:
         port = find_free_port()
@@ -609,7 +607,7 @@ def test_concurrent_setup_completion_never_overwrites_the_admin(
                 "/api/v1/setup/claim",
                 {"token": wait_for_setup_token(logs, proc)},
             )[0] == 204
-            database = {"backend": "sqlite"}
+            database = pg_database
             cookie = operator.cookie_header()
 
             def complete(credentials: tuple[str, str]) -> int:
@@ -646,13 +644,13 @@ def test_concurrent_setup_completion_never_overwrites_the_admin(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_failed_setup_preserves_commit_order_and_restart_replaces_setup_credentials(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     with tempfile.TemporaryDirectory(prefix="stravia-auth-commit-order-") as directory:
         root = Path(directory)
         config_parent = root / "config"
         config = config_parent / "server.toml"
-        database = {"backend": "sqlite"}
+        database = pg_database
         port = find_free_port()
         base = f"http://127.0.0.1:{port}"
         args = [

@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests.common.postgres import load_pg_url
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -40,36 +42,6 @@ def make_isolated_schema(prefix: str = "stravia_storage_e2e", *, max_len: int = 
     suffix = f"{int(time.time())}_{secrets.token_hex(3)}"
     keep = max(1, max_len - len(suffix) - 1)
     return f"{prefix[:keep]}_{suffix}"
-
-
-def load_pg_url() -> str | None:
-    """Select the runner's worker database, or preserve standalone DB_URL behavior."""
-    mapping_json = os.environ.get("STRAVIA_STORAGE_TEST_POSTGRES_URLS")
-    if mapping_json is None:
-        return os.environ.get("DB_URL")
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "master")
-    try:
-        mapping = json.loads(mapping_json)
-    except (ValueError, TypeError):
-        raise RuntimeError("STRAVIA_STORAGE_TEST_POSTGRES_URLS must be a valid JSON object") from None
-    if not isinstance(mapping, dict):
-        raise RuntimeError("STRAVIA_STORAGE_TEST_POSTGRES_URLS must be a JSON object")
-    url = mapping.get(worker)
-    if not isinstance(url, str) or not url:
-        raise RuntimeError(f"STRAVIA_STORAGE_TEST_POSTGRES_URLS has no valid URL for worker {worker}")
-    try:
-        parsed = urlsplit(url)
-        valid = (
-            parsed.scheme in {"postgres", "postgresql"}
-            and bool(parsed.hostname)
-            and bool(parsed.path.strip("/"))
-            and (parsed.port is None or 0 < parsed.port <= 65535)
-        )
-    except ValueError:
-        valid = False
-    if not valid:
-        raise RuntimeError(f"STRAVIA_STORAGE_TEST_POSTGRES_URLS has an invalid PostgreSQL URL for worker {worker}")
-    return url
 
 
 def postgres_redis_url() -> str:

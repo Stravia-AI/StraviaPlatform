@@ -21,6 +21,7 @@ rows (pending/renewed dependencies) are accepted as the old code understands
 them.
 """
 
+# SQLite 仅用于旧版本离线升级源或历史二进制录制，不是新实例的首次设置默认值。
 from __future__ import annotations
 
 import argparse

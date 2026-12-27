@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+import psycopg
 import pytest
 
 from tests.common.helpers import (
@@ -52,19 +53,16 @@ def test_storage_backend_equivalence(storage_runtime: dict[str, object], backend
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_failed_request_projection_survives_restart_and_clear(
     stravia_binary: Path, storage_runtime: dict[str, object], tmp_path: Path, backend: str,
 ) -> None:
     pg_url = storage_runtime["pg_url"]
     if backend == "postgres" and not pg_url:
         pytest.skip("postgres backend requires DB_URL")
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_client_errors")
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+    schema = storage_runtime["make_isolated_schema"]("stravia_client_errors")
+    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     mock_port = find_free_port()
     mock, _ = minimal_mock_provider(mock_port)
     port = find_free_port()
@@ -119,23 +117,19 @@ def test_failed_request_projection_survives_restart_and_clear(
             stop_stravia_server(process, logs)
         mock.shutdown()
         mock.server_close()
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
 
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_usage_statistics_survive_clear_and_restart(
     stravia_binary: Path, storage_runtime: dict[str, object], tmp_path: Path, backend: str,
 ) -> None:
     pg_url = storage_runtime["pg_url"]
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_usage_history")
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+    schema = storage_runtime["make_isolated_schema"]("stravia_usage_history")
+    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     mock, _ = minimal_mock_provider(find_free_port())
     port = find_free_port()
     base = f"http://127.0.0.1:{port}"
@@ -190,8 +184,7 @@ def test_usage_statistics_survive_clear_and_restart(
             stop_stravia_server(process, logs)
         mock.shutdown()
         mock.server_close()
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
 
 
 @pytest.mark.e2e
@@ -481,7 +474,7 @@ def test_postgres_installs_schema_and_reconnects_without_replacing_owner(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_redaction_reuses_and_restores_mappings_after_real_restart(
     stravia_binary: Path, storage_runtime: dict[str, object], tmp_path: Path, backend: str,
 ) -> None:
@@ -492,17 +485,14 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
     if backend == "postgres" and not pg_url:
         pytest.skip("postgres backend requires DB_URL")
     run_schema_action: Callable[..., str] = storage_runtime["run_schema_action"]  # type: ignore[assignment]
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        make_schema: Callable[..., str] = storage_runtime["make_isolated_schema"]  # type: ignore[assignment]
-        dsn_for_schema: Callable[[str, str], str] = storage_runtime["postgres_dsn_for_schema"]  # type: ignore[assignment]
-        assert isinstance(pg_url, str)
-        schema = make_schema("stravia_redaction_restart")
-        run_schema_action(
-            "create", pg_url=pg_url, schema=schema,
-        )
-        database = {"backend": "postgres", "url": dsn_for_schema(pg_url, schema)}
+    make_schema: Callable[..., str] = storage_runtime["make_isolated_schema"]  # type: ignore[assignment]
+    dsn_for_schema: Callable[[str, str], str] = storage_runtime["postgres_dsn_for_schema"]  # type: ignore[assignment]
+    assert isinstance(pg_url, str)
+    schema = make_schema("stravia_redaction_restart")
+    run_schema_action(
+        "create", pg_url=pg_url, schema=schema,
+    )
+    database = {"backend": "postgres", "url": dsn_for_schema(pg_url, schema)}
     process = None
     logs: list[str] = []
     port = find_free_port()
@@ -587,15 +577,14 @@ def test_redaction_reuses_and_restores_mappings_after_real_restart(
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            run_schema_action(
-                "drop", pg_url=pg_url, schema=schema,
-            )
+        run_schema_action(
+            "drop", pg_url=pg_url, schema=schema,
+        )
 
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_observation_tool_replay_and_trace_survive_restart(
     stravia_binary: Path, storage_runtime: dict[str, object], tmp_path: Path, backend: str,
 ) -> None:
@@ -610,15 +599,12 @@ def test_observation_tool_replay_and_trace_survive_restart(
     if backend == "postgres" and not pg_url:
         pytest.skip("postgres backend requires DB_URL")
     run_schema_action = storage_runtime["run_schema_action"]
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_tool_replay")
-        run_schema_action("create", pg_url=pg_url, schema=schema)
-        database = {
-            "backend": "postgres",
-            "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema),
-        }
+    schema = storage_runtime["make_isolated_schema"]("stravia_tool_replay")
+    run_schema_action("create", pg_url=pg_url, schema=schema)
+    database = {
+        "backend": "postgres",
+        "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema),
+    }
     upstream_port = find_free_port()
     mock, mock_thread = minimal_mock_provider(upstream_port)
     port = find_free_port()
@@ -694,11 +680,8 @@ def test_observation_tool_replay_and_trace_survive_restart(
             trace = run.get("trace")
             assert trace is not None
             assert trace["status"] == "complete"
-        if backend == "sqlite":
-            with sqlite3.connect(tmp_path / "db" / "gateway.db") as conn:
-                assert conn.execute(
-                    "SELECT name FROM sqlite_master WHERE name='debug_trace_manifests'"
-                ).fetchone() is None
+        with psycopg.connect(database["url"]) as conn:
+            assert conn.execute("SELECT to_regclass('debug_trace_manifests')").fetchone() == (None,)
         _, _, archive = download_observation_bundle(env, detail)
         records = observation_bundle_events(archive)
         assert {record.get("direction") for record in records if record.get("layer") == "wire"} == {
@@ -713,5 +696,4 @@ def test_observation_tool_replay_and_trace_survive_restart(
         mock.shutdown()
         mock.server_close()
         mock_thread.join(timeout=5.0)
-        if schema is not None:
-            run_schema_action("drop", pg_url=pg_url, schema=schema)
+        run_schema_action("drop", pg_url=pg_url, schema=schema)

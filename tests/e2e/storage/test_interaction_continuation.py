@@ -283,7 +283,7 @@ def exercise_continuation(env: dict[str, Any], protocol: str, mode: str) -> dict
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 @pytest.mark.parametrize("protocol,mode", [
     (protocol, mode)
     for protocol in ["google-gemini", "openai-compatible"]
@@ -294,14 +294,11 @@ def test_actual_wire_history_preserves_ancestry_and_confirmed_usage(
     backend: str, protocol: str, mode: str,
 ) -> None:
     pg_url = storage_runtime["pg_url"]
-    if backend == "postgres" and not pg_url:
+    if not pg_url:
         pytest.skip("postgres backend requires DB_URL")
-    schema = None
-    database: dict[str, Any] = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_continuation")
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+    schema = storage_runtime["make_isolated_schema"]("stravia_continuation")
+    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     port = find_free_port()
     base = f"http://127.0.0.1:{port}"
     process = None
@@ -318,5 +315,4 @@ def test_actual_wire_history_preserves_ancestry_and_confirmed_usage(
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)

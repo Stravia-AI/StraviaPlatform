@@ -13,6 +13,7 @@ Maximum resident set size / user / system，本机没有 `/usr/bin/time`，故�
 一次存储清单（`protocol_storage_inventory`）。
 """
 
+# SQLite 仅用于旧版本离线升级源或历史二进制录制，不是新实例的首次设置默认值。
 from __future__ import annotations
 
 import argparse

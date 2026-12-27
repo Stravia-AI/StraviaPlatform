@@ -316,7 +316,7 @@ def _restart_server(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
     stravia_binary: Path,
     repo_root: Path,
@@ -327,7 +327,6 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
 ) -> None:
     pg_url = storage_runtime["pg_url"]
     schema: str | None = None
-    database: dict[str, Any] = {"backend": "sqlite"}
     cache_args = storage_runtime["server_args"](backend)
 
     fixtures = repo_root / "target" / "vendor-test-fixtures"
@@ -342,21 +341,20 @@ def test_real_vendor_plugin_lifecycle_is_equivalent_across_storage_backends(
     other_secret = "fixture-other-credential"
 
     try:
-        if backend == "postgres":
-            assert isinstance(pg_url, str) and pg_url, (
-                "postgres vendor-plugin storage coverage requires the explicitly injected DB_URL"
-            )
-            new_schema = storage_runtime["make_isolated_schema"]("stravia_vendor_plugins")  # type: ignore[operator]
-            storage_runtime["run_schema_action"](  # type: ignore[operator]
-                "create",
-                pg_url=pg_url,
-                schema=new_schema,
-            )
-            schema = new_schema
-            database = {
-                "backend": "postgres",
-                "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema),  # type: ignore[operator]
-            }
+        assert isinstance(pg_url, str) and pg_url, (
+            "postgres vendor-plugin storage coverage requires the explicitly injected DB_URL"
+        )
+        new_schema = storage_runtime["make_isolated_schema"]("stravia_vendor_plugins")  # type: ignore[operator]
+        storage_runtime["run_schema_action"](  # type: ignore[operator]
+            "create",
+            pg_url=pg_url,
+            schema=new_schema,
+        )
+        schema = new_schema
+        database = {
+            "backend": "postgres",
+            "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema),  # type: ignore[operator]
+        }
 
         process, logs, session = _start_initialized_server(
             stravia_binary, data_dir, port, database, cache_args

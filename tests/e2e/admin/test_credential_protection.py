@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 import random
-import sqlite3
+import psycopg
 import string
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlencode
@@ -75,7 +75,7 @@ def pairs(hits: list[dict[str, Any]]) -> set[tuple[str, str, bool | None]]:
 def wait_for_coverage(env: dict[str, Any], row: dict[str, Any]) -> None:
     # 创建行可能先于复用事件和缺口投影可见；等收尾事实而不是轮询命中结果。
     _wait_for("discovery publication", lambda: mapping_sql(
-        env, "SELECT 1 FROM observation_events WHERE run_id=? AND kind='credential_publication_finished'", row["run_id"],
+        env, "SELECT 1 FROM observation_events WHERE run_id=%s AND kind='credential_publication_finished'", row["run_id"],
     ))
 
 
@@ -173,8 +173,13 @@ def test_catalog_tester_positions_and_read_only_boundary(admin_env: dict[str, An
             assert mapping_sql(env, "SELECT COUNT(*) FROM interaction_observations") == before_interactions
             assert discoveries(env) == before_discoveries
             assert not any(SECRET in line for line in env["logs"])
-            with closing(sqlite3.connect(env["data_dir"] / "db" / "gateway.db")) as database:
-                assert text not in "\n".join(database.iterdump())
+            with psycopg.connect(env["dsn"]) as database:
+                tables = database.execute("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+                for (table,) in tables:
+                    query = psycopg.sql.SQL("SELECT EXISTS (SELECT 1 FROM {} t WHERE strpos(t::text, %s) > 0)").format(
+                        psycopg.sql.Identifier(table)
+                    )
+                    assert not database.execute(query, (text,)).fetchone()[0], table
 
             for method, resource, payload in [("GET", "rules", None), ("GET", "discoveries", None), ("POST", "test", {"text": SECRET})]:
                 for headers in [{}, {"authorization": f"Bearer {key}"}]:
@@ -304,8 +309,8 @@ def test_created_mappings_list_hits_detail_and_reuses(admin_env: dict[str, Any],
 
             # 同一映射的两页真实复用记录：CLI 输出游标必须能原样用于下一次 OAuth 请求。
             mapping_sql(env, """INSERT INTO credential_mapping_reuses
-                SELECT marker,interaction_id,run_id,source_type,?,latest_input,last_reused_at+1
-                FROM credential_mapping_reuses WHERE interaction_id=? AND tool_id=?""",
+                SELECT partition_day,marker,interaction_id,run_id,source_type,%s,latest_input,last_reused_at + interval '1 millisecond'
+                FROM credential_mapping_reuses WHERE interaction_id=%s AND tool_id=%s""",
                 "工具/一", first_row["interaction_id"], call_id)
             authorize(cli, env)
             def page(*args: str) -> dict[str, Any]:
@@ -441,8 +446,8 @@ def test_known_credentials_are_attributed_by_the_rules_stored_with_their_mapping
         try:
             status, body = _proxy(env, key, model, [{"role": "user", "content": f'api_key = "{bare}"'}])
             assert status == 200, body
-            stored = mapping_sql(env, "SELECT rule_ids FROM reversible_redaction_mappings WHERE secret = ?", bare)[0][0]
-            rules = json.loads(stored)
+            stored = mapping_sql(env, "SELECT rule_ids FROM reversible_redaction_mappings WHERE secret = %s", bare)[0][0]
+            rules = stored
             assert rules, "the mapping keeps the rules that detected it"
             # 裸值本身没有检测器认得出的上下文，只能靠已知映射定位。
             assert detect_text(env, bare) == []
@@ -490,7 +495,8 @@ def test_unattributed_mappings_do_not_replace_or_fabricate_rule_attribution(admi
         mapping_sql(env, """
             INSERT INTO reversible_redaction_mappings
                 (reference, principal, secret, published_at, created_at, last_detected_at, rule_ids)
-            SELECT ?, 'api-key:' || id, ?, ?, ?, ?, '[]' FROM api_keys WHERE name = ?
+            SELECT %s, 'api-key:' || id, %s, to_timestamp(%s / 1000.0), to_timestamp(%s / 1000.0),
+                   to_timestamp(%s / 1000.0), '[]' FROM api_keys WHERE name = %s
         """, reference, bare, now, now, now, f"{model}-key")
         set_enabled(env, True)
         try:
@@ -519,9 +525,10 @@ def test_hit_write_failure_keeps_the_request_and_marks_only_its_interaction(admi
         route, key = _create_route(env, model)
         set_enabled(env, True)
         mapping_sql(env, """
+            CREATE OR REPLACE FUNCTION reject_credential_observation() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'injected observation failure'; END $$;
             CREATE TRIGGER reject_credential_observation BEFORE INSERT ON observation_events
-            WHEN NEW.kind = 'credential_mappings_created'
-            BEGIN SELECT RAISE(FAIL, 'injected observation failure'); END
+            FOR EACH ROW WHEN (NEW.kind = 'credential_mappings_created') EXECUTE FUNCTION reject_credential_observation()
         """)
         try:
             status, response = _proxy(env, key, model, [{"role": "user", "content": SECRET}])
@@ -545,7 +552,7 @@ def test_hit_write_failure_keeps_the_request_and_marks_only_its_interaction(admi
             assert "observation_gap" not in page
             assert all(item["interaction_id"] != interaction["id"] for item in page["items"])
         finally:
-            mapping_sql(env, "DROP TRIGGER reject_credential_observation")
+            mapping_sql(env, "DROP TRIGGER reject_credential_observation ON observation_events")
             set_enabled(env, False)
 
 
@@ -777,7 +784,7 @@ def test_disabled_builtin_rules_stop_new_hits_and_replacement_but_keep_restorati
                 "PUT", f"{env['admin']}/api/v1/settings/{setting}", payload={"value": '["github-pat"]'}, headers=env["auth"],
             )
             assert status == 422 and body["code"] == "HTTP_422" and body["commit_state"] == "none", body
-            assert mapping_sql(env, "SELECT COUNT(*) FROM settings WHERE name = ?", setting) == [(0,)]
+            assert mapping_sql(env, "SELECT COUNT(*) FROM settings WHERE name = %s", setting) == [(0,)]
 
             status, body = put_disabled(env, ["github-pat", "github-pat"])
             assert status == 200 and body["data"] == {"rule_ids": ["github-pat"]}, body
@@ -844,32 +851,23 @@ def test_weak_custom_secret_is_replaced_only_at_word_boundaries(admin_env: dict[
 
 
 @contextmanager
-def _sqlite_write_lock(database_path: Path) -> Iterator[sqlite3.Connection]:
-    """Hold an external SQLite write transaction without blocking readers."""
-    connection = sqlite3.connect(database_path, isolation_level=None, timeout=30.0)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        yield connection
-    finally:
-        try:
-            connection.rollback()
-        finally:
-            connection.close()
+def _block_rejection_writes(dsn: str) -> Iterator[None]:
+    with psycopg.connect(dsn) as connection:
+        connection.execute("LOCK TABLE rejected_request_observations IN SHARE MODE")
+        yield
 
 
 @pytest.mark.parametrize("debug_enabled", [False, True], ids=["debug-off", "debug-on"])
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_discoveries_read_committed_events_without_waiting_for_blocked_writer(
-    stravia_binary: Path, tmp_path: Path, debug_enabled: bool
+    pg_database, stravia_binary: Path, tmp_path: Path, debug_enabled: bool
 ) -> None:
     model = "credential-discovery-blocked-writer"
-    # The observation writer's SQLite busy timeout is 5s per rejected request.
-    # Three unrelated rejections make a flush-based read take at least 15s,
-    # while a committed read must return well inside this watchdog.
+    # SHARE 锁阻塞拒绝记录写入，已提交的查询不应等待写队列排空。
     watchdog = 8.0
     with echo_provider() as (url, received):
-        env, process, logs = _start_initialized(stravia_binary, tmp_path, url)
+        env, process, logs = _start_initialized(pg_database, stravia_binary, tmp_path, url)
         executor: ThreadPoolExecutor | None = None
         try:
             _route, key = _create_route(env, model)
@@ -899,7 +897,7 @@ def test_discoveries_read_committed_events_without_waiting_for_blocked_writer(
             executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="credential-discovery-read",
             )
-            with _sqlite_write_lock(tmp_path / "db" / "gateway.db"):
+            with _block_rejection_writes(env["dsn"]):
                 for _ in range(3):
                     status, _body = http_request(
                         "POST",
@@ -927,7 +925,7 @@ def test_discoveries_read_committed_events_without_waiting_for_blocked_writer(
                         raise
                     pytest.fail(
                         "credential discovery read waited for the observation writer while the "
-                        f"SQLite write lock was held (waited {time.monotonic() - started:.1f}s, "
+                        f"PostgreSQL write lock was held (waited {time.monotonic() - started:.1f}s, "
                         f"watchdog {watchdog:.0f}s, debug={debug_enabled})"
                     )
                 assert status == 200, f"credential discovery read returned HTTP {status}"

@@ -15,19 +15,19 @@ import http.client
 import json
 import mimetypes
 import re
-import sqlite3
+import psycopg
 import subprocess
 import tempfile
 import threading
 import time
 from collections import Counter
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.parse import urlsplit, unquote
 from urllib.request import Request, urlopen
 
+from tests.common.postgres import isolated_postgres
 from tests.common.helpers import initialize_server, start_stravia_server, wait_for_setup_token
 from tests.common.observation_contents import input_text
 from tests.e2e.admin.test_observations import _create_route
@@ -276,7 +276,7 @@ def main() -> None:
     try:
         for scenario in args.scenarios:
             provider.emissions = []
-            with tempfile.TemporaryDirectory(prefix="stravia-observation-measure-") as temporary:
+            with isolated_postgres() as pg_database, tempfile.TemporaryDirectory(prefix="stravia-observation-measure-") as temporary:
                 process, logs = start_stravia_server(stravia_binary=args.binary.resolve(), args=["--host", "127.0.0.1", "--port", "0", "--data-dir", temporary])
                 web = None
                 browser_process = None
@@ -285,7 +285,7 @@ def main() -> None:
                     address = next(re.search(r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line).group(1)
                                    for line in logs if re.search(r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line))
                     base = "http://" + address
-                    session = initialize_server(base, token, {"backend": "sqlite"})
+                    session = initialize_server(base, token, pg_database)
                     env = {"admin": base, "proxy": base, "auth": session.auth_headers(),
                            "mock": f"http://127.0.0.1:{provider.server_port}"}
                     route, key = _create_route(env, "measurement")
@@ -390,8 +390,7 @@ def main() -> None:
                     timeline = meter.request("/api/v1/performance/timeline")
                     with urlopen(Request(base + "/api/v1/performance/snapshot", headers=env["auth"])) as response:
                         metrics = response.read().decode()
-                    database = Path(temporary) / "db" / "gateway.db"
-                    with closing(sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)) as connection:
+                    with psycopg.connect(pg_database["url"]) as connection:
                         stored_events = dict(connection.execute(
                             "SELECT kind, COUNT(*) FROM observation_events GROUP BY kind").fetchall())
                         stored_runs = connection.execute("SELECT COUNT(*) FROM inference_run_observations").fetchone()[0]
