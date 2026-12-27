@@ -523,16 +523,7 @@ async fn run_listener_loop(
                         close_broadcast_channel(&events_slot);
                         return;
                     };
-                    match cmd {
-                        ListenerCommand::Listen { channel, reply } => {
-                            channels.insert(channel);
-                            let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
-                        }
-                        ListenerCommand::Unlisten { channel, reply } => {
-                            channels.remove(&channel);
-                            let _ = reply.send(Ok(()));
-                        }
-                    }
+                    apply_offline_command(&mut channels, cmd);
                 }
             }
         }
@@ -558,16 +549,7 @@ async fn run_listener_loop(
                         close_broadcast_channel(&events_slot);
                         return;
                     };
-                    match cmd {
-                        ListenerCommand::Listen { channel, reply } => {
-                            channels.insert(channel);
-                            let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
-                        }
-                        ListenerCommand::Unlisten { channel, reply } => {
-                            channels.remove(&channel);
-                            let _ = reply.send(Ok(()));
-                        }
-                    }
+                    apply_offline_command(&mut channels, cmd);
                 }
                 res = &mut connect_fut => break res,
             }
@@ -654,6 +636,19 @@ async fn run_listener_loop(
     }
 }
 
+fn apply_offline_command(channels: &mut BTreeSet<String>, cmd: ListenerCommand) {
+    match cmd {
+        ListenerCommand::Listen { channel, reply } => {
+            channels.insert(channel);
+            let _ = reply.send(Ok(ListenStatus::QueuedForReconnect));
+        }
+        ListenerCommand::Unlisten { channel, reply } => {
+            channels.remove(&channel);
+            let _ = reply.send(Ok(()));
+        }
+    }
+}
+
 fn validate_channel_name(channel: &str) -> Result<(), DbError> {
     if channel.is_empty() || channel.len() > 63 {
         return Err(DbError::Other(format!(
@@ -686,14 +681,66 @@ mod tests {
         assert!(validate_channel_name(&"a".repeat(64)).is_err());
     }
 
+    #[test]
+    fn offline_commands_update_subscriptions_even_if_the_caller_left() {
+        let mut channels = BTreeSet::new();
+        for closed in [false, true] {
+            let (reply, mut rx) = oneshot::channel();
+            if closed {
+                rx.close();
+            }
+            apply_offline_command(
+                &mut channels,
+                ListenerCommand::Listen {
+                    channel: "updates".into(),
+                    reply,
+                },
+            );
+            assert!(channels.contains("updates"));
+            if !closed {
+                assert_eq!(
+                    rx.try_recv().unwrap().unwrap(),
+                    ListenStatus::QueuedForReconnect
+                );
+            }
+
+            let (reply, mut rx) = oneshot::channel();
+            if closed {
+                rx.close();
+            }
+            apply_offline_command(
+                &mut channels,
+                ListenerCommand::Unlisten {
+                    channel: "updates".into(),
+                    reply,
+                },
+            );
+            assert!(channels.is_empty());
+            if !closed {
+                rx.try_recv().unwrap().unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn run_listener_io_unblocks_immediately_on_shutdown_even_when_io_hangs() {
         let (tx, mut rx) = watch::channel(false);
+        let (started, polled) = oneshot::channel();
         let handle = tokio::spawn(async move {
-            run_listener_io(&mut rx, std::future::pending::<Result<(), sqlx::Error>>()).await
+            let mut started = Some(started);
+            let io = std::future::poll_fn(move |_| {
+                if let Some(started) = started.take() {
+                    started.send(()).expect("poll observer");
+                }
+                std::task::Poll::<Result<(), sqlx::Error>>::Pending
+            });
+            run_listener_io(&mut rx, io).await
         });
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), polled)
+            .await
+            .expect("listener I/O must start")
+            .expect("first poll");
+        tx.send(true).expect("listener must still be running");
         let outcome = tokio::time::timeout(Duration::from_millis(300), handle)
             .await
             .expect("shutdown must interrupt hanging listener I/O immediately")

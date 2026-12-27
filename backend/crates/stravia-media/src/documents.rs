@@ -244,15 +244,13 @@ pub async fn cached_document_derivative(
     principal: &Principal,
     source_id: &ArtifactId,
 ) -> Result<Option<DocumentDerivative>, MediaStoreError> {
-    let Some(media) = store.find_derivative(principal, source_id).await? else {
+    let Some((manifest_artifact, Some(manifest))) =
+        store.find_verified_derivative(principal, source_id).await?
+    else {
         return Ok(None);
     };
-    if media.derivative.mime_type != DOCUMENT_MANIFEST_MIME {
-        return Ok(None);
-    }
-    let manifest = read_manifest(store, principal, &media.derivative).await?;
     Ok(Some(DocumentDerivative {
-        manifest_artifact: media.derivative,
+        manifest_artifact,
         manifest,
     }))
 }
