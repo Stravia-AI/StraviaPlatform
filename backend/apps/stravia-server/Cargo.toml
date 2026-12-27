@@ -30,6 +30,8 @@ flate2 = { workspace = true }
 matchit = { workspace = true }
 mimalloc = { workspace = true }
 stravia-core = { workspace = true }
+stravia-db = { workspace = true }
+stravia-v1-to-v2 = { path = "../../crates/stravia-v1-to-v2" }
 stravia-core-test-support = { workspace = true, optional = true }
 stravia-admin = { workspace = true }
 stravia-worker = { workspace = true }
@@ -95,6 +97,7 @@ name = "export-openapi"
 test = true
 
 [dev-dependencies]
+stravia-db = { workspace = true, features = ["test-harness"] }
 jsonschema = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }

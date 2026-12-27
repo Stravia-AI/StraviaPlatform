@@ -26,6 +26,9 @@ use uuid::Uuid;
 use crate::http_auth::{auth_error, cookie, validate_web_request};
 use crate::{AdminMode, HttpAppConfig, build_http_app};
 
+#[path = "legacy_upgrade.rs"]
+mod legacy_upgrade;
+
 const SETUP_COOKIE: &str = "stravia_setup";
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +38,8 @@ pub enum DatabaseConfig {
     Sqlite {},
     Postgres {
         url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_url: Option<String>,
         #[serde(default = "default_max_connections")]
         max_connections: u32,
         #[serde(default = "default_min_connections")]
@@ -145,14 +150,50 @@ async fn prepare_gateway(
     config: GatewayConfig,
     hook: Option<&dyn crate::PostPrepareHook>,
 ) -> anyhow::Result<stravia_core::PreparedGateway> {
+    // 恢复管理员、首次设置及移除旧库后的重启也不能把 v1 SQLx 迁移写入 v2。
+    if config.storage.backend == StorageBackendKind::Postgres
+        && let Some(url) = config.storage.postgres.url.as_deref()
+    {
+        legacy_upgrade::guard_v1_gateway(url).await?;
+    }
     match hook {
         Some(hook) => hook.prepare_gateway(config).await,
         None => Gateway::prepare(config).await,
     }
 }
 
-pub async fn prepare_server_app(
+pub async fn prepare_server_app(startup: ServerStartupConfig) -> anyhow::Result<PreparedServerApp> {
+    let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+    prepare_with_shutdown(startup, receiver).await
+}
+
+// PR-4.2b-6 接入内嵌镜像；PR-4.3 移除 v1 时将此开关翻转为 false。
+const ALLOW_V1_SQLITE: bool = true;
+
+fn external_target(
+    database: &DatabaseConfig,
+    legacy: bool,
+    allow_v1_sqlite: bool,
+) -> anyhow::Result<Option<stravia_db::PgPoolConfig>> {
+    match database {
+        DatabaseConfig::Sqlite {} if legacy && !allow_v1_sqlite => bail!(
+            "Existing SQLite data detected. Configure an external PostgreSQL 18 url in server.toml and restart, or use a distribution with embedded PostgreSQL 18."
+        ),
+        DatabaseConfig::Sqlite {} => Ok(None),
+        DatabaseConfig::Postgres {
+            url, direct_url, ..
+        } if legacy => {
+            let mut target = stravia_db::PgPoolConfig::server(url);
+            target.direct_url.clone_from(direct_url);
+            Ok(Some(target))
+        }
+        DatabaseConfig::Postgres { .. } => Ok(None),
+    }
+}
+
+pub(crate) async fn prepare_with_shutdown(
     mut startup: ServerStartupConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<PreparedServerApp> {
     startup.gateway.validate_instance_window_mode()?;
     let file = read_server_config(&startup.config_path)?;
@@ -160,6 +201,16 @@ pub async fn prepare_server_app(
         startup.gateway.cache = cache.gateway_cache()?;
     }
     if let Some(database) = file.and_then(|config| config.database) {
+        let root = resolve_data_dir(&startup.gateway.data_dir)?;
+        let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(&root, false)?;
+        let migrated = legacy_upgrade::completed(&root)?;
+        if let Some(target) =
+            external_target(&database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)?
+        {
+            let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
+            // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
+            bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
+        }
         let gateway_config = gateway_config(&startup.gateway, &database)?;
         let prepared = prepare_gateway(
             gateway_config,
@@ -307,6 +358,7 @@ pub fn gateway_config(
             max_connections,
             min_connections,
             idle_timeout_seconds,
+            ..
         } => {
             config.storage = GatewayStorageConfig {
                 backend: StorageBackendKind::Postgres,
@@ -691,6 +743,7 @@ async fn preflight_database(data_dir: &Path, database: &DatabaseConfig) -> anyho
             max_connections,
             min_connections,
             idle_timeout_seconds,
+            ..
         } => {
             let pool = PgPoolOptions::new()
                 .max_connections(*max_connections)
@@ -745,14 +798,17 @@ fn validate_database_config(database: &DatabaseConfig) -> anyhow::Result<()> {
         DatabaseConfig::Sqlite {} => {}
         DatabaseConfig::Postgres {
             url,
+            direct_url,
             max_connections,
             min_connections,
             ..
         } => {
-            let valid_url = url::Url::parse(url.trim()).ok().is_some_and(|url| {
-                matches!(url.scheme(), "postgres" | "postgresql") && url.host_str().is_some()
-            });
-            if !valid_url {
+            let valid_url = |url: &str| {
+                url::Url::parse(url.trim()).ok().is_some_and(|url| {
+                    matches!(url.scheme(), "postgres" | "postgresql") && url.host_str().is_some()
+                })
+            };
+            if !valid_url(url) || direct_url.as_deref().is_some_and(|url| !valid_url(url)) {
                 bail!("PostgreSQL URL is invalid");
             }
             if *max_connections == 0 || min_connections > max_connections {

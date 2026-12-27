@@ -16,7 +16,7 @@ use stravia_core::startup_progress::{StartupProgress, observe_startup};
 use tokio::sync::{RwLock, watch};
 use tower::ServiceExt;
 
-use crate::{PreparedServerApp, ServerStartupConfig, prepare_server_app};
+use crate::{PreparedServerApp, ServerStartupConfig, setup::prepare_with_shutdown};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,6 +92,11 @@ impl StartupHttpApp {
         }
     }
 
+    /// 宿主在 prepare 持有独占借用时仍能通知锁等待、迁移安全点与 SSE。
+    pub(crate) fn shutdown_handle(&self) -> watch::Sender<bool> {
+        self.runtime.shutdown.clone()
+    }
+
     pub fn router(&self) -> Router {
         self.progress_routes.clone().merge(
             Router::new()
@@ -115,7 +120,7 @@ impl StartupHttpApp {
                     progress: Some(progress),
                 });
             },
-            prepare_server_app(config),
+            prepare_with_shutdown(config, self.runtime.shutdown.subscribe()),
         )
         .await;
         match result {

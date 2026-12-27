@@ -386,7 +386,24 @@ async fn run_command_or_server<H: ServerHostHooks>(
     tracing::info!(%address, "{product} startup listener opened");
     let result = async {
         hooks.on_listener_bound(&args.host, address).await?;
-        let setup_token = startup.prepare().await?;
+        let signal = shutdown_signal();
+        tokio::pin!(signal);
+        let cancel = startup.shutdown_handle();
+        let setup_token = {
+            let prepare = startup.prepare();
+            tokio::pin!(prepare);
+            tokio::select! {
+                biased;
+                _ = &mut signal => {
+                    server.handle().shutdown();
+                    cancel.send_replace(true);
+                    // 不丢弃编排 future：等事务边界、暂存清理、诊断和直连会话关闭。
+                    prepare.await?;
+                    return Ok(());
+                }
+                result = &mut prepare => result?,
+            }
+        };
         hooks.on_prepared(setup_token.is_some()).await?;
         if let Some(token) = setup_token.as_deref() {
             println!("{product} setup token: {token}");
@@ -394,7 +411,7 @@ async fn run_command_or_server<H: ServerHostHooks>(
         }
 
         tracing::info!(%address, "{product} Server listening");
-        shutdown_signal().await;
+        signal.await;
         Ok::<(), anyhow::Error>(())
     }
     .await;
