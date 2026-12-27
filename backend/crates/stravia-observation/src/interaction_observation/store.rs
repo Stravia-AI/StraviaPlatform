@@ -2471,51 +2471,12 @@ impl ObservationStore {
         })?;
         let seq = match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
-                let attempts = sqlx::query("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=? AND status='running' ORDER BY id")
+                let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=? AND status='running' ORDER BY id")
                 .bind(run_id)
                 .fetch_all(&mut *tx).await?;
-                let sink = super::attempt_usage::sink();
-                let mut deliveries = Vec::new();
                 for attempt in attempts {
-                    let recorded: bool = attempt.try_get("usage_recorded")?;
-                    let usage = if recorded {
-                        Some(ConfirmedUsage {
-                            input_tokens: attempt.try_get("input_tokens")?,
-                            output_tokens: attempt.try_get("output_tokens")?,
-                            cache_read_tokens: attempt.try_get("cache_read_tokens")?,
-                            cache_write_tokens: attempt.try_get("cache_write_tokens")?,
-                            reasoning_tokens: attempt.try_get("reasoning_tokens")?,
-                            image_count: attempt.try_get("image_count")?,
-                            input_characters: attempt.try_get("input_characters")?,
-                            audio_duration_ms: attempt.try_get("audio_duration_ms")?,
-                            coverage: None,
-                        })
-                    } else {
-                        None
-                    };
-                    let finished_at = at.max(attempt.try_get::<i64, _>("started_at")?);
-                    let terminal = RunEvent::TargetAttemptFinished {
-                        model_turn_id: attempt.try_get("model_turn_id")?,
-                        attempt_id: attempt.try_get("id")?,
-                        status: "interrupted".into(),
-                        status_code: None,
-                        error_code: Some("observation_gap".into()),
-                        error: None,
-                        duration_ms: finished_at.saturating_sub(attempt.try_get("started_at")?),
-                        first_token_ms: attempt.try_get("first_token_ms")?,
-                        usage,
-                        amounts: None,
-                    };
-                    let mut terminal_payload = serde_json::to_value(terminal)?;
-                    terminal_payload["finished_at"] = Value::from(finished_at);
+                    let terminal_payload = attempt.terminal_payload(at)?;
                     let terminal_sequence: i64 = next_sqlite(&mut tx).await?;
-                    if recorded && sink.is_some() {
-                        deliveries.push((
-                            attempt.try_get::<String, _>("id")?,
-                            terminal_sequence,
-                            finished_at,
-                        ));
-                    }
                     insert_event_sqlite(
                         &mut tx,
                         EventInsert {
@@ -2533,17 +2494,6 @@ impl ObservationStore {
 
                 let seq = next_sqlite(&mut tx).await?;
                 sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=MAX(started_at,?),last_event_sequence=? WHERE run_id=? AND status='running'").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                if let Some(sink) = sink {
-                    for (id, revision, finished_at) in deliveries {
-                        Box::pin(super::AttemptUsageTx::Sqlite(&mut tx).deliver(
-                            sink.as_ref(),
-                            &id,
-                            revision,
-                            finished_at,
-                        ))
-                        .await?;
-                    }
-                }
                 sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=MAX(started_at,?),last_event_sequence=? WHERE run_id=? AND status='running'").bind(at).bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=? WHERE id=?").bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET observation_gap=1 WHERE id=?")
@@ -2568,42 +2518,10 @@ impl ObservationStore {
                 Ok(seq)
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let attempts = sqlx::query("SELECT id,model_turn_id,(extract(epoch from started_at)*1000)::bigint AS started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
-                let sink = super::attempt_usage::sink();
-                let mut deliveries = Vec::new();
+                let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,(extract(epoch from started_at)*1000)::bigint AS started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
                 for attempt in attempts {
-                    let recorded: bool = attempt.try_get("usage_recorded")?;
-                    let usage = if recorded {
-                        Some(ConfirmedUsage {
-                            input_tokens: attempt.try_get("input_tokens")?,
-                            output_tokens: attempt.try_get("output_tokens")?,
-                            cache_read_tokens: attempt.try_get("cache_read_tokens")?,
-                            cache_write_tokens: attempt.try_get("cache_write_tokens")?,
-                            reasoning_tokens: attempt.try_get("reasoning_tokens")?,
-                            image_count: attempt.try_get("image_count")?,
-                            input_characters: attempt.try_get("input_characters")?,
-                            audio_duration_ms: attempt.try_get("audio_duration_ms")?,
-                            coverage: None,
-                        })
-                    } else {
-                        None
-                    };
-                    let finished_at = at.max(attempt.try_get::<i64, _>("started_at")?);
-                    let terminal = RunEvent::TargetAttemptFinished {
-                        model_turn_id: attempt.try_get("model_turn_id")?,
-                        attempt_id: attempt.try_get("id")?,
-                        status: "interrupted".into(),
-                        status_code: None,
-                        error_code: Some("observation_gap".into()),
-                        error: None,
-                        duration_ms: finished_at.saturating_sub(attempt.try_get("started_at")?),
-                        first_token_ms: attempt.try_get("first_token_ms")?,
-                        usage,
-                        amounts: None,
-                    };
-                    let mut terminal_payload = serde_json::to_value(terminal)?;
-                    terminal_payload["finished_at"] = Value::from(finished_at);
-                    let terminal_sequence = append_postgres(
+                    let terminal_payload = attempt.terminal_payload(at)?;
+                    append_postgres(
                         &mut tx,
                         interaction_id,
                         run_id,
@@ -2612,13 +2530,6 @@ impl ObservationStore {
                         &terminal_payload,
                     )
                     .await?;
-                    if recorded && sink.is_some() {
-                        deliveries.push((
-                            attempt.try_get::<String, _>("id")?,
-                            terminal_sequence,
-                            finished_at,
-                        ));
-                    }
                 }
 
                 let seq = append_postgres(
@@ -2631,17 +2542,6 @@ impl ObservationStore {
                 )
                 .await?;
                 sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                if let Some(sink) = sink {
-                    for (id, revision, finished_at) in deliveries {
-                        Box::pin(super::AttemptUsageTx::Postgres(&mut tx).deliver(
-                            sink.as_ref(),
-                            &id,
-                            revision,
-                            finished_at,
-                        ))
-                        .await?;
-                    }
-                }
                 sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=$1 WHERE id=$2").bind(seq).bind(run_id).execute(&mut *tx).await?;
                 sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1")
@@ -3239,6 +3139,53 @@ impl ObservationStore {
         };
         super::hydrate::hydrate(self, &mut events).await?;
         Ok(events)
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct InterruptedAttempt {
+    id: String,
+    model_turn_id: String,
+    started_at: i64,
+    first_token_ms: Option<i64>,
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    cache_read_tokens: Option<i64>,
+    cache_write_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
+    image_count: Option<i64>,
+    input_characters: Option<i64>,
+    audio_duration_ms: Option<i64>,
+    usage_recorded: bool,
+}
+
+impl InterruptedAttempt {
+    fn terminal_payload(self, at: i64) -> anyhow::Result<Value> {
+        let finished_at = at.max(self.started_at);
+        let mut payload = serde_json::to_value(RunEvent::TargetAttemptFinished {
+            model_turn_id: self.model_turn_id,
+            attempt_id: self.id,
+            status: "interrupted".into(),
+            status_code: None,
+            error_code: Some("observation_gap".into()),
+            error: None,
+            duration_ms: finished_at.saturating_sub(self.started_at),
+            first_token_ms: self.first_token_ms,
+            usage: self.usage_recorded.then_some(ConfirmedUsage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cache_read_tokens: self.cache_read_tokens,
+                cache_write_tokens: self.cache_write_tokens,
+                reasoning_tokens: self.reasoning_tokens,
+                image_count: self.image_count,
+                input_characters: self.input_characters,
+                audio_duration_ms: self.audio_duration_ms,
+                coverage: None,
+            }),
+            amounts: None,
+        })?;
+        payload["finished_at"] = Value::from(finished_at);
+        Ok(payload)
     }
 }
 
@@ -4181,9 +4128,6 @@ macro_rules! finish_attempt {
 
             let row=query.bind(seq).bind(attempt_id).fetch_optional(&mut *tx).await?;
             if row.is_some(){settle_attempt!($backend,&mut *tx,attempt_id,amounts);}
-            if row.as_ref().is_some_and(|row| row.0) && let Some(sink) = super::attempt_usage::sink() {
-                Box::pin(super::AttemptUsageTx::$backend(tx).deliver(sink.as_ref(), attempt_id, seq, now)).await?;
-            }
             Ok(row.and_then(|(recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms)| recorded.then(|| ConfirmedUsage {
                 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,coverage:usage.and_then(|v|v.coverage.clone()),
             })))
@@ -5259,7 +5203,6 @@ finish_ordered!(
 macro_rules! backend_ordered_writer {
     (
         $write:ident,
-        $backend:ident,
         $db:ty,
         $record:ident,
         $usage:ident,
@@ -5368,15 +5311,6 @@ macro_rules! backend_ordered_writer {
                         $gap(tx, interaction_id).await?;
                     } else {
                         $usage(tx, attempt_id, usage, sequence).await?;
-                        if let Some(sink) = super::attempt_usage::sink() {
-                            Box::pin(super::AttemptUsageTx::$backend(tx).deliver(
-                                sink.as_ref(),
-                                attempt_id,
-                                sequence,
-                                at,
-                            ))
-                            .await?;
-                        }
                     }
                     writes.push_event(sequence, at, &kind, &payload)?;
                     result.push(event(
@@ -5498,7 +5432,6 @@ macro_rules! backend_ordered_writer {
 
 backend_ordered_writer!(
     write_ordered_sqlite,
-    Sqlite,
     sqlx::Sqlite,
     record_event_sqlite,
     usage_sqlite,
@@ -5512,7 +5445,6 @@ backend_ordered_writer!(
 );
 backend_ordered_writer!(
     write_ordered_postgres,
-    Postgres,
     sqlx::Postgres,
     record_event_postgres,
     usage_postgres,
@@ -7003,6 +6935,7 @@ mod tests {
         let store = ObservationStore::Sqlite(pool, FlightRecorderEngine::degraded());
         admit_tool_run(&store, "queued", None, "owner").await?;
         // writer 在请求结束后才记录排队事件；耗时仍应使用真实结束时刻。
+        let finished_at = 10;
         let failure = store
             .persist_run_event(
                 "queued",
@@ -7031,7 +6964,7 @@ mod tests {
                     generation_node_id: None,
                     generation_root_id: None,
                 },
-                10,
+                finished_at,
                 false,
             )
             .await?;
@@ -7044,7 +6977,9 @@ mod tests {
                 ..Default::default()
             })
             .await?;
-        assert_eq!(page.items[0].duration_ms, Some(10));
+        let item = &page.items[0];
+        assert_eq!(item.started_at, 1);
+        assert_eq!(item.duration_ms, Some(finished_at - item.started_at));
         Ok(())
     }
 

@@ -302,80 +302,65 @@ async fn sqlite_work(
 
 // 返回值表示本批之后是否还需再调用一次。进度统一记录 Interaction 的末事件序号，
 // 避免状态重算写入的无事件序号让对账永不收敛。
-macro_rules! index_in_tx {
-    ($name:ident, $conn:ty, $load:ident, $save:literal, $fetch:ident, $encode:path, $row:ty, $insert:ident) => {
-        async fn $name(
-            tx: &mut $conn,
-            interaction: &str,
-            prepared: Option<(IndexWork, $row)>,
-        ) -> anyhow::Result<bool> {
-            let work = $load(tx, interaction).await?;
-            let prepared = prepared.filter(|(snapshot, _)| snapshot == &work);
-            let IndexWork::Write {
-                principal,
-                root,
-                last_event_sequence,
-                latest,
-                terminal,
-                after,
-                rebuild,
-            } = work
-            else {
-                if matches!(work, IndexWork::Remove) {
-                    sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
-                        .bind(interaction)
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("DELETE FROM history_search_progress WHERE interaction_id=$1")
-                        .bind(interaction)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                return Ok(false);
-            };
-            if rebuild {
-                sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
-                    .bind(interaction)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            let (rows, through, more) = if let Some((_, rows)) = prepared {
-                // 只预处理终态全量重建；活动页、读写间状态变化均走事务内路径。
-                (rows, last_event_sequence.max(latest), false)
-            } else {
-                let limit = if rebuild { i64::MAX } else { EVENT_BATCH };
-                let events = $fetch(&mut *tx, interaction, after, limit).await?;
-                let more = !rebuild && events.len() as i64 == EVENT_BATCH;
-                let last = events.last().map_or(after, |event| event.sequence);
-                let through = if more {
-                    last
-                } else {
-                    last_event_sequence.max(last)
-                };
-                ($encode(events), through, more)
-            };
-            $insert(&mut *tx, interaction, &principal, &root, rows).await?;
-            sqlx::query($save)
+async fn index_sqlite_in_tx(
+    tx: &mut sqlx::SqliteConnection<'_>,
+    interaction: &str,
+    prepared: Option<(IndexWork, SqlitePage)>,
+) -> anyhow::Result<bool> {
+    let work = sqlite_work(tx, interaction).await?;
+    let prepared = prepared.filter(|(snapshot, _)| snapshot == &work);
+    let IndexWork::Write {
+        principal,
+        root,
+        last_event_sequence,
+        latest,
+        terminal,
+        after,
+        rebuild,
+    } = work
+    else {
+        if matches!(work, IndexWork::Remove) {
+            sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
                 .bind(interaction)
-                .bind(through)
-                .bind(terminal)
                 .execute(&mut *tx)
                 .await?;
-            Ok(more)
+            sqlx::query("DELETE FROM history_search_progress WHERE interaction_id=$1")
+                .bind(interaction)
+                .execute(&mut *tx)
+                .await?;
         }
+        return Ok(false);
     };
+    if rebuild {
+        sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
+            .bind(interaction)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let (rows, through, more) = if let Some((_, rows)) = prepared {
+        // 只预处理终态全量重建；活动页、读写间状态变化均走事务内路径。
+        (rows, last_event_sequence.max(latest), false)
+    } else {
+        let limit = if rebuild { i64::MAX } else { EVENT_BATCH };
+        let events = index_events_sqlite(&mut *tx, interaction, after, limit).await?;
+        let more = !rebuild && events.len() as i64 == EVENT_BATCH;
+        let last = events.last().map_or(after, |event| event.sequence);
+        let through = if more {
+            last
+        } else {
+            last_event_sequence.max(last)
+        };
+        (SqlitePage::Events(events), through, more)
+    };
+    insert_sqlite(&mut *tx, interaction, &principal, &root, rows).await?;
+    sqlx::query("INSERT INTO history_search_progress (interaction_id,last_event_sequence,indexed_terminal) VALUES ($1,$2,$3) ON CONFLICT (interaction_id) DO UPDATE SET last_event_sequence=excluded.last_event_sequence,indexed_terminal=excluded.indexed_terminal")
+        .bind(interaction)
+        .bind(through)
+        .bind(terminal)
+        .execute(&mut *tx)
+        .await?;
+    Ok(more)
 }
-
-index_in_tx!(
-    index_sqlite_in_tx,
-    sqlx::SqliteConnection<'_>,
-    sqlite_work,
-    "INSERT INTO history_search_progress (interaction_id,last_event_sequence,indexed_terminal) VALUES ($1,$2,$3) ON CONFLICT (interaction_id) DO UPDATE SET last_event_sequence=excluded.last_event_sequence,indexed_terminal=excluded.indexed_terminal",
-    index_events_sqlite,
-    SqlitePage::Events,
-    SqlitePage,
-    insert_sqlite
-);
 
 /// 预检后在写事务内复核并推进一次索引。返回是否仍需分页；失败时段和进度一起回滚。
 pub async fn index_sqlite(pool: &SqlitePool, interaction: &str) -> anyhow::Result<bool> {
@@ -415,81 +400,72 @@ struct IndexSize {
 
 // 同一快照内先读候选事件的定长编码尾部和正文长度。不可用压缩后体积估算，
 // 也不能解码无关的工具结果；最终分词输入还要按格式化后的原文重新核算。
-macro_rules! prepare_events {
-    ($name:ident, $db:ty, $trailer:literal, $envelope:literal, $load:ident) => {
-        async fn $name(
-            conn: &mut $db,
-            work: &[(String, IndexWork)],
-        ) -> anyhow::Result<HashMap<String, Vec<ObservationEvent>>> {
-            let mut groups = HashMap::<&str, Vec<i64>>::new();
-            let mut events = HashMap::with_capacity(work.len());
-            let mut remaining = PREPARE_BYTES;
-            let mut rows_left = EVENT_BATCH;
-            for (id, candidate) in work {
-                let IndexWork::Write {
-                    terminal: true,
-                    principal,
-                    ..
-                } = candidate
-                else {
-                    continue;
-                };
-                if remaining == 0 || rows_left == 0 {
-                    break;
-                }
-                let rows: Vec<IndexSize> = sqlx::query_as(concat!(
-                    "SELECT e.sequence,", $trailer, " AS attrs,", $envelope, " AS envelope,",
-                    "CAST(COALESCE((SELECT SUM(c.raw_len+$4) ",
-                    "FROM observation_event_contents r JOIN contents c ON c.id=r.content_id ",
-                    "WHERE r.sequence=e.sequence),0) AS BIGINT) AS bodies FROM observation_events e ",
-                    "WHERE e.interaction_id=$1 AND e.kind IN ('user_input_recorded',",
-                    "'client_visible_content','client_tool_handoff','platform_tool_started') ",
-                    "ORDER BY e.sequence LIMIT $2"
-                ))
-                .bind(id)
-                .bind(rows_left + 1)
-                .bind(crate::storage_codec::TRAILER_BYTES as i32)
-                .bind(REFERENCE_BYTES as i64)
-                .fetch_all(&mut *conn)
-                .await?;
-                if rows.len() as i64 > rows_left {
-                    continue;
-                }
-                let mut bytes = rows.len() * size_of::<ObservationEvent>();
-                for row in &rows {
-                    bytes = bytes.saturating_add(usize::try_from(row.bodies)?);
-                    for trailer in [row.attrs.as_ref(), row.envelope.as_ref()].into_iter().flatten() {
-                        bytes =
-                            bytes.saturating_add(crate::storage_codec::decoded_size_hint(trailer)?);
-                    }
-                }
-                if bytes <= remaining {
-                    remaining -= bytes;
-                    rows_left -= rows.len() as i64;
-                    if rows.is_empty() {
-                        events.insert(id.clone(), Vec::new());
-                    } else {
-                        groups
-                            .entry(principal)
-                            .or_default()
-                            .extend(rows.into_iter().map(|row| row.sequence));
-                    }
-                }
-            }
-            for (principal, sequences) in groups {
-                events.extend($load(conn, principal, &sequences).await?);
-            }
-            Ok(events)
+async fn prepare_sqlite(
+    conn: &mut sqlx::SqliteConnection<'_>,
+    work: &[(String, IndexWork)],
+) -> anyhow::Result<HashMap<String, Vec<ObservationEvent>>> {
+    let mut groups = HashMap::<&str, Vec<i64>>::new();
+    let mut events = HashMap::with_capacity(work.len());
+    let mut remaining = PREPARE_BYTES;
+    let mut rows_left = EVENT_BATCH;
+    for (id, candidate) in work {
+        let IndexWork::Write {
+            terminal: true,
+            principal,
+            ..
+        } = candidate
+        else {
+            continue;
+        };
+        if remaining == 0 || rows_left == 0 {
+            break;
         }
-    };
+        let rows: Vec<IndexSize> = sqlx::query_as(concat!(
+            "SELECT e.sequence,substr(e.attrs,-$3) AS attrs,substr(e.envelope,-$3) AS envelope,",
+            "CAST(COALESCE((SELECT SUM(c.raw_len+$4) ",
+            "FROM observation_event_contents r JOIN contents c ON c.id=r.content_id ",
+            "WHERE r.sequence=e.sequence),0) AS BIGINT) AS bodies FROM observation_events e ",
+            "WHERE e.interaction_id=$1 AND e.kind IN ('user_input_recorded',",
+            "'client_visible_content','client_tool_handoff','platform_tool_started') ",
+            "ORDER BY e.sequence LIMIT $2"
+        ))
+        .bind(id)
+        .bind(rows_left + 1)
+        .bind(crate::storage_codec::TRAILER_BYTES as i32)
+        .bind(REFERENCE_BYTES as i64)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.len() as i64 > rows_left {
+            continue;
+        }
+        let mut bytes = rows.len() * size_of::<ObservationEvent>();
+        for row in &rows {
+            bytes = bytes.saturating_add(usize::try_from(row.bodies)?);
+            for trailer in [row.attrs.as_ref(), row.envelope.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                bytes = bytes.saturating_add(crate::storage_codec::decoded_size_hint(trailer)?);
+            }
+        }
+        if bytes <= remaining {
+            remaining -= bytes;
+            rows_left -= rows.len() as i64;
+            if rows.is_empty() {
+                events.insert(id.clone(), Vec::new());
+            } else {
+                groups
+                    .entry(principal)
+                    .or_default()
+                    .extend(rows.into_iter().map(|row| row.sequence));
+            }
+        }
+    }
+    for (principal, sequences) in groups {
+        events.extend(terminal_events_sqlite(conn, principal, &sequences).await?);
+    }
+    Ok(events)
 }
-prepare_events!(
-    prepare_sqlite,
-    sqlx::SqliteConnection<'_>,
-    "substr(e.attrs,-$3)",
-    "substr(e.envelope,-$3)",
-    terminal_events_sqlite
-);
 
 impl Rebuild {
     fn within_budget(

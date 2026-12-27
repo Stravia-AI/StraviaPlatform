@@ -859,7 +859,6 @@ fn metadata_bytes(metadata: &super::RequestMetadata) -> usize {
 }
 
 pub(super) struct WriterDeps {
-    pub attempt_usage_sink: super::attempt_usage::SinkSlot,
     pub model_rollup: Arc<tokio::sync::Notify>,
     pub store: ObservationStore,
     pub flight_recorder: crate::flight_recorder::FlightRecorderEngine,
@@ -966,11 +965,8 @@ impl PendingTurnFinish {
         trace_sequence: &AtomicI64,
     ) -> anyhow::Result<Vec<ObservationEvent>> {
         let batch = [(self.attempt, None, self.at)];
-        let result = super::attempt_usage::CONFIRMED_AT
-            .scope(
-                self.confirmed_at,
-                store.persist_run_events(interaction, &self.run_id, &batch),
-            )
+        let result = store
+            .persist_run_events(interaction, &self.run_id, &batch)
             .await;
         if result.is_err() {
             Box::pin(Self::preserve_usage(
@@ -1034,15 +1030,14 @@ async fn persist_turn_finish_phase(
     turn: &RunEvent,
     at: i64,
 ) -> anyhow::Result<Option<ObservationEvent>> {
-    let write = store.persist_turn_finish(
-        interaction,
-        &pending.run_id,
-        turn,
-        at,
-        Some((&pending.attempt, pending.at)),
-    );
-    super::attempt_usage::CONFIRMED_AT
-        .scope(pending.confirmed_at, write)
+    store
+        .persist_turn_finish(
+            interaction,
+            &pending.run_id,
+            turn,
+            at,
+            Some((&pending.attempt, pending.at)),
+        )
         .await
 }
 
@@ -1295,7 +1290,6 @@ async fn run_deferred_trace_actions(
 
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
-        attempt_usage_sink,
         model_rollup,
         store,
         flight_recorder,
@@ -2678,11 +2672,6 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                                 }
                             }
                         }
-                        super::attempt_usage::SINK.with(|slot| {
-                            if let Some(sink) = slot.get() {
-                                sink.forget(run_id);
-                            }
-                        });
                     }
                     let interaction_id = run_id
                         .as_deref()
@@ -3035,7 +3024,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
         }
     };
-    let handle = tokio::spawn(super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)));
+    let handle = tokio::spawn(Box::pin(run));
     (tx, handle)
 }
 

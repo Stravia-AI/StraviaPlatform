@@ -894,9 +894,6 @@ impl Gateway {
         if let Some(provider) = ext.window_policy_provider.take() {
             gw.instance_window.install_policy_provider(provider)?;
         }
-        if let Some(sink) = ext.attempt_usage_sink.take() {
-            gw.observation.install_attempt_usage_sink(sink)?;
-        }
         if let Some(source) = ext.model_routing_hold_provider {
             gw.model_routing_hold_provider.get_or_init(|| source);
         }

@@ -55,7 +55,7 @@ impl TextBuffer {
     ) -> bool {
         // 读取时 parts 由规范 item 的 envelope 与正文重建，不保留第二份 JSON。
         if let RunEvent::ModelThinking { parts, .. } = &mut event {
-            *parts = Vec::new();
+            drop(std::mem::take(parts));
         }
         let RunEvent::ModelThinking {
             model_turn_id,
