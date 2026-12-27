@@ -9,7 +9,7 @@ use axum::{Extension, Json, Router};
 
 #[cfg(test)]
 use crate::extensions::CeCapabilityProvider;
-use crate::extensions::{CapabilitiesResponse, CapabilityProvider};
+use crate::extensions::{AdminRouteScope, CapabilitiesResponse, CapabilityProvider};
 use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
 use stravia_admin::{
@@ -181,12 +181,17 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
     registry
 }
 
+type AdminExtensions = (
+    Option<Router<Gateway>>,
+    Vec<(AdminRouteScope, Router<Gateway>)>,
+);
+
 pub(crate) fn create_router(
     gateway: Gateway,
     auth: AdminHttpState,
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
-    extra_admin_routes: Option<Router<Gateway>>,
+    extra_admin_routes: Option<AdminExtensions>,
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     create_router_inner(
@@ -239,7 +244,7 @@ fn create_router_inner(
     auth: Option<AdminHttpState>,
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
-    extra_admin_routes: Option<Router<Gateway>>,
+    extra_admin_routes: Option<AdminExtensions>,
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
@@ -253,10 +258,7 @@ fn create_router_inner(
         .layer(Extension(oauth_callbacks))
         .with_state(gateway.clone());
     let normalize_extension = middleware::from_fn(crate::operations::normalize_extension_failure);
-    let mut api = extra_admin_routes
-        .unwrap_or_default()
-        .layer(normalize_extension.clone())
-        .with_state(gateway.clone());
+    let mut api = Router::new();
     let auth_mode = auth
         .as_ref()
         .map(|state| state.auth_provider.auth_mode())
@@ -308,8 +310,19 @@ fn create_router_inner(
             .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         None => routes,
     };
+    let mut api = protect(api);
+    if let Some((legacy, scoped)) = extra_admin_routes {
+        let legacy = legacy.map(|routes| (AdminRouteScope::Instance, routes));
+        for (scope, routes) in scoped.into_iter().chain(legacy) {
+            let routes = routes
+                .layer(normalize_extension.clone())
+                .with_state(gateway.clone());
+            // 声明必须在 require_admin 之前可见，且只作用于当前路由组。
+            api = api.merge(protect(routes).layer(Extension(scope)));
+        }
+    }
     let docs_routes = openapi_docs::router(admin_openapi_json, docs_auth);
-    let api = protect(api).merge(docs_routes).merge(
+    let api = api.merge(docs_routes).merge(
         static_routes
             .layer(middleware::from_fn(crate::operations::normalize_failure))
             .layer(Extension(catalog)),

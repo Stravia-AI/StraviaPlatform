@@ -124,7 +124,10 @@ pub fn build_http_app(mut gateway: Gateway, config: HttpAppConfig) -> Router {
         },
         capability_provider,
         config.extensions.operations,
-        config.extensions.extra_admin_routes,
+        Some((
+            config.extensions.extra_admin_routes,
+            config.extensions.scoped_admin_routes,
+        )),
         config.extensions.extra_public_routes,
     );
     if config.admin_mode == AdminMode::Desktop {

@@ -108,6 +108,21 @@ pub trait ServerHostExtension: Send + Sync {
     ) -> anyhow::Result<MountedHttpRoutes>;
 }
 
+/// `/api/v1` 下同一组管理路由的授权声明。动作由 HTTP 方法决定。
+#[derive(Clone, Copy, Debug)]
+pub enum AdminRouteScope {
+    /// 兼容旧路由：仅实例管理员，且继续按 `http_route` 和请求路径授权。
+    Instance,
+    /// 按资源授权。参数名对应 Axum 路径捕获，不含花括号；缺失时拒绝。
+    /// 未声明 `project_param` 时仅限实例管理员。项目必须以该路径参数为准，
+    /// 处理器不得用查询或请求体覆盖它。
+    Resource {
+        kind: &'static str,
+        id_param: Option<&'static str>,
+        project_param: Option<&'static str>,
+    },
+}
+
 /// 本次启动的 HTTP 装配结果。自定义验证器必须接受本地签发的原生管理会话。
 #[derive(Clone, Default)]
 pub struct MountedHttpRoutes {
@@ -116,6 +131,7 @@ pub struct MountedHttpRoutes {
     pub capability_provider: Option<Arc<dyn CapabilityProvider>>,
     pub operations: Option<crate::operations::RegisteredOperations>,
     pub extra_admin_routes: Option<Router<Gateway>>,
+    pub scoped_admin_routes: Vec<(AdminRouteScope, Router<Gateway>)>,
     pub extra_public_routes: Option<Router<Gateway>>,
 }
 
@@ -135,10 +151,19 @@ impl MountedHttpRoutes {
         self
     }
 
-    /// Mounts extra routes under `/api/v1` with access to `State<Gateway>`, protected by
-    /// `require_admin`, `AdminAuthorizer`, `AdminEntryPolicy`, and Origin/CSRF validation.
+    /// 兼容原有挂载方式，仅允许实例管理员。项目路由请用 [`Self::with_scoped_admin_routes`]。
     pub fn with_extra_admin_routes(mut self, routes: Router<Gateway>) -> Self {
         self.extra_admin_routes = Some(routes);
+        self
+    }
+
+    /// 追加一组受统一管理认证、来源校验及 `AdminAuthorizer` 保护的路由。
+    pub fn with_scoped_admin_routes(
+        mut self,
+        scope: AdminRouteScope,
+        routes: Router<Gateway>,
+    ) -> Self {
+        self.scoped_admin_routes.push((scope, routes));
         self
     }
 

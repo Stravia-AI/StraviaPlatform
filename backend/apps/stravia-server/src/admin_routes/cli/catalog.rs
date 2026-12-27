@@ -1990,6 +1990,18 @@ mod tests {
     #[tokio::test]
     async fn project_scoped_catalog_excludes_global_operations_even_under_permissive_policy()
     -> Result<()> {
+        struct Permissive;
+        #[async_trait::async_trait]
+        impl AdminAuthorizer for Permissive {
+            async fn authorize(
+                &self,
+                _: &AdminPrincipal,
+                _: AdminAction,
+                _: &AdminResourceRef<'_>,
+            ) -> Result<(), AuthorizationDenied> {
+                Ok(())
+            }
+        }
         let (_dir, admin, mut user) = fixture().await?;
         user.project_scopes = Some(vec!["team".into()]);
         let registry = crate::admin_routes::operations().into_registered()?;
@@ -2008,7 +2020,7 @@ mod tests {
                         &path,
                         &format!("{path}{query}").parse()?,
                         &user,
-                        &SingleAdminAuthorizer
+                        &Permissive
                     )
                     .await,
                 Err(axum::http::StatusCode::FORBIDDEN)
@@ -2022,14 +2034,14 @@ mod tests {
                     "/api/v1/stats/overview",
                     &"/stats/overview?project_ids=team,second".parse()?,
                     &user,
-                    &SingleAdminAuthorizer
+                    &Permissive
                 )
                 .await,
             Ok(())
         );
         let catalog = registry
             .1
-            .view(&user, &SingleAdminAuthorizer, Some("team"), &admin)
+            .view(&user, &Permissive, Some("team"), &admin)
             .await?;
         let visible = |id: &str| {
             catalog
