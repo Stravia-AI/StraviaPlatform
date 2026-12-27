@@ -161,6 +161,9 @@ impl CustomRuleInput {
 
 // sqlx 要求静态 SQL；列清单用宏拼接为字面量，避免动态字符串。
 macro_rules! columns {
+    (pg) => {
+        "id, project_id, name, description, enabled, spec::text, (extract(epoch FROM created_at)*1000)::bigint AS created_at, (extract(epoch FROM updated_at)*1000)::bigint AS updated_at"
+    };
     () => {
         "id, project_id, name, description, enabled, spec, created_at, updated_at"
     };
@@ -269,7 +272,11 @@ async fn check_postgres(
         .bind(id)
         .bind(update)
         .bind(name)
-        .bind(spec)
+        .bind(
+            spec.map(serde_json::from_str::<serde_json::Value>)
+                .transpose()
+                .map_err(|_| CustomRuleError::Storage)?,
+        )
         .bind(enabled)
         .fetch_one(connection)
         .await
@@ -314,7 +321,15 @@ impl SqlCustomRuleStore {
         );
         match &self.backend {
             Backend::Sqlite(pool) => sqlx::query_as(SQL).fetch_all(pool).await,
-            Backend::Postgres(pool) => sqlx::query_as(SQL).fetch_all(pool).await,
+            Backend::Postgres(pool) => {
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(pg),
+                    " FROM credential_custom_rules WHERE project_id IS NULL ORDER BY created_at,id"
+                ))
+                .fetch_all(pool)
+                .await
+            }
         }
         .map_err(storage)
     }
@@ -334,7 +349,7 @@ impl SqlCustomRuleStore {
             Backend::Postgres(pool) => {
                 sqlx::query_as(concat!(
                     "SELECT ",
-                    columns!(),
+                    columns!(pg),
                     " FROM credential_custom_rules WHERE project_id = $1 ORDER BY created_at, id"
                 ))
                 .bind(project_id)
@@ -353,7 +368,15 @@ impl SqlCustomRuleStore {
         );
         match &self.backend {
             Backend::Sqlite(pool) => sqlx::query_as(SQL).fetch_all(pool).await,
-            Backend::Postgres(pool) => sqlx::query_as(SQL).fetch_all(pool).await,
+            Backend::Postgres(pool) => {
+                sqlx::query_as(concat!(
+                    "SELECT ",
+                    columns!(pg),
+                    " FROM credential_custom_rules ORDER BY created_at,id"
+                ))
+                .fetch_all(pool)
+                .await
+            }
         }
         .map_err(storage)
     }
@@ -446,7 +469,7 @@ impl SqlCustomRuleStore {
                 sqlx::query(concat!(
                     "INSERT INTO credential_custom_rules (",
                     columns!(),
-                    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+                    ") VALUES ($1, $2, $3, $4, $5, $6::jsonb, to_timestamp($7::bigint / 1000.0), to_timestamp($8::bigint / 1000.0))"
                 ))
                 .bind(&id)
                 .bind(project_id)
@@ -537,8 +560,8 @@ impl SqlCustomRuleStore {
                 Backend::Postgres(pool) => {let mut connection=pool.begin().await.map_err(storage)?;check_postgres(&mut connection,id,&name,spec.as_deref(),true,enabled).await?;
                     let row=sqlx::query_as(concat!(
                     "UPDATE credential_custom_rules SET name = $1, description = $2, enabled = $3, \
-                     spec = COALESCE($4,spec), updated_at = $5 WHERE id = $6 AND project_id IS NULL RETURNING ",
-                    columns!()
+                     spec = COALESCE($4::jsonb,spec), updated_at = to_timestamp($5::bigint / 1000.0) WHERE id = $6 AND project_id IS NULL RETURNING ",
+                    columns!(pg)
                 ))
                 .bind(&name)
                 .bind(&description)
@@ -586,8 +609,8 @@ impl SqlCustomRuleStore {
                 }
                 Backend::Postgres(pool) => sqlx::query_as(concat!(
                     "UPDATE credential_custom_rules SET name = $1, description = $2, enabled = $3, \
-                 spec = $4, updated_at = $5 WHERE id = $6 AND project_id = $7 RETURNING ",
-                    columns!()
+                 spec = $4::jsonb, updated_at = to_timestamp($5::bigint / 1000.0) WHERE id = $6 AND project_id = $7 RETURNING ",
+                    columns!(pg)
                 ))
                 .bind(&input.name)
                 .bind(&input.description)
@@ -734,7 +757,7 @@ impl SqlCustomRuleStore {
         let sql = "SELECT id,updated_at FROM credential_custom_rules WHERE enabled";
         let rows: Vec<(String, i64)> = match &self.backend {
             Backend::Sqlite(pool) => sqlx::query_as(sql).fetch_all(pool).await,
-            Backend::Postgres(pool) => sqlx::query_as(sql).fetch_all(pool).await,
+            Backend::Postgres(pool) => sqlx::query_as("SELECT id,(extract(epoch FROM updated_at)*1000)::bigint FROM credential_custom_rules WHERE enabled").fetch_all(pool).await,
         }
         .map_err(storage)?;
         Ok(rows

@@ -361,7 +361,7 @@ async fn recovery_failure(root: &Path, expected: &str) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
-async fn recovery_cannot_pollute_upgrade_target() -> Result<()> {
+async fn recovery_and_fresh_replicas_cannot_pollute_upgrade_target() -> Result<()> {
     let cluster = LocalPg18Cluster::start()?;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -374,6 +374,19 @@ async fn recovery_cannot_pollute_upgrade_target() -> Result<()> {
             cluster.admin_url()
         ),
     )?;
+    let mut pg = hold(&cluster).await?;
+    let mut fresh = startup(root)?;
+    tokio::select! {
+        result = fresh.prepare() => panic!("replica did not wait: {:?}", result.err()),
+        result = recovery_failure(root,"existing v2") => panic!("recovery did not wait: {result:?}"),
+        result = wait_for_replicas(&mut pg, 2) => result?,
+    }
+    let empty: bool = sqlx::query_scalar("SELECT to_regclass('_stravia_migrations') IS NULL")
+        .fetch_one(&mut pg)
+        .await?;
+    assert!(empty);
+    fresh.shutdown().await;
+    pg.close().await?;
     recovery_failure(root, "existing v2").await?;
     let source = legacy(root).await?;
     let before = snapshot(root)?;

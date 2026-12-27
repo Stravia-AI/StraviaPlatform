@@ -30,7 +30,7 @@ use stravia_v1_to_v2::{
 use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
-type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
+pub(super) type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 type Result<T> = std::result::Result<T, Error>;
 // SHA-256("stravia:ce:sqlite-to-pg18:v2") 前 8 字节按大端有符号数解释。
 const LOCK: i64 = i64::from_be_bytes(0xfdee_2353_6ff6_fdfdu64.to_be_bytes());
@@ -48,8 +48,16 @@ fn database<E>(_: E) -> Error {
     }
 }
 
-pub(super) async fn require_existing(url: &str) -> anyhow::Result<()> {
+pub(super) async fn guard(url: &str, recovery: bool) -> anyhow::Result<Pg> {
     let mut db = direct_session(url).await?;
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock_shared($1)")
+        .bind(LOCK)
+        .execute(&mut db)
+        .await
+        .map_err(database)?;
+    if !recovery {
+        return Ok(db);
+    }
     let existing: bool =
         sqlx::query_scalar("SELECT to_regclass('_stravia_migrations') IS NOT NULL")
             .fetch_one(&mut db)
@@ -59,7 +67,7 @@ pub(super) async fn require_existing(url: &str) -> anyhow::Result<()> {
         existing,
         "Admin recovery requires an existing v2 PostgreSQL database; no schema was created"
     );
-    Ok(())
+    Ok(db)
 }
 
 fn read_state(root: &Path) -> Result<Value> {

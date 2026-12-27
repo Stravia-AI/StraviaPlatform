@@ -84,6 +84,7 @@ impl Admission {
         self,
         store: crate::storage::pg18::Pg18DomainStore,
     ) -> anyhow::Result<(PromptAdmission, String, bool)> {
+        use crate::storage::pg18::plugins::PluginError;
         let inserted = store
             .admit_plugin(
                 &self.prompt,
@@ -92,7 +93,12 @@ impl Admission {
                 &self.lease,
                 1024,
             )
-            .await?;
+            .await
+            .map_err(|error| match error.downcast_ref::<PluginError>() {
+                Some(PluginError::MissingLineage) => PluginStorageError::MissingLineage.into(),
+                Some(PluginError::Stale) => PluginStorageError::StaleOperation.into(),
+                _ => error,
+            })?;
         Ok((
             self.prompt,
             self.lease,

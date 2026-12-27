@@ -576,7 +576,7 @@ impl Gateway {
             (
                 Some(artifacts),
                 Some(Arc::new(stravia_media::MediaDerivativeStore::postgres(
-                    pool.clone(),
+                    Arc::new(storage.vendor_plugins().pg18_store()?),
                     Arc::new(media::ArtifactHost(local)),
                 ))),
             )

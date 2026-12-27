@@ -455,7 +455,7 @@ async fn journal_fork_retention_and_fences() -> anyhow::Result<()> {
             .await
             .expect_err("missing checkpoint")
             .downcast_ref::<PluginError>(),
-        Some(&PluginError::Stale)
+        Some(&PluginError::MissingLineage)
     );
     assert!(
         !s.prompt_admissions()

@@ -1,4 +1,8 @@
 use super::*;
+use crate::storage::pg18::{
+    Pg18DomainStore,
+    native_compactions::{NativeState, NewCompaction},
+};
 
 #[derive(Clone)]
 pub(super) enum Store {
@@ -51,6 +55,47 @@ impl Store {
         let principal = principal.continuation_key();
         let now = chrono::Utc::now().timestamp_millis();
         let pending_until = pending_until(now);
+        let pool = match self {
+            Self::Sqlite(pool) => pool,
+            Self::Postgres(pool) => {
+                let states = states
+                    .iter()
+                    .map(|state| NativeState {
+                        identity: state.identity.as_deref(),
+                        fingerprint: &state.fingerprint,
+                        payload: &state.payload,
+                    })
+                    .collect::<Vec<_>>();
+                let sources = record
+                    .source_record_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                return Pg18DomainStore::insert_compaction_for(
+                    pool,
+                    &principal,
+                    &NewCompaction {
+                        id: &record.id,
+                        generation: record.source_generation_id.as_deref(),
+                        sources: &sources,
+                        operation: &record.operation_id,
+                        payload: &serde_json::to_value(record).map_err(storage)?,
+                        pending_until: chrono::DateTime::from_timestamp_millis(pending_until)
+                            .ok_or(CompactionError::Storage)?,
+                        checkpoint: record.atomic_checkpoint_id.as_deref(),
+                        states: &states,
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    if error.is::<sqlx::Error>() {
+                        storage(error)
+                    } else {
+                        CompactionError::Unavailable
+                    }
+                });
+            }
+        };
         let payload = serde_json::to_string(record).map_err(storage)?;
         let state_payloads = states
             .iter()
@@ -123,10 +168,7 @@ impl Store {
                 Ok(())
             }};
         }
-        match self {
-            Self::Sqlite(pool) => insert!(pool, "", "", false),
-            Self::Postgres(pool) => insert!(pool, " FOR KEY SHARE", " FOR UPDATE OF l", true),
-        }
+        insert!(pool, "", "", false)
     }
 
     /// 只按行存在读取；到期但尚未扫描的记录仍可解析。
@@ -154,7 +196,24 @@ impl Store {
         }
         let rows = match self {
             Self::Sqlite(pool) => fetch!(pool),
-            Self::Postgres(pool) => fetch!(pool),
+            Self::Postgres(pool) => {
+                return Pg18DomainStore::match_compactions_for(
+                    pool,
+                    &principal,
+                    fingerprint,
+                    identity,
+                )
+                .await
+                .map_err(storage)?
+                .into_iter()
+                .map(|(payload, state)| {
+                    Ok(Match {
+                        record: serde_json::from_value(payload).map_err(storage)?,
+                        state,
+                    })
+                })
+                .collect();
+            }
         };
         rows.into_iter()
             .map(|row| {
@@ -185,7 +244,14 @@ impl Store {
         }
         let payload = match self {
             Self::Sqlite(pool) => fetch!(pool),
-            Self::Postgres(pool) => fetch!(pool),
+            Self::Postgres(pool) => sqlx::query_scalar::<_, String>(
+                "SELECT payload::text FROM native_compactions WHERE id=$1 AND principal=$2",
+            )
+            .bind(id)
+            .bind(&principal)
+            .fetch_optional(pool)
+            .await
+            .map_err(storage)?,
         };
         payload
             .map(|payload| serde_json::from_str(&payload).map_err(storage))
@@ -279,7 +345,15 @@ impl Store {
         match self {
             Self::Sqlite(pool) => confirm!(pool, ""),
             Self::Postgres(pool) => {
-                confirm!(pool, crate::history_retention::PG_GC_LOCK_SHARED)
+                let mut tx = pool.begin().await.map_err(storage)?;
+                for id in ids {
+                    let updated = sqlx::query("UPDATE native_compactions SET confirmed_at=coalesce(confirmed_at,clock_timestamp()),pending_until=NULL,gc_candidate_at=clock_timestamp() WHERE id=$1 AND principal=$2")
+                        .bind(id).bind(&principal).execute(&mut *tx).await.map_err(storage)?;
+                    if updated.rows_affected() != 1 {
+                        return Err(CompactionError::Unavailable);
+                    }
+                }
+                tx.commit().await.map_err(storage)
             }
         }
     }
@@ -365,11 +439,9 @@ impl Store {
         }
         match self {
             Self::Sqlite(pool) => sweep!(pool, "", ""),
-            Self::Postgres(pool) => sweep!(
-                pool,
-                crate::history_retention::PG_GC_LOCK,
-                " FOR UPDATE OF g, c SKIP LOCKED"
-            ),
+            Self::Postgres(pool) => Pg18DomainStore::collect_compactions(pool, retention)
+                .await
+                .map_err(storage),
         }
     }
 }

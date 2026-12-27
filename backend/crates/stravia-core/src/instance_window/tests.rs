@@ -162,7 +162,7 @@ async fn pg_waiter(lock: &mut sqlx::WriteTransaction<sqlx::Postgres>) -> anyhow:
 }
 
 macro_rules! wait_for_writer {
-    (postgres, $peer:expr, $lock:ident) => { pg_waiter(&mut $lock) };
+
     (sqlite, $peer:expr, $lock:ident) => {{
         // 只有一个写连接，禁用取用 ping。下一条 SQLite VM 语句就是 BEGIN IMMEDIATE。
         let started = Arc::new(tokio::sync::Notify::new());
@@ -480,52 +480,54 @@ async fn sqlite_instance_window_upgrade_and_admission() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn postgres_instance_window_upgrade_and_admission() -> anyhow::Result<()> {
-    let Ok(url) = std::env::var("DB_URL") else {
-        return Ok(());
-    };
-    let isolated =
-        test_support::IsolatedPostgresSchema::connect_through(&url, "request_window", 106, 4)
-            .await?;
-    let result: anyhow::Result<()> = async {
-        use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-        let options: PgConnectOptions = url.parse()?;
-        let open = || {
-            PgPoolOptions::new().max_connections(2).connect_with(
-                options
-                    .clone()
-                    .options([("search_path", isolated.schema())]),
-            )
-        };
-        let pool = &open().await?;
-        let start = upgrade!(pool, migrate_postgres, migrate_postgres_through);
-        let a = Window::new(
+async fn pg18_instance_window_admission() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let open = || {
+        Window::new(
             "local".into(),
             None,
             Some(pool.clone()),
             FreeWindowMode::Enforce,
-        );
-        let peer = open().await?;
-        let mut b = Window::new(
-            "local".into(),
-            None,
-            Some(peer.clone()),
-            FreeWindowMode::Enforce,
-        );
-        ledger!(
-            pool,
-            a,
-            b,
-            postgres,
-            peer,
-            "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
-            start
-        );
-        pool.close().await;
-        assert_eq!(a.admit().await, Err(WindowError::Unavailable));
-        Ok(())
-    }
-    .await;
-    isolated.close().await?;
-    result
+        )
+    };
+    let a = open();
+    let b = open();
+    assert!(!a.admit_if(|| false).await?);
+    assert_eq!(a.status().await?.total, 0);
+    let mut lock = pool.begin_write().await?;
+    sqlx::query(
+        "SELECT instance_id FROM instance_window_state WHERE instance_id='local' FOR UPDATE",
+    )
+    .execute(&mut *lock)
+    .await?;
+    let blocked = async {
+        pg_waiter(&mut lock).await?;
+        lock.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let (result, admitted) = tokio::join!(blocked, a.admit());
+    result?;
+    admitted?;
+    assert_eq!(b.status().await?.total, 1);
+    sqlx::query("UPDATE instance_window_counts SET cumulative=9999")
+        .execute(&pool)
+        .await?;
+    let (first, second) = tokio::join!(a.admit(), b.admit());
+    assert!(matches!(
+        (first, second),
+        (Ok(()), Err(WindowError::Exhausted { .. })) | (Err(WindowError::Exhausted { .. }), Ok(()))
+    ));
+    assert_eq!(a.status().await?.total, 10000);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT sum(request_count)::bigint FROM instance_window_minute_buckets"
+        )
+        .fetch_one(&pool)
+        .await?,
+        2
+    );
+    pool.close().await;
+    assert_eq!(a.admit().await, Err(WindowError::Unavailable));
+    db.cleanup().await
 }

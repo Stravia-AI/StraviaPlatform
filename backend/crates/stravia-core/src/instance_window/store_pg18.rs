@@ -1,4 +1,4 @@
-//! PG 18 独立窗口；不改动现有 Gateway 的存储选择。
+//! PG 18 实例窗口，独立使用和 Gateway 共用同一事务。
 use super::{LIMIT, WINDOW_MS, WindowError, WindowStatus};
 use crate::storage::pg18::window::Ledger;
 use std::{sync::Arc, time::Duration};
@@ -23,7 +23,7 @@ fn elapsed_ms() -> i64 {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Operation {
+pub(super) enum Operation {
     Check,
     Admit,
     Status,
@@ -31,7 +31,7 @@ enum Operation {
 
 #[derive(Clone)]
 pub struct Pg18Window {
-    pool: DbPool,
+    pool: sqlx::PgPool,
     instance: Arc<str>,
     mode: FreeWindowMode,
     policy: Option<Arc<dyn WindowPolicyHook>>,
@@ -40,9 +40,20 @@ pub struct Pg18Window {
 
 impl Pg18Window {
     pub fn new(pool: DbPool, instance: impl Into<Arc<str>>, mode: FreeWindowMode) -> Self {
+        Self::from_primary(
+            sqlx::PgPool::from_native(pool.primary().clone()),
+            instance.into(),
+            mode,
+        )
+    }
+    pub(super) fn from_primary(
+        pool: sqlx::PgPool,
+        instance: Arc<str>,
+        mode: FreeWindowMode,
+    ) -> Self {
         Self {
             pool,
-            instance: instance.into(),
+            instance,
             mode,
             policy: None,
             utc_offset_ms: chrono::Utc::now().timestamp_millis() - elapsed_ms(),
@@ -74,16 +85,33 @@ impl Pg18Window {
         op: Operation,
         confirm: impl FnOnce() -> bool,
     ) -> Result<Option<WindowStatus>, WindowError> {
-        tokio::time::timeout(Duration::from_secs(5), self.transaction(op, confirm))
+        tokio::time::timeout(Duration::from_secs(5), self.transaction(op, confirm, None))
             .await
             .map_err(|_| WindowError::Unavailable)?
     }
-    async fn transaction(
+    pub(super) async fn transaction(
         &self,
         op: Operation,
         confirm: impl FnOnce() -> bool,
+        gateway: Option<&super::Window>,
     ) -> Result<Option<WindowStatus>, WindowError> {
         let mut ledger = Ledger::lock(&self.pool, &self.instance).await?;
+        let pinned = if let Some(provider) = gateway.and_then(super::Window::provider) {
+            Some(
+                provider
+                    .pin_policy_tx(
+                        super::WindowPolicyTx::Postgres(ledger.transaction()),
+                        &self.instance,
+                    )
+                    .await
+                    .map_err(|error| match error {
+                        WindowError::Exhausted { .. } => WindowError::Unavailable,
+                        other => other,
+                    })?,
+            )
+        } else {
+            None
+        };
         let policy = match &self.policy {
             // 预检、快照与本机强制 CountOnly 不占用扩展事务锁。正式 Enforce
             // 准入必须重新固定策略，不能沿用预检时可能已经过期的不限额权益。
@@ -105,8 +133,13 @@ impl Pg18Window {
             .checked_sub(base)
             .filter(|n| *n >= 0)
             .ok_or(WindowError::Unavailable)?;
-        let limit = (self.mode == FreeWindowMode::Enforce && policy == FreeWindowMode::Enforce)
-            .then_some(LIMIT as i64);
+        let applies = pinned.map_or_else(
+            || gateway.is_none_or(|window| (window.policy)(&self.instance, now)),
+            |policy| policy(now),
+        );
+        let limit =
+            (applies && self.mode == FreeWindowMode::Enforce && policy == FreeWindowMode::Enforce)
+                .then_some(LIMIT as i64);
         let available = limit.map(|cap| (cap - total).max(0));
         let full = available == Some(0);
         let mut earliest_release_at_ms = None;

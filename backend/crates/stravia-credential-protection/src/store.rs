@@ -270,11 +270,11 @@ impl SqlMappingStore {
                     .map_err(|error| self.storage(error))?;
                 for references in due.chunks(400) {
                     let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                        "UPDATE reversible_redaction_mappings SET pending_until = NULL, published_at = ",
+                        "UPDATE reversible_redaction_mappings SET pending_until = NULL, published_at = to_timestamp(",
                     );
                     query
                         .push_bind(timestamp)
-                        .push(" WHERE principal = ")
+                        .push("::bigint / 1000.0) WHERE principal = ")
                         .push_bind(&principal)
                         .push(" AND published_at IS NULL AND reference IN (");
                     let mut list = query.separated(", ");
@@ -313,7 +313,7 @@ impl MappingStore for SqlMappingStore {
             .map(Arc::new)
             .map_err(|error| self.storage(error)),
             Self::Postgres(pool) => sqlx::query_as::<_, Mapping>(
-                "SELECT reference, secret, rule_ids, last_detected_at FROM reversible_redaction_mappings \
+                "SELECT reference, secret, rule_ids::text, (extract(epoch FROM last_detected_at)*1000)::bigint AS last_detected_at FROM reversible_redaction_mappings \
                  WHERE principal = $1 ORDER BY reference",
             )
             .bind(principal)
@@ -442,7 +442,7 @@ impl MappingStore for SqlMappingStore {
                 let renew_before = now.saturating_sub(millis(RENEWAL_GRANULARITY));
                 for secret in secrets {
                     let existing = sqlx::query_as::<_, Mapping>(
-                        "SELECT reference, secret, rule_ids, last_detected_at FROM reversible_redaction_mappings \
+                        "SELECT reference, secret, rule_ids::text, (extract(epoch FROM last_detected_at)*1000)::bigint AS last_detected_at FROM reversible_redaction_mappings \
                          WHERE principal = $1 AND secret = $2",
                     )
                     .bind(&principal)
@@ -457,7 +457,7 @@ impl MappingStore for SqlMappingStore {
                         Some(mut mapping) if mapping.last_detected_at < renew_before => {
                             let updated = sqlx::query(
                                 "UPDATE reversible_redaction_mappings \
-                                 SET last_detected_at = GREATEST(last_detected_at, $1) WHERE reference = $2",
+                                 SET last_detected_at = GREATEST(last_detected_at, to_timestamp($1::bigint / 1000.0)) WHERE reference = $2",
                             )
                             .bind(now)
                             .bind(&mapping.reference)
@@ -485,7 +485,7 @@ impl MappingStore for SqlMappingStore {
                             sqlx::query(
                                 "INSERT INTO reversible_redaction_mappings \
                                  (reference, principal, secret, rule_ids, created_at, last_detected_at, pending_until) \
-                                 VALUES ($1, $2, $3, $4, $5, $5, $6)",
+                                 VALUES ($1, $2, $3, $4::jsonb, to_timestamp($5::bigint / 1000.0), to_timestamp($5::bigint / 1000.0), to_timestamp($6::bigint / 1000.0))",
                             ).bind(&reference).bind(&principal).bind(&secret.secret).bind(&rule_ids).bind(now)
                                 .bind(after(now, PENDING_RETENTION))
                                 .execute(&mut *transaction).await.map_err(|error| self.storage(error))?;
@@ -630,7 +630,22 @@ impl MappingStore for SqlMappingStore {
         }
         match self {
             Self::Sqlite(pool) => sweep!(self, pool, ""),
-            Self::Postgres(pool) => sweep!(self, pool, " FOR UPDATE OF g, m SKIP LOCKED"),
+            Self::Postgres(pool) => {
+                let mut removed = 0;
+                loop {
+                    let count = sqlx::query("DELETE FROM reversible_redaction_mappings WHERE reference IN (
+                        SELECT m.reference FROM reversible_redaction_mappings m
+                        WHERE ((published_at IS NULL AND pending_until <= to_timestamp($1::bigint/1000.0))
+                            OR (published_at IS NOT NULL AND last_detected_at <= to_timestamp($2::bigint/1000.0)))
+                        AND NOT EXISTS(SELECT FROM turn_node_redaction_mappings r WHERE r.reference=m.reference)
+                        ORDER BY m.reference LIMIT $3 FOR UPDATE SKIP LOCKED)")
+                        .bind(now).bind(threshold).bind(SWEEP_BATCH).execute(pool).await.map_err(|error| self.storage(error))?.rows_affected();
+                    removed += count;
+                    if count < SWEEP_BATCH as u64 {
+                        return Ok(removed);
+                    }
+                }
+            }
         }
     }
 }

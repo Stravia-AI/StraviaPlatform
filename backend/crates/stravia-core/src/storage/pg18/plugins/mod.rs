@@ -22,6 +22,8 @@ pub enum PluginError {
     Invalid,
     #[error("plugin state changed or unavailable")]
     Stale,
+    #[error("parent checkpoint unavailable")]
+    MissingLineage,
     #[error("duplicate or conflicting publication")]
     Conflict,
     #[error("referenced or missing dependency")]

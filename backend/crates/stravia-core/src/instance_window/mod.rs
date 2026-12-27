@@ -15,11 +15,7 @@ const LIMIT: u64 = 10_000;
 const DEFAULT_FREE_WINDOW_MODE: FreeWindowMode = FreeWindowMode::CountOnly;
 const MODE_ENV: &str = "STRAVIA_INSTANCE_WINDOW_MODE";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FreeWindowMode {
-    Enforce,
-    CountOnly,
-}
+pub(crate) use stravia_runtime_contract::usage::FreeWindowMode;
 
 impl crate::config::GatewayConfig {
     /// 首次设置时尚未创建 Gateway，宿主可在进入设置流程前拒绝非法配置。
@@ -139,7 +135,7 @@ impl InferenceAdmission {
 /// 已取得实例锁的窗口写事务。只能借用当前连接，不能提交、回滚或另开连接。
 pub enum WindowPolicyTx<'a> {
     Sqlite(&'a mut sqlx::WriteTransaction<sqlx::Sqlite>),
-    Postgres(&'a mut sqlx::WriteTransaction<sqlx::Postgres>),
+    Postgres(&'a mut sqlx::postgres::PgTransaction<'static>),
 }
 
 /// 在锁内取样后调用一次；参数是已校验的数据库 Unix 毫秒，返回 true 表示应用上限。

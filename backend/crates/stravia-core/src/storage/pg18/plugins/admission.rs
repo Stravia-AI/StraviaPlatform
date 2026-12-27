@@ -110,7 +110,7 @@ impl Pg18DomainStore {
                 .bind(&a.id)
                 .fetch_optional(&mut *tx)
                 .await?
-                .ok_or(PluginError::Stale)?;
+                .ok_or(PluginError::MissingLineage)?;
                 sqlx::query(
                     "INSERT INTO \
                      vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,\

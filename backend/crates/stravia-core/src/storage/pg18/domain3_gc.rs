@@ -91,18 +91,27 @@ const TURN_NODE: Entity = Entity {
         ),
     ],
 };
-const ENTITIES: &[Entity] = &[
-    TURN_NODE,
-    Entity {
-        table:"native_compactions",key:"id",id_type:"text",
-        referenced:"EXISTS(SELECT FROM turn_node_compactions WHERE record_id=e.id)
+const COMPACTION: Entity = Entity {
+    table: "native_compactions",
+    key: "id",
+    id_type: "text",
+    referenced: "EXISTS(SELECT FROM turn_node_compactions WHERE record_id=e.id)
                  OR EXISTS(SELECT FROM native_compaction_sources WHERE source_id=e.id)",
-        deadline:"coalesce(e.pending_until,e.confirmed_at + $2::bigint * interval '1 millisecond')",
-        releases:&[
-            ("turn_nodes","id","SELECT source_generation_id FROM native_compactions WHERE id=$1"),
-            ("native_compactions","id","SELECT source_id FROM native_compaction_sources WHERE record_id=$1"),
-        ],
-    },
+    deadline: "coalesce(e.pending_until,e.confirmed_at + $2::bigint * interval '1 millisecond')",
+    releases: &[
+        (
+            "turn_nodes",
+            "id",
+            "SELECT source_generation_id FROM native_compactions WHERE id=$1",
+        ),
+        (
+            "native_compactions",
+            "id",
+            "SELECT source_id FROM native_compaction_sources WHERE record_id=$1",
+        ),
+    ],
+};
+const ENTITIES: &[Entity] = &[TURN_NODE, COMPACTION,
     Entity {
         table:"history_markers",key:"reference",id_type:"text",
         referenced:"EXISTS(SELECT FROM turn_node_markers WHERE reference=e.reference)
@@ -219,6 +228,13 @@ impl Pg18DomainStore {
             ENTITIES,
         )
         .await
+    }
+    pub(crate) async fn collect_compactions(
+        pool: &sqlx::PgPool,
+        retention: Duration,
+    ) -> anyhow::Result<u64> {
+        let stats = Self::collect(pool, 256, retention, std::slice::from_ref(&COMPACTION)).await?;
+        Ok(stats.deleted as u64)
     }
     pub(crate) async fn collect_turns(
         pool: &sqlx::PgPool,

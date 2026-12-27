@@ -3,6 +3,42 @@
 //! content_digest 去重可能让多个引用共享同一对象。发布落败、替换或失效均不删除
 //! artifacts 行或 backend_key；由 artifact 过期回收流程统一清理对象。
 use super::{AudioTranscriptDerivativeStore, Pg18DomainStore};
+use stravia_media::store::{MediaMappings, MediaStoreError};
+#[async_trait::async_trait]
+impl MediaMappings for Pg18DomainStore {
+    async fn publish(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+        target: &str,
+    ) -> Result<bool, MediaStoreError> {
+        self.publish_at(
+            principal,
+            source,
+            Derivative::Media { profile },
+            target,
+            None,
+            None,
+        )
+        .await
+        .map_err(|e| MediaStoreError::Storage(e.to_string()))
+    }
+    async fn lookup(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+    ) -> Result<Option<String>, MediaStoreError> {
+        self.live_derivative(principal, source, "media", Some(profile))
+            .await
+            .map(|row| row.map(|r| r.derivative_artifact_id))
+            .map_err(|e| MediaStoreError::Storage(e.to_string()))
+    }
+    async fn expires_at(&self, principal: &str, source: &str) -> sqlx::Result<Option<i64>> {
+        sqlx::query_scalar("SELECT (extract(epoch FROM expires_at)*1000)::bigint FROM artifacts WHERE principal=$1 AND id=$2 AND state='ready'").bind(principal).bind(source).fetch_optional(self.pool.primary()).await
+    }
+}
 use anyhow::Context;
 use anyhow::ensure;
 use stravia_runtime_contract::principal::PrincipalScope;

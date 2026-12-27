@@ -65,35 +65,46 @@ impl Pg18DomainStore {
         scope: &PrincipalScope,
         record: &NewCompaction<'_>,
     ) -> anyhow::Result<()> {
-        let principal = scope.canonical_storage_key();
-        let mut tx = self.pool.primary().begin().await?;
-        lock_checkpoint(&mut tx, &principal, record.checkpoint).await?;
+        Self::insert_compaction_for(
+            &sqlx::PgPool::from_native(self.pool.primary().clone()),
+            &scope.canonical_storage_key(),
+            record,
+        )
+        .await
+    }
+    pub(crate) async fn insert_compaction_for(
+        pool: &sqlx::PgPool,
+        principal: &str,
+        record: &NewCompaction<'_>,
+    ) -> anyhow::Result<()> {
+        let mut tx = pool.migration_pool().begin().await?;
+        lock_checkpoint(&mut tx, principal, record.checkpoint).await?;
         if let Some(id) = record.generation {
             sqlx::query(
                 "SELECT n.id FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id
                 WHERE n.id=$1 AND s.principal=$2 AND n.kind='response' AND NOT n.deleting FOR KEY SHARE OF n",
             )
             .bind(id)
-            .bind(&principal)
+            .bind(principal)
             .fetch_optional(&mut *tx)
             .await?
             .context("source generation unavailable")?;
         }
         let sources = sqlx::query("SELECT id FROM native_compactions WHERE principal=$1 AND id=ANY($2) ORDER BY id FOR KEY SHARE")
-            .bind(&principal).bind(record.sources).fetch_all(&mut *tx).await?;
+            .bind(principal).bind(record.sources).fetch_all(&mut *tx).await?;
         ensure!(
             sources.len() == record.sources.len(),
             "duplicate or unavailable compaction sources"
         );
         sqlx::query("INSERT INTO native_compactions(id,principal,source_generation_id,operation_id,payload,created_at,pending_until,gc_candidate_at,atomic_checkpoint_id)
             VALUES($1,$2,$3,$4,$5,clock_timestamp(),$6,$6,$7)")
-            .bind(record.id).bind(&principal).bind(record.generation).bind(record.operation).bind(record.payload)
+            .bind(record.id).bind(principal).bind(record.generation).bind(record.operation).bind(record.payload)
             .bind(record.pending_until).bind(record.checkpoint).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO native_compaction_sources(record_id,source_id) SELECT $1,unnest($2::text[])")
             .bind(record.id).bind(record.sources).execute(&mut *tx).await?;
         for state in record.states {
             sqlx::query("INSERT INTO native_compaction_states(record_id,principal,native_identity,fingerprint,state_payload) VALUES($1,$2,$3,$4,$5)")
-                .bind(record.id).bind(&principal).bind(state.identity).bind(state.fingerprint).bind(state.payload).execute(&mut *tx).await?;
+                .bind(record.id).bind(principal).bind(state.identity).bind(state.fingerprint).bind(state.payload).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -114,9 +125,23 @@ impl Pg18DomainStore {
         fingerprint: &str,
         identity: Option<&str>,
     ) -> sqlx::Result<Vec<(Value, Value)>> {
+        Self::match_compactions_for(
+            &sqlx::PgPool::from_native(self.pool.primary().clone()),
+            &scope.canonical_storage_key(),
+            fingerprint,
+            identity,
+        )
+        .await
+    }
+    pub(crate) async fn match_compactions_for(
+        pool: &sqlx::PgPool,
+        principal: &str,
+        fingerprint: &str,
+        identity: Option<&str>,
+    ) -> sqlx::Result<Vec<(Value, Value)>> {
         sqlx::query_as("SELECT c.payload,s.state_payload FROM native_compaction_states s JOIN native_compactions c ON c.id=s.record_id
             WHERE s.principal=$1 AND c.principal=$1 AND (s.fingerprint=$2 OR s.native_identity=$3) LIMIT 257")
-            .bind(scope.canonical_storage_key()).bind(fingerprint).bind(identity).fetch_all(self.pool.primary()).await
+            .bind(principal).bind(fingerprint).bind(identity).fetch_all(pool).await
     }
 
     pub async fn claim_confirmation(

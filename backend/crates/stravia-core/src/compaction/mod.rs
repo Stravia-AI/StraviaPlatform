@@ -401,6 +401,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pg18_compaction_roundtrip() -> anyhow::Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let store = Compaction::postgres(pool.clone());
+        let owner = Principal::new("owner");
+        store
+            .register(&owner, registration("operation-a"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .resolve(&Principal::new("other"), &[state()])
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let resolved = store.resolve(&owner, &[state()]).await.unwrap().unwrap();
+        assert_eq!(resolved.operation_id, "operation-a");
+        store
+            .confirm_delivery(&owner, &resolved.record_ids)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .sweep(
+                    chrono::Utc::now().timestamp_millis(),
+                    Duration::from_secs(60)
+                )
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM native_compactions WHERE confirmed_at IS NOT NULL"
+            )
+            .fetch_one(&pool)
+            .await?,
+            1
+        );
+        db.cleanup().await
+    }
+    #[tokio::test]
     async fn independent_unknown_sources_cannot_overwrite_one_state() {
         let store = store().await;
         let owner = Principal::new("owner");

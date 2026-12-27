@@ -2374,7 +2374,79 @@ async fn pg18_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
         db.pool().clone(),
     ));
+    model_turn_cursor_scenario(&storage).await?;
+    same_epoch_reset_invalidates_absent_cell_fence(&storage).await?;
+    same_admission_checkpoint_scenario(&storage).await?;
     scenario(storage).await?;
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn pg18_admission_distinguishes_missing_checkpoint_and_stale_writers() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+        db.pool().clone(),
+    ));
+    let store = storage.vendor_plugins();
+    let epoch = storage.prompt_admissions().history_epoch().await?;
+    let prompt = crate::storage::PromptAdmission {
+        id: "missing-parent".into(),
+        principal: "alice".into(),
+        parent_id: None,
+        atomic_lineage_created: true,
+        ordinal: 1,
+        user_turn_index: Some(1),
+        dialogue_prompt_index: Some(1),
+        context_window_id: None,
+        context_window_index: None,
+        created_at_ms: 1,
+        conversation_id: "conversation".into(),
+        conversation_created_at_ms: 1,
+        logical_turn_id: "turn".into(),
+        logical_turn_created_at_ms: 1,
+        user_prompt_id: Some("turn".into()),
+        user_prompt_created_at_ms: Some(1),
+        history_count: 1,
+        prefix_digest: "prefix".into(),
+        controls_digest: "controls".into(),
+    };
+    for expected in [epoch, epoch + 1] {
+        let error = store
+            .fork_atomic_state_and_insert_prompt_admission(
+                Some("gone".into()),
+                ROOT_LEASE.into(),
+                expected,
+                prompt.clone(),
+            )
+            .await
+            .unwrap_err();
+        let error = error.downcast::<PluginStorageError>()?;
+        if expected == epoch {
+            assert!(matches!(error, PluginStorageError::MissingLineage));
+        } else {
+            assert!(matches!(error, PluginStorageError::StaleOperation));
+        }
+    }
+    store
+        .fork_atomic_state_and_insert_prompt_admission(
+            None,
+            ROOT_LEASE.into(),
+            epoch,
+            prompt.clone(),
+        )
+        .await?;
+    sqlx::query("UPDATE vendor_atomic_leases SET expires_at='epoch' WHERE admission_id=$1")
+        .bind(&prompt.id)
+        .execute(db.pool().primary())
+        .await?;
+    let error = store
+        .fork_atomic_state_and_insert_prompt_admission(None, ROOT_LEASE.into(), epoch, prompt)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PluginStorageError>(),
+        Some(PluginStorageError::StaleOperation)
+    ));
     db.cleanup().await
 }
 

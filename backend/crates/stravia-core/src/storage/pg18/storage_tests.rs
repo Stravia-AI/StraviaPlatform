@@ -27,6 +27,142 @@ async fn fixture() -> Result<(Pg18V2TestDb, Pg18DomainStore)> {
 }
 
 #[tokio::test]
+async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
+    use super::provider_allowances::AllowanceSample;
+    let (db, _) = fixture().await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let now = chrono::Utc::now().timestamp_millis();
+    let sample = |key: &str, at: i64| AllowanceSample {
+        id: format!("{key}-{at}"),
+        provider_id: "p".into(),
+        allowance_key: key.into(),
+        sampled_at: at,
+        used_value: None,
+        remaining_value: None,
+        limit_value: None,
+        used_percent: Some(25.),
+        amount_unit: None,
+        currency: None,
+        reset_at: Some(now + 86400000),
+    };
+    AllowanceSample::record(&pool, vec![sample("account", now), sample("model", now)], 0).await?;
+    assert_eq!(AllowanceSample::latest(&pool, "p", now).await?.len(), 2);
+    assert!(
+        AllowanceSample::latest(&pool, "p", now + 1)
+            .await?
+            .is_empty()
+    );
+    assert!(AllowanceSample::latest(&pool, "other", 0).await?.is_empty());
+    AllowanceSample::record(&pool, vec![sample("account", now + 1)], 0).await?;
+    assert_eq!(
+        AllowanceSample::latest(&pool, "p", 0).await?,
+        vec![sample("account", now + 1)]
+    );
+    assert_eq!(
+        AllowanceSample::history(&pool, "p", "model", 0).await?,
+        vec![sample("model", now)]
+    );
+    AllowanceSample::cleanup(&pool, now + 1).await?;
+    assert!(
+        AllowanceSample::history(&pool, "p", "model", 0)
+            .await?
+            .is_empty()
+    );
+    sqlx::query("DELETE FROM providers WHERE id='p'")
+        .execute(&pool)
+        .await?;
+    assert!(AllowanceSample::latest(&pool, "p", 0).await?.is_empty());
+    db.cleanup().await
+}
+#[tokio::test]
+async fn pg18_definition_synchronization() -> Result<()> {
+    let (db, _) = fixture().await?;
+    let registry = crate::agent::AgentDefinitionRegistry::postgres(sqlx::PgPool::from_native(
+        db.pool().primary().clone(),
+    ));
+    let spec = stravia_media::media_definition();
+    for _ in 0..2 {
+        registry
+            .synchronize(vec![spec.clone(), stravia_media::audio_definition()])
+            .await?;
+    }
+    assert_eq!(
+        registry.load_revision(&spec.id, spec.revision).await?.id,
+        spec.id
+    );
+    let (config, rev, _) = registry.media_snapshot(&spec.id, None).await?;
+    let next = registry
+        .replace_media(&spec.id, rev, &config, None)
+        .await?
+        .context("revision lost")?;
+    assert!(next > rev);
+    assert!(
+        registry
+            .replace_media(&spec.id, rev, &config, None)
+            .await?
+            .is_none()
+    );
+    registry.patch_config(&spec.id, config).await?;
+    assert!(registry.media_snapshot(&spec.id, None).await?.1 > next);
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn pg18_credential_roundtrip() -> Result<()> {
+    use stravia_credential_protection::{
+        CustomRuleInput, CustomRuleSpec, SqlCustomRuleStore,
+        store::{DetectedSecret, MappingStore, SqlMappingStore},
+    };
+    let (db, _) = fixture().await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let rules = SqlCustomRuleStore::postgres(pool.clone());
+    let input = CustomRuleInput {
+        name: "local rule".into(),
+        description: String::new(),
+        enabled: true,
+        spec: CustomRuleSpec::Simple {
+            text: "example marker".into(),
+        },
+    };
+    let rule = rules.create(input.clone()).await?;
+    assert_eq!(rules.list().await?[0].id, rule.id);
+    let updated = rules.update(&rule.id, input).await?;
+    assert!(
+        rules
+            .unchanged_enabled(&std::collections::HashMap::from([(
+                rule.id.as_str(),
+                updated.updated_at + 1
+            )]))
+            .await?
+    );
+    let mappings = SqlMappingStore::postgres(pool);
+    let owner = Principal::new("owner");
+    let detected = [DetectedSecret {
+        secret: "example marker".into(),
+        rule_ids: vec![rule.id.clone()],
+    }];
+    let reference = mappings.intern(&owner, &detected).await?.mappings[0]
+        .reference
+        .clone();
+    assert!(mappings.intern(&owner, &detected).await?.created.is_empty());
+    mappings.publish(&owner, &[reference]).await?;
+    assert_eq!(
+        mappings.active(&owner).await?[0].rule_ids.as_slice(),
+        &[rule.id]
+    );
+    assert_eq!(
+        mappings
+            .sweep(
+                chrono::Utc::now().timestamp_millis() + 86400000,
+                std::time::Duration::from_secs(60)
+            )
+            .await?,
+        1
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn plugin_pool_is_not_a_legacy_gateway_pool() -> Result<()> {
     let (db, store) = fixture().await?;
     assert!(store.vendor_plugins().postgres_pool().is_none());

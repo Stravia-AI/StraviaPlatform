@@ -3,7 +3,7 @@
 //! 8 分片仅供运维按完整 UTC 分钟汇总 SUM(request_count)，不参与准入或回填迁移历史。
 //! 只有在能无损还原毫秒边界后才能取消 CountOnly 的实例行锁（ADR-0118）。
 use crate::instance_window::WindowError;
-use stravia_db::{DbPool, PgExtensionTx};
+use stravia_db::PgExtensionTx;
 use stravia_runtime_contract::db::{DbError, ExtensionTx};
 
 pub(crate) struct Ledger<'a> {
@@ -15,8 +15,8 @@ fn unavailable(error: DbError) -> WindowError {
     WindowError::Unavailable
 }
 impl<'a> Ledger<'a> {
-    pub(crate) async fn lock(pool: &DbPool, instance: &'a str) -> Result<Self, WindowError> {
-        let mut tx = pool.begin_tx().await.map_err(unavailable)?;
+    pub(crate) async fn lock(pool: &sqlx::PgPool, instance: &'a str) -> Result<Self, WindowError> {
+        let mut tx = PgExtensionTx::new(pool.migration_pool().begin().await?);
         let conn = &mut **tx.as_inner_mut();
         sqlx::query("SET LOCAL lock_timeout = '2s'")
             .execute(&mut *conn)
@@ -35,6 +35,9 @@ impl<'a> Ledger<'a> {
             sqlx::query(LOCK).bind(instance).fetch_one(conn).await?;
         }
         Ok(Self { tx, instance })
+    }
+    pub(crate) fn transaction(&mut self) -> &mut sqlx::postgres::PgTransaction<'static> {
+        self.tx.as_inner_mut()
     }
     pub(crate) fn policy_tx(&mut self) -> &mut dyn ExtensionTx {
         &mut self.tx

@@ -648,7 +648,7 @@ impl PluginStore {
                 }
             }
             if impact.private_state {
-                sqlx::query("DELETE FROM vendor_atomic_provider_fences WHERE provider_id=$1").bind(&impact.provider_id).execute(&mut *tx).await.map_err(storage_error)?;
+                sqlx::query("UPDATE vendor_atomic_provider_fences SET generation=generation+1 WHERE provider_id=$1").bind(&impact.provider_id).execute(&mut *tx).await.map_err(storage_error)?;
                 sqlx::query("DELETE FROM vendor_atomic_journal_pins WHERE node_id IN (SELECT node_id FROM vendor_atomic_journal_nodes WHERE vendor_id=$1 AND provider_id=$2)")
                     .bind(&reset.expected_vendor).bind(&impact.provider_id).execute(&mut *tx).await.map_err(storage_error)?;
                 for sql in ["DELETE FROM vendor_atomic_cells WHERE provider_id=$1 AND vendor_id=$2", "DELETE FROM vendor_atomic_checkpoint_cells WHERE provider_id=$1 AND vendor_id=$2"] {

@@ -24,7 +24,7 @@ fn elapsed_ms() -> i64 {
 
 enum Backend {
     Sqlite(sqlx::SqlitePool),
-    Postgres(sqlx::PgPool),
+    Postgres(super::store_pg18::Pg18Window),
 }
 
 // 限制包括连接池在内的同步等待。PG 还须在服务端中止锁等待，否则取消 future 后
@@ -36,38 +36,6 @@ async fn bounded<T>(work: impl Future<Output = Result<T, WindowError>>) -> Resul
             tracing::warn!("instance window transaction timed out");
             WindowError::Unavailable
         })?
-}
-
-async fn begin_postgres(
-    pool: &sqlx::PgPool,
-) -> Result<sqlx::WriteTransaction<sqlx::Postgres>, WindowError> {
-    let mut tx = pool.begin_write().await?;
-    sqlx::query("SET LOCAL lock_timeout = '2s'")
-        .execute(&mut *tx)
-        .await?;
-    Ok(tx)
-}
-
-async fn lock_postgres(
-    tx: &mut sqlx::WriteTransaction<sqlx::Postgres>,
-    instance: &str,
-) -> Result<i64, WindowError> {
-    const LOCK: &str =
-        "SELECT last_at_ms FROM instance_window_clock WHERE instance_id=$1 FOR UPDATE";
-    if let Some(last) = sqlx::query_scalar(LOCK)
-        .bind(instance)
-        .fetch_optional(&mut **tx)
-        .await?
-    {
-        return Ok(last);
-    }
-    // 首次并发初始化：冲突时等另一事务退出，再用新语句快照取得已提交的高水位。
-    sqlx::query("INSERT INTO instance_window_clock (instance_id,last_at_ms) VALUES ($1,0) ON CONFLICT (instance_id) DO NOTHING")
-        .bind(instance).execute(&mut **tx).await?;
-    Ok(sqlx::query_scalar(LOCK)
-        .bind(instance)
-        .fetch_one(&mut **tx)
-        .await?)
 }
 
 async fn lock_sqlite(
@@ -103,7 +71,11 @@ impl WindowStore {
             mode,
             backend: match sqlite {
                 Some(pool) => Backend::Sqlite(pool),
-                None => Backend::Postgres(postgres.expect("Gateway requires a SQL store")),
+                None => Backend::Postgres(super::store_pg18::Pg18Window::from_primary(
+                    postgres.expect("Gateway requires a SQL store"),
+                    instance.clone(),
+                    mode,
+                )),
             },
             instance,
             anchor: (elapsed_ms(), chrono::Utc::now().timestamp_millis()),
@@ -149,14 +121,12 @@ fn instance_window_sleep_advances_elapsed_but_does_not_allow_rollback() {
     );
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation {
-    Check,
-    Admit,
-    Status,
-}
+use super::store_pg18::Operation;
 
 impl Window {
+    pub(super) fn provider(&self) -> Option<&Arc<dyn WindowPolicyProvider>> {
+        self.store.provider.get()
+    }
     pub(crate) fn install_policy_provider(
         &self,
         provider: Arc<dyn WindowPolicyProvider>,
@@ -274,13 +244,7 @@ impl Window {
                 "SELECT CAST(round(unixepoch('subsec')*1000) AS INTEGER)",
                 "INSERT INTO instance_window_clock(last_at_ms,instance_id) VALUES ($1,$2) ON CONFLICT(instance_id) DO UPDATE SET last_at_ms=excluded.last_at_ms"
             ),
-            Backend::Postgres(pool) => run!(
-                begin_postgres(pool),
-                lock_postgres,
-                Postgres,
-                "SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
-                "UPDATE instance_window_clock SET last_at_ms=$1 WHERE instance_id=$2"
-            ),
+            Backend::Postgres(window) => window.transaction(operation, confirm, Some(self)).await,
         }
     }
 }

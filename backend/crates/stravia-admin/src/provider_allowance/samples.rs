@@ -32,20 +32,7 @@ pub(super) fn scoped_items(
 
 pub(super) const SAMPLE_RETENTION_MILLIS: i64 = 14 * 24 * 60 * 60 * 1000;
 
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
-pub(crate) struct AllowanceSample {
-    pub id: String,
-    pub provider_id: String,
-    pub allowance_key: String,
-    pub sampled_at: i64,
-    pub used_value: Option<f64>,
-    pub remaining_value: Option<f64>,
-    pub limit_value: Option<f64>,
-    pub used_percent: Option<f64>,
-    pub amount_unit: Option<String>,
-    pub currency: Option<String>,
-    pub reset_at: Option<i64>,
-}
+pub(crate) use stravia_core::storage::pg18::provider_allowances::AllowanceSample;
 
 #[derive(Clone)]
 pub(crate) enum AllowanceSampleStore {
@@ -139,36 +126,7 @@ impl AllowanceSampleStore {
                     .await?;
                 transaction.commit().await?;
             }
-            Self::Postgres(pool) => {
-                let mut transaction = pool.begin().await?;
-                for sample in samples {
-                    sqlx::query(
-                        "INSERT INTO provider_allowance_samples (
-                            id, provider_id, allowance_key, sampled_at, used_value,
-                            remaining_value, limit_value, used_percent, amount_unit,
-                            currency, reset_at
-                         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-                    )
-                    .bind(sample.id)
-                    .bind(sample.provider_id)
-                    .bind(sample.allowance_key)
-                    .bind(sample.sampled_at)
-                    .bind(sample.used_value)
-                    .bind(sample.remaining_value)
-                    .bind(sample.limit_value)
-                    .bind(sample.used_percent)
-                    .bind(sample.amount_unit)
-                    .bind(sample.currency)
-                    .bind(sample.reset_at)
-                    .execute(&mut *transaction)
-                    .await?;
-                }
-                sqlx::query("DELETE FROM provider_allowance_samples WHERE sampled_at < $1")
-                    .bind(cutoff)
-                    .execute(&mut *transaction)
-                    .await?;
-                transaction.commit().await?;
-            }
+            Self::Postgres(pool) => AllowanceSample::record(pool, samples, cutoff).await?,
         }
         Ok(())
     }
@@ -189,12 +147,7 @@ impl AllowanceSampleStore {
                     .await?;
                 connection.commit().await?;
             }
-            Self::Postgres(pool) => {
-                sqlx::query("DELETE FROM provider_allowance_samples WHERE sampled_at < $1")
-                    .bind(cutoff)
-                    .execute(pool)
-                    .await?;
-            }
+            Self::Postgres(pool) => AllowanceSample::cleanup(pool, cutoff).await?,
         }
         Ok(())
     }
@@ -232,13 +185,7 @@ impl AllowanceSampleStore {
                     .fetch_all(pool)
                     .await?
             }
-            Self::Postgres(pool) => {
-                sqlx::query_as(SQL)
-                    .bind(provider_id)
-                    .bind(since)
-                    .fetch_all(pool)
-                    .await?
-            }
+            Self::Postgres(pool) => AllowanceSample::latest(pool, provider_id, since).await?,
         })
     }
 
@@ -276,19 +223,7 @@ impl AllowanceSampleStore {
                 .await?
             }
             Self::Postgres(pool) => {
-                sqlx::query_as::<_, AllowanceSample>(
-                    "SELECT id, provider_id, allowance_key, sampled_at, used_value,
-                            remaining_value, limit_value, used_percent, amount_unit,
-                            currency, reset_at
-                     FROM provider_allowance_samples
-                     WHERE provider_id = $1 AND allowance_key = $2 AND sampled_at >= $3
-                     ORDER BY sampled_at ASC, id ASC",
-                )
-                .bind(provider_id)
-                .bind(allowance_key)
-                .bind(since)
-                .fetch_all(pool)
-                .await?
+                AllowanceSample::history(pool, provider_id, allowance_key, since).await?
             }
         };
         samples.sort_by(|left, right| {
@@ -443,45 +378,6 @@ mod tests {
             .await?;
         connection.commit().await?;
         assert!(store.latest_snapshot("provider-1", 0).await?.is_empty());
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn postgres_sample_store_contract_when_configured() -> anyhow::Result<()> {
-        let Some(url) = std::env::var("DB_URL")
-            .ok()
-            .or_else(|| std::env::var("DATABASE_URL").ok())
-        else {
-            return Ok(());
-        };
-        let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_allowance_test",
-            2,
-        )
-        .await?;
-        let pool = isolated.pool.clone();
-        sqlx::query(
-            "INSERT INTO providers (id, name, protocol, base_url, api_key)
-             VALUES ($1, $2, $3, $4, $5)",
-        )
-        .bind("provider-1")
-        .bind("Provider 1")
-        .bind("openai-compatible")
-        .bind("https://example.test")
-        .bind("secret")
-        .execute(&pool)
-        .await?;
-
-        let store = AllowanceSampleStore::postgres(pool.clone());
-        assert_sql_store_contract(store.clone()).await?;
-        sqlx::query("DELETE FROM providers WHERE id = $1")
-            .bind("provider-1")
-            .execute(&pool)
-            .await?;
-        assert!(store.latest_snapshot("provider-1", 0).await?.is_empty());
-
-        isolated.close().await?;
         Ok(())
     }
 }

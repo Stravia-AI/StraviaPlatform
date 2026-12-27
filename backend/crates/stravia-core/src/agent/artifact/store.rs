@@ -25,6 +25,8 @@ pub struct LocalArtifactStore {
     s3: Arc<arc_swap::ArcSwapOption<s3_client::S3Client>>,
     settings: Arc<arc_swap::ArcSwap<ArtifactSettings>>,
     lock_pool: Option<PgPool>,
+    // PG 单请求上传的授权只属于本次 ingest，不落库、不跨请求共享。
+    pg_upload: Option<ArtifactUpload>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -73,6 +75,7 @@ impl sqlite_batch::Job for RetentionUpdate {
 struct UploadRow {
     artifact_id: String,
     principal: String,
+    #[sqlx(default)]
     token_hash: String,
     declared_size: i64,
     expires_at: i64,
@@ -123,6 +126,7 @@ impl LocalArtifactStore {
         Self {
             database: ArtifactDatabase::Sqlite(pool),
             lock_pool: None,
+            pg_upload: None,
             s3: Default::default(),
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -139,6 +143,7 @@ impl LocalArtifactStore {
         Self {
             database: ArtifactDatabase::Postgres(pool),
             lock_pool: Some(lock_pool),
+            pg_upload: None,
             s3: Default::default(),
             root: Arc::new(root.into()),
             upload_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -368,9 +373,11 @@ impl LocalArtifactStore {
             }
             ArtifactDatabase::Postgres(pool) => {
                 sqlx::query_as(
-                    "SELECT u.artifact_id, u.principal, u.token_hash, u.declared_size, \
-     u.expires_at, a.mime_type, u.created_at, a.expires_at AS artifact_expires_at \
-     FROM artifact_uploads u JOIN artifacts a ON a.id = u.artifact_id WHERE u.id = $1",
+                    "SELECT id AS artifact_id, principal, size AS declared_size, mime_type,
+                     (extract(epoch FROM staging_expires_at)*1000)::bigint AS expires_at,
+                     (extract(epoch FROM created_at)*1000)::bigint AS created_at,
+                     (extract(epoch FROM expires_at)*1000)::bigint AS artifact_expires_at
+                     FROM artifacts WHERE id=$1 AND is_staged",
                 )
                 .bind(upload_id)
                 .fetch_optional(pool)
@@ -389,7 +396,13 @@ impl LocalArtifactStore {
         if row.principal != principal.continuation_key() {
             return Err(ArtifactError::Forbidden);
         }
-        if row.token_hash != sha256_hex(token.as_bytes()) {
+        let authorized = match &self.database {
+            ArtifactDatabase::Sqlite(_) => row.token_hash == sha256_hex(token.as_bytes()),
+            ArtifactDatabase::Postgres(_) => self.pg_upload.as_ref().is_some_and(|upload| {
+                upload.upload_id == row.artifact_id && upload.upload_token == token
+            }),
+        };
+        if !authorized {
             return Err(ArtifactError::Unauthorized);
         }
         if row.expires_at <= self.now() {
@@ -407,7 +420,10 @@ impl LocalArtifactStore {
     ) -> Result<ArtifactUpload, ArtifactError> {
         validate_upload_request(&request)?;
         let artifact_id = ArtifactId::new(new_type_id(prefix::UPL));
-        let upload_id = new_type_id(prefix::UPL);
+        let upload_id = match self.database {
+            ArtifactDatabase::Sqlite(_) => new_type_id(prefix::UPL),
+            ArtifactDatabase::Postgres(_) => artifact_id.as_str().to_owned(),
+        };
         let upload_token = hex_bytes(&rand::random::<[u8; 32]>());
         let token_hash = sha256_hex(upload_token.as_bytes());
         let created_at = self.now();
@@ -471,8 +487,8 @@ impl LocalArtifactStore {
                     .await
                     .map_err(storage_error)?;
                 let (active_uploads, staged_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), LEAST(COALESCE(SUM(declared_size), 0), $3::bigint)::bigint FROM artifact_uploads \
-             WHERE principal = $1 AND expires_at > $2",
+            "SELECT COUNT(*), LEAST(COALESCE(SUM(size), 0), $3::bigint)::bigint FROM artifacts
+             WHERE principal = $1 AND is_staged AND staging_expires_at > to_timestamp($2::bigint/1000.0)",
         )
         .bind(&principal_key)
         .bind(created_at)
@@ -483,8 +499,8 @@ impl LocalArtifactStore {
                 validate_staging_quota(active_uploads, staged_bytes, request.size)?;
                 sqlx::query(
                     "INSERT INTO artifacts \
-             (id, principal, mime_type, size, backend_key, state, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, 'staging', $6, $7)",
+             (id, principal, mime_type, size, backend_key, state, expires_at, created_at, staging_expires_at)
+             VALUES ($1, $2, $3, $4, $5, 'staging', to_timestamp($6::bigint/1000.0), to_timestamp($7::bigint/1000.0), to_timestamp($8::bigint/1000.0))",
                 )
                 .bind(artifact_id.as_str())
                 .bind(&principal_key)
@@ -493,21 +509,7 @@ impl LocalArtifactStore {
                 .bind(&backend_key)
                 .bind(artifact_expires_at)
                 .bind(created_at)
-                .execute(&mut *transaction)
-                .await
-                .map_err(storage_error)?;
-                sqlx::query(
-                    "INSERT INTO artifact_uploads \
-             (id, artifact_id, principal, token_hash, declared_size, expires_at, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                )
-                .bind(&upload_id)
-                .bind(artifact_id.as_str())
-                .bind(&principal_key)
-                .bind(&token_hash)
-                .bind(request.size as i64)
                 .bind(upload_expires_at)
-                .bind(created_at)
                 .execute(&mut *transaction)
                 .await
                 .map_err(storage_error)?;
@@ -610,37 +612,21 @@ impl LocalArtifactStore {
             return Err(storage_error(error));
         }
         let etag = hex_bytes(&digest.finalize());
-        match &self.database {
-            ArtifactDatabase::Sqlite(pool) => {
-                let mut connection = pool.begin_write().await.map_err(storage_error)?;
-                sqlx::query(
-                    "INSERT INTO artifact_upload_parts (upload_id, part_number, etag, size) \
+        if let ArtifactDatabase::Sqlite(pool) = &self.database {
+            let mut connection = pool.begin_write().await.map_err(storage_error)?;
+            sqlx::query(
+                "INSERT INTO artifact_upload_parts (upload_id, part_number, etag, size) \
              VALUES (?, ?, ?, ?) ON CONFLICT(upload_id, part_number) \
              DO UPDATE SET etag = excluded.etag, size = excluded.size",
-                )
-                .bind(upload_id)
-                .bind(i64::from(part_number))
-                .bind(&etag)
-                .bind(size as i64)
-                .execute(&mut *connection)
-                .await
-                .map_err(storage_error)?;
-                connection.commit().await.map_err(storage_error)?;
-            }
-            ArtifactDatabase::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO artifact_upload_parts (upload_id, part_number, etag, size) \
-             VALUES ($1, $2, $3, $4) ON CONFLICT(upload_id, part_number) \
-             DO UPDATE SET etag = EXCLUDED.etag, size = EXCLUDED.size",
-                )
-                .bind(upload_id)
-                .bind(i64::from(part_number))
-                .bind(&etag)
-                .bind(size as i64)
-                .execute(pool)
-                .await
-                .map_err(storage_error)?;
-            }
+            )
+            .bind(upload_id)
+            .bind(i64::from(part_number))
+            .bind(&etag)
+            .bind(size as i64)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage_error)?;
+            connection.commit().await.map_err(storage_error)?;
         }
         let idle_ttl = row.expires_at.saturating_sub(row.created_at);
         let refreshed_expiry = self.now().saturating_add(idle_ttl);
@@ -656,7 +642,7 @@ impl LocalArtifactStore {
                 connection.commit().await.map_err(storage_error)?;
             }
             ArtifactDatabase::Postgres(pool) => {
-                sqlx::query("UPDATE artifact_uploads SET expires_at = $1 WHERE id = $2")
+                sqlx::query("UPDATE artifacts SET staging_expires_at = to_timestamp($1::bigint/1000.0) WHERE id = $2 AND is_staged")
                     .bind(refreshed_expiry)
                     .bind(upload_id)
                     .execute(pool)
@@ -699,7 +685,11 @@ impl LocalArtifactStore {
                 ));
             }
         }
-        let stored = self.load_parts(upload_id).await?;
+        let stored = match self.database {
+            ArtifactDatabase::Sqlite(_) => self.load_parts(upload_id).await?,
+            // ingest 只写一个分片；下方组装时重新计算摘要、核对长度。
+            ArtifactDatabase::Postgres(_) => parts.to_vec(),
+        };
         if stored != expected {
             return Err(ArtifactError::Invalid(
                 "Artifact part manifest does not match uploaded parts".into(),
@@ -970,13 +960,14 @@ impl ArtifactStore for LocalArtifactStore {
                 connection.commit().await.map_err(storage_error)?;
             }
             ArtifactDatabase::Postgres(pool) => {
-                sqlx::query("DELETE FROM artifact_download_grants WHERE expires_at<=$1")
+                sqlx::query("DELETE FROM artifact_download_grants WHERE expires_at<=to_timestamp($1::bigint/1000.0)")
                     .bind(now)
                     .execute(pool)
                     .await
                     .map_err(storage_error)?;
             }
         }
+        let mut affected = 0_u64;
         let expired_uploads: Vec<(String, String)> = match &self.database {
             ArtifactDatabase::Sqlite(pool) => {
                 sqlx::query_as("SELECT id, artifact_id FROM artifact_uploads WHERE expires_at <= ?")
@@ -986,7 +977,7 @@ impl ArtifactStore for LocalArtifactStore {
             }
             ArtifactDatabase::Postgres(pool) => {
                 sqlx::query_as(
-                    "SELECT id, artifact_id FROM artifact_uploads WHERE expires_at <= $1",
+                    "SELECT id, id FROM artifacts WHERE is_staged AND staging_expires_at <= to_timestamp($1::bigint/1000.0)",
                 )
                 .bind(now)
                 .fetch_all(pool)
@@ -1018,11 +1009,14 @@ impl ArtifactStore for LocalArtifactStore {
                     connection.commit().await.map_err(storage_error)?;
                 }
                 ArtifactDatabase::Postgres(pool) => {
-                    sqlx::query("DELETE FROM artifact_uploads WHERE id = $1")
+                    self.remove_object(upload_id).await?;
+                    let deleted = sqlx::query("DELETE FROM artifacts WHERE id=$1 AND is_staged")
                         .bind(upload_id)
                         .execute(pool)
                         .await
-                        .map_err(storage_error)?;
+                        .map_err(storage_error)?
+                        .rows_affected();
+                    affected += deleted;
                 }
             }
         }
@@ -1040,9 +1034,8 @@ impl ArtifactStore for LocalArtifactStore {
             }
             ArtifactDatabase::Postgres(pool) => {
                 sqlx::query_as(
-                    "SELECT a.id, a.state, u.id FROM artifacts a \
-     LEFT JOIN artifact_uploads u ON u.artifact_id = a.id \
-     WHERE a.expires_at <= $1 AND (a.state='ready' OR u.id IS NULL)",
+                    "SELECT id, state, NULL::text FROM artifacts WHERE
+                     state='ready' AND expires_at<=to_timestamp($1::bigint/1000.0)",
                 )
                 .bind(now)
                 .fetch_all(pool)
@@ -1050,7 +1043,6 @@ impl ArtifactStore for LocalArtifactStore {
             }
         }
         .map_err(storage_error)?;
-        let mut affected = 0_u64;
         for (artifact_id, state, upload_id) in expired_artifacts {
             if state != "ready" && state != "staging" {
                 return Err(ArtifactError::Storage(format!(
@@ -1085,28 +1077,20 @@ impl ArtifactStore for LocalArtifactStore {
                     }
                 }
             }
-            let result = match &self.database {
-                ArtifactDatabase::Sqlite(pool) => {
-                    let mut connection = pool.begin_write().await.map_err(storage_error)?;
-                    let affected = sqlx::query("DELETE FROM artifacts WHERE id = ?")
-                        .bind(&artifact_id)
-                        .execute(&mut *connection)
-                        .await
-                        .map_err(storage_error)?
-                        .rows_affected();
-                    connection.commit().await.map_err(storage_error)?;
-                    Ok(affected)
-                }
-                ArtifactDatabase::Postgres(pool) => {
-                    sqlx::query("DELETE FROM artifacts WHERE id = $1")
-                        .bind(&artifact_id)
-                        .execute(pool)
-                        .await
-                        .map(|result| result.rows_affected())
-                }
-            }
-            .map_err(storage_error)?;
-            affected = affected.saturating_add(result);
+            let ArtifactDatabase::Sqlite(pool) = &self.database else {
+                return Err(ArtifactError::Storage(
+                    "unexpected staging row in ready sweep".into(),
+                ));
+            };
+            let mut connection = pool.begin_write().await.map_err(storage_error)?;
+            let deleted = sqlx::query("DELETE FROM artifacts WHERE id = ?")
+                .bind(&artifact_id)
+                .execute(&mut *connection)
+                .await
+                .map_err(storage_error)?
+                .rows_affected();
+            connection.commit().await.map_err(storage_error)?;
+            affected = affected.saturating_add(deleted);
         }
         Ok(affected)
     }
@@ -1197,7 +1181,7 @@ impl LocalArtifactStore {
             }
             let location = store.object_location(&artifact_id).await?;
             let claimed = sqlx::query(
-    "UPDATE artifacts SET expires_at = expires_at WHERE id = $1 AND state = 'ready' AND expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>$2)",
+    "UPDATE artifacts SET expires_at = expires_at WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0))",
             )
             .bind(&artifact_id)
             .bind(now)
@@ -1212,7 +1196,7 @@ impl LocalArtifactStore {
                 .remove_object_at(&artifact_id, location, &settings)
                 .await?;
             let deleted = sqlx::query(
-    "DELETE FROM artifacts WHERE id = $1 AND state = 'ready' AND expires_at <= $2 AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>$2)",
+    "DELETE FROM artifacts WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0))",
             )
             .bind(&artifact_id)
             .bind(now)
@@ -1240,15 +1224,7 @@ impl LocalArtifactStore {
                 .fetch_all(pool)
                 .await
             }
-            ArtifactDatabase::Postgres(pool) => {
-                sqlx::query_as(
-                    "SELECT part_number, etag, size FROM artifact_upload_parts \
-                 WHERE upload_id = $1 ORDER BY part_number",
-                )
-                .bind(upload_id)
-                .fetch_all(pool)
-                .await
-            }
+            ArtifactDatabase::Postgres(_) => return Ok(Vec::new()),
         }
         .map_err(storage_error)?;
         rows.into_iter()
@@ -1285,7 +1261,7 @@ impl LocalArtifactStore {
     .await
     .map_err(storage_error)?,
     ArtifactDatabase::Postgres(pool) => sqlx::query_scalar(
-        "SELECT expires_at FROM artifacts WHERE id = $1 AND principal = $2 AND mime_type = $3 AND size = $4 AND state = 'ready'",
+        "SELECT (extract(epoch FROM expires_at)*1000)::bigint FROM artifacts WHERE id = $1 AND principal = $2 AND mime_type = $3 AND size = $4 AND state = 'ready'",
     )
     .bind(id.as_str())
     .bind(&upload.principal)
@@ -1391,7 +1367,7 @@ impl LocalArtifactStore {
                 affected
             }
             ArtifactDatabase::Postgres(pool) => sqlx::query(
-                "UPDATE artifacts SET expires_at = GREATEST(expires_at, $1) \
+                "UPDATE artifacts SET expires_at = GREATEST(expires_at, to_timestamp($1::bigint/1000.0)) \
          WHERE id = $2 AND principal = $3 AND mime_type = $4 AND size = $5 AND state = 'ready'",
             )
             .bind(upload.artifact_expires_at)
@@ -1485,7 +1461,7 @@ impl LocalArtifactStore {
                 Ok(state)
             }
             ArtifactDatabase::Postgres(pool) => sqlx::query_scalar(
-                "UPDATE artifacts SET expires_at=0 WHERE id=$1 AND principal=$2 RETURNING state",
+                "UPDATE artifacts SET expires_at='epoch' WHERE id=$1 AND principal=$2 RETURNING state",
             )
             .bind(id.as_str())
             .bind(&principal_key)
@@ -1599,7 +1575,7 @@ impl LocalArtifactStore {
                 let mut transaction = pool.begin().await.map_err(storage_error)?;
                 for id in &ids {
                     let rows_affected = sqlx::query(
-                "UPDATE artifacts SET expires_at = GREATEST(expires_at, $1) WHERE id = $2 AND principal = $3 AND state = 'ready' AND expires_at > $4",
+                "UPDATE artifacts SET expires_at = GREATEST(expires_at, to_timestamp($1::bigint/1000.0)) WHERE id = $2 AND principal = $3 AND state = 'ready' AND expires_at > to_timestamp($4::bigint/1000.0)",
             )
             .bind(extension)
             .bind(id.as_str())

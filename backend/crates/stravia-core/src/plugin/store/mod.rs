@@ -265,7 +265,7 @@ impl PluginStore {
         }
     }
 
-    pub(super) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
+    pub(crate) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
         let db = self
             .pg18_pool
             .as_deref()

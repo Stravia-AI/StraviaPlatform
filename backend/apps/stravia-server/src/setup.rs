@@ -169,12 +169,19 @@ impl DatabaseConfig {
 
 async fn prepare_gateway(
     config: GatewayConfig,
+    database: &DatabaseConfig,
+    recovery: bool,
     hook: Option<&dyn crate::PostPrepareHook>,
-) -> anyhow::Result<stravia_core::PreparedGateway> {
-    match hook {
+) -> anyhow::Result<(stravia_core::PreparedGateway, Option<legacy_upgrade::Pg>)> {
+    let guard = match database.postgres_target() {
+        Some(target) => Some(legacy_upgrade::guard(target.effective_direct_url(), recovery).await?),
+        None => None,
+    };
+    let prepared = match hook {
         Some(hook) => hook.prepare_gateway(config).await,
         None => Gateway::prepare(config).await,
-    }
+    }?;
+    Ok((prepared, guard))
 }
 
 pub async fn prepare_server_app(startup: ServerStartupConfig) -> anyhow::Result<PreparedServerApp> {
@@ -314,8 +321,10 @@ pub(crate) async fn prepare_with_shutdown(
     }
     if let Some(database) = database {
         let gateway_config = gateway_config(&startup.gateway, &database)?;
-        let prepared = prepare_gateway(
+        let (prepared, _guard) = prepare_gateway(
             gateway_config,
+            &database,
+            false,
             startup.extensions.post_prepare_hook.as_deref(),
         )
         .await
@@ -502,12 +511,10 @@ pub async fn recover_admin_with_hook(
             "Complete the SQLite upgrade through server startup and use a v2-capable recovery tool"
         );
     }
-    if let Some(target) = database.postgres_target() {
-        legacy_upgrade::require_existing(target.effective_direct_url()).await?;
-    }
-    let prepared = prepare_gateway(gateway_config(&base, &database)?, hook)
-        .await
-        .context("open configured database")?;
+    let (prepared, _guard) =
+        prepare_gateway(gateway_config(&base, &database)?, &database, true, hook)
+            .await
+            .context("open configured database")?;
     let auth = AdminAuth::new(Arc::clone(prepared.storage()));
     if !auth.has_admin().await.map_err(auth_to_anyhow)? {
         bail!("configured database has no administrator; complete initial setup instead");
@@ -731,8 +738,10 @@ async fn complete_setup(
             return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed");
         }
     };
-    let prepared = match prepare_gateway(
+    let (prepared, _guard) = match prepare_gateway(
         gateway_config,
+        database,
+        false,
         runtime.startup.extensions.post_prepare_hook.as_deref(),
     )
     .await

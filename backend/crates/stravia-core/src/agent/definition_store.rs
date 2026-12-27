@@ -219,7 +219,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
                     .await
             }
             Self::Postgres(pool) => {
-                sqlx::query_as(sql)
+                sqlx::query_as("SELECT enabled, model_id, thinking_level, (extract(epoch FROM updated_at)*1000)::bigint, (SELECT value FROM settings WHERE name=$2) FROM agent_definition_configs WHERE definition_id=$1")
                     .bind(id.as_str())
                     .bind(key)
                     .fetch_one(pool)
@@ -249,10 +249,10 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
             .timestamp_millis()
             .max(revision.saturating_add(1));
         macro_rules! replace {
-            ($begin:expr, $timestamp:literal) => {{
+            ($begin:expr, $timestamp:literal, $now:expr, $revision:expr) => {{
                 let mut tx=$begin.await.map_err(storage_error)?;
                 let matched=sqlx::query("UPDATE agent_definition_configs SET enabled=$1, model_id=$2, thinking_level=$3, updated_at=$4 WHERE definition_id=$5 AND updated_at=$6")
-                .bind(config.enabled).bind(&config.model_id).bind(config.thinking_level.map(|v|v.as_str())).bind(now).bind(id.as_str()).bind(revision)
+                .bind(config.enabled).bind(&config.model_id).bind(config.thinking_level.map(|v|v.as_str())).bind($now).bind(id.as_str()).bind($revision)
                 .execute(&mut *tx).await.map_err(storage_error)?.rows_affected()==1;
                 if matched && let Some((value,_))=audio {
                     sqlx::query(concat!("INSERT INTO settings (name,value) VALUES ($1,$2) ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=",$timestamp))
@@ -263,8 +263,13 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
             }};
         }
         match self {
-            Self::Sqlite(pool) => replace!(pool.begin_write(), "datetime('now')"),
-            Self::Postgres(pool) => replace!(pool.begin(), "CURRENT_TIMESTAMP"),
+            Self::Sqlite(pool) => replace!(pool.begin_write(), "datetime('now')", now, revision),
+            Self::Postgres(pool) => replace!(
+                pool.begin(),
+                "CURRENT_TIMESTAMP",
+                chrono::DateTime::from_timestamp_millis(now),
+                chrono::DateTime::from_timestamp_millis(revision)
+            ),
         }
     }
     async fn synchronize_revision(
@@ -333,7 +338,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
                 sqlx::query(
                     "INSERT INTO agent_definition_revisions \
                      (definition_id, slug, version, spec_hash, spec_json, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6) \
+                     VALUES ($1, $2, $3, $4, $5::jsonb, to_timestamp($6::bigint / 1000.0)) \
                      ON CONFLICT DO NOTHING",
                 )
                 .bind(spec.id.as_str())
@@ -346,7 +351,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
                 .await
                 .map_err(storage_error)?;
                 let (existing_hash, existing_json): (String, String) = sqlx::query_as(
-                    "SELECT spec_hash, spec_json FROM agent_definition_revisions \
+                    "SELECT spec_hash, spec_json::text FROM agent_definition_revisions \
                      WHERE definition_id = $1 AND version = $2 FOR UPDATE",
                 )
                 .bind(spec.id.as_str())
@@ -359,7 +364,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
                 }
                 sqlx::query(
                     "INSERT INTO agent_definition_configs \
-                     (definition_id, enabled, model_id, updated_at) VALUES ($1, FALSE, NULL, $2) \
+                     (definition_id, enabled, model_id, updated_at) VALUES ($1, FALSE, NULL, to_timestamp($2::bigint / 1000.0)) \
                      ON CONFLICT (definition_id) DO NOTHING",
                 )
                 .bind(spec.id.as_str())
@@ -404,7 +409,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
             }
             Self::Postgres(pool) => {
                 sqlx::query_as(
-                    "SELECT spec_json, spec_hash FROM agent_definition_revisions \
+                    "SELECT spec_json::text, spec_hash FROM agent_definition_revisions \
                  WHERE definition_id = $1 AND version = $2",
                 )
                 .bind(id.as_str())
@@ -445,7 +450,7 @@ impl AgentDefinitionStore for SqlAgentDefinitionStore {
             }
             Self::Postgres(pool) => sqlx::query(
                 "UPDATE agent_definition_configs \
-                 SET enabled = $1, model_id = $2, thinking_level = $3, updated_at = greatest(updated_at+1, $4) \
+                 SET enabled = $1, model_id = $2, thinking_level = $3, updated_at = greatest(updated_at + interval '1 millisecond', to_timestamp($4::bigint / 1000.0)) \
                  WHERE definition_id = $5",
             )
             .bind(config.enabled)

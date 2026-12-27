@@ -6,6 +6,83 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use stravia_runtime_contract::db::DbError;
 
+// 迁移保留的哈希键快照必须整批写入，恢复时只读取同一采样时刻的读数。
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct AllowanceSample {
+    pub id: String,
+    pub provider_id: String,
+    pub allowance_key: String,
+    pub sampled_at: i64,
+    pub used_value: Option<f64>,
+    pub remaining_value: Option<f64>,
+    pub limit_value: Option<f64>,
+    pub used_percent: Option<f64>,
+    pub amount_unit: Option<String>,
+    pub currency: Option<String>,
+    pub reset_at: Option<i64>,
+}
+
+const EXPIRED: &str =
+    "DELETE FROM provider_allowance_samples WHERE sampled_at < to_timestamp($1::bigint/1000.0)";
+impl AllowanceSample {
+    pub async fn record(pool: &sqlx::PgPool, samples: Vec<Self>, cutoff: i64) -> sqlx::Result<()> {
+        let mut transaction = pool.begin().await?;
+        for sample in samples {
+            sqlx::query(
+                        "INSERT INTO provider_allowance_samples (
+                            id, provider_id, allowance_key, sampled_at, used_value,
+                            remaining_value, limit_value, used_percent, amount_unit,
+                            currency, reset_at
+                         ) VALUES ($1, $2, $3, to_timestamp($4::bigint/1000.0), $5, $6, $7, $8, $9, $10, to_timestamp($11::bigint/1000.0))",
+                    )
+                    .bind(sample.id)
+                    .bind(sample.provider_id)
+                    .bind(sample.allowance_key)
+                    .bind(sample.sampled_at)
+                    .bind(sample.used_value)
+                    .bind(sample.remaining_value)
+                    .bind(sample.limit_value)
+                    .bind(sample.used_percent)
+                    .bind(sample.amount_unit)
+                    .bind(sample.currency)
+                    .bind(sample.reset_at)
+                    .execute(&mut *transaction)
+                    .await?;
+        }
+        sqlx::query(EXPIRED)
+            .bind(cutoff)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+    pub async fn cleanup(pool: &sqlx::PgPool, cutoff: i64) -> sqlx::Result<()> {
+        sqlx::query(EXPIRED).bind(cutoff).execute(pool).await?;
+        Ok(())
+    }
+    pub async fn latest(
+        pool: &sqlx::PgPool,
+        provider: &str,
+        since: i64,
+    ) -> sqlx::Result<Vec<Self>> {
+        sqlx::query_as("SELECT id, provider_id, allowance_key, (extract(epoch FROM sampled_at)*1000)::bigint AS sampled_at, used_value,
+            remaining_value, limit_value, used_percent, amount_unit,currency, (extract(epoch FROM reset_at)*1000)::bigint AS reset_at
+            FROM provider_allowance_samples WHERE provider_id=$1 AND sampled_at=(SELECT max(sampled_at) FROM provider_allowance_samples WHERE provider_id=$1 AND sampled_at>=to_timestamp($2::bigint/1000.0))")
+            .bind(provider).bind(since).fetch_all(pool).await
+    }
+    pub async fn history(
+        pool: &sqlx::PgPool,
+        provider: &str,
+        key: &str,
+        since: i64,
+    ) -> sqlx::Result<Vec<Self>> {
+        sqlx::query_as("SELECT id, provider_id, allowance_key, (extract(epoch FROM sampled_at)*1000)::bigint AS sampled_at, used_value,
+            remaining_value, limit_value, used_percent, amount_unit,currency, (extract(epoch FROM reset_at)*1000)::bigint AS reset_at
+            FROM provider_allowance_samples WHERE provider_id=$1 AND allowance_key=$2 AND sampled_at>=to_timestamp($3::bigint/1000.0) ORDER BY sampled_at,id")
+            .bind(provider).bind(key).bind(since).fetch_all(pool).await
+    }
+}
+
 #[derive(Debug, PartialEq, sqlx::FromRow)]
 pub struct Latest {
     pub provider_id: String,

@@ -358,6 +358,29 @@ async fn common_ingestion_reserves_staging_and_releases_completed_slots() {
         .await
         .unwrap();
     let store = LocalArtifactStore::sqlite(pool, directory.path().join("artifacts"));
+    ingestion_reserves_staging(&store).await;
+}
+
+#[tokio::test]
+async fn pg18_staging_quota_and_cleanup() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let root = tempfile::tempdir()?;
+    let store = LocalArtifactStore::postgres(pool.clone(), root.path());
+    ingestion_reserves_staging(&store).await;
+    assert_eq!(
+        sqlx::query("UPDATE artifacts SET staging_expires_at='epoch' WHERE is_staged")
+            .execute(&pool)
+            .await?
+            .rows_affected(),
+        3
+    );
+    assert_eq!(store.sweep_expired().await?, 3);
+    assert_eq!(store.sweep_expired().await?, 0);
+    db.cleanup().await
+}
+
+async fn ingestion_reserves_staging(store: &LocalArtifactStore) {
     let principal = Principal::new("ingestion-owner");
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -977,17 +1000,20 @@ async fn cancelled_retention_excludes_cleanup_until_its_sql_write_settles() {
 }
 
 #[tokio::test]
-#[ignore = "requires an explicitly configured isolated PostgreSQL DB_URL"]
-async fn postgres_download_lifecycle_survives_reconstruction() {
-    let url = std::env::var("DB_URL").expect("isolated PostgreSQL DB_URL");
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "artifact_test", 6)
-            .await
-            .unwrap();
-    let pool = isolated.pool.clone();
+async fn pg18_download_lifecycle_survives_reconstruction() {
+    let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
+        .await
+        .unwrap();
+    let pool = sqlx::PgPool::from_native(isolated.pool().primary().clone());
     let root = tempfile::tempdir().unwrap();
     let store = LocalArtifactStore::postgres(pool.clone(), root.path());
     let owner = Principal::new("pg-owner");
+    let media = stravia_media::MediaDerivativeStore::postgres(
+        Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+            isolated.pool().clone(),
+        )),
+        Arc::new(crate::media::ArtifactHost(Arc::new(store.clone()))),
+    );
     let artifact = store
         .ingest(
             &owner,
@@ -998,6 +1024,24 @@ async fn postgres_download_lifecycle_survives_reconstruction() {
         )
         .await
         .unwrap();
+    media
+        .record_keep_original(&owner, &artifact.id, "original")
+        .await
+        .unwrap();
+    assert!(matches!(
+        media
+            .find_profile_derivative(&owner, &artifact.id, "original")
+            .await
+            .unwrap(),
+        Some(stravia_media::ProfileDerivativeLookup::KeepOriginal(_))
+    ));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM artifacts WHERE is_staged")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
     // 超过单个锁池容量的并发完成不得因重复内容发布而等待另一条锁连接。
     let uploads = (0..12).map(|_| {
         store.ingest(
@@ -1043,7 +1087,7 @@ async fn postgres_download_lifecycle_survives_reconstruction() {
             .url
             .starts_with("https://updated.example/prefix/v1/artifacts/downloads/")
     );
-    sqlx::query("UPDATE artifacts SET expires_at=0 WHERE id=$1")
+    sqlx::query("UPDATE artifacts SET expires_at='epoch' WHERE id=$1")
         .bind(artifact.id.as_str())
         .execute(&pool)
         .await
@@ -1060,7 +1104,7 @@ async fn postgres_download_lifecycle_survives_reconstruction() {
     ));
     assert_eq!(rebuilt.sweep_expired().await.unwrap(), 0);
     let reader = rebuilt.read_download(token).await.unwrap();
-    sqlx::query("UPDATE artifact_download_grants SET expires_at=0 WHERE artifact_id=$1")
+    sqlx::query("UPDATE artifact_download_grants SET expires_at='epoch' WHERE artifact_id=$1")
         .bind(artifact.id.as_str())
         .execute(&pool)
         .await
@@ -1078,7 +1122,7 @@ async fn postgres_download_lifecycle_survives_reconstruction() {
         .await
         .unwrap();
     assert_eq!(rebuilt.sweep_expired().await.unwrap(), 1);
-    isolated.close().await.unwrap();
+    isolated.cleanup().await.unwrap();
 }
 
 #[tokio::test]

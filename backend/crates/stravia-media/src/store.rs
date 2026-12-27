@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::SqlitePool;
 use tokio::io::AsyncReadExt;
 
 use crate::documents::DocumentManifest;
@@ -46,9 +46,27 @@ pub enum MediaStoreError {
     Storage(String),
 }
 
+#[async_trait::async_trait]
+pub trait MediaMappings: Send + Sync {
+    async fn publish(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+        target: &str,
+    ) -> Result<bool, MediaStoreError>;
+    async fn lookup(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+    ) -> Result<Option<String>, MediaStoreError>;
+    async fn expires_at(&self, principal: &str, source: &str) -> sqlx::Result<Option<i64>>;
+}
+
 enum MediaDatabase {
     Sqlite(SqlitePool),
-    Postgres(PgPool),
+    Postgres(Arc<dyn MediaMappings>),
 }
 
 pub struct MediaDerivativeStore {
@@ -64,7 +82,7 @@ impl MediaDerivativeStore {
         }
     }
 
-    pub fn postgres(pool: PgPool, artifacts: Arc<dyn MediaArtifactHost>) -> Self {
+    pub fn postgres(pool: Arc<dyn MediaMappings>, artifacts: Arc<dyn MediaArtifactHost>) -> Self {
         Self {
             database: MediaDatabase::Postgres(pool),
             artifacts,
@@ -368,18 +386,16 @@ impl MediaDerivativeStore {
                     .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
                 result.rows_affected()
             }
-            MediaDatabase::Postgres(pool) => sqlx::query(
-                "INSERT INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (principal, source_artifact_id, profile_key) DO NOTHING",
-            )
-            .bind(&principal_key)
-            .bind(source_id.as_str())
-            .bind(profile_key)
-            .bind(derivative_id.as_str())
-            .bind(created_at)
-            .execute(pool)
-            .await
-            .map_err(|error| MediaStoreError::Storage(error.to_string()))?
-            .rows_affected(),
+            MediaDatabase::Postgres(store) => {
+                return store
+                    .publish(
+                        &principal_key,
+                        source_id.as_str(),
+                        profile_key,
+                        derivative_id.as_str(),
+                    )
+                    .await;
+            }
         };
         Ok(rows_affected == 1)
     }
@@ -412,15 +428,7 @@ impl MediaDerivativeStore {
                 .fetch_optional(pool)
                 .await
             }
-            MediaDatabase::Postgres(pool) => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT expires_at FROM artifacts WHERE id = $1 AND principal = $2 AND state = 'ready'",
-                )
-                .bind(source_id.as_str())
-                .bind(&principal_key)
-                .fetch_optional(pool)
-                .await
-            }
+            MediaDatabase::Postgres(store) => store.expires_at(&principal_key,source_id.as_str()).await,
         }
         .map_err(|error| {
             MediaStoreError::Storage(error.to_string())
@@ -450,16 +458,7 @@ impl MediaDerivativeStore {
                 .fetch_optional(pool)
                 .await
             }
-            MediaDatabase::Postgres(pool) => {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT derivative_artifact_id FROM media_derivatives WHERE principal = $1 AND source_artifact_id = $2 AND profile_key = $3",
-                )
-                .bind(&principal_key)
-                .bind(source_id.as_str())
-                .bind(profile_key)
-                .fetch_optional(pool)
-                .await
-            }
+            MediaDatabase::Postgres(store) => return store.lookup(&principal_key,source_id.as_str(),profile_key).await.map(|id|id.map(ArtifactId::new)),
         }
         .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
         Ok(id.map(ArtifactId::new))
