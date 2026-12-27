@@ -1,10 +1,9 @@
 //! Synchronous Search Report delivery, independent of CLI and inference tools.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_web_access_contract::read_path::{MAX_ALLOWED_DOMAINS, MAX_SEARCH_TEXT_BYTES};
 use stravia_web_search::{
     PublicSearchRequest, SearchReport, WebSearchError, execute_public_search,
@@ -14,11 +13,10 @@ use super::host::SearchHost;
 use crate::Gateway;
 use crate::db::models::RouteConfig;
 use crate::error::{AccessDenial, GatewayError, TimeoutPhase};
-use crate::interaction_observation::{
-    AdmissionFacts, IngressObserver, RunEvent, RunOutcome, RunStart,
-};
+use crate::interaction_observation::{IngressObserver, RunEvent, RunOutcome};
 use crate::policy::{PolicyCapability, PolicyRequestContext};
 use crate::proxy::context::RequestContext;
+use crate::proxy::ingress::admission::{Admission, QuotaError};
 use crate::proxy::security::AuthenticatedPrincipal;
 
 /// Protocol label shared by ingress and run observations.
@@ -132,7 +130,7 @@ fn search_error(error: WebSearchError) -> GatewayError {
 
 /// Authenticated and admitted search; can start only one root execution.
 pub(crate) struct AdmittedSearch {
-    auth: AuthenticatedPrincipal,
+    admission: Admission,
     request: PublicSearchRequest,
     route: RouteConfig,
 }
@@ -144,7 +142,7 @@ pub(crate) async fn admit(
     ingress: &mut IngressObserver,
     auth: AuthenticatedPrincipal,
     request: PublicSearchRequest,
-) -> Result<AdmittedSearch, GatewayError> {
+) -> Result<AdmittedSearch, QuotaError> {
     let key_id = auth.principal.api_key_id().expect("authenticated API key");
     let capability = PolicyCapability::WebSearch;
     let policy = gateway
@@ -163,7 +161,7 @@ pub(crate) async fn admit(
             }
         })?;
     if !policy.allows_capability(capability) {
-        return Err(forbidden());
+        return Err(forbidden().into());
     }
     let config = gateway
         .effective_project_config()
@@ -171,7 +169,7 @@ pub(crate) async fn admit(
         .await
         .map_err(search_error)?;
     if !config.enabled {
-        return Err(forbidden());
+        return Err(forbidden().into());
     }
     let unavailable =
         || GatewayError::provider_unavailable("Web Search", "No available search route");
@@ -180,25 +178,10 @@ pub(crate) async fn admit(
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
     ingress.set_model(route.model_id.as_str());
-    gateway
-        .check_spend_limits(
-            auth.owner_user_id.as_deref(),
-            &auth.project_id,
-            auth.project_spend_limit_nanos,
-            key_id,
-            policy.tighten_spend_limit(auth.spend_limit_nanos),
-        )
-        .await?;
-    gateway.acquire_root_rpm(
-        auth.owner_user_id.as_deref(),
-        auth.user_rpm_limit,
-        &auth.project_id,
-        auth.project_rpm_limit,
-        &auth.principal,
-        policy.tighten_rpm_limit(auth.rpm_limit),
-    )?;
+    let admission = Admission::new(auth, policy, crate::rpm::RootRequest::default());
+    admission.admit_http(gateway).await?;
     Ok(AdmittedSearch {
-        auth,
+        admission,
         request,
         route,
     })
@@ -213,47 +196,17 @@ pub(crate) async fn search(
     admitted: AdmittedSearch,
 ) -> Result<SearchReport, GatewayError> {
     let AdmittedSearch {
-        auth,
+        admission,
         request,
         route,
     } = admitted;
-    let observer = ingress.admit(
-        RunStart {
-            id: ctx.request_id.clone(),
-            principal: auth
-                .principal
-                .api_key_id()
-                .expect("authenticated API key")
-                .into(),
-            api_key_id: Some(
-                auth.principal
-                    .api_key_id()
-                    .expect("authenticated API key")
-                    .into(),
-            ),
-            api_key_name: Some(auth.api_key_name),
-            route_id: route.id.to_string(),
-            model_display_name: route.display_name,
-            ingress_protocol: PROTOCOL.into(),
-        },
-        AdmissionFacts {
-            client_request: Arc::new(AiRequest::new(route.id.to_string(), Vec::new())),
-            has_new_user: true,
-            has_matching_pending_tool_result: false,
-            generation_root_id: None,
-            generation_parent_id: None,
-        },
-    );
-    let root = crate::rpm::RootRequest::default();
-    root.bind_key_project(
-        auth.principal.api_key_id().expect("authenticated API key"),
-        &auth.project_id,
-    );
+    let observer = admission.start(ingress, ctx.request_id.clone(), &route, PROTOCOL, true);
+    let root = admission.root;
     let host = SearchHost(gateway);
     let work = execute_public_search(
         &host,
         request,
-        auth.principal,
+        admission.auth.principal,
         ctx.cancellation.clone(),
         None,
     );

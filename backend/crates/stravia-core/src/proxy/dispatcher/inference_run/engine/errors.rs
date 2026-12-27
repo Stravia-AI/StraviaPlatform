@@ -320,11 +320,14 @@ pub(super) fn model_turn_execute_failure(
     ctx: &RequestContext,
     error: stravia_runtime_contract::model_turn::ModelTurnError,
 ) -> Response {
-    if let Some(rejection) = ctx
-        .extensions
-        .get::<Arc<InferenceAdmission>>()
-        .and_then(|admission| admission.rejection())
+    let admission = ctx.extensions.get::<Arc<InferenceAdmission>>();
+    if let Some(admission) = &admission
+        && !ctx.cancellation.is_cancelled()
+        && !ctx.deadline.is_exceeded()
     {
+        admission.reject_before_dispatch();
+    }
+    if let Some(rejection) = admission.and_then(|admission| admission.rejection()) {
         if let Some(observer) = ctx
             .extensions
             .get::<crate::interaction_observation::RunObserver>()

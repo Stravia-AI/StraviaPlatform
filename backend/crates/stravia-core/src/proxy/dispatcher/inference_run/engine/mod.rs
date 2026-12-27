@@ -56,6 +56,7 @@ use crate::instance_window::InferenceAdmission;
 use crate::interaction_observation::{AdmissionFacts, IngressObserver, RunEvent, RunStart};
 use crate::model_turn::support::ai_response_to_deltas as canonical_ai_response_to_deltas;
 use crate::proxy::context::RequestContext;
+use crate::proxy::ingress::admission::{self, Admission};
 use crate::proxy::security::{ClientCredential, Security};
 use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
 use stravia_protocol_codec::codec::compaction;
@@ -618,70 +619,42 @@ fn prepare_orchestration<'a>(
             .and_then(stravia_runtime_contract::protocol::ir::Continuation::previous_response_id)
             .map(str::to_owned);
         let credential = ClientCredential::from_inference_headers(&headers);
-        let authenticated_principal = match Security::new(gw.storage.auth())
-            .authenticated_principal(&credential)
-            .await
-        {
-            Ok(principal) => principal,
-            Err(error) => {
-                let response = inference_access_error_response(error);
-                return OrchestrationPreparation::Finished(reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "authentication",
-                    "unauthorized",
-                    response,
-                ));
-            }
-        };
-        let api_key_name = authenticated_principal.api_key_name;
-        let project_id = authenticated_principal.project_id;
-        let project_name = authenticated_principal.project_name;
-        let principal = authenticated_principal.principal;
-        let key_id = principal.api_key_id().expect("authenticated API key");
-        crate::rpm::current_root_request().bind_key_project(key_id, &project_id);
-        ingress_observer.set_authenticated_source(key_id, &api_key_name);
-        ingress_observer.set_authenticated_project(&project_id, &project_name);
+        let authenticated_principal =
+            match admission::authenticate(&gw, &mut ingress_observer, &credential).await {
+                Ok(principal) => principal,
+                Err(error) => {
+                    let response = inference_access_error_response(error);
+                    return OrchestrationPreparation::Finished(reject_before_admission(
+                        &mut Some(ingress_observer),
+                        "authentication",
+                        "unauthorized",
+                        response,
+                    ));
+                }
+            };
         if request.has_sealed_agent_message() {
             return reject_sealed_agent_message(ingress_observer);
         }
-        let execution_policy = match gw
-            .policy_resolver
-            .resolve(&crate::policy::PolicyRequestContext::inference(
-                key_id,
-                &project_id,
-                &request.model,
-            ))
-            .await
-        {
-            Ok(policy) => {
-                if !policy.allows_route(&request.model) {
+        let execution_policy =
+            match admission::model_policy(&gw, &authenticated_principal, &request.model).await {
+                Ok(policy) => policy,
+                Err(denial) => {
                     return OrchestrationPreparation::Finished(reject_before_admission(
                         &mut Some(ingress_observer),
                         "policy",
-                        "policy_route_denied",
-                        coded_error_response(
-                            StatusCode::FORBIDDEN,
-                            "policy_route_denied",
-                            "Requested route is denied by execution policy",
-                        ),
+                        &denial.code,
+                        coded_error_response(denial.status_code(), &denial.code, &denial.message),
                     ));
                 }
-                policy
-            }
-            Err(denial) => {
-                return OrchestrationPreparation::Finished(reject_before_admission(
-                    &mut Some(ingress_observer),
-                    "policy",
-                    &denial.code,
-                    coded_error_response(denial.status_code(), &denial.code, &denial.message),
-                ));
-            }
-        };
-        let rpm_limit = execution_policy.tighten_rpm_limit(authenticated_principal.rpm_limit);
-        let spend_limit_nanos =
-            execution_policy.tighten_spend_limit(authenticated_principal.spend_limit_nanos);
-        let project_rpm_limit = authenticated_principal.project_rpm_limit;
-        let project_spend_limit_nanos = authenticated_principal.project_spend_limit_nanos;
+            };
+        let admission = Admission::new(
+            authenticated_principal,
+            execution_policy,
+            crate::rpm::current_root_request(),
+        );
+        let api_key_name = admission.auth.api_key_name.clone();
+        let principal = admission.auth.principal.clone();
+        let key_id = principal.api_key_id().expect("authenticated API key");
         let compact = compaction::standalone_compaction_requested(&request);
         let warmup = ingress == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24
             && request.parameters.generate == Some(false);
@@ -699,41 +672,11 @@ fn prepare_orchestration<'a>(
         }
         // Spend admission runs before attachment ingestion & RPM so a rejected root
         // request never downloads external attachments or consumes an RPM window.
-        if let Err(error) = gw
-            .check_spend_limits(
-                authenticated_principal.owner_user_id.as_deref(),
-                &project_id,
-                project_spend_limit_nanos,
-                key_id,
-                spend_limit_nanos,
-            )
-            .await
-        {
+        if let Err(error) = admission.check_spend(&gw).await {
             let code = match &error {
                 GatewayError::ProjectSpendLimitReached => "project_spend_limit",
                 GatewayError::UserSpendLimitReached => "user_spend_limit",
                 _ => "spend_limit",
-            };
-            let response = inference_access_error_response(error);
-            return OrchestrationPreparation::Finished(reject_before_admission(
-                &mut Some(ingress_observer),
-                "admission",
-                code,
-                response,
-            ));
-        }
-        if let Err(error) = gw.acquire_root_rpm(
-            authenticated_principal.owner_user_id.as_deref(),
-            authenticated_principal.user_rpm_limit,
-            &project_id,
-            project_rpm_limit,
-            &principal,
-            rpm_limit,
-        ) {
-            let code = match &error {
-                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
-                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
-                _ => "rpm_limit",
             };
             let response = inference_access_error_response(error);
             return OrchestrationPreparation::Finished(reject_before_admission(
@@ -1037,6 +980,22 @@ fn prepare_orchestration<'a>(
                 error.response(ingress.protocol.into()),
             ));
         }
+        let rpm = match admission.reserve(&gw) {
+            Ok(rpm) => rpm,
+            Err(error) => {
+                let code = match &error {
+                    GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
+                    GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
+                    _ => "rpm_limit",
+                };
+                return OrchestrationPreparation::Finished(reject_before_admission(
+                    &mut Some(ingress_observer),
+                    "admission",
+                    code,
+                    inference_access_error_response(error),
+                ));
+            }
+        };
         ctx.deadline
             .reset(std::time::Instant::now() + execution_window);
         if let Some(write) = generation_chain_write.as_mut()
@@ -1053,11 +1012,16 @@ fn prepare_orchestration<'a>(
                 ),
             ));
         }
-        ctx.extensions.insert(crate::rpm::current_root_request());
-        if !warmup {
-            ctx.extensions
-                .insert(InferenceAdmission::new(Arc::clone(&gw.instance_window)));
+        ctx.extensions.insert(admission.root);
+        if warmup {
+            rpm.commit();
+        } else {
+            ctx.extensions.insert(InferenceAdmission::new(
+                Arc::clone(&gw.instance_window),
+                rpm,
+            ));
         }
+        let project_id = admission.auth.project_id;
         let admitted_lease = generation_chain_write
             .as_ref()
             .and_then(|write| write.atomic_lease());
@@ -1260,8 +1224,7 @@ fn prepare_orchestration<'a>(
             );
         }
         // 同一次准入取得 Key 偏好和项目，避免请求中途改绑时混用两份配置。
-        let transparent_injections =
-            Some(allowed.intersection(authenticated_principal.injections.into()));
+        let transparent_injections = Some(allowed.intersection(admission.auth.injections.into()));
         let session_context = stravia_runtime_contract::hook::SessionContext {
             tools_fixed: false,
             request_id: ctx.request_id.clone(),

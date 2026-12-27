@@ -10,7 +10,8 @@ use crate::Gateway;
 use crate::error::GatewayError;
 use crate::interaction_observation::{IngressObserver, IngressStart, RejectedOutcome};
 use crate::proxy::context::RequestContext;
-use crate::proxy::security::{ClientCredential, Security};
+use crate::proxy::ingress::admission::{self, QuotaError};
+use crate::proxy::security::ClientCredential;
 use crate::web_search::direct;
 
 // Applied after request decompression. Even a fully escaped 64 KiB query and
@@ -21,26 +22,20 @@ async fn admit(
     gateway: &Gateway,
     ingress: &mut IngressObserver,
     http: Request,
-) -> Result<direct::AdmittedSearch, GatewayError> {
+) -> Result<direct::AdmittedSearch, QuotaError> {
     let headers = http.headers();
     let credential = if headers.get_all(header::AUTHORIZATION).iter().count() == 1 {
         ClientCredential::from_bearer_headers(headers)
     } else {
         ClientCredential::from_secret(None)
     };
-    let auth = Security::new(gateway.storage.auth())
-        .authenticated_principal(&credential)
-        .await?;
-    ingress.set_authenticated_source(
-        auth.principal.api_key_id().expect("authenticated API key"),
-        &auth.api_key_name,
-    );
-    ingress.set_authenticated_project(&auth.project_id, &auth.project_name);
+    let auth = admission::authenticate(gateway, ingress, &credential).await?;
     if http.uri().query().is_some_and(|query| !query.is_empty()) {
         return Err(GatewayError::bad_request(
             "invalid_input",
             "Search parameters must be supplied in the JSON body",
-        ));
+        )
+        .into());
     }
     let body = to_bytes(http.into_body(), SEARCH_BODY_LIMIT)
         .await
@@ -70,7 +65,7 @@ pub(super) async fn handler(
     });
     let admitted = match admit(&gateway, &mut ingress, http).await {
         Ok(admitted) => admitted,
-        Err(error) => {
+        Err(QuotaError::Access(error)) => {
             ingress.reject_pending(RejectedOutcome {
                 stage: "admission".into(),
                 code: error.stable_code().into(),
@@ -79,16 +74,16 @@ pub(super) async fn handler(
             });
             return error.render_with_ctx(&ctx);
         }
+        Err(QuotaError::Window(error)) => {
+            ingress.reject_pending(RejectedOutcome {
+                stage: "admission".into(),
+                code: error.code().into(),
+                status_code: error.status(),
+                failure: None,
+            });
+            return error.search_response(&ctx.request_id);
+        }
     };
-    if let Err(error) = gateway.instance_window.admit().await {
-        ingress.reject_pending(RejectedOutcome {
-            stage: "admission".into(),
-            code: error.code().into(),
-            status_code: error.status(),
-            failure: None,
-        });
-        return error.search_response(&ctx.request_id);
-    }
     match direct::search(gateway, &ctx, ingress, admitted).await {
         Ok(report) => Json(direct::Report::from(&report)).into_response(),
         Err(error) => error.render_with_ctx(&ctx),

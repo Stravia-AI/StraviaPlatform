@@ -10,13 +10,11 @@ pub mod types;
 pub mod validation;
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::json;
 use stravia_runtime_contract::artifact::ArtifactId;
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_worker_contract::{
     MAX_TRANSFER_OBJECT_BYTES, SttResponseFormat, SttTaskPayload, TaskCancelReason, TaskError,
@@ -29,12 +27,13 @@ use crate::Gateway;
 use crate::db::models::RoutePurpose;
 use crate::error::GatewayError;
 use crate::interaction_observation::{
-    AdmissionFacts, ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent,
-    RunObserver, RunOutcome, RunStart,
+    ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent, RunObserver,
+    RunOutcome,
 };
 use crate::model_turn::provider::{AttemptCostContext, AttemptObservation};
 use crate::pricing::WorkerCostConfig;
-use crate::proxy::security::{ClientCredential, Security};
+use crate::proxy::ingress::admission::{Admission, QuotaError, RouteError};
+use crate::proxy::security::ClientCredential;
 use crate::router::selection::RouteSelector;
 use crate::router::selector::{AttemptFailureDisposition, selected_target_key};
 use crate::rpm::RootRequest;
@@ -619,166 +618,76 @@ pub async fn execute_gateway_transcription(
         }};
     }
 
-    // 1. Syntax validation
+    // Syntax validation
     if let Err(err) = validate_request_syntax(&request.fields) {
         reject_early!("validation", err);
     }
 
-    // 2. Authentication
     let credential = ClientCredential::from_secret(raw_credential);
-    let authenticated = match Security::new(gateway.storage.auth())
-        .authenticated_principal(&credential)
-        .await
+    let (admission, route) = match Admission::route(
+        gateway,
+        &mut ingress_observer,
+        &credential,
+        &request.fields.model,
+        RoutePurpose::AudioTranscription,
+    )
+    .await
     {
-        Ok(auth) => auth,
-        Err(err) => reject_early!("auth", map_gateway_auth_error(err)),
-    };
-    let principal = authenticated.principal;
-    let key_id = principal.api_key_id().expect("authenticated API key");
-    let api_key_name = authenticated.api_key_name;
-    let project_id = authenticated.project_id;
-    let project_name = authenticated.project_name;
-    ingress_observer.set_authenticated_source(key_id, &api_key_name);
-    ingress_observer.set_authenticated_project(&project_id, &project_name);
-
-    // 3. PolicyResolver
-    let execution_policy = match gateway
-        .policy_resolver
-        .resolve(&crate::policy::PolicyRequestContext::inference(
-            key_id,
-            &project_id,
-            &request.fields.model,
-        ))
-        .await
-    {
-        Ok(policy) => {
-            if !policy.allows_route(&request.fields.model) {
-                reject_early!(
-                    "policy",
-                    AudioTranscriptionError::Forbidden {
-                        code: "policy_route_denied",
-                        message: "Requested route is denied by execution policy".to_owned(),
-                    }
-                );
-            }
-            policy
+        Ok(authorized) => authorized,
+        Err(error) => {
+            let stage = error.stage();
+            let error = match error {
+                RouteError::Access(err) => map_gateway_auth_error(err),
+                RouteError::Policy { denial, code } => AudioTranscriptionError::Forbidden {
+                    code,
+                    message: denial.message,
+                },
+                RouteError::Missing => AudioTranscriptionError::InvalidRequest {
+                    param: Some("model".to_owned()),
+                    code: "model_not_found",
+                    message: format!("Model '{}' not found", request.fields.model),
+                },
+                RouteError::Purpose(route) => AudioTranscriptionError::InvalidRequest {
+                    param: Some("model".to_owned()),
+                    code: "route_purpose_mismatch",
+                    message: format!(
+                        "Route '{}' is not configured for audio_transcription",
+                        route.id
+                    ),
+                },
+            };
+            reject_early!(stage, error);
         }
-        Err(denial) => reject_early!(
-            "policy",
-            AudioTranscriptionError::Forbidden {
-                code: "policy_denied",
-                message: denial.message,
-            }
-        ),
     };
-
-    // 4. Route lookup & purpose enforcement
-    let route = {
-        let guard = gateway.model_cache.load();
-        guard
-            .models()
-            .iter()
-            .find(|r| r.model_id == request.fields.model && r.is_enabled)
-            .cloned()
-    };
-    let Some(route) = route else {
-        reject_early!(
-            "routing",
-            AudioTranscriptionError::InvalidRequest {
-                param: Some("model".to_owned()),
-                code: "model_not_found",
-                message: format!("Model '{}' not found", request.fields.model),
+    if let Err(error) = admission.admit_http(gateway).await {
+        let error = match error {
+            QuotaError::Access(err) => map_gateway_auth_error(err),
+            QuotaError::Window(error) => {
+                let code = error.code();
+                let message = error.to_string();
+                match error {
+                    crate::instance_window::WindowError::Exhausted { retry_after, .. } => {
+                        AudioTranscriptionError::RateLimited {
+                            code,
+                            message,
+                            retry_after_secs: Some(retry_after),
+                        }
+                    }
+                    _ => AudioTranscriptionError::ServiceUnavailable { code, message },
+                }
             }
-        );
-    };
-
-    if let Err(err) = Security::new(gateway.storage.auth())
-        .authorize_principal_model(&principal, &route)
-        .await
-    {
-        reject_early!("auth", map_gateway_auth_error(err));
+        };
+        reject_early!("admission", error);
     }
-
-    if route.purpose != Some(RoutePurpose::AudioTranscription) {
-        reject_early!(
-            "routing",
-            AudioTranscriptionError::InvalidRequest {
-                param: Some("model".to_owned()),
-                code: "route_purpose_mismatch",
-                message: format!(
-                    "Route '{}' is not configured for audio_transcription",
-                    route.id
-                ),
-            }
-        );
-    }
-
-    // 5. SpendLimit & Dual-Layer Root RPM
-    let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
-    let spend_limit_nanos = execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
-
-    if let Err(err) = gateway
-        .check_spend_limits(
-            authenticated.owner_user_id.as_deref(),
-            &project_id,
-            authenticated.project_spend_limit_nanos,
-            key_id,
-            spend_limit_nanos,
-        )
-        .await
-    {
-        reject_early!("admission", map_gateway_auth_error(err));
-    }
-
-    if let Err(err) = gateway.acquire_root_rpm(
-        authenticated.owner_user_id.as_deref(),
-        authenticated.user_rpm_limit,
-        &project_id,
-        authenticated.project_rpm_limit,
-        &principal,
-        rpm_limit,
-    ) {
-        reject_early!("admission", map_gateway_auth_error(err));
-    }
-
-    if let Err(error) = gateway.instance_window.admit_http().await {
-        let code = error.code();
-        let message = error.to_string();
-        reject_early!(
-            "admission",
-            match error {
-                crate::instance_window::WindowError::Exhausted { retry_after, .. } =>
-                    AudioTranscriptionError::RateLimited {
-                        code,
-                        message,
-                        retry_after_secs: Some(retry_after)
-                    },
-                _ => AudioTranscriptionError::ServiceUnavailable { code, message },
-            }
-        );
-    }
-
-    // 6. Admit RunObserver (standalone non-conversation run, no GenerationChain/InferenceRun)
-    let observer = ingress_observer.admit(
-        RunStart {
-            id: request.request_id.clone(),
-            principal: key_id.to_owned(),
-            api_key_id: Some(key_id.to_owned()),
-            api_key_name: Some(api_key_name),
-            route_id: route.id.to_string(),
-            model_display_name: route.display_name.clone(),
-            ingress_protocol: AUDIO_TRANSCRIPTIONS_PROTOCOL.to_owned(),
-        },
-        AdmissionFacts {
-            client_request: Arc::new(AiRequest::new(route.id.to_string(), Vec::new())),
-            has_new_user: false,
-            has_matching_pending_tool_result: false,
-            generation_root_id: None,
-            generation_parent_id: None,
-        },
+    let observer = admission.start(
+        ingress_observer,
+        request.request_id.clone(),
+        &route,
+        AUDIO_TRANSCRIPTIONS_PROTOCOL,
+        false,
     );
-
-    let root_request = RootRequest::default();
+    let principal = admission.auth.principal;
+    let root_request = admission.root;
     let deadline = Deadline::from_now(Duration::from_secs(DEFAULT_TRANSCRIPTION_TIMEOUT_SECS));
     let input = AudioInputSource::Ephemeral {
         ephemeral_key: request.ephemeral_key,
@@ -1868,6 +1777,7 @@ fn accumulate_transcript_event(accumulated: &mut String, ev: &TranscriptionSseEv
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn transcription_cleanup_survives_caller_cancellation() -> anyhow::Result<()> {
