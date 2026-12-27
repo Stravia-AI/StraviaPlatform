@@ -9,18 +9,17 @@ mod tests;
 use super::worker_redaction;
 
 use axum::Extension;
-use axum::Json;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use stravia_admin::identity::{
     AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthorizationDenied,
 };
 use stravia_admin::workers::WorkerAdminError;
 use stravia_api_contract::{
-    Action, ErrorEnvelope, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
+    Action, ExecutableTask, Guard, Idempotency, OperationMeta, Permission, TaskSpec,
 };
 
-use super::status::{err, resource_in_use_response};
+use super::status::err;
 use crate::operations::OperationRegistry;
 use components::*;
 use events::*;
@@ -479,99 +478,50 @@ fn worker_err(error: anyhow::Error) -> Response {
         .chain()
         .find_map(|cause| cause.downcast_ref::<WorkerAdminError>())
     {
+        use crate::operations::{ServerFailure, reject, reject_with};
+        let code = admin_err.code();
         return match admin_err {
-            WorkerAdminError::NotFound { code, message } => (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({
-                    "code": code,
-                    "error": message,
-                })),
-            )
-                .into_response(),
+            WorkerAdminError::NotFound { message, .. } => {
+                reject(StatusCode::NOT_FOUND, code, message)
+            }
             WorkerAdminError::QuotaExceeded {
                 message,
                 current_online_worker,
                 max_online_workers,
-            } => (
+            } => reject_with(
                 StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "code": admin_err.code(),
-                    "error": message,
-                    "params": {
-                        "current_online_worker": current_online_worker,
-                        "max_online_workers": max_online_workers,
-                    },
-                })),
-            )
-                .into_response(),
-            WorkerAdminError::Conflict { code, message } => (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "code": code,
-                    "error": message,
-                })),
-            )
-                .into_response(),
-            WorkerAdminError::PreconditionRequired {
                 code,
                 message,
-                params,
-            } => (
+                serde_json::json!({"current_online_worker":current_online_worker,"max_online_workers":max_online_workers}),
+            ),
+            WorkerAdminError::Conflict { message, .. } => {
+                reject(StatusCode::CONFLICT, code, message)
+            }
+            WorkerAdminError::PreconditionRequired {
+                message, params, ..
+            } => reject_with(
                 StatusCode::PRECONDITION_FAILED,
-                Json(serde_json::json!({
-                    "code": code,
-                    "error": message,
-                    "params": params,
-                })),
-            )
-                .into_response(),
+                code,
+                message,
+                params.clone(),
+            ),
             // 组件发行包在入队前解析；入队后错误由上方 OperationCommitted 优先处理。
             WorkerAdminError::UpstreamUnavailable {
                 code: "upstream_unavailable",
                 ..
-            } => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({"code":admin_err.code(),"commit_state":"none"})),
-            )
-                .into_response(),
-            WorkerAdminError::UpstreamUnavailable { code, message } => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "code": code,
-                    "error": message,
-                })),
-            )
-                .into_response(),
+            } => ServerFailure::upstream("component", None),
+            WorkerAdminError::UpstreamUnavailable { .. } => {
+                ServerFailure::new(code).response(StatusCode::SERVICE_UNAVAILABLE)
+            }
             // 节点记录未删除，但连接已摘除，在途任务也已取消，不能盲目重试。
             WorkerAdminError::DeleteDisconnectFailed(_)
-            | WorkerAdminError::DeleteAfterDisconnect(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorEnvelope {
-                    code: admin_err.code().into(),
-                    message: admin_err.to_string(),
-                    field: None,
-                    params: None,
-                    blockers: None,
-                    commit_state: stravia_api_contract::CommitState::Partial,
-                    retryable: false,
-                }),
-            )
-                .into_response(),
-            WorkerAdminError::InvalidInput(message) => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "code": admin_err.code(),
-                    "error": message,
-                })),
-            )
-                .into_response(),
+            | WorkerAdminError::DeleteAfterDisconnect(_) => ServerFailure::new(code)
+                .with_state(stravia_api_contract::CommitState::Partial)
+                .response(StatusCode::INTERNAL_SERVER_ERROR),
+            WorkerAdminError::InvalidInput(message) => {
+                reject(StatusCode::BAD_REQUEST, code, message)
+            }
         };
-    }
-    if let Some(in_use) = error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<stravia_core::ResourceInUseError>())
-    {
-        return resource_in_use_response(in_use);
     }
     err(error)
 }

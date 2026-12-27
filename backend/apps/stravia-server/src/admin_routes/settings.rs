@@ -181,11 +181,11 @@ pub(super) fn failure(e: anyhow::Error) -> axum::response::Response {
         Some(PublishError::Read | PublishError::Unknown) => {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-        None => (
+        None => crate::operations::reject(
             StatusCode::BAD_REQUEST,
-            Json(json!({"code":"invalid_input","error":"Invalid settings request."})),
-        )
-            .into_response(),
+            "invalid_input",
+            "Invalid settings request.",
+        ),
     }
 }
 fn safe_url(value: &mut Value) {

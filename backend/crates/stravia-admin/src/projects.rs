@@ -39,7 +39,7 @@ impl AdminService {
         self.projects_store()?
             .get(id)
             .await?
-            .context("project not found")
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("project not found"))
     }
 
     /// Creates a project with its built-in icon and refreshes admission limits.
@@ -89,7 +89,7 @@ impl AdminService {
             .projects_store()?
             .get(id)
             .await?
-            .context("project not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("project not found"))?;
 
         let name = normalize_name(&input.name.unwrap_or(current.name), "project name")?;
         self.ensure_project_name_unique(Some(id), &name).await?;
@@ -138,10 +138,10 @@ impl AdminService {
             .projects_store()?
             .get(id)
             .await?
-            .context("project not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("project not found"))?;
 
         if project.is_default {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Conflict.error(
                 "PROJECT_DEFAULT_PROTECTED_CONFLICT",
                 "the default project cannot be deleted",
                 serde_json::json!({ "project_id": id }),
@@ -198,7 +198,7 @@ impl AdminService {
             .exists_by_name(name, exclude_id)
             .await?
         {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Conflict.error(
                 "PROJECT_NAME_CONFLICT",
                 &format!("project name already exists: {name}"),
                 serde_json::json!({ "name": name }),
@@ -275,7 +275,7 @@ impl AdminService {
                 .validate_web_search_override(&candidate, previous_backend.as_ref())
                 .await
                 .map_err(|error| {
-                    coded_error(
+                    override_error(
                         error.code,
                         &error.message,
                         serde_json::json!({ "project_id": project_id, "feature": "web_search" }),
@@ -315,8 +315,7 @@ impl AdminService {
                 .validate_media_understanding_update(stravia_media::MediaKind::Image, &update, None)
                 .await
                 .map_err(|error| {
-                    coded_error(
-                        error.code,
+                    override_error(error.code,
                         &error.message,
                         serde_json::json!({ "project_id": project_id, "feature": "media_understanding.image" }),
                     )
@@ -368,8 +367,7 @@ impl AdminService {
                     )
                     .await
                     .map_err(|error| {
-                        coded_error(
-                            error.code,
+                        override_error(error.code,
                             &error.message,
                             serde_json::json!({ "project_id": project_id, "feature": "media_understanding.audio" }),
                         )
@@ -461,7 +459,7 @@ impl AdminService {
                     .iter()
                     .find(|id| !known_builtin.contains(id.as_str()))
                 {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "credential_rule_unknown",
                         &format!("Credential rule `{unknown}` is not a built-in rule"),
                         serde_json::json!({ "rule_id": unknown }),
@@ -476,7 +474,7 @@ impl AdminService {
                         .keys()
                         .find(|id| !known_global.contains(id.as_str()))
                     {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::Invalid.error(
                             "custom_credential_rule_not_found",
                             &format!("Global custom credential rule `{unknown}` not found"),
                             serde_json::json!({ "rule_id": unknown }),
@@ -594,7 +592,7 @@ impl AdminService {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 if store.get(trimmed).await?.is_none() {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::NotFound.error(
                         "PROJECT_NOT_FOUND",
                         &format!("project not found: {trimmed}"),
                         serde_json::json!({ "project_id": trimmed }),
@@ -624,4 +622,18 @@ fn validate_project_rpm_limit(value: Option<i32>) -> anyhow::Result<Option<i32>>
         anyhow::bail!("RPM limit must be a positive integer");
     }
     Ok(value)
+}
+
+fn override_error(code: &'static str, message: &str, params: Value) -> anyhow::Error {
+    let kind = match code {
+        "WEB_SEARCH_CONFIG_CONFLICT"
+        | "WEB_SEARCH_CONFIG_UNAVAILABLE"
+        | "WEB_SEARCH_ROUTE_UNAVAILABLE"
+        | "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE"
+        | "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE"
+        | "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE"
+        | "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE" => AdminErrorKind::Conflict,
+        _ => AdminErrorKind::Invalid,
+    };
+    kind.error(code, message, params)
 }

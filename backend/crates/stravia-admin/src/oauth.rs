@@ -276,14 +276,14 @@ impl AdminService {
     ) -> anyhow::Result<AuthSessionReadyData> {
         let refresh_token = refresh_token.trim().to_owned();
         if refresh_token.is_empty() {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_REFRESH_TOKEN_REQUIRED",
                 "refresh token is required",
                 serde_json::json!({}),
             ));
         }
         if refresh_token.bytes().any(|byte| byte.is_ascii_control()) {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_REFRESH_TOKEN_INVALID",
                 "refresh token contains invalid characters",
                 serde_json::json!({}),
@@ -294,7 +294,7 @@ impl AdminService {
         if !auth_descriptor.supports_refresh_token
             || auth_descriptor.flow == stravia_vendor_sdk::AuthFlow::Manual
         {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_REFRESH_TOKEN_NOT_SUPPORTED",
                 "this authentication channel does not support refresh token sign-in",
                 serde_json::json!({}),
@@ -342,7 +342,11 @@ impl AdminService {
                 cancellation.cancel();
                 let (code, _) = classify_auth_execution_error(&error);
                 op.finish_error(code, error.to_string(), None, false).await;
-                return Err(coded_error(code, &error.to_string(), serde_json::json!({})));
+                return Err(AdminErrorKind::Invalid.error(
+                    code,
+                    &error.to_string(),
+                    serde_json::json!({}),
+                ));
             }
         };
         let publication_token = execution.publication.clone();
@@ -359,7 +363,11 @@ impl AdminService {
             Err(error) => {
                 cancellation.cancel();
                 let (code, _) = classify_auth_execution_error(&error);
-                return Err(coded_error(code, &error.to_string(), serde_json::json!({})));
+                return Err(AdminErrorKind::Invalid.error(
+                    code,
+                    &error.to_string(),
+                    serde_json::json!({}),
+                ));
             }
         };
         let session = self
@@ -510,7 +518,12 @@ impl AdminService {
         let session = self
             .get_auth_session_record(session_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {session_id}"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound
+                        .plain(format!("auth session not found: {session_id}")),
+                )
+            })?;
 
         if is_expired_at(session.expires_at.as_deref()) {
             self.delete_auth_session_record(&session.id).await?;
@@ -575,7 +588,7 @@ impl AdminService {
                     )
                     .await?;
                 }
-                return Err(coded_error(code, &message, serde_json::json!({})));
+                return Err(AdminErrorKind::Invalid.error(code, &message, serde_json::json!({})));
             }
         };
         let publication_token = execution.publication.clone();
@@ -619,7 +632,9 @@ impl AdminService {
     ) -> anyhow::Result<AuthSessionStatusData> {
         // 多个 Poll 可以同时完成；只有首次 pending → ready 能写入凭据及其原始围栏。
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions.get_mut(id).context("auth session not found")?;
+        let session = sessions
+            .get_mut(id)
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("auth session not found"))?;
         if session.status == AuthSessionStatus::Ready.as_str() {
             return Ok(build_auth_session_ready_data(
                 session,
@@ -683,11 +698,14 @@ impl AdminService {
     ) -> anyhow::Result<AuthSessionStatusData> {
         let selection = stravia_core::outbound_proxy::ProxySelection::parse(proxy_mode)?;
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions
-            .get_mut(session_id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {session_id}"))?;
+        let session = sessions.get_mut(session_id).ok_or_else(|| {
+            anyhow::Error::new(
+                crate::AdminErrorKind::NotFound
+                    .plain(format!("auth session not found: {session_id}")),
+            )
+        })?;
         if !matches!(session.status.as_str(), "pending" | "exchanging") {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_NOT_ACTIVE",
                 "only a pending or exchanging OAuth session can change proxy settings",
                 serde_json::json!({}),
@@ -695,7 +713,7 @@ impl AdminService {
         }
         if is_expired_at(session.expires_at.as_deref()) {
             sessions.remove(session_id);
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_EXPIRED",
                 "auth session expired",
                 serde_json::json!({}),
@@ -756,7 +774,7 @@ impl AdminService {
             let message = "select an option offered by this authorization session";
             self.fail_claimed_auth_session(&session.id, false, "AUTH_INPUT_NOT_ALLOWED", message)
                 .await?;
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_INPUT_NOT_ALLOWED",
                 message,
                 serde_json::json!({}),
@@ -773,7 +791,7 @@ impl AdminService {
                         "this authentication flow does not accept a callback URL",
                     )
                     .await?;
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "AUTH_INPUT_NOT_ALLOWED",
                         "this authentication flow does not accept a callback URL",
                         serde_json::json!({}),
@@ -795,7 +813,7 @@ impl AdminService {
                         "this authentication flow does not allow manual callback input",
                     )
                     .await?;
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "AUTH_INPUT_NOT_ALLOWED",
                         "this authentication flow does not allow manual callback input",
                         serde_json::json!({}),
@@ -806,7 +824,11 @@ impl AdminService {
                     Err((code, message, terminal)) => {
                         self.fail_claimed_auth_session(&session.id, terminal, code, &message)
                             .await?;
-                        return Err(coded_error(code, &message, serde_json::json!({})));
+                        return Err(AdminErrorKind::Invalid.error(
+                            code,
+                            &message,
+                            serde_json::json!({}),
+                        ));
                     }
                 };
                 stravia_vendor_sdk::AuthStep::Exchange {
@@ -829,7 +851,7 @@ impl AdminService {
                         "this authentication flow does not accept manual text input",
                     )
                     .await?;
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "AUTH_INPUT_NOT_ALLOWED",
                         "this authentication flow does not accept manual text input",
                         serde_json::json!({}),
@@ -885,7 +907,7 @@ impl AdminService {
                         {
                             return Err(error.context(claim_error.to_string()));
                         }
-                        Err(coded_error(code, &message, serde_json::json!({})))
+                        Err(AdminErrorKind::Invalid.error(code, &message, serde_json::json!({})))
                     }
                 }
             }
@@ -894,7 +916,7 @@ impl AdminService {
                 let message = error.to_string();
                 self.fail_claimed_auth_session(&session.id, terminal, code, &message)
                     .await?;
-                Err(coded_error(code, &message, serde_json::json!({})))
+                Err(AdminErrorKind::Invalid.error(code, &message, serde_json::json!({})))
             }
         }
     }

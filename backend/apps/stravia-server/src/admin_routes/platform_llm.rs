@@ -108,9 +108,5 @@ fn platform_llm_error(error: PlatformLlmError) -> axum::response::Response {
         "platform_llm_execution_failed" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": error.code, "error": "Platform model request failed." })),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Platform model request failed.")
 }

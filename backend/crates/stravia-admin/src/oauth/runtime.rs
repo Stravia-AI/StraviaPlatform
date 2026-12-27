@@ -344,7 +344,12 @@ impl AdminService {
                 .oauth_credentials()
                 .get(provider_id)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("provider OAuth credential not found"))?;
+                .ok_or_else(|| {
+                    anyhow::Error::new(
+                        crate::AdminErrorKind::NotFound
+                            .plain("provider OAuth credential not found"),
+                    )
+                })?;
             if let Some(pinned) = pinned {
                 anyhow::ensure!(
                     pinned.vendor_id() == provider.vendor.as_deref().unwrap_or_default()

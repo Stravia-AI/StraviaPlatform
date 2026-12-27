@@ -118,7 +118,7 @@ impl<'a> ProviderConnection<'a> {
             .providers()
             .get(provider_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("provider not found: {provider_id}"))
+            .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_provider(provider_id)))
     }
 
     async fn synchronize_saved(&self, provider_id: &str) -> anyhow::Result<()> {

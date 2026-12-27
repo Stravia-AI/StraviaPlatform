@@ -74,14 +74,7 @@ pub(super) fn media_understanding_config_error(
     } else {
         StatusCode::BAD_REQUEST
     };
-    (
-        status,
-        Json(serde_json::json!({
-            "code": error.code,
-            "error": "Media understanding request failed.",
-        })),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Media understanding request failed.")
 }
 
 mod schema;
@@ -506,32 +499,15 @@ async fn web_search_external_routes(State(gw): State<Gateway>) -> Response {
     }
 }
 fn upstream_unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "code":"upstream_unavailable", "source":"web", "commit_state":"none", "retryable":true
-        })),
-    )
-        .into_response()
-}
-fn rejected(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"code":code,"error":message})),
-    )
-        .into_response()
+    crate::operations::ServerFailure::upstream("web", Some(true))
 }
 fn provider_error(error: anyhow::Error) -> Response {
     use stravia_core::storage::traits::WebProviderConflict;
     if error.is::<stravia_admin::OperationCommitted>() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"commit_state":"committed"})),
-        )
-            .into_response();
+        return err(error);
     }
     if let Some(conflict) = error.downcast_ref::<WebProviderConflict>() {
-        return rejected(
+        return crate::operations::reject(
             StatusCode::CONFLICT,
             &conflict.to_string(),
             "Web provider already exists.",
@@ -544,7 +520,7 @@ fn provider_error(error: anyhow::Error) -> Response {
     let code = match error.downcast_ref::<WebProviderError>() {
         Some(WebProviderError::Storage) => return upstream_unavailable(),
         Some(WebProviderError::NotFound) => {
-            return rejected(
+            return crate::operations::reject(
                 StatusCode::NOT_FOUND,
                 "WEB_PROVIDER_NOT_FOUND",
                 "Web provider not found.",
@@ -555,7 +531,7 @@ fn provider_error(error: anyhow::Error) -> Response {
         None if error.is::<sqlx::Error>() => return upstream_unavailable(),
         None => "HTTP_400",
     };
-    rejected(
+    crate::operations::reject(
         StatusCode::BAD_REQUEST,
         code,
         "Invalid web provider or access settings.",
@@ -564,14 +540,14 @@ fn provider_error(error: anyhow::Error) -> Response {
 fn search_error(error: stravia_web_search::admin::WebSearchConfigError, read: bool) -> Response {
     match error.code {
         "WEB_SEARCH_CONFIG_SAVE_FAILED" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        "WEB_SEARCH_CONFIG_CONFLICT" => rejected(
+        "WEB_SEARCH_CONFIG_CONFLICT" => crate::operations::reject(
             StatusCode::CONFLICT,
             error.code,
             "Web Search configuration changed. Reload before saving.",
         ),
         "WEB_SEARCH_CONFIG_UNAVAILABLE" => upstream_unavailable(),
         _ if read => upstream_unavailable(),
-        _ => rejected(
+        _ => crate::operations::reject(
             StatusCode::BAD_REQUEST,
             error.code,
             "Invalid Web Search configuration.",

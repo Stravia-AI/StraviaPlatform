@@ -65,10 +65,8 @@ pub(super) async fn replace_provider_allowance_guards(
         }
         Err(error) => {
             tracing::error!(provider_id, %error, "Failed to replace provider allowance guards");
-            internal_error(
-                "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED",
-                "failed to save provider allowance guards",
-            )
+            crate::operations::ServerFailure::new("PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED")
+                .response(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -88,10 +86,8 @@ pub(super) async fn list_provider_allowances(
             .into_response(),
         Err(error) => {
             tracing::error!(error = %error, "Failed to list provider allowances");
-            internal_error(
-                "PROVIDER_ALLOWANCE_LOAD_FAILED",
-                "failed to load provider allowances",
-            )
+            crate::operations::ServerFailure::new("PROVIDER_ALLOWANCE_LOAD_FAILED")
+                .response(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -132,10 +128,8 @@ pub(super) async fn get_provider_allowance(
                 error = %error,
                 "Failed to load provider allowance"
             );
-            internal_error(
-                "PROVIDER_ALLOWANCE_LOAD_FAILED",
-                "failed to load provider allowance",
-            )
+            crate::operations::ServerFailure::new("PROVIDER_ALLOWANCE_LOAD_FAILED")
+                .response(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -174,10 +168,8 @@ pub(super) async fn refresh_provider_allowance(
                 error = %error,
                 "Failed to refresh provider allowance"
             );
-            internal_error(
-                "PROVIDER_ALLOWANCE_REFRESH_FAILED",
-                "failed to refresh provider allowance",
-            )
+            crate::operations::ServerFailure::new("PROVIDER_ALLOWANCE_REFRESH_FAILED")
+                .response(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -214,21 +206,8 @@ pub(super) async fn reset_provider_allowance(
                 }))).into_response();
             }
             tracing::error!(provider_id, %error, "Failed to reset provider allowance");
-            internal_error(
-                "PROVIDER_ALLOWANCE_RESET_FAILED",
-                "failed to reset provider allowance",
-            )
+            crate::operations::ServerFailure::new("PROVIDER_ALLOWANCE_RESET_FAILED")
+                .response(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
-}
-
-fn internal_error(code: &'static str, message: &'static str) -> axum::response::Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({
-            "error": message,
-            "code": code,
-        })),
-    )
-        .into_response()
 }

@@ -72,9 +72,17 @@ fn media_response(data: impl serde::Serialize) -> axum::response::Response {
 }
 fn media_write_error(code: &str) -> Option<axum::response::Response> {
     match code {
-        "CONFIG_CONFLICT"=>Some((StatusCode::CONFLICT,Json(serde_json::json!({"code":code,"error":"Configuration changed. Reload before saving."}))).into_response()),
-        "OPERATION_COMMITTED"=>Some((StatusCode::INTERNAL_SERVER_ERROR,Json(serde_json::json!({"commit_state":"committed"}))).into_response()),
-        _=>None,
+        "CONFIG_CONFLICT" => Some(crate::operations::reject(
+            StatusCode::CONFLICT,
+            code,
+            "Configuration changed. Reload before saving.",
+        )),
+        "OPERATION_COMMITTED" => Some(
+            crate::operations::ServerFailure::new(code)
+                .with_state(stravia_api_contract::CommitState::Committed)
+                .response(StatusCode::INTERNAL_SERVER_ERROR),
+        ),
+        _ => None,
     }
 }
 macro_rules! media_operations {

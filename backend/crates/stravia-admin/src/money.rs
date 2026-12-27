@@ -140,7 +140,7 @@ impl AdminService {
             .providers()
             .get(provider_id)
             .await?
-            .context("provider not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("provider not found"))?;
         self.gw
             .storage
             .money()
@@ -184,7 +184,7 @@ impl AdminService {
             .providers()
             .get(provider_id)
             .await?
-            .context("provider not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("provider not found"))?;
         let _save = stravia_core::rpm::CONFIG_WRITE.lock().await;
         let plan = self
             .gw
@@ -211,7 +211,7 @@ impl AdminService {
         self.api_keys_store()?
             .get(id)
             .await?
-            .context("api key not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("api key not found"))?;
         self.gw.storage.money().api_key_spend(id).await
     }
 
@@ -226,7 +226,7 @@ impl AdminService {
         self.projects_store()?
             .get(id)
             .await?
-            .context("project not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("project not found"))?;
         self.gw.storage.money().project_spend(id).await
     }
 

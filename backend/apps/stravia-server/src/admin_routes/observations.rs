@@ -1022,34 +1022,22 @@ fn bundle_unavailable() -> Response {
 
 fn observation_query_error(error: anyhow::Error) -> Response {
     if let Some(error) = error.downcast_ref::<ObservationQueryError>() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": error.to_string(),
-                "code": match error {
-                    ObservationQueryError::InvalidEventPage => "invalid_observation_event_page",
-                    ObservationQueryError::InvalidFilter => "invalid_observation_filter",
-                    ObservationQueryError::InvalidContentIds => "invalid_observation_ids",
-                    ObservationQueryError::IncompleteWindow | ObservationQueryError::InvalidWindow => {
-                        "invalid_observation_window"
-                    }
-                },
-            })),
-        )
-            .into_response();
+        let code = match error {
+            ObservationQueryError::InvalidEventPage => "invalid_observation_event_page",
+            ObservationQueryError::InvalidFilter => "invalid_observation_filter",
+            ObservationQueryError::InvalidContentIds => "invalid_observation_ids",
+            ObservationQueryError::IncompleteWindow | ObservationQueryError::InvalidWindow => {
+                "invalid_observation_window"
+            }
+        };
+        return crate::operations::reject(StatusCode::BAD_REQUEST, code, &error.to_string());
     }
     observation_unavailable()
 }
 
 fn observation_unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "error": "observation_unavailable",
-            "code": "observation_unavailable",
-        })),
-    )
-        .into_response()
+    crate::operations::ServerFailure::new("observation_unavailable")
+        .response(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 fn not_found() -> Response {

@@ -2274,21 +2274,20 @@ tokio::task_local! {
 #[test]
 fn batch_bind_item_errors_preserve_missing_resources_and_infrastructure_causes()
 -> anyhow::Result<()> {
-    for original in [
-        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing"}),
-        json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":null}),
-    ] {
-        let error = bind_item_error(3, anyhow::anyhow!("{original}"));
-        let value: Value = serde_json::from_str(&error.to_string())?;
-        assert_eq!(
-            value,
-            json!({"code":"PROVIDER_MODEL_NOT_FOUND", "message":"missing", "params":{"item_index":3}})
+    for params in [Value::Null, json!({}), json!({"item_index": 77})] {
+        let error = bind_item_error(
+            3,
+            AdminErrorKind::NotFound.error("PROVIDER_MODEL_NOT_FOUND", "missing", params),
         );
+        let value = error.downcast_ref::<AdminError>().unwrap();
+        assert_eq!(value.code, Some("PROVIDER_MODEL_NOT_FOUND"));
+        assert_eq!(value.message, "missing");
+        assert_eq!(value.params, json!({"item_index":3}));
     }
-    let missing = bind_item_error(1, anyhow::anyhow!("Provider Model not found"));
-    let payload: Value = serde_json::from_str(&missing.to_string())?;
-    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
-    assert_eq!(payload["params"]["item_index"], 1);
+    let missing = bind_item_error(1, AdminError::missing_model().into());
+    let payload = missing.downcast_ref::<AdminError>().unwrap();
+    assert_eq!(payload.code, Some("PROVIDER_MODEL_NOT_FOUND"));
+    assert_eq!(payload.params["item_index"], 1);
     let io = anyhow::Error::new(std::io::Error::other("disk offline"))
         .context("provider not found: failed read");
     let error = bind_item_error(5, io);
@@ -2348,9 +2347,9 @@ async fn batch_bind_accumulates_targets_and_shared_settings_without_partial_writ
     }
     inputs.push(bind("existing", &peer.id, "missing", None));
     let error = admin.bind_routes(inputs.clone()).await.unwrap_err();
-    let payload: Value = serde_json::from_str(&error.to_string())?;
-    assert_eq!(payload["params"]["item_index"], 6);
-    assert_eq!(payload["code"], "PROVIDER_MODEL_NOT_FOUND");
+    let payload = error.downcast_ref::<AdminError>().unwrap();
+    assert_eq!(payload.params["item_index"], 6);
+    assert_eq!(payload.code, Some("PROVIDER_MODEL_NOT_FOUND"));
     assert!(gateway.storage.routes().get("new").await?.is_none());
     assert_eq!(admin.get_model("existing").await?.targets.len(), 1);
     inputs.pop();
@@ -3380,14 +3379,13 @@ async fn strict_reasoning_efforts_rejects_undeclared_submitted_effort() {
     )
     .await
     .expect_err("undeclared effort must fail closed when reasoning_efforts is declared");
-    let payload: serde_json::Value =
-        serde_json::from_str(&error.to_string()).expect("coded thinking-control error");
+    let payload = error.downcast_ref::<AdminError>().unwrap();
 
-    assert_eq!(payload["code"], "THINKING_CONTROL_UNREPRESENTABLE");
-    assert_eq!(payload["params"]["levels"], serde_json::json!(["medium"]));
-    assert_eq!(payload["params"]["controls"], serde_json::json!(["effort"]));
+    assert_eq!(payload.code, Some("THINKING_CONTROL_UNREPRESENTABLE"));
+    assert_eq!(payload.params["levels"], serde_json::json!(["medium"]));
+    assert_eq!(payload.params["controls"], serde_json::json!(["effort"]));
     assert_eq!(
-        payload["params"]["supported_controls"],
+        payload.params["supported_controls"],
         serde_json::json!(["effort", "hidden"])
     );
 }
@@ -3411,14 +3409,13 @@ async fn unknown_protocol_rejects_submitted_effort_when_model_declares_none() {
     )
     .await
     .expect_err("unknown protocol without declared reasoning_efforts must reject Effort");
-    let payload: serde_json::Value =
-        serde_json::from_str(&error.to_string()).expect("coded thinking-control error");
+    let payload = error.downcast_ref::<AdminError>().unwrap();
 
-    assert_eq!(payload["code"], "THINKING_CONTROL_UNREPRESENTABLE");
-    assert_eq!(payload["params"]["levels"], serde_json::json!(["high"]));
-    assert_eq!(payload["params"]["controls"], serde_json::json!(["effort"]));
+    assert_eq!(payload.code, Some("THINKING_CONTROL_UNREPRESENTABLE"));
+    assert_eq!(payload.params["levels"], serde_json::json!(["high"]));
+    assert_eq!(payload.params["controls"], serde_json::json!(["effort"]));
     assert_eq!(
-        payload["params"]["supported_controls"],
+        payload.params["supported_controls"],
         serde_json::json!(["hidden"])
     );
 }
@@ -3809,9 +3806,8 @@ async fn target_config_mode_round_trips_rejects_shared_conflicts_and_regenerates
         })
         .await
         .expect_err("conflicting shared targets must fail");
-    let conflict_payload: serde_json::Value =
-        serde_json::from_str(&conflict.to_string()).expect("coded group conflict error");
-    assert_eq!(conflict_payload["code"], "TARGET_GROUP_CONFIG_CONFLICT");
+    let conflict_payload = conflict.downcast_ref::<AdminError>().unwrap();
+    assert_eq!(conflict_payload.code, Some("TARGET_GROUP_CONFIG_CONFLICT"));
 
     // A + C 共享（300s），B 独立覆盖（60s）；共同可用思考档位（不含 max，因 C 不支持 max）。
     let shared_map = vec![

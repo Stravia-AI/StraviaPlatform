@@ -901,7 +901,10 @@ impl AdminService {
             let mut receipts = ledger.lock();
             receipts.prune();
             if let Some(entry) = receipts.entries.get(&key) {
-                anyhow::ensure!(entry.digest == digest, "copy request ID conflict");
+                anyhow::ensure!(
+                    entry.digest == digest,
+                    AdminErrorKind::Conflict.plain("copy request ID conflict")
+                );
                 None
             } else {
                 anyhow::ensure!(
@@ -956,10 +959,9 @@ impl AdminService {
         let (id, phase) = {
             let mut receipts = ledger.lock();
             receipts.prune();
-            let entry = receipts
-                .entries
-                .get(&key)
-                .context("provider copy not found")?;
+            let entry = receipts.entries.get(&key).with_context(|| {
+                crate::AdminErrorKind::NotFound.plain("provider copy not found")
+            })?;
             (entry.provider_id.clone(), entry.phase)
         };
         if phase == CopyPhase::Committed {
@@ -970,7 +972,9 @@ impl AdminService {
                 .get(&id)
                 .await
                 .context(OperationCommitted)?
-                .context("copied provider not found");
+                .with_context(|| {
+                    crate::AdminErrorKind::NotFound.plain("copied provider not found")
+                });
         }
         if phase == CopyPhase::Unknown
             && let Some(provider) = self.gw.storage.providers().get(&id).await?
@@ -1267,9 +1271,13 @@ impl AdminService {
                     (
                         stravia_core::provider_catalog::CatalogAuthMode::OAuth,
                         ProviderCredentialInput::None,
-                    ) => anyhow::bail!(
-                        r#"{{"code":"AUTH_SESSION_REQUIRED","message":"OAuth providers must be created from a completed OAuth session"}}"#
-                    ),
+                    ) => {
+                        return Err(AdminErrorKind::Invalid.error(
+                            "AUTH_SESSION_REQUIRED",
+                            "OAuth providers must be created from a completed OAuth session",
+                            Value::Null,
+                        ));
+                    }
                     _ => anyhow::bail!(
                         "credential type is not allowed for catalog channel {provider_id}/{channel_id}"
                     ),
@@ -1384,9 +1392,11 @@ impl AdminService {
                     );
                 }
                 if oauth_requested && !allow_oauth {
-                    anyhow::bail!(
-                        r#"{{"code":"AUTH_SESSION_REQUIRED","message":"OAuth providers must be created from a completed authentication session"}}"#
-                    );
+                    return Err(AdminErrorKind::Invalid.error(
+                        "AUTH_SESSION_REQUIRED",
+                        "OAuth providers must be created from a completed authentication session",
+                        Value::Null,
+                    ));
                 }
                 let credentials = match credential {
                     ProviderCredentialInput::ApiKey { value } => {
@@ -1830,7 +1840,7 @@ impl AdminService {
             .exists_by_name(name, exclude_id)
             .await?
         {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Conflict.error(
                 "PROVIDER_NAME_CONFLICT",
                 &format!("provider name already exists: {name}"),
                 serde_json::json!({ "name": name }),

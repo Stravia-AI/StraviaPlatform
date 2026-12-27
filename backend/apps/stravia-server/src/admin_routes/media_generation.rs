@@ -93,9 +93,5 @@ fn generation_error(error: GenerationError) -> axum::response::Response {
     } else {
         StatusCode::BAD_REQUEST
     };
-    (
-        status,
-        Json(serde_json::json!({"code":error.code,"error":"Media generation request failed."})),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Media generation request failed.")
 }

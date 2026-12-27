@@ -106,7 +106,7 @@ impl RouteModule<'_> {
             let provider_model = self
                 .target_model(target.provider_id.trim(), model.trim())
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
+                .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_model()))?;
             let provider = self.get_provider(target.provider_id.trim()).await?;
             let current = existing.iter().find(|current| {
                 current
@@ -270,7 +270,7 @@ impl RouteModule<'_> {
             if explicit_shared.len() > 1 {
                 let anchor = &profiles[explicit_shared[0]];
                 if explicit_shared.iter().any(|&pos| &profiles[pos] != anchor) {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Conflict.error(
                         "TARGET_GROUP_CONFIG_CONFLICT",
                         "Shared targets in the same model group must have identical timeout, retry budget, cooldown, and thinking controls",
                         serde_json::json!({
@@ -353,7 +353,7 @@ impl RouteModule<'_> {
             let provider_model = self
                 .target_model(target.provider_id.trim(), model.trim())
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
+                .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_model()))?;
             ensure_thinking_map_representable(
                 &provider,
                 model,
@@ -432,7 +432,11 @@ impl RouteModule<'_> {
             .targets
             .iter()
             .find(|target| target.id == target_id)
-            .ok_or_else(|| anyhow::anyhow!("Target not found: {target_id}"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound.plain(format!("Target not found: {target_id}")),
+                )
+            })?;
         let Some((target_provider_id, target_model_id)) = target.destination.as_provider() else {
             anyhow::bail!("Worker targets do not support thinking level mappings");
         };
@@ -443,7 +447,7 @@ impl RouteModule<'_> {
             .provider_models()
             .find(target_provider_id.as_str(), model)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
+            .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_model()))?;
         let provider = self.get_provider(target_provider_id.as_str()).await?;
         let mut generated = generate_thinking_level_map(&provider_model.metadata);
         hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
@@ -555,7 +559,7 @@ impl RouteModule<'_> {
             matched_indices.push(idx);
         }
         if matched_indices.is_empty() {
-            return Err(coded_error(
+            return Err(AdminErrorKind::NotFound.error(
                 "TARGET_GROUP_NOT_FOUND",
                 "Target group not found",
                 serde_json::json!({
@@ -582,7 +586,7 @@ impl RouteModule<'_> {
                 .provider_models()
                 .find(target_provider_id.as_str(), target_model_id.as_str())
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("Provider Model not found"))?;
+                .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_model()))?;
             let mut generated = generate_thinking_level_map(&provider_model.metadata);
             hide_unwritable_generated_controls(&provider, &provider_model.metadata, &mut generated);
             member_specs.push((idx, provider, provider_model.metadata, generated));
@@ -697,7 +701,7 @@ fn ensure_thinking_rows_representable<'a>(
     if levels.is_empty() {
         return Ok(());
     }
-    Err(coded_error(
+    Err(AdminErrorKind::Invalid.error(
         "THINKING_CONTROL_UNREPRESENTABLE",
         "Target protocol cannot write this Target Thinking Control",
         serde_json::json!({

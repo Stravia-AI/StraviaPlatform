@@ -170,9 +170,23 @@ pub(crate) struct RouteModule<'a> {
     staged_provider: Option<&'a Provider>,
 }
 
+// Core 尚未对单条路由写入返回类型化约束错误。仅在写入边界核对包含本次 ID 的
+// 完整存储诊断；不可用任意上下文或用户输入中的关键词决定分类。
+fn route_write_error(error: anyhow::Error, id: &str) -> anyhow::Error {
+    let message = error.to_string();
+    if message == format!("Route ID already exists: {id}") {
+        error.context(AdminErrorKind::Conflict.plain(message))
+    } else if message == format!("Route not found: {id}") || message == "Route not found for update"
+    {
+        error.context(AdminErrorKind::NotFound.plain(message))
+    } else {
+        route_space_error(error)
+    }
+}
+
 fn route_space_error(error: anyhow::Error) -> anyhow::Error {
     if error.is::<stravia_core::storage::RouteSpaceMismatch>() {
-        return coded_error(
+        return AdminErrorKind::Invalid.error(
             "ROUTE_SPACE_MISMATCH",
             &error.to_string(),
             serde_json::json!({ "action": "create_route" }),
@@ -273,7 +287,7 @@ impl<'a> RouteModule<'a> {
             .providers()
             .get(provider_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("provider not found: {provider_id}"))
+            .ok_or_else(|| anyhow::Error::new(crate::AdminError::missing_provider(provider_id)))
     }
 
     pub(crate) async fn discover_provider_model_ids(
@@ -403,7 +417,7 @@ impl<'a> RouteModule<'a> {
             .iter()
             .any(|target| !target.thinking_level_map.is_empty())
         {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "THINKING_MAP_NOT_SUPPORTED",
                 "thinking_level_map is only supported on inference routes",
                 serde_json::json!({ "purpose": input.purpose }),
@@ -509,7 +523,7 @@ impl<'a> RouteModule<'a> {
                     .iter()
                     .any(|target| !target.thinking_level_map.is_empty())
             {
-                return Err(coded_error(
+                return Err(AdminErrorKind::Invalid.error(
                     "THINKING_MAP_NOT_SUPPORTED",
                     "thinking_level_map is only supported on inference routes",
                     serde_json::json!({ "purpose": effective_purpose }),
@@ -552,7 +566,7 @@ impl<'a> RouteModule<'a> {
                                 &self.get_provider(provider_id).await?,
                             ))
                     {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::Invalid.error(
                             "ROUTE_PURPOSE_MISMATCH",
                             "Select a Target that supports this Route purpose",
                             serde_json::json!({
@@ -581,7 +595,7 @@ impl<'a> RouteModule<'a> {
                                 .any(|candidate| candidate == purpose)
                         });
                     if !matches {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::Invalid.error(
                             "ROUTE_PURPOSE_MISMATCH",
                             "Select a Worker Model that supports this Route purpose",
                             serde_json::json!({
@@ -623,7 +637,7 @@ impl<'a> RouteModule<'a> {
                     let Some(provider_model) =
                         self.target_model(provider_id, &provider_model_id).await?
                     else {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::NotFound.error(
                             "PROVIDER_MODEL_NOT_FOUND",
                             "Provider Model not found",
                             serde_json::json!({
@@ -633,7 +647,7 @@ impl<'a> RouteModule<'a> {
                         ));
                     };
                     if !provider_model.effective_available() {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::Conflict.error(
                             "PROVIDER_MODEL_UNAVAILABLE",
                             "Provider Model is not available for a new Target",
                             serde_json::json!({
@@ -663,7 +677,7 @@ impl<'a> RouteModule<'a> {
                         .get_worker(worker_id.as_str())
                         .await?
                     else {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::NotFound.error(
                             "WORKER_NOT_FOUND",
                             "Worker not found",
                             serde_json::json!({ "worker_id": worker_id.as_str() }),
@@ -676,7 +690,7 @@ impl<'a> RouteModule<'a> {
                         .get_worker_model(worker_id.as_str(), engine_id.as_str(), model_id.as_str())
                         .await?
                     else {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::NotFound.error(
                             "WORKER_MODEL_NOT_FOUND",
                             "Worker Model not found",
                             serde_json::json!({
@@ -690,7 +704,7 @@ impl<'a> RouteModule<'a> {
                         || model.selection_policy
                             == stravia_worker::WorkerModelSelectionPolicy::ForceDisabled
                     {
-                        return Err(coded_error(
+                        return Err(AdminErrorKind::Conflict.error(
                             "WORKER_MODEL_UNAVAILABLE",
                             "Worker Model is not available for a new Target",
                             serde_json::json!({
@@ -727,7 +741,7 @@ impl<'a> RouteModule<'a> {
                 continue;
             }
             let mut record = store.find(source, model.as_str()).await?.ok_or_else(|| {
-                coded_error(
+                AdminErrorKind::NotFound.error(
                     "PROVIDER_MODEL_NOT_FOUND",
                     "Provider Model not found",
                     serde_json::json!({"provider_id":source,"model_id":model.as_str()}),
@@ -867,7 +881,7 @@ impl<'a> RouteModule<'a> {
     async fn bind_batch(&self, inputs: Vec<BindRouteInput>) -> anyhow::Result<()> {
         const MAX_ITEMS: usize = 1024;
         if !(1..=MAX_ITEMS).contains(&inputs.len()) {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "BATCH_BIND_INVALID_SIZE",
                 "Select between 1 and 1024 bindings",
                 serde_json::json!({"min": 1, "max": MAX_ITEMS}),
@@ -1044,7 +1058,7 @@ impl<'a> RouteModule<'a> {
             None => self.gw.storage.routes().get(&route_id).await?,
         };
         if existing.is_none() && !one_click && requested_purpose.is_none() {
-            return Err(coded_error(
+            return Err(AdminErrorKind::NotFound.error(
                 "ROUTE_NOT_FOUND",
                 "Create the Route with an explicit purpose before binding a Target",
                 serde_json::json!({"route_id": route_id, "action": "create_route"}),
@@ -1064,7 +1078,7 @@ impl<'a> RouteModule<'a> {
                     .find(&provider_id, &provider_model_id)
                     .await?
                     .ok_or_else(|| {
-                        coded_error(
+                        AdminErrorKind::NotFound.error(
                             "PROVIDER_MODEL_NOT_FOUND",
                             "Provider Model not found",
                             serde_json::json!({
@@ -1088,7 +1102,7 @@ impl<'a> RouteModule<'a> {
                         if let Some(requested) = requested_purpose
                             && requested != current_purpose
                         {
-                            return Err(coded_error(
+                            return Err(AdminErrorKind::Invalid.error(
                                 "ROUTE_PURPOSE_MISMATCH",
                                 "Select a matching Route or manually reconfigure its purpose",
                                 serde_json::json!({"route_id": route_id, "provider_id": provider_id,
@@ -1102,7 +1116,7 @@ impl<'a> RouteModule<'a> {
                     None => match requested_purpose {
                         Some(requested) => {
                             if !eligible().any(|candidate| candidate == requested) {
-                                return Err(coded_error(
+                                return Err(AdminErrorKind::Invalid.error(
                                     "ROUTE_PURPOSE_MISMATCH",
                                     "Select a matching Route or manually reconfigure its purpose",
                                     serde_json::json!({"route_id": route_id, "provider_id": provider_id,
@@ -1113,7 +1127,7 @@ impl<'a> RouteModule<'a> {
                             requested
                         }
                         None => eligible().next().ok_or_else(|| {
-                            coded_error(
+                            AdminErrorKind::Invalid.error(
                                 "ROUTE_PURPOSE_UNREGISTERED",
                                 "No supported Route purpose is registered for this Provider Model",
                                 serde_json::json!({"provider_id": provider_id, "model_id": provider_model_id,
@@ -1123,7 +1137,7 @@ impl<'a> RouteModule<'a> {
                     },
                 };
                 if existing.is_some() && !eligible().any(|candidate| candidate == purpose) {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "ROUTE_PURPOSE_MISMATCH",
                         "Select a matching Route or manually reconfigure its purpose",
                         serde_json::json!({"route_id": route_id, "provider_id": provider_id,
@@ -1139,7 +1153,7 @@ impl<'a> RouteModule<'a> {
                     return Ok(PreparedBind::Unchanged(route.clone()));
                 }
                 if !provider_model.effective_available() {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Conflict.error(
                         "PROVIDER_MODEL_UNAVAILABLE",
                         "Provider Model is not available for a new Target",
                         serde_json::json!({"provider_id": provider_id, "model_id": provider_model_id}),
@@ -1272,7 +1286,7 @@ impl<'a> RouteModule<'a> {
                     anyhow::bail!("max_queue_wait_ms exceeds maximum supported range");
                 }
                 let Some(_worker) = self.gw.storage.workers().get_worker(&worker_id).await? else {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::NotFound.error(
                         "WORKER_NOT_FOUND",
                         "Worker not found",
                         serde_json::json!({ "worker_id": worker_id }),
@@ -1285,7 +1299,7 @@ impl<'a> RouteModule<'a> {
                     .get_worker_model(&worker_id, &engine_id, &model)
                     .await?
                 else {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::NotFound.error(
                         "WORKER_MODEL_NOT_FOUND",
                         "Worker Model not found",
                         serde_json::json!({
@@ -1305,7 +1319,7 @@ impl<'a> RouteModule<'a> {
                         if let Some(requested) = requested_purpose
                             && requested != current_purpose
                         {
-                            return Err(coded_error(
+                            return Err(AdminErrorKind::Invalid.error(
                                 "ROUTE_PURPOSE_MISMATCH",
                                 "Select a matching Route or manually reconfigure its purpose",
                                 serde_json::json!({
@@ -1324,7 +1338,7 @@ impl<'a> RouteModule<'a> {
                     None => match requested_purpose {
                         Some(requested) => {
                             if !eligible().any(|candidate| candidate == requested) {
-                                return Err(coded_error(
+                                return Err(AdminErrorKind::Invalid.error(
                                     "ROUTE_PURPOSE_MISMATCH",
                                     "Select a matching Route or manually reconfigure its purpose",
                                     serde_json::json!({
@@ -1340,7 +1354,7 @@ impl<'a> RouteModule<'a> {
                             requested
                         }
                         None => eligible().next().ok_or_else(|| {
-                            coded_error(
+                            AdminErrorKind::Invalid.error(
                                 "ROUTE_PURPOSE_UNREGISTERED",
                                 "No supported Route purpose is registered for this Worker Model",
                                 serde_json::json!({
@@ -1354,7 +1368,7 @@ impl<'a> RouteModule<'a> {
                     },
                 };
                 if existing.is_some() && !eligible().any(|candidate| candidate == purpose) {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Invalid.error(
                         "ROUTE_PURPOSE_MISMATCH",
                         "Select a matching Route or manually reconfigure its purpose",
                         serde_json::json!({
@@ -1397,7 +1411,7 @@ impl<'a> RouteModule<'a> {
                     || worker_model.selection_policy
                         == stravia_worker::WorkerModelSelectionPolicy::ForceDisabled
                 {
-                    return Err(coded_error(
+                    return Err(AdminErrorKind::Conflict.error(
                         "WORKER_MODEL_UNAVAILABLE",
                         "Worker Model is not available for a new Target",
                         serde_json::json!({
@@ -1460,7 +1474,11 @@ impl<'a> RouteModule<'a> {
             .routes()
             .get(&route_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound.plain(format!("Route not found: {route_id}")),
+                )
+            })?;
         let allow_thinking_map = route.purpose == Some(RoutePurpose::Inference);
         let to_create_target = |target: &TargetConfig| {
             let mut created = CreateTarget::from_target_config(target);
@@ -1528,28 +1546,16 @@ fn bind_item_error(index: usize, error: anyhow::Error) -> anyhow::Error {
     if is_storage_error(&error) {
         return error;
     }
-    let message = error.to_string();
-    if let Ok(mut payload) = serde_json::from_str::<Value>(&message)
-        && let Some(object) = payload.as_object_mut()
-        && object.get("code").is_some_and(Value::is_string)
-    {
-        let mut params = match object.remove("params") {
-            Some(Value::Object(values)) => values,
-            _ => Default::default(),
-        };
-        params.insert("item_index".into(), index.into());
-        object.insert("params".into(), Value::Object(params));
-        return error.context(payload.to_string());
+    let mut error = error;
+    if let Some(domain) = error.downcast_mut::<AdminError>() {
+        domain.at_item(index);
+        return error;
     }
-    // 单笔绑定的历史错误含未编码的 Provider 和 Provider Model 缺失。
-    let code = if message == "Provider Model not found" {
-        "PROVIDER_MODEL_NOT_FOUND"
-    } else if message.starts_with("provider not found:") {
-        "PROVIDER_NOT_FOUND"
-    } else {
-        "ROUTE_BIND_FAILED"
-    };
-    coded_error(code, &message, serde_json::json!({"item_index": index}))
+    AdminErrorKind::Invalid.error(
+        "ROUTE_BIND_FAILED",
+        &error.to_string(),
+        serde_json::json!({"item_index": index}),
+    )
 }
 
 impl From<BindRouteInput> for RouteBind {
@@ -1702,7 +1708,7 @@ impl AdminService {
 }
 
 fn route_unconfigured_error(route_id: &str) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Invalid.error(
         "ROUTE_PURPOSE_UNCONFIGURED",
         "Explicitly select an output modality and repair all Targets before using this Route",
         serde_json::json!({"route_id": route_id, "action": "reconfigure_route"}),

@@ -257,8 +257,8 @@ fn market_result<T: serde::Serialize>(result: Result<T, MarketError>) -> Respons
 }
 fn market_error(error: MarketError) -> Response {
     let status = match error.code.as_str() {
-        "committed" => return write_failure("committed"),
-        "unknown" => return write_failure("unknown"),
+        "committed" => return write_failure(stravia_api_contract::CommitState::Committed),
+        "unknown" => return write_failure(stravia_api_contract::CommitState::Unknown),
         "preview_expired" => StatusCode::GONE,
         "rate_limited" => StatusCode::TOO_MANY_REQUESTS,
         "source_changed"
@@ -268,38 +268,32 @@ fn market_error(error: MarketError) -> Response {
         | "policy_changed"
         | "retired_channel_in_use" => StatusCode::CONFLICT,
         "network" | "artifact_unavailable" => {
-            return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-                "source":"plugin", "code":"upstream_unavailable", "commit_state":"none", "retryable":true
-            }))).into_response();
+            return crate::operations::ServerFailure::upstream("plugin", Some(true));
         }
         "resource_limit" => StatusCode::PAYLOAD_TOO_LARGE,
         _ => StatusCode::BAD_REQUEST,
     };
-    (
-        status,
-        Json(serde_json::json!({"error":public_error(&error)})),
-    )
-        .into_response()
+    crate::operations::reject(status, public_code(&error), "Plugin operation failed.")
 }
-fn public_error(error: &MarketError) -> serde_json::Value {
-    let code = match error.code.as_str() {
+fn public_code(error: &MarketError) -> &str {
+    match error.code.as_str() {
         "network" | "artifact_unavailable" => "upstream_unavailable",
         code if plugin_output::PUBLIC_CODES.contains(&code) => code,
         _ => "install_failed",
-    };
-    serde_json::json!({"code":code,"message":"Plugin operation failed."})
+    }
 }
-fn write_failure(state: &str) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({"commit_state":state})),
-    )
-        .into_response()
+fn public_error(error: &MarketError) -> serde_json::Value {
+    serde_json::json!({"code":public_code(error),"message":"Plugin operation failed."})
+}
+fn write_failure(state: stravia_api_contract::CommitState) -> Response {
+    crate::operations::ServerFailure::new("INTERNAL_ERROR")
+        .with_state(state)
+        .response(StatusCode::INTERNAL_SERVER_ERROR)
 }
 fn write_error(error: anyhow::Error) -> Response {
     use stravia_core::plugin::{PluginStorageError, manager::PluginCommitted};
     if error.is::<PluginCommitted>() {
-        return write_failure("committed");
+        return write_failure(stravia_api_contract::CommitState::Committed);
     }
     let trust = stravia_core::plugin::marketplace::confirm_error(&error);
     let changed = matches!(
@@ -325,7 +319,7 @@ fn write_error(error: anyhow::Error) -> Response {
             )
                 .into_response();
         }
-        return write_failure("unknown");
+        return write_failure(stravia_api_contract::CommitState::Unknown);
     }
     if let Some(error) = trust {
         return market_error(error);
@@ -349,7 +343,7 @@ fn write_error(error: anyhow::Error) -> Response {
             rejection.to_string(),
         );
     }
-    write_failure("unknown")
+    write_failure(stravia_api_contract::CommitState::Unknown)
 }
 #[utoipa::path(get,path="/plugin-sources",operation_id="plugin_source_list",
     extensions(("x-stravia-domain-errors" = json!(["upstream_unavailable"]))),
@@ -694,21 +688,18 @@ fn public_data(value: impl serde::Serialize) -> serde_json::Value {
 }
 
 fn plugin_error(status: StatusCode, error: anyhow::Error) -> Response {
-    let detail = serde_json::from_str::<serde_json::Value>(&error.to_string()).unwrap_or_default();
     if let Some(code @ ("VENDOR_PLUGIN_INCOMPATIBLE_ABI" | "VENDOR_PLUGIN_REQUIRES_NEWER_HOST")) =
-        detail["code"].as_str()
+        error
+            .downcast_ref::<stravia_admin::AdminError>()
+            .and_then(|e| e.code)
     {
-        return (
-            status,
-            Json(serde_json::json!({"code":code,"error":"Incompatible vendor plugin."})),
-        )
-            .into_response();
+        return crate::operations::reject(status, code, "Incompatible vendor plugin.");
     }
     error_response(status, "Plugin operation failed.")
 }
 
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    (status, Json(serde_json::json!({ "error": message.into() }))).into_response()
+    crate::operations::http_failure(status, &message.into())
 }
 
 async fn no_store(request: Request, next: Next) -> Response {

@@ -223,29 +223,31 @@ impl AdminService {
             if let Some(runtime) = removed.and_then(|session| session.vendor_runtime) {
                 runtime.cancellation.cancel();
             }
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_EXPIRED",
                 "auth session expired",
                 serde_json::json!({}),
             ));
         }
 
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {id}"))?;
+        let session = sessions.get_mut(id).ok_or_else(|| {
+            anyhow::Error::new(
+                crate::AdminErrorKind::NotFound.plain(format!("auth session not found: {id}")),
+            )
+        })?;
         match session.status.as_str() {
             "pending" => {
                 session.status = AuthSessionStatus::Exchanging.as_str().to_string();
                 session.updated_at = now_rfc3339();
                 Ok(session.clone())
             }
-            "exchanging" => Err(coded_error(
+            "exchanging" => Err(AdminErrorKind::Invalid.error(
                 "AUTH_COMPLETION_IN_PROGRESS",
                 "OAuth completion is already in progress",
                 serde_json::json!({}),
             )),
             "ready" => Ok(session.clone()),
-            "error" | "cancelled" => Err(coded_error(
+            "error" | "cancelled" => Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_TERMINAL",
                 session
                     .last_error
@@ -255,7 +257,7 @@ impl AdminService {
                 serde_json::json!({}),
             )),
 
-            _ => Err(coded_error(
+            _ => Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_INVALID_STATE",
                 "auth session has an invalid state",
                 serde_json::json!({}),
@@ -278,9 +280,9 @@ impl AdminService {
             "vendor returned invalid authorization options"
         );
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found"))?;
+        let session = sessions.get_mut(id).ok_or_else(|| {
+            anyhow::Error::new(crate::AdminErrorKind::NotFound.plain("auth session not found"))
+        })?;
         anyhow::ensure!(
             session.status == AuthSessionStatus::Exchanging.as_str(),
             "authorization session changed"
@@ -302,11 +304,13 @@ impl AdminService {
         bundle: &CredentialBundle,
     ) -> anyhow::Result<AuthSession> {
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {id}"))?;
+        let session = sessions.get_mut(id).ok_or_else(|| {
+            anyhow::Error::new(
+                crate::AdminErrorKind::NotFound.plain(format!("auth session not found: {id}")),
+            )
+        })?;
         if session.status != AuthSessionStatus::Exchanging.as_str() {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_REPLACED",
                 "OAuth session changed while completion was in progress",
                 serde_json::json!({}),
@@ -330,11 +334,13 @@ impl AdminService {
         message: &str,
     ) -> anyhow::Result<()> {
         let mut sessions = self.gw.auth_sessions.write().await;
-        let session = sessions
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {id}"))?;
+        let session = sessions.get_mut(id).ok_or_else(|| {
+            anyhow::Error::new(
+                crate::AdminErrorKind::NotFound.plain(format!("auth session not found: {id}")),
+            )
+        })?;
         if session.status != AuthSessionStatus::Exchanging.as_str() {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Invalid.error(
                 "AUTH_SESSION_REPLACED",
                 "OAuth session changed while completion was in progress",
                 serde_json::json!({}),
@@ -369,7 +375,9 @@ impl AdminService {
         tokio::sync::OwnedMutexGuard<Option<stravia_core::plugin::VendorPublicationFence>>,
     )> {
         let sessions = self.gw.auth_sessions.read().await;
-        let session = sessions.get(id).context("auth session not found")?;
+        let session = sessions
+            .get(id)
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("auth session not found"))?;
         anyhow::ensure!(
             session.provider_id.is_none(),
             "reauthorization session cannot create a new provider"
@@ -411,7 +419,9 @@ impl AdminService {
                 "authentication session publication is unavailable"
             );
         }
-        let session = sessions.remove(id).context("auth session not found")?;
+        let session = sessions
+            .remove(id)
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("auth session not found"))?;
         if !session
             .status
             .eq_ignore_ascii_case(AuthSessionStatus::Ready.as_str())
@@ -428,9 +438,11 @@ impl AdminService {
         input: UpdateAuthSession,
     ) -> anyhow::Result<AuthSession> {
         let mut sessions = self.gw.auth_sessions.write().await;
-        let current = sessions
-            .get_mut(id)
-            .ok_or_else(|| anyhow::anyhow!("auth session not found: {id}"))?;
+        let current = sessions.get_mut(id).ok_or_else(|| {
+            anyhow::Error::new(
+                crate::AdminErrorKind::NotFound.plain(format!("auth session not found: {id}")),
+            )
+        })?;
         if let Some(value) = input.verification_uri.as_deref() {
             validate_auth_browser_url(value)?;
         }

@@ -23,6 +23,8 @@ mod connect_clients;
 mod connect_prompts;
 mod credential_masking;
 mod credential_protection;
+mod error;
+pub use error::{AdminError, AdminErrorKind};
 mod extensions;
 pub mod identity;
 mod media;
@@ -151,16 +153,6 @@ pub fn is_storage_error(error: &anyhow::Error) -> bool {
             .any(|cause| cause.is::<sqlx::Error>() || cause.is::<std::io::Error>())
 }
 
-pub(crate) fn coded_error(code: &str, message: &str, params: Value) -> anyhow::Error {
-    anyhow::anyhow!(
-        "{}",
-        serde_json::json!({
-            "code": code,
-            "message": message,
-            "params": params,
-        })
-    )
-}
 pub(crate) fn normalize_name(name: &str, field: &str) -> anyhow::Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {

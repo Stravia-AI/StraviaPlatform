@@ -1014,7 +1014,6 @@ pub(super) async fn create_provider_handler(
             Ok(value) => Json(serde_json::json!({ "data": value })).into_response(),
             Err(error) => err(error.context(OperationCommitted)),
         },
-        Err(e) if e.to_string().contains("AUTH_SESSION_REQUIRED") => oauth_err(e),
         // Catalog 选择过期(服务或渠道被目录新 revision 移除/变更)由 err() 里的
         // 类型化 CatalogError 映射为 404/409 + code,前端据此提示重新选择。
         Err(e) => err(e),
@@ -1733,7 +1732,7 @@ pub(super) async fn init_oauth_session_handler(
         .await
     {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
-        Err(e) => oauth_err(e),
+        Err(e) => err(e),
     }
 }
 
@@ -1768,7 +1767,7 @@ pub(super) async fn refresh_token_oauth_session_handler(
         .await
     {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
-        Err(e) => oauth_err(e),
+        Err(e) => err(e),
     }
 }
 
@@ -1794,7 +1793,7 @@ pub(super) async fn get_oauth_session_status_handler(
             }
             Json(serde_json::json!({ "data": v })).into_response()
         }
-        Err(e) => oauth_err(e),
+        Err(e) => err(e),
     }
 }
 
@@ -1811,7 +1810,7 @@ pub(super) async fn cancel_oauth_session_handler(
     }
     match callbacks.cancel_session(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => oauth_err(e),
+        Err(e) => err(e),
     }
 }
 
@@ -1841,7 +1840,7 @@ pub(super) async fn complete_oauth_session_handler(
             ) {
                 callbacks.release_if_terminal(&id).await;
             }
-            oauth_err(e)
+            err(e)
         }
     }
 }
@@ -1871,7 +1870,7 @@ pub(super) async fn update_oauth_session_proxy_handler(
         .await
     {
         Ok(v) => Json(serde_json::json!({ "data": v })).into_response(),
-        Err(e) => oauth_err(e),
+        Err(e) => err(e),
     }
 }
 

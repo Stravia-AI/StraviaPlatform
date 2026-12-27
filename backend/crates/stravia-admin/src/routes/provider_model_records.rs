@@ -281,7 +281,11 @@ impl AdminService {
             .provider_models()
             .get_change(id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Model change record not found"))
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound.plain("Model change record not found"),
+                )
+            })
     }
 }
 
@@ -1150,7 +1154,8 @@ impl RouteModule<'_> {
         let latest_provider = self.get_provider(provider_id).await?;
         anyhow::ensure!(
             same_discovery_provider(provider, &latest_provider),
-            "Provider changed while synchronizing discovered models"
+            AdminErrorKind::Conflict
+                .plain("Provider changed while synchronizing discovered models")
         );
         let reconciled = !reconciliation.updates.is_empty() || !reconciliation.inserts.is_empty();
         summary.checked_at = checked_at();
@@ -1175,7 +1180,20 @@ impl RouteModule<'_> {
             .storage
             .provider_models()
             .apply_reconciliation(provider_id, reconciliation, &validate_map)
-            .await?;
+            .await
+            .map_err(|error| {
+                // Core 的 CAS 失败还没有类型；仅在存储边界识别两条固定诊断，
+                // 不把插件文案或其他上下文当作并发冲突。
+                match error.to_string().as_str() {
+                    "Provider changed while synchronizing discovered models"
+                    | "Provider Model has changed while synchronizing discovered models" => error
+                        .context(
+                            AdminErrorKind::Conflict
+                                .plain("Provider or model changed during discovery"),
+                        ),
+                    _ => error,
+                }
+            })?;
         if reconciled {
             self.gw.route_policy_state.clear_pricing();
             self.gw
@@ -1434,7 +1452,10 @@ fn safe_sync_error(error: &anyhow::Error) -> String {
         }
     }
     let text = error.to_string().to_ascii_lowercase();
-    if text.contains("changed") || text.contains("conflict") || text.contains("revision") {
+    if error
+        .downcast_ref::<AdminError>()
+        .is_some_and(|e| e.kind == AdminErrorKind::Conflict)
+    {
         "Provider or model changed during discovery; check current settings and sync again".into()
     } else if text.contains("empty")
         || text.contains("invalid")
@@ -1494,8 +1515,7 @@ pub(crate) fn sync_failure_cause(error: &anyhow::Error) -> String {
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
             return format!("io:{:?}", io.kind());
         }
-        if let Ok(payload) = serde_json::from_str::<Value>(&cause.to_string())
-            && let Some(code) = payload.get("code").and_then(Value::as_str)
+        if let Some(code) = cause.downcast_ref::<AdminError>().and_then(|e| e.code)
             && !code.is_empty()
             && code
                 .bytes()
@@ -1508,10 +1528,13 @@ pub(crate) fn sync_failure_cause(error: &anyhow::Error) -> String {
         if cause.downcast_ref::<ProviderModelSyncFailure>().is_some() {
             continue;
         }
-        let text = cause.to_string().to_ascii_lowercase();
-        if text.contains("changed") || text.contains("conflict") || text.contains("revision") {
+        if cause
+            .downcast_ref::<AdminError>()
+            .is_some_and(|e| e.kind == AdminErrorKind::Conflict)
+        {
             return "conflict".to_owned();
         }
+        let text = cause.to_string().to_ascii_lowercase();
         if text.contains("pagination") {
             return "discovery:pagination".to_owned();
         }
@@ -1805,7 +1828,7 @@ impl RouteModule<'_> {
         }
         let currency = self.gw.storage.money().custom_currency().await?;
         cost.validate_currency(currency.as_ref()).map_err(|error| {
-            coded_error(
+            AdminErrorKind::Invalid.error(
                 "PROVIDER_MODEL_CUSTOM_CURRENCY_REQUIRED",
                 "Provider Model cost currency is invalid",
                 serde_json::json!({ "error": error.to_string() }),
@@ -1815,7 +1838,7 @@ impl RouteModule<'_> {
 }
 
 fn invalid_changes(error: anyhow::Error) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Invalid.error(
         "PROVIDER_MODEL_INVALID_CHANGES",
         "Provider Model changes are invalid",
         serde_json::json!({ "error": error.to_string() }),
@@ -1823,7 +1846,7 @@ fn invalid_changes(error: anyhow::Error) -> anyhow::Error {
 }
 
 fn invalid_restore_fields(fields: &[String]) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Invalid.error(
         "PROVIDER_MODEL_INVALID_CHANGES",
         "Provider Model restore fields are invalid",
         serde_json::json!({ "fields": fields }),
@@ -1831,7 +1854,7 @@ fn invalid_restore_fields(fields: &[String]) -> anyhow::Error {
 }
 
 fn provider_model_source_unavailable(provider_id: &str, model_id: &str) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Conflict.error(
         "PROVIDER_MODEL_SOURCE_UNAVAILABLE",
         "Provider Model has no synchronized source specification",
         serde_json::json!({ "provider_id": provider_id, "model_id": model_id }),
@@ -1843,7 +1866,7 @@ fn provider_model_field_not_pinned(
     model_id: &str,
     fields: &[ProviderModelField],
 ) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Invalid.error(
         "PROVIDER_MODEL_FIELD_NOT_PINNED",
         "Provider Model fields are not pinned",
         serde_json::json!({
@@ -1855,7 +1878,7 @@ fn provider_model_field_not_pinned(
 }
 
 fn provider_model_not_found(provider_id: &str, model_id: &str) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::NotFound.error(
         "PROVIDER_MODEL_NOT_FOUND",
         "Provider Model not found",
         serde_json::json!({ "provider_id": provider_id, "model_id": model_id }),
@@ -1863,7 +1886,7 @@ fn provider_model_not_found(provider_id: &str, model_id: &str) -> anyhow::Error 
 }
 
 fn provider_model_conflict(provider_id: &str, model_id: &str) -> anyhow::Error {
-    coded_error(
+    AdminErrorKind::Conflict.error(
         "PROVIDER_MODEL_CONFLICT",
         "Provider Model has changed; reload it and retry",
         serde_json::json!({ "provider_id": provider_id, "model_id": model_id }),
@@ -1910,14 +1933,15 @@ mod tests {
         );
         assert!(!auth_cause.contains("secret"));
 
-        let coded = coded_error(
-            "THINKING_CONTROL_UNREPRESENTABLE",
-            "Target protocol cannot write this Target Thinking Control",
-            serde_json::json!({ "provider_id": "p1", "model_id": "gpt-6.2-sol" }),
-        )
-        .context(ProviderModelSyncFailure {
-            summary: empty_summary(ModelChangeSource::AutomaticSync),
-        });
+        let coded = AdminErrorKind::Invalid
+            .error(
+                "THINKING_CONTROL_UNREPRESENTABLE",
+                "Target protocol cannot write this Target Thinking Control",
+                serde_json::json!({ "provider_id": "p1", "model_id": "gpt-6.2-sol" }),
+            )
+            .context(ProviderModelSyncFailure {
+                summary: empty_summary(ModelChangeSource::AutomaticSync),
+            });
         assert_eq!(
             sync_failure_cause(&coded),
             "coded:THINKING_CONTROL_UNREPRESENTABLE"

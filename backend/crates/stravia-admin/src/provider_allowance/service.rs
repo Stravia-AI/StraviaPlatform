@@ -344,7 +344,9 @@ impl AdminService {
             .providers()
             .get(provider_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("provider not found"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(crate::AdminErrorKind::NotFound.plain("provider not found"))
+            })?;
         anyhow::ensure!(
             provider.is_enabled
                 && !provider.credential_invalid()

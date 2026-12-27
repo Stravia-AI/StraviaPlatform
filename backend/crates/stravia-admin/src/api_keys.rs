@@ -168,7 +168,7 @@ impl AdminService {
     ) -> anyhow::Result<ApiKeyWithBindings> {
         self.find_scoped_api_key(id, scope)
             .await?
-            .context("api key not found")
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("api key not found"))
     }
 
     /// 缺失与越界都返回 None，保留实际存储错误，避免把暂时不可用误判为凭据失效。
@@ -308,7 +308,7 @@ impl AdminService {
             .find_scoped_api_key(id, scope)
             .await
             .context(RevealReadFailed)?
-            .context("api key not found")?;
+            .with_context(|| crate::AdminErrorKind::NotFound.plain("api key not found"))?;
         if principal.user_id.trim().is_empty()
             || principal
                 .project_scopes
@@ -594,7 +594,7 @@ impl AdminService {
             .exists_by_name(project_id, name, exclude_id)
             .await?
         {
-            return Err(coded_error(
+            return Err(AdminErrorKind::Conflict.error(
                 "API_KEY_NAME_CONFLICT",
                 &format!("api key name already exists: {name}"),
                 serde_json::json!({ "name": name }),
@@ -613,7 +613,7 @@ impl AdminService {
             .exists_by_key(key, exclude_id)
             .await?
         {
-            anyhow::bail!("API key already exists");
+            anyhow::bail!(AdminErrorKind::Conflict.plain("API key already exists"));
         }
         Ok(())
     }
