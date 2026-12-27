@@ -681,6 +681,8 @@ pub(crate) struct DesktopGatewayRuntime {
     app: Router,
     store: Arc<dyn DesktopPreferenceStore>,
     owners: Arc<dyn PortOwnerResolver>,
+    #[cfg(test)]
+    owner_lookup_finished: tokio::sync::Notify,
     operation: Mutex<()>,
     inner: RwLock<RuntimeInner>,
     current_handle: SyncRwLock<Option<ServerHandle>>,
@@ -785,6 +787,8 @@ impl DesktopGatewayRuntime {
             allow_port_fallback: host.allow_port_fallback,
             store,
             owners,
+            #[cfg(test)]
+            owner_lookup_finished: tokio::sync::Notify::new(),
             operation: Mutex::new(()),
             inner: RwLock::new(RuntimeInner {
                 server: Some(server),
@@ -1150,6 +1154,8 @@ impl DesktopGatewayRuntime {
             };
             let mut inner = runtime.inner.write().await;
             if inner.generation != generation {
+                #[cfg(test)]
+                runtime.owner_lookup_finished.notify_one();
                 return;
             }
             let status = if owners.is_empty() {
@@ -1173,6 +1179,8 @@ impl DesktopGatewayRuntime {
                 }
                 _ => {}
             }
+            #[cfg(test)]
+            runtime.owner_lookup_finished.notify_one();
         });
     }
 
