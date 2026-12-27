@@ -1,3 +1,5 @@
+import { guardMocks } from './mock-contract'
+import type { ProjectGetResponse, ProjectListResponse } from '../src/lib/generated/admin/types.gen'
 import { emptyStats } from './stats-fixtures'
 import type { BrowserContext, Page, Route } from '@playwright/test'
 import type { ImageCompressionSettings } from '../src/lib/admin-client'
@@ -488,6 +490,26 @@ export async function prepareApp(
   page: Page,
   { preferences = new Map(), signedOut, seedBrowser = true }: AppOptions = {},
 ): Promise<void> {
+  guardMocks(page)
+  const project = {
+    id: 'default',
+    name: 'Default',
+    description: '',
+    icon: '',
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+    is_default: true,
+    is_enabled: true,
+    allow_all_models: true,
+    model_ids: [],
+    api_key_count: 0,
+    feature_overrides: {},
+    rpm_limit: null,
+    spend: { spent: '0', next_reset_at: null, reset_at: null },
+    spend_available: null,
+    spend_limit: null,
+    spend_reset_policy: null,
+  } satisfies ProjectGetResponse['data']
   let username: string | null = signedOut ? null : 'playwright-admin'
   let webAccessSettings = {
     search_provider_ids: [] as string[],
@@ -524,40 +546,11 @@ export async function prepareApp(
       return
     }
     if (path === '/projects' && request.method() === 'GET') {
-      await route.fulfill({
-        json: {
-          data: {
-            items: [
-              {
-                id: 'default',
-                name: 'Default',
-                is_default: true,
-                is_enabled: true,
-                allow_all_models: true,
-                model_ids: [],
-                feature_overrides: {},
-              },
-            ],
-            total: 1,
-          },
-        },
-      })
+      await route.fulfill({ json: { data: { items: [project], total: 1 } } satisfies ProjectListResponse })
       return
     }
     if (path === '/projects/default') {
-      await route.fulfill({
-        json: {
-          data: {
-            id: 'default',
-            name: 'Default',
-            is_default: true,
-            is_enabled: true,
-            allow_all_models: true,
-            model_ids: [],
-            feature_overrides: {},
-          },
-        },
-      })
+      await route.fulfill({ json: { data: project } satisfies ProjectGetResponse })
       return
     }
     if (/^\/projects\/[^/]+\/capabilities$/.test(path)) {

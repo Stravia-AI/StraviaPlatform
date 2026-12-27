@@ -1,20 +1,14 @@
-import { chromium, expect, test, type Browser, type Page } from '@playwright/test'
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
+import { chromium, expect, type Browser, type Page } from '@playwright/test'
+import { execFileSync } from 'node:child_process'
 import { createHash, X509Certificate } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer as createHttpServer, request, type Server, type RequestListener } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { tmpdir } from 'node:os'
-import { resolve, join } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { join } from 'node:path'
+import { test } from './management-fixture'
 import { isolateUpdateCheck } from './prepare-app'
-
-const root = resolve(import.meta.dirname, '../../..')
-const binary =
-  process.env.STRAVIA_BINARY ??
-  join(root, 'target/release', process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server')
-const password = 'correct horse battery staple'
 
 async function listen(server: Server): Promise<number> {
   server.listen(0, '127.0.0.1')
@@ -52,8 +46,7 @@ async function isolatedContext(browser: Browser) {
   return context
 }
 
-test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries', async () => {
-  test.setTimeout(120_000)
+test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries', async ({ startServer }) => {
   const directory = await mkdtemp(join(tmpdir(), 'stravia-entry-browser-'))
   const key = join(directory, 'key.pem')
   const certificate = join(directory, 'cert.pem')
@@ -91,8 +84,6 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
     }
   let http: Server | undefined
   let https: Server | undefined
-  let backend: ChildProcess | undefined
-  let backendClosed: Promise<void> | undefined
   let browser: Browser | undefined
   let testFailure: unknown
   let failed = false
@@ -141,91 +132,19 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
         `--ignore-certificate-errors-spki-list=${spki}`,
       ],
     })
-    backend = spawn(
-      binary,
-      [
-        '--host',
-        '127.0.0.1',
-        '--port',
-        '0',
-        '--log-level',
-        'info',
-        '--data-dir',
-        directory,
-        '--trusted-proxy',
-        '127.0.0.1',
-        '--admin-origin',
-        plainOrigin,
-        '--admin-origin',
-        secureOrigin,
-      ],
-      {
-        cwd: directory,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          NO_COLOR: '1',
-          HTTP_PROXY: `http://127.0.0.1:${httpPort}`,
-          HTTPS_PROXY: `http://127.0.0.1:${httpPort}`,
-          http_proxy: `http://127.0.0.1:${httpPort}`,
-          https_proxy: `http://127.0.0.1:${httpPort}`,
-          ALL_PROXY: `http://127.0.0.1:${httpPort}`,
-          all_proxy: `http://127.0.0.1:${httpPort}`,
-          NO_PROXY: '127.0.0.1,localhost,::1',
-          no_proxy: '127.0.0.1,localhost,::1',
-        },
-      },
-    )
-    const serverProcess = backend
-    const { promise: closed, resolve: resolveClosed } = Promise.withResolvers<void>()
-    backendClosed = closed
-    serverProcess.once('close', resolveClosed)
-    const setupToken = await new Promise<string>((resolve, reject) => {
-      let token = ''
-      let text = ''
-      const deadline = setTimeout(() => reject(new Error('Server did not become ready')), 45_000)
-      const onData = (chunk: Buffer) => {
-        text += chunk.toString()
-        token = /Stravia setup token:\s*(\S+)/.exec(text)?.[1] ?? token
-        const address = /Stravia Server listening[^\n]*127\.0\.0\.1:(\d+)/.exec(stripVTControlCharacters(text))
-        if (address && token) {
-          backendPort = Number(address[1])
-          clearTimeout(deadline)
-          serverProcess.stdout?.off('data', onData)
-          serverProcess.stderr?.off('data', onData)
-          resolve(token)
-        }
-      }
-      serverProcess.stdout?.on('data', onData)
-      serverProcess.stderr?.on('data', onData)
-      serverProcess.once('error', (error) => {
-        clearTimeout(deadline)
-        reject(error)
-      })
-      serverProcess.once('exit', (code) => {
-        clearTimeout(deadline)
-        reject(new Error(`Server exited before readiness (${code}); build the production server first`))
-      })
+    const backend = await startServer({
+      proxy: { url: `http://127.0.0.1:${httpPort}`, origins: [plainOrigin, secureOrigin] },
     })
+    backendPort = backend.port
     const context = await isolatedContext(browser)
     const page = await context.newPage()
     await page.goto(`${secureOrigin}/setup`)
     await expect(page.locator('#setup-token')).toBeVisible()
     expect(await page.evaluate(() => window.isSecureContext)).toBe(true)
-    expect(await api(page, '/api/v1/setup/claim', 'POST', { token: setupToken })).toBe(204)
-    expect(
-      await api(page, '/api/v1/setup/complete', 'POST', {
-        database: { backend: 'sqlite' },
-        username: 'admin',
-        password,
-        client_base_url: plainOrigin,
-      }),
-    ).toBe(200)
+    const login = await backend.setup(plainOrigin, secureOrigin)
     await page.goto(`${plainOrigin}/login`)
     expect(await page.evaluate(() => window.isSecureContext)).toBe(false)
-    await page.locator('#admin-username').fill('admin')
-    await page.locator('input[autocomplete="current-password"]').fill(password)
-    await page.locator('button[type="submit"]').click()
+    await login(page)
     await expect(page).toHaveURL(`${plainOrigin}/projects/default`)
     await page.reload()
     await expect(page).toHaveURL(`${plainOrigin}/projects/default`)
@@ -235,9 +154,7 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
     const secureContext = await isolatedContext(browser)
     const securePage = await secureContext.newPage()
     await securePage.goto(`${secureOrigin}/login`)
-    await securePage.locator('#admin-username').fill('admin')
-    await securePage.locator('input[autocomplete="current-password"]').fill(password)
-    await securePage.locator('button[type="submit"]').click()
+    await login(securePage)
     await expect(securePage).toHaveURL(`${secureOrigin}/projects/default`)
     await securePage.reload()
     await expect(securePage).toHaveURL(`${secureOrigin}/projects/default`)
@@ -262,18 +179,6 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
   } finally {
     try {
       await browser?.close()
-    } catch (error) {
-      cleanupErrors.push(error)
-    }
-    try {
-      let waitForBackend = true
-      if (backend?.pid && backend.exitCode === null && backend.signalCode === null) {
-        if (!backend.kill()) {
-          cleanupErrors.push(new Error(`Failed to stop server process ${backend.pid}`))
-          waitForBackend = false
-        }
-      }
-      if (waitForBackend) await backendClosed
     } catch (error) {
       cleanupErrors.push(error)
     }

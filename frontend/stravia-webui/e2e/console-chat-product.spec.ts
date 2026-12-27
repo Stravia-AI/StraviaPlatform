@@ -1,12 +1,7 @@
-import { expect, test } from '@playwright/test'
-import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { expect } from '@playwright/test'
+import { test, stopProxy } from './management-fixture'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
@@ -28,17 +23,10 @@ const imageData = `data:image/png;base64,${imageBytes.toString('base64')}`
 // The browser, IndexedDB, admin APIs and Responses gateway are all real. Only
 // the isolated local provider is synthetic; no production upstream is contacted.
 test('real gateway accepts original images and persisted reasoning replay under the selected Key', async ({
-  browser,
+  page,
+  context,
+  instance: { origin, api },
 }) => {
-  test.setTimeout(120_000)
-  const directory = await mkdtemp(join(tmpdir(), 'stravia-console-browser-'))
-  const binary =
-    process.env.STRAVIA_BINARY ??
-    resolve(
-      import.meta.dirname,
-      '../../../target/release',
-      process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server',
-    )
   const upstreamRequests: Record<string, unknown>[] = []
   const upstream = createServer((request, response) => {
     if (request.method === 'GET' && request.url?.endsWith('/models')) {
@@ -200,66 +188,7 @@ test('real gateway accepts original images and persisted reasoning replay under 
   })
   upstream.listen(0, '127.0.0.1')
   await once(upstream, 'listening')
-  const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
-    cwd: directory,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: productServerEnv(),
-  })
-  const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
-  const ready = new Promise<{ origin: string; token: string }>((resolve, reject) => {
-    let logs = ''
-    const timeout = setTimeout(() => reject(new Error(`Isolated server readiness timed out: ${logs}`)), 45_000)
-    const receive = (chunk: Buffer) => {
-      logs += stripVTControlCharacters(chunk.toString())
-      const token = /Stravia setup token:\s*(\S+)/.exec(logs)?.[1]
-      const port = /(?:Stravia Server listening|startup listener opened)[^\n]*127\.0\.0\.1:(\d+)/.exec(logs)?.[1]
-      if (token && port) {
-        clearTimeout(timeout)
-        resolve({ origin: `http://127.0.0.1:${port}`, token })
-      }
-    }
-    server.stdout?.on('data', receive)
-    server.stderr?.on('data', receive)
-    server.once('error', (error) => {
-      clearTimeout(timeout)
-      reject(error)
-    })
-    server.once('exit', (code) => {
-      clearTimeout(timeout)
-      reject(new Error(`Server exited before readiness: ${code}`))
-    })
-  })
-  const context = await browser.newContext()
   try {
-    const { origin, token } = await ready
-    await isolateUpdateCheck(context)
-    await context.addInitScript(() => {
-      localStorage.setItem('stravia-locale', 'en-US')
-      localStorage.setItem('stravia-sidebar-state', 'expanded')
-    })
-    const page = await context.newPage()
-    await page.goto(`${origin}/setup`)
-    const api = async (path: string, method = 'GET', body?: unknown): Promise<unknown> => {
-      const response = await context.request.fetch(`${origin}/api/v1${path}`, {
-        method,
-        headers: { 'content-type': 'application/json', 'x-stravia-csrf': '1', origin },
-        data: body,
-      })
-      if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()} ${await response.text()}`)
-      return response.status() === 204 ? undefined : record(await response.json()).data
-    }
-    await api('/setup/claim', 'POST', { token })
-    await api('/setup/complete', 'POST', {
-      database: { backend: 'sqlite' },
-      username: 'admin',
-      password: 'isolated console password',
-      client_base_url: origin,
-    })
-    await page.goto(`${origin}/login`)
-    await page.locator('#admin-username').fill('admin')
-    await page.locator('input[autocomplete="current-password"]').fill('isolated console password')
-    await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${origin}/projects/default`)
     const address = upstream.address()
     if (!address || typeof address === 'string') throw new Error('Local Responses provider has no TCP address')
     const serviceId = identifier(
@@ -561,18 +490,6 @@ test('real gateway accepts original images and persisted reasoning replay under 
       expect(await api('/projects/default/models')).toEqual(otherModels)
     })
   } finally {
-    try {
-      await context.close()
-    } finally {
-      try {
-        upstream.closeAllConnections()
-        if (upstream.listening)
-          await new Promise<void>((resolve, reject) => upstream.close((error) => (error ? reject(error) : resolve())))
-      } finally {
-        if (server.exitCode === null) server.kill()
-        await closed
-        await rm(directory, { recursive: true, force: true })
-      }
-    }
+    await stopProxy(upstream)
   }
 })
