@@ -11,13 +11,13 @@ use std::{
 use async_trait::async_trait;
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LogLevel, OperationScope,
-    RuntimeEvent, VendorRuntime, WebSocketMessage,
+    HostFailure, HostHttpResponse, HostWebSocket, OperationScope, VendorRuntime, WebSocketMessage,
 };
 use stravia_vendor_sdk::{
     AiRequest, AiResponse, ErrorKind, OperationInput, OperationOutput, ProviderSnapshot,
     net::{ConnectRequest, Field, Options, Request},
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use tungstenite_deflate::{Message, WebSocket};
 
@@ -131,8 +131,11 @@ struct LiveServices {
     client: reqwest::Client,
     cell: Arc<CompatCell>,
 }
-#[async_trait]
-impl HostServices for LiveServices {
+impl Scenario for LiveServices {
+    const GENERATION: Option<u64> = Some(0);
+
+    const ALLOW_PLUGIN_SHAPES: bool = false;
+
     fn http_start(
         &self,
         request: Request,
@@ -174,7 +177,8 @@ impl HostServices for LiveServices {
             consumed: AsyncMutex::new(false),
         }))
     }
-    async fn ws_connect(
+
+    fn ws_connect(
         &self,
         request: ConnectRequest,
         options: Options,
@@ -206,7 +210,12 @@ impl HostServices for LiveServices {
             headers,
         }))
     }
-    async fn open_state(
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::ReadOnly(failure("unexpected state write"))
+    }
+
+    fn open_state(
         &self,
         scope: stravia_vendor_runtime::host::StateScope,
         key: String,
@@ -220,19 +229,6 @@ impl HostServices for LiveServices {
         ));
         assert_eq!(key, "released");
         Ok(self.cell.clone())
-    }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(None)
-    }
-    async fn write_private_state(&self, _: Vec<u8>) -> Result<(), HostFailure> {
-        Err(failure("unexpected state write"))
-    }
-    async fn emit_event(&self, _: RuntimeEvent) -> Result<(), HostFailure> {
-        Ok(())
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, generation: u64) -> bool {
-        generation == 0
     }
 }
 
@@ -326,7 +322,7 @@ async fn released_net_guest_executes_http_and_websocket() {
         .build()
         .unwrap();
     let scope = OperationScope::new(
-        Arc::new(LiveServices {
+        host(Arc::new(LiveServices {
             address,
             client,
             cell: Arc::new(CompatCell(Mutex::new(
@@ -335,7 +331,7 @@ async fn released_net_guest_executes_http_and_websocket() {
                     payload: None,
                 },
             ))),
-        }),
+        })),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(30)),
         0,

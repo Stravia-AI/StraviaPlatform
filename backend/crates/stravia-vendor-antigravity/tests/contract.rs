@@ -25,8 +25,7 @@ use stravia_runtime_contract::protocol::{
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::host::{HostStateCell, StateError, StateScope, StateSnapshot};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LoadedPlugin, LogLevel,
-    OperationScope, RuntimeEvent, VendorRuntime,
+    HostFailure, HostHttpResponse, LoadedPlugin, OperationScope, VendorRuntime,
 };
 use stravia_vendor_sdk::tool_feedback::{self, Feedback};
 use stravia_vendor_sdk::{
@@ -35,6 +34,7 @@ use stravia_vendor_sdk::{
     MediaImageAspectRatio, MediaImageRequest, MediaImageResolution, MediaReference, OperationInput,
     OperationOutput, ProviderSnapshot,
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 static OAUTH: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("fixtures/antigravity-oauth.json")).unwrap()
@@ -419,15 +419,9 @@ struct Services {
     fail_conversation: AtomicBool,
     deltas: Mutex<Vec<AiStreamDelta>>,
 }
-#[async_trait]
-impl HostServices for Services {
-    fn validate_net_option(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<(), stravia_vendor_sdk::net::OptionError> {
-        stravia_vendor_sdk::net::validate_host_option(key, value)
-    }
+impl Scenario for Services {
+    const WS_FAILURE: (ErrorKind, &'static str) = (ErrorKind::Unsupported, "HTTP-only fixture");
+
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
@@ -487,24 +481,12 @@ impl HostServices for Services {
             response: tokio::sync::OnceCell::new(),
         }))
     }
-    async fn ws_connect(
-        &self,
-        _: stravia_vendor_sdk::net::ConnectRequest,
-        _: stravia_vendor_sdk::net::Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(
-            ErrorKind::Unsupported,
-            "HTTP-only fixture",
-        ))
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.state)
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.state.lock().clone())
-    }
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.state.lock() = Some(bytes);
-        Ok(())
-    }
-    async fn open_state(
+
+    fn open_state(
         &self,
         scope: StateScope,
         _key: String,
@@ -517,15 +499,9 @@ impl HostServices for Services {
         }
         Ok(self.conversation.clone())
     }
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
-        if let RuntimeEvent::Delta(delta) = event {
-            self.deltas.lock().push(delta);
-        }
-        Ok(())
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, _: u64) -> bool {
-        true
+
+    fn deltas(&self) -> Option<&Mutex<Vec<AiStreamDelta>>> {
+        Some(&self.deltas)
     }
 }
 fn provider() -> ProviderSnapshot {
@@ -591,7 +567,7 @@ async fn run(
             operation,
             encoded,
             OperationScope::new(
-                Arc::clone(services) as Arc<dyn HostServices>,
+                host(Arc::clone(services)),
                 CancellationToken::new(),
                 Deadline::from_now(Duration::from_secs(60)),
                 0,
@@ -3895,15 +3871,9 @@ struct DualStackServices {
     hosts_seen: Mutex<Vec<(String, String, String)>>,
 }
 
-#[async_trait]
-impl HostServices for DualStackServices {
-    fn validate_net_option(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<(), stravia_vendor_sdk::net::OptionError> {
-        stravia_vendor_sdk::net::validate_host_option(key, value)
-    }
+impl Scenario for DualStackServices {
+    const WS_FAILURE: (ErrorKind, &'static str) = (ErrorKind::Unsupported, "HTTP-only fixture");
+
     fn http_start(
         &self,
         request: stravia_vendor_sdk::net::Request,
@@ -3956,24 +3926,12 @@ impl HostServices for DualStackServices {
             response: tokio::sync::OnceCell::new(),
         }))
     }
-    async fn ws_connect(
-        &self,
-        _: stravia_vendor_sdk::net::ConnectRequest,
-        _: stravia_vendor_sdk::net::Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(
-            ErrorKind::Unsupported,
-            "HTTP-only fixture",
-        ))
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.state)
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.state.lock().clone())
-    }
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.state.lock() = Some(bytes);
-        Ok(())
-    }
-    async fn open_state(
+
+    fn open_state(
         &self,
         scope: StateScope,
         key: String,
@@ -3995,15 +3953,9 @@ impl HostServices for DualStackServices {
             }
         }
     }
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
-        if let RuntimeEvent::Delta(delta) = event {
-            self.deltas.lock().push(delta);
-        }
-        Ok(())
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, _: u64) -> bool {
-        true
+
+    fn deltas(&self) -> Option<&Mutex<Vec<AiStreamDelta>>> {
+        Some(&self.deltas)
     }
 }
 
@@ -4056,7 +4008,7 @@ async fn run_dual(
             operation,
             encoded,
             OperationScope::new(
-                Arc::clone(services) as Arc<dyn HostServices>,
+                host(Arc::clone(services)),
                 CancellationToken::new(),
                 Deadline::from_now(Duration::from_secs(60)),
                 0,
@@ -6465,7 +6417,7 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
             discover_op,
             discover_payload,
             OperationScope::new(
-                Arc::clone(&services) as Arc<dyn HostServices>,
+                host(Arc::clone(&services)),
                 CancellationToken::new(),
                 Deadline::from_now(Duration::from_secs(60)),
                 0,
@@ -6561,7 +6513,7 @@ async fn google_ai_ultra_channel_declares_google_catalog_scope_and_forwards_xhig
                 infer_op,
                 infer_payload,
                 OperationScope::new(
-                    Arc::clone(&services) as Arc<dyn HostServices>,
+                    host(Arc::clone(&services)),
                     CancellationToken::new(),
                     Deadline::from_now(Duration::from_secs(60)),
                     0,

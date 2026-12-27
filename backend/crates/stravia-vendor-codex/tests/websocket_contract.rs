@@ -19,14 +19,15 @@ use stravia_vendor_runtime::host::{
     StateSnapshot,
 };
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LoadedPlugin, LogLevel,
-    OperationScope, RuntimeError, RuntimeEvent, VendorRuntime, WebSocketMessage,
+    HostFailure, HostHttpResponse, HostWebSocket, LoadedPlugin, LogLevel, OperationScope,
+    RuntimeError, RuntimeEvent, VendorRuntime, WebSocketMessage,
 };
 use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, DiscoverRequest, ErrorKind, OperationInput,
     OperationOutput, ProviderSnapshot,
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 /// 从显式开发 manifest 或默认全量产物索引定位组件，避免误用遗留构建。
 fn codex_artifact() -> std::path::PathBuf {
@@ -242,11 +243,7 @@ struct LoopbackServices {
     coalesce_body: bool,
 }
 
-#[async_trait]
-impl HostServices for LoopbackServices {
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
+impl Scenario for LoopbackServices {
     fn http_start(
         &self,
         request: Request,
@@ -283,20 +280,20 @@ impl HostServices for LoopbackServices {
             coalesce_body: self.coalesce_body,
         }))
     }
-    async fn ws_connect(
+
+    fn ws_connect(
         &self,
         _: ConnectRequest,
         _: Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
         panic!("HTTP-only attempt opened WebSocket")
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(None)
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Empty
     }
-    async fn write_private_state(&self, _: Vec<u8>) -> Result<(), HostFailure> {
-        Ok(())
-    }
-    async fn open_state(
+
+    fn open_state(
         &self,
         scope: StateScope,
         key: String,
@@ -311,10 +308,12 @@ impl HostServices for LoopbackServices {
             key,
         ))
     }
-    async fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+
+    fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
         Ok(test_cell(&self.state, "volatile", key))
     }
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
+
+    fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
         if let RuntimeEvent::Delta(delta) = event {
             if matches!(&delta, AiStreamDelta::TextDelta(text) | AiStreamDelta::TextDeltaWithMetadata { text, .. } if text == "hello")
             {
@@ -323,10 +322,6 @@ impl HostServices for LoopbackServices {
             self.deltas.lock().push(delta);
         }
         Ok(())
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, _: u64) -> bool {
-        true
     }
 }
 
@@ -448,11 +443,7 @@ struct ResetServices {
     requests: Mutex<Vec<(String, String, Vec<u8>)>>,
 }
 
-#[async_trait]
-impl HostServices for ResetServices {
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
+impl Scenario for ResetServices {
     fn http_start(
         &self,
         request: Request,
@@ -481,35 +472,29 @@ impl HostServices for ResetServices {
             serde_json::to_vec(&body).unwrap(),
         )))))
     }
-    async fn ws_connect(
+
+    fn ws_connect(
         &self,
         _: ConnectRequest,
         _: Options,
     ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
         panic!("unexpected WebSocket")
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        panic!("unexpected state read")
-    }
-    async fn write_private_state(&self, _: Vec<u8>) -> Result<(), HostFailure> {
-        panic!("unexpected state write")
-    }
-    async fn open_state(
-        &self,
-        _: StateScope,
-        _: String,
-    ) -> Result<Arc<dyn HostStateCell>, StateError> {
+
+    fn private_state(&self) -> PrivateState<'_> {
         panic!("unexpected state access")
     }
-    async fn open_volatile_state(&self, _: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+
+    fn open_state(&self, _: StateScope, _: String) -> Result<Arc<dyn HostStateCell>, StateError> {
         panic!("unexpected state access")
     }
-    async fn emit_event(&self, _: RuntimeEvent) -> Result<(), HostFailure> {
+
+    fn open_volatile_state(&self, _: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+        panic!("unexpected state access")
+    }
+
+    fn emit_event(&self, _: RuntimeEvent) -> Result<(), HostFailure> {
         panic!("unexpected event")
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, _: u64) -> bool {
-        true
     }
 }
 
@@ -524,7 +509,7 @@ async fn reset_credit_remains_usable_with_ordinary_usage_available() {
     let provider = codex_provider();
     let scope = || {
         OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(30)),
             0,
@@ -968,7 +953,7 @@ async fn http_case(case: &'static str) {
         .operation_metadata
         .insert("transport_affinity".into(), " 空白\0\r\n会话😀 ".into());
     let scope = OperationScope::new(
-        services.clone(),
+        host(services.clone()),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(30)),
         0,
@@ -2264,11 +2249,7 @@ impl HostWebSocket for MockSocket {
     }
 }
 
-#[async_trait]
-impl HostServices for MockServices {
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
+impl Scenario for MockServices {
     fn http_start(
         &self,
         request: Request,
@@ -2471,7 +2452,7 @@ impl HostServices for MockServices {
         )))))
     }
 
-    async fn ws_connect(
+    fn ws_connect(
         &self,
         request: ConnectRequest,
         options: Options,
@@ -2544,16 +2525,11 @@ impl HostServices for MockServices {
         }))
     }
 
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.recorded.private_state.lock().clone())
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.recorded.private_state)
     }
 
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.recorded.private_state.lock() = Some(bytes);
-        Ok(())
-    }
-
-    async fn open_state(
+    fn open_state(
         &self,
         scope: StateScope,
         key: String,
@@ -2569,11 +2545,11 @@ impl HostServices for MockServices {
         ))
     }
 
-    async fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+    fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
         Ok(test_cell(&self.recorded.state, "volatile", key))
     }
 
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
+    fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
         let label = match event {
             RuntimeEvent::UpstreamStarted => Some("started"),
             RuntimeEvent::Delta(delta) => {
@@ -2601,10 +2577,6 @@ impl HostServices for MockServices {
             .logs
             .lock()
             .push(format!("{level}: {message}"));
-    }
-
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
     }
 }
 
@@ -2889,7 +2861,7 @@ async fn execute_mock_operation(
         recorded: Arc::clone(recorded),
     });
     let scope = OperationScope::new(
-        services,
+        host(services),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(300)),
         0,

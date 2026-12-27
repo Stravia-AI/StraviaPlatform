@@ -36,7 +36,7 @@ use stravia_web_search::{
 use tokio::sync::{Mutex, oneshot};
 use tower::ServiceExt;
 
-#[path = "../../../../tests/vendor-acceptance/capabilities.rs"]
+#[path = "vendor_capability_contract/vendor_acceptance/mod.rs"]
 mod vendor_acceptance;
 
 const SOURCE_URL: &str = "https://93.184.216.34/verified";

@@ -14,14 +14,14 @@ use stravia_runtime_contract::protocol::ir::{
 };
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LogLevel, OperationScope,
-    RuntimeEvent, VendorRuntime,
+    HostFailure, HostHttpResponse, OperationScope, RuntimeEvent, VendorRuntime,
 };
-use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request as HttpRequest};
+use stravia_vendor_sdk::net::{Field, Options, Request as HttpRequest};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, OperationInput, OperationOutput,
     ProviderSnapshot,
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 fn artifact() -> PathBuf {
     if let Some(path) = std::env::var_os("STRAVIA_KIRO_COMPONENT_PATH") {
@@ -108,8 +108,7 @@ struct FakeServices {
     reasoning_stream: bool,
 }
 
-#[async_trait]
-impl HostServices for FakeServices {
+impl Scenario for FakeServices {
     fn http_start(
         &self,
         request: HttpRequest,
@@ -193,30 +192,14 @@ impl HostServices for FakeServices {
             body: Mutex::new(chunks.into_iter()),
         }))
     }
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.private_state)
     }
-    async fn ws_connect(
-        &self,
-        _request: ConnectRequest,
-        _options: Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(ErrorKind::Trapped, "unexpected websocket"))
-    }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.private_state.lock().clone())
-    }
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.private_state.lock() = Some(bytes);
-        Ok(())
-    }
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
+
+    fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
         self.events.lock().push(event);
         Ok(())
-    }
-    fn log(&self, _level: LogLevel, _message: &str) {}
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
     }
 }
 
@@ -304,7 +287,7 @@ async fn device_sign_in_omits_the_hint_and_authenticates_the_profile() {
     let execute = async |input: OperationInput| {
         let (operation, input) = input.encode_for_host().unwrap();
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,
@@ -500,7 +483,7 @@ async fn allowance_reads_the_regional_management_endpoint_without_generating() {
         .unwrap();
     let services = Arc::new(FakeServices::default());
     let scope = OperationScope::new(
-        services.clone(),
+        host(services.clone()),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,
@@ -556,7 +539,7 @@ async fn unresolved_reference_is_rejected_before_http() {
     .encode_for_host()
     .unwrap();
     let scope = OperationScope::new(
-        services.clone(),
+        host(services.clone()),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,
@@ -592,7 +575,7 @@ async fn offline_component_inference_contract() {
         ("claude-haiku-4.5", "synthetic-key-two", "us-east-1", None),
     ] {
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(60)),
             0,
@@ -626,7 +609,7 @@ async fn offline_component_inference_contract() {
         .options
         .insert("access_token".into(), json!("synthetic-option-decoy"));
     let scope = OperationScope::new(
-        services.clone(),
+        host(services.clone()),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,
@@ -768,7 +751,7 @@ async fn stripped_reasoning_preserves_public_text_and_tool_order() {
     .encode_for_host()
     .unwrap();
     let scope = OperationScope::new(
-        services.clone(),
+        host(services.clone()),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(10)),
         0,
@@ -895,7 +878,7 @@ async fn reasoning_history_is_isolated_after_checkpoint_fork() {
         .encode_for_host()
         .unwrap();
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,
@@ -1053,7 +1036,7 @@ async fn github_device_authorization_uses_provider_hint() {
         .encode_for_host()
         .unwrap();
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,
@@ -1136,7 +1119,7 @@ async fn oidc_device_registration_refresh_and_profile_routing() {
         let execute = async |input: OperationInput| {
             let (op, input) = input.encode_for_host().unwrap();
             let scope = OperationScope::new(
-                services.clone(),
+                host(services.clone()),
                 CancellationToken::new(),
                 Deadline::from_now(Duration::from_secs(10)),
                 0,
@@ -1300,7 +1283,7 @@ async fn enterprise_device_sign_in_rejects_organization_opt_out() {
         .encode_for_host()
         .unwrap();
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,
@@ -1370,7 +1353,7 @@ async fn system_prompt_user_injection_defaults_on_and_can_be_disabled() {
         .encode_for_host()
         .unwrap();
         let scope = OperationScope::new(
-            services.clone(),
+            host(services.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,

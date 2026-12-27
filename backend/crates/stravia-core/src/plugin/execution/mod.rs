@@ -32,7 +32,6 @@ mod snapshot;
 mod state;
 
 #[cfg(test)]
-#[path = "../../../../../tests/vendor-acceptance/alignment.rs"]
 mod alignment_tests;
 
 #[cfg(test)]

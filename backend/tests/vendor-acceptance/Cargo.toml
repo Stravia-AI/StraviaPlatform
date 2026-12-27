@@ -1,0 +1,17 @@
+[package]
+name = "stravia-vendor-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+stravia-runtime-contract.workspace = true
+stravia-vendor-runtime.workspace = true
+stravia-vendor-sdk.workspace = true

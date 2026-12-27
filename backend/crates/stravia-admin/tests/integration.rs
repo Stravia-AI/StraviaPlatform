@@ -9,7 +9,7 @@ mod vendor_plugin_artifacts;
 mod admin;
 #[path = "integration/provider_model_history.rs"]
 mod provider_model_history;
-#[path = "../../../tests/vendor-acceptance/integration.rs"]
+#[path = "integration/vendor_acceptance/mod.rs"]
 mod vendor_acceptance;
 #[path = "integration/vendor_builtin_update_contract.rs"]
 mod vendor_builtin_update_contract;

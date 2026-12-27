@@ -3765,7 +3765,6 @@ async fn execute_capability_grant_preserves_internal_binding_after_rename_and_co
     assert_eq!(captured_http(&captured.lock()).1["model"], "upstream-model");
 }
 
-#[path = "../../../../tests/vendor-acceptance/model_turn.rs"]
 mod compaction;
 mod publication;
 mod recovery;

@@ -8,9 +8,9 @@
 
 | 官方 CLI | 本地 CLI 观测 | 插件验证与限制 |
 | --- | --- | --- |
-| [Antigravity 1.6.0](antigravity-oauth.md#2026-12-18agy-160-隔离验证) | 分阶段授权、项目、目录、额度、推理、分叉、搜索、生图 | [生命周期验收](../../backend/crates/stravia-vendor-antigravity/tests/gateway/shape.rs)区分父子分支与重启恢复。 |
+| [Antigravity 1.6.0](antigravity-oauth.md#2026-12-18agy-160-隔离验证) | 分阶段授权、项目、目录、额度、推理、分叉、搜索、生图 | [生命周期验收](../../backend/crates/stravia-admin/src/vendor_auxiliary_tests/antigravity_shape_acceptance_tests.rs)区分父子分支与重启恢复。 |
 | [Claude Code 2.1.346](claude-code-cli-alignment.md) | 授权码登录、刷新、带思考历史的五轮父子会话 | [契约测试](../../backend/crates/stravia-vendor-claudecode/tests/contract.rs)验证签名思考块和分支锚点。跨进程样本不能证明同进程线程续接。 |
-| [Devin 3000.17.16](devin-cli-alignment.md) | 手动授权码兑换后停在套餐校验，**未完成登录** | 推理和分叉仅有 [Wasm 历史重放验证](../../backend/crates/stravia-vendor-devin/tests/gateway/vendor_builtin_contract.rs)，不是 CLI `/fork` 实测。 |
+| [Devin 3000.17.16](devin-cli-alignment.md) | 手动授权码兑换后停在套餐校验，**未完成登录** | 推理和分叉仅有 [Wasm 历史重放验证](../../backend/crates/stravia-admin/tests/integration/vendor_acceptance/vendor_builtin_contract/devin.rs)，不是 CLI `/fork` 实测。 |
 | [Grok Build unified 2.0.15](grok-oauth.md) | 设备登录、模型发现、新建、续接、分叉及返回父会话 | [契约测试](../../backend/crates/stravia-vendor-grok/tests/contract.rs)验证分支历史。CLI 与插件的流传输方式不同。 |
 | [Kiro 3.10.2](kiro-cli-request-alignment.md) | 设备登录、ACP 分叉、父子交替五轮及 effort 对照 | [契约测试](../../backend/crates/stravia-vendor-kiro/tests/contract.rs)验证宿主已提供的分支身份，不推断 CLI 的共享根。 |
 

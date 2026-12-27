@@ -100,7 +100,6 @@ mod platform_llm_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
-#[path = "../../../tests/vendor-acceptance/gateway.rs"]
 mod vendor_auxiliary_tests;
 
 #[derive(Debug, Clone, Serialize)]
