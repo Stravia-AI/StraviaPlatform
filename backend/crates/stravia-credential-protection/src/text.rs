@@ -1340,8 +1340,8 @@ pub(super) fn request(request: & $($qualifier)* AiRequest, reject_ambiguous: boo
     for (key, value) in & $($qualifier)* request.meta.vendor.ingress {
         match key.as_str() {
             "__anthropic_raw_system" | "__google_raw_system_instruction" => wire_text(value, location.with_source("system_or_history"), visit)?,
-            "__anthropic_raw_messages" | "__anthropic_raw_tools"
-            | "__google_raw_tools" | "__google_generation_config"
+            "__anthropic_raw_messages"
+            | "__google_generation_config"
             | "prediction" | "response_format" => wire_text(value, location, visit)?,
             _ => {}
         }
@@ -1720,16 +1720,27 @@ pub fn redact_request(
             Ok(replaced)
         },
     )?;
-    // 使用正文改写后的实际降级头和同一组出站映射，包括本轮新检出的秘密。
+    // 原生编码器会原样发送路由身份。非 sealed 消息的身份字段不能被替换，
+    // 命中已有映射时直接拒绝，避免 projection_header 的降级投影造成不对称。
+    let mut routing_used = BTreeSet::new();
     for item in &value.items {
         if let Some(message) = item.agent_message_ref()
             && !message.is_sealed()
-            && let Some(header) = message.projection_header()
-            && matches!(replace(&header, &candidates, &mut used), Cow::Owned(_))
         {
-            return Err(RedactionError::InvalidText);
+            for value in [message.author.as_deref(), message.recipient.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if matches!(
+                    replace(value, &candidates, &mut routing_used),
+                    Cow::Owned(_)
+                ) {
+                    return Err(RedactionError::InvalidText);
+                }
+            }
         }
     }
+    // 使用正文改写后的实际降级头和同一组出站映射，包括本轮新检出的秘密。
     if mappings
         .iter()
         .any(|mapping| used.contains(&mapping.reference) && !active(mapping))
@@ -2410,6 +2421,49 @@ mod tests {
             malformed,
             "restored secret must be re-escaped as JSON string content"
         );
+    }
+
+    #[test]
+    fn nonsealed_agent_routing_identity_is_rejected_without_projection_noise() {
+        use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart, Role};
+
+        let mapping = mapping_of("sk-routing-test-9f2c41", 'r');
+        let make_request = |author: &str, recipient: &str| {
+            AiRequest::new(
+                "model",
+                vec![AiItem {
+                    role: Role::User,
+                    content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                        AgentMessageBlock {
+                            id: None,
+                            author: Some(author.into()),
+                            recipient: Some(recipient.into()),
+                            content: vec![AgentMessagePart::Text(
+                                "From: ordinary body prefix".into(),
+                            )],
+                        },
+                    ))]),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    meta: None,
+                }],
+            )
+        };
+
+        for (author, recipient) in [
+            (mapping.secret.as_str(), "/root"),
+            ("/root", "sk-routing-test-9f2c41 = with space"),
+        ] {
+            let mut request = make_request(author, recipient);
+            let error = redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap_err();
+            assert!(matches!(error, RedactionError::InvalidText));
+            assert!(!format!("{error:?}").contains(&mapping.secret));
+        }
+
+        for (author, recipient) in [("/root", "/root/landscape"), ("/root", "/root")] {
+            let mut request = make_request(author, recipient);
+            redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
+        }
     }
 
     #[test]
