@@ -86,13 +86,6 @@ pub(super) fn buffered_response(response: Response) -> RoundOutcome {
     }
 }
 
-pub(super) fn buffered_completion(response: Response) -> RoundOutcome {
-    RoundOutcome {
-        response: Box::new(response),
-        delivery: DeliveryState::Buffered,
-    }
-}
-
 pub(super) fn live_response(response: Response) -> RoundOutcome {
     RoundOutcome {
         response: Box::new(response),
@@ -2154,5 +2147,5 @@ async fn execute_shared_model_turn(input: SharedModelTurnInput<'_>) -> RoundOutc
         )
         .await;
     }
-    buffered_completion(delivered.response)
+    buffered_response(delivered.response)
 }

@@ -419,6 +419,33 @@ pub fn parse_stream_format(raw: &str) -> Result<SpeechStreamFormat, AudioSpeechE
     }
 }
 
+fn validate_speech_options(
+    instructions: Option<&str>,
+    speed: Option<f32>,
+    format: Option<&str>,
+) -> Result<(f32, AudioFormat), AudioSpeechError> {
+    if let Some(instructions) = instructions {
+        let count = instructions.chars().count();
+        if count > MAX_SPEECH_INSTRUCTIONS_CHARS {
+            return Err(AudioSpeechError::invalid_request(
+                Some("instructions"),
+                format!(
+                    "instructions must be at most {MAX_SPEECH_INSTRUCTIONS_CHARS} characters (got {count})"
+                ),
+            ));
+        }
+    }
+    let speed = speed.unwrap_or(1.0);
+    if !speed.is_finite() || !(MIN_SPEECH_SPEED..=MAX_SPEECH_SPEED).contains(&speed) {
+        return Err(AudioSpeechError::invalid_request(
+            Some("speed"),
+            format!("speed must be between {MIN_SPEECH_SPEED} and {MAX_SPEECH_SPEED}"),
+        ));
+    }
+    let response_format = format.map_or(Ok(AudioFormat::Mp3), parse_audio_format)?;
+    Ok((speed, response_format))
+}
+
 /// Validates an OpenAI `POST /v1/audio/speech` request before route/target dispatch.
 pub fn validate_speech_request(
     req: &SpeechRequest,
@@ -443,49 +470,21 @@ pub fn validate_speech_request(
             format!("input must be at most {MAX_SPEECH_INPUT_CHARS} characters (got {char_count})"),
         ));
     }
-    let voice = match &req.voice {
-        Some(v) => {
-            if v.as_str().trim().is_empty() {
-                return Err(AudioSpeechError::invalid_request(
-                    Some("voice"),
-                    "voice must not be empty",
-                ));
-            }
-            Some(v.clone())
-        }
-        None => {
-            return Err(AudioSpeechError::invalid_request(
-                Some("voice"),
-                "voice is required",
-            ));
-        }
-    };
-    let instructions = match &req.instructions {
-        Some(s) => {
-            let count = s.chars().count();
-            if count > MAX_SPEECH_INSTRUCTIONS_CHARS {
-                return Err(AudioSpeechError::invalid_request(
-                    Some("instructions"),
-                    format!(
-                        "instructions must be at most {MAX_SPEECH_INSTRUCTIONS_CHARS} characters (got {count})"
-                    ),
-                ));
-            }
-            Some(s.clone())
-        }
-        None => None,
-    };
-    let speed = req.speed.unwrap_or(1.0);
-    if !speed.is_finite() || !(MIN_SPEECH_SPEED..=MAX_SPEECH_SPEED).contains(&speed) {
+    let voice = req
+        .voice
+        .as_ref()
+        .ok_or_else(|| AudioSpeechError::invalid_request(Some("voice"), "voice is required"))?;
+    if voice.as_str().trim().is_empty() {
         return Err(AudioSpeechError::invalid_request(
-            Some("speed"),
-            format!("speed must be between {MIN_SPEECH_SPEED} and {MAX_SPEECH_SPEED}"),
+            Some("voice"),
+            "voice must not be empty",
         ));
     }
-    let response_format = match req.response_format.as_deref() {
-        Some(raw) => parse_audio_format(raw)?,
-        None => AudioFormat::Mp3,
-    };
+    let (speed, response_format) = validate_speech_options(
+        req.instructions.as_deref(),
+        req.speed,
+        req.response_format.as_deref(),
+    )?;
     let stream_format = match req.stream_format.as_deref() {
         Some(raw) => parse_stream_format(raw)?,
         None => SpeechStreamFormat::Audio,
@@ -495,9 +494,9 @@ pub fn validate_speech_request(
         model: model.to_owned(),
         input: req.input.clone(),
         input_characters: char_count as i64,
-        voice,
+        voice: Some(voice.clone()),
         require_voice: true,
-        instructions,
+        instructions: req.instructions.clone(),
         speed,
         response_format,
         stream_format,
@@ -530,44 +529,21 @@ pub fn validate_speech_artifact_request(
             format!("text must be at most {MAX_SPEECH_INPUT_CHARS} characters (got {char_count})"),
         ));
     }
-    let voice = match &req.voice {
-        Some(v) => {
-            if v.as_str().trim().is_empty() {
-                return Err(AudioSpeechError::invalid_request(
-                    Some("voice"),
-                    "voice must not be empty when provided",
-                ));
-            }
-            Some(v.clone())
-        }
-        None => None,
-    };
-    let instructions = match &req.instructions {
-        Some(s) => {
-            let count = s.chars().count();
-            if count > MAX_SPEECH_INSTRUCTIONS_CHARS {
-                return Err(AudioSpeechError::invalid_request(
-                    Some("instructions"),
-                    format!(
-                        "instructions must be at most {MAX_SPEECH_INSTRUCTIONS_CHARS} characters (got {count})"
-                    ),
-                ));
-            }
-            Some(s.clone())
-        }
-        None => None,
-    };
-    let speed = req.speed.unwrap_or(1.0);
-    if !speed.is_finite() || !(MIN_SPEECH_SPEED..=MAX_SPEECH_SPEED).contains(&speed) {
+    if req
+        .voice
+        .as_ref()
+        .is_some_and(|voice| voice.as_str().trim().is_empty())
+    {
         return Err(AudioSpeechError::invalid_request(
-            Some("speed"),
-            format!("speed must be between {MIN_SPEECH_SPEED} and {MAX_SPEECH_SPEED}"),
+            Some("voice"),
+            "voice must not be empty when provided",
         ));
     }
-    let response_format = match req.format.as_deref() {
-        Some(raw) => parse_audio_format(raw)?,
-        None => AudioFormat::Mp3,
-    };
+    let (speed, response_format) = validate_speech_options(
+        req.instructions.as_deref(),
+        req.speed,
+        req.format.as_deref(),
+    )?;
     if !matches!(
         response_format,
         AudioFormat::Mp3 | AudioFormat::Wav | AudioFormat::Opus | AudioFormat::Flac
@@ -585,9 +561,9 @@ pub fn validate_speech_artifact_request(
         model: model.to_owned(),
         input: req.text.clone(),
         input_characters: char_count as i64,
-        voice,
+        voice: req.voice.clone(),
         require_voice: false,
-        instructions,
+        instructions: req.instructions.clone(),
         speed,
         response_format,
         stream_format: SpeechStreamFormat::Audio,
@@ -2578,6 +2554,64 @@ mod tests {
     use super::*;
     use crate::pricing::{BillingConfig, BillingOutcome, CurrencyKind, bill};
     use rust_decimal::Decimal;
+
+    #[test]
+    fn speech_options_match_across_direct_and_artifact_requests() {
+        let mut request = SpeechRequest {
+            model: "tts".into(),
+            input: "hello".into(),
+            voice: Some(VoiceInput::String("alloy".into())),
+            instructions: None,
+            speed: None,
+            response_format: None,
+            stream_format: None,
+        };
+        let validate_both = |req: &SpeechRequest| {
+            let artifact = SpeechArtifactRequest {
+                text: req.input.clone(),
+                voice: req.voice.clone(),
+                instructions: req.instructions.clone(),
+                speed: req.speed,
+                format: req.response_format.clone(),
+            };
+            [
+                validate_speech_request(req),
+                validate_speech_artifact_request(&req.model, &artifact),
+            ]
+        };
+        for result in validate_both(&request) {
+            let validated = result.unwrap();
+            assert_eq!(validated.speed, 1.0);
+            assert_eq!(validated.response_format, AudioFormat::Mp3);
+        }
+        request.instructions = Some("声".repeat(MAX_SPEECH_INSTRUCTIONS_CHARS));
+        request.speed = Some(MAX_SPEECH_SPEED);
+        request.response_format = Some(" wav ".into());
+        for result in validate_both(&request) {
+            let validated = result.unwrap();
+            assert_eq!(validated.instructions, request.instructions);
+            assert_eq!(validated.speed, MAX_SPEECH_SPEED);
+            assert_eq!(validated.response_format, AudioFormat::Wav);
+        }
+
+        request.response_format = Some("invalid".into());
+        request.speed = Some(MAX_SPEECH_SPEED + 1.0);
+        request.instructions.as_mut().unwrap().push('声');
+        for result in validate_both(&request) {
+            assert_eq!(result.unwrap_err().param.as_deref(), Some("instructions"));
+        }
+        request.instructions = None;
+        for result in validate_both(&request) {
+            assert_eq!(result.unwrap_err().param.as_deref(), Some("speed"));
+        }
+        request.speed = None;
+        for result in validate_both(&request) {
+            assert_eq!(
+                result.unwrap_err().param.as_deref(),
+                Some("response_format")
+            );
+        }
+    }
 
     fn sample_caps(
         streaming: bool,

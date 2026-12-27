@@ -25,16 +25,17 @@ use stravia_media::{
 };
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactStore, ImageCompressionSettings};
 use stravia_runtime_contract::protocol::ir::{
-    AiItem, ContentBlock, DocumentSource, MediaSource, MessageContent, Role, ToolResultContentKind,
+    AiItem, ContentBlock, DocumentSource, MessageContent, Role, ToolResultContentKind,
 };
 use stravia_runtime_contract::{CancellationToken, Principal};
 use tokio::sync::Semaphore;
+
+use super::ingest::artifact_reference;
 
 const MAX_PARALLEL_COMPRESSIONS: usize = 4;
 const PER_IMAGE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PROXY_COMPRESS_SOURCE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_PROXY_COMPRESS_DERIVATIVE_BYTES: usize = 50 * 1024 * 1024;
-const ARTIFACT_SCHEME: &str = "stravia://";
 
 #[derive(Debug)]
 struct ImageSlot {
@@ -62,16 +63,6 @@ fn is_compressible_mime(mime: &str) -> bool {
         mime.trim().to_ascii_lowercase().as_str(),
         "image/jpeg" | "image/png" | "image/webp"
     )
-}
-
-fn artifact_reference(source: &MediaSource) -> Option<&str> {
-    match source {
-        MediaSource::Url(reference) => Some(reference),
-        MediaSource::FileId { file_id, .. } if file_id.starts_with(ARTIFACT_SCHEME) => {
-            Some(file_id)
-        }
-        _ => None,
-    }
 }
 
 fn collect_blocks(

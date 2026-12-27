@@ -184,17 +184,6 @@ impl GenerateTool {
         config::available_models(&self.gateway, principal, &cfg).await
     }
 
-    async fn resolve_project_id(&self, context: &ToolContext, principal: &Principal) -> String {
-        let trimmed = context.project_id.trim();
-        if !trimmed.is_empty() && trimmed != crate::db::models::DEFAULT_PROJECT_ID {
-            return trimmed.to_owned();
-        }
-        self.gateway
-            .effective_project_config()
-            .resolve_project_id_for_principal(principal)
-            .await
-    }
-
     async fn models_for_catalog(
         &self,
         context: &ToolContext,
@@ -206,7 +195,11 @@ impl GenerateTool {
             .map_err(|_| {
                 GenerationError::new("authorization_failed", "Principal authorization failed")
             })?;
-        let project_id = self.resolve_project_id(context, principal).await;
+        let project_id = self
+            .gateway
+            .effective_project_config()
+            .resolve_tool_project_id(&context.project_id, principal)
+            .await;
         let mut cfg = self
             .gateway
             .effective_project_config()

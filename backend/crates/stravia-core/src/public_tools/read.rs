@@ -646,7 +646,7 @@ impl ReadTool {
                     .await
                 })
                 .await?
-                .map(output);
+                .map(PlatformToolOutput::ok);
             }
             ReadTarget::ToolExecution(execution) => {
                 require(
@@ -665,7 +665,7 @@ impl ReadTool {
                 self.authorize_task_result(&context.principal, task.origin, None)
                     .await
                     .map_err(|error| PlatformToolError::new(error.message))?;
-                return Ok(output(task.value));
+                return Ok(PlatformToolOutput::ok(task.value));
             }
             ReadTarget::Search(search) => {
                 require(
@@ -1261,7 +1261,7 @@ impl ReadTool {
         }
         before_execution(cancellation, text::read(snapshot, options))
             .await?
-            .map(output)
+            .map(PlatformToolOutput::ok)
     }
 
     async fn read_artifact(
@@ -1922,7 +1922,7 @@ async fn text_output(
             options,
         )
         .await
-        .map(output)
+        .map(PlatformToolOutput::ok)
     })
     .await?
 }
@@ -1982,7 +1982,7 @@ async fn download(
         )
         .await
         .map_err(artifact_error)?;
-    Ok(output(json!({
+    Ok(PlatformToolOutput::ok(json!({
         "path": grant.artifact.reference(),
         "mime_type": grant.artifact.mime_type,
         "size": grant.artifact.size,
@@ -1990,13 +1990,6 @@ async fn download(
         "download_url": grant.url,
         "expires_at": grant.expires_at,
     })))
-}
-fn output(value: Value) -> PlatformToolOutput {
-    PlatformToolOutput {
-        content: vec![ContentBlock::Unknown { raw: value }],
-        is_error: false,
-        metadata: Default::default(),
-    }
 }
 
 /// Document extraction failures are explicit tool errors carrying the media
