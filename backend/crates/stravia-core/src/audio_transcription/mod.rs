@@ -68,7 +68,6 @@ struct TranscriptionCleanupGuard {
     ephemeral_store: stravia_worker::EphemeralTransferStore,
     ephemeral_key: Option<String>,
     dispatched_tasks: Vec<(String, String)>,
-    cleaned: bool,
 }
 
 impl TranscriptionCleanupGuard {
@@ -78,7 +77,6 @@ impl TranscriptionCleanupGuard {
             ephemeral_store: gateway.ephemeral_transfer_store().clone(),
             ephemeral_key,
             dispatched_tasks: Vec::new(),
-            cleaned: false,
         }
     }
 
@@ -87,76 +85,60 @@ impl TranscriptionCleanupGuard {
     }
 
     async fn cleanup_now(&mut self) {
-        if self.cleaned {
-            return;
+        if let Some(task) = self.spawn_cleanup()
+            && let Err(err) = task.await
+        {
+            tracing::warn!(error = %err, "transcription cleanup task failed");
         }
-        self.cleaned = true;
+    }
+
+    // Transfer all pending work before the caller can suspend. Cancelling the
+    // waiter detaches the task, and Drop sees no work left to dispatch.
+    fn spawn_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let ephemeral_key = self.ephemeral_key.take();
         let tasks = std::mem::take(&mut self.dispatched_tasks);
-        for (worker_id, task_id) in tasks {
-            if let Err(err) = self
-                .transfer_service
-                .revoke_task_grants(&worker_id, &task_id)
-                .await
+        if tasks.is_empty() && ephemeral_key.is_none() {
+            return None;
+        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(err) => {
+                tracing::warn!(error = %err, "cannot run transcription cleanup without a Tokio runtime");
+                return None;
+            }
+        };
+        let transfer_service = self.transfer_service.clone();
+        let ephemeral_store = self.ephemeral_store.clone();
+        Some(handle.spawn(async move {
+            for (worker_id, task_id) in tasks {
+                if let Err(err) = transfer_service
+                    .revoke_task_grants(&worker_id, &task_id)
+                    .await
+                {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        task_id = %task_id,
+                        error = ?err,
+                        "failed to revoke transcription task transfer grants on cleanup"
+                    );
+                }
+            }
+            if let Some(key) = ephemeral_key
+                && let Err(err) = ephemeral_store.delete_key(&key).await
             {
                 tracing::warn!(
-                    worker_id = %worker_id,
-                    task_id = %task_id,
-                    error = %err,
-                    "failed to revoke worker transfer grants on transcription terminal state"
+                    ephemeral_key = %key,
+                    error = ?err,
+                    "failed to delete ephemeral transcription payload on cleanup"
                 );
             }
-        }
-        if let Some(key) = self.ephemeral_key.take()
-            && let Err(err) = self.ephemeral_store.delete_key(&key).await
-        {
-            tracing::warn!(
-                ephemeral_key = %key,
-                error = %err,
-                "failed to delete ephemeral audio file on transcription terminal state"
-            );
-        }
+        }))
     }
 }
 
 impl Drop for TranscriptionCleanupGuard {
     fn drop(&mut self) {
-        if self.cleaned {
-            return;
-        }
-        self.cleaned = true;
-        let transfer_service = self.transfer_service.clone();
-        let ephemeral_store = self.ephemeral_store.clone();
-        let ephemeral_key = self.ephemeral_key.take();
-        let tasks = std::mem::take(&mut self.dispatched_tasks);
-        if tasks.is_empty() && ephemeral_key.is_none() {
-            return;
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                for (worker_id, task_id) in tasks {
-                    if let Err(err) = transfer_service
-                        .revoke_task_grants(&worker_id, &task_id)
-                        .await
-                    {
-                        tracing::warn!(
-                            worker_id = %worker_id,
-                            task_id = %task_id,
-                            error = ?err,
-                            "failed to revoke transcription task transfer grants on cleanup"
-                        );
-                    }
-                }
-                if let Some(key) = ephemeral_key
-                    && let Err(err) = ephemeral_store.delete_key(&key).await
-                {
-                    tracing::warn!(
-                        ephemeral_key = %key,
-                        error = ?err,
-                        "failed to delete ephemeral transcription payload on cleanup"
-                    );
-                }
-            });
-        }
+        drop(self.spawn_cleanup());
     }
 }
 
@@ -1888,15 +1870,105 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn transcription_cleanup_survives_caller_cancellation() -> anyhow::Result<()> {
+        use stravia_worker::{CreateWorker, DynWorkerStorage, OrphanEphemeralFileCleaner};
+        use stravia_worker_contract::{DeploymentMode, WorkerAdminState};
+        use tokio::sync::Notify;
+
+        struct BlockingCleaner {
+            revoked: mpsc::UnboundedSender<String>,
+            resume: Arc<Notify>,
+        }
+
+        #[async_trait::async_trait]
+        impl OrphanEphemeralFileCleaner for BlockingCleaner {
+            async fn delete_ephemeral_file(&self, key: &str) -> anyhow::Result<()> {
+                self.revoked.send(key.to_owned())?;
+                self.resume.notified().await;
+                Ok(())
+            }
+        }
+
+        let storage: DynWorkerStorage =
+            Arc::new(crate::storage::MemoryStorage::new(vec![], vec![], vec![]));
+        let worker = storage
+            .workers()
+            .create_worker(CreateWorker {
+                deployment_mode: DeploymentMode::Remote,
+                name: "cleanup-test".to_owned(),
+                notes: String::new(),
+                tags: vec![],
+                admin_state: WorkerAdminState::Active,
+                node_policy: Default::default(),
+                cost_config_json: None,
+            })
+            .await?;
+        let dir = tempfile::tempdir()?;
+        let store = stravia_worker::EphemeralTransferStore::new(dir.path());
+        // Keep the request file distinct so grant revocation cannot delete it for us.
+        let request = store.put_bytes(b"request", 64).await?;
+        let path = store.resolve_key_path(&request.ephemeral_key)?;
+        let (revoked, mut events) = mpsc::unbounded_channel();
+        let resume = Arc::new(Notify::new());
+        let cleaner: Arc<dyn OrphanEphemeralFileCleaner> = Arc::new(BlockingCleaner {
+            revoked,
+            resume: resume.clone(),
+        });
+        let mut guard = TranscriptionCleanupGuard {
+            transfer_service: stravia_worker::WorkerTransferService::new(
+                storage,
+                None,
+                store.clone(),
+                Arc::new(arc_swap::ArcSwap::from_pointee(cleaner)),
+            ),
+            ephemeral_store: store.clone(),
+            ephemeral_key: Some(request.ephemeral_key),
+            dispatched_tasks: vec![],
+        };
+        let mut keys = Vec::new();
+        for task in ["first", "second"] {
+            let key = store.put_bytes(task.as_bytes(), 64).await?.ephemeral_key;
+            guard
+                .transfer_service
+                .issue_download_grant(IssueDownloadGrantRequest {
+                    worker_id: worker.id.clone(),
+                    task_id: task.to_owned(),
+                    principal: None,
+                    source: DownloadTransferSource::EphemeralFile {
+                        ephemeral_key: key.clone(),
+                    },
+                    ttl_ms: None,
+                    expected_sha256: None,
+                })
+                .await?;
+            guard.record_task(worker.id.clone(), task.to_owned());
+            keys.push(key);
+        }
+
+        let caller = tokio::spawn(async move { guard.cleanup_now().await });
+        assert_eq!(events.recv().await.as_ref(), Some(&keys[0]));
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        resume.notify_one();
+        assert_eq!(events.recv().await.as_ref(), Some(&keys[1]));
+        resume.notify_one();
+        // The cleanup task owns the only sender through the transfer service.
+        assert_eq!(events.recv().await, None);
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn wait_retry_backoff_exits_immediately_on_cancellation_and_deadline() {
+        let retry = Duration::from_secs(30);
         let cancel = CancellationToken::new();
-        let deadline = Deadline::from_now(Duration::from_secs(60));
+        let deadline = Deadline::fixed_after(Duration::from_secs(60));
         cancel.cancel();
-        let started = std::time::Instant::now();
-        let err = wait_retry_backoff(Duration::from_secs(30), &cancel, &deadline)
+        let started = tokio::time::Instant::now();
+        let err = wait_retry_backoff(retry, &cancel, &deadline)
             .await
             .expect_err("cancelled backoff must abort immediately");
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(matches!(
             err,
             AudioTranscriptionError::ServiceUnavailable {
@@ -1906,12 +1978,12 @@ mod tests {
         ));
 
         let cancel2 = CancellationToken::new();
-        let short_deadline = Deadline::from_now(Duration::from_millis(10));
-        let started2 = std::time::Instant::now();
-        let err2 = wait_retry_backoff(Duration::from_secs(30), &cancel2, &short_deadline)
+        let short_deadline = Deadline::fixed_after(Duration::from_millis(10));
+        let err2 = wait_retry_backoff(retry, &cancel2, &short_deadline)
             .await
             .expect_err("deadline-exceeded backoff must abort promptly");
-        assert!(started2.elapsed() < Duration::from_secs(1));
+        assert_eq!(short_deadline.remaining(), Duration::ZERO);
+        assert!(started.elapsed() < retry);
         assert!(matches!(
             err2,
             AudioTranscriptionError::GatewayTimeout {

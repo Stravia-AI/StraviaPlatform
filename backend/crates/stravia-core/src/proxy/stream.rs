@@ -357,11 +357,9 @@ mod tests {
 
     #[test]
     fn fault_timeout_detected_in_push_chunk() {
-        let c = RequestContext::new(
-            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-            Duration::from_nanos(1),
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        let c = ctx();
+        c.deadline
+            .reset(std::time::Instant::now() - Duration::from_secs(1));
         let mut b = StreamBridge::new(&c);
         b.on_connected();
         let result = b.push_chunk(Ok(()));

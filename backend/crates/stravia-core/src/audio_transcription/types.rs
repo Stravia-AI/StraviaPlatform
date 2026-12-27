@@ -202,13 +202,11 @@ impl HiddenTranscriptionRequest {
         self
     }
 
-    #[allow(dead_code)] // Consumed by Ticket 11 audio-understanding(stt_bridge).
     pub(crate) fn with_root_request(mut self, root_request: RootRequest) -> Self {
         self.root_request = root_request;
         self
     }
 
-    #[allow(dead_code)] // Consumed by Ticket 11 audio-understanding(stt_bridge).
     pub(crate) fn with_observer(mut self, observer: Option<RunObserver>) -> Self {
         self.observer = observer;
         self
