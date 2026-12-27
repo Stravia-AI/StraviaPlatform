@@ -66,10 +66,15 @@ impl Fixture {
     pub fn load(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read fixture file {}", path.display()))?;
-        let line = raw
-            .lines()
+        let mut lines = raw.lines();
+        let line = lines
             .next()
             .with_context(|| format!("fixture file {} is empty", path.display()))?;
+        anyhow::ensure!(
+            lines.all(|line| line.trim().is_empty()),
+            "fixture file {} contains multiple records",
+            path.display()
+        );
         serde_json::from_str(line)
             .with_context(|| format!("invalid fixture JSON in {}", path.display()))
     }
@@ -115,7 +120,7 @@ pub fn scrub_sensitive_headers(headers: &mut BTreeMap<String, String>) {
 /// Recursively collect `*.jsonl` files under `root`.
 pub fn scan_jsonl_files(root: &Path) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    if !root.exists() {
+    if !root.try_exists()? {
         return Ok(out);
     }
     for entry in walkdir::WalkDir::new(root).follow_links(false) {
@@ -158,6 +163,21 @@ mod tests {
                     .encode(b"data: hello\n\ndata: [DONE]\n\n"),
             },
         }
+    }
+
+    #[test]
+    fn allows_trailing_whitespace_but_rejects_another_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("records.jsonl");
+        let line = serde_json::to_string(&sample())?;
+        let padded = format!("{line}\r\n \t\r\n\n");
+        fs::write(&path, &padded)?;
+        assert_eq!(Fixture::load(&path)?.replay_model, sample().replay_model);
+
+        fs::write(&path, format!("{padded}{line}\n"))?;
+        let error = Fixture::load(&path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        Ok(())
     }
 
     #[test]

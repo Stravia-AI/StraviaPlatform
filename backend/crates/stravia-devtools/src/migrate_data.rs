@@ -276,18 +276,24 @@ impl<'a> Plan<'a> {
             entries: [0; 32],
             history: None,
         };
+        let has_any = |names: &[&str]| -> Result<bool> {
+            for name in names {
+                if from.join(name).try_exists()? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         // 旧布局条目只可能来自本工具无法升级的版本，直接拒绝而不是猜测映射。
         ensure!(
-            ![
+            !has_any(&[
                 "gateway.db",
                 "catalog",
                 "observation-debug",
                 "web-access",
                 "desktop-port.json",
                 "desktop-webview",
-            ]
-            .iter()
-            .any(|name| from.join(name).exists()),
+            ])?,
             "source uses a data layout from an incompatible older version; this release cannot upgrade it"
         );
         let config_path = from.join("server.toml");
@@ -314,10 +320,7 @@ impl<'a> Plan<'a> {
             }
             plan.add(&config_path, Path::new("server.toml"))?;
         }
-        let modern = from.join("db").exists()
-            || ["cache", "diagnostics", "plugins", "state"]
-                .iter()
-                .any(|path| from.join(path).exists());
+        let modern = has_any(&["db", "cache", "diagnostics", "plugins", "state"])?;
         ensure!(
             modern || config_path.is_file(),
             "unrecognized source layout"
@@ -329,7 +332,7 @@ impl<'a> Plan<'a> {
             plan.database = Some(db.clone());
         } else {
             ensure!(
-                !db.exists() && !from.join("db").exists(),
+                !db.try_exists()? && !from.join("db").try_exists()?,
                 "PostgreSQL configuration conflicts with local SQLite data"
             );
         }
@@ -354,7 +357,7 @@ impl<'a> Plan<'a> {
         ] {
             allowed.insert(name.to_owned());
             let dir = from.join(name);
-            if dir.exists() {
+            if dir.try_exists()? {
                 plan.check_children(&dir, &children.iter().map(|s| s.to_string()).collect())?;
                 if name != "db" {
                     for child in &children {
@@ -365,14 +368,14 @@ impl<'a> Plan<'a> {
         }
         allowed.insert("artifacts".to_owned());
         let artifacts = from.join("artifacts");
-        if artifacts.exists() {
+        if artifacts.try_exists()? {
             plan.check_children(
                 &artifacts,
                 &BTreeSet::from(["objects".into(), "staging".into(), "locks".into()]),
             )?;
             plan.add(&artifacts.join("objects"), Path::new("artifacts/objects"))?;
             plan.add(&artifacts.join("staging"), Path::new("artifacts/staging"))?;
-            if artifacts.join("locks").exists() {
+            if artifacts.join("locks").try_exists()? {
                 plan.skipped.push(artifacts.join("locks"));
             }
         }
@@ -388,18 +391,18 @@ impl<'a> Plan<'a> {
             }
             for suffix in ["-wal", "-shm"] {
                 let sidecar = sqlite_sidecar(&db, suffix);
-                if sidecar.exists() {
+                if sidecar.try_exists()? {
                     plan.skipped.push(sidecar);
                 }
             }
             ensure!(
-                !sqlite_sidecar(&db, "-journal").exists(),
+                !sqlite_sidecar(&db, "-journal").try_exists()?,
                 "rollback journal present; cleanly stop/checkpoint source before migration"
             );
         }
         plan.check_children(&from, &allowed)?;
         plan.entries = scan_tree(&from, false)?;
-        if from.join(".instance.lock").exists() {
+        if from.join(".instance.lock").try_exists()? {
             plan.skipped.push(from.join(".instance.lock"));
         }
         Ok(plan)
@@ -447,7 +450,10 @@ impl<'a> Plan<'a> {
     }
 
     fn add(&mut self, source: &Path, target: &Path) -> Result<()> {
-        if source.exists() {
+        if source
+            .try_exists()
+            .with_context(|| format!("cannot probe {}", source.display()))?
+        {
             if self.exclude.iter().any(|entry| entry.path() == target) {
                 self.skipped.push(source.to_owned());
                 return Ok(());
@@ -471,7 +477,10 @@ impl<'a> Plan<'a> {
             copy_tree(database, &scratch_db)?;
             // WAL is replayed by SQLite on the scratch copy; SHM is rebuilt, never copied.
             let wal = sqlite_sidecar(database, "-wal");
-            if wal.exists() {
+            if wal
+                .try_exists()
+                .with_context(|| format!("cannot probe {}", wal.display()))?
+            {
                 copy_tree(&wal, &sqlite_sidecar(&scratch_db, "-wal"))?;
             }
             let destination = target.join("db/gateway.db");
@@ -588,7 +597,7 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     // Canonicalize the existing ancestor to detect Windows casing/short-name aliases.
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
-    while !ancestor.exists() {
+    while !ancestor.try_exists()? {
         suffix.push(
             ancestor
                 .file_name()
@@ -682,7 +691,7 @@ fn scan_tree(root: &Path, staged: bool) -> Result<[u8; 32]> {
 
 fn target_empty(target: &Path) -> Result<()> {
     reject_links(target)?;
-    if target.exists() {
+    if target.try_exists()? {
         ensure!(
             target.is_dir() && fs::read_dir(target)?.next().is_none(),
             "target must not exist or must be empty"
@@ -714,7 +723,7 @@ fn private_dir(path: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(parent) = path.parent()
-        && !parent.exists()
+        && !parent.try_exists()?
     {
         private_dir(parent)?;
     }
@@ -809,6 +818,28 @@ mod tests {
         .execute(&mut connection)
         .await?;
         connection.close().await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn optional_entry_probe_error_aborts_before_publication() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut args = sqlite_source(temp.path()).await?;
+        args.apply = true;
+        args.source_stopped = true;
+        let cache = args.from.join("cache");
+        fs::create_dir_all(&cache)?;
+        let catalog = cache.join("catalog");
+        std::os::unix::fs::symlink("catalog", &catalog)?;
+        let expected = catalog.try_exists().unwrap_err();
+        let target = args.to.clone();
+        let error = run(args).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            expected.kind()
+        );
+        assert!(!target.try_exists()?);
         Ok(())
     }
 

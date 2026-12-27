@@ -274,6 +274,26 @@ mod tests {
         fx.save(&path).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn missing_input_is_empty_but_probe_errors_abort_loading() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let parent = tmp.path().join("parent");
+        let input = parent.join("fixtures");
+        let state = ReplayState::load(ProtocolKind::OpenAiChat, &input)?;
+        assert!(state.index.is_empty());
+
+        std::fs::write(parent, b"")?;
+        let error = ReplayState::load(ProtocolKind::OpenAiChat, &input)
+            .err()
+            .context("accepted inaccessible input")?;
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        Ok(())
+    }
+
     #[test]
     fn loads_and_indexes_fixtures() {
         let tmp = tempfile::tempdir().unwrap();
