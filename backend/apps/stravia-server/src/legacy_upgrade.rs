@@ -1,4 +1,5 @@
-//! 外接 PG 18：目录排他锁由 host 持有，跨卷副本再在直连会话上串行化。
+//! 两种升级共用宿主探针、取消和诊断。外接 PG 在直连会话上跨卷串行化。
+use super::UpgradeTarget;
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -7,6 +8,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+use stravia_pg_sidecar::{PgSidecarSupervisor, SocketPathTooLong, StageError};
 
 use serde_json::{Value, json};
 use sqlx::{Connection, postgres::PgConnectOptions};
@@ -301,9 +303,42 @@ fn log(root: &Path, started: Instant, event: MigrationProgress) {
     );
 }
 
+fn sidecar(error: anyhow::Error) -> Error {
+    if let Some(path) = error.downcast_ref::<SocketPathTooLong>() {
+        return unsupported(&path.to_string());
+    }
+    unsupported(
+        "Check embedded PostgreSQL 18 binaries and data directory ownership (0700; container uid:gid 65532:65532)",
+    )
+}
+
+async fn embedded(
+    root: &Path,
+    bin: &Path,
+    progress: &mut Progress<'_>,
+    stop: &AtomicBool,
+) -> Result<&'static str> {
+    let pg = PgSidecarSupervisor::new(root, bin);
+    pg.binary_version().await.map_err(sidecar)?;
+    let staged = stravia_pg_sidecar::stage_upgrade(&pg, stop, progress, &SystemSpace)
+        .await
+        .map_err(|error| match error {
+            StageError::Migration(error) => error,
+            StageError::Sidecar(error) => sidecar(error),
+        })?;
+    staged.publish_stopped(stop).await.map_err(|error| {
+        if stop.load(Ordering::Acquire) {
+            Error::Cancelled
+        } else {
+            sidecar(error)
+        }
+    })?;
+    Ok("Embedded SQLite upgrade verified and published")
+}
+
 async fn upgrade(
     root: &Path,
-    url: &str,
+    target: &UpgradeTarget,
     mut shutdown: watch::Receiver<bool>,
     latest: &watch::Sender<MigrationProgress>,
 ) -> Result<&'static str> {
@@ -333,6 +368,24 @@ async fn upgrade(
     });
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
+    let url = match target {
+        UpgradeTarget::External(target) => target.effective_direct_url(),
+        UpgradeTarget::Embedded(bin) => {
+            let work = embedded(root, bin, &mut progress, &stop);
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|v| *v) => {
+                        stop.store(true, Ordering::Release);
+                        return work.await;
+                    }
+                    _ = heartbeat.tick() => log(root, started, *latest.borrow()),
+                    result = &mut work => return result,
+                }
+            }
+        }
+    };
     let waiting = lock(url);
     tokio::pin!(waiting);
     let db = loop {
@@ -439,17 +492,20 @@ fn diagnostic(
 
 pub(super) async fn run(
     root: &Path,
-    target: &PgPoolConfig,
+    target: &UpgradeTarget,
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<&'static str> {
     let (latest, _) = watch::channel(MigrationProgress {
         stage: MigrationStage::Preflight,
         completed: 0,
         total: None,
-        message: "Waiting for PostgreSQL migration lock",
+        message: match target {
+            UpgradeTarget::External(_) => "Waiting for PostgreSQL migration lock",
+            UpgradeTarget::Embedded(_) => "Checking embedded PostgreSQL 18",
+        },
     });
     let before = reports(&DataPaths::new(root).diagnostics());
-    upgrade(root, target.effective_direct_url(), shutdown, &latest).await.map_err(|error| {
+    upgrade(root, target, shutdown, &latest).await.map_err(|error| {
         let stage = phase(latest.borrow().stage);
         let report = match diagnostic(root, before, &error) {
             Ok(path) => path.display().to_string(),
@@ -459,6 +515,7 @@ pub(super) async fn run(
             Error::TargetNotEmpty => "TargetNotEmpty: provide a fresh empty database",
             Error::DiskSpace { .. } => "Free space on the data volume",
             Error::DirtyData { .. } => "Review the reported constraints and repair source data offline",
+            _ if matches!(target, UpgradeTarget::Embedded(_)) => "Check the source and embedded PostgreSQL 18 runtime; preserve the backup for inspection",
             _ => "Check the source and direct PostgreSQL 18 connection; preserve the target for inspection",
         };
         tracing::error!(stage, report, advice, "SQLite upgrade failed");
@@ -529,6 +586,27 @@ mod tests {
     }
 
     #[test]
+    fn embedded_routing_preserves_non_bundled_policy() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let paths = DataPaths::new(root);
+        fs::create_dir_all(paths.database_dir())?;
+        fs::write(paths.database(), b"legacy")?;
+        let sqlite = DatabaseConfig::Sqlite {};
+        for database in [None, Some(&sqlite)] {
+            assert!(matches!(
+                super::super::upgrade_target(root, database, || Ok(Some(root.into())))?,
+                Some(UpgradeTarget::Embedded(_))
+            ));
+        }
+        assert!(
+            matches!(super::super::upgrade_target(root, None, || Ok(None)), Err(error) if error.is::<super::super::MissingDatabaseConfig>())
+        );
+        assert!(super::super::upgrade_target(root, Some(&sqlite), || Ok(None))?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn sqlite_cutover_refuses_legacy_without_a_destination() -> anyhow::Result<()> {
         let sqlite = DatabaseConfig::Sqlite {};
         assert!(external_target(&sqlite, false, false)?.is_none());
@@ -587,7 +665,7 @@ mod tests {
         sender.send_replace(true);
         let error = run(
             temp.path(),
-            &PgPoolConfig::server("invalid-target-marker"),
+            &UpgradeTarget::External(Box::new(PgPoolConfig::server("invalid-target-marker"))),
             receiver,
         )
         .await

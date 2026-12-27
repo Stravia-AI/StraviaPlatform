@@ -1,19 +1,17 @@
 //! 只用临时 PG 18 集群。v1 Gateway 尚未切换；成功导入也必须在挂载 v1 前退出。
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use sqlx::{
-    Connection, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
-};
-use std::{fs, path::Path, process::Stdio, time::Duration};
+mod upgrade_support;
+use sqlx::Connection;
+use std::{fs, path::Path, time::Duration};
 use stravia_core::{
     config::GatewayConfig,
     data_paths::{DataPaths, sqlite_sidecar},
-    migrations::run_sqlite_migrator,
 };
 use stravia_db::test_harness::LocalPg18Cluster;
-use stravia_server::{AdminEntryPolicy, ServerStartupConfig, StartupHttpApp, start_http_server};
+use stravia_server::start_http_server;
 use tokio::{process::Command, time::timeout};
+use upgrade_support::{failure, host, legacy, output, redacted, startup};
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 const LOCK: i64 = i64::from_be_bytes(0xfdee_2353_6ff6_fdfdu64.to_be_bytes());
@@ -33,47 +31,6 @@ fn configure(root: &Path, cluster: &LocalPg18Cluster) -> Result<()> {
     Ok(())
 }
 
-async fn legacy(root: &Path) -> Result<SqlitePool> {
-    let db = DataPaths::new(root).database();
-    let pool = SqlitePool::connect_with(
-        SqliteConnectOptions::new()
-            .filename(&db)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal),
-    )
-    .await?;
-    let migrations = sqlx::migrate!("../../crates/stravia-core/migrations/sqlite");
-    let prefix = sqlx::migrate::Migrator::with_migrations(
-        migrations
-            .iter()
-            .filter(|m| m.version <= 111)
-            .cloned()
-            .collect(),
-    );
-    run_sqlite_migrator(&pool, &prefix, None).await?;
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(&pool)
-        .await?;
-    sqlx::query("INSERT INTO instance_window_counts VALUES ('private-row-marker',1706745599999,7)")
-        .execute(&pool)
-        .await?;
-    assert!(fs::metadata(sqlite_sidecar(&db, "-wal"))?.len() > 0);
-    Ok(pool)
-}
-
-fn startup(root: &Path) -> Result<StartupHttpApp> {
-    Ok(StartupHttpApp::new(ServerStartupConfig {
-        config_path: DataPaths::new(root).server_config(),
-        gateway: GatewayConfig {
-            data_dir: root.into(),
-            ..Default::default()
-        },
-        admin_entry: AdminEntryPolicy::new(&[], &[])?,
-        proxy_cors_origins: vec![],
-        serve_embedded_webui: false,
-        extensions: Default::default(),
-    }))
-}
 fn snapshot(root: &Path) -> Result<[Vec<u8>; 3]> {
     let paths = DataPaths::new(root);
     Ok([
@@ -81,27 +38,6 @@ fn snapshot(root: &Path) -> Result<[Vec<u8>; 3]> {
         fs::read(sqlite_sidecar(&paths.database(), "-wal"))?,
         fs::read(paths.server_config())?,
     ])
-}
-fn redacted(text: &str) {
-    for marker in [
-        "private-row-marker",
-        "private-dsn-marker",
-        "postgresql://",
-        "postgres://",
-    ] {
-        assert!(!text.contains(marker), "migration leaked private data");
-    }
-}
-async fn failure(root: &Path, expected: &str) -> Result<()> {
-    let err = startup(root)?
-        .prepare()
-        .await
-        .err()
-        .context("unexpected v1 startup")?;
-    let text = format!("{err:#}");
-    redacted(&text);
-    ensure!(text.contains(expected), "expected {expected}: {text}");
-    Ok(())
 }
 async fn hold(cluster: &LocalPg18Cluster) -> Result<Pg> {
     let mut pg = Pg::connect(cluster.admin_url()).await?;
@@ -218,25 +154,6 @@ async fn shared_volume_wal_upgrade_is_serialized_and_observable() -> Result<()> 
     assert!(before == snapshot(root)?);
     source.close().await;
     Ok(())
-}
-
-fn host(root: &Path) -> Result<tokio::process::Child> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_stravia-server"))
-        .current_dir(root)
-        .args(["--port", "0", "--host", "127.0.0.1", "--data-dir"])
-        .arg(root)
-        .env_remove("STRAVIA_CONFIG")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?)
-}
-async fn output(child: tokio::process::Child) -> Result<String> {
-    let out = timeout(Duration::from_secs(120), child.wait_with_output()).await??;
-    assert!(!out.status.success());
-    let text = String::from_utf8(out.stdout)? + &String::from_utf8(out.stderr)?;
-    redacted(&text);
-    Ok(text)
 }
 
 #[tokio::test]

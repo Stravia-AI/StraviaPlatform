@@ -8,7 +8,7 @@ use std::{
     process::Command,
     sync::Arc,
 };
-use stravia_desktop_lib::pg_sidecar::{PgSidecarSupervisor, ShutdownOutcome, SocketPathTooLong};
+use stravia_pg_sidecar::{PgSidecarSupervisor, ShutdownOutcome, SocketPathTooLong};
 
 fn bin() -> PathBuf {
     std::env::var_os("STRAVIA_TEST_PG_BIN")
@@ -177,28 +177,20 @@ async fn takes_over_verified_residual_postmaster() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18 and psql"]
-async fn update_rollback_restarts_but_commit_keeps_postgres_stopped() -> Result<()> {
+async fn lifecycle_lock_excludes_start_until_explicit_release() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let pg = Arc::new(PgSidecarSupervisor::new(root, bin()));
     pg.start().await?;
     let socket = root.join("pg-run/.s.PGSQL.5432");
-    let pause = pg.pause_for_update().await?;
+    let mut pause = pg.try_lifecycle()?;
+    let previous = pause.fingerprint().expect("running");
+    assert_eq!(pause.stop().await?, ShutdownOutcome::Clean);
     assert!(!socket.exists());
-    assert!(pg.try_socket_or_dsn().is_none());
-    pause.rollback().await?;
+    assert_eq!(pause.restart().await?, previous);
+    assert!(matches!(pg.try_lifecycle(), Err(error) if error.to_string().contains("in progress")));
+    drop(pause);
     assert_eq!(query(root, "SELECT 1")?, "1");
-    drop(pg.pause_for_update().await?);
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while pg.try_socket_or_dsn().is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await?;
-    assert_eq!(query(root, "SELECT 1")?, "1");
-    pg.pause_for_update().await?.commit();
-    assert!(!socket.exists());
-    assert!(pg.try_socket_or_dsn().is_none());
     pg.shutdown().await?;
     Ok(())
 }
@@ -310,7 +302,10 @@ exec "$STRAVIA_TEST_PG_BIN/${0##*/}" "$@"
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::Immediate);
     assert!(state(&root)?["last_clean_shutdown_at"].is_null());
     pg.start().await?;
-    pg.pause_for_update().await?.commit();
+    assert_eq!(
+        pg.try_lifecycle()?.stop().await?,
+        ShutdownOutcome::Immediate
+    );
     assert!(state(&root)?["last_clean_shutdown_at"].is_null());
     assert!(!root.join("pg-run/.s.PGSQL.5432").exists());
     Ok(())

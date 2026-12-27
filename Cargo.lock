@@ -7883,6 +7883,7 @@ dependencies = [
  "stravia-admin",
  "stravia-core",
  "stravia-media",
+ "stravia-pg-sidecar",
  "stravia-runtime-contract",
  "stravia-server",
  "stravia-sql",
@@ -8051,6 +8052,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "stravia-pg-sidecar"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "futures",
+ "libc",
+ "serde",
+ "serde_json",
+ "stravia-core",
+ "stravia-v1-to-v2",
+ "stravia-worker",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "stravia-protocol-codec"
 version = "0.8.4"
 dependencies = [
@@ -8134,6 +8157,7 @@ dependencies = [
  "stravia-credential-protection",
  "stravia-db",
  "stravia-media",
+ "stravia-pg-sidecar",
  "stravia-runtime-contract",
  "stravia-sql",
  "stravia-v1-to-v2",

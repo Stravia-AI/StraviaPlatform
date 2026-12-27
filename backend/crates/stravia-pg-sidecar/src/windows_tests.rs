@@ -41,7 +41,10 @@ async fn loopback_conflict_rotation_and_job_cleanup() -> Result<()> {
         Some(reserved.local_addr()?.port())
     );
     drop(reserved);
-    pg.pause_for_update().await?.rollback().await?;
+    let mut lifecycle = pg.try_lifecycle()?;
+    lifecycle.stop().await?;
+    lifecycle.restart().await?;
+    drop(lifecycle);
     assert!(second.password()? != pg.try_socket_or_dsn().expect("rollback").password()?);
     let state = std::fs::read_to_string(root.join("pg-state.json"))?;
     assert!(!state.contains(first.password()?) && !state.contains(second.password()?));

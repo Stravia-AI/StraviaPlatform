@@ -4,7 +4,7 @@ use super::{
     state::{Layout, State, atomic_write},
 };
 #[cfg(windows)]
-use crate::worker_sidecar::process_tree::ManagedProcessTree;
+use crate::process_tree::ManagedProcessTree;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
 use std::{
@@ -28,9 +28,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const MIGRATION_FAST_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct PgSidecarSupervisor {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     bin: PathBuf,
-    pub(super) running: Arc<Mutex<Option<Running>>>,
+    running: Arc<Mutex<Option<Running>>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,11 +40,11 @@ pub enum ShutdownOutcome {
     AlreadyStopped,
 }
 
-pub(super) struct Running {
+struct Running {
     process: Postmaster,
     layout: Layout,
     state: State,
-    pub(super) fingerprint: super::update_guard::PgEndpointFingerprint,
+    fingerprint: super::config::PgEndpointFingerprint,
     endpoint: PgEndpoint,
 }
 
@@ -108,7 +108,43 @@ async fn failed_completion_save_keeps_publishing_after_clean_shutdown() -> Resul
     Ok(())
 }
 
+/// 排他生命周期操作。宿主可以在停机和恢复之间排空请求，但不能取走进程句柄。
+pub struct PgLifecycle {
+    supervisor: Arc<PgSidecarSupervisor>,
+    slot: tokio::sync::OwnedMutexGuard<Option<Running>>,
+}
+
+impl PgLifecycle {
+    pub fn fingerprint(&self) -> Option<super::PgEndpointFingerprint> {
+        self.slot.as_ref().map(|pg| pg.fingerprint.clone())
+    }
+    pub async fn stop(&mut self) -> Result<ShutdownOutcome> {
+        match self.slot.take() {
+            Some(pg) => self.supervisor.shutdown_running(pg).await,
+            None => Ok(ShutdownOutcome::AlreadyStopped),
+        }
+    }
+    pub async fn restart(&mut self) -> Result<super::PgEndpointFingerprint> {
+        ensure!(self.slot.is_none(), "PostgreSQL is already running");
+        Ok(self
+            .slot
+            .insert(self.supervisor.launch().await?)
+            .fingerprint
+            .clone())
+    }
+}
+
 impl PgSidecarSupervisor {
+    pub fn try_lifecycle(self: &Arc<Self>) -> Result<PgLifecycle> {
+        Ok(PgLifecycle {
+            supervisor: self.clone(),
+            slot: self
+                .running
+                .clone()
+                .try_lock_owned()
+                .context("PostgreSQL lifecycle operation in progress")?,
+        })
+    }
     pub fn new(root: impl Into<PathBuf>, bin: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -148,7 +184,7 @@ impl PgSidecarSupervisor {
         cmd
     }
 
-    pub(crate) async fn binary_version(&self) -> Result<String> {
+    pub async fn binary_version(&self) -> Result<String> {
         let mut version = String::new();
         for name in ["postgres", "initdb", "pg_ctl"] {
             let out = self
@@ -194,7 +230,7 @@ impl PgSidecarSupervisor {
         Ok(())
     }
 
-    pub(crate) fn completed_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+    pub fn completed_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
         let completed = Layout::read_state(&self.root)?.completed_at()?;
         ensure!(
             completed.is_none() || self.root.join("pg-data/18/PG_VERSION").is_file(),
@@ -204,7 +240,7 @@ impl PgSidecarSupervisor {
     }
 
     /// 外层始终持有实例锁。共享编排器会清理所有暂存目录，先核验并停止残留进程。
-    pub(crate) async fn prepare_migration(&self) -> Result<bool> {
+    pub(super) async fn prepare_migration(&self) -> Result<bool> {
         if !self.root.join("pg-data").try_exists()? {
             return Ok(true);
         }
@@ -232,7 +268,7 @@ impl PgSidecarSupervisor {
         Ok(true)
     }
 
-    pub(crate) async fn start_migration(&self, id: Uuid) -> Result<PgEndpoint> {
+    pub(super) async fn start_migration(&self, id: Uuid) -> Result<PgEndpoint> {
         let mut slot = self.running.lock().await;
         ensure!(slot.is_none(), "sidecar already running");
         let layout = Layout::prepare(&self.root)?.for_migration(id);
@@ -246,7 +282,28 @@ impl PgSidecarSupervisor {
         Ok(endpoint)
     }
 
-    pub(crate) async fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
+    /// v1 服务端不能启动已发布的 v2 库。停妥的集群仅原子切换目录和状态。
+    pub(super) async fn publish_stopped(
+        &self,
+        id: Uuid,
+        outcome: &UpgradeOutcome,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let slot = self.running.lock().await;
+        ensure!(slot.is_none(), "migration cluster still running");
+        let version = self.binary_version().await?;
+        let layout = Layout::prepare(&self.root)?;
+        ensure!(
+            !cancelled.load(std::sync::atomic::Ordering::Acquire),
+            "migration cancelled"
+        );
+        layout.publish_migration(id, outcome)?;
+        let mut state = layout.load(version)?;
+        state.complete()?;
+        layout.stopped(&mut state)
+    }
+
+    pub(super) async fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
         let mut slot = self.running.lock().await;
         ensure!(slot.is_none(), "migration cluster still running");
         let layout = Layout::prepare(&self.root)?;
@@ -255,7 +312,7 @@ impl PgSidecarSupervisor {
         pg.commit_migration()
     }
 
-    pub(super) async fn launch(&self) -> Result<Running> {
+    async fn launch(&self) -> Result<Running> {
         let version = self.binary_version().await?;
         self.launch_in(Layout::prepare(&self.root)?, version).await
     }
@@ -331,7 +388,7 @@ impl PgSidecarSupervisor {
             // 直至配置落盘才释放端口。仅对已退出且 stderr 确认的绑定冲突换端口。
             #[cfg(windows)]
             drop(config.reserve_loopback(data)?);
-            let fingerprint = super::update_guard::PgEndpointFingerprint::capture(
+            let fingerprint = super::config::PgEndpointFingerprint::capture(
                 &config.endpoint,
                 credential_generation,
             )?;
@@ -452,7 +509,7 @@ impl PgSidecarSupervisor {
         }
     }
 
-    pub(super) async fn shutdown_running(&self, mut pg: Running) -> Result<ShutdownOutcome> {
+    async fn shutdown_running(&self, mut pg: Running) -> Result<ShutdownOutcome> {
         let tree = &mut pg.process.tree;
         if let Some(status) = tree.wait().now_or_never() {
             bail!("PostgreSQL already exited: {}", status?);

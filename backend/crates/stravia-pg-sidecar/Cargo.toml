@@ -1,0 +1,38 @@
+[package]
+name = "stravia-pg-sidecar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared embedded PostgreSQL 18 sidecar supervisor"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true, features = ["clock"] }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+stravia-core = { workspace = true }
+stravia-v1-to-v2 = { path = "../stravia-v1-to-v2" }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time", "rt", "macros"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+stravia-worker = { workspace = true }
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }

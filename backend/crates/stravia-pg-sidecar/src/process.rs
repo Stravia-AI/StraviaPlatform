@@ -1,4 +1,4 @@
-use crate::worker_sidecar::process_tree::ManagedProcessTree;
+use crate::process_tree::ManagedProcessTree;
 use anyhow::{Context, Result};
 use std::{
     process::{ExitStatus, Stdio},

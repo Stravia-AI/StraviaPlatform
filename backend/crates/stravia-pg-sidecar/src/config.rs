@@ -11,7 +11,7 @@ impl fmt::Display for SocketPathTooLong {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "PostgreSQL socket path is {} bytes; choose a data directory shorter than the {} byte socket limit",
+            "SocketPathTooLong: PostgreSQL socket path is {} bytes (limit {}); shorten --data-dir or use external PostgreSQL 18",
             self.bytes, self.limit
         )
     }
@@ -39,7 +39,7 @@ impl PgEndpoint {
     }
 }
 
-pub(super) struct Config {
+pub struct Config {
     pub endpoint: PgEndpoint,
     pub base: String,
     pub tuning: String,
@@ -183,6 +183,37 @@ synchronous_commit = on
 full_page_writes = on
 "
     )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgEndpointFingerprint {
+    pub host: String,
+    pub port: u16,
+    pub credential_generation: u64,
+}
+impl PgEndpointFingerprint {
+    pub fn capture(endpoint: &PgEndpoint, credential_generation: u64) -> Result<Self> {
+        let url = Url::parse(endpoint.expose_dsn())?;
+        #[cfg(unix)]
+        let host = url
+            .query_pairs()
+            .find(|(key, _)| key == "host")
+            .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL socket directory"))?
+            .1
+            .into_owned();
+        #[cfg(windows)]
+        let host = url
+            .host_str()
+            .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL loopback host"))?
+            .to_owned();
+        Ok(Self {
+            host,
+            port: url
+                .port()
+                .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL port"))?,
+            credential_generation,
+        })
+    }
 }
 
 #[cfg(test)]

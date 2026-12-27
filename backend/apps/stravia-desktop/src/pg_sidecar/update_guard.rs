@@ -1,40 +1,7 @@
-use super::supervisor::{PgSidecarSupervisor, Running};
 use anyhow::{Context, Result};
 use std::sync::Arc;
-use tokio::{runtime::Handle, sync::OwnedMutexGuard};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PgEndpointFingerprint {
-    host: String,
-    port: u16,
-    credential_generation: u64,
-}
-
-impl PgEndpointFingerprint {
-    pub(super) fn capture(
-        endpoint: &super::PgEndpoint,
-        credential_generation: u64,
-    ) -> Result<Self> {
-        let url = url::Url::parse(endpoint.expose_dsn())?;
-        #[cfg(unix)]
-        let host = url
-            .query_pairs()
-            .find(|(key, _)| key == "host")
-            .context("missing PostgreSQL socket directory")?
-            .1
-            .into_owned();
-        #[cfg(windows)]
-        let host = url
-            .host_str()
-            .context("missing PostgreSQL loopback host")?
-            .to_owned();
-        Ok(Self {
-            host,
-            port: url.port().context("missing PostgreSQL port")?,
-            credential_generation,
-        })
-    }
-}
+use stravia_pg_sidecar::{PgEndpointFingerprint, PgLifecycle, PgSidecarSupervisor};
+use tokio::runtime::Handle;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum UpdateRollbackOutcome {
@@ -69,8 +36,7 @@ impl PausedWorker for crate::worker_sidecar::supervisor::UpdatePause {
 
 /// 只有确认数据库可用后才发恢复指令。停机/重启被取消、失败或提交时保持 Worker 停止。
 struct Recovery {
-    supervisor: Arc<PgSidecarSupervisor>,
-    slot: OwnedMutexGuard<Option<Running>>,
+    slot: PgLifecycle,
     worker: Option<Box<dyn PausedWorker>>,
     previous: Option<PgEndpointFingerprint>,
     drained: bool,
@@ -100,36 +66,31 @@ impl Recovery {
         if self.drained {
             // 排空一旦开始，HTTP、会话和 Gateway 就不能原地恢复。排空失败或被取消时
             // PG 可能还在运行；即使停机失败也必须交给新进程恢复，绝不再次 launch。
-            let stop = match self.slot.take() {
-                Some(pg) => self.supervisor.shutdown_running(pg).await.map(|_| ()),
-                None => Ok(()),
-            };
+            let stop = self.slot.stop().await;
             let outcome = self.request_restart();
             stop.context("cannot stop PostgreSQL after interrupted Desktop drain")?;
             return Ok(outcome);
         }
         if let Some(previous) = self.previous.take() {
-            let pg = self
-                .supervisor
-                .launch()
+            let fingerprint = self
+                .slot
+                .restart()
                 .await
                 .context("cannot restore PostgreSQL after update")?;
-            if pg.fingerprint != previous {
+            if fingerprint != previous {
                 tracing::warn!(
                     endpoint_rotated = true,
                     "PostgreSQL endpoint changed during rollback; restarting Desktop"
                 );
                 // 单独管理 PG 时没有绑定旧端点的运行时，调用方可直接获取新端点。
                 if self.worker.is_none() && self.restart.is_none() {
-                    *self.slot = Some(pg);
                     return Ok(UpdateRollbackOutcome::RestartRequired);
                 }
-                let stop = self.supervisor.shutdown_running(pg).await;
+                let stop = self.slot.stop().await;
                 let outcome = self.request_restart();
                 stop.context("cannot stop rotated PostgreSQL after update")?;
                 return Ok(outcome);
             }
-            *self.slot = Some(pg);
         }
         if let Some(worker) = self.worker.take() {
             worker.resume().await?;
@@ -145,29 +106,28 @@ pub struct PgUpdatePause {
     recovery: Option<Recovery>,
 }
 
-impl PgSidecarSupervisor {
-    pub async fn pause_for_update(self: &Arc<Self>) -> Result<PgUpdatePause> {
-        self.pause_with_worker(None, None, None).await
-    }
-
-    pub(crate) async fn pause_with_worker(
-        self: &Arc<Self>,
+pub(crate) trait PauseForUpdate {
+    async fn pause_with_worker(
+        &self,
+        worker: Option<Box<dyn PausedWorker>>,
+        drain: Option<futures::future::BoxFuture<'_, Result<()>>>,
+        restart: Option<Restart>,
+    ) -> Result<PgUpdatePause>;
+}
+impl PauseForUpdate for Arc<PgSidecarSupervisor> {
+    async fn pause_with_worker(
+        &self,
         worker: Option<Box<dyn PausedWorker>>,
         drain: Option<futures::future::BoxFuture<'_, Result<()>>>,
         restart: Option<Restart>,
     ) -> Result<PgUpdatePause> {
         let runtime = Handle::try_current()?;
-        let slot = self
-            .running
-            .clone()
-            .try_lock_owned()
-            .context("PostgreSQL lifecycle operation in progress")?;
+        let slot = self.try_lifecycle()?;
         // 在第一次不可逆操作前武装守卫；取消 drain 或停机 future 也走同一个回滚入口。
-        let drained = slot.is_some() && drain.is_some();
+        let drained = slot.fingerprint().is_some() && drain.is_some();
         let mut guard = PgUpdatePause {
             runtime,
             recovery: Some(Recovery {
-                supervisor: self.clone(),
                 slot,
                 worker,
                 previous: None,
@@ -180,10 +140,8 @@ impl PgSidecarSupervisor {
                 drain.await.context("cannot drain Desktop before update")?;
             }
             let recovery = guard.recovery.as_mut().context("missing update recovery")?;
-            if let Some(pg) = recovery.slot.take() {
-                recovery.previous = Some(pg.fingerprint.clone());
-                self.shutdown_running(pg).await?;
-            }
+            recovery.previous = recovery.slot.fingerprint();
+            recovery.slot.stop().await?;
             Ok(())
         }
         .await;
@@ -253,7 +211,7 @@ mod tests {
             )
             .await?;
         assert!(
-            matches!(supervisor.pause_for_update().await, Err(e) if e.to_string().contains("in progress"))
+            matches!(supervisor.pause_with_worker(None,None,None).await, Err(e) if e.to_string().contains("in progress"))
         );
         pause.commit();
         assert!(!rx.await?);
@@ -441,9 +399,9 @@ mod tests {
                     assert!(!rx.try_recv().expect("worker committed before restart"));
                     assert!(
                         supervisor
-                            .running
-                            .try_lock()
+                            .try_lifecycle()
                             .expect("lock released")
+                            .fingerprint()
                             .is_none()
                     );
                     restart.send(()).expect("exactly one restart");
@@ -500,7 +458,7 @@ mod tests {
     #[test]
     fn fingerprint_debug_contains_no_dsn_or_credential() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let config = super::super::config::Config::new(temp.path())?;
+        let config = stravia_pg_sidecar::Config::new(temp.path())?;
         #[cfg(windows)]
         let mut config = config;
         #[cfg(windows)]
@@ -518,7 +476,13 @@ mod tests {
         assert!(!debug.contains("postgres://"));
         assert!(!debug.contains("password"));
         #[cfg(windows)]
-        assert!(!debug.contains(config.endpoint.password()?));
+        assert!(
+            !debug.contains(
+                url::Url::parse(config.endpoint.expose_dsn())?
+                    .password()
+                    .expect("Windows password")
+            )
+        );
         Ok(())
     }
 
@@ -542,6 +506,63 @@ mod tests {
         let err = pause.rollback().await.expect_err("missing binaries");
         assert!(err.to_string().contains("cannot restore PostgreSQL"));
         assert!(!rx.await?);
+        pg.shutdown().await?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod lifecycle_tests {
+    use super::*;
+    use std::{
+        path::{Path, PathBuf},
+        process::Command,
+        time::Duration,
+    };
+    fn bin() -> PathBuf {
+        std::env::var_os("STRAVIA_TEST_PG_BIN")
+            .expect("set STRAVIA_TEST_PG_BIN")
+            .into()
+    }
+
+    fn query(root: &Path, sql: &str) -> Result<String> {
+        let output = Command::new(bin().join("psql"))
+            .env_remove("PGUSER")
+            .env_remove("PGHOSTADDR")
+            .env_remove("PGPASSWORD")
+            .env_remove("PGPASSFILE")
+            .args(["-XAtw", "-h"])
+            .arg(root.join("pg-run"))
+            .args(["-p", "5432", "-d", "postgres", "-c", sql])
+            .output()?;
+        assert!(output.status.success(), "local query failed");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18 and psql"]
+    async fn update_rollback_restarts_but_commit_keeps_postgres_stopped() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let pg = Arc::new(PgSidecarSupervisor::new(root, bin()));
+        pg.start().await?;
+        let socket = root.join("pg-run/.s.PGSQL.5432");
+        let pause = pg.pause_with_worker(None, None, None).await?;
+        assert!(!socket.exists());
+        assert!(pg.try_socket_or_dsn().is_none());
+        pause.rollback().await?;
+        assert_eq!(query(root, "SELECT 1")?, "1");
+        drop(pg.pause_with_worker(None, None, None).await?);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while pg.try_socket_or_dsn().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(query(root, "SELECT 1")?, "1");
+        pg.pause_with_worker(None, None, None).await?.commit();
+        assert!(!socket.exists());
+        assert!(pg.try_socket_or_dsn().is_none());
         pg.shutdown().await?;
         Ok(())
     }

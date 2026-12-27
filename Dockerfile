@@ -81,6 +81,20 @@ ENV HOME=/home/nonroot \
     STRAVIA_PORT=23471 \
     STRAVIA_DATA_DIR=/data
 
+# Optional context-relative pg18 install tree (bin/, lib/, share/). Existing CI omits it.
+ARG PG_SIDECAR_DIR=""
+RUN --mount=type=bind,source=.,target=/context,ro \
+    set -eu; install -d -o 65532 -g 65532 -m 0700 /data/pg-data /data/pg-run; \
+    if [ -n "$PG_SIDECAR_DIR" ]; then \
+        src=$(realpath -e "/context/$PG_SIDECAR_DIR"); case "$src" in /context/*) ;; *) exit 1 ;; esac; \
+        dest=/usr/local/lib/stravia/pg18; mkdir -p "$dest"; \
+        cp -a --no-preserve=ownership "$src/." "$dest/"; \
+        chmod -R a+rX,go-w "$dest"; chmod 0755 "$dest/bin/postgres" "$dest/bin/initdb" "$dest/bin/pg_ctl"; \
+    fi
+
+# For bind mounts, chown the data directory to 65532:65532 before starting.
+# Use docker run --stop-timeout 25 to allow HTTP drain and PostgreSQL fast shutdown.
+STOPSIGNAL SIGTERM
 USER nonroot:nonroot
 EXPOSE 23471
 

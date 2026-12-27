@@ -40,6 +40,7 @@ listeners = { workspace = true }
 local-ip-address = { workspace = true }
 stravia-core = { workspace = true }
 stravia-v1-to-v2 = { path = "../../crates/stravia-v1-to-v2" }
+stravia-pg-sidecar = { path = "../../crates/stravia-pg-sidecar" }
 chrono = { workspace = true, features = ["clock"] }
 stravia-admin = { workspace = true }
 stravia-worker = { workspace = true }

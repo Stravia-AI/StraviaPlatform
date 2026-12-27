@@ -538,6 +538,7 @@ async fn pause_sidecar_for_update(
         .await
     };
     let restart_app = app.clone();
+    use crate::pg_sidecar::update_guard::PauseForUpdate;
     pg.pause_with_worker(
         Some(Box::new(worker)),
         Some(Box::pin(drain)),
@@ -981,6 +982,7 @@ mod tests {
             .await
             .expect("download ready");
         let (restart, restarted) = tokio::sync::oneshot::channel();
+        use crate::pg_sidecar::update_guard::PauseForUpdate;
         let pause = pg
             .pause_with_worker(
                 None,

@@ -379,6 +379,14 @@ async fn run_command_or_server<H: ServerHostHooks>(
         serve_embedded_webui: true,
         extensions,
     });
+    // 容器 PID 1 在开放探针前就要接管 SIGTERM；监听失败不能继续启动迁移。
+    #[cfg(unix)]
+    let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let signal = shutdown_signal(
+        #[cfg(unix)]
+        terminate,
+    );
+    tokio::pin!(signal);
     let server =
         start_http_server(listener_address(&args.host, args.port), startup.router()).await?;
     let address = server.local_addr();
@@ -386,8 +394,6 @@ async fn run_command_or_server<H: ServerHostHooks>(
     tracing::info!(%address, "{product} startup listener opened");
     let result = async {
         hooks.on_listener_bound(&args.host, address).await?;
-        let signal = shutdown_signal();
-        tokio::pin!(signal);
         let cancel = startup.shutdown_handle();
         let setup_token = {
             let prepare = startup.prepare();
@@ -397,7 +403,8 @@ async fn run_command_or_server<H: ServerHostHooks>(
                 _ = &mut signal => {
                     server.handle().shutdown();
                     cancel.send_replace(true);
-                    // 不丢弃编排 future：等事务边界、暂存清理、诊断和直连会话关闭。
+                    // 迁移持有暂存 PG 或外接锁，不能丢弃 future；等安全点取消及停库/关连接。
+                    // 当前 v2 切流后拒绝启动 v1，故暂存 PG 与下方运行中的 Gateway 互斥。
                     prepare.await?;
                     return Ok(());
                 }
@@ -460,21 +467,14 @@ fn load_dotenv() -> anyhow::Result<()> {
     }
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(#[cfg(unix)] mut terminate: tokio::signal::unix::Signal) {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
             tracing::warn!(%error, "failed to listen for shutdown signal");
         }
     };
     #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                signal.recv().await;
-            }
-            Err(error) => tracing::warn!(%error, "failed to listen for SIGTERM"),
-        }
-    };
+    let terminate = terminate.recv();
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }

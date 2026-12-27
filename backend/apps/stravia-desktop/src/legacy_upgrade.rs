@@ -1,5 +1,4 @@
 //! 桌面宿主只负责 PG 进程与发布；副本、归档、校验、清理和进度节流由共享编排器负责。
-use crate::pg_sidecar::{PgSidecarSupervisor, ShutdownOutcome};
 use chrono::Utc;
 use std::{
     collections::BTreeSet,
@@ -8,9 +7,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use stravia_core::{data_paths::DataPaths, startup_progress::StartupProgress};
+use stravia_pg_sidecar::{PgSidecarSupervisor, StageError, stage_upgrade};
 use stravia_v1_to_v2::{
     MigrationError as Error, MigrationProgress, MigrationStage, Progress,
-    orchestrator::{self, DiskSpace, SystemSpace, TargetKind},
+    orchestrator::{self, DiskSpace, SystemSpace},
 };
 use uuid::Uuid;
 
@@ -190,10 +190,7 @@ async fn start_inner(
     cancelled: &AtomicBool,
     notify: impl FnMut(StartupProgress) + Send,
 ) -> Result<(PgSidecarSupervisor, Option<orchestrator::BackupNotice>), UpgradeFailure> {
-    if ["postgres", "initdb", "pg_ctl"].iter().any(|name| {
-        !bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-            .is_file()
-    }) {
+    if !stravia_pg_sidecar::runtime_present(bin) {
         return Err(UpgradeFailure::missing_runtime());
     }
     if cancelled.load(Ordering::Acquire) {
@@ -211,126 +208,37 @@ async fn start_inner(
     }
     // 在拷贝大库前验证随包组件可执行且版本匹配，启动时仍由监督器复核。
     pg.binary_version().await.map_err(UpgradeFailure::sidecar)?;
-    upgrade_with_space(root, &pg, cancelled, notify, &SystemSpace).await?;
+    upgrade_with_space(&pg, cancelled, notify, &SystemSpace).await?;
     Ok((pg, None))
 }
 
 async fn upgrade_with_space(
-    root: &Path,
     pg: &PgSidecarSupervisor,
     cancelled: &AtomicBool,
     mut notify: impl FnMut(StartupProgress) + Send,
     space: &(dyn DiskSpace + Sync),
 ) -> Result<(), UpgradeFailure> {
-    if !pg
-        .prepare_migration()
-        .await
-        .map_err(UpgradeFailure::sidecar)?
-    {
-        return Err(Error::TargetNotEmpty.into());
-    }
-    let id = Uuid::new_v4();
-    let mut init_failed = false;
-    let result = orchestrator::run_seamless_upgrade(
-        root,
-        TargetKind::Embedded,
-        space,
+    let staged = stage_upgrade(
+        pg,
+        cancelled,
         &mut Progress::new(cancelled, |event| notify(progress(event))),
-        || async {
-            pg.start_migration(id)
-                .await
-                .map(|endpoint| endpoint.expose_dsn().to_owned())
-                .map_err(|_| {
-                    init_failed = true;
-                    Error::Database {
-                        message: "pg_sidecar".into(),
-                    }
-                })
-        },
+        space,
     )
-    .await;
-    let stopped = pg.shutdown().await;
-    let outcome = finish_staging(
-        result,
-        stopped,
-        init_failed,
-        cancelled.load(Ordering::Acquire),
-    )?;
-    if let Err(error) = pg.publish_migration(id, &outcome).await {
+    .await
+    .map_err(|error| match error {
+        StageError::Migration(error) => UpgradeFailure::from(error),
+        StageError::Sidecar(error) => UpgradeFailure::sidecar(error),
+    })?;
+    if let Err(error) = staged.publish_and_start().await {
         pg.shutdown().await.map_err(UpgradeFailure::sidecar)?;
         return Err(UpgradeFailure::sidecar(error));
     }
     Ok(())
 }
 
-fn finish_staging<T>(
-    result: Result<T, Error>,
-    stopped: anyhow::Result<ShutdownOutcome>,
-    init_failed: bool,
-    cancelled: bool,
-) -> Result<T, UpgradeFailure> {
-    // 清理失败不能掩盖迁移主错误，也不能把用户取消变成故障报告。
-    if let Err(_) | Ok(ShutdownOutcome::Immediate) = &stopped {
-        tracing::warn!("Temporary PostgreSQL shutdown was not clean");
-    }
-    if init_failed {
-        return Err(UpgradeFailure::new(
-            "pg_sidecar",
-            "The temporary PostgreSQL 18 database could not start.",
-        ));
-    }
-    let outcome = result?;
-    if cancelled {
-        return Err(Error::Cancelled.into());
-    }
-    if stopped.map_err(UpgradeFailure::sidecar)? != ShutdownOutcome::Clean {
-        return Err(UpgradeFailure::new(
-            "pg_sidecar",
-            "The temporary PostgreSQL 18 database did not stop cleanly. It was not published.",
-        ));
-    }
-    Ok(outcome)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn staging_cleanup_preserves_primary_error_and_requires_clean_cutover() {
-        for stopped in [
-            Ok(ShutdownOutcome::Immediate),
-            Err(anyhow::anyhow!("stop failed")),
-        ] {
-            let error = finish_staging::<()>(Err(Error::Cancelled), stopped, false, true)
-                .expect_err("cancelled");
-            assert_eq!(error.code, "cancelled");
-        }
-        let failed = Error::VerifyFailed {
-            table: "test".into(),
-            message: "mismatch".into(),
-        };
-        assert_eq!(
-            finish_staging::<()>(Err(failed), Ok(ShutdownOutcome::Immediate), false, false)
-                .expect_err("verify")
-                .code,
-            "verify_failed"
-        );
-        assert_eq!(
-            finish_staging(Ok(()), Ok(ShutdownOutcome::Immediate), false, true)
-                .expect_err("late cancellation")
-                .code,
-            "cancelled"
-        );
-        for outcome in [ShutdownOutcome::Immediate, ShutdownOutcome::AlreadyStopped] {
-            assert_eq!(
-                finish_staging(Ok(()), Ok(outcome), false, false)
-                    .expect_err("unsafe cutover")
-                    .code,
-                "pg_sidecar"
-            );
-        }
-    }
 
     struct Full;
     impl DiskSpace for Full {
@@ -373,7 +281,7 @@ mod tests {
         };
         assert_eq!(failure.code, "pg_sidecar");
         let pg = PgSidecarSupervisor::new(root, root);
-        let Err(failure) = upgrade_with_space(root, &pg, &cancelled, |_| {}, &Full).await else {
+        let Err(failure) = upgrade_with_space(&pg, &cancelled, |_| {}, &Full).await else {
             panic!("full disk accepted")
         };
         assert_eq!(failure.code, "disk_space");

@@ -187,7 +187,7 @@ pub async fn prepare_server_app(startup: ServerStartupConfig) -> anyhow::Result<
     prepare_with_shutdown(startup, receiver).await
 }
 
-// PR-4.2b-6 接入内嵌镜像；PR-4.3 移除 v1 时将此开关翻转为 false。
+// PR-4.3 移除 v1 时将此开关翻转为 false。
 const ALLOW_V1_SQLITE: bool = true;
 
 fn external_target(
@@ -205,31 +205,95 @@ fn external_target(
     }
 }
 
+enum UpgradeTarget {
+    External(Box<stravia_db::PgPoolConfig>),
+    Embedded(PathBuf),
+}
+
+fn embedded_runtime() -> anyhow::Result<Option<PathBuf>> {
+    if let Some(bin) = std::env::var_os("STRAVIA_TEST_PG_BIN") {
+        return Ok(Some(bin.into()));
+    }
+    let exe = std::env::current_exe()?;
+    let Some(prefix) = exe.ancestors().nth(2) else {
+        return Ok(None);
+    };
+    let bin = prefix.join("lib/stravia/pg18/bin");
+    // 损坏的随包运行时必须报错，不能悄悄改为打开旧库。
+    if !bin.try_exists()? {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        stravia_pg_sidecar::runtime_present(&bin),
+        "Incomplete embedded PostgreSQL 18 runtime"
+    );
+    Ok(Some(bin))
+}
+
 fn upgrade_target(
     root: &Path,
-    database: &DatabaseConfig,
-) -> anyhow::Result<Option<stravia_db::PgPoolConfig>> {
-    let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(root, false)?;
+    database: Option<&DatabaseConfig>,
+    runtime: impl FnOnce() -> anyhow::Result<Option<PathBuf>>,
+) -> anyhow::Result<Option<UpgradeTarget>> {
+    let runtime = if matches!(database, Some(DatabaseConfig::Postgres { .. })) {
+        None
+    } else {
+        runtime()?
+    };
+    if database.is_none() {
+        if let Err(error) = guard_first_setup(root) {
+            if !error.is::<MissingDatabaseConfig>()
+                || runtime.is_none()
+                || !DataPaths::new(root).database().is_file()
+            {
+                return Err(error);
+            }
+        } else if !root.join("pg-data/18").try_exists()? {
+            return Ok(None);
+        }
+    }
     let migrated = legacy_upgrade::completed(root)?;
-    external_target(database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)
+    let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(root, migrated)?;
+    let database = database.unwrap_or(&DatabaseConfig::Sqlite {});
+    if matches!(database, DatabaseConfig::Sqlite { .. }) {
+        if legacy && let Some(bin) = runtime {
+            return Ok(Some(UpgradeTarget::Embedded(bin)));
+        }
+        if root.join("pg-data/18").try_exists()? {
+            bail!(legacy_upgrade::V2_ONLY);
+        }
+    }
+    Ok(
+        external_target(database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)?
+            .map(|target| UpgradeTarget::External(Box::new(target))),
+    )
 }
 
 pub(crate) async fn prepare_with_shutdown(
+    startup: ServerStartupConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<PreparedServerApp> {
+    prepare_with_runtime(startup, shutdown, embedded_runtime).await
+}
+
+async fn prepare_with_runtime(
     mut startup: ServerStartupConfig,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    runtime: fn() -> anyhow::Result<Option<PathBuf>>,
 ) -> anyhow::Result<PreparedServerApp> {
     startup.gateway.validate_instance_window_mode()?;
     let file = read_server_config(&startup.config_path)?;
     if let Some(cache) = file.as_ref().and_then(|config| config.cache.as_ref()) {
         startup.gateway.cache = cache.gateway_cache()?;
     }
-    if let Some(database) = file.and_then(|config| config.database) {
-        let root = resolve_data_dir(&startup.gateway.data_dir)?;
-        if let Some(target) = upgrade_target(&root, &database)? {
-            let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
-            // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
-            bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
-        }
+    let database = file.and_then(|config| config.database);
+    let root = resolve_data_dir(&startup.gateway.data_dir)?;
+    if let Some(target) = upgrade_target(&root, database.as_ref(), runtime)? {
+        let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
+        // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
+        bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
+    }
+    if let Some(database) = database {
         let gateway_config = gateway_config(&startup.gateway, &database)?;
         let prepared = prepare_gateway(
             gateway_config,
@@ -265,8 +329,6 @@ pub(crate) async fn prepare_with_shutdown(
                 shutdown: Arc::new(Mutex::new(Some(gateway))),
             });
         }
-    } else {
-        guard_first_setup(&startup.gateway.data_dir)?;
     }
 
     let setup_token = Uuid::new_v4().simple().to_string();
@@ -408,7 +470,13 @@ pub async fn recover_admin_with_hook(
 ) -> anyhow::Result<()> {
     let database = read_database_config(config_path)?
         .context("server configuration does not exist; initial setup is required")?;
-    if upgrade_target(&resolve_data_dir(&base.data_dir)?, &database)?.is_some() {
+    if upgrade_target(
+        &resolve_data_dir(&base.data_dir)?,
+        Some(&database),
+        embedded_runtime,
+    )?
+    .is_some()
+    {
         bail!(
             "Complete the SQLite upgrade through server startup and use a v2-capable recovery tool"
         );
@@ -925,6 +993,11 @@ mod tests {
     use serde_json::{Value, json};
     use stravia_admin::GatewayAdminExt;
 
+    async fn unbundled(startup: ServerStartupConfig) -> anyhow::Result<PreparedServerApp> {
+        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
+        prepare_with_runtime(startup, receiver, || Ok(None)).await
+    }
+
     fn startup(directory: &Path) -> ServerStartupConfig {
         stravia_core::test_support::enable_shared_test_cache();
         ServerStartupConfig {
@@ -967,7 +1040,7 @@ mod tests {
                 if let Some(state) = state {
                     std::fs::write(config.gateway.data_dir.join("pg-state.json"), state)?;
                 }
-                let error = prepare_server_app(config.clone())
+                let error = unbundled(config.clone())
                     .await
                     .err()
                     .context("existing SQLite files must block first setup")?;
@@ -978,7 +1051,7 @@ mod tests {
                 assert!(!config.config_path.try_exists()?);
             }
             std::fs::write(&config.config_path, "")?;
-            let error = prepare_server_app(config)
+            let error = unbundled(config)
                 .await
                 .err()
                 .context("empty configuration accepted")?;
@@ -1019,7 +1092,7 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))?;
         // root 等特权用户可能绕过目录权限，无法构造 PermissionDenied。
         let accessible = std::fs::symlink_metadata(paths.database()).is_ok();
-        let result = prepare_server_app(config).await;
+        let result = unbundled(config).await;
         std::fs::set_permissions(&db, permissions)?;
         let error = result.err().context("inaccessible database accepted")?;
         if accessible {
@@ -1275,7 +1348,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_bound(first.app.clone()).await?;
         first.shutdown().await;
-        let restart = prepare_server_app(config.clone()).await?;
+        let restart = unbundled(config.clone()).await?;
         assert_bound(restart.app.clone()).await?;
         restart.shutdown().await;
 
@@ -1289,7 +1362,7 @@ mod tests {
                 .with_gateway_extensions(Arc::new(Host)),
         ] {
             config.extensions = extensions;
-            let error = prepare_server_app(config.clone())
+            let error = unbundled(config.clone())
                 .await
                 .err()
                 .expect("duplicate slot must prevent startup");
@@ -1339,7 +1412,7 @@ mod tests {
         );
         drop(gateway);
 
-        let prepared = prepare_server_app(config).await?;
+        let prepared = unbundled(config).await?;
         assert!(prepared.setup_token.is_none());
         let gateway = prepared
             .shutdown
