@@ -19,6 +19,8 @@ use stravia_runtime_contract::{
 use stravia_worker::{WorkerTaskHandle, types::WorkerModelRecord};
 use stravia_worker_contract::{TaskError, TaskSubmit, WorkerAdminState};
 
+type FirstAdmission<'a, E> = (&'a Admission, fn(QuotaError) -> E);
+
 pub(crate) struct WorkerDispatch<'a, E> {
     gw: &'a Gateway,
     route: &'a RouteConfig,
@@ -238,7 +240,7 @@ impl<'a, E> WorkerDispatch<'a, E> {
     /// 校验先于 RPM 和实例窗口；仅文本首派需要在预留内提交实例事务。
     pub(crate) async fn next<T>(
         &mut self,
-        first_admission: Option<(&Admission, fn(QuotaError) -> E)>,
+        first_admission: Option<FirstAdmission<'_, E>>,
         mut validate: impl FnMut(&WorkerModelRecord) -> Result<Option<T>, E>,
     ) -> Result<WorkerReady<'a, T>, E> {
         let gw = self.gw;
