@@ -38,6 +38,37 @@ use stravia_runtime_contract::protocol::ir::Role;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 
 #[test]
+fn responses_native_items_are_not_foreign_response_messages() {
+    use crate::codec::open_responses::decoder::decode_input_item;
+    use stravia_runtime_contract::protocol::ids::Protocol;
+    for wire in [
+        json!({"type":"configuration_update","reasoning":{"effort":"low"}}),
+        json!({"type":"agent_message","content":[{"type":"input_text","text":"hi"}]}),
+        json!({"type":"compaction","encrypted_content":"opaque"}),
+        json!({"type":"compaction_trigger"}),
+        json!({"type":"item_reference","id":"msg_saved"}),
+    ] {
+        let item = decode_input_item(&wire).unwrap().unwrap();
+        assert!(
+            super::item_unconditionally_encodes_for_open_responses(&item),
+            "{wire}"
+        );
+        assert_eq!(
+            super::response_item_representable(Protocol::OpenResponses, &item),
+            wire["type"] != "item_reference",
+            "{wire}"
+        );
+        for target in [
+            Protocol::OpenAICompatible,
+            Protocol::GoogleGemini,
+            Protocol::AnthropicMessages,
+        ] {
+            assert!(!super::response_item_representable(target, &item), "{wire}");
+        }
+    }
+}
+
+#[test]
 fn agent_message_history_projection_and_sealed_boundary() {
     let source = OPEN_RESPONSES_2026_04_24;
     let native = ProtocolTransform::global().bind(source, source).unwrap();

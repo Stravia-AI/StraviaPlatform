@@ -102,7 +102,11 @@ pub struct AnthropicEncoder;
 impl AnthropicEncoder {
     pub(crate) fn encode_request(&self, mut req: AiRequest) -> Result<(Value, HeaderMap)> {
         req.normalize_parameters();
-        anyhow::ensure!(req.parameters.compaction.is_none() && !req.items.iter().any(|item| item.is_compaction() || item.is_compaction_trigger() || matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {})))), "Anthropic compaction is unsupported");
+        anyhow::ensure!(
+            req.parameters.compaction.is_none()
+                && !req.items.iter().any(crate::ir_semantics::has_compaction),
+            "Anthropic compaction is unsupported"
+        );
         let strict_budget_exceeded = strict_budget_exceeded(&req);
         let leading = crate::codec::project_inline_text(&mut req.items, true)?;
         let ingress = &mut req.meta.vendor.ingress;

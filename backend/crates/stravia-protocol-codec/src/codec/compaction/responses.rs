@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::accumulator::StreamResponseAccumulator;
 use crate::codec::open_responses::parser::ResponsesStreamParser;
+use crate::ir_semantics::{AiItemKind, item_kind};
 use stravia_runtime_contract::protocol::ir::{AiStreamDelta, NativeCompactionResponse};
 
 /// 把一段完整的 V2 压缩 SSE 解码为唯一规范状态、实际用量与终端资源身份。
@@ -104,14 +105,14 @@ pub fn parse_responses_compaction_stream(body: &[u8]) -> anyhow::Result<NativeCo
     let compaction_items: Vec<_> = response
         .items
         .iter()
-        .filter(|item| item.is_compaction())
+        .filter(|item| item_kind(item) == AiItemKind::Compaction)
         .collect();
     anyhow::ensure!(
         compaction_items.len() == 1
-            && response
-                .items
-                .iter()
-                .all(|item| item.is_compaction() || item.is_configuration_update()),
+            && response.items.iter().all(|item| matches!(
+                item_kind(item),
+                AiItemKind::Compaction | AiItemKind::ConfigurationUpdate
+            )),
         "Responses compaction requires exactly one native state"
     );
     let stravia_runtime_contract::protocol::ir::MessageContent::Blocks(blocks) =

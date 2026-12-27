@@ -30,6 +30,42 @@ use stravia_runtime_contract::protocol::ir::{
 
 const RESPONSES_LITE_FUNCTION_NAMESPACE: &str = "functions";
 
+/// 解码、校验或显式重置时识别的顶层字段。
+pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "input",
+    "instructions",
+    "previous_response_id",
+    "conversation",
+    "stream",
+    "stream_options",
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "top_logprobs",
+    "max_output_tokens",
+    "max_tool_calls",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
+    "text",
+    "truncation",
+    "store",
+    "background",
+    "metadata",
+    "include",
+    "user",
+    "service_tier",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "safety_identifier",
+    "context_management",
+    "client_metadata",
+    "generate",
+];
+
 pub struct ResponsesDecoder;
 
 impl ResponsesDecoder {
@@ -632,12 +668,7 @@ fn is_item_reference(item: &Value) -> bool {
 pub(super) fn set_input_graph_metadata(item: &mut AiItem, wire: &Value) {
     // Raw items already preserve every wire field. Copying their payload into
     // graph metadata duplicates media outside the content externalization path.
-    if !item.is_compaction()
-        && !item.is_compaction_trigger()
-        && item.agent_message_ref().is_none()
-        && !item.is_configuration_update()
-        && item.unknown_ref().is_none()
-    {
+    if !crate::ir_semantics::item_kind(item).semantics().standalone {
         let extras: serde_json::Map<String, Value> = wire
             .as_object()
             .into_iter()
@@ -1656,6 +1687,28 @@ fn parse_tool_choice(v: &Value) -> Option<ToolChoice> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[test]
+fn known_top_level_keys_cover_responses_request() {
+    let body = serde_json::json!({
+        "model":"m", "input":"hello", "instructions":"brief", "previous_response_id":null,
+        "conversation":null, "stream":true, "stream_options":{}, "temperature":0.1, "top_p":0.8,
+        "presence_penalty":0.1, "frequency_penalty":0.2, "top_logprobs":1, "max_output_tokens":128,
+        "max_tool_calls":2, "tools":[], "tool_choice":"auto", "parallel_tool_calls":true,
+        "reasoning":{"effort":"low"}, "text":{"verbosity":"low"}, "truncation":"auto",
+        "store":false, "background":false, "metadata":{}, "include":[], "user":"user",
+        "service_tier":"auto", "prompt_cache_key":"k", "prompt_cache_retention":"24h",
+        "safety_identifier":"id", "context_management":[], "client_metadata":{}, "generate":true
+    });
+    let request = ResponsesDecoder.decode_request(body.clone()).unwrap();
+    assert_eq!(request.generation.presence_penalty, Some(0.1));
+    assert_eq!(request.generation.frequency_penalty, Some(0.2));
+    let fields = body.as_object().unwrap();
+    assert_eq!(fields.len(), KNOWN_TOP_LEVEL_KEYS.len());
+    for key in fields.keys() {
+        assert!(KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()), "{key}");
     }
 }
 
