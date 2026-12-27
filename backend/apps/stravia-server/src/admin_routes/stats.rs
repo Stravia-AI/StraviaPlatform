@@ -178,11 +178,8 @@ async fn instance_window(
     }
     let mut response = match gateway.instance_window_status().await {
         Ok(status) => Json(status).into_response(),
-        Err(error) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"code":error.code()})),
-        )
-            .into_response(),
+        Err(error) => crate::operations::ServerFailure::new(error.code())
+            .response(StatusCode::SERVICE_UNAVAILABLE),
     };
     response
         .headers_mut()
@@ -531,22 +528,13 @@ async fn stats_by_project(
 
 fn stats_error(error: anyhow::Error) -> axum::response::Response {
     if let Some(error) = error.downcast_ref::<StatsQueryError>() {
-        return (
+        return crate::operations::reject(
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": error.to_string(),
-                "code": "invalid_stats_query",
-            })),
-        )
-            .into_response();
+            "invalid_stats_query",
+            &error.to_string(),
+        );
     }
     tracing::warn!("usage statistics query failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(serde_json::json!({
-            "error": "Usage statistics could not be loaded",
-            "code": "stats_query_failed",
-        })),
-    )
-        .into_response()
+    crate::operations::ServerFailure::new("stats_query_failed")
+        .response(StatusCode::INTERNAL_SERVER_ERROR)
 }

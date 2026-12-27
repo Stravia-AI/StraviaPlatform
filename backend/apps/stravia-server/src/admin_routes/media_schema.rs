@@ -76,10 +76,10 @@ pub(super) enum ClientTool {
     Omp,
     Antigravity,
 }
-#[derive(ToSchema)]
+#[derive(serde::Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MediaData<T> {
-    data: T,
+    pub(super) data: T,
 }
 #[derive(ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -89,13 +89,6 @@ pub(super) struct GenerationSwitch {
 #[derive(ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GenerationSettings {
-    image: GenerationSwitch,
-    speech: GenerationSwitch,
-}
-#[derive(ToSchema)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GenerationUpdate {
-    revision: u64,
     image: GenerationSwitch,
     speech: GenerationSwitch,
 }
@@ -316,10 +309,10 @@ pub(super) struct ClientPrompt {
     key_id: String,
     input: ClientInput,
 }
-#[derive(ToSchema)]
+#[derive(serde::Serialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct ClientLink {
-    url: String,
+    pub(super) url: String,
 }
 #[derive(ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

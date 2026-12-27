@@ -14,7 +14,17 @@ impl AdminService {
         &self,
         update: UpdatePlatformLlmConfig,
     ) -> Result<PlatformLlmConfigView, PlatformLlmError> {
+        let _guard = self.gw.route_media_mutation.lock().await;
         platform_llm::config::save(&self.gw, update).await
+    }
+
+    pub async fn compare_platform_llm(
+        &self,
+        update: UpdatePlatformLlmConfig,
+        revision: u64,
+    ) -> Result<PlatformLlmConfigView, PlatformLlmError> {
+        let _guard = self.gw.route_media_mutation.lock().await;
+        platform_llm::config::compare_and_save(&self.gw, update, revision).await
     }
 
     pub async fn generate_conversation_title(

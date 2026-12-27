@@ -210,11 +210,7 @@ fn response<T: serde::Serialize>(result: Result<T, PreferenceError>) -> Response
                     StatusCode::INTERNAL_SERVER_ERROR
                 }
             };
-            (
-                status,
-                Json(serde_json::json!({ "error": error.to_string() })),
-            )
-                .into_response()
+            crate::operations::http_failure(status, &error.to_string())
         }
     }
 }

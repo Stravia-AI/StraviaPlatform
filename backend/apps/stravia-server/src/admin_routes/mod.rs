@@ -42,6 +42,11 @@ mod channel_only;
 pub(crate) mod cli;
 mod cli_tools;
 mod media_schema;
+
+#[derive(utoipa::ToSchema)]
+#[schema(value_type = String, format = Binary)]
+#[expect(dead_code, reason = "仅描述非 JSON 请求和响应的二进制正文")]
+struct BinaryBody(Vec<u8>);
 use stravia_api_contract::web_output;
 // utoipa-axum 不会从路径和查询参数收集引用的枚举。
 #[derive(utoipa::OpenApi)]
@@ -61,15 +66,23 @@ fn diagnostic_errors(method: axum::http::Method, extra: &[&'static str]) -> Vec<
     codes
 }
 fn media_response(data: impl serde::Serialize) -> axum::response::Response {
-    let mut body = serde_json::json!({"data":data});
+    let mut body = serde_json::json!(media_schema::MediaData { data });
     web_output::scrub_public(&mut body);
     Json(body).into_response()
 }
 fn media_write_error(code: &str) -> Option<axum::response::Response> {
     match code {
-        "CONFIG_CONFLICT"=>Some((StatusCode::CONFLICT,Json(serde_json::json!({"code":code,"error":"Configuration changed. Reload before saving."}))).into_response()),
-        "OPERATION_COMMITTED"=>Some((StatusCode::INTERNAL_SERVER_ERROR,Json(serde_json::json!({"commit_state":"committed"}))).into_response()),
-        _=>None,
+        "CONFIG_CONFLICT" => Some(crate::operations::reject(
+            StatusCode::CONFLICT,
+            code,
+            "Configuration changed. Reload before saving.",
+        )),
+        "OPERATION_COMMITTED" => Some(
+            crate::operations::ServerFailure::new(code)
+                .with_state(stravia_api_contract::CommitState::Committed)
+                .response(StatusCode::INTERNAL_SERVER_ERROR),
+        ),
+        _ => None,
     }
 }
 macro_rules! media_operations {

@@ -102,5 +102,5 @@ pub struct SecretResult {
 }
 #[derive(Serialize, ToSchema)]
 pub struct KeyDeleted {
-    ok: bool,
+    pub(super) ok: bool,
 }

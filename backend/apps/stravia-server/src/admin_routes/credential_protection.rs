@@ -189,14 +189,19 @@ async fn set_disabled_credential_rules(
         .set_credential_disabled_rules(input.rule_ids)
         .await
     {
-        Ok(rule_ids)=>data(DisabledRulesInput{rule_ids}),
- Err(DisabledRulesError::Unknown(_))=>(StatusCode::BAD_REQUEST,Json(serde_json::json!({"code":"credential_rule_unknown","error":"Unknown built-in rule."}))).into_response(),
- Err(DisabledRulesError::Storage) => unavailable("credential_disabled_rules_unavailable"),
+        Ok(rule_ids) => data(DisabledRulesInput { rule_ids }),
+        Err(DisabledRulesError::Unknown(_)) => crate::operations::reject(
+            StatusCode::BAD_REQUEST,
+            "credential_rule_unknown",
+            "Unknown built-in rule.",
+        ),
+        Err(DisabledRulesError::Storage) => unavailable("credential_disabled_rules_unavailable"),
     }
 }
 
-#[derive(Serialize)]
-struct CredentialTestResult {
+#[derive(Serialize, ToSchema)]
+struct RedactionMatches {
+    #[schema(value_type = Vec<CredentialMatch>)]
     matches: Vec<stravia_credential_protection::CredentialMatch>,
 }
 
@@ -208,7 +213,7 @@ async fn test_credentials(
     Json(input): Json<CredentialTestInput>,
 ) -> Response {
     match gateway.admin().test_credential_protection(input.text).await {
-        Ok(matches) => data(CredentialTestResult { matches }),
+        Ok(matches) => data(RedactionMatches { matches }),
         Err(_) => unavailable("credential_test_failed"),
     }
 }
@@ -402,11 +407,7 @@ fn discovery_error(error: CredentialDiscoveryError) -> Response {
             (StatusCode::NOT_FOUND, "credential_discovery_not_found")
         }
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "error": error.to_string() })),
-    )
-        .into_response()
+    crate::operations::reject(status, code, &error.to_string())
 }
 
 pub(super) fn custom_rule_response<T: serde::Serialize>(
@@ -436,11 +437,9 @@ pub(super) fn custom_rule_error(error: CustomRuleError) -> Response {
             serde_json::Value::Null,
         ),
         CustomRuleError::Committed => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"commit_state":"committed"})),
-            )
-                .into_response();
+            return crate::operations::ServerFailure::new("OPERATION_COMMITTED")
+                .with_state(stravia_api_contract::CommitState::Committed)
+                .response(StatusCode::INTERNAL_SERVER_ERROR);
         }
         CustomRuleError::Storage => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -448,19 +447,11 @@ pub(super) fn custom_rule_error(error: CustomRuleError) -> Response {
             serde_json::Value::Null,
         ),
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": code, "error": error.to_string(), "params": params })),
-    )
-        .into_response()
+    crate::operations::reject_with(status, code, &error.to_string(), params)
 }
 
 fn unavailable(code: &'static str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "error": code, "code": code })),
-    )
-        .into_response()
+    crate::operations::ServerFailure::new(code).response(StatusCode::SERVICE_UNAVAILABLE)
 }
 
 #[cfg(test)]

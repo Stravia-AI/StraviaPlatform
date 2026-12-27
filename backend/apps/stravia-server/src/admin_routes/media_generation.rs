@@ -39,13 +39,15 @@ request_body=GenerationUpdate,responses((status=200,description="media generatio
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn update_media_generation_config(
     State(gw): State<Gateway>,
-    Json(input): Json<GenerationRequest>,
+    Json(input): Json<GenerationUpdate>,
 ) -> impl IntoResponse {
     let config = MediaGenerationConfig {
         image: input.image,
         speech: input.speech,
     };
-    match stravia_core::media_generation::config::compare_and_save(&gw, config, input.revision)
+    match gw
+        .admin()
+        .compare_media_generation(config, input.revision)
         .await
     {
         Ok(value) => media_response(value),
@@ -72,11 +74,13 @@ async fn eligible_media_generation_routes(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-struct GenerationRequest {
+struct GenerationUpdate {
     revision: u64,
+    #[schema(value_type = GenerationSwitch)]
     image: stravia_core::media_generation::ImageGenerationConfig,
+    #[schema(value_type = GenerationSwitch)]
     speech: stravia_core::media_generation::SpeechGenerationConfig,
 }
 fn generation_error(error: GenerationError) -> axum::response::Response {
@@ -91,9 +95,5 @@ fn generation_error(error: GenerationError) -> axum::response::Response {
     } else {
         StatusCode::BAD_REQUEST
     };
-    (
-        status,
-        Json(serde_json::json!({"code":error.code,"error":"Media generation request failed."})),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Media generation request failed.")
 }

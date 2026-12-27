@@ -72,7 +72,7 @@ impl From<UpdateWorkerModelRequest> for models::UpdateWorkerModelRequest {
     }
 }
 
-#[derive(ToSchema, Deserialize, utoipa::IntoParams)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in=Query)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DeleteWorkerModelQuery {
@@ -158,7 +158,7 @@ impl From<StorageGcApiRequest> for models::StorageGcApiRequest {
     }
 }
 
-#[derive(ToSchema, Deserialize, utoipa::IntoParams)]
+#[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in=Query)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WorkerModelDiscoverQuery {

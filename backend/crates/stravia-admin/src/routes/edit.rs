@@ -105,7 +105,7 @@ impl AdminService {
             .routes()
             .put_batch(vec![record], changes)
             .await
-            .map_err(route_space_error)?;
+            .map_err(|error| route_write_error(error, &route_id))?;
         module.reload_cache().await.context(OperationCommitted)?;
         module.get(&route_id).await.context(OperationCommitted)
     }

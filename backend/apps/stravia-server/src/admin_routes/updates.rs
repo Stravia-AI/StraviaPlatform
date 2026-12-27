@@ -165,14 +165,7 @@ async fn get_update_notes(
                 }
                 _ => StatusCode::BAD_GATEWAY,
             };
-            (
-                status,
-                Json(serde_json::json!({
-                    "code": error.code,
-                    "error": "Release notes unavailable.",
-                })),
-            )
-                .into_response()
+            crate::operations::reject(status, error.code, "Release notes unavailable.")
         }
     }
 }

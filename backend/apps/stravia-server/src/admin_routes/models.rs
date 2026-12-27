@@ -272,14 +272,16 @@ pub(super) struct PatchInput {
     #[serde(flatten)]
     route: UpdateRoute,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ResetThinkingMappingInput {
+pub(super) struct ResetRouteLevel {
+    #[schema(value_type = RouteLevel)]
     level: stravia_runtime_contract::thinking::ThinkingLevel,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BindRoutesInput {
+pub(super) struct RouteBindings {
+    #[schema(value_type = Vec<RouteBindInput>, min_items = 1, max_items = 1024)]
     items: Vec<BindRouteInput>,
 }
 
@@ -402,7 +404,7 @@ responses((status=204,description="Bind batch route"),(status="default",descript
 pub(super) async fn bind_routes_handler(
     access: Access,
     State(gw): State<Gateway>,
-    Json(input): Json<BindRoutesInput>,
+    Json(input): Json<RouteBindings>,
 ) -> Response {
     if let Err(e) = authorize(&access, AdminAction::Write, None).await {
         return err(e);
@@ -486,7 +488,7 @@ pub(super) async fn reset_target_thinking_mapping_handler(
     access: Access,
     State(gw): State<Gateway>,
     Path((route_id, target_id)): Path<(String, String)>,
-    Json(input): Json<ResetThinkingMappingInput>,
+    Json(input): Json<ResetRouteLevel>,
 ) -> Response {
     if let Err(e) = authorize(&access, AdminAction::Write, Some(route_id.as_str())).await {
         return err(e);

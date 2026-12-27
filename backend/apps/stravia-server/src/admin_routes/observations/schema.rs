@@ -8,10 +8,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
-#[derive(ToSchema)]
-#[schema(value_type=String,format=Binary)]
-pub struct DiagnosticArchive(Vec<u8>);
-
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DebugState {
@@ -336,7 +332,7 @@ pub struct PerformanceTimeline {
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ObservationResult<T> {
-    data: T,
+    pub(super) data: T,
 }
 
 #[derive(Serialize, ToSchema)]

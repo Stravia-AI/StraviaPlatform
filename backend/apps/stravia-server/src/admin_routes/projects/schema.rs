@@ -102,7 +102,7 @@ pub struct SpendResult {
 }
 #[derive(Serialize, ToSchema)]
 pub struct ProjectDeleted {
-    ok: bool,
+    pub(super) ok: bool,
 }
 
 #[derive(Serialize, ToSchema)]

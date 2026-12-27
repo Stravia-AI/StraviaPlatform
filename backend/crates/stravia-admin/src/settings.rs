@@ -2,6 +2,9 @@ use super::*;
 use anyhow::Context;
 use stravia_runtime_contract::SettingsStore;
 
+mod snapshot;
+pub use snapshot::SettingSnapshot;
+
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
     #[error("Configuration storage unavailable")]
@@ -127,7 +130,7 @@ impl AdminService {
             .context(PublishError::Read)
     }
 
-    /// Read a public instance setting, rejecting reserved keys.
+    /// 读取完整配置，可能含凭据。面向管理客户端的读取请使用 `setting_snapshot`。
     pub async fn get_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
         reject_managed_or_reserved_setting(key)?;
         if key == stravia_core::outbound_proxy::SETTINGS_KEY {
@@ -359,7 +362,12 @@ impl AdminService {
     }
 
     pub fn describe_system_proxy(&self) -> stravia_core::outbound_proxy::SystemProxySummary {
-        stravia_core::outbound_proxy::describe_system_proxy(self.gw.config.system_proxy_source)
+        let mut summary =
+            stravia_core::outbound_proxy::describe_system_proxy(self.gw.config.system_proxy_source);
+        if let Some(url) = &mut summary.detected_url {
+            stravia_api_contract::web_output::project_url(url);
+        }
+        summary
     }
 
     pub async fn probe_outbound_proxy(

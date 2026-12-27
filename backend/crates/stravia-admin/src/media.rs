@@ -50,6 +50,35 @@ mod tests {
     use stravia_runtime_contract::thinking::ThinkingLevel;
 
     #[tokio::test]
+    async fn route_config_writes_wait_for_route_mutation() -> anyhow::Result<()> {
+        use stravia_core::platform_llm::UpdatePlatformLlmConfig;
+        use stravia_core::storage::MemoryStorage;
+        let dir = tempfile::tempdir()?;
+        // 内存存储不会因等待数据库 I/O 而让未持锁的写入也返回 Pending。
+        let gateway = stravia_core::Gateway::from_storage(
+            stravia_core::config::GatewayConfig {
+                data_dir: dir.path().to_owned(),
+                catalog_base_url: None,
+                ..Default::default()
+            },
+            std::sync::Arc::new(MemoryStorage::new(vec![], vec![], vec![])),
+        )
+        .await?;
+        let admin = gateway.admin();
+        let guard = gateway.route_media_mutation.lock().await;
+        let generation = admin.compare_media_generation(Default::default(), 0);
+        let platform = admin.compare_platform_llm(UpdatePlatformLlmConfig { route_id: None }, 0);
+        tokio::pin!(generation, platform);
+        assert!(futures::poll!(&mut generation).is_pending());
+        assert!(futures::poll!(&mut platform).is_pending());
+        drop(guard);
+        assert_eq!(generation.await?.revision, 1);
+        assert_eq!(platform.await?.revision, 1);
+        gateway.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn enabling_media_requires_and_persists_an_explicit_image_model() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let gateway = stravia_core::Gateway::builder(stravia_core::config::GatewayConfig {

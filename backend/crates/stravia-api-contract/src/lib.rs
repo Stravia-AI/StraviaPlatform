@@ -10,7 +10,7 @@ mod request_origin;
 pub mod rule_identity;
 pub mod web_output;
 pub mod worker_redaction;
-pub use request_origin::{AdminOriginContext, RequestOrigin};
+pub use request_origin::{AdminOriginContext, RequestOrigin, RequestProvenance, RequestSource};
 
 pub mod receipt;
 pub use receipt::public_setting_key;

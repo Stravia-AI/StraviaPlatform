@@ -74,14 +74,7 @@ pub(super) fn media_understanding_config_error(
     } else {
         StatusCode::BAD_REQUEST
     };
-    (
-        status,
-        Json(serde_json::json!({
-            "code": error.code,
-            "error": "Media understanding request failed.",
-        })),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Media understanding request failed.")
 }
 
 mod schema;
@@ -111,7 +104,7 @@ fn public_settings(mut data: WebAccessSettings) -> Response {
     {
         web_output::text(id, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 fn public_search(mut data: stravia_web_search::WebSearchConfig) -> Response {
     if let Some(stravia_web_search::WebSearchBackendDraft::External { route_id: Some(id) }) =
@@ -119,7 +112,7 @@ fn public_search(mut data: stravia_web_search::WebSearchConfig) -> Response {
     {
         web_output::text(id, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 use crate::operations::OperationRegistry;
 use axum::response::Response;
@@ -283,8 +276,8 @@ pub(super) fn operations() -> OperationRegistry {
     registry
 }
 
-#[derive(serde::Serialize)]
-struct Data<T> {
+#[derive(serde::Serialize, utoipa::ToSchema)]
+struct WebData<T> {
     data: T,
 }
 
@@ -298,7 +291,7 @@ async fn web_provider_kind_list(State(gw): State<Gateway>) -> Response {
     for provider in &mut data {
         web_output::text(&mut provider.kind, redact_url);
     }
-    Json(Data { data }).into_response()
+    Json(WebData { data }).into_response()
 }
 
 #[utoipa::path(get,path="/web-providers",operation_id="web_provider_list",summary="web provider list",tag="web",
@@ -310,7 +303,7 @@ async fn web_provider_list(State(gw): State<Gateway>) -> Response {
     match gw.admin().list_web_provider_views().await {
         Ok(mut data) => {
             data.iter_mut().for_each(public_view);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -331,7 +324,7 @@ async fn web_provider_create(
         Ok(data) => {
             let mut data = gw.admin().web_provider_view(data).await;
             public_view(&mut data);
-            (StatusCode::CREATED, Json(Data { data })).into_response()
+            (StatusCode::CREATED, Json(WebData { data })).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -355,7 +348,7 @@ async fn web_provider_get(
     match gw.admin().get_web_provider_view(&id).await {
         Ok(mut data) => {
             public_view(&mut data);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -381,7 +374,7 @@ async fn web_provider_update(
         Ok(data) => {
             let mut data = gw.admin().web_provider_view(data).await;
             public_view(&mut data);
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => provider_error(error),
     }
@@ -424,7 +417,7 @@ async fn web_provider_test(
         return status.into_response();
     }
     match gw.admin().test_web_provider(&id).await {
-        Ok(data) => Json(Data { data }).into_response(),
+        Ok(data) => Json(WebData { data }).into_response(),
         Err(error) => provider_error(error),
     }
 }
@@ -500,38 +493,21 @@ async fn web_search_external_routes(State(gw): State<Gateway>) -> Response {
                     web_output::text(value, redact_url);
                 }
             }
-            Json(Data { data }).into_response()
+            Json(WebData { data }).into_response()
         }
         Err(error) => search_error(error, true),
     }
 }
 fn upstream_unavailable() -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "code":"upstream_unavailable", "source":"web", "commit_state":"none", "retryable":true
-        })),
-    )
-        .into_response()
-}
-fn rejected(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"code":code,"error":message})),
-    )
-        .into_response()
+    crate::operations::ServerFailure::upstream("web", Some(true))
 }
 fn provider_error(error: anyhow::Error) -> Response {
     use stravia_core::storage::traits::WebProviderConflict;
     if error.is::<stravia_admin::OperationCommitted>() {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"commit_state":"committed"})),
-        )
-            .into_response();
+        return err(error);
     }
     if let Some(conflict) = error.downcast_ref::<WebProviderConflict>() {
-        return rejected(
+        return crate::operations::reject(
             StatusCode::CONFLICT,
             &conflict.to_string(),
             "Web provider already exists.",
@@ -544,7 +520,7 @@ fn provider_error(error: anyhow::Error) -> Response {
     let code = match error.downcast_ref::<WebProviderError>() {
         Some(WebProviderError::Storage) => return upstream_unavailable(),
         Some(WebProviderError::NotFound) => {
-            return rejected(
+            return crate::operations::reject(
                 StatusCode::NOT_FOUND,
                 "WEB_PROVIDER_NOT_FOUND",
                 "Web provider not found.",
@@ -555,7 +531,7 @@ fn provider_error(error: anyhow::Error) -> Response {
         None if error.is::<sqlx::Error>() => return upstream_unavailable(),
         None => "HTTP_400",
     };
-    rejected(
+    crate::operations::reject(
         StatusCode::BAD_REQUEST,
         code,
         "Invalid web provider or access settings.",
@@ -564,14 +540,14 @@ fn provider_error(error: anyhow::Error) -> Response {
 fn search_error(error: stravia_web_search::admin::WebSearchConfigError, read: bool) -> Response {
     match error.code {
         "WEB_SEARCH_CONFIG_SAVE_FAILED" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        "WEB_SEARCH_CONFIG_CONFLICT" => rejected(
+        "WEB_SEARCH_CONFIG_CONFLICT" => crate::operations::reject(
             StatusCode::CONFLICT,
             error.code,
             "Web Search configuration changed. Reload before saving.",
         ),
         "WEB_SEARCH_CONFIG_UNAVAILABLE" => upstream_unavailable(),
         _ if read => upstream_unavailable(),
-        _ => rejected(
+        _ => crate::operations::reject(
             StatusCode::BAD_REQUEST,
             error.code,
             "Invalid Web Search configuration.",

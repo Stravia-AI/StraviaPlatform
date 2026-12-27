@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::to_bytes,
     extract::Request,
-    http::{Method, header},
+    http::{Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -160,338 +160,18 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let mut payload = match to_bytes(body, 1024 * 1024).await {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
-        Err(error) => {
-            tracing::warn!(%error, "failed to read operation error");
-            Value::Null
+    let envelope = match parts.extensions.remove::<Normalized>() {
+        Some(Normalized::Client(original)) if status == original => {
+            return Response::from_parts(parts, body);
         }
+        Some(Normalized::Server(original, _)) if status == original && !read => {
+            return Response::from_parts(parts, body);
+        }
+        Some(Normalized::Server(_, failure)) if status.is_server_error() => {
+            failure.envelope(status, read)
+        }
+        _ => legacy_failure(status, body, read).await,
     };
-    // 未分类的服务端失败可能带有数据库或 I/O 上下文。只信任显式提交状态，不转发原始内容。
-    let mut envelope = if status.is_server_error() {
-        let auth = status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                == "auth_unavailable";
-        let commit_state = if auth || read {
-            CommitState::None
-        } else {
-            payload
-                .as_object_mut()
-                .and_then(|object| object.remove("commit_state"))
-                .and_then(|value| serde_json::from_value(value).ok())
-                .unwrap_or(CommitState::Unknown)
-        };
-        let committed = matches!(commit_state, CommitState::Committed);
-        let (code, message) = if status == axum::http::StatusCode::BAD_GATEWAY
-            && payload["code"] == "fingerprint_bank_refresh_failed"
-            && matches!(commit_state, CommitState::None)
-        {
-            (
-                "fingerprint_bank_refresh_failed",
-                "Fingerprint bank refresh failed.",
-            )
-        } else if auth {
-            ("auth_unavailable", "Authentication service unavailable.")
-        } else if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload["code"] == "upstream_unavailable"
-            && matches!(commit_state, CommitState::None)
-        {
-            (
-                "upstream_unavailable",
-                if payload["source"] == "web" {
-                    "Web service is unavailable."
-                } else if payload["source"] == "plugin" {
-                    "Plugin repository is unavailable."
-                } else if payload["source"] == "model" {
-                    "Model repository is unavailable."
-                } else {
-                    "Component release information is unavailable."
-                },
-            )
-        } else if read
-            && status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload["code"] == "instance_clock_anomaly"
-        {
-            ("instance_clock_anomaly", "Check the system clock.")
-        } else if read
-            && status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload["code"] == "instance_window_unavailable"
-        {
-            (
-                "instance_window_unavailable",
-                "Instance request quota unavailable.",
-            )
-        } else if read
-            && status == axum::http::StatusCode::INTERNAL_SERVER_ERROR
-            && payload["code"] == "stats_query_failed"
-        {
-            (
-                "stats_query_failed",
-                "Usage statistics could not be loaded.",
-            )
-        } else if committed
-            && payload
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                == "PROJECT_COMMITTED"
-        {
-            (
-                "PROJECT_COMMITTED",
-                "Project change committed. Reload the project before making changes.",
-            )
-        } else if committed
-            && payload.get("code").and_then(Value::as_str) == Some("BATCH_BIND_REFRESH_FAILED")
-        {
-            (
-                "BATCH_BIND_REFRESH_FAILED",
-                "Bindings saved, but route refresh failed. Reload before making changes.",
-            )
-        } else if committed
-            && payload.get("code").and_then(Value::as_str)
-                == Some("PROVIDER_ALLOWANCE_REFRESH_FAILED")
-        {
-            (
-                "PROVIDER_ALLOWANCE_REFRESH_FAILED",
-                "Provider saved, but allowance refresh failed. Refresh before making changes.",
-            )
-        } else if matches!(commit_state, CommitState::Partial)
-            && payload["code"] == "worker_delete_disconnect_failed"
-        {
-            (
-                "worker_delete_disconnect_failed",
-                "Worker disconnected but cleanup failed. Refresh before continuing.",
-            )
-        } else if matches!(commit_state, CommitState::Partial)
-            && payload["code"] == "worker_delete_partial"
-        {
-            (
-                "worker_delete_partial",
-                "Worker disconnected, but deletion was not confirmed. Refresh before continuing.",
-            )
-        } else if read && payload["code"] == "observation_unavailable" {
-            ("observation_unavailable", "Observations are unavailable.")
-        } else if committed {
-            (
-                "OPERATION_COMMITTED",
-                "Change committed. Refresh before making another change.",
-            )
-        } else if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
-            && payload.get("code").and_then(Value::as_str)
-                == Some("custom_credential_rule_unavailable")
-        {
-            (
-                "custom_credential_rule_unavailable",
-                "Custom credential rules are temporarily unavailable.",
-            )
-        } else if let Some(code) = payload["code"].as_str().filter(|code| {
-            matches!(
-                *code,
-                "credential_rules_unavailable"
-                    | "credential_disabled_rules_unavailable"
-                    | "credential_test_failed"
-                    | "observation_unavailable"
-            )
-        }) {
-            (code, "Redaction service unavailable.")
-        } else if status == axum::http::StatusCode::BAD_GATEWAY
-            && payload.get("code").and_then(Value::as_str) == Some("CATALOG_SCOPE_REFRESH_FAILED")
-        {
-            (
-                "CATALOG_SCOPE_REFRESH_FAILED",
-                "Provider Catalog scope refresh failed.",
-            )
-        } else if status == axum::http::StatusCode::BAD_GATEWAY
-            && payload.get("code").and_then(Value::as_str) == Some("CATALOG_REFRESH_FAILED")
-        {
-            ("CATALOG_REFRESH_FAILED", "Provider Catalog refresh failed.")
-        } else if let Some(code) = payload.get("code").and_then(Value::as_str).filter(|code| {
-            matches!(
-                *code,
-                "PROVIDER_ALLOWANCE_REFRESH_FAILED"
-                    | "PROVIDER_ALLOWANCE_LOAD_FAILED"
-                    | "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED"
-                    | "PROVIDER_ALLOWANCE_RESET_FAILED"
-            )
-        }) {
-            (code, "Provider allowance operation failed.")
-        } else if payload
-            .get("code")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            == "STORAGE_ERROR"
-        {
-            ("STORAGE_ERROR", "Storage operation failed.")
-        } else if let Some(&(_, code, message)) = NOTES_FAILURES
-            .iter()
-            .chain(GENERATION_FAILURES)
-            .chain(UNDERSTANDING_FAILURES)
-            .chain(PLATFORM_FAILURES)
-            .find(|&&(http, code, _)| status.as_u16() == http && payload["code"] == code)
-        {
-            (code, message)
-        } else {
-            ("INTERNAL_ERROR", "The operation could not be completed.")
-        };
-        serde_json::json!(ErrorEnvelope {
-            code: code.into(),
-            message: message.into(),
-            field: None,
-            params: None,
-            blockers: None,
-            commit_state,
-            retryable: matches!(commit_state, CommitState::None)
-                && payload
-                    .get("retryable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(read),
-        })
-    } else if payload.get("commit_state").is_some() || payload.get("retryable").is_some() {
-        let typed = serde_json::from_value::<ErrorEnvelope>(payload)
-            .ok()
-            .filter(valid_error_envelope);
-        serde_json::json!(typed.unwrap_or_else(|| ErrorEnvelope {
-            code: format!("HTTP_{}", status.as_u16()),
-            message: status.canonical_reason().unwrap_or("Request failed").into(),
-            field: None,
-            params: None,
-            blockers: None,
-            commit_state: CommitState::None,
-            retryable: false,
-        }))
-    } else {
-        let error = payload.get("error").unwrap_or(&Value::Null);
-        let code = payload
-            .get("code")
-            .and_then(Value::as_str)
-            .or_else(|| error.get("code").and_then(Value::as_str))
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("HTTP_{}", status.as_u16()));
-        let message = error
-            .as_str()
-            .or_else(|| error.get("message").and_then(Value::as_str))
-            .or_else(|| status.canonical_reason())
-            .unwrap_or("Request failed")
-            .to_owned();
-        serde_json::json!(ErrorEnvelope {
-            code,
-            message,
-            field: None,
-            params: payload.get_mut("params").map(Value::take),
-            blockers: None,
-            commit_state: CommitState::None,
-            retryable: false,
-        })
-    };
-    // 只公开契约允许的阻塞项。兼容旧错误的嵌套位置，不转发其余诊断参数。
-    if let Some(fields) = envelope.as_object_mut() {
-        let mut params = fields.remove("params");
-        // 不信任扩展或旧处理器的诊断对象；只恢复对应业务码需要的标量。
-        let allowed: &[&str] = match fields.get("code").and_then(Value::as_str) {
-            Some("CATALOG_CHANNEL_NOT_FOUND" | "CATALOG_FINGERPRINT_STALE") => {
-                &["provider_id", "channel_id"]
-            }
-            Some("CATALOG_PROVIDER_NOT_FOUND") => &["provider_id"],
-            Some("CATALOG_MODEL_NOT_FOUND") => &["model_id"],
-            Some("license_acceptance_required") => &[
-                "model_source_key",
-                "license_id",
-                "license_class",
-                "license_url",
-                "gated",
-                "gated_token_configured",
-            ],
-            Some("component_preflight_failed") => &["passed", "available_disk_bytes"],
-            Some("worker_quota_exceeded") => &["max_online_workers", "current_online_worker"],
-            Some("PROVIDER_NAME_CONFLICT") => &["name"],
-            Some("BATCH_BIND_INVALID_SIZE") => &["min", "max"],
-            Some(
-                "ROUTE_BIND_FAILED"
-                | "ROUTE_PURPOSE_UNCONFIGURED"
-                | "ROUTE_PURPOSE_UNREGISTERED"
-                | "ROUTE_PURPOSE_MISMATCH"
-                | "ROUTE_NOT_FOUND"
-                | "ROUTE_SPACE_MISMATCH"
-                | "PROVIDER_MODEL_NOT_FOUND"
-                | "PROVIDER_MODEL_CONFLICT"
-                | "PROVIDER_MODEL_SOURCE_UNAVAILABLE"
-                | "PROVIDER_MODEL_UNAVAILABLE"
-                | "PROVIDER_NOT_FOUND"
-                | "WORKER_NOT_FOUND"
-                | "WORKER_MODEL_NOT_FOUND"
-                | "WORKER_MODEL_UNAVAILABLE"
-                | "TARGET_GROUP_CONFIG_CONFLICT"
-                | "THINKING_MAP_NOT_SUPPORTED",
-            ) => &[
-                "item_index",
-                "provider_id",
-                "worker_id",
-                "worker_engine_id",
-                "model_id",
-                "route_id",
-                "purpose",
-                "requested_purpose",
-                "action",
-            ],
-            Some("THINKING_CONTROL_UNREPRESENTABLE") => &[
-                "item_index",
-                "provider_id",
-                "model_id",
-                "level",
-                "levels",
-                "control",
-                "supported_controls",
-                "protocol",
-            ],
-            Some("custom_credential_rule_invalid") => &["field", "reason"],
-            Some("credential_rule_unknown" | "custom_credential_rule_not_found") => &["rule_id"],
-            Some("API_KEY_NAME_CONFLICT" | "PROJECT_NAME_CONFLICT") => &["name"],
-            Some("STEP_UP_REQUIRED" | "STEP_UP_DENIED") => &["operation_id", "approval_path"],
-            Some("PROJECT_NOT_FOUND" | "PROJECT_DEFAULT_PROTECTED_CONFLICT") => &["project_id"],
-            _ => &[],
-        };
-        if let Some(object) = params.as_mut().and_then(Value::as_object_mut) {
-            let mut safe = serde_json::Map::new();
-            for key in allowed {
-                let Some(value) = object.remove(*key) else {
-                    continue;
-                };
-                let valid = match *key {
-                    "current_online_worker"=>{
-                        if let Ok(worker)=serde_json::from_value::<stravia_admin::workers::OnlineWorkerRef>(value){safe.insert((*key).into(),serde_json::json!(worker));}
-                        continue;
-                    }
-                    "passed"|"gated"|"gated_token_configured"=>value.is_boolean(),
-                    "available_disk_bytes" | "item_index" | "min" | "max" | "max_online_workers" => value.is_u64(),
-                    "supported_controls" => value.as_array().is_some_and(|kinds| {
-                        matches!(kinds.as_slice(), [hidden] if hidden == "hidden")
-                            || matches!(kinds.as_slice(), [effort, hidden] if effort == "effort" && hidden == "hidden")
-                    }),
-                    "levels" => value
-                        .as_array()
-                        .is_some_and(|levels| levels.iter().all(Value::is_string)),
-                    _ => value.is_string(),
-                };
-                if valid {
-                    safe.insert((*key).into(), value);
-                }
-            }
-            if !safe.is_empty() {
-                fields.insert("params".into(), Value::Object(safe));
-            }
-        }
-        let blockers = fields
-            .remove("blockers")
-            .or_else(|| params.as_mut()?.as_object_mut()?.remove("blockers"));
-        if let Some(value) = blockers
-            && let Ok(items) = serde_json::from_value::<Vec<stravia_core::ResourceBlocker>>(value)
-        {
-            fields.insert("blockers".into(), serde_json::json!(items));
-        }
-    }
     parts.headers.remove(header::CONTENT_LENGTH);
     parts.headers.insert(
         header::CONTENT_TYPE,
@@ -499,6 +179,336 @@ pub(crate) async fn normalize_failure(request: Request, next: Next) -> Response 
     );
     Response::from_parts(parts, Json(envelope).into_response().into_body())
 }
+
+// 只有经过下方白名单处理的内置响应才能跳过读包。扩展和提取器不能声明此标记。
+#[derive(Clone)]
+enum Normalized {
+    Client(StatusCode),
+    Server(StatusCode, ServerFailure),
+}
+
+pub(crate) fn http_failure(status: StatusCode, message: &str) -> Response {
+    reject(status, &format!("HTTP_{}", status.as_u16()), message)
+}
+
+pub(crate) fn reject(status: StatusCode, code: &str, message: &str) -> Response {
+    reject_with(status, code, message, Value::Null)
+}
+
+pub(crate) fn reject_with(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    params: Value,
+) -> Response {
+    if status.is_server_error() {
+        return ServerFailure::new(code).response(status);
+    }
+    let mut envelope = ErrorEnvelope::new(code, message);
+    envelope.params = Some(params);
+    let mut response = (status, Json(sanitize(envelope))).into_response();
+    response.extensions_mut().insert(Normalized::Client(status));
+    response
+}
+
+/// 不携带诊断文本。操作目录决定是否只读，不能由处理器根据 HTTP 动词推断。
+#[derive(Clone, Default)]
+pub(crate) struct ServerFailure {
+    code: String,
+    source: Option<String>,
+    commit_state: Option<CommitState>,
+    retryable: Option<bool>,
+}
+
+impl ServerFailure {
+    pub(crate) fn new(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn upstream(source: &'static str, retryable: Option<bool>) -> Response {
+        Self {
+            source: Some(source.into()),
+            retryable,
+            commit_state: Some(CommitState::None),
+            ..Self::new("upstream_unavailable")
+        }
+        .response(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    pub(crate) fn with_state(mut self, state: CommitState) -> Self {
+        self.commit_state = Some(state);
+        self
+    }
+
+    pub(crate) fn response(self, status: StatusCode) -> Response {
+        // 未经过操作目录时采用写操作的保守语义。
+        let mut response = (status, Json(self.envelope(status, false))).into_response();
+        response
+            .extensions_mut()
+            .insert(Normalized::Server(status, self));
+        response
+    }
+
+    fn envelope(&self, status: StatusCode, read: bool) -> ErrorEnvelope {
+        use CommitState::{Committed, Partial};
+        let code = self.code.as_str();
+        let auth = status == StatusCode::SERVICE_UNAVAILABLE && code == "auth_unavailable";
+        let commit_state = if read || auth {
+            CommitState::None
+        } else {
+            self.commit_state.unwrap_or(CommitState::Unknown)
+        };
+        let (code, message) = match (status.as_u16(), code, commit_state) {
+            (502, "fingerprint_bank_refresh_failed", CommitState::None) => {
+                (code, "Fingerprint bank refresh failed.")
+            }
+            (503, "auth_unavailable", _) => (code, "Authentication service unavailable."),
+            (503, "upstream_unavailable", CommitState::None) => (
+                code,
+                match self.source.as_deref() {
+                    Some("web") => "Web service is unavailable.",
+                    Some("plugin") => "Plugin repository is unavailable.",
+                    Some("model") => "Model repository is unavailable.",
+                    _ => "Component release information is unavailable.",
+                },
+            ),
+            (503, "instance_clock_anomaly", _) if read => (code, "Check the system clock."),
+            (503, "instance_window_unavailable", _) if read => {
+                (code, "Instance request quota unavailable.")
+            }
+            (500, "stats_query_failed", _) if read => {
+                (code, "Usage statistics could not be loaded.")
+            }
+            (_, "PROJECT_COMMITTED", Committed) => (
+                code,
+                "Project change committed. Reload the project before making changes.",
+            ),
+            (_, "BATCH_BIND_REFRESH_FAILED", Committed) => (
+                code,
+                "Bindings saved, but route refresh failed. Reload before making changes.",
+            ),
+            (_, "PROVIDER_ALLOWANCE_REFRESH_FAILED", Committed) => (
+                code,
+                "Provider saved, but allowance refresh failed. Refresh before making changes.",
+            ),
+            (_, _, Committed) => (
+                "OPERATION_COMMITTED",
+                "Change committed. Refresh before making another change.",
+            ),
+            (_, "worker_delete_disconnect_failed", Partial) => (
+                code,
+                "Worker disconnected but cleanup failed. Refresh before continuing.",
+            ),
+            (_, "worker_delete_partial", Partial) => (
+                code,
+                "Worker disconnected, but deletion was not confirmed. Refresh before continuing.",
+            ),
+            (_, "observation_unavailable", _) if read => (code, "Observations are unavailable."),
+            (503, "custom_credential_rule_unavailable", _) => {
+                (code, "Custom credential rules are temporarily unavailable.")
+            }
+            (
+                _,
+                "credential_rules_unavailable"
+                | "credential_disabled_rules_unavailable"
+                | "credential_test_failed"
+                | "observation_unavailable",
+                _,
+            ) => (code, "Redaction service unavailable."),
+            (502, "CATALOG_SCOPE_REFRESH_FAILED", _) => {
+                (code, "Provider Catalog scope refresh failed.")
+            }
+            (502, "CATALOG_REFRESH_FAILED", _) => (code, "Provider Catalog refresh failed."),
+            (
+                _,
+                "PROVIDER_ALLOWANCE_REFRESH_FAILED"
+                | "PROVIDER_ALLOWANCE_LOAD_FAILED"
+                | "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED"
+                | "PROVIDER_ALLOWANCE_RESET_FAILED",
+                _,
+            ) => (code, "Provider allowance operation failed."),
+            (_, "STORAGE_ERROR", _) => (code, "Storage operation failed."),
+            (http, _, _) => NOTES_FAILURES
+                .iter()
+                .chain(GENERATION_FAILURES)
+                .chain(UNDERSTANDING_FAILURES)
+                .chain(PLATFORM_FAILURES)
+                .find(|&&(s, c, _)| s == http && c == code)
+                .map(|&(_, c, message)| (c, message))
+                .unwrap_or(("INTERNAL_ERROR", "The operation could not be completed.")),
+        };
+        ErrorEnvelope {
+            commit_state,
+            retryable: matches!(commit_state, CommitState::None) && self.retryable.unwrap_or(read),
+            ..ErrorEnvelope::new(code, message)
+        }
+    }
+}
+
+async fn legacy_failure(status: StatusCode, body: axum::body::Body, read: bool) -> ErrorEnvelope {
+    let mut payload = match to_bytes(body, 1024 * 1024).await {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        Err(error) => {
+            tracing::warn!(%error, "failed to read operation error");
+            Value::Null
+        }
+    };
+    if status.is_server_error() {
+        return ServerFailure {
+            code: payload["code"].as_str().unwrap_or_default().into(),
+            source: payload["source"].as_str().map(str::to_owned),
+            commit_state: serde_json::from_value(payload["commit_state"].clone()).ok(),
+            retryable: payload["retryable"].as_bool(),
+        }
+        .envelope(status, read);
+    }
+    let default_code = format!("HTTP_{}", status.as_u16());
+    let default_message = status.canonical_reason().unwrap_or("Request failed");
+    if payload.get("commit_state").is_some() || payload.get("retryable").is_some() {
+        return serde_json::from_value(payload)
+            .ok()
+            .filter(valid_error_envelope)
+            .map(sanitize)
+            .unwrap_or_else(|| ErrorEnvelope::new(default_code, default_message));
+    }
+    let error = &payload["error"];
+    let code = payload["code"]
+        .as_str()
+        .or_else(|| error["code"].as_str())
+        .unwrap_or(&default_code);
+    let message = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .unwrap_or(default_message);
+    let mut envelope = ErrorEnvelope::new(code, message);
+    envelope.params = payload.get_mut("params").map(Value::take);
+    sanitize(envelope)
+}
+
+fn sanitize(mut envelope: ErrorEnvelope) -> ErrorEnvelope {
+    let mut params = envelope.params.take();
+    let allowed: &[&str] = match envelope.code.as_str() {
+        "CATALOG_CHANNEL_NOT_FOUND" | "CATALOG_FINGERPRINT_STALE" => &["provider_id", "channel_id"],
+        "CATALOG_PROVIDER_NOT_FOUND" => &["provider_id"],
+        "CATALOG_MODEL_NOT_FOUND" => &["model_id"],
+        "license_acceptance_required" => &[
+            "model_source_key",
+            "license_id",
+            "license_class",
+            "license_url",
+            "gated",
+            "gated_token_configured",
+        ],
+        "component_preflight_failed" => &["passed", "available_disk_bytes"],
+        "worker_quota_exceeded" => &["max_online_workers", "current_online_worker"],
+        "PROVIDER_NAME_CONFLICT" => &["name"],
+        "BATCH_BIND_INVALID_SIZE" => &["min", "max"],
+
+        "ROUTE_BIND_FAILED"
+        | "ROUTE_PURPOSE_UNCONFIGURED"
+        | "ROUTE_PURPOSE_UNREGISTERED"
+        | "ROUTE_PURPOSE_MISMATCH"
+        | "ROUTE_NOT_FOUND"
+        | "ROUTE_SPACE_MISMATCH"
+        | "PROVIDER_MODEL_NOT_FOUND"
+        | "PROVIDER_MODEL_CONFLICT"
+        | "PROVIDER_MODEL_SOURCE_UNAVAILABLE"
+        | "PROVIDER_MODEL_UNAVAILABLE"
+        | "PROVIDER_NOT_FOUND"
+        | "WORKER_NOT_FOUND"
+        | "WORKER_MODEL_NOT_FOUND"
+        | "WORKER_MODEL_UNAVAILABLE"
+        | "TARGET_GROUP_CONFIG_CONFLICT"
+        | "THINKING_MAP_NOT_SUPPORTED" => &[
+            "item_index",
+            "provider_id",
+            "worker_id",
+            "worker_engine_id",
+            "model_id",
+            "route_id",
+            "purpose",
+            "requested_purpose",
+            "action",
+        ],
+        "THINKING_CONTROL_UNREPRESENTABLE" => &[
+            "item_index",
+            "provider_id",
+            "model_id",
+            "level",
+            "levels",
+            "control",
+            "supported_controls",
+            "protocol",
+        ],
+        "custom_credential_rule_invalid" => &["field", "reason"],
+        "credential_rule_unknown" | "custom_credential_rule_not_found" => &["rule_id"],
+        "API_KEY_NAME_CONFLICT" | "PROJECT_NAME_CONFLICT" => &["name"],
+        "STEP_UP_REQUIRED" | "STEP_UP_DENIED" => &["operation_id", "approval_path"],
+        "PROJECT_NOT_FOUND" | "PROJECT_DEFAULT_PROTECTED_CONFLICT" => &["project_id"],
+        _ => &[],
+    };
+    if let Some(object) = params.as_mut().and_then(Value::as_object_mut) {
+        let mut safe = serde_json::Map::new();
+        for key in allowed {
+            let Some(value) = object.remove(*key) else {
+                continue;
+            };
+            let valid = match *key {
+                "current_online_worker" => {
+                    if let Ok(worker) =
+                        serde_json::from_value::<stravia_admin::workers::OnlineWorkerRef>(value)
+                    {
+                        safe.insert((*key).into(), serde_json::json!(worker));
+                    }
+                    continue;
+                }
+                "passed" | "gated" | "gated_token_configured" => value.is_boolean(),
+                "available_disk_bytes" | "item_index" | "min" | "max" | "max_online_workers" => {
+                    value.is_u64()
+                }
+                "supported_controls" => {
+                    value
+                        .as_array()
+                        .is_some_and(|kinds| match kinds.as_slice() {
+                            [hidden] => hidden == "hidden",
+                            [effort, hidden] => effort == "effort" && hidden == "hidden",
+                            _ => false,
+                        })
+                }
+                "levels" => value
+                    .as_array()
+                    .is_some_and(|levels| levels.iter().all(Value::is_string)),
+                _ => value.is_string(),
+            };
+            if valid {
+                safe.insert((*key).into(), value);
+            }
+        }
+        if !safe.is_empty() {
+            envelope.params = Some(Value::Object(safe));
+        }
+    }
+    let blockers = envelope
+        .blockers
+        .take()
+        .map(Value::Array)
+        .or_else(|| params.as_mut()?.as_object_mut()?.remove("blockers"));
+    if let Some(value) = blockers
+        && let Ok(items) = serde_json::from_value::<Vec<stravia_core::ResourceBlocker>>(value)
+    {
+        envelope.blockers = Some(
+            items
+                .into_iter()
+                .map(|item| serde_json::json!(item))
+                .collect(),
+        );
+    }
+    envelope
+}
+
 #[derive(Clone, Default)]
 pub struct OperationRegistry {
     router: OpenApiRouter<Gateway>,
@@ -1122,6 +1132,51 @@ pub fn documents(extra: Option<OperationRegistry>) -> Result<[(&'static str, Ope
 mod tests {
     use super::*;
     use utoipa::openapi::schema::{Object, Type};
+
+    #[tokio::test]
+    async fn typed_failures_apply_the_same_public_policy_as_raw_responses() -> Result<()> {
+        use axum::{body::Body, http::Request, middleware, routing::get};
+        use tower::ServiceExt;
+        let app = Router::new()
+            .route(
+                "/invalid",
+                get(|| async {
+                    reject_with(
+                        StatusCode::CONFLICT,
+                        "PROJECT_NAME_CONFLICT",
+                        "duplicate",
+                        serde_json::json!({"name":"project", "diagnostic":"private"}),
+                    )
+                }),
+            )
+            .route(
+                "/unavailable",
+                get(|| async {
+                    ServerFailure::new("stats_query_failed")
+                        .response(StatusCode::INTERNAL_SERVER_ERROR)
+                }),
+            )
+            .layer(middleware::from_fn(normalize_failure));
+        for (path, status, code, retryable) in [
+            ("/invalid", 409, "PROJECT_NAME_CONFLICT", false),
+            ("/unavailable", 500, "stats_query_failed", true),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status().as_u16(), status);
+            let envelope: ErrorEnvelope =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            assert_eq!(envelope.code, code);
+            assert_eq!(envelope.retryable, retryable);
+            assert!(matches!(envelope.commit_state, CommitState::None));
+            if status == 409 {
+                assert_eq!(envelope.params, Some(serde_json::json!({"name":"project"})));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn diagnostic_error_codes_do_not_cross_domains() -> Result<()> {

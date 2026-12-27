@@ -78,7 +78,10 @@ async fn issue_prompt(
         .issue_connect_prompt(request.project_id, request.key_id, request.input)
         .await
     {
-        Ok(url) => Json(serde_json::json!({"data": {"url": url}})).into_response(),
+        Ok(url) => Json(MediaData {
+            data: ClientLink { url },
+        })
+        .into_response(),
         Err(error) => (
             if error.code == "options_unavailable" {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -201,7 +204,7 @@ async fn preview_connect_client_handler(
     {
         Ok(plan) => (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "data": plan })),
+            Json(MediaData { data: plan }),
         )
             .into_response(),
         Err(error) => (

@@ -253,7 +253,11 @@ impl RouteModule<'_> {
             .routes()
             .get(&route_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound.plain(format!("Route not found: {route_id}")),
+                )
+            })?;
         self.refresh_route_target_projections(std::slice::from_mut(&mut route))
             .await?;
         Ok(route)
@@ -282,7 +286,11 @@ impl RouteModule<'_> {
             .routes()
             .get(&route_id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Route not found: {route_id}"))?;
+            .ok_or_else(|| {
+                anyhow::Error::new(
+                    crate::AdminErrorKind::NotFound.plain(format!("Route not found: {route_id}")),
+                )
+            })?;
         let credential_invalid = self
             .gw
             .storage
@@ -514,13 +522,14 @@ impl RouteModule<'_> {
     }
 
     pub(super) async fn save_record(&self, record: PutRoute) -> anyhow::Result<RouteConfig> {
+        let id = record.model_id.clone();
         let route = self
             .gw
             .storage
             .routes()
             .put(record)
             .await
-            .map_err(route_space_error)?;
+            .map_err(|error| route_write_error(error, &id))?;
         self.after_write().await?;
         self.get(&route.model_id).await.context(OperationCommitted)
     }

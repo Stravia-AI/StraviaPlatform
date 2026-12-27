@@ -91,9 +91,12 @@ fn model_err(error: anyhow::Error) -> Response {
     if let Some(conflict) = error.downcast_ref::<stravia_core::ResourceInUseError>() {
         let mut blockers = serde_json::json!(conflict.blockers);
         scrub_model(&mut blockers);
-        return (StatusCode::CONFLICT, Json(serde_json::json!({
-            "code": conflict.code(), "error": "Worker model is in use.", "params": {"blockers": blockers}
-        }))).into_response();
+        return crate::operations::reject_with(
+            StatusCode::CONFLICT,
+            conflict.code(),
+            "Worker model is in use.",
+            serde_json::json!({"blockers":blockers}),
+        );
     }
     let Some(cause) = error.downcast_ref::<WorkerAdminError>() else {
         // 包括 RPC 超时与断连：不能推断节点尚未执行写入。
@@ -101,35 +104,24 @@ fn model_err(error: anyhow::Error) -> Response {
     };
     let status = match cause {
         WorkerAdminError::UpstreamUnavailable { .. } => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "code":"upstream_unavailable", "commit_state":"none", "source":"model"
-                })),
-            )
-                .into_response();
+            return crate::operations::ServerFailure::upstream("model", None);
         }
         WorkerAdminError::PreconditionRequired { code, params, .. } => {
             let mut params = params.clone();
             scrub_model(&mut params);
-            return (
+            return crate::operations::reject_with(
                 StatusCode::PRECONDITION_FAILED,
-                Json(serde_json::json!({
-                    "code":code, "error":"Model license acceptance required.", "params":params
-                })),
-            )
-                .into_response();
+                code,
+                "Model license acceptance required.",
+                params,
+            );
         }
         WorkerAdminError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         WorkerAdminError::NotFound { .. } => StatusCode::NOT_FOUND,
         WorkerAdminError::Conflict { .. } => StatusCode::CONFLICT,
         _ => return worker_err(error),
     };
-    (
-        status,
-        Json(serde_json::json!({"code":cause.code(),"error":"Worker model operation rejected."})),
-    )
-        .into_response()
+    crate::operations::reject(status, cause.code(), "Worker model operation rejected.")
 }
 
 // ── Read-Only Model Inventory ──

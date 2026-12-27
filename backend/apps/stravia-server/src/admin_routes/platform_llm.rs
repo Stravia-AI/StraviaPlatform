@@ -40,14 +40,15 @@ async fn update_platform_llm_config(
     State(gw): State<Gateway>,
     Json(input): Json<TaskModelUpdate>,
 ) -> impl IntoResponse {
-    match stravia_core::platform_llm::config::compare_and_save(
-        &gw,
-        UpdatePlatformLlmConfig {
-            route_id: input.route_id,
-        },
-        input.revision,
-    )
-    .await
+    match gw
+        .admin()
+        .compare_platform_llm(
+            UpdatePlatformLlmConfig {
+                route_id: input.route_id,
+            },
+            input.revision,
+        )
+        .await
     {
         Ok(value) => media_response(value),
         Err(error) => platform_llm_error(error),
@@ -108,9 +109,5 @@ fn platform_llm_error(error: PlatformLlmError) -> axum::response::Response {
         "platform_llm_execution_failed" => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (
-        status,
-        Json(serde_json::json!({ "code": error.code, "error": "Platform model request failed." })),
-    )
-        .into_response()
+    crate::operations::reject(status, error.code, "Platform model request failed.")
 }

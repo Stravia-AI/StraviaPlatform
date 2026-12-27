@@ -446,7 +446,7 @@ pub(super) async fn delete_project_handler(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match gw.admin().delete_project(&id).await {
-        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(()) => Json(ProjectDeleted { ok: true }).into_response(),
         Err(e) => err(e),
     }
 }
@@ -652,7 +652,7 @@ pub(super) async fn delete_project_custom_credential_rule_handler(
         .delete_project_credential_custom_rule(&id, &rule_id)
         .await
     {
-        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(Ok(())) => Json(ProjectDeleted { ok: true }).into_response(),
         Ok(Err(error)) => credential_protection::custom_rule_error(error),
         Err(e) => err(e),
     }

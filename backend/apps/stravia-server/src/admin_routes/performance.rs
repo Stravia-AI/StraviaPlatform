@@ -165,7 +165,7 @@ async fn timeline(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> 
 #[utoipa::path(get,path="/performance/export",operation_id="performance_export",
     extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
     tag="performance",
-responses((status=200,description="export",body=inline(schema::DiagnosticArchive),content_type="application/zip"),(status="default",description="Request failed",body=ErrorEnvelope)))]
+responses((status=200,description="export",body=inline(super::BinaryBody),content_type="application/zip"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn export(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let archive = tokio::task::spawn_blocking(move || gateway.admin().performance_archive()).await;
     let response = match archive {

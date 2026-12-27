@@ -85,10 +85,6 @@ fn enabled() -> bool {
     true
 }
 #[derive(ToSchema)]
-pub(super) struct RedactionMatches {
-    matches: Vec<CredentialMatch>,
-}
-#[derive(ToSchema)]
 pub(super) struct CredentialRuleCatalog {
     rules: Vec<CredentialRule>,
     prefilter: String,

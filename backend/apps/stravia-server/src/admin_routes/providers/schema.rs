@@ -66,30 +66,6 @@ pub struct ProviderPatch {
 
 #[derive(Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CopyInput {
-    #[schema(format = "uuid")]
-    request_id: String,
-    copy_targets: bool,
-    session_id: Option<String>,
-    input: NewProvider,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OAuthProviderPatch {
-    session_id: String,
-    input: ProviderPatch,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NewOAuthProvider {
-    session_id: String,
-    input: NewProvider,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct PreviewInput {
     vendor_id: String,
     channel: String,
@@ -115,41 +91,6 @@ pub struct CheckInput {
 pub enum CallbackMode {
     Auto,
     Manual,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SessionInput {
-    vendor_id: String,
-    channel: String,
-    provider_id: Option<String>,
-    protocol: Option<String>,
-    base_url: String,
-    #[schema(nullable = false)]
-    options: Option<BTreeMap<String, Value>>,
-    #[schema(nullable = false)]
-    credentials: Option<BTreeMap<String, Value>>,
-    #[schema(nullable = false)]
-    proxy_mode: Option<String>,
-    callback_mode: CallbackMode,
-    locale: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RefreshInput {
-    vendor_id: String,
-    channel: String,
-    provider_id: Option<String>,
-    protocol: Option<String>,
-    base_url: String,
-    #[schema(nullable = false)]
-    options: Option<BTreeMap<String, Value>>,
-    #[schema(nullable = false)]
-    credentials: Option<BTreeMap<String, Value>>,
-    #[schema(nullable = false)]
-    proxy_mode: Option<String>,
-    refresh_token: String,
 }
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]
