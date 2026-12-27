@@ -18,6 +18,21 @@ class WaitForCiTests(unittest.TestCase):
         self.assertEqual(decision, "success")
         self.assertEqual(run["id"], "2501")
 
+    def test_workflow_path_fallback_for_numeric_ids_only(self) -> None:
+        for workflow_id, path, expected in (
+            (42, ".github/workflows/ci.yml", "success"),
+            ("42", ".github/workflows/release.yml", "missing"),
+            (42, None, "missing"),
+            ("ci.yml", ".github/workflows/release.yml", "success"),
+            ("release.yml", ".github/workflows/ci.yml", "missing"),
+        ):
+            with self.subTest(workflow_id=workflow_id, path=path):
+                run = {"id": 1, "workflow_id": workflow_id, "head_sha": "abc123", "status": "success"}
+                if path:
+                    run["path"] = path
+                decision, _ = wait_for_ci.evaluate_ci_runs([run], commit_sha="abc123", workflow_file="ci.yml")
+                self.assertEqual(decision, expected)
+
     def test_ignores_other_workflows_and_commits(self) -> None:
         runs = [
             {"id": 10, "workflow_id": "release.yml", "commit_sha": "abc123", "status": "running"},

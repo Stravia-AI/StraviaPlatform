@@ -30,12 +30,14 @@ DEFAULT_TIMEOUT_SECONDS = 180
 DEFAULT_API_KEY_ENV = "RELEASE_NOTES_API_KEY"
 DEFAULT_CONTEXT_MAX_BYTES = 60_000
 
+# Keep prerelease identifiers in sync with generate_updater_manifest.SEMVER.
 SEMVER_RE = re.compile(
     r"^v?"
     r"(?P<major>0|[1-9][0-9]*)\."
     r"(?P<minor>0|[1-9][0-9]*)\."
     r"(?P<patch>0|[1-9][0-9]*)"
-    r"(?:-(?P<pre>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    r"(?:-(?P<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$"
 )
 
 VERSION_BUMP_SUBJECT_RE = re.compile(

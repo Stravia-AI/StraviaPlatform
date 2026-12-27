@@ -127,6 +127,16 @@ describe('Vite development proxy', () => {
     }
   })
 
+  test.each(['0', '65536', '1.5', 'abc'])('rejects invalid STRAVIA_PORT %s at config load', (port) => {
+    process.env.STRAVIA_PORT = port
+    if (typeof config !== 'function') {
+      throw new Error('expected a mode-aware Vite config')
+    }
+    expect(() => config({ command: 'serve', mode: 'development' })).toThrow(
+      'STRAVIA_PORT must be an integer between 1 and 65535',
+    )
+  })
+
   test('keeps concurrent development frontends on separate reachable ports', async () => {
     if (typeof config !== 'function') {
       throw new Error('expected a mode-aware Vite config')

@@ -199,6 +199,31 @@ class ChooseReusableRunTests(unittest.TestCase):
         assert choice is not None
         self.assertEqual(choice["id"], 2568)
 
+    def test_workflow_path_fallback_for_numeric_ids_only(self) -> None:
+        for workflow_id, path, matches in (
+            (42, ".github/workflows/ci.yml", True),
+            ("42", ".github/workflows/release.yml", False),
+            (42, None, False),
+            ("ci.yml", ".github/workflows/release.yml", True),
+            ("release.yml", ".github/workflows/ci.yml", False),
+        ):
+            with self.subTest(workflow_id=workflow_id, path=path):
+                run = github_run(1001)
+                run["workflow_id"] = workflow_id
+                if path:
+                    run["path"] = path
+                else:
+                    del run["path"]
+                choice = reuse_ci.choose_reusable_run(
+                    [run],
+                    repository="Stravia-AI/StraviaPlatform",
+                    commit_sha=self.SHA,
+                    workflow_file="ci.yml",
+                    current_branch="main",
+                    current_run_id=1002,
+                )
+                self.assertEqual(choice is not None, matches)
+
     def test_github_actions_schema_supported(self) -> None:
         runs = [
             github_run(1002, branch="main", status="in_progress", conclusion=None),
