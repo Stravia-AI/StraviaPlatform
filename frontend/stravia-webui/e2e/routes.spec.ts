@@ -1470,32 +1470,7 @@ test('Model Route curl always includes the selected API Key', async ({ page }) =
   await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled()
 })
 
-test('Model Route editor omits API Key and payload toggles', async ({ page }) => {
-  await page.setViewportSize({ width: 1089, height: 612 })
-  const model = {
-    id: 'model-gpt',
-    model_id: 'gpt-5.4',
-    display_name: 'Team GPT',
-    balance: 'priority',
-    purpose: 'inference',
-    web_search_bound: false,
-    target_provider: 'provider',
-    target_model: 'gpt-5.4',
-    is_enabled: true,
-    created_at: '2026-08-17T00:00:00Z',
-    targets: [
-      {
-        id: 'target-gpt',
-        model_id: 'model-gpt',
-        provider_id: 'provider',
-        model: 'gpt-5.4',
-        route_purposes: ['inference'],
-        weight: 100,
-        priority: 1,
-        created_at: '2026-08-17T00:00:00Z',
-      },
-    ],
-  }
+async function mockEditorProvider(page: Page) {
   await page.route('**/api/v1/providers', async (route) => {
     await route.fulfill({
       json: {
@@ -1523,6 +1498,35 @@ test('Model Route editor omits API Key and payload toggles', async ({ page }) =>
       },
     })
   })
+}
+
+test('Model Route editor omits API Key and payload toggles', async ({ page }) => {
+  await page.setViewportSize({ width: 1089, height: 612 })
+  const model = {
+    id: 'model-gpt',
+    model_id: 'gpt-5.4',
+    display_name: 'Team GPT',
+    balance: 'priority',
+    purpose: 'inference',
+    web_search_bound: false,
+    target_provider: 'provider',
+    target_model: 'gpt-5.4',
+    is_enabled: true,
+    created_at: '2026-08-17T00:00:00Z',
+    targets: [
+      {
+        id: 'target-gpt',
+        model_id: 'model-gpt',
+        provider_id: 'provider',
+        model: 'gpt-5.4',
+        route_purposes: ['inference'],
+        weight: 100,
+        priority: 1,
+        created_at: '2026-08-17T00:00:00Z',
+      },
+    ],
+  }
+  await mockEditorProvider(page)
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({ json: { data: routePage([model]) } })
   })
@@ -1693,33 +1697,7 @@ test('Model Route editor derives thinking levels and identifies blocking destina
       },
     ],
   }
-  await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({
-      json: {
-        data: routePage([
-          {
-            id: 'provider',
-            name: 'Provider',
-            vendor: 'openai-compatible',
-            channel: 'default',
-            protocol: 'openai-compatible',
-            base_url: 'https://provider.example/v1',
-            use_proxy: false,
-            is_enabled: true,
-            model_inventory: {
-              total: 3,
-              available: 3,
-              route_purposes: ['inference'],
-              in_progress: false,
-              last_check: null,
-            },
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ]),
-      },
-    })
-  })
+  await mockEditorProvider(page)
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({ json: { data: routePage([model]) } })
   })
@@ -2280,33 +2258,7 @@ test('Destination status reflects runtime state without overwriting the editor d
   let statusMode: 'cooling' | 'available' | 'error' | 'paused' | 'invalid' = 'cooling'
   let writes = 0
 
-  await page.route('**/api/v1/providers', async (route) => {
-    await route.fulfill({
-      json: {
-        data: routePage([
-          {
-            id: 'provider',
-            name: 'Provider',
-            vendor: 'openai-compatible',
-            channel: 'default',
-            protocol: 'openai-compatible',
-            base_url: 'https://provider.example/v1',
-            use_proxy: false,
-            is_enabled: true,
-            model_inventory: {
-              total: 3,
-              available: 3,
-              route_purposes: ['inference'],
-              in_progress: false,
-              last_check: null,
-            },
-            created_at: '2026-08-17T00:00:00Z',
-            updated_at: '2026-08-17T00:00:00Z',
-          },
-        ]),
-      },
-    })
-  })
+  await mockEditorProvider(page)
   await page.route('**/api/v1/models/status-route', async (route) => {
     if (route.request().method() !== 'GET') writes++
     await route.fulfill({ json: { data: model } })

@@ -21,30 +21,21 @@ describe('route billing form', () => {
     const unitModes = ['per_image', 'per_million_characters', 'per_audio_minute'] as const
     for (const mode of unitModes) {
       expect(supportsUnitPeakPricing(mode)).toBe(true)
-      const draft = routeBillingDraftFromModel({
+      const expected = {
         mode,
         amount: '15.50',
-        currency: 'usd',
+        currency: 'usd' as const,
         peak: {
           timezone: 'Asia/Shanghai',
           multiplier: '1.5',
           weekdays: [1, 2, 3, 4, 5],
           ranges: [{ start: '09:00', end: '18:00' }],
         },
-      })
+      }
+      const draft = routeBillingDraftFromModel(structuredClone(expected))
       const built = buildRouteBilling(draft)
       expect(built.errors).toEqual([])
-      expect(built.billing).toEqual({
-        mode,
-        amount: '15.50',
-        currency: 'usd',
-        peak: {
-          timezone: 'Asia/Shanghai',
-          multiplier: '1.5',
-          weekdays: [1, 2, 3, 4, 5],
-          ranges: [{ start: '09:00', end: '18:00' }],
-        },
-      })
+      expect(built.billing).toEqual(expected)
     }
   })
 

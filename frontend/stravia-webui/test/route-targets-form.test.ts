@@ -330,32 +330,21 @@ describe('route targets form', () => {
       }))
 
     const targets: RouteTargetForm[] = []
-    targets.push(
-      createRouteTarget(targets, {
-        providerId: 'p1',
-        model: 'gemini-4-neon',
-        enabled: true,
-        priority: 10,
-        firstTokenTimeoutSeconds: 300,
-        targetRetryBudget: 5,
-        targetCooldownSeconds: 120,
-        configMode: 'shared',
-        thinkingLevelMap: map('medium'),
-      }),
-    )
-    targets.push(
-      createRouteTarget(targets, {
-        providerId: 'p2',
-        model: 'gemini-4-neon',
-        enabled: true,
-        priority: 10,
-        firstTokenTimeoutSeconds: 300,
-        targetRetryBudget: 5,
-        targetCooldownSeconds: 120,
-        configMode: 'shared',
-        thinkingLevelMap: map('medium'),
-      }),
-    )
+    for (const providerId of ['p1', 'p2']) {
+      targets.push(
+        createRouteTarget(targets, {
+          providerId,
+          model: 'gemini-4-neon',
+          enabled: true,
+          priority: 10,
+          firstTokenTimeoutSeconds: 300,
+          targetRetryBudget: 5,
+          targetCooldownSeconds: 120,
+          configMode: 'shared',
+          thinkingLevelMap: map('medium'),
+        }),
+      )
+    }
     targets.push(
       createRouteTarget(targets, {
         providerId: 'p3',

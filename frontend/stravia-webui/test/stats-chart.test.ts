@@ -115,6 +115,18 @@ describe('availability chart', () => {
       2_700_000,
     )
 
+    const emptyBucket = {
+      terminalRequests: 0,
+      failedRequests: 0,
+      recoveredRequests: 0,
+      recoveryKnownRequests: 0,
+      upstreamRequests: 0,
+      upstreamErrors: 0,
+      final: null,
+      firstPass: null,
+      recoveryGainPoints: null,
+      upstreamAttemptSuccess: null,
+    }
     expect(points).toEqual([
       {
         bucket: new Date(start),
@@ -129,32 +141,8 @@ describe('availability chart', () => {
         recoveryGainPoints: 25,
         upstreamAttemptSuccess: 0.75,
       },
-      {
-        bucket: new Date(start + 2_700_000),
-        terminalRequests: 0,
-        failedRequests: 0,
-        recoveredRequests: 0,
-        recoveryKnownRequests: 0,
-        upstreamRequests: 0,
-        upstreamErrors: 0,
-        final: null,
-        firstPass: null,
-        recoveryGainPoints: null,
-        upstreamAttemptSuccess: null,
-      },
-      {
-        bucket: new Date(start + 5_400_000),
-        terminalRequests: 0,
-        failedRequests: 0,
-        recoveredRequests: 0,
-        recoveryKnownRequests: 0,
-        upstreamRequests: 0,
-        upstreamErrors: 0,
-        final: null,
-        firstPass: null,
-        recoveryGainPoints: null,
-        upstreamAttemptSuccess: null,
-      },
+      { ...emptyBucket, bucket: new Date(start + 2_700_000) },
+      { ...emptyBucket, bucket: new Date(start + 5_400_000) },
       {
         bucket: new Date(start + 8_100_000),
         terminalRequests: 4,

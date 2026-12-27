@@ -214,6 +214,7 @@ test.describe('multi-tab state persistence', () => {
       route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' }),
     )
 
+    await page.clock.install()
     await page.goto('/logs')
     await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toBeVisible()
 
@@ -224,12 +225,13 @@ test.describe('multi-tab state persistence', () => {
       const tab = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]')).find(
         (el) => el.textContent?.trim() === 'Client Errors',
       )
-      link?.click()
-      tab?.click()
+      if (!link || !tab) throw new Error('Expected both the Logs sidebar link and the Client Errors tab')
+      link.click()
+      tab.click()
     })
 
-    // 等过 SvelteKit 100ms fallback，确保延迟 link 导航不会把页签拉回 interactions。
-    await page.waitForTimeout(200)
+    // 推进到 SvelteKit 100ms fallback 之后，确保延迟 link 导航不会把页签拉回 interactions。
+    await page.clock.runFor(200)
     await expect(page).toHaveURL(/\/logs\?tab=client-errors$/)
     await expect(page.getByRole('tab', { name: 'Client Errors', exact: true })).toHaveAttribute('aria-selected', 'true')
     await expect(page.locator('table[aria-label="Client Errors"]')).toContainText('race-rejected-model')

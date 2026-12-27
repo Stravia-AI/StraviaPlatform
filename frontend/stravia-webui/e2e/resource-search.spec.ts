@@ -708,9 +708,15 @@ test('async model request stats sort descending first with missing last and rest
   await page.goto('/admin/models')
 
   const table = page.getByRole('table')
-  for (const heading of ['模型', '目标可用性', '用途 / 输入', '24h 请求', '上下文']) {
-    await expect(table.getByRole('columnheader', { name: new RegExp(heading) })).toHaveText(heading)
+  async function columnIndex(heading: string) {
+    const header = table.getByRole('columnheader', { name: new RegExp(heading) })
+    await expect(header).toHaveText(heading)
+    return header.evaluate((cell: HTMLTableCellElement) => cell.cellIndex)
   }
+  for (const heading of ['模型', '目标可用性', '用途 / 输入', '上下文']) {
+    await columnIndex(heading)
+  }
+  const requests = await columnIndex('24h 请求')
   await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /^目标不可用/ })).toHaveCount(0)
   await expect(page.getByRole('button', { name: '部分可用 1' })).toBeVisible()
@@ -720,16 +726,16 @@ test('async model request stats sort descending first with missing last and rest
   const deepseek = table.getByRole('row', { name: /DeepSeek/ })
   const gpt = table.getByRole('row', { name: /GPT-5\.4/ })
   for (const row of [opus, sonnet, deepseek, gpt]) {
-    await expect(row.getByRole('cell').nth(3)).toHaveText('—')
+    await expect(row.getByRole('cell').nth(requests)).toHaveText('—')
   }
   await expect(sonnet.getByRole('cell').nth(0)).toContainText('已禁用')
   await expect(opus).not.toContainText(/已启用|已禁用/)
 
   statsGate.resolve()
-  await expect(sonnet.getByRole('cell').nth(3)).toHaveText('1.25K')
-  await expect(opus.getByRole('cell').nth(3)).toHaveText('423')
-  await expect(deepseek.getByRole('cell').nth(3)).toHaveText('0')
-  await expect(gpt.getByRole('cell').nth(3)).toHaveText('—')
+  await expect(sonnet.getByRole('cell').nth(requests)).toHaveText('1.25K')
+  await expect(opus.getByRole('cell').nth(requests)).toHaveText('423')
+  await expect(deepseek.getByRole('cell').nth(requests)).toHaveText('0')
+  await expect(gpt.getByRole('cell').nth(requests)).toHaveText('—')
 
   await table.getByRole('button', { name: '按24h 请求降序排列' }).click()
   const rows = table.getByRole('row')
@@ -748,19 +754,14 @@ test('async model request stats sort descending first with missing last and rest
   const statusCheckbox = page.getByRole('menuitemcheckbox', { name: '状态' })
   await expect(statusCheckbox).toHaveAttribute('aria-checked', 'false')
   await statusCheckbox.click()
-  await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveText('状态')
-  await expect(opus.getByRole('cell').nth(5)).toContainText('已启用')
+  const status = await columnIndex('状态')
+  await expect(opus.getByRole('cell').nth(status)).toContainText('已启用')
   await expect(sonnet.getByRole('cell').nth(0)).not.toContainText('已禁用')
-  await expect(sonnet.getByRole('cell').nth(5)).toContainText('已禁用')
+  await expect(sonnet.getByRole('cell').nth(status)).toContainText('已禁用')
 
   await page.reload()
-  await expect(table.getByRole('columnheader', { name: /状态/ })).toHaveText('状态')
-  await expect(
-    table
-      .getByRole('row', { name: /Claude Sonnet/ })
-      .getByRole('cell')
-      .nth(5),
-  ).toContainText('已禁用')
+  const restoredStatus = await columnIndex('状态')
+  await expect(sonnet.getByRole('cell').nth(restoredStatus)).toContainText('已禁用')
 
   await page.setViewportSize({ width: 390, height: 844 })
   const sonnetMobile = page.locator('.model-list .route-mobile-row', { hasText: 'Claude Sonnet 4.5' })
