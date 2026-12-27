@@ -21,6 +21,7 @@ use stravia_vendor_sdk::{
 };
 
 use crate::metadata::ACCOUNT_DISCOVERY_PROVIDER_IDS;
+use crate::official_origin::GOOGLE;
 
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
 const OPENAI_CHAT_PROTOCOL: &str = "openai-compatible/chat-completions/v1";
@@ -304,11 +305,7 @@ fn prepare_gemini_imported_tool_history(protocol: &str, model: &str, url: &str, 
     let Ok(endpoint) = url::Url::parse(url) else {
         return;
     };
-    if endpoint.scheme() != "https"
-        || endpoint.host_str() != Some("generativelanguage.googleapis.com")
-        || endpoint.port_or_known_default() != Some(443)
-        || !endpoint.username().is_empty()
-        || endpoint.password().is_some()
+    if !GOOGLE.matches_https(&endpoint)
         || !endpoint
             .path()
             .strip_prefix("/v1beta/models/")
@@ -783,9 +780,7 @@ fn model_discovery_request(
             common::plugin_error(ErrorKind::Invalid, "model discovery URL is invalid")
         })?;
         let official_google_native = (google || vendor_id == "google")
-            && url.scheme() == "https"
-            && url.host_str() == Some("generativelanguage.googleapis.com")
-            && url.port_or_known_default() == Some(443)
+            && GOOGLE.matches_https(&url)
             && url.path() == "/v1beta/models";
         if official_google_native {
             native_google_models = true;
@@ -1269,6 +1264,13 @@ mod tests {
                 .iter()
                 .any(|field| field.name == "authorization")
         );
+
+        snapshot.operation_metadata.insert(
+            "models_source".into(),
+            json!("https://user@generativelanguage.googleapis.com/v1beta/models"),
+        );
+        let request = model_discovery_request("google", &snapshot, &cursor).unwrap();
+        assert!(!request.url.contains("key="));
 
         snapshot.operation_metadata.insert(
             "models_source".into(),

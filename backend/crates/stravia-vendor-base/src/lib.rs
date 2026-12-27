@@ -10,6 +10,7 @@ mod generic;
 mod image_models;
 mod metadata;
 mod minimax;
+mod official_origin;
 mod parameters;
 mod volcengine;
 mod messages {

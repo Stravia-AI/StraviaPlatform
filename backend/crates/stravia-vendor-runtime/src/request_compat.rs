@@ -317,7 +317,7 @@ impl Serialize for RequestView<'_> {
             map.serialize_entry("response_format", format)?;
         }
         if let Some(choice) = &r.tool_choice {
-            map.serialize_entry("tool_choice", &ToolChoiceView(choice))?;
+            map.serialize_entry("tool_choice", &ToolChoiceView(choice, &native_tools))?;
         }
         if let Some(parallel) = r.parallel_tool_calls {
             map.serialize_entry("parallel_tool_calls", &parallel)?;
@@ -343,20 +343,34 @@ impl Serialize for RequestView<'_> {
         map.end()
     }
 }
-struct ToolChoiceView<'a>(&'a ToolChoice);
+fn is_custom_tool_name(tools: &[NativeTool], name: &str) -> bool {
+    tools.iter().any(|tool| match tool {
+        NativeTool::Custom(custom) => custom.name == name,
+        NativeTool::Namespace(namespace) => namespace.tools.iter().any(
+            |member| matches!(member, ir::NamespaceMember::Custom(custom) if custom.name == name),
+        ),
+        _ => false,
+    })
+}
+
+struct ToolChoiceView<'a>(&'a ToolChoice, &'a [NativeTool]);
 #[derive(Serialize)]
 struct AllowedFunction<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     name: &'a str,
 }
-struct AllowedFunctions<'a>(&'a [String]);
+struct AllowedFunctions<'a>(&'a [String], &'a [NativeTool]);
 impl Serialize for AllowedFunctions<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for name in self.0 {
             seq.serialize_element(&AllowedFunction {
-                kind: "function",
+                kind: if is_custom_tool_name(self.1, name) {
+                    "custom"
+                } else {
+                    "function"
+                },
                 name,
             })?;
         }
@@ -379,11 +393,19 @@ impl Serialize for ToolChoiceView<'_> {
                     Allowed {
                         kind: "allowed_tools",
                         mode: if *required { "required" } else { "auto" },
-                        tools: AllowedFunctions(names),
+                        tools: AllowedFunctions(names, self.1),
                     },
                 )])
                 .serialize(serializer)
             }
+            ToolChoice::Named { name } if is_custom_tool_name(self.1, name) => BTreeMap::from([(
+                "raw",
+                AllowedFunction {
+                    kind: "custom",
+                    name,
+                },
+            )])
+            .serialize(serializer),
             ToolChoice::Native(kind) => {
                 let kind = match kind {
                     ir::NativeToolKind::WebSearch => "web_search",
@@ -895,14 +917,13 @@ fn projection<'a>(
     };
     // These envelopes contain expression fidelity, not permission for arbitrary controls.
     if r.meta.source_protocol.map(|source| source.protocol) == family {
+        // 旧 __*_raw_tools 已由结构化工具取代，不再把原始快照发给 guest。
         let keys: &[&str] = match family {
-            Some(Protocol::GoogleGemini) => {
-                &["__google_raw_system_instruction", "__google_raw_tools"]
-            }
+            Some(Protocol::GoogleGemini) => &["__google_raw_system_instruction"],
             Some(Protocol::AnthropicMessages) => &[
                 "__anthropic_raw_system",
                 "__anthropic_raw_messages",
-                "__anthropic_raw_tools",
+                "__anthropic_context_edits",
             ],
             _ => &[],
         };
@@ -1019,6 +1040,75 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn context_edits_round_trip_only_for_anthropic_without_legacy_raw_tools() {
+        use stravia_runtime_contract::protocol::ids::{
+            ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        };
+        let mut request = AiRequest::new("model", Vec::new());
+        let context = json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
+        request
+            .meta
+            .vendor
+            .ingress
+            .insert("__anthropic_context_edits".into(), context.clone());
+        for key in ["__anthropic_raw_tools", "__google_raw_tools"] {
+            request.meta.vendor.ingress.insert(key.into(), json!([]));
+        }
+        request.meta.source_protocol = Some(ANTHROPIC_MESSAGES_2023_06_01);
+        let decoded: AiRequest = serde_json::from_value(value(&request, "anthropic")).unwrap();
+        assert_eq!(
+            decoded.meta.vendor.ingress.get("__anthropic_context_edits"),
+            Some(&context)
+        );
+        assert!(
+            value(&request, "anthropic")["meta"]["vendor"]["ingress"]
+                .get("__anthropic_raw_tools")
+                .is_none()
+        );
+        request.meta.source_protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA);
+        assert!(
+            value(&request, "anthropic")["meta"]["vendor"]["ingress"]
+                .get("__anthropic_context_edits")
+                .is_none()
+        );
+        assert!(
+            value(&request, "google")["meta"]["vendor"]["ingress"]
+                .get("__google_raw_tools")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tool_choices_distinguish_custom_members_from_functions() {
+        let mut request = AiRequest::new("model", Vec::new());
+        request.parameters.native_tools = serde_json::from_value(json!([
+            {"type":"custom","name":"top"},
+            {"type":"namespace","name":"editor","tools":[{"type":"custom","name":"patch"}]}
+        ]))
+        .unwrap();
+        request.tool_choice = Some(ToolChoice::Allowed {
+            names: vec!["top".into(), "patch".into(), "read".into()],
+            required: true,
+        });
+        assert_eq!(
+            value(&request, "open-responses")["tool_choice"]["raw"]["tools"],
+            json!([
+                {"type":"custom","name":"top"},{"type":"custom","name":"patch"},{"type":"function","name":"read"}
+            ])
+        );
+        request.tool_choice = Some(ToolChoice::Named {
+            name: "patch".into(),
+        });
+        let projected = value(&request, "open-responses");
+        assert_eq!(
+            projected["tool_choice"],
+            json!({"raw":{"type":"custom","name":"patch"}})
+        );
+        let decoded: AiRequest = serde_json::from_value(projected).unwrap();
+        assert!(matches!(decoded.tool_choice, Some(ToolChoice::Named { name }) if name == "patch"));
     }
 
     #[test]

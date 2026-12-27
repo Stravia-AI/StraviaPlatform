@@ -12,6 +12,10 @@ use stravia_vendor_sdk::{
     ProviderDescriptor, VendorDescriptor, VendorKind, valid_client_header_name,
 };
 
+// 独立分发的 provider 图标还会写入市场目录 JSON（plugin::distribution）。
+const MAX_CATALOG_ICON_BYTES: usize = 32 * 1024;
+const MAX_RUNTIME_ICON_BYTES: usize = MAX_PROVIDER_ICON_BYTES;
+
 /// Structural validation failures for [`validate_descriptor`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DescriptorError {
@@ -45,6 +49,8 @@ pub enum DescriptorError {
     DuplicateProvider(String),
     #[error("catalog_id `{0}` must contain only lowercase ASCII letters, digits, '.', '-', or '_'")]
     InvalidCatalogId(String),
+    #[error("dedicated provider `{0}` icon_svg exceeds the catalog limit of 32 KiB")]
+    CatalogIconTooLarge(String),
     #[error("provider `{0}` icon_svg exceeds 512 KiB")]
     ProviderIconTooLarge(String),
     #[error("provider `{0}` icon_svg must contain an SVG image")]
@@ -188,6 +194,16 @@ pub fn validate_descriptor(descriptor: &VendorDescriptor) -> Result<(), Descript
                 provider.catalog_id.clone().unwrap_or_default(),
             ));
         }
+        if descriptor.kind == VendorKind::Dedicated
+            && provider
+                .icon_svg
+                .as_ref()
+                .is_some_and(|svg| svg.len() > MAX_CATALOG_ICON_BYTES)
+        {
+            return Err(DescriptorError::CatalogIconTooLarge(
+                provider.provider_id.clone(),
+            ));
+        }
         validate_provider(provider)?;
     }
     Ok(())
@@ -195,7 +211,7 @@ pub fn validate_descriptor(descriptor: &VendorDescriptor) -> Result<(), Descript
 
 pub fn validate_provider(provider: &ProviderDescriptor) -> Result<(), DescriptorError> {
     if let Some(svg) = &provider.icon_svg {
-        if svg.len() > MAX_PROVIDER_ICON_BYTES {
+        if svg.len() > MAX_RUNTIME_ICON_BYTES {
             return Err(DescriptorError::ProviderIconTooLarge(
                 provider.provider_id.clone(),
             ));
@@ -833,6 +849,26 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_icons_must_fit_the_catalog_before_installation() {
+        for (id, kind, kib, allowed) in [
+            ("alpha", VendorKind::Dedicated, 32, true),
+            ("alpha", VendorKind::Dedicated, 33, false),
+            ("base", VendorKind::Fallback, 33, true),
+        ] {
+            let mut profile = provider("alpha");
+            profile.icon_svg = Some(format!(
+                "<svg>{}</svg>",
+                " ".repeat(kib * 1024 - "<svg></svg>".len())
+            ));
+            let result = validate_descriptor(&manifest(id, kind, vec![profile]));
+            assert_eq!(result.is_ok(), allowed, "{id} {kib} KiB: {result:?}");
+            if !allowed {
+                assert!(result.unwrap_err().to_string().contains("32 KiB"));
+            }
+        }
+    }
+
+    #[test]
     fn provider_icon_accepts_svg_and_enforces_the_byte_limit() {
         let mut profile = provider("alpha");
         profile.icon_svg = Some(" \n<?xml version=\"1.0\"?>\n<svg/>".into());
@@ -847,14 +883,14 @@ mod tests {
         let mut svg = String::from("<svg>");
         svg.extend(std::iter::repeat_n(
             ' ',
-            MAX_PROVIDER_ICON_BYTES - "<svg></svg>".len(),
+            MAX_RUNTIME_ICON_BYTES - "<svg></svg>".len(),
         ));
         svg.push_str("</svg>");
         profile.icon_svg = Some(svg.clone());
         assert!(
             validate_descriptor(&manifest(
-                "alpha",
-                VendorKind::Dedicated,
+                "base",
+                VendorKind::Fallback,
                 vec![profile.clone()],
             ))
             .is_ok()
@@ -862,7 +898,7 @@ mod tests {
         svg.push(' ');
         profile.icon_svg = Some(svg);
         assert_eq!(
-            validate_descriptor(&manifest("alpha", VendorKind::Dedicated, vec![profile])),
+            validate_descriptor(&manifest("base", VendorKind::Fallback, vec![profile])),
             Err(DescriptorError::ProviderIconTooLarge("alpha".into()))
         );
     }
