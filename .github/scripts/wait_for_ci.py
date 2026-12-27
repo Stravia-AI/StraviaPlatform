@@ -40,7 +40,7 @@ FAILURE_STATES = {
 def normalize_run(run: dict[str, Any]) -> dict[str, str]:
     workflow_id = str(run.get("workflow_id") or "")
     path = str(run.get("path") or "")
-    workflow_name = workflow_id or os.path.basename(path)
+    workflow_name = workflow_id if workflow_id and not workflow_id.isdecimal() else os.path.basename(path)
     sha = str(run.get("commit_sha") or run.get("head_sha") or "")
     status = str(run.get("status") or "").lower()
     conclusion = str(run.get("conclusion") or "").lower()

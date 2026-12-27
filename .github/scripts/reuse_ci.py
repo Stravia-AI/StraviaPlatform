@@ -91,7 +91,7 @@ def normalize_run(raw: dict[str, Any]) -> dict[str, Any]:
     )
     workflow_id = str(raw.get("workflow_id") or "")
     path = str(raw.get("path") or "")
-    workflow = workflow_id or os.path.basename(path)
+    workflow = workflow_id if workflow_id and not workflow_id.isdecimal() else os.path.basename(path)
     sha = str(raw.get("commit_sha") or raw.get("head_sha") or "")
     branch = _normalize_branch(str(raw.get("prettyref") or raw.get("head_branch") or ""))
     event = _extract_event(raw)

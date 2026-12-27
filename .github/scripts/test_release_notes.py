@@ -37,6 +37,12 @@ def sample_payload() -> dict:
 
 
 class ReleaseNotesTests(unittest.TestCase):
+    def test_semver_prerelease_identifiers(self) -> None:
+        for version in ("1.2.3-beta.01", "v1.2.3-00", "v1.2.3+build"):
+            with self.subTest(version=version):
+                self.assertIsNone(rn.parse_semver(version))
+        self.assertIsNotNone(rn.parse_semver("v1.2.3-01beta.0"))
+
     def test_semver_ordering_for_betas_and_stable(self) -> None:
         v_beta2 = rn.parse_semver("v0.8.0-beta.2")
         v_beta10 = rn.parse_semver("v0.8.0-beta.10")

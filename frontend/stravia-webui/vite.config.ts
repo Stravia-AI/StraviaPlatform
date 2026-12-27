@@ -6,6 +6,7 @@ import tailwindcss from '@tailwindcss/vite'
 import { sveltekit } from '@sveltejs/kit/vite'
 import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite'
 
+import { DEFAULT_BACKEND_PORT, parseBackendPort } from './scripts/dev-server-port.ts'
 import manifest from './package.json' with { type: 'json' }
 
 const libRoot = fileURLToPath(new URL('./src/lib', import.meta.url))
@@ -156,12 +157,9 @@ function stripLegacyFontFallbacksPlugin(appCssPath: string): Plugin {
 }
 
 export default defineConfig(({ mode }) => {
-  const { STRAVIA_PORT = '23471', STRAVIA_STRICT_HOST_BOUNDARY } = loadEnv(mode, repositoryRoot, 'STRAVIA_')
+  const { STRAVIA_PORT, STRAVIA_STRICT_HOST_BOUNDARY } = loadEnv(mode, repositoryRoot, 'STRAVIA_')
   const strictHost = STRAVIA_STRICT_HOST_BOUNDARY === '1'
-  const backendPort = Number(STRAVIA_PORT)
-  if (!Number.isInteger(backendPort) || backendPort < 1 || backendPort > 65535) {
-    throw new Error(`STRAVIA_PORT must be an integer between 1 and 65535, received "${STRAVIA_PORT}"`)
-  }
+  const backendPort = parseBackendPort(STRAVIA_PORT ?? String(DEFAULT_BACKEND_PORT))
 
   return {
     envDir: repositoryRoot,
