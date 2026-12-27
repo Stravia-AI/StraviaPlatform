@@ -281,11 +281,11 @@ mod tests {
                 let list = list.trim_start().strip_prefix("&[")?;
                 Some(list.split_once(']')?.0)
             })
-            .flat_map(str::lines)
+            .flat_map(|list| list.split(','))
             .map(str::trim)
             .collect();
         for cmd in desktop_only_commands {
-            let entry = format!("\"{cmd}\",");
+            let entry = format!("\"{cmd}\"");
             assert_eq!(
                 entries.iter().filter(|item| **item == entry).count(),
                 1,

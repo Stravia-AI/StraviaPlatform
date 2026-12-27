@@ -163,6 +163,21 @@ fn install_window_geometry(app: &tauri::AppHandle) {
     }
 }
 
+fn begin_upgrade_close(
+    label: &str,
+    stage: StartupStage,
+    status: startup::StartupStatus,
+    shutting_down: bool,
+    awaiting_ui: &std::sync::atomic::AtomicBool,
+) -> bool {
+    // emit 成功不意味着存在 JS 监听器。前端未接管时，再次原生关闭直接走正常停机。
+    label == "main"
+        && stage == StartupStage::DatabaseUpgrade
+        && status == startup::StartupStatus::Starting
+        && !shutting_down
+        && !awaiting_ui.swap(true, std::sync::atomic::Ordering::AcqRel)
+}
+
 fn run_desktop(
     host: DesktopHostConfig,
     context: tauri::Context<tauri::Wry>,
@@ -200,8 +215,9 @@ fn run_desktop(
     let product_updates_enabled = host.product_updates_enabled;
     let builder = builder.manage(host);
 
+    let awaiting_ui = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let application = builder
-        .on_window_event(|window, event| {
+        .on_window_event(move |window, event| {
             if let Some(geometry) = window.try_state::<WindowGeometry>() {
                 geometry.record_event(window, event);
             }
@@ -214,13 +230,18 @@ fn run_desktop(
                 api.prevent_close();
                 if let Some(startup) = window.try_state::<Arc<StartupController>>() {
                     let state = startup.snapshot();
-                    if state.stage == StartupStage::DatabaseUpgrade
-                        && state.status == startup::StartupStatus::Starting
-                        && !startup.is_shutting_down()
-                    {
-                        match window.emit("desktop-upgrade-close-requested", ()) {
+                    if begin_upgrade_close(window.label(), state.stage, state.status, startup.is_shutting_down(), &awaiting_ui) {
+                        use tauri::Listener;
+                        let pending = Arc::clone(&awaiting_ui);
+                        let receipt = window.once("desktop-upgrade-close-handled", move |_| {
+                            pending.store(false, std::sync::atomic::Ordering::Release);
+                        });
+                        match window.emit_to(tauri::EventTarget::webview_window("main"), "desktop-upgrade-close-requested", ()) {
                             Ok(()) => return,
-                            Err(error) => tracing::warn!(%error, "failed to request upgrade exit confirmation"),
+                            Err(error) => {
+                                window.unlisten(receipt);
+                                tracing::warn!(%error, "failed to request upgrade exit confirmation");
+                            }
                         }
                     }
                 }

@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { emitTo, listen } from '@tauri-apps/api/event'
 import * as m from '#lib/paraglide/messages.js'
 import type { StartupProgress } from '#lib/startup-progress.js'
 
@@ -69,6 +69,29 @@ export async function connectDesktopStartup(onState: (state: DesktopStartupState
     unlisten()
     throw error
   }
+}
+
+export function listenForUpgradeClose(
+  status: () => DesktopStartupStatus | 'exiting',
+  confirm: () => Promise<void>,
+  exit: () => void,
+): Promise<() => void> {
+  return listen(
+    'desktop-upgrade-close-requested',
+    () => {
+      // 原生事件已确认升级进行中，首帧快照可能尚未抵达。桥接失败时不依赖弹窗接管。
+      const current = status()
+      if (current === 'exiting') return
+      if (current !== 'starting') {
+        exit()
+        return
+      }
+      void confirm()
+        .then(() => emitTo({ kind: 'Window', label: 'main' }, 'desktop-upgrade-close-handled'))
+        .catch(() => console.warn('Could not acknowledge upgrade close request'))
+    },
+    { target: 'main' },
+  )
 }
 
 export function upgradeGuidance(code?: string): string {

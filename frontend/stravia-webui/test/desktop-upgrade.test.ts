@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks'
 import {
   canExportMigrationReport,
@@ -6,6 +6,8 @@ import {
   exportMigrationReport,
   getLegacyBackupNotice,
   initialDesktopStartupState,
+  desktopFrontendFailure,
+  listenForUpgradeClose,
   upgradeGuidance,
   type DesktopStartupState,
 } from '../src/lib/desktop-startup'
@@ -69,31 +71,92 @@ describe('Desktop data upgrade', () => {
     expect(canExportMigrationReport({ ...state, stage: 'gateway' })).toBe(false)
     expect(canExportMigrationReport({ ...state, status: 'starting' })).toBe(false)
   })
+})
+
+describe('Desktop upgrade IPC', () => {
+  const original = globalThis.window
+  beforeEach(() => {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { crypto: globalThis.crypto } })
+  })
+  afterEach(() => {
+    clearMocks()
+    if (original) Object.defineProperty(globalThis, 'window', { configurable: true, value: original })
+    else Reflect.deleteProperty(globalThis, 'window')
+  })
+
+  test('does not acknowledge a failed listener registration', async () => {
+    const calls: string[] = []
+    mockIPC((command) => {
+      calls.push(command)
+      throw new Error('listener unavailable')
+    })
+    const result = await listenForUpgradeClose(
+      () => 'starting',
+      () => Promise.resolve(),
+      () => calls.push('exit'),
+    ).catch((error: unknown) => error)
+    expect(result).toEqual(new Error('listener unavailable'))
+    expect(calls).toEqual(['plugin:event|listen'])
+  })
+
+  test.each([
+    ['exit in progress', { status: 'exiting' }],
+    ['before snapshot', initialDesktopStartupState],
+    ['upgrading', { ...initialDesktopStartupState, stage: 'database_upgrade' }],
+    ['upgrade failed', desktopFrontendFailure('database_upgrade', 'failure')],
+    ['bridge failed', desktopFrontendFailure('desktop', 'frontend_startup_bridge_failed')],
+  ] as const)('handles native close %s', async (_, state) => {
+    let id = -1
+    const calls: string[] = []
+    mockIPC((command, args) => {
+      if (command === 'plugin:event|listen') {
+        const request = args as { handler: number; target: unknown; event: string }
+        expect(request.target).toEqual({ kind: 'AnyLabel', label: 'main' })
+        expect(request.event).toBe('desktop-upgrade-close-requested')
+        id = request.handler
+        return id
+      }
+      if (command === 'plugin:event|emit_to') {
+        expect(args).toMatchObject({
+          target: { kind: 'Window', label: 'main' },
+          event: 'desktop-upgrade-close-handled',
+        })
+        calls.push('receipt')
+      }
+    })
+    const stop = await listenForUpgradeClose(
+      () => state.status,
+      () => {
+        calls.push('dialog')
+        return Promise.resolve()
+      },
+      () => calls.push('exit'),
+    )
+    const host = window as unknown as { __TAURI_INTERNALS__: { runCallback(id: number, data: unknown): void } }
+    host.__TAURI_INTERNALS__.runCallback(id, {})
+    await Promise.resolve()
+    expect(calls).toEqual(
+      state.status === 'starting' ? ['dialog', 'receipt'] : state.status === 'exiting' ? [] : ['exit'],
+    )
+    stop()
+  })
 
   test('exports without a path and only sends confirmation on explicit deletion', async () => {
-    const original = globalThis.window
     const calls: unknown[] = []
     const notice = { backupFile: 'stravia.db.v1.bak', sizeBytes: 1024, verifiedAt: '2026-01-01T00:00:00Z' }
-    Object.defineProperty(globalThis, 'window', { configurable: true, value: {} })
-    try {
-      mockIPC((command, args) => {
-        calls.push([command, args])
-        if (command === 'get_legacy_backup_notice') return notice
-        if (command === 'export_migration_report') return '{"ok":false}'
-      })
-      expect(await exportMigrationReport()).toBe('{"ok":false}')
-      expect(await getLegacyBackupNotice()).toEqual(notice)
-      await dismissLegacyBackupNotice('later')
-      expect(calls).toEqual([
-        ['export_migration_report', {}],
-        ['get_legacy_backup_notice', {}],
-      ])
-      await dismissLegacyBackupNotice('confirmed-delete')
-      expect(calls[2]).toEqual(['delete_legacy_backup', { confirmed: true }])
-    } finally {
-      clearMocks()
-      if (original) Object.defineProperty(globalThis, 'window', { configurable: true, value: original })
-      else Reflect.deleteProperty(globalThis, 'window')
-    }
+    mockIPC((command, args) => {
+      calls.push([command, args])
+      if (command === 'get_legacy_backup_notice') return notice
+      if (command === 'export_migration_report') return '{"ok":false}'
+    })
+    expect(await exportMigrationReport()).toBe('{"ok":false}')
+    expect(await getLegacyBackupNotice()).toEqual(notice)
+    await dismissLegacyBackupNotice('later')
+    expect(calls).toEqual([
+      ['export_migration_report', {}],
+      ['get_legacy_backup_notice', {}],
+    ])
+    await dismissLegacyBackupNotice('confirmed-delete')
+    expect(calls[2]).toEqual(['delete_legacy_backup', { confirmed: true }])
   })
 })

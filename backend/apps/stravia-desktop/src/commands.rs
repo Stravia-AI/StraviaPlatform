@@ -148,34 +148,81 @@ fn refresh_backup(
 // 启动时注册的 BackupNotice 不可变；用删除标记让它失效，避免 unmanage 产生悬空引用。
 struct BackupDeleted;
 
+fn upgrade_command_error(operation: &'static str, error: anyhow::Error) -> String {
+    // 不记录错误链（可能包含数据路径或业务内容），只记录错误类别和本模块的静态校验原因。
+    let io_kind = error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+        .or_else(
+            || match error.downcast_ref::<stravia_v1_to_v2::MigrationError>() {
+                Some(stravia_v1_to_v2::MigrationError::Io(kind)) => Some(*kind),
+                _ => None,
+            },
+        );
+    let json_kind = error
+        .downcast_ref::<serde_json::Error>()
+        .map(serde_json::Error::classify);
+    let validation = match error.downcast_ref::<&'static str>().copied() {
+        Some("Backup changed") => "backup_changed",
+        Some("Invalid report name") => "invalid_name",
+        Some("Invalid data directory") => "invalid_directory",
+        Some("Invalid report file") => "invalid_file",
+        Some("Report too large") => "size_limit",
+        Some("Invalid report") => "invalid_format",
+        _ => "other",
+    };
+    tracing::warn!(
+        operation,
+        ?io_kind,
+        ?json_kind,
+        ?validation,
+        "Desktop upgrade command failed"
+    );
+    operation.into()
+}
+
+fn backup_available(label: &str, deleted: bool) -> Result<bool, String> {
+    if label != "main" {
+        return Err("Main window required".into());
+    }
+    Ok(!deleted)
+}
+
 #[tauri::command]
 pub(crate) fn get_legacy_backup_notice(
     webview: tauri::WebviewWindow,
     root: State<'_, PathBuf>,
 ) -> Result<Option<LegacyBackupNotice>, String> {
-    if webview.label() != "main" {
-        return Err("Main window required".into());
+    if !backup_available(
+        webview.label(),
+        webview.try_state::<BackupDeleted>().is_some(),
+    )? {
+        return Ok(None);
     }
     let Some(managed) = webview.try_state::<BackupNotice>() else {
         return Ok(None);
     };
-    if webview.try_state::<BackupDeleted>().is_some() {
-        return Ok(None);
-    }
     let verified_at = webview
         .try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>()
         .ok_or("Database unavailable")?
         .completed_at()
-        .map_err(|_| "Cannot check upgrade date")?
+        .map_err(|error| upgrade_command_error("Cannot check upgrade date", error))?
         .ok_or("Upgrade date unavailable")?;
     refresh_backup(&root, &managed, verified_at, Utc::now())
-        .map_err(|_| "Cannot check backup".into())
+        .map_err(|error| upgrade_command_error("Cannot check backup", error))
 }
 
-fn delete_backup(root: &Path, notice: Option<LegacyBackupNotice>) -> Result<(), String> {
+fn delete_backup(
+    root: &Path,
+    notice: Option<LegacyBackupNotice>,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("Confirmation required".into());
+    }
     let notice = notice.ok_or("No eligible backup")?;
     orchestrator::delete_backup_confirmed(root, notice.backup_file)
-        .map_err(|_| "Cannot remove backup".into())
+        .map_err(|error| upgrade_command_error("Cannot remove backup", error.into()))
 }
 
 #[tauri::command]
@@ -184,11 +231,8 @@ pub(crate) fn delete_legacy_backup(
     root: State<'_, PathBuf>,
     confirmed: bool,
 ) -> Result<(), String> {
-    if !confirmed {
-        return Err("Confirmation required".into());
-    }
     let notice = get_legacy_backup_notice(webview.clone(), root.clone())?;
-    delete_backup(&root, notice)?;
+    delete_backup(&root, notice, confirmed)?;
     webview.manage(BackupDeleted);
     Ok(())
 }
@@ -229,7 +273,7 @@ fn open_report(dir: &Path, name: &str) -> std::io::Result<fs::File> {
         FILE_SHARE_READ,
     };
     // 持有不可重命名的目录句柄，拒绝目录联接与文件重解析点。
-    let open = |path: &Path| {
+    let open = |path: &Path| -> std::io::Result<fs::File> {
         let file = fs::File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ)
@@ -240,7 +284,15 @@ fn open_report(dir: &Path, name: &str) -> std::io::Result<fs::File> {
         }
         Ok(file)
     };
-    let _directory = open(dir)?;
+    let open_directory = |path: &Path| -> std::io::Result<fs::File> {
+        let handle = open(path)?;
+        if !handle.metadata()?.is_dir() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(handle)
+    };
+    let _root = open_directory(dir.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let _directory = open_directory(dir)?;
     open(&dir.join(name))
 }
 
@@ -259,10 +311,8 @@ fn read_report(root: &Path, name: &str, code: &str) -> anyhow::Result<String> {
     let dir = stravia_core::data_paths::DataPaths::new(root).diagnostics();
     let file = open_report(&dir, name)?;
     let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.len() <= REPORT_LIMIT,
-        "Invalid report file"
-    );
+    anyhow::ensure!(metadata.is_file(), "Invalid report file");
+    anyhow::ensure!(metadata.len() <= REPORT_LIMIT, "Report too large");
     let mut bytes = Vec::new();
     file.take(REPORT_LIMIT + 1).read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 <= REPORT_LIMIT, "Report too large");
@@ -299,6 +349,16 @@ fn read_report(root: &Path, name: &str, code: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&report)?)
 }
 
+fn report_available(
+    label: &str,
+    stage: crate::startup::StartupStage,
+    status: crate::startup::StartupStatus,
+) -> bool {
+    label == "main"
+        && stage == crate::startup::StartupStage::DatabaseUpgrade
+        && status == crate::startup::StartupStatus::Failed
+}
+
 #[tauri::command]
 pub(crate) fn export_migration_report(
     webview: tauri::WebviewWindow,
@@ -306,10 +366,7 @@ pub(crate) fn export_migration_report(
     startup: State<'_, Arc<crate::startup::StartupController>>,
 ) -> Result<String, String> {
     let snapshot = startup.snapshot();
-    if webview.label() != "main"
-        || snapshot.stage != crate::startup::StartupStage::DatabaseUpgrade
-        || snapshot.status != crate::startup::StartupStatus::Failed
-    {
+    if !report_available(webview.label(), snapshot.stage, snapshot.status) {
         return Err("Upgrade failure required".into());
     }
     let error = snapshot.error.ok_or("No upgrade failure")?;
@@ -318,7 +375,8 @@ pub(crate) fn export_migration_report(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or("Invalid report name")?;
-    read_report(&root, name, &error.code).map_err(|_| "Cannot export upgrade report".into())
+    read_report(&root, name, &error.code)
+        .map_err(|error| upgrade_command_error("Cannot export upgrade report", error))
 }
 
 #[tauri::command]
@@ -834,6 +892,46 @@ mod upgrade_tests {
         "migration-v2-report-20261227T123456123456789Z-9ef2188c-f68e-4377-b672-5cf254c6f000.json";
 
     #[test]
+    fn upgrade_close_without_a_js_receipt_never_traps_the_window() {
+        use crate::startup::{
+            StartupStage::{DatabaseUpgrade, Gateway},
+            StartupStatus::{Failed, Starting},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let pending = AtomicBool::new(false);
+        let close = |label, stage, status, stopping| {
+            crate::begin_upgrade_close(label, stage, status, stopping, &pending)
+        };
+        assert!(!close("secondary", DatabaseUpgrade, Starting, false));
+        assert!(!close("main", Gateway, Starting, false));
+        assert!(!close("main", DatabaseUpgrade, Failed, false));
+        assert!(!close("main", DatabaseUpgrade, Starting, true));
+        assert!(close("main", DatabaseUpgrade, Starting, false));
+        // 正常渲染确认框后允许再次询问；未挂载、监听失败或白屏都不会发回执。
+        pending.store(false, Ordering::Release);
+        assert!(close("main", DatabaseUpgrade, Starting, false));
+        assert!(!close("main", DatabaseUpgrade, Starting, false));
+    }
+
+    #[test]
+    fn upgrade_commands_require_main_window_and_matching_state() {
+        use crate::startup::{
+            StartupStage::{DatabaseUpgrade, Gateway},
+            StartupStatus::{Failed, Starting},
+        };
+        assert!(backup_available("main", false).expect("main"));
+        assert!(!backup_available("main", true).expect("deleted"));
+        assert_eq!(
+            backup_available("other", false).unwrap_err(),
+            "Main window required"
+        );
+        assert!(report_available("main", DatabaseUpgrade, Failed));
+        assert!(!report_available("other", DatabaseUpgrade, Failed));
+        assert!(!report_available("main", Gateway, Failed));
+        assert!(!report_available("main", DatabaseUpgrade, Starting));
+    }
+
+    #[test]
     fn backup_requires_retention_and_confirmation() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -849,15 +947,19 @@ mod upgrade_tests {
         let notice = |days| refresh_backup(root, &managed, now - TimeDelta::days(days), now);
         assert!(notice(13)?.is_none());
         assert_eq!(
-            delete_backup(root, notice(13)?).unwrap_err(),
+            delete_backup(root, notice(13)?, true).unwrap_err(),
             "No eligible backup"
         );
         let current = notice(14)?.expect("eligible at 14 days");
         assert_eq!(current.backup_file, "stravia.db.v1.bak");
         assert_eq!(current.size_bytes, 8);
         assert_eq!(notice(15)?.expect("still retained").verified_at, verified);
+        assert_eq!(
+            delete_backup(root, notice(15)?, false).unwrap_err(),
+            "Confirmation required"
+        );
         assert_eq!(fs::read(&backup)?, b"original");
-        delete_backup(root, notice(15)?).expect("confirmed deletion");
+        delete_backup(root, notice(15)?, true).expect("confirmed deletion");
         assert!(notice(15)?.is_none());
         assert_eq!(fs::read(other)?, b"keep");
         Ok(())
@@ -878,6 +980,7 @@ mod upgrade_tests {
             serde_json::json!({"ok":false,"error":"dirty_data","phase":"preflight","table":"target_attempt_observations","invalid_rows":3,"violations":{"backend_kind":2}})
         );
         for name in [
+            format!("{REPORT}\0"),
             format!("../{REPORT}"),
             format!("other/{REPORT}"),
             format!("..\\{REPORT}"),
@@ -887,8 +990,12 @@ mod upgrade_tests {
         ] {
             assert_eq!(read(&name).unwrap_err().to_string(), "Invalid report name");
         }
-        fs::File::create(report)?.set_len(REPORT_LIMIT + 1)?;
+        fs::remove_file(&report)?;
+        fs::create_dir(&report)?;
         assert_eq!(read(REPORT).unwrap_err().to_string(), "Invalid report file");
+        fs::remove_dir(&report)?;
+        fs::File::create(report)?.set_len(REPORT_LIMIT + 1)?;
+        assert_eq!(read(REPORT).unwrap_err().to_string(), "Report too large");
         Ok(())
     }
 
@@ -917,7 +1024,7 @@ mod upgrade_tests {
         fs::remove_file(&backup)?;
         symlink(&target, &backup)?;
         assert_eq!(
-            delete_backup(root, notice).unwrap_err(),
+            delete_backup(root, notice, true).unwrap_err(),
             "Cannot remove backup"
         );
         assert!(target.exists() && backup.is_symlink());

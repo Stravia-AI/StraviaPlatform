@@ -5,11 +5,10 @@ import CopyIcon from '@lucide/svelte/icons/copy'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
 import LogOutIcon from '@lucide/svelte/icons/log-out'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
-import { listen } from '@tauri-apps/api/event'
-import { onMount } from 'svelte'
+import { onMount, tick } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
 
-import { copyText } from '#lib/clipboard.js'
+import { CopyGestureRequired, copyText } from '#lib/clipboard.js'
 import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import StartupProgress from '#lib/components/startup-progress.svelte'
@@ -20,6 +19,7 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import {
   canExportMigrationReport,
   exportMigrationReport,
+  listenForUpgradeClose,
   upgradeGuidance,
   exitDesktop,
   openDesktopLogs,
@@ -36,14 +36,21 @@ const { windowChrome, translucentChrome } = host
 let pendingAction = $state<'restart' | 'exit' | 'logs' | 'report' | null>(null)
 let feedback = $state.raw<{ message: string; error: boolean } | null>(null)
 let confirmExit = $state(false)
+let exiting = $state(false)
+let retryReport: string | undefined
 let closeListenerFailed = $state(false)
 const upgrade = $derived(startup.stage === 'database_upgrade')
 const upgrading = $derived(upgrade && startup.status === 'starting')
 
 onMount(() => {
-  const stop = listen('desktop-upgrade-close-requested', () => {
-    if (upgrading) confirmExit = true
-  }).catch(() => {
+  const stop = listenForUpgradeClose(
+    () => (exiting ? 'exiting' : startup.status),
+    () => {
+      confirmExit = true
+      return tick()
+    },
+    () => void runAction('exit'),
+  ).catch(() => {
     closeListenerFailed = true
   })
   return () => {
@@ -52,6 +59,7 @@ onMount(() => {
 })
 
 function requestExit(): void {
+  if (exiting) return
   if (upgrading) confirmExit = true
   else void runAction('exit')
 }
@@ -107,11 +115,18 @@ const handleCopyDiagnostics: MouseEventHandler<HTMLElement> = ({ currentTarget }
 async function exportReport(trigger: HTMLElement): Promise<void> {
   pendingAction = 'report'
   feedback = null
+  const report = retryReport ?? exportMigrationReport()
+  retryReport = undefined
   try {
-    await copyText(exportMigrationReport(), trigger)
+    await copyText(report, trigger)
     feedback = { message: m.desktop_startup_upgrade_exported(), error: false }
-  } catch {
-    feedback = { message: m.desktop_startup_upgrade_export_failed(), error: true }
+  } catch (error) {
+    if (error instanceof CopyGestureRequired) {
+      retryReport = await report
+      feedback = { message: m.desktop_startup_upgrade_copy_again(), error: false }
+    } else {
+      feedback = { message: m.desktop_startup_upgrade_export_failed(), error: true }
+    }
   } finally {
     pendingAction = null
   }
@@ -127,6 +142,8 @@ async function copyDiagnostics(trigger: HTMLElement): Promise<void> {
 }
 
 async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
+  if (exiting) return
+  if (action === 'exit' && startup.status === 'starting' && (upgrade || confirmExit)) exiting = true
   pendingAction = action
   feedback = null
   try {
@@ -134,6 +151,7 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
     else if (action === 'exit') await exitDesktop()
     else await openDesktopLogs()
   } catch {
+    exiting = false
     feedback = {
       message:
         action === 'restart'
@@ -189,18 +207,24 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
     class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)]">
     <RoutePage variant="standalone" class="flex-1 overflow-y-auto">
       <section class="m-auto flex w-full min-w-0 max-w-2xl flex-col gap-6" aria-labelledby="desktop-startup-title">
-        {#if startup.status === 'starting'}
+        {#if exiting || startup.status === 'starting'}
           <div class="flex items-center gap-4">
             <div class="flex size-10 shrink-0 items-center justify-center rounded-lg border bg-card">
               <Spinner class="size-5" />
             </div>
             <h1 id="desktop-startup-title" class="font-structural min-w-0 text-2xl font-semibold text-balance">
-              {upgrade ? m.desktop_startup_upgrade_title() : m.desktop_startup_starting_title()}
+              {exiting
+                ? m.desktop_startup_upgrade_stopping()
+                : upgrade
+                  ? m.desktop_startup_upgrade_title()
+                  : m.desktop_startup_starting_title()}
             </h1>
           </div>
-          <StartupProgress
-            progress={startup.progress ?? { phase: startup.stage, label: stage, completed: 0, total: null }} />
-          {#if upgrading && closeListenerFailed}
+          {#if !exiting}
+            <StartupProgress
+              progress={startup.progress ?? { phase: startup.stage, label: stage, completed: 0, total: null }} />
+          {/if}
+          {#if !exiting && upgrading && closeListenerFailed}
             <Button class="self-end" variant="outline" onclick={requestExit}>{m.desktop_startup_exit()}</Button>
           {/if}
         {:else}
@@ -255,7 +279,16 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
 
           <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
             {#if upgrade && startup.logPath}
-              <Button variant="outline" disabled={pendingAction !== null} onclick={() => void runAction('logs')}>
+              <Button
+                variant="outline"
+                disabled={pendingAction !== null}
+                aria-busy={pendingAction === 'logs'}
+                onclick={() => void runAction('logs')}>
+                {#if pendingAction === 'logs'}
+                  <Spinner data-icon="inline-start" />
+                {:else}
+                  <FileTextIcon data-icon="inline-start" />
+                {/if}
                 {m.desktop_startup_open_logs()}
               </Button>
             {/if}
@@ -264,8 +297,13 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
                 variant="outline"
                 disabled={pendingAction !== null}
                 aria-busy={pendingAction === 'report'}
+                title={m.desktop_startup_upgrade_copy_hint()}
                 onclick={handleExportReport}>
-                <CopyIcon data-icon="inline-start" />
+                {#if pendingAction === 'report'}
+                  <Spinner data-icon="inline-start" />
+                {:else}
+                  <CopyIcon data-icon="inline-start" />
+                {/if}
                 {m.desktop_startup_upgrade_export()}
               </Button>
             {/if}
@@ -310,7 +348,7 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
   </div>
 </div>
 
-{#if upgrading}
+{#if startup.status === 'starting' && !exiting && (upgrade || confirmExit)}
   <AlertDialog.Root bind:open={confirmExit}>
     <AlertDialog.Content>
       <AlertDialog.Header>
