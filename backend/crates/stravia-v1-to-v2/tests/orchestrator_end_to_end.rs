@@ -18,6 +18,40 @@ use stravia_db::test_harness::LocalPg18Cluster;
 use stravia_v1_to_v2::{MigrationError, MigrationStage, Progress, orchestrator::*};
 use uuid::Uuid;
 
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
+async fn postgres_required_stop_and_fingerprint_upgrade() -> Result<()> {
+    use stravia_v1_to_v2::{MigrationSource, migrate_and_verify};
+    let source = LocalPg18Cluster::start()?;
+    let pool = sqlx::PgPool::connect(source.admin_url()).await?;
+    let migrations = sqlx::migrate!("../stravia-core/migrations/postgres");
+    let stop = AtomicBool::new(false);
+    for version in [111, 112] {
+        let prefix = sqlx::migrate::Migrator::with_migrations(
+            migrations
+                .iter()
+                .filter(|m| m.version <= version)
+                .cloned()
+                .collect(),
+        );
+        stravia_core::migrations::run_postgres_migrator(&pool, &prefix, None).await?;
+        let target = LocalPg18Cluster::start()?;
+        let report = migrate_and_verify(
+            MigrationSource::Postgres(source.admin_url()),
+            target.admin_url(),
+            &mut Progress::new(&stop, |_| {}),
+        )
+        .await?;
+        assert!(report.ok);
+        assert_eq!(
+            report.tables.contains_key("provider_model_fingerprints"),
+            version == 112
+        );
+    }
+    pool.close().await;
+    Ok(())
+}
+
 fn setup() -> Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     fs::create_dir(DataPaths::new(root.path()).database_dir())?;

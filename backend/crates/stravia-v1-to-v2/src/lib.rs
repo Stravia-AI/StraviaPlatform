@@ -264,7 +264,10 @@ async fn execute(
 ) -> Result<MigrationReport> {
     use MigrationStage::*;
     progress.check()?;
-    let mut src = Source::open(source).await?;
+    let (mut src, skip_fingerprints) = Source::open(source).await?;
+    let same = mapping::SAME
+        .split_whitespace()
+        .filter(|table| !skip_fingerprints || *table != "provider_model_fingerprints");
     let pool = DbPool::connect(PgPoolConfig::server(target_pg_url))
         .await
         .map_err(|_| MigrationError::database("Cannot connect to PostgreSQL 18 target"))?;
@@ -302,7 +305,7 @@ async fn execute(
             .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
         "target CE migration mismatch"
     );
-    // 投影只针对 0112 ↔ CE 0001..0003。后续运行时增量不能悄悄改变迁移目标。
+    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0003。后续运行时增量不能悄悄改变迁移目标。
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
             .fetch_all(&mut *db)
@@ -323,10 +326,7 @@ async fn execute(
         "Preparing projections",
     )?;
     let mut schema = Schema::new();
-    for table in mapping::SAME
-        .split_whitespace()
-        .chain(mapping::EXTRA.split_whitespace())
-    {
+    for table in same.clone().chain(mapping::EXTRA.split_whitespace()) {
         let cols = src
             .stage(&mut tx, table, progress)
             .await
@@ -337,10 +337,7 @@ async fn execute(
         .await
         .context("preparing v1 folds")?;
     let mut plan = Vec::new();
-    for table in mapping::SAME
-        .split_whitespace()
-        .chain(mapping::MERGED.split_whitespace())
-    {
+    for table in same.chain(mapping::MERGED.split_whitespace()) {
         progress.check()?;
         let cols = mapping::project(&mut tx, &schema, table)
             .await

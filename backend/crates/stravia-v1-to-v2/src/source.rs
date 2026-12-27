@@ -59,7 +59,7 @@ const DIRTY: &str = "WITH checks AS (
  count(*) FILTER(WHERE bad_audio) AS audio_duration_ms, count(*) FILTER(WHERE bad_identity) AS backend_identity_contract
  FROM checks WHERE bad_kind OR bad_image OR bad_input OR bad_audio OR bad_identity";
 impl Source {
-    pub async fn open(source: MigrationSource<'_>) -> Result<Self> {
+    pub async fn open(source: MigrationSource<'_>) -> Result<(Self, bool)> {
         let (mut src, migrations, history) = match source {
             MigrationSource::Postgres(url) => {
                 let mut db = PgConnection::connect(url)
@@ -131,8 +131,11 @@ impl Source {
                 (Self::Sqlite(db), sqlite_baseline(), rows)
             }
         };
+        // v0.8.5（0111）尚未包含 0112 新增的唯一一张表。
+        let release = matches!(src, Self::Pg(_)) && history.last().is_some_and(|row| row.0 == 111);
+        let last = if release { 111 } else { V1_LAST };
         ensure!(
-            history.len() == migrations.iter().filter(|m| m.version <= V1_LAST).count()
+            history.len() == migrations.iter().filter(|m| m.version <= last).count()
                 && history
                     .iter()
                     .zip(migrations.iter())
@@ -169,7 +172,12 @@ impl Source {
                 "provider_cost_plans"
             )
         );
-        Ok(src)
+        let skip_fingerprints = release
+            && src
+                .count("SELECT count(to_regclass('public.provider_model_fingerprints'))")
+                .await?
+                == 0;
+        Ok((src, skip_fingerprints))
     }
     async fn count(&mut self, q: &'static str) -> Result<i64> {
         Ok(match self {
