@@ -556,22 +556,8 @@ impl AdminService {
                     .stats_by_model(window, filter)
                     .await?;
                 for row in &mut rows {
-                    let money = row.money;
-                    row.cost = display_money(
-                        Some(money.cost_custom_nanos),
-                        Some(money.cost_usd_unconverted_nanos),
-                        money.cost_known_count,
-                        money.cost_unknown_count,
-                        currency.as_deref(),
-                    );
-                    row.billing = display_money(
-                        Some(money.billing_custom_nanos),
-                        Some(money.billing_usd_unconverted_nanos),
-                        money.billing_charged_count,
-                        money.billing_unknown_count,
-                        currency.as_deref(),
-                    );
-                    row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+                    (row.cost, row.billing, row.currency) =
+                        stats_money(row.money, currency.as_deref());
                 }
                 Ok(rows)
             }
@@ -1035,22 +1021,7 @@ impl AdminService {
             .await?;
         let currency = self.gw.custom_currency_snapshot();
         for row in &mut rows {
-            let money = row.money;
-            row.cost = display_money(
-                Some(money.cost_custom_nanos),
-                Some(money.cost_usd_unconverted_nanos),
-                money.cost_known_count,
-                money.cost_unknown_count,
-                currency.as_deref(),
-            );
-            row.billing = display_money(
-                Some(money.billing_custom_nanos),
-                Some(money.billing_usd_unconverted_nanos),
-                money.billing_charged_count,
-                money.billing_unknown_count,
-                currency.as_deref(),
-            );
-            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+            (row.cost, row.billing, row.currency) = stats_money(row.money, currency.as_deref());
         }
         Ok(rows)
     }
@@ -1060,6 +1031,7 @@ impl AdminService {
         window: StatsWindow,
         project_id: Option<&str>,
     ) -> anyhow::Result<Vec<stravia_core::db::models::UsageSourceStats>> {
+        window.validate()?;
         let mut rows = self
             .gw
             .storage
@@ -1068,22 +1040,7 @@ impl AdminService {
             .await?;
         let currency = self.gw.custom_currency_snapshot();
         for row in &mut rows {
-            let money = row.money;
-            row.cost = display_money(
-                Some(money.cost_custom_nanos),
-                Some(money.cost_usd_unconverted_nanos),
-                money.cost_known_count,
-                money.cost_unknown_count,
-                currency.as_deref(),
-            );
-            row.billing = display_money(
-                Some(money.billing_custom_nanos),
-                Some(money.billing_usd_unconverted_nanos),
-                money.billing_charged_count,
-                money.billing_unknown_count,
-                currency.as_deref(),
-            );
-            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+            (row.cost, row.billing, row.currency) = stats_money(row.money, currency.as_deref());
         }
         Ok(rows)
     }
@@ -1101,25 +1058,31 @@ impl AdminService {
             .await?;
         let currency = self.gw.custom_currency_snapshot();
         for row in &mut rows {
-            let money = row.money;
-            row.cost = display_money(
-                Some(money.cost_custom_nanos),
-                Some(money.cost_usd_unconverted_nanos),
-                money.cost_known_count,
-                money.cost_unknown_count,
-                currency.as_deref(),
-            );
-            row.billing = display_money(
-                Some(money.billing_custom_nanos),
-                Some(money.billing_usd_unconverted_nanos),
-                money.billing_charged_count,
-                money.billing_unknown_count,
-                currency.as_deref(),
-            );
-            row.currency = DisplayCurrency::from_snapshot(currency.as_deref());
+            (row.cost, row.billing, row.currency) = stats_money(row.money, currency.as_deref());
         }
         Ok(rows)
     }
+}
+
+fn stats_money(
+    money: UsageMoneyTotals,
+    currency: Option<&CustomCurrency>,
+) -> (DisplayMoney, DisplayMoney, DisplayCurrency) {
+    let cost = display_money(
+        Some(money.cost_custom_nanos),
+        Some(money.cost_usd_unconverted_nanos),
+        money.cost_known_count,
+        money.cost_unknown_count,
+        currency,
+    );
+    let billing = display_money(
+        Some(money.billing_custom_nanos),
+        Some(money.billing_usd_unconverted_nanos),
+        money.billing_charged_count,
+        money.billing_unknown_count,
+        currency,
+    );
+    (cost, billing, DisplayCurrency::from_snapshot(currency))
 }
 
 fn display_money(
@@ -1613,6 +1576,32 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use stravia_core::storage::SqliteStorage;
+
+    #[tokio::test]
+    async fn source_and_api_key_stats_reject_the_same_invalid_windows() -> anyhow::Result<()> {
+        let pool = stravia_core::test_support::migrated_sqlite_pool_unleased().await?;
+        let directory = tempfile::tempdir()?;
+        let gateway = Gateway::from_storage(
+            stravia_core::config::GatewayConfig {
+                data_dir: directory.path().to_path_buf(),
+                ..Default::default()
+            },
+            Arc::new(SqliteStorage::from_pool(pool)),
+        )
+        .await?;
+        let admin = gateway.admin();
+        let bucket = StatsWindow::BASE_BUCKET_MS;
+        for end_at in [None, Some(bucket)] {
+            let window = StatsWindow {
+                start_at: Some(2 * bucket),
+                end_at,
+            };
+            let error = admin.get_stats_by_source(window, None).await.unwrap_err();
+            let expected = admin.get_stats_by_api_key(window, None).await.unwrap_err();
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        Ok(())
+    }
 
     async fn insert_bucket(
         pool: &sqlx::SqlitePool,

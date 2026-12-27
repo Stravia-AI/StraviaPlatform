@@ -23,12 +23,24 @@ fn options(args: &[OsString]) -> impl Iterator<Item = &OsString> {
     args.iter().skip(1).take_while(|s| *s != "--")
 }
 
+fn bootstrap_flag(word: &str) -> bool {
+    matches!(word, "--text" | "--json" | "--read-only" | "--global")
+}
+
+fn global_arg() -> Arg {
+    Arg::new("global")
+        .long("global")
+        .global(true)
+        .action(ArgAction::SetTrue)
+        .help("Use instance-wide settings or query all projects for reports.")
+}
+
 /// 只识别本地命令前缀。业务命令及其所有选项随后由同一份目录一次解析。
 pub(super) fn business_root(args: &[OsString]) -> Option<&str> {
     let mut words = options(args).filter_map(|arg| arg.to_str());
     let mut next = || loop {
         match words.next()? {
-            "--text" | "--json" | "--read-only" => (),
+            arg if bootstrap_flag(arg) => (),
             "--project" | "--scope" => {
                 words.next()?;
             }
@@ -527,16 +539,17 @@ pub(super) async fn list(
     Ok(())
 }
 
-// 工具声明依赖项目和作用域。在构造完整解析器前只预取这两项，解析后再核对。
-fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>)> {
-    // 登录前也要诊断跨命令层级的冲突；互斥关系只由 Options 定义。
+// 构造完整命令树之前先确认目录所需的项目、工具作用域及全局选择。
+fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>, bool)> {
+    // 登录前也要诊断跨命令层级的冲突；输出格式的互斥关系只由 Options 定义。
     // 预读会折叠命令层级，同名开关的重复校验留给完整命令树。
-    Options::augment_args(
+    let flags = Options::augment_args(
         Command::new("stravia")
+            .arg(global_arg())
             .no_binary_name(true)
             .args_override_self(true),
     )
-    .try_get_matches_from(options(args).filter(|s| *s == "--json" || *s == "--text"))
+    .try_get_matches_from(options(args).filter(|s| s.to_str().is_some_and(bootstrap_flag)))
     .map_err(|_| Error::Usage("Choose either --json or --text."))?;
     let mut words = options(args);
     let (mut project, mut scope) = (None, None);
@@ -561,12 +574,16 @@ fn selection(args: &[OsString]) -> Result<(Option<&str>, Option<&str>)> {
         }
         *slot = value;
     }
-    Ok((project, scope))
+    let global = flags.get_flag("global");
+    if global && project.is_some() {
+        return Err(Error::Usage("Choose either --global or --project."));
+    }
+    Ok((project, scope, global))
 }
 
 /// 每次只解析一份目录配置。全局操作不依赖目录项目或工具偏好。
 pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
-    let (project_arg, scope) = selection(args)?;
+    let (project_arg, scope, explicit_global) = selection(args)?;
     let (api, credentials, me) = Credentials::resume().await?;
     let config = DirectoryConfig::nearest();
     let project_result = config
@@ -575,10 +592,6 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .and_then(|c| c.select(&me, project_arg))
         .map(|(p, _)| p.id.as_str());
     let selected_id = project_result.as_ref().ok().copied();
-    let explicit_global = options(args).any(|arg| arg == "--global");
-    if explicit_global && project_arg.is_some() {
-        return Err(Error::Usage("Choose either --global or --project."));
-    }
     let (mut entries, capabilities) = Management::load(
         &api,
         &credentials,
@@ -632,13 +645,7 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
         .iter()
         .any(|e| matches!(&e.action, Action::Admin(op) if op.supports_global()))
     {
-        command = command.arg(
-            Arg::new("global")
-                .long("global")
-                .global(true)
-                .action(ArgAction::SetTrue)
-                .help("Use instance-wide settings or query all projects for reports."),
-        );
+        command = command.arg(global_arg());
     }
     let matches = match tree(command, &entries, "").try_get_matches_from(args) {
         Ok(matches) => matches,
@@ -740,10 +747,53 @@ pub(super) async fn run(args: &[OsString], root: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn global_preserves_business_root_and_local_commands() {
+        for words in [
+            "stravia --global stats overview",
+            "stravia stats overview --global",
+            "stravia --read-only --global help stats",
+            "stravia help --global stats",
+            "stravia --global stats --help",
+        ] {
+            let args: Vec<_> = words.split_whitespace().map(OsString::from).collect();
+            assert_eq!(business_root(&args), Some("stats"), "{words}");
+            assert_eq!(selection(&args).unwrap(), (None, None, true));
+        }
+        for words in [
+            "stravia --global status",
+            "stravia --global project bind",
+            "stravia --global -- stats",
+            "stravia --global --help",
+        ] {
+            let args: Vec<_> = words.split_whitespace().map(OsString::from).collect();
+            assert_eq!(business_root(&args), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn global_conflicts_with_project_before_login_but_not_after_separator() {
+        for words in [
+            "stravia --global stats --project=a",
+            "stravia --project a stats --global",
+        ] {
+            let args: Vec<_> = words.split_whitespace().map(OsString::from).collect();
+            assert!(matches!(
+                selection(&args),
+                Err(Error::Usage("Choose either --global or --project."))
+            ));
+        }
+        assert_eq!(
+            selection(&["stravia", "--project=a", "search", "--", "--global"].map(OsString::from))
+                .unwrap(),
+            (Some("a"), None, false)
+        );
+    }
+
+    #[test]
     fn search_after_separator_is_not_an_output_option() -> Result<()> {
         let args = ["stravia", "--json", "search", "--", "--text"].map(OsString::from);
         assert_eq!(business_root(&args), Some("search"));
-        assert_eq!(selection(&args)?, (None, None));
+        assert_eq!(selection(&args)?, (None, None, false));
         let matches = Options::augment_args(Command::new("stravia"))
             .subcommand(Command::new("search").arg(Arg::new("query").required(true)))
             .try_get_matches_from(args)
@@ -767,7 +817,7 @@ mod tests {
             ["stravia", "--json", "search", "foo", "--json"],
             ["stravia", "--text", "tools", "list", "--text"],
         ] {
-            assert_eq!(selection(&args.map(OsString::from))?, (None, None));
+            assert_eq!(selection(&args.map(OsString::from))?, (None, None, false));
         }
         Ok(())
     }

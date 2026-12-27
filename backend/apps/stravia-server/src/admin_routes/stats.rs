@@ -239,6 +239,20 @@ pub(super) fn resolve_project_filter_param<'a>(
     }
 }
 
+fn window_and_filter(
+    start_at: Option<i64>,
+    end_at: Option<i64>,
+    provider_ids: Option<&str>,
+    api_key_ids: Option<&str>,
+    worker_ids: Option<&str>,
+    project_id: Option<&str>,
+    project_ids: Option<&str>,
+) -> Result<(StatsWindow, StatsFilter), StatsQueryError> {
+    let projects = resolve_project_filter_param(project_id, project_ids)?;
+    let filter = StatsFilter::from_query_params(provider_ids, api_key_ids, worker_ids, projects)?;
+    Ok((StatsWindow { start_at, end_at }, filter))
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 #[serde(deny_unknown_fields)]
@@ -258,24 +272,16 @@ async fn stats_overview(
     State(gw): State<Gateway>,
     Query(params): Query<OverviewParams>,
 ) -> impl IntoResponse {
-    let window = StatsWindow {
-        start_at: params.start_at,
-        end_at: params.end_at,
-    };
-    let project_param = match resolve_project_filter_param(
-        params.project_id.as_deref(),
-        params.project_ids.as_deref(),
-    ) {
-        Ok(value) => value,
-        Err(error) => return stats_error(error.into()),
-    };
-    let filter = match StatsFilter::from_query_params(
+    let (window, filter) = match window_and_filter(
+        params.start_at,
+        params.end_at,
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
-        project_param,
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
     ) {
-        Ok(filter) => filter,
+        Ok(query) => query,
         Err(error) => return stats_error(error.into()),
     };
     match gw.admin().get_stats_overview(window, filter).await {
@@ -304,24 +310,16 @@ async fn stats_series(
     State(gw): State<Gateway>,
     Query(params): Query<SeriesParams>,
 ) -> impl IntoResponse {
-    let window = StatsWindow {
-        start_at: params.start_at,
-        end_at: params.end_at,
-    };
-    let project_param = match resolve_project_filter_param(
-        params.project_id.as_deref(),
-        params.project_ids.as_deref(),
-    ) {
-        Ok(value) => value,
-        Err(error) => return stats_error(error.into()),
-    };
-    let filter = match StatsFilter::from_query_params(
+    let (window, filter) = match window_and_filter(
+        params.start_at,
+        params.end_at,
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
-        project_param,
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
     ) {
-        Ok(filter) => filter,
+        Ok(query) => query,
         Err(error) => return stats_error(error.into()),
     };
     match gw
@@ -355,24 +353,16 @@ async fn stats_by_model(
     State(gw): State<Gateway>,
     Query(params): Query<ModelStatsParams>,
 ) -> impl IntoResponse {
-    let window = StatsWindow {
-        start_at: params.start_at,
-        end_at: params.end_at,
-    };
-    let project_param = match resolve_project_filter_param(
-        params.project_id.as_deref(),
-        params.project_ids.as_deref(),
-    ) {
-        Ok(value) => value,
-        Err(error) => return stats_error(error.into()),
-    };
-    let filter = match StatsFilter::from_query_params(
+    let (window, filter) = match window_and_filter(
+        params.start_at,
+        params.end_at,
         params.provider_ids.as_deref(),
         params.api_key_ids.as_deref(),
         params.worker_ids.as_deref(),
-        project_param,
+        params.project_id.as_deref(),
+        params.project_ids.as_deref(),
     ) {
-        Ok(filter) => filter,
+        Ok(query) => query,
         Err(error) => return stats_error(error.into()),
     };
     let group_by = match StatsModelGroupBy::from_query_param(params.group_by.as_deref()) {

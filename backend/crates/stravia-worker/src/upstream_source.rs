@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use flate2::read::GzDecoder;
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1097,29 +1097,40 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
         if let Some(etag) = if_none_match {
             req = req.header(reqwest::header::IF_NONE_MATCH, etag);
         }
-        let resp = req.send().await?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("GitHub tree request failed"))?;
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(None);
         }
-        let resp = resp.error_for_status()?;
+        anyhow::ensure!(resp.status().is_success(), "GitHub tree request failed");
         let etag = resp
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
-        let tree_json: serde_json::Value = resp.json().await?;
+        let tree_json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid GitHub tree JSON"))?;
+        anyhow::ensure!(
+            tree_json.get("truncated").and_then(|v| v.as_bool()) == Some(false),
+            "incomplete GitHub tree"
+        );
         let entries = tree_json
             .get("tree")
             .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| anyhow::anyhow!("invalid GitHub tree"))?;
 
         let mut spec_paths = Vec::new();
         let mut has_licenses_md = false;
         for entry in entries {
-            let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
-                continue;
-            };
+            let path = entry
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("invalid GitHub tree entry"))?;
             if path.starts_with("model_specs/") && path.ends_with(".json") {
                 spec_paths.push(path.to_owned());
             } else if path == "docs/model_licenses.md" {
@@ -1127,7 +1138,7 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
             }
         }
 
-        // Concurrent bounded fan-out for all model_specs/*.json files (16x faster than serial).
+        // Only a complete set of specs can be cached under the tree ETag. Hub and license data are optional.
         let specs: Vec<serde_json::Value> = stream::iter(spec_paths)
             .map(|path| {
                 let raw_url = format!(
@@ -1141,29 +1152,27 @@ impl WorkerEngineUpstreamSource for GitHubAudioCppSource {
                         .timeout(Duration::from_secs(10))
                         .send()
                         .await
-                        .ok()?;
-                    if !raw_resp.status().is_success() {
-                        return None;
-                    }
-                    let mut spec_val = raw_resp.json::<serde_json::Value>().await.ok()?;
-                    if let Some(obj) = spec_val.as_object_mut()
-                        && !obj.contains_key("family")
-                    {
-                        let stem = path
-                            .trim_start_matches("model_specs/")
-                            .trim_end_matches(".json");
-                        obj.insert(
-                            "family".to_owned(),
-                            serde_json::Value::String(stem.to_owned()),
-                        );
-                    }
-                    Some(spec_val)
+                        .map_err(|_| anyhow::anyhow!("model spec request failed"))?;
+                    anyhow::ensure!(raw_resp.status().is_success(), "model spec request failed");
+                    let mut spec = raw_resp
+                        .json::<serde_json::Map<String, serde_json::Value>>()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("invalid model spec JSON"))?;
+                    let family = spec.entry("family").or_insert_with(|| {
+                        path.trim_start_matches("model_specs/")
+                            .trim_end_matches(".json")
+                            .into()
+                    });
+                    anyhow::ensure!(
+                        family.as_str().is_some_and(|name| !name.is_empty()),
+                        "invalid model spec family"
+                    );
+                    Ok(serde_json::Value::Object(spec))
                 }
             })
             .buffer_unordered(SPEC_FETCH_CONCURRENCY)
-            .filter_map(|opt| async move { opt })
-            .collect()
-            .await;
+            .try_collect()
+            .await?;
 
         let licenses_fut = async {
             if has_licenses_md {
@@ -1778,6 +1787,83 @@ mod tests {
                 "audio-cpp/audio.cpp-gguf".to_owned()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn github_requires_complete_tree_and_all_listed_specs() -> anyhow::Result<()> {
+        use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
+        use serde_json::json;
+
+        let app = Router::new().fallback(|req: Request| async move {
+            let path = req.uri().path();
+            if path.starts_with("/repos/") {
+                if req
+                    .headers()
+                    .get("if-none-match")
+                    .is_some_and(|v| v == "\"current\"")
+                {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                let tree = match path.rsplit('/').next().unwrap() {
+                    "missing" => json!({"truncated":false}),
+                    "truncated" => json!({"truncated":true,"tree":[]}),
+                    "malformed" => json!({"truncated":false,"tree":[{}]}),
+                    "empty" => json!({"truncated":false,"tree":[]}),
+                    _ => json!({"truncated":false,"tree":[
+                        {"path":"model_specs/a.json","type":"blob"},
+                        {"path":"model_specs/b.json","type":"blob"}
+                    ]}),
+                };
+                return ([("etag", "\"current\"")], Json(tree)).into_response();
+            }
+            if path.ends_with("/partial/model_specs/b.json") {
+                return (StatusCode::BAD_GATEWAY, "private detail").into_response();
+            }
+            if path.ends_with("/invalid/model_specs/b.json") {
+                return "invalid JSON".into_response();
+            }
+            Json(json!({"packages":[]})).into_response()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = GitHubAudioCppSource::with_base_urls(
+            reqwest::Client::new(),
+            &base,
+            &base,
+            &base,
+            &base,
+        );
+        for tag in ["truncated", "missing", "malformed", "partial", "invalid"] {
+            let error = source
+                .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, tag, None)
+                .await
+                .expect_err("incomplete catalog must not be cached");
+            let message = format!("{error:#}");
+            assert!(
+                message.len() < 128
+                    && !message.contains(&base)
+                    && !message.contains("private detail")
+            );
+        }
+        let empty = source
+            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "empty", None)
+            .await?
+            .unwrap();
+        assert_eq!(empty.specs_json, json!([]));
+        let full = source
+            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "full", None)
+            .await?
+            .unwrap();
+        assert_eq!(full.specs_json.as_array().unwrap().len(), 2);
+        assert!(
+            source
+                .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "full", full.etag.as_deref())
+                .await?
+                .is_none()
+        );
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
