@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use axum::Json;
+use crate::proxy::error_envelope::ProtocolErrorEnvelope;
+use crate::proxy::ingress::ProtocolJson;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -163,7 +164,7 @@ fn websocket_ingress(
 /// Authenticate and validate connection-scoped headers before upgrading. Invalid
 /// plugin declarations return HTTP 400; each response.create uses the same headers.
 pub async fn handler(
-    upgrade: Upgrade,
+    upgrade: Result<Upgrade, Response>,
     State(gateway): State<Gateway>,
     headers: HeaderMap,
     origins: Option<Extension<AllowedWebSocketOrigins>>,
@@ -180,14 +181,36 @@ pub async fn handler(
             .is_some_and(|origins| origins.allows(origin))
     {
         let ingress = handshake_ingress(&gateway, &headers);
-        let response = (StatusCode::FORBIDDEN, "WebSocket Origin is not allowed.").into_response();
+        let response = super::responses::protocol_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            None,
+            "WebSocket Origin is not allowed.",
+        );
         return crate::proxy::ingress::observation::reject(
             ingress,
             "protocol",
-            "origin_forbidden",
+            "origin_not_allowed",
             response,
         );
     }
+    let upgrade = match upgrade {
+        Ok(upgrade) => upgrade,
+        Err(rejection) => {
+            let status = rejection.status();
+            let code = if status.is_server_error() {
+                "server_error"
+            } else {
+                "invalid_request"
+            };
+            return crate::proxy::ingress::observation::reject(
+                handshake_ingress(&gateway, &headers),
+                "protocol",
+                code,
+                super::responses::protocol_error(status, code, None, "WebSocket upgrade failed."),
+            );
+        }
+    };
     if let Err(response) = super::responses::authenticate(&gateway, &headers).await {
         let ingress = handshake_ingress(&gateway, &headers);
         return crate::proxy::ingress::observation::reject(
@@ -643,11 +666,7 @@ async fn serve(
                 Message::Frame(_) => {}
                 Message::Binary(payload) => {
                     let ingress = websocket_ingress(&gateway, pending_handshake.take());
-                    ingress.record_debug(|| ws_wire(
-                        "client_to_platform",
-                        "binary",
-                        serde_json::json!({"encoding":"base64","data":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &payload)}),
-                    ));
+                    ingress.record_debug(|| binary_observation(payload.len()));
                     if send_error(
                         &outgoing,
                         400,
@@ -778,7 +797,7 @@ async fn forward_response(
         State(gateway),
         Extension(context.clone()),
         headers,
-        Ok(Json(body)),
+        ProtocolJson(Ok(body)),
     )
     .await;
     let rejection_observer =
@@ -1129,17 +1148,24 @@ async fn send_connection_limit_error(outgoing: &mpsc::Sender<OutgoingMessage>) -
     .await
 }
 
+fn binary_observation(byte_len: usize) -> crate::interaction_observation::RunEvent {
+    ws_wire(
+        "client_to_platform",
+        "binary",
+        crate::proxy::ingress::omitted("binary_frame_unsupported", byte_len),
+    )
+}
+
 fn error_body(status: u16, code: &str, message: &str) -> Value {
-    serde_json::json!({
-        "type": "error",
-        "status": status,
-        "error": {
-            "type": "invalid_request",
-            "code": code,
-            "message": message,
-            "param": null
-        }
-    })
+    let mut body = ProtocolErrorEnvelope::new(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        code,
+        message,
+    )
+    .body(OPEN_RESPONSES_2026_04_24.protocol);
+    body["type"] = "error".into();
+    body["status"] = status.into();
+    body
 }
 
 async fn send_error(
@@ -1242,6 +1268,25 @@ mod tests {
         drop(buffer);
         assert_eq!(messages[0], r#"{"delta":"世界"}"#);
         assert_eq!(messages[1], r#"{"delta":"next"}"#);
+    }
+
+    #[test]
+    fn binary_wire_has_only_length_and_reason() {
+        let crate::interaction_observation::RunEvent::Wire {
+            payload: crate::interaction_observation::WirePayload::Json(value),
+            ..
+        } = binary_observation(4096)
+        else {
+            panic!("expected JSON omission")
+        };
+        assert_eq!(
+            value,
+            serde_json::json!({"omitted":true,"reason":"binary_frame_unsupported","byte_len":4096})
+        );
+        assert_eq!(
+            error_body(500, "server_error", "failed")["error"]["type"],
+            "server_error"
+        );
     }
 
     #[tokio::test]

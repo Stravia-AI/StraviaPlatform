@@ -1,11 +1,11 @@
 //! Thin ingress shell: POST /v1/responses
 
-use axum::Json;
-use axum::body::to_bytes;
-use axum::extract::{State, rejection::JsonRejection};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use crate::proxy::{error_envelope::ProtocolErrorEnvelope, ingress::ProtocolJson};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use serde_json::Value;
+use stravia_runtime_contract::protocol::ids::Protocol;
 
 use crate::Gateway;
 use crate::proxy::context::RequestContext;
@@ -17,12 +17,12 @@ use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
 use stravia_runtime_contract::protocol::ir::RawEnvelope;
 
 /// 只决定原始 Wire 能否进入诊断队列。是否允许回放由解码后的 IR 统一裁决。
-pub(super) fn observed_input(
+pub(in crate::proxy::ingress) fn observed_input(
     body: Option<&Value>,
     raw: bytes::Bytes,
 ) -> crate::interaction_observation::WirePayload {
     let Some(body) = body else {
-        return serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"invalid_json"}).into();
+        return crate::proxy::ingress::omitted("invalid_json", raw.len()).into();
     };
     if body
         .get("input")
@@ -48,46 +48,19 @@ pub async fn handler(
     State(gw): State<Gateway>,
     mut ctx: axum::extract::Extension<RequestContext>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: ProtocolJson<Value>,
 ) -> Response {
     ctx.ingress_protocol = OPEN_RESPONSES_2026_04_24;
-    let mut observer = observation::begin(
+    let observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         "/v1/responses",
         OPEN_RESPONSES_2026_04_24,
     );
-    let raw = ctx
-        .extensions
-        .take::<crate::proxy::server::ResponsesCapture>();
-    if raw.is_some() || body.is_err() {
-        observer.record_debug(|| crate::interaction_observation::RunEvent::Wire {
-            direction: "client_to_platform".into(),
-            transport: "http".into(),
-            protocol: OPEN_RESPONSES_2026_04_24.to_string(),
-            message_type: "body_chunk".into(),
-            model_turn_id: None,
-            attempt_id: None,
-            status_code: None,
-            url: None,
-            headers: crate::flight_recorder::WireHeaders::Empty,
-            payload: observed_input(
-                body.as_ref().ok().map(|json| &json.0),
-                raw.map(|capture| capture.0).unwrap_or_default(),
-            ),
-        });
-    }
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(rejection) => {
-            return observation::reject(
-                observer,
-                "decode",
-                "invalid_json",
-                json_rejection(rejection),
-            );
-        }
+    let (body, mut observer) = match body.observed(&ctx, observer) {
+        Ok(value) => value,
+        Err(response) => return *response,
     };
     observation::record_unknown_fields(&mut observer, OPEN_RESPONSES_2026_04_24, &body);
     if !has_unambiguous_bearer(&headers) {
@@ -149,7 +122,7 @@ pub async fn handler(
             ),
         );
     }
-    let response = dispatch_pipeline(
+    dispatch_pipeline(
         gw,
         observer,
         headers,
@@ -158,8 +131,7 @@ pub async fn handler(
         OPEN_RESPONSES_2026_04_24,
         ctx.0,
     )
-    .await;
-    normalize_error_response(response).await
+    .await
 }
 
 pub(crate) fn classify_standalone_compaction(
@@ -242,47 +214,18 @@ pub(super) async fn authenticate(
         .await
     {
         Ok(_) => Ok(()),
-        Err(error) => Err(Box::new(normalize_error_response(error.render(None)).await)),
+        Err(error) => Err(Box::new(
+            ProtocolErrorEnvelope::from(error).response(Protocol::OpenResponses),
+        )),
     }
 }
 
 pub(super) fn authentication_error() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        Json(serde_json::json!({
-            "error": {
-                "type": "authentication_error",
-                "code": "invalid_authentication",
-                "param": "authorization",
-                "message": "Authorization must contain exactly one non-empty Bearer token.",
-            }
-        })),
-    )
-        .into_response()
-}
-
-fn json_rejection(rejection: JsonRejection) -> Response {
-    if rejection.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
-        return protocol_error(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
-            Some("content_type"),
-            "Content-Type must be application/json.",
-        );
-    }
-    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        return protocol_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request_too_large",
-            None,
-            "Request body exceeds the 140 MiB limit.",
-        );
-    }
     protocol_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_request",
-        None,
-        "Request body must be valid JSON.",
+        StatusCode::UNAUTHORIZED,
+        "invalid_authentication",
+        Some("authorization"),
+        "Authorization must contain exactly one non-empty Bearer token.",
     )
 }
 
@@ -292,138 +235,9 @@ pub(crate) fn protocol_error(
     param: Option<&'static str>,
     message: impl Into<String>,
 ) -> Response {
-    protocol_error_with_retryable(status, code, param, message, false)
-}
-
-fn protocol_error_with_retryable(
-    status: StatusCode,
-    code: &'static str,
-    param: Option<&'static str>,
-    message: impl Into<String>,
-    non_retryable: bool,
-) -> Response {
-    let message = message.into();
-    let error_type = if matches!(
-        code,
-        "allowance_suspended" | "api_key_spend_limit_reached" | "user_spend_limit_reached"
-    ) {
-        "insufficient_quota"
-    } else if matches!(code, "unsupported_feature" | "input_modality_unsupported") {
-        "invalid_request"
-    } else {
-        code
-    };
-    let mut error = serde_json::Map::from_iter([
-        ("code".into(), Value::String(code.into())),
-        ("message".into(), Value::String(message)),
-        ("param".into(), param.map(Into::into).unwrap_or(Value::Null)),
-        ("type".into(), Value::String(error_type.into())),
-    ]);
-    if non_retryable {
-        error.insert("retryable".into(), Value::Bool(false));
-    }
-    (status, Json(serde_json::json!({ "error": error }))).into_response()
-}
-
-pub(super) async fn normalize_error_response(response: Response) -> Response {
-    let status = response.status();
-    if status.is_success()
-        || response
-            .extensions()
-            .get::<crate::instance_window::WindowError>()
-            .is_some()
-        || response
-            .extensions()
-            .get::<crate::model_turn::UpstreamErrorResponse>()
-            .is_some()
-    {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    let body = to_bytes(body, 1024 * 1024).await.unwrap_or_default();
-    let decoded = serde_json::from_slice::<Value>(&body).ok();
-    let message = decoded
-        .as_ref()
-        .and_then(|body| body.pointer("/error/message"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            status
-                .canonical_reason()
-                .unwrap_or("Request failed")
-                .to_owned()
-        });
-    let existing_code = decoded
-        .as_ref()
-        .and_then(|body| body.pointer("/error/code"))
-        .and_then(Value::as_str)
-        .and_then(|code| match code {
-            "allowance_suspended" => Some("allowance_suspended"),
-            "api_key_spend_limit_reached" => Some("api_key_spend_limit_reached"),
-            "user_spend_limit_reached" => Some("user_spend_limit_reached"),
-            "sealed_agent_message_unsupported" => Some("sealed_agent_message_unsupported"),
-            "invalid_request" => Some("invalid_request"),
-            "invalid_skip_injection" => Some("invalid_skip_injection"),
-            "input_modality_unsupported" => Some("input_modality_unsupported"),
-            "native_image_generation_unsupported" => Some("native_image_generation_unsupported"),
-            "unsupported_feature" => Some("unsupported_feature"),
-            "previous_response_not_found" => Some("previous_response_not_found"),
-            "item_reference_not_found" => Some("item_reference_not_found"),
-            "item_reference_ambiguous" => Some("item_reference_ambiguous"),
-            "web_search_unavailable" => Some("web_search_unavailable"),
-            "response_in_progress" => Some("response_in_progress"),
-            "compaction_unsupported" => Some("compaction_unsupported"),
-            "compaction_target_mismatch" => Some("compaction_target_mismatch"),
-            "compaction_conflict" => Some("compaction_conflict"),
-            "compaction_unavailable" => Some("compaction_unavailable"),
-            "compaction_storage_failed" => Some("compaction_storage_failed"),
-            "invalid_compaction_state" => Some("invalid_compaction_state"),
-            "invalid_compaction_response" => Some("invalid_compaction_response"),
-            other => stravia_runtime_contract::redaction::canonical_redaction_error_code(other),
-        });
-    let code = existing_code.unwrap_or(match status {
-        StatusCode::BAD_REQUEST => "invalid_request",
-        StatusCode::UNAUTHORIZED => "authentication_error",
-        StatusCode::FORBIDDEN => "permission_denied",
-        StatusCode::NOT_FOUND => "not_found",
-        StatusCode::CONFLICT => "response_in_progress",
-        StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
-        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
-        StatusCode::UNPROCESSABLE_ENTITY => "unsupported_feature",
-        StatusCode::TOO_MANY_REQUESTS => "rate_limit_exceeded",
-        StatusCode::BAD_GATEWAY => "invalid_upstream_response",
-        StatusCode::SERVICE_UNAVAILABLE => "provider_unavailable",
-        _ => "internal_error",
-    });
-    let param = existing_code.and_then(|_| {
-        decoded
-            .as_ref()
-            .and_then(|body| body.pointer("/error/param"))
-            .and_then(Value::as_str)
-            .and_then(|param| match param {
-                "background" => Some("background"),
-                "content_type" => Some("content_type"),
-                "input" => Some("input"),
-                "previous_response_id" => Some("previous_response_id"),
-                "stream" => Some("stream"),
-                _ => None,
-            })
-    });
-    let non_retryable = decoded
-        .as_ref()
-        .and_then(|body| body.pointer("/error/retryable"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let mut normalized = protocol_error_with_retryable(status, code, param, message, non_retryable);
-    for name in [
-        header::RETRY_AFTER,
-        header::HeaderName::from_static("x-request-id"),
-    ] {
-        if let Some(value) = parts.headers.get(&name) {
-            normalized.headers_mut().insert(name, value.clone());
-        }
-    }
-    normalized
+    let mut error = ProtocolErrorEnvelope::new(status, code, &message.into());
+    error.param = param;
+    error.response(Protocol::OpenResponses)
 }
 
 fn decode_error_response(error: &impl std::fmt::Display) -> Response {
@@ -448,6 +262,8 @@ fn decode_error_response(error: &impl std::fmt::Display) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::error_envelope::project;
+    use axum::body::to_bytes;
 
     #[test]
     fn agent_message_trace_omits_sealed_input_only() {
@@ -467,7 +283,7 @@ mod tests {
         };
         assert_eq!(
             invalid,
-            serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"invalid_json"})
+            serde_json::json!({"omitted":true,"reason":"invalid_json","byte_len":raw.len()})
         );
         assert!(
             matches!(observed_input(Some(&serde_json::json!({"input":"gAAAAABsynthetic"})), raw.clone()), crate::interaction_observation::WirePayload::Bytes(bytes) if bytes == raw)
@@ -515,13 +331,12 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_failures_are_normalized_to_dated_error_envelopes() {
-        let response = crate::error::GatewayError::upstream_status(
+        let error = crate::error::GatewayError::upstream_status(
             "provider",
             502,
             Some("malformed response".into()),
-        )
-        .render(None);
-        let response = normalize_error_response(response).await;
+        );
+        let response = ProtocolErrorEnvelope::from(error).response(Protocol::OpenResponses);
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body = to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -553,18 +368,9 @@ mod tests {
         ];
 
         for (expected_status, expected_code) in cases {
-            let raw = (
-                expected_status,
-                Json(serde_json::json!({
-                    "error": {
-                        "code": expected_code,
-                        "message": format!("local {expected_code}"),
-                        "retryable": false,
-                    }
-                })),
-            )
-                .into_response();
-            let normalized = normalize_error_response(raw).await;
+            let raw = ProtocolErrorEnvelope::new(expected_status, expected_code, "local error")
+                .response(Protocol::OpenAICompatible);
+            let normalized = project(raw, Protocol::OpenResponses);
             assert_eq!(normalized.status(), expected_status, "{expected_code}");
             let body = to_bytes(normalized.into_body(), 1024 * 1024)
                 .await

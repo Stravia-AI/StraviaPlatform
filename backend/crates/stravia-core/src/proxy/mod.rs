@@ -1,6 +1,7 @@
 pub(crate) mod artifacts;
 pub mod context;
 pub(crate) mod dispatcher;
+mod error_envelope;
 pub mod handler;
 pub mod ingress;
 pub mod planner;

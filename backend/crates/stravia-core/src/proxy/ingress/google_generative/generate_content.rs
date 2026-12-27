@@ -1,9 +1,12 @@
 //! Thin ingress shell: POST /v1beta/models/:model_action
 
-use axum::Json;
-use axum::extract::{Path, Query, State, rejection::JsonRejection};
+use crate::proxy::{
+    error_envelope::{CanonicalErrorCode as Code, ProtocolErrorEnvelope},
+    ingress::ProtocolJson,
+};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::http::{HeaderMap, HeaderValue};
-use axum::response::IntoResponse;
 use axum::response::Response;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -47,35 +50,21 @@ pub async fn handler(
     headers: HeaderMap,
     Path(model_action): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    body: Result<Json<Value>, JsonRejection>,
+    body: ProtocolJson<Value>,
 ) -> Response {
     ctx.ingress_protocol = GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
     let path = format!("/v1beta/models/{model_action}");
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(rejection) => {
-            let observer = observation::begin(
-                &gw,
-                &ctx,
-                "POST",
-                &path,
-                GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
-            );
-            return observation::reject(
-                observer,
-                "decode",
-                "invalid_json",
-                rejection.into_response(),
-            );
-        }
-    };
-    let mut observer = observation::begin(
+    let observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         &path,
         GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
     );
+    let (body, mut observer) = match body.observed(&ctx, observer) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
     observation::record_unknown_fields(&mut observer, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA, &body);
     let (model, action) = match model_action.rsplit_once(':') {
         Some((m, a)) => (m.to_string(), a.to_string()),
@@ -89,9 +78,12 @@ pub async fn handler(
                 observer,
                 "decode",
                 "unsupported_action",
-                crate::proxy::dispatcher::decode_error_response(format!(
-                    "unsupported Gemini action: :{action}; expected :generateContent or :streamGenerateContent"
-                )),
+                ProtocolErrorEnvelope::new(
+                    StatusCode::BAD_REQUEST,
+                    Code::UnsupportedAction,
+                    "Expected :generateContent or :streamGenerateContent.",
+                )
+                .response(ctx.ingress_protocol.protocol),
             );
         }
     };
@@ -132,19 +124,22 @@ pub async fn handler(
         ))
         .await;
         cancel_guard.disarm();
-        return response;
+        return crate::proxy::error_envelope::project(response, ctx.ingress_protocol.protocol);
     }
 
     let request = match GoogleDecoder.decode_with_model(body, &model, is_stream) {
         Ok(r) => r,
-        Err(error) => {
+        Err(_) => {
             return observation::reject(
                 observer,
                 "decode",
                 "invalid_request",
-                crate::proxy::dispatcher::decode_error_response(format!(
-                    "invalid request: Gemini decode error: {error}"
-                )),
+                ProtocolErrorEnvelope::new(
+                    StatusCode::BAD_REQUEST,
+                    Code::InvalidRequest,
+                    "Invalid Gemini request.",
+                )
+                .response(ctx.ingress_protocol.protocol),
             );
         }
     };

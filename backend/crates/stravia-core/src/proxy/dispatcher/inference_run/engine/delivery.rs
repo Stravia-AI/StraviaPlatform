@@ -20,6 +20,7 @@ use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 
 use super::RoundOutcome;
+use crate::proxy::error_envelope::{CanonicalErrorCode as Code, ProtocolErrorEnvelope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeliveryProgress {
@@ -94,6 +95,7 @@ pub(super) struct LiveStreamSink {
     commit: Option<tokio::sync::oneshot::Receiver<()>>,
     terminal_delivery: Option<tokio::sync::oneshot::Receiver<i64>>,
     committed: bool,
+    error_delivered: bool,
 }
 
 impl DeliveryAdapter {
@@ -150,6 +152,7 @@ impl DeliveryAdapter {
                 commit: Some(commit),
                 terminal_delivery: Some(terminal_delivery),
                 committed: false,
+                error_delivered: false,
             }),
         }
     }
@@ -195,16 +198,10 @@ impl DeliveryAdapter {
                             progress: BufferedDeliveryProgress::Prepared,
                         }
                     }
-                    Err(error) => {
-                        let output = protocol_error_json(*ingress, &error);
-                        BufferedDelivery {
-                            response: json_value_response(
-                                protocol_error_classification(&error).0,
-                                &output,
-                            ),
-                            progress: BufferedDeliveryProgress::ProtocolFailed,
-                        }
-                    }
+                    Err(error) => BufferedDelivery {
+                        response: transform_failure(&error).response(ingress.protocol),
+                        progress: BufferedDeliveryProgress::ProtocolFailed,
+                    },
                 }
             }
             Self::Stream {
@@ -219,12 +216,15 @@ impl DeliveryAdapter {
                     "live stream cannot be delivered as one body"
                 );
                 let mut parts = Vec::new();
-                let result = encoder
-                    .encode_deltas(&super::ai_response_to_deltas(response))
-                    .and_then(|mut events| {
-                        events.extend(encoder.finish()?);
-                        Ok(events)
-                    });
+                let result = encode_events(
+                    ingress.protocol,
+                    encoder,
+                    &super::ai_response_to_deltas(response),
+                )
+                .and_then(|mut events| {
+                    events.extend(encoder.finish()?);
+                    Ok(events)
+                });
                 let progress = match result {
                     Ok(events) => {
                         for event in events {
@@ -234,7 +234,9 @@ impl DeliveryAdapter {
                     }
                     Err(error) => {
                         *failed = true;
-                        parts.push(protocol_error_event(*ingress, &error).to_sse_string());
+                        for event in failure_events(ingress.protocol, encoder, &error) {
+                            parts.push(event.to_sse_string());
+                        }
                         BufferedDeliveryProgress::ProtocolFailed
                     }
                 };
@@ -259,7 +261,7 @@ impl DeliveryAdapter {
         before_terminal: Option<&mut (dyn FnMut(Vec<AiItem>) + Send)>,
     ) -> DeliveryProgress {
         let Self::Stream {
-            ingress: _,
+            ingress,
             encoder,
             failed,
             live,
@@ -271,21 +273,17 @@ impl DeliveryAdapter {
         if *failed {
             return DeliveryProgress::ProtocolFailed;
         }
-        let events = match encoder.encode_deltas(deltas) {
+        let sink = live.as_mut().expect("live stream sink");
+        if sink.error_delivered {
+            return DeliveryProgress::Sent;
+        }
+        let events = match encode_events(ingress.protocol, encoder, deltas) {
             Ok(events) => events,
             Err(error) => {
-                let terminal_events =
-                    encoder.fail(stravia_runtime_contract::protocol::ir::AiError::new(
-                        stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
-                        format!("{}: {error}", protocol_error_classification(&error).1),
-                    ));
+                let terminal_events = failure_events(ingress.protocol, encoder, &error);
                 *failed = true;
                 for event in terminal_events {
-                    let progress = send_event(
-                        live.as_mut().expect("live stream sink"),
-                        event.to_sse_string(),
-                    )
-                    .await;
+                    let progress = send_event(sink, event.to_sse_string()).await;
                     if progress != DeliveryProgress::Sent {
                         return progress;
                     }
@@ -293,6 +291,12 @@ impl DeliveryAdapter {
                 return DeliveryProgress::ProtocolFailed;
             }
         };
+        sink.error_delivered = matches!(
+            ingress.protocol,
+            Protocol::AnthropicMessages | Protocol::GoogleGemini
+        ) && deltas
+            .iter()
+            .any(|delta| matches!(delta, AiStreamDelta::StreamError { .. }));
         // Done 会冲刷最后的签名和调用；在终帧可见前登记严格前缀栅栏。
         if let Some(stage) = before_terminal
             && let Some(output) = encoder.take_gemini_history()
@@ -317,6 +321,14 @@ impl DeliveryAdapter {
         stop_reason: String,
         before_terminal: Option<&mut (dyn FnMut(Vec<AiItem>) + Send)>,
     ) -> DeliveryProgress {
+        // Anthropic / Gemini 的错误帧本身就是终帧；Chat 仍须编码 failed 与 [DONE]。
+        if let Self::Stream {
+            live: Some(sink), ..
+        } = self
+            && sink.error_delivered
+        {
+            return DeliveryProgress::Sent;
+        }
         let done = [AiStreamDelta::Done { stop_reason }];
         let progress = self.send_batch(&done, before_terminal).await;
         if progress != DeliveryProgress::Sent {
@@ -481,46 +493,72 @@ fn protocol_error_classification(error: &TransformError) -> (StatusCode, &'stati
     }
 }
 
-fn protocol_error_json(ingress: ProtocolId, error: &TransformError) -> serde_json::Value {
+fn transform_failure(error: &TransformError) -> ProtocolErrorEnvelope {
     let (status, code) = protocol_error_classification(error);
-    let error_type = if status.is_server_error() {
-        match ingress.protocol {
-            Protocol::AnthropicMessages => "api_error",
-            _ => "server_error",
-        }
-    } else {
-        "invalid_request_error"
-    };
-    match ingress.protocol {
-        Protocol::AnthropicMessages => serde_json::json!({
-            "type": "error",
-            "error": {
-                "type": error_type,
-                "message": error.to_string(),
-                "code": code
-            }
-        }),
-        Protocol::OpenResponses => serde_json::json!({
-            "type": "error",
-            "code": code,
-            "message": error.to_string()
-        }),
-        _ => serde_json::json!({
-            "error": {
-                "code": code,
-                "message": error.to_string(),
-                "type": error_type
-            }
-        }),
-    }
+    ProtocolErrorEnvelope::new(status, code, "Protocol conversion failed.")
 }
 
-fn protocol_error_event(ingress: ProtocolId, error: &TransformError) -> SseEvent {
-    let event = match ingress.protocol {
-        Protocol::AnthropicMessages | Protocol::OpenResponses => Some("error"),
-        _ => None,
-    };
-    SseEvent::new(event, protocol_error_json(ingress, error).to_string())
+fn failure_events(
+    protocol: Protocol,
+    encoder: &mut StreamEncodeStage,
+    error: &TransformError,
+) -> Vec<SseEvent> {
+    let failure = transform_failure(error);
+    if protocol == Protocol::OpenResponses {
+        // 使用原编码器的序号、响应 ID 和已交付快照，不额外发送裸 error。
+        let mut events = encoder.fail(stravia_runtime_contract::protocol::ir::AiError::new(
+            stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
+            failure.message,
+        ));
+        events.retain(|event| event.event.as_deref() != Some("error"));
+        return events;
+    }
+    let name = (protocol == Protocol::AnthropicMessages).then_some("error");
+    let mut events = vec![SseEvent::new(name, failure.body(protocol).to_string())];
+    if protocol == Protocol::OpenAICompatible {
+        events.push(SseEvent::new(None, "[DONE]"));
+    }
+    events
+}
+
+fn encode_events(
+    protocol: Protocol,
+    encoder: &mut StreamEncodeStage,
+    deltas: &[AiStreamDelta],
+) -> Result<Vec<SseEvent>, TransformError> {
+    if protocol == Protocol::GoogleGemini
+        && let Some((index, error)) =
+            deltas
+                .iter()
+                .enumerate()
+                .find_map(|(index, delta)| match delta {
+                    AiStreamDelta::StreamError { error } => Some((index, error)),
+                    _ => None,
+                })
+    {
+        let mut events = encoder.encode_deltas(&deltas[..index])?;
+        let status = error
+            .status_code
+            .and_then(|value| StatusCode::from_u16(value).ok())
+            .filter(|status| status.as_u16() >= 400)
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        let failure =
+            match stravia_runtime_contract::redaction::platform_redaction_stream_error(error) {
+                Some((code, message)) => ProtocolErrorEnvelope::new(status, code, message),
+                None => ProtocolErrorEnvelope::new(
+                    status,
+                    Code::UpstreamStreamError,
+                    "Upstream stream failed.",
+                ),
+            };
+        events.push(SseEvent::new(None, failure.body(protocol).to_string()));
+        return Ok(events);
+    }
+    let mut events = encoder.encode_deltas(deltas)?;
+    if protocol == Protocol::OpenResponses {
+        events.retain(|event| event.event.as_deref() != Some("error"));
+    }
+    Ok(events)
 }
 
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -1041,14 +1079,12 @@ mod tests {
                 source: anyhow::anyhow!("malformed payload"),
             };
             assert_eq!(protocol_error_classification(&error), (status, code));
-            let body = protocol_error_json(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, &error);
+            let body = transform_failure(&error).body(Protocol::OpenAICompatible);
             assert_eq!(body["error"]["code"], code);
-            assert!(
-                body["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("malformed payload")
-            );
+            assert!(!body.to_string().contains("malformed payload"));
+            let google = transform_failure(&error).body(Protocol::GoogleGemini);
+            assert_eq!(google["error"]["code"], status.as_u16());
+            assert_eq!(google["error"]["details"][0]["reason"], code);
 
             let protocol_error = TransformError::Protocol {
                 endpoint: OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
@@ -1191,6 +1227,69 @@ mod tests {
         assert!(event.contains("visible"));
     }
 
+    #[test]
+    fn stream_errors_use_the_client_protocol() {
+        use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA as GEMINI;
+        use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
+        for ingress in [
+            GEMINI,
+            ANTHROPIC_MESSAGES_2023_06_01,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            OPEN_RESPONSES_2026_04_24,
+        ] {
+            let mut encoder = stream_encoder(ingress, ingress);
+            let mut error = AiError::new(AiErrorKind::StreamMidError, "upstream interrupted");
+            error.status_code = Some(503);
+            let events = encode_events(
+                ingress.protocol,
+                &mut encoder,
+                &[AiStreamDelta::StreamError { error }],
+            )
+            .unwrap();
+            let last = events.last().expect("error frame");
+            match ingress.protocol {
+                Protocol::GoogleGemini => {
+                    assert!(last.event.is_none());
+                    let body: serde_json::Value = serde_json::from_str(&last.data).unwrap();
+                    assert_eq!(body["error"]["status"], "UNAVAILABLE");
+                    assert_eq!(
+                        body["error"]["details"][0]["reason"],
+                        "upstream_stream_error"
+                    );
+                }
+                Protocol::AnthropicMessages => assert_eq!(last.event.as_deref(), Some("error")),
+                Protocol::OpenAICompatible => {
+                    let mut terminal = encoder
+                        .encode_deltas(&[AiStreamDelta::Done {
+                            stop_reason: "failed".into(),
+                        }])
+                        .unwrap();
+                    terminal.extend(encoder.finish().unwrap());
+                    assert!(
+                        terminal
+                            .iter()
+                            .any(|event| event.data.contains(r#""finish_reason":"failed""#))
+                    );
+                    assert_eq!(terminal.last().unwrap().data, "[DONE]");
+                    assert!(events.iter().any(|event| event.data.contains("\"error\"")));
+                }
+                Protocol::OpenResponses => {
+                    assert!(
+                        events
+                            .iter()
+                            .all(|event| event.event.as_deref() != Some("error"))
+                    );
+                    assert!(
+                        events
+                            .iter()
+                            .any(|event| event.event.as_deref() == Some("response.failed"))
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn open_responses_upstream_error_keeps_failed_terminal_sequence() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
@@ -1231,6 +1330,7 @@ mod tests {
         assert_eq!(progress, DeliveryProgress::Sent);
         assert!(wire.contains("already delivered"));
         assert!(wire.contains("event: response.failed"));
+        assert!(!wire.contains("event: error"));
         assert!(!wire.contains("event: response.completed"));
         assert!(wire.contains("data: [DONE]"));
     }

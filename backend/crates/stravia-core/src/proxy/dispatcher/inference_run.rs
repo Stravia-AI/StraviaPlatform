@@ -1235,38 +1235,7 @@ async fn execute_observed(
     }
     .execute()
     .await;
-    let response = if let Some(body) = response
-        .extensions()
-        .get::<crate::interaction_observation::FailureDiagnostic>()
-        .and_then(|diagnostic| {
-            use stravia_runtime_contract::protocol::ids::Protocol;
-            let message = diagnostic.message.as_deref().unwrap_or_default();
-            let code = match diagnostic.code.as_deref() {
-                Some("allowance_suspended") => "allowance_suspended",
-                Some("STRAVIA_SPEND_LIMIT" | "spend_limit") => "api_key_spend_limit_reached",
-                Some("STRAVIA_USER_SPEND_LIMIT" | "user_spend_limit") => "user_spend_limit_reached",
-                _ => return None,
-            };
-            Some(match ingress.protocol {
-                Protocol::AnthropicMessages => serde_json::json!({
-                    "type": "error",
-                    "error": {"type": "rate_limit_error", "message": message}
-                }),
-                Protocol::GoogleGemini => serde_json::json!({
-                    "error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": message}
-                }),
-                _ => serde_json::json!({
-                    "error": {"type": "insufficient_quota", "code": code, "message": message}
-                }),
-            })
-        }) {
-        let (mut parts, _) = response.into_parts();
-        parts.headers.remove(axum::http::header::RETRY_AFTER);
-        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-        Response::from_parts(parts, axum::body::Body::from(body.to_string()))
-    } else {
-        response
-    };
+    let response = crate::proxy::error_envelope::project(response, ingress.protocol);
     if !extensions.contains::<RunObserver>() && response.status().as_u16() >= 400 {
         root.record(
             "status",
@@ -1331,7 +1300,13 @@ async fn execute_observed(
 }
 
 pub(crate) fn decode_error_response(error: impl std::fmt::Display) -> Response {
-    engine::error_response(400, &error.to_string())
+    use crate::proxy::error_envelope::{CanonicalErrorCode, ProtocolErrorEnvelope};
+    ProtocolErrorEnvelope::new(
+        axum::http::StatusCode::BAD_REQUEST,
+        CanonicalErrorCode::InvalidRequest,
+        &error.to_string(),
+    )
+    .response(stravia_runtime_contract::protocol::ids::Protocol::OpenAICompatible)
 }
 
 #[cfg(test)]
