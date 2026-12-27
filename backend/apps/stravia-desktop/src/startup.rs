@@ -28,16 +28,24 @@ pub(crate) enum StartupStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartupStage {
     DataDirectory,
+    DatabaseUpgrade,
     Gateway,
     Session,
     Http,
     Desktop,
 }
 
+impl Serialize for StartupStage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.code())
+    }
+}
+
 impl StartupStage {
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::DataDirectory => "data_directory",
+            Self::DatabaseUpgrade => "database_upgrade",
             Self::Gateway => "gateway",
             Self::Session => "session",
             Self::Http => "http",
@@ -48,6 +56,7 @@ impl StartupStage {
     fn label(self) -> &'static str {
         match self {
             Self::DataDirectory => "Preparing the data directory",
+            Self::DatabaseUpgrade => "Preparing PostgreSQL 18",
             Self::Gateway => "Starting the gateway",
             Self::Session => "Preparing the administrator session",
             Self::Http => "Starting the local service",
@@ -60,6 +69,8 @@ impl StartupStage {
 pub(crate) struct StartupError {
     pub code: String,
     pub details: String,
+    #[serde(rename = "reportPath", skip_serializing_if = "Option::is_none")]
+    pub report_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -72,7 +83,7 @@ pub(crate) struct StartupWarning {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopStartupSnapshot {
     pub status: StartupStatus,
-    pub stage: String,
+    pub stage: StartupStage,
     pub progress: Option<StartupProgress>,
     pub error: Option<StartupError>,
     pub warnings: Vec<StartupWarning>,
@@ -91,6 +102,7 @@ pub(crate) struct StartupController {
     early_diagnostics: Arc<StartupDiagnostics>,
     diagnostics: OnceLock<Arc<StartupDiagnostics>>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    pub(crate) upgrade_cancelled: AtomicBool,
     initialization_done: AtomicBool,
     initialized: tokio::sync::Notify,
     shutdown_cleanup_started: AtomicBool,
@@ -107,7 +119,7 @@ impl StartupController {
             lifecycle: Mutex::new(Lifecycle {
                 snapshot: DesktopStartupSnapshot {
                     status: StartupStatus::Starting,
-                    stage: StartupStage::DataDirectory.code().to_string(),
+                    stage: StartupStage::DataDirectory,
                     progress: None,
                     error: None,
                     warnings: Vec::new(),
@@ -122,6 +134,7 @@ impl StartupController {
             early_diagnostics: diagnostics,
             diagnostics: OnceLock::new(),
             shutdown: tokio::sync::watch::Sender::new(false),
+            upgrade_cancelled: AtomicBool::new(false),
             initialization_done: AtomicBool::new(false),
             initialized: tokio::sync::Notify::new(),
             shutdown_cleanup_started: AtomicBool::new(false),
@@ -149,7 +162,7 @@ impl StartupController {
             if lifecycle.shutting_down || lifecycle.snapshot.status != StartupStatus::Starting {
                 return false;
             }
-            lifecycle.snapshot.stage = stage.code().to_string();
+            lifecycle.snapshot.stage = stage;
             lifecycle.snapshot.progress = Some(StartupProgress {
                 phase: stage.code(),
                 label: stage.label(),
@@ -165,18 +178,24 @@ impl StartupController {
     }
 
     pub(crate) fn progress(&self, app: &tauri::AppHandle, progress: StartupProgress) {
-        let snapshot = {
-            let mut lifecycle = self.lifecycle.lock();
-            if lifecycle.shutting_down
-                || lifecycle.snapshot.status != StartupStatus::Starting
-                || lifecycle.snapshot.stage != StartupStage::Gateway.code()
-            {
-                return;
-            }
-            lifecycle.snapshot.progress = Some(progress);
-            lifecycle.snapshot.clone()
-        };
-        publish(app, &snapshot);
+        if let Some(snapshot) = self.transition_progress(progress) {
+            publish(app, &snapshot);
+        }
+    }
+
+    fn transition_progress(&self, progress: StartupProgress) -> Option<DesktopStartupSnapshot> {
+        let mut lifecycle = self.lifecycle.lock();
+        if lifecycle.shutting_down
+            || lifecycle.snapshot.status != StartupStatus::Starting
+            || !matches!(
+                lifecycle.snapshot.stage,
+                StartupStage::Gateway | StartupStage::DatabaseUpgrade
+            )
+        {
+            return None;
+        }
+        lifecycle.snapshot.progress = Some(progress);
+        Some(lifecycle.snapshot.clone())
     }
 
     pub(crate) fn warning(&self, app: &tauri::AppHandle, code: &'static str, details: &str) {
@@ -201,8 +220,14 @@ impl StartupController {
         publish(app, &self.snapshot());
     }
 
-    pub(crate) fn fail(&self, app: &tauri::AppHandle, stage: StartupStage, details: &str) {
-        if self.transition_failure(stage, details).is_none() {
+    pub(crate) fn fail(
+        &self,
+        app: &tauri::AppHandle,
+        stage: StartupStage,
+        details: &str,
+        upgrade: Option<&crate::legacy_upgrade::UpgradeFailure>,
+    ) {
+        if self.transition_failure(stage, details, upgrade).is_none() {
             return;
         }
         self.diagnostics().record("ERROR", stage.code(), details);
@@ -213,16 +238,18 @@ impl StartupController {
         &self,
         stage: StartupStage,
         details: &str,
+        upgrade: Option<&crate::legacy_upgrade::UpgradeFailure>,
     ) -> Option<DesktopStartupSnapshot> {
         let mut lifecycle = self.lifecycle.lock();
         if lifecycle.shutting_down {
             return None;
         }
         lifecycle.snapshot.status = StartupStatus::Failed;
-        lifecycle.snapshot.stage = stage.code().to_string();
+        lifecycle.snapshot.stage = stage;
         lifecycle.snapshot.error = Some(StartupError {
-            code: stage.code().to_string(),
-            details: details.to_string(),
+            code: upgrade.map_or(stage.code(), |e| e.code).to_string(),
+            details: upgrade.map_or_else(|| details.to_string(), |e| e.details.clone()),
+            report_path: upgrade.and_then(|e| e.report_path.clone()),
         });
         Some(lifecycle.snapshot.clone())
     }
@@ -234,7 +261,7 @@ impl StartupController {
                 return false;
             }
             lifecycle.snapshot.status = StartupStatus::Ready;
-            lifecycle.snapshot.stage = StartupStage::Desktop.code().to_string();
+            lifecycle.snapshot.stage = StartupStage::Desktop;
             lifecycle.snapshot.progress = None;
             lifecycle.snapshot.error = None;
             self.diagnostics()
@@ -267,6 +294,7 @@ impl StartupController {
         let mut lifecycle = self.lifecycle.lock();
         if !lifecycle.shutting_down {
             lifecycle.shutting_down = true;
+            self.upgrade_cancelled.store(true, Ordering::Release);
             drop(lifecycle);
             self.shutdown.send_replace(true);
         }
@@ -610,6 +638,7 @@ pub(crate) fn safe_error_details(
             format!("{product} does not have permission to open its database.")
         }
         StartupStage::DataDirectory => format!("{product} could not prepare or lock its data directory."),
+        StartupStage::DatabaseUpgrade => format!("{product} could not prepare PostgreSQL 18."),
         StartupStage::Gateway => {
             format!("{product} could not initialize the gateway. It was not automatically reset or repaired.")
         }
@@ -697,6 +726,7 @@ mod tests {
             .transition_failure(
                 StartupStage::DataDirectory,
                 "The data directory uses an older layout.",
+                None,
             )
             .expect("failure transition");
         assert_eq!(failed.status, StartupStatus::Failed);
@@ -708,10 +738,65 @@ mod tests {
         assert!(controller.begin_shutdown());
         assert!(
             controller
-                .transition_failure(StartupStage::Gateway, "must not replace the first failure")
+                .transition_failure(
+                    StartupStage::Gateway,
+                    "must not replace the first failure",
+                    None
+                )
                 .is_none()
         );
         assert_eq!(controller.snapshot(), failed);
+    }
+
+    #[test]
+    fn upgrade_progress_failure_and_shutdown_are_safe() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let diagnostics = StartupDiagnostics::initialize(
+            &crate::DesktopHostConfig::community_default(),
+            Some(temp.path().into()),
+        )
+        .diagnostics;
+        let controller = StartupController::new_with_previous_failure(diagnostics, false);
+        let event = StartupProgress {
+            phase: "upgrade_verify",
+            label: "Verifying",
+            completed: 2,
+            total: Some(3),
+        };
+        assert!(controller.transition_progress(event).is_none());
+        for stage in [StartupStage::Gateway, StartupStage::DatabaseUpgrade] {
+            controller.lifecycle.lock().snapshot.stage = stage;
+            assert_eq!(
+                controller
+                    .transition_progress(event)
+                    .expect("accepted progress")
+                    .progress,
+                Some(event)
+            );
+        }
+        controller.set_tray_available(true);
+        assert!(!controller.close_should_hide());
+        let mut error = crate::legacy_upgrade::UpgradeFailure::from(
+            stravia_v1_to_v2::MigrationError::Database {
+                message: "postgres://private-marker".into(),
+            },
+        );
+        error.report_path = Some("diagnostics/migration-v2-report-test.json".into());
+        let failed = controller
+            .transition_failure(StartupStage::DatabaseUpgrade, "fallback", Some(&error))
+            .expect("failed");
+        let json = serde_json::to_value(failed)?;
+        assert_eq!(json["stage"], "database_upgrade");
+        assert_eq!(json["error"]["code"], "database");
+        assert_eq!(
+            json["error"]["reportPath"],
+            "diagnostics/migration-v2-report-test.json"
+        );
+        assert!(!json.to_string().contains("private-marker"));
+        assert!(controller.transition_progress(event).is_none());
+        controller.request_shutdown();
+        assert!(controller.upgrade_cancelled.load(Ordering::Acquire));
+        Ok(())
     }
 
     #[test]

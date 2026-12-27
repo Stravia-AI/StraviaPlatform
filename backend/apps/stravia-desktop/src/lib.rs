@@ -5,6 +5,7 @@ mod desktop_gateway_runtime;
 mod desktop_icons;
 mod host;
 pub use host::{DesktopHostConfig, DesktopHostHooks};
+pub mod legacy_upgrade;
 pub mod pg_sidecar;
 mod product_update;
 mod startup;
@@ -570,6 +571,11 @@ async fn prepare_desktop_data(
     Ok(Some(InstanceLock::new(paths.lock()?)))
 }
 
+// PR-4.2/4.3：Core 的 open_storage_runtime 目前只提供 v1 工厂；不能把 v2
+// 集群交给 migrate_postgres_host，也不能在切流后继续向旧 SQLite 写入。
+// 接入 v2 工厂时由此配置受管 endpoint，实例锁、退出与更新共用同一个 supervisor。
+const PG18_GATEWAY: Option<fn(GatewayConfig, &pg_sidecar::PgEndpoint) -> GatewayConfig> = None;
+
 async fn initialize_desktop(
     app: tauri::AppHandle,
     data_dir: anyhow::Result<PathBuf>,
@@ -671,6 +677,39 @@ async fn initialize_desktop(
             return Ok(());
         }
 
+        let pg_config = if let Some(configure) = PG18_GATEWAY {
+            stage = StartupStage::DatabaseUpgrade;
+            startup.stage(&app, stage);
+            let bin = app.path().resource_dir()
+                .map_err(|_| legacy_upgrade::UpgradeFailure::missing_runtime())?
+                .join("pg18/bin");
+            let (supervisor, notice) = legacy_upgrade::start(
+                &data_dir,
+                &bin,
+                &startup.upgrade_cancelled,
+                |event| startup.progress(&app, event),
+            ).await?;
+            let pg = Arc::new(supervisor);
+            if !app.manage(Arc::clone(&pg)) {
+                pg.shutdown().await?;
+                anyhow::bail!("PostgreSQL supervisor was already installed");
+            }
+            if startup.is_shutting_down() {
+                return Ok(());
+            }
+            if let Some(notice) = notice {
+                anyhow::ensure!(app.manage(notice), "backup notice was already installed");
+            }
+            let endpoint = pg.try_socket_or_dsn()
+                .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL endpoint"))?;
+            Some((configure, endpoint))
+        } else {
+            if data_dir.join("pg-state.json").try_exists()? {
+                stage = StartupStage::DatabaseUpgrade;
+                return Err(legacy_upgrade::UpgradeFailure::unsupported_gateway().into());
+            }
+            None
+        };
         stage = StartupStage::Gateway;
         startup.stage(&app, stage);
         let progress_startup = Arc::clone(&startup);
@@ -708,6 +747,10 @@ async fn initialize_desktop(
                     test_tool_wait_elapsed: model.is_some(),
                     ..Default::default()
                 };
+            let config = match pg_config {
+                Some((configure, endpoint)) => configure(config, &endpoint),
+                None => config,
+            };
             stravia_core::startup_progress::observe_startup(
                 move |progress| progress_startup.progress(&progress_app, progress),
                 async {
@@ -946,7 +989,12 @@ async fn initialize_desktop(
     } else if let Err(error) = result {
         let details = safe_error_details(stage, &error, product);
         tracing::error!(code = stage.code(), %details, "desktop startup failed");
-        startup.fail(&app, stage, &details);
+        startup.fail(
+            &app,
+            stage,
+            &details,
+            error.downcast_ref::<legacy_upgrade::UpgradeFailure>(),
+        );
         if !startup.is_shutting_down() {
             show_main_window(&app);
         }

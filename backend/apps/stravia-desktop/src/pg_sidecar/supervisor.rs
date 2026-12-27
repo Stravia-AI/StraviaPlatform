@@ -15,11 +15,13 @@ use std::{
     time::Duration,
 };
 use stravia_core::storage::{postgres::PostgresAdapter, sql::config::SqlBackendConfig};
+use stravia_v1_to_v2::orchestrator::UpgradeOutcome;
 use tokio::{
     process::Command,
     sync::Mutex,
     time::{sleep, timeout},
 };
+use uuid::Uuid;
 
 pub struct PgSidecarSupervisor {
     root: PathBuf,
@@ -128,9 +130,74 @@ impl PgSidecarSupervisor {
         Ok(())
     }
 
+    pub(crate) fn completed_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        let completed = Layout::read_state(&self.root)?.completed_at()?;
+        ensure!(
+            completed.is_none() || self.root.join("pg-data/18/PG_VERSION").is_file(),
+            "missing upgraded cluster"
+        );
+        Ok(completed)
+    }
+
+    /// 外层始终持有实例锁。共享编排器会清理所有暂存目录，先核验并停止残留进程。
+    pub(crate) async fn prepare_migration(&self) -> Result<bool> {
+        if !self.root.join("pg-data").try_exists()? {
+            return Ok(true);
+        }
+        let layout = Layout::prepare(&self.root)?;
+        for entry in fs::read_dir(self.root.join("pg-data"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".18.migrating."))
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                && entry.path().file_name() == layout.migration_path(id).file_name()
+            {
+                self.clear_residual(&layout.migration_path(id)).await?;
+            }
+        }
+        if layout.data.try_exists()? {
+            if !layout.interrupted_publish()? {
+                return Ok(false);
+            }
+            self.clear_residual(&layout.data).await?;
+            fs::rename(&layout.data, layout.migration_path(Uuid::new_v4()))?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn start_migration(&self, id: Uuid) -> Result<PgEndpoint> {
+        let mut slot = self.running.lock().await;
+        ensure!(slot.is_none(), "sidecar already running");
+        let layout = Layout::prepare(&self.root)?.for_migration(id);
+        ensure!(
+            !layout.data.try_exists()?,
+            "migration target already exists"
+        );
+        let running = self.launch_in(layout, self.binary_version().await?).await?;
+        let endpoint = running.endpoint.clone();
+        *slot = Some(running);
+        Ok(endpoint)
+    }
+
+    pub(crate) async fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
+        let mut slot = self.running.lock().await;
+        ensure!(slot.is_none(), "migration cluster still running");
+        let layout = Layout::prepare(&self.root)?;
+        layout.publish_migration(id, outcome)?;
+        let pg = slot.insert(self.launch_in(layout, self.binary_version().await?).await?);
+        pg.state.complete()?;
+        pg.layout.save(&pg.state)
+    }
+
     pub(super) async fn launch(&self) -> Result<Running> {
         let version = self.binary_version().await?;
-        let layout = Layout::prepare(&self.root)?;
+        self.launch_in(Layout::prepare(&self.root)?, version).await
+    }
+
+    async fn launch_in(&self, layout: Layout, version: String) -> Result<Running> {
         let mut state = layout.load(version)?;
         let config = Config::new(&layout.run)?;
         // 代次与本次配置生成的临时口令绑定；换端口重试或重复读取指纹不生成新代次。

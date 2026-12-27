@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+use stravia_v1_to_v2::orchestrator::UpgradeOutcome;
 use tracing_subscriber::fmt::{
     format::Writer,
     time::{FormatTime, SystemTime},
@@ -40,6 +41,28 @@ struct Migration {
     verified_at: String,
 }
 
+impl State {
+    pub fn completed_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        match &self.migration_from_sqlite {
+            Some(m) if m.status == "completed" => Ok(Some(m.verified_at.parse()?)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn complete(&mut self) -> Result<()> {
+        let migration = self
+            .migration_from_sqlite
+            .as_mut()
+            .context("missing migration")?;
+        ensure!(
+            migration.status == "publishing",
+            "unexpected migration status"
+        );
+        migration.status = "completed".into();
+        Ok(())
+    }
+}
+
 fn now() -> Result<String> {
     let mut timestamp = String::new();
     SystemTime.format_time(&mut Writer::new(&mut timestamp))?;
@@ -50,6 +73,7 @@ pub(super) struct Layout {
     pub data: PathBuf,
     pub run: PathBuf,
     state: PathBuf,
+    migrating: bool,
     _lock: File,
 }
 
@@ -130,13 +154,18 @@ impl Layout {
             data,
             run,
             state: root.join("pg-state.json"),
+            migrating: false,
             _lock: lock,
         })
     }
 
-    pub fn load(&self, version: String) -> Result<State> {
+    pub fn read_state(root: &Path) -> Result<State> {
+        Self::read(&root.join("pg-state.json"))
+    }
+
+    fn read(path: &Path) -> Result<State> {
         ensure!(
-            metadata(&self.state)?.is_none_or(|meta| meta.is_file()),
+            metadata(path)?.is_none_or(|meta| meta.is_file()),
             "invalid PostgreSQL state file"
         );
         let mut input = OpenOptions::new();
@@ -145,7 +174,7 @@ impl Layout {
             use std::os::unix::fs::OpenOptionsExt;
             input.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut state = match input.read(true).open(&self.state) {
+        let state = match input.read(true).open(path) {
             Ok(file) => serde_json::from_reader::<_, State>(io::BufReader::new(file))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State {
                 schema_version: 1,
@@ -177,19 +206,81 @@ impl Layout {
                 && state.auth_mode == AUTH_MODE,
             "unsupported PostgreSQL cluster configuration"
         );
+        Ok(state)
+    }
+
+    pub fn load(&self, version: String) -> Result<State> {
+        let mut state = Self::read(&self.state)?;
+        if self.migrating {
+            state.last_pid = 0;
+        }
         state.binary_version = version;
         Ok(state)
+    }
+
+    pub fn save(&self, state: &State) -> Result<()> {
+        if self.migrating {
+            return Ok(());
+        }
+        atomic_write(&self.state, &serde_json::to_vec_pretty(state)?)
     }
 
     pub fn started(&self, state: &mut State, pid: u32) -> Result<()> {
         state.last_pid = pid;
         state.last_started_at = now()?;
-        atomic_write(&self.state, &serde_json::to_vec_pretty(state)?)
+        self.save(state)
     }
 
     pub fn stopped(&self, state: &mut State) -> Result<()> {
         state.last_clean_shutdown_at = Some(now()?);
-        atomic_write(&self.state, &serde_json::to_vec_pretty(state)?)
+        self.save(state)
+    }
+
+    pub fn migration_path(&self, id: Uuid) -> PathBuf {
+        self.data.with_file_name(format!(".18.migrating.{id}"))
+    }
+
+    pub fn for_migration(mut self, id: Uuid) -> Self {
+        self.data = self.migration_path(id);
+        self.migrating = true;
+        self
+    }
+
+    // 只回收本次发布留下且能与状态文件双向核对的集群，绝不覆盖未知的正式库。
+    pub fn interrupted_publish(&self) -> Result<bool> {
+        let state = Self::read(&self.state)?;
+        let Some(m) = state
+            .migration_from_sqlite
+            .filter(|m| m.status == "publishing")
+        else {
+            return Ok(false);
+        };
+        let marker = self.data.join(".stravia-migration");
+        Ok(metadata(&marker)?.is_some_and(|m| m.is_file())
+            && fs::read_to_string(marker)? == m.backup_sha256)
+    }
+
+    pub fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
+        let path = self.migration_path(id);
+        ensure!(
+            metadata(&self.data)?.is_none()
+                && path.symlink_metadata()?.is_dir()
+                && metadata(&path.join("postmaster.pid"))?.is_none(),
+            "invalid migration target"
+        );
+        let mut state = Self::read(&self.state)?;
+        state.migration_from_sqlite = Some(Migration {
+            status: "publishing".into(),
+            backup_file: outcome.backup_file.into(),
+            backup_sha256: outcome.backup_sha256.clone(),
+            verified_at: outcome.verified_at.to_rfc3339(),
+        });
+        atomic_write(
+            &path.join(".stravia-migration"),
+            outcome.backup_sha256.as_bytes(),
+        )?;
+        self.save(&state)?;
+        self.publish_dir(&path)
     }
 }
 
@@ -219,16 +310,21 @@ impl Layout {
     }
 
     pub fn publish(&self, staging: tempfile::TempDir) -> Result<()> {
+        self.publish_dir(staging.path())?;
+        drop(staging.keep());
+        Ok(())
+    }
+
+    fn publish_dir(&self, staging: &Path) -> Result<()> {
         ensure!(
-            fs::read_to_string(staging.path().join("PG_VERSION"))?.trim() == "18"
-                && staging.path().join("global/pg_control").is_file(),
+            fs::read_to_string(staging.join("PG_VERSION"))?.trim() == "18"
+                && staging.join("global/pg_control").is_file(),
             "incomplete PostgreSQL initialization"
         );
         // initdb 默认同步文件和子目录；再同步目录本身及原子发布后的父目录。
         #[cfg(unix)]
-        File::open(staging.path())?.sync_all()?;
-        fs::rename(staging.path(), &self.data)?;
-        drop(staging.keep());
+        File::open(staging)?.sync_all()?;
+        fs::rename(staging, &self.data)?;
         #[cfg(unix)]
         File::open(self.data.parent().context("missing pg-data")?)?.sync_all()?;
         Ok(())
