@@ -8,6 +8,7 @@ use serde::{
     ser::{SerializeMap, SerializeSeq},
 };
 use serde_json::Value;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::{
     ids::Protocol,
     ir::{
@@ -341,7 +342,10 @@ impl Serialize for RequestView<'_> {
                 .and_then(|options| options.context_edits.as_ref())
         {
             // 仅在 format-1 边界为已安装的旧 guest 镜像；规范字段优先于旧快照。
-            ingress.insert("__anthropic_context_edits", Field::Json(context));
+            ingress.insert(
+                IngressCarrier::AnthropicContextEdits.key(),
+                Field::Json(context),
+            );
             map.serialize_entry("provider_options", &r.provider_options)?;
         }
         map.serialize_entry("ext", &extension)?;
@@ -727,7 +731,7 @@ fn projection<'a>(
             );
             if let Some(format) = &r.response_format {
                 ingress.insert(
-                    "response_format",
+                    IngressCarrier::ResponseFormat.key(),
                     Field::Object(format_fields(format, true)),
                 );
             }
@@ -922,7 +926,10 @@ fn projection<'a>(
                     Field::GoogleModalities(GoogleModalities(modalities)),
                 );
             }
-            ingress.insert("__google_generation_config", Field::Object(generation));
+            ingress.insert(
+                IngressCarrier::GoogleGenerationConfig.key(),
+                Field::Object(generation),
+            );
             Some("Google")
         }
         _ => None,
@@ -930,17 +937,18 @@ fn projection<'a>(
     // These envelopes contain expression fidelity, not permission for arbitrary controls.
     if r.meta.source_protocol.map(|source| source.protocol) == family {
         // 旧 __*_raw_tools 已由结构化工具取代，不再把原始快照发给 guest。
-        let keys: &[&str] = match family {
-            Some(Protocol::GoogleGemini) => &["__google_raw_system_instruction"],
+        let carriers: &[IngressCarrier] = match family {
+            Some(Protocol::GoogleGemini) => &[IngressCarrier::GoogleSystemInstruction],
             Some(Protocol::AnthropicMessages) => &[
-                "__anthropic_raw_system",
-                "__anthropic_raw_messages",
-                "__anthropic_context_edits",
+                IngressCarrier::AnthropicSystem,
+                IngressCarrier::AnthropicMessages,
+                IngressCarrier::AnthropicContextEdits,
             ],
             _ => &[],
         };
-        for key in keys {
-            if let Some(value) = r.meta.vendor.ingress.get(*key) {
+        for carrier in carriers {
+            let key = carrier.key();
+            if let Some(value) = r.meta.vendor.ingress.get(key) {
                 ingress.insert(key, Field::Json(value));
             }
         }

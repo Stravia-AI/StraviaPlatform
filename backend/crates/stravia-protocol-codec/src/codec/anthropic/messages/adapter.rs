@@ -41,6 +41,31 @@ impl ProtocolAdapter for AnthropicMessages2023 {
         super::decoder::AnthropicDecoder.decode_request(body)
     }
 
+    fn project_vendor_instructions(
+        &self,
+        request: &mut AiRequest,
+        capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
+    ) -> Result<crate::transform::EncodedRequestDiagnostics, &'static str> {
+        super::encoder::apply_instruction_capability_with_downgraded_count(request, capability)
+            .map(crate::transform::EncodedRequestDiagnostics::counted)
+    }
+
+    fn prepare_request(&self, request: &mut AiRequest) -> anyhow::Result<()> {
+        use stravia_runtime_contract::protocol::ir::instructions::{
+            preserve_inline_boundary, validate_before_split,
+        };
+        anyhow::ensure!(
+            request.parameters.compaction.is_none()
+                && !request
+                    .items
+                    .iter()
+                    .any(crate::ir_semantics::has_compaction),
+            "Anthropic compaction is unsupported"
+        );
+        let leading = validate_before_split(&request.items).map_err(anyhow::Error::msg)?;
+        preserve_inline_boundary(&mut request.items[leading..]).map_err(anyhow::Error::msg)
+    }
+
     fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
         super::encoder::AnthropicEncoder.encode_request(request)
     }

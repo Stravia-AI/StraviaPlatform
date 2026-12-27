@@ -53,6 +53,26 @@ impl ProtocolAdapter for OpenAIChatCompletionsV1 {
         super::decoder::OpenAIDecoder.decode_request(body)
     }
 
+    fn take_egress_controls(&self, request: &mut AiRequest) -> Vec<(&'static str, Value)> {
+        // 只投影授权目标写入的思考控制键，不能将入口参数或任意扩展直接合入请求。
+        [
+            "thinking",
+            "enable_thinking",
+            "chat_template_args",
+            "chat_template_kwargs",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            request
+                .meta
+                .vendor
+                .egress
+                .remove(key)
+                .map(|value| (key, value))
+        })
+        .collect()
+    }
+
     fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
         super::encoder::OpenAIEncoder.encode_request(request)
     }

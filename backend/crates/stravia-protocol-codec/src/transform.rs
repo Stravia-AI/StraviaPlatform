@@ -11,6 +11,9 @@ use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::AiResponse;
 use stravia_runtime_contract::protocol::ir::AiStreamDelta;
 
+mod outbound;
+pub(crate) use outbound::Outbound;
+pub use outbound::{EncodedRequestDiagnostics, VendorEncodedRequest, VendorRequestError};
 mod replay;
 pub use replay::{prepare_thinking_replay, prepare_thinking_replay_with_removals};
 
@@ -18,6 +21,20 @@ pub trait ProtocolAdapter: Send + Sync + 'static {
     fn id(&self) -> ProtocolEndpoint;
     fn capabilities(&self) -> &'static EndpointCapabilities;
     fn decode_request(&self, body: Value) -> anyhow::Result<AiRequest>;
+    fn project_vendor_instructions(
+        &self,
+        request: &mut AiRequest,
+        capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
+    ) -> Result<EncodedRequestDiagnostics, &'static str> {
+        outbound::project_instructions(request, capability)
+    }
+    fn take_egress_controls(&self, _request: &mut AiRequest) -> Vec<(&'static str, Value)> {
+        Vec::new()
+    }
+    /// 裁剪前验证原始历史，避免空消息或非法工具调用被移除后改变指令边界。
+    fn prepare_request(&self, _request: &mut AiRequest) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, HeaderMap)>;
     fn request_path(&self, model: &str, stream: bool) -> String;
     fn decode_response(&self, body: Value) -> anyhow::Result<AiResponse>;
@@ -170,25 +187,10 @@ impl ProtocolTransform {
     /// the host's standard protocol registry.
     pub fn encode_request_with(
         adapter: &dyn ProtocolAdapter,
-        mut canonical: AiRequest,
+        canonical: AiRequest,
     ) -> Result<EncodedRequest, TransformError> {
-        let endpoint = adapter.id();
-        prepare_request_before_pruning(endpoint, &mut canonical)?;
-        Self::prune_request_for(endpoint, adapter.capabilities(), &mut canonical);
-        let path = adapter.request_path(&canonical.model, canonical.stream.enabled);
-        let (body, headers) =
-            adapter
-                .encode_request(canonical)
-                .map_err(|source| TransformError::Wire {
-                    endpoint,
-                    direction: TransformDirection::ClientRequest.as_str(),
-                    source,
-                })?;
-        Ok(EncodedRequest {
-            body,
-            headers,
-            path,
-        })
+        let ingress = Self::inferred_ingress(&canonical).unwrap_or(adapter.id());
+        Outbound::new(ingress, adapter, canonical).encode(None)
     }
 
     /// 在此次编码的 canonical 副本上省略目标无法承载的数据。
@@ -201,6 +203,7 @@ impl ProtocolTransform {
             ingress: Self::inferred_ingress(canonical).unwrap_or(endpoint),
             egress: endpoint,
         };
+        canonical.normalize_parameters();
         prune_request(pair, canonical, capabilities, None)
     }
 
@@ -215,6 +218,7 @@ impl ProtocolTransform {
             egress: endpoint,
         };
         let mut removed = Vec::new();
+        canonical.normalize_parameters();
         prune_request(pair, canonical, capabilities, Some(&mut removed));
         removed
     }
@@ -309,36 +313,8 @@ impl ProtocolPair {
         Ok(request)
     }
 
-    pub fn encode_request(
-        self,
-        mut canonical: AiRequest,
-    ) -> Result<EncodedRequest, TransformError> {
-        prepare_request_before_pruning(self.egress, &mut canonical)?;
-        let target = adapter(self.egress)?;
-        if self.egress.protocol != Protocol::OpenResponses && target.capabilities().function_calling
-        {
-            crate::codec::namespace_tools::NamespaceToolProjection::flatten_request(&mut canonical)
-                .map_err(|source| TransformError::Wire {
-                    endpoint: self.egress,
-                    direction: TransformDirection::ClientRequest.as_str(),
-                    source: source.into(),
-                })?;
-        }
-        prune_request(self, &mut canonical, target.capabilities(), None);
-        let path = target.request_path(&canonical.model, canonical.stream.enabled);
-        let (body, headers) =
-            target
-                .encode_request(canonical)
-                .map_err(|source| TransformError::Wire {
-                    endpoint: self.egress,
-                    direction: TransformDirection::ClientRequest.as_str(),
-                    source,
-                })?;
-        Ok(EncodedRequest {
-            body,
-            headers,
-            path,
-        })
+    pub fn encode_request(self, canonical: AiRequest) -> Result<EncodedRequest, TransformError> {
+        Outbound::new(self.ingress, adapter(self.egress)?, canonical).encode(None)
     }
 
     /// Borrow-only check equivalent to `self.encode_request(canonical.clone()).is_ok()`.
@@ -703,53 +679,19 @@ impl StreamEncodeStage {
     }
 }
 
-/// Text-oriented upstream stream parser supplied by a vendor plugin.
-///
-/// The shared codec owns UTF-8 boundary handling while the plugin owns the
-/// proprietary event grammar. This keeps vendor wire implementations out of
-/// host builds without duplicating the common stream stage.
-pub trait TextWireStreamParser: Send {
-    fn parse_text_chunk(&mut self, raw: &str) -> anyhow::Result<Vec<AiStreamDelta>>;
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>>;
-}
-
-/// Byte-oriented upstream stream parser supplied by a vendor plugin.
-///
-/// Binary protocols receive transport chunks unchanged and must handle their
-/// own frame and field boundaries.
-pub trait BinaryWireStreamParser: Send {
-    fn parse_binary_chunk(&mut self, raw: &[u8]) -> anyhow::Result<Vec<AiStreamDelta>>;
-    fn finish(&mut self) -> anyhow::Result<Vec<AiStreamDelta>>;
-}
-
 pub enum WireStreamDecoder {
     OpenAi(crate::codec::openai::compatible::stream::OpenAIStreamParser),
     Responses(Box<crate::codec::open_responses::parser::ResponsesStreamParser>),
     Anthropic(crate::codec::anthropic::messages::stream::AnthropicStreamParser),
     Google(crate::codec::google::gemini::stream::GoogleStreamParser),
-    CustomText(Box<dyn TextWireStreamParser>),
-    CustomBinary(Box<dyn BinaryWireStreamParser>),
 }
 
 impl WireStreamDecoder {
-    pub fn custom_text(parser: impl TextWireStreamParser + 'static) -> Self {
-        Self::CustomText(Box::new(parser))
-    }
-
-    pub fn custom_binary(parser: impl BinaryWireStreamParser + 'static) -> Self {
-        Self::CustomBinary(Box::new(parser))
-    }
-
     fn parse_chunk(
         &mut self,
         raw: &[u8],
         pending_utf8: &mut Vec<u8>,
     ) -> anyhow::Result<Vec<AiStreamDelta>> {
-        if let Self::CustomBinary(parser) = self {
-            debug_assert!(pending_utf8.is_empty());
-            return parser.parse_binary_chunk(raw);
-        }
-
         let mut deltas = Vec::new();
         let mut remaining = raw;
         while !pending_utf8.is_empty() {
@@ -793,10 +735,6 @@ impl WireStreamDecoder {
             Self::Responses(parser) => parser.parse_chunk(raw),
             Self::Anthropic(parser) => parser.parse_chunk(raw),
             Self::Google(parser) => parser.parse_chunk(raw),
-            Self::CustomText(parser) => parser.parse_text_chunk(raw),
-            Self::CustomBinary(_) => {
-                unreachable!("binary stream decoding bypasses UTF-8 framing")
-            }
         }
     }
 
@@ -806,8 +744,6 @@ impl WireStreamDecoder {
             Self::Responses(parser) => parser.finish(),
             Self::Anthropic(parser) => parser.finish(),
             Self::Google(parser) => parser.finish(),
-            Self::CustomText(parser) => parser.finish(),
-            Self::CustomBinary(parser) => parser.finish(),
         }
     }
 }
@@ -884,73 +820,6 @@ fn anthropic_compaction_error(
     }
 }
 
-fn prepare_request_before_pruning(
-    endpoint: ProtocolEndpoint,
-    request: &mut AiRequest,
-) -> Result<(), TransformError> {
-    if request.has_sealed_agent_message() {
-        return Err(TransformError::Wire {
-            endpoint,
-            direction: TransformDirection::ClientRequest.as_str(),
-            source: anyhow::anyhow!("sealed_agent_message_unsupported"),
-        });
-    }
-    if endpoint.protocol == Protocol::AnthropicMessages
-        && (request.parameters.compaction.is_some() || request.items.iter().any(has_compaction))
-    {
-        return Err(anthropic_compaction_error(
-            endpoint,
-            TransformDirection::ClientRequest,
-        ));
-    }
-    // 裁剪可能丢弃受保护块、非法参数的调用及其结果，不能据此把非法指令变成合法文本。
-    if matches!(
-        endpoint.protocol,
-        Protocol::AnthropicMessages | Protocol::GoogleGemini
-    ) {
-        use stravia_runtime_contract::protocol::ir::instructions::project_instructions;
-        let (leading, projected) = project_instructions(&request.items);
-        let mut reminders = Vec::new();
-        let mut first_inline = None;
-        for (index, item) in projected.enumerate() {
-            let index = leading.len() + index;
-            let source = &request.items[index];
-            // configuration_update 借用 System 角色承载控制项，随后折叠，不是消息。
-            if source.is_configuration_update() {
-                continue;
-            }
-            let item = item.map_err(|error| TransformError::Wire {
-                endpoint,
-                direction: TransformDirection::ClientRequest.as_str(),
-                source: anyhow::Error::msg(error),
-            })?;
-            // Gemini 裁掉空消息后不能再靠角色判断原始前导边界。先将内联指令落为用户消息。
-            if item.role != source.role {
-                if endpoint.protocol == Protocol::GoogleGemini {
-                    reminders.push((index, item.role, item.content.into_owned()));
-                } else {
-                    first_inline.get_or_insert(index);
-                }
-            }
-        }
-        if let Some(index) = first_inline {
-            stravia_runtime_contract::protocol::ir::instructions::preserve_inline_boundary(
-                &mut request.items[index..],
-            )
-            .map_err(|error| TransformError::Wire {
-                endpoint,
-                direction: TransformDirection::ClientRequest.as_str(),
-                source: anyhow::Error::msg(error),
-            })?;
-        }
-        for (index, role, content) in reminders {
-            request.items[index].role = role;
-            request.items[index].content = content;
-        }
-    }
-    Ok(())
-}
-
 fn prune_request(
     pair: ProtocolPair,
     request: &mut AiRequest,
@@ -958,8 +827,6 @@ fn prune_request(
     mut removed: Option<&mut Vec<usize>>,
 ) {
     use stravia_runtime_contract::protocol::ir::{ResponseFormat, ToolChoice};
-    // Normalize before dropping foreign protocol fidelity state.
-    request.normalize_parameters();
     if pair.egress.protocol != Protocol::OpenResponses {
         request.fold_configuration_updates_with_removals(|index| {
             if let Some(removed) = removed.as_deref_mut() {
@@ -1073,42 +940,31 @@ fn prune_request(
             request.tool_choice = None;
         }
         request.meta.vendor.passthrough_safe.clear();
+        let mut record = removed.as_deref_mut().map(removal_recorder);
         let mut index = 0;
         request.items.retain(|item| {
-            let original_index = index;
-            index += 1;
             let kind = item_kind(item);
             let keep = kind != AiItemKind::Unknown
                 && (matches!(
                     pair.egress.protocol,
                     Protocol::OpenResponses | Protocol::AnthropicMessages
                 ) || !kind.semantics().compaction);
-            if !keep && let Some(removed) = removed.as_deref_mut() {
-                removed.push(original_index);
+            if !keep && let Some(record) = &mut record {
+                record(index);
             }
+            index += 1;
             keep
         });
     }
     if let Some(removed) = removed {
-        let original_count = request.items.len() + removed.len();
-        let mut first_removed = removed.iter().copied().peekable();
-        let survivors: Vec<usize> = (0..original_count)
-            .filter(|index| {
-                if first_removed.peek() == Some(index) {
-                    first_removed.next();
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
+        removed.sort_unstable();
         prune_items_with_removals(
             pair.egress.protocol,
             &mut request.items,
             capabilities.function_calling,
             false,
             pair.ingress == pair.egress,
-            |index| removed.push(survivors[index]),
+            removal_recorder(removed),
         );
         removed.sort_unstable();
     } else {
@@ -1119,6 +975,19 @@ fn prune_request(
             false,
             pair.ingress == pair.egress,
         );
+    }
+}
+
+/// 每轮按升序上报本轮开始时的下标。仅跳过先前轮次已删除的原始位置，
+/// 本轮追加的记录要到下一轮排序后才参与换算。
+fn removal_recorder(removed: &mut Vec<usize>) -> impl FnMut(usize) + '_ {
+    let previous = removed.len();
+    let mut skipped = 0;
+    move |index| {
+        while skipped < previous && removed[skipped] <= index + skipped {
+            skipped += 1;
+        }
+        removed.push(index + skipped);
     }
 }
 

@@ -30,6 +30,38 @@ pub const STRIPPED_THINKING_ORDINALS: &str = "__stravia_stripped_thinking_ordina
 /// 上游实际保存响应的结果；只用于续接资格，不覆盖本地 store，也不进入公开资源。
 pub const OPEN_RESPONSES_PROVIDER_STORE_META: &str = "__open_responses_provider_store";
 
+// 保留旧快照和插件的扁平 ingress 布局；同一条声明生成双向映射，避免读写键漂移。
+macro_rules! ingress_carriers {
+    ($($kind:ident => $key:literal),+ $(,)?) => {
+        /// 模型可读的请求副本。新增变体时必须同步穷举其凭据扫描策略。
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum IngressCarrier { $($kind),+ }
+
+        impl IngressCarrier {
+            pub const fn key(self) -> &'static str {
+                match self { $(Self::$kind => $key),+ }
+            }
+
+            pub fn from_key(key: &str) -> Option<Self> {
+                match key {
+                    $($key => Some(Self::$kind),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+ingress_carriers! {
+    AnthropicSystem => "__anthropic_raw_system",
+    AnthropicMessages => "__anthropic_raw_messages",
+    AnthropicContextEdits => "__anthropic_context_edits",
+    GoogleSystemInstruction => "__google_raw_system_instruction",
+    GoogleGenerationConfig => "__google_generation_config",
+    Prediction => "prediction",
+    ResponseFormat => "response_format",
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VendorExtensions {
     /// Extra fields from the ingress body (client side).
@@ -40,8 +72,57 @@ pub struct VendorExtensions {
     pub passthrough_safe: HashMap<String, Value>,
 }
 
+impl IngressCarrier {
+    pub fn insert(self, ingress: &mut HashMap<String, Value>, value: Value) {
+        ingress.insert(self.key().into(), value);
+    }
+
+    pub fn take(self, ingress: &mut HashMap<String, Value>) -> Option<Value> {
+        ingress.remove(self.key())
+    }
+}
+
 impl VendorExtensions {
     pub fn is_empty(&self) -> bool {
         self.ingress.is_empty() && self.egress.is_empty() && self.passthrough_safe.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ingress_carriers_preserve_snapshot_keys_and_opaque_extensions() {
+        use IngressCarrier::*;
+        let snapshot = json!({
+            "ingress": {
+                "__anthropic_raw_system": 1, "__anthropic_raw_messages": 2,
+                "__anthropic_context_edits": 3, "__google_raw_system_instruction": 4,
+                "__google_generation_config": 5, "prediction": 6, "response_format": 7,
+                "opaque": 8
+            },
+            "egress": {}, "passthrough_safe": {}
+        });
+        let mut vendor: VendorExtensions = serde_json::from_value(snapshot.clone()).unwrap();
+        for (index, carrier) in [
+            AnthropicSystem,
+            AnthropicMessages,
+            AnthropicContextEdits,
+            GoogleSystemInstruction,
+            GoogleGenerationConfig,
+            Prediction,
+            ResponseFormat,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(carrier.take(&mut vendor.ingress), Some(json!(index + 1)));
+            assert_eq!(IngressCarrier::from_key(carrier.key()), Some(carrier));
+            carrier.insert(&mut vendor.ingress, json!(index + 1));
+        }
+        assert_eq!(IngressCarrier::from_key("opaque"), None);
+        assert_eq!(serde_json::to_value(vendor).unwrap(), snapshot);
     }
 }

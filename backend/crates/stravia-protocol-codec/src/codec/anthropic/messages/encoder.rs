@@ -13,6 +13,7 @@ use stravia_runtime_contract::protocol::ir::request::MessageContent;
 use stravia_runtime_contract::protocol::ir::request::Role;
 use stravia_runtime_contract::protocol::ir::request::ToolChoice;
 use stravia_runtime_contract::protocol::ir::request::ToolResultContentKind;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{
     CacheControl, CacheRetention, CacheTtl, NativeTool, NativeToolKind, ParameterReset,
     ReasoningSummary, ServiceTier, native_tool_to_anthropic,
@@ -66,7 +67,7 @@ pub fn apply_instruction_capability_with_downgraded_count(
     }
     let ingress = &mut request.meta.vendor.ingress;
     if let Some(messages) = ingress
-        .get_mut("__anthropic_raw_messages")
+        .get_mut(IngressCarrier::AnthropicMessages.key())
         .and_then(Value::as_array_mut)
     {
         // 一个 user 快照可能展开为多个工具结果，不能按消息下标配对。
@@ -110,15 +111,15 @@ impl AnthropicEncoder {
         let strict_budget_exceeded = strict_budget_exceeded(&req);
         let leading = crate::codec::project_inline_text(&mut req.items, true)?;
         let ingress = &mut req.meta.vendor.ingress;
-        let supplied_tool_ids = if ingress.contains_key("__anthropic_raw_messages") {
+        let supplied_tool_ids = if ingress.contains_key(IngressCarrier::AnthropicMessages.key()) {
             HashSet::new()
         } else {
             supplied_anthropic_tool_ids(&req.items)
         };
 
         // ── System ────────────────────────────────────────────────────────────
-        // Prefer __anthropic_raw_system (preserves cache_control) if present.
-        let system_val: Option<Value> = if let Some(v) = ingress.remove("__anthropic_raw_system") {
+        // 优先保留带 cache_control 的系统指令。
+        let system_val = if let Some(v) = IngressCarrier::AnthropicSystem.take(ingress) {
             Some(v)
         } else {
             let mut system_text = req.instructions.take().unwrap_or_default();
@@ -139,9 +140,9 @@ impl AnthropicEncoder {
         };
 
         // ── Messages ──────────────────────────────────────────────────────────
-        // Prefer __anthropic_raw_messages (preserves cache_control / exotic
+        // Prefer original messages (preserves cache_control / exotic
         // blocks) if present; otherwise reconstruct from Message.
-        let messages_val: Value = if let Some(v) = ingress.remove("__anthropic_raw_messages") {
+        let messages_val: Value = if let Some(v) = IngressCarrier::AnthropicMessages.take(ingress) {
             project_native_anthropic_media(v)
         } else {
             let mut generated_tool_id_seq = 0;

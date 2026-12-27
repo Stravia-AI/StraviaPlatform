@@ -23,6 +23,7 @@ use stravia_runtime_contract::protocol::ir::StreamConfig;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 use stravia_runtime_contract::protocol::ir::ToolChoice;
 use stravia_runtime_contract::protocol::ir::ToolSpec;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{
     AudioOutput, Modality, ParameterReset, ReasoningSummary, native_tool_from_gemini,
 };
@@ -275,7 +276,7 @@ impl GoogleDecoder {
         // Only content that cannot be represented by ordered items uses ingress.
         let mut ingress = std::collections::HashMap::new();
         if let Some(v) = raw_system {
-            ingress.insert("__google_raw_system_instruction".into(), v);
+            IngressCarrier::GoogleSystemInstruction.insert(&mut ingress, v);
         }
 
         // ── Build AiRequest ───────────────────────────────────────────────────

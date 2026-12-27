@@ -5597,9 +5597,17 @@ fn responses_namespace_tools_flatten_for_anthropic_gemini_and_chat_and_roundtrip
     let chat_req = chat_pair
         .decode_request(raw_request.clone())
         .expect("decode responses request");
+    let direct = ProtocolTransform::encode_request_with(
+        &crate::codec::openai::compatible::chat_completions::OpenAIChatCompletionsV1,
+        chat_req.clone(),
+    )
+    .expect("encode chat request with explicit adapter");
     let encoded_chat = chat_pair
         .encode_request(chat_req)
         .expect("encode chat request");
+    assert_eq!(direct.body, encoded_chat.body);
+    assert_eq!(direct.headers, encoded_chat.headers);
+    assert_eq!(direct.path, encoded_chat.path);
     assert_eq!(
         encoded_chat.body["tools"][1]["function"]["name"],
         "multi_agent_v1__spawn_agent"

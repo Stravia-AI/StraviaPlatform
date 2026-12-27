@@ -40,6 +40,23 @@ impl ProtocolAdapter for GoogleGenerateContentV1Beta {
         super::decoder::GoogleDecoder.decode_request(body)
     }
 
+    fn project_vendor_instructions(
+        &self,
+        _request: &mut AiRequest,
+        _capability: stravia_runtime_contract::protocol::ids::MidConversationSystem,
+    ) -> Result<crate::transform::EncodedRequestDiagnostics, &'static str> {
+        // Gemini 恢复重放边界后才投影，不提前改角色，也不伪造降级数。
+        Ok(Default::default())
+    }
+
+    fn prepare_request(&self, request: &mut AiRequest) -> anyhow::Result<()> {
+        stravia_runtime_contract::protocol::ir::instructions::materialize_inline_instructions(
+            &mut request.items,
+        )
+        .map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
     fn encode_request(&self, request: AiRequest) -> anyhow::Result<(Value, HeaderMap)> {
         super::encoder::GoogleEncoder.encode_request(request)
     }
