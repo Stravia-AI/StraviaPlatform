@@ -6,7 +6,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub enum RedactionError {
     Detection,
     Storage,
+    /// An inactive reference cannot be safely sent upstream.
     InvalidText,
+    MalformedEncodedText,
+    UnredactableJsonKey,
+    UnredactableAgentRoutingHeader,
+    InvalidToolResultContentKind,
+    SerializationFailed,
     AmbiguousToolResult,
 }
 
@@ -16,6 +22,21 @@ impl fmt::Display for RedactionError {
             Self::Detection => f.write_str("Reversible redaction detection failed"),
             Self::Storage => f.write_str("Reversible redaction storage failed"),
             Self::InvalidText => f.write_str("Reversible redaction text processing failed"),
+            Self::MalformedEncodedText => f.write_str(
+                "Correct malformed JSON escapes or encoded tool-result text before retrying",
+            ),
+            Self::UnredactableJsonKey => {
+                f.write_str("Remove credentials from JSON object keys before retrying")
+            }
+            Self::UnredactableAgentRoutingHeader => f.write_str(
+                "Remove credentials from agent message author and recipient fields before retrying",
+            ),
+            Self::InvalidToolResultContentKind => {
+                f.write_str("Specify a valid tool-result content kind in the replayed history")
+            }
+            Self::SerializationFailed => f.write_str(
+                "Cannot serialize protected content; check the JSON payload before retrying",
+            ),
             Self::AmbiguousToolResult => f.write_str(
                 "Cannot protect legacy tool-result history with unknown payload semantics",
             ),

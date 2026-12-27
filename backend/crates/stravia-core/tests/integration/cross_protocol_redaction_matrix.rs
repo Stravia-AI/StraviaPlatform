@@ -601,16 +601,18 @@ async fn p5_adversarial_escape_payloads_fail_closed_and_i4_maps_never_502() {
             })],
         ));
         let err = match gateway.redaction.protect(&principal, &mut req, None).await {
-            Ok(_) => panic!("P5 adversarial case `{case_name}` must fail closed with InvalidText"),
+            Ok(_) => panic!(
+                "P5 adversarial case `{case_name}` must fail closed with MalformedEncodedText"
+            ),
             Err(err) => err,
         };
         assert!(
-            matches!(err, RedactionError::InvalidText),
-            "expected InvalidText for `{case_name}`, got {err:?}"
+            matches!(err, RedactionError::MalformedEncodedText),
+            "expected MalformedEncodedText for `{case_name}`, got {err:?}"
         );
-        // I4: 入站 InvalidText 必须映射为 redaction_invalid_text（422），绝不是 502。
+        // I4: 入站编码错误必须映射为 422，绝不是 502。
         let turn_err = ModelTurnError::from(err);
-        assert_eq!(turn_err.code, "redaction_invalid_text");
+        assert_eq!(turn_err.code, "redaction_malformed_encoded_text");
         assert!(turn_err.upstream_status.is_none());
     }
 
@@ -938,7 +940,7 @@ async fn p0_3_and_p1_2_key_bypass_and_streaming_dual_view_fail_closed() {
     assert!(!protected_args.contains(SYNTHETIC_SECRET));
     let reference = mappings[0].reference.clone();
 
-    // P0-3b: Valid JSON with secret in an object key must fail closed with InvalidText.
+    // P0-3b: Valid JSON with secret in an object key must fail closed with UnredactableJsonKey.
     for valid_key_payload in [
         format!(r#"{{"{SYNTHETIC_SECRET}": "x"}}"#),
         format!(r#"{{"{SYNTHETIC_SECRET}": 1}}"#),
@@ -956,7 +958,7 @@ async fn p0_3_and_p1_2_key_bypass_and_streaming_dual_view_fail_closed() {
             Ok(_) => panic!("valid JSON secret in object key must fail closed"),
             Err(err) => err,
         };
-        assert!(matches!(err, RedactionError::InvalidText));
+        assert!(matches!(err, RedactionError::UnredactableJsonKey));
     }
 
     // P1-2a: Streaming JsonScanner accepts legal RFC 8259 C1 (U+0085 NEL).
@@ -1058,7 +1060,7 @@ async fn p0_r1_unseeded_special_char_and_multiline_pem_object_keys_fail_closed()
         }
         Err(err) => err,
     };
-    assert!(matches!(custom_err, RedactionError::InvalidText));
+    assert!(matches!(custom_err, RedactionError::UnredactableJsonKey));
 
     // 2. 默认内置规则下的多行合成 PEM 私钥位于合法 JSON 字符串值对象的键位：必须 fail-closed。
     let synthetic_pem_private_key = concat!(
@@ -1086,7 +1088,7 @@ async fn p0_r1_unseeded_special_char_and_multiline_pem_object_keys_fail_closed()
         }
         Err(err) => err,
     };
-    assert!(matches!(pem_err, RedactionError::InvalidText));
+    assert!(matches!(pem_err, RedactionError::UnredactableJsonKey));
 
     gateway.shutdown().await;
 }

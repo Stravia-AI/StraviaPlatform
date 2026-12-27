@@ -441,6 +441,9 @@ impl AgentMessageBlock {
 
     /// 只生成降级时新增的正文，不读取密文或修改原生身份。
     pub fn projection_header(&self) -> Option<String> {
+        if self.is_sealed() {
+            return None;
+        }
         let first = self.content.iter().find_map(|part| match part {
             AgentMessagePart::Text(value) if !value.trim().is_empty() => Some(value.trim_start()),
             _ => None,
@@ -2554,6 +2557,12 @@ pub struct AiRequest {
     #[serde(default)]
     pub parameters: super::parameters::RequestParameters,
 
+    #[serde(
+        default,
+        skip_serializing_if = "super::provider::ProviderOptions::is_empty"
+    )]
+    pub provider_options: super::provider::ProviderOptions,
+
     // ── Metadata / vendor bag ─────────────────────────────────────────────────
     pub meta: RequestMetadata,
 }
@@ -2658,6 +2667,8 @@ struct AiRequestWire {
     #[serde(default)]
     ext: Option<ProtocolExt>,
     #[serde(default)]
+    provider_options: super::provider::ProviderOptions,
+    #[serde(default)]
     meta: RequestMetadata,
 }
 
@@ -2702,6 +2713,7 @@ impl From<AiRequestWire> for AiRequest {
             reasoning,
             response_format,
             parameters,
+            provider_options: wire.provider_options,
             meta: wire.meta,
         };
         if let Some(extension) = wire.ext {
@@ -2730,6 +2742,7 @@ impl AiRequest {
             reasoning: ReasoningConfig::default(),
             response_format: None,
             parameters: Default::default(),
+            provider_options: Default::default(),
             meta: RequestMetadata::default(),
         }
     }
@@ -2830,6 +2843,22 @@ mod tests {
         MediaSource, MessageContent,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn sealed_message_never_projects_a_routing_header() {
+        use super::{AgentMessageBlock, AgentMessagePart};
+        let mut message = AgentMessageBlock {
+            id: None,
+            author: Some("sender".into()),
+            recipient: Some("receiver".into()),
+            content: vec![AgentMessagePart::Text("hello".into())],
+        };
+        assert!(message.projection_header().is_some());
+        message
+            .content
+            .push(AgentMessagePart::EncryptedContent("opaque".into()));
+        assert_eq!(message.projection_header(), None);
+    }
 
     #[test]
     fn agent_message_header_is_single_line_and_only_detected_at_the_start() {

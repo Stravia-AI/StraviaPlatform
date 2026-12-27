@@ -162,6 +162,7 @@ fn legacy_boundary_request(
         reasoning: config.reasoning,
         response_format: config.response_format,
         parameters: config.parameters,
+        provider_options: current.provider_options.clone(),
         meta: current.meta.clone(),
     }
 }

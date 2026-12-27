@@ -399,6 +399,48 @@ mod tests {
     use axum::body::to_bytes;
 
     #[test]
+    fn redaction_request_errors_keep_distinct_non_retryable_codes() {
+        use stravia_runtime_contract::{
+            model_turn::ModelTurnError,
+            redaction::{
+                RedactionError::*, outbound_restore_error, redaction_error_classification,
+            },
+        };
+        for (error, name) in [
+            (MalformedEncodedText, "redaction_malformed_encoded_text"),
+            (UnredactableJsonKey, "redaction_unredactable_json_key"),
+            (
+                UnredactableAgentRoutingHeader,
+                "redaction_unredactable_agent_routing_header",
+            ),
+            (
+                InvalidToolResultContentKind,
+                "redaction_invalid_tool_result_content_kind",
+            ),
+            (SerializationFailed, "redaction_serialization_failed"),
+        ] {
+            let turn = ModelTurnError::from(error);
+            assert_eq!(turn.code, name);
+            let (_, status) = redaction_error_classification(&turn.code).unwrap();
+            assert_eq!(status, 422);
+            let envelope = ProtocolErrorEnvelope::new(
+                StatusCode::from_u16(status).unwrap(),
+                turn.code.as_str(),
+                &turn.message,
+            );
+            assert_eq!(envelope.code, Code::Redaction(name));
+            let body = envelope.body(Protocol::OpenResponses);
+            assert_eq!(body["error"]["code"], name);
+            assert_eq!(body["error"]["retryable"], false);
+            assert_eq!(body["error"]["message"], error.to_string());
+            assert_eq!(
+                outbound_restore_error(error).code,
+                "reversible_redaction_failed"
+            );
+        }
+    }
+
+    #[test]
     fn internal_diagnostics_do_not_become_client_messages() {
         let mut response = ProtocolErrorEnvelope::from(crate::error::GatewayError::internal(
             anyhow::anyhow!("internal detail"),

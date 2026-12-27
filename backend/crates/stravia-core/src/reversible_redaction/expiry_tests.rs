@@ -89,7 +89,7 @@ async fn agent_message_generated_header_cannot_bypass_credential_protection() {
         if rejected {
             assert!(matches!(
                 result,
-                Err(stravia_runtime_contract::redaction::RedactionError::InvalidText)
+                Err(stravia_runtime_contract::redaction::RedactionError::UnredactableAgentRoutingHeader)
             ));
         } else {
             result.unwrap();

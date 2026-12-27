@@ -352,7 +352,7 @@ impl ReversibleRedaction {
                 .flat_map(|credential| &credential.findings)
                 .any(|finding| finding.source_index >= routing_start)
             {
-                return Err(RedactionError::InvalidText);
+                return Err(RedactionError::UnredactableAgentRoutingHeader);
             }
             // 本次被启用规则检出的秘密一律替换，哪怕它的映射是被现已禁用的规则创建的。
             let mut detected_references = BTreeSet::new();
@@ -727,7 +727,10 @@ mod tests {
                 Ok(_) => panic!("credential routing must be rejected"),
                 Err(error) => error,
             };
-            assert!(matches!(error, RedactionError::InvalidText));
+            assert!(matches!(
+                error,
+                RedactionError::UnredactableAgentRoutingHeader
+            ));
             assert!(!format!("{error:?}").contains(secret));
         }
         for (author, recipient) in [("/root", "/root"), ("/root", "/root/landscape")] {

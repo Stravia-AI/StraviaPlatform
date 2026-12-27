@@ -332,7 +332,10 @@ impl AnthropicEncoder {
         }
         if req.meta.source_protocol
             == Some(stravia_runtime_contract::protocol::ids::ANTHROPIC_MESSAGES_2023_06_01)
-            && let Some(context) = req.meta.vendor.ingress.remove("__anthropic_context_edits")
+            && let Some(context) = req
+                .provider_options
+                .anthropic
+                .and_then(|options| options.context_edits)
         {
             anyhow::ensure!(
                 !context

@@ -297,7 +297,7 @@ impl Serialize for RequestView<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let r = self.request;
         let (tools, native_tools) = tool_schema::outbound_tools(r);
-        let (variant, ext, ingress) = projection(r, self.family, &native_tools);
+        let (variant, ext, mut ingress) = projection(r, self.family, &native_tools);
         let extension = variant.map(|name| BTreeMap::from([(name, Field::Object(ext))]));
         let mut map = serializer.serialize_map(None)?;
         macro_rules! field {
@@ -332,6 +332,18 @@ impl Serialize for RequestView<'_> {
                 family: self.family,
             },
         )?;
+        if self.family == Some(Protocol::AnthropicMessages)
+            && r.meta.source_protocol.map(|source| source.protocol) == self.family
+            && let Some(context) = r
+                .provider_options
+                .anthropic
+                .as_ref()
+                .and_then(|options| options.context_edits.as_ref())
+        {
+            // 仅在 format-1 边界为已安装的旧 guest 镜像；规范字段优先于旧快照。
+            ingress.insert("__anthropic_context_edits", Field::Json(context));
+            map.serialize_entry("provider_options", &r.provider_options)?;
+        }
         map.serialize_entry("ext", &extension)?;
         map.serialize_entry(
             "meta",
@@ -1050,25 +1062,48 @@ mod tests {
         let mut request = AiRequest::new("model", Vec::new());
         let context = json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
         request
-            .meta
-            .vendor
-            .ingress
-            .insert("__anthropic_context_edits".into(), context.clone());
+            .provider_options
+            .anthropic
+            .get_or_insert_default()
+            .context_edits = Some(context.clone());
         for key in ["__anthropic_raw_tools", "__google_raw_tools"] {
             request.meta.vendor.ingress.insert(key.into(), json!([]));
         }
         request.meta.source_protocol = Some(ANTHROPIC_MESSAGES_2023_06_01);
-        let decoded: AiRequest = serde_json::from_value(value(&request, "anthropic")).unwrap();
+        let mut wire = value(&request, "anthropic");
         assert_eq!(
-            decoded.meta.vendor.ingress.get("__anthropic_context_edits"),
-            Some(&context)
+            wire["provider_options"]["anthropic"]["context_edits"],
+            context
         );
+        assert_eq!(
+            wire["meta"]["vendor"]["ingress"]["__anthropic_context_edits"],
+            context
+        );
+        wire.as_object_mut().unwrap().remove("provider_options");
+        let decoded: AiRequest = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            decoded.provider_options.anthropic.unwrap().context_edits,
+            Some(context)
+        );
+        assert!(
+            !decoded
+                .meta
+                .vendor
+                .ingress
+                .contains_key("__anthropic_context_edits")
+        );
+        assert!(value(&request, "google").get("provider_options").is_none());
         assert!(
             value(&request, "anthropic")["meta"]["vendor"]["ingress"]
                 .get("__anthropic_raw_tools")
                 .is_none()
         );
         request.meta.source_protocol = Some(GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA);
+        assert!(
+            value(&request, "anthropic")
+                .get("provider_options")
+                .is_none()
+        );
         assert!(
             value(&request, "anthropic")["meta"]["vendor"]["ingress"]
                 .get("__anthropic_context_edits")
