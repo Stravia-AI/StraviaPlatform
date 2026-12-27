@@ -14,6 +14,10 @@ impl Pg18DomainStore {
 
 #[async_trait]
 impl StorageBootstrap for Pg18DomainStore {
+    fn persistence_backend(&self) -> anyhow::Result<Option<crate::storage::PersistenceBackend>> {
+        Ok(Some(crate::storage::PersistenceBackend::pg18(self.clone())))
+    }
+
     async fn health(&self) -> anyhow::Result<StorageHealth> {
         let mut status = StorageHealth {
             backend: StorageBackend::Postgres,

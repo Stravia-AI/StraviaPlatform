@@ -1,6 +1,6 @@
 use crate::{
     admission, agent, config, db, generation_chain, history_marker, interaction_observation, media,
-    migrations, model_turn, provider_catalog, router, storage, turn_chain, web_access, web_search,
+    migrations, model_turn, provider_catalog, router, storage, web_access, web_search,
 };
 
 mod builder;
@@ -83,7 +83,7 @@ use crate::hook::HookRuntime;
 use crate::hook::PlatformToolRegistry;
 use crate::public_tools::{PublicTool, PublicToolRegistry};
 use config::{GatewayConfig, SqlStorageConfig, StorageBackendKind};
-use storage::{DynStorage, SqliteStorage, pg18::Pg18DomainStore};
+use storage::{DynStorage, PersistenceRuntime, SqliteStorage, pg18::Pg18DomainStore};
 use stravia_runtime_contract::hook::Hook;
 use stravia_runtime_contract::hook::PlatformTool;
 
@@ -91,12 +91,6 @@ const STORE_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const WORKER_SHORT_LIVED_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const WORKER_SWEEP_BATCH_LIMIT: u64 = 200;
 const SHORT_LIVED_CONSUMED_GRACE_MS: i64 = 15 * 60 * 1000;
-type StorageRuntime = (
-    RuntimeStorageKind,
-    DynStorage,
-    Option<SqlitePool>,
-    Option<Pool<Postgres>>,
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeStorageKind {
@@ -109,7 +103,7 @@ pub enum RuntimeStorageKind {
 /// 配置与真实连接池一起保留，随后消费此值启动 Gateway，不再重复打开数据库。
 pub struct PreparedGateway {
     config: GatewayConfig,
-    runtime: StorageRuntime,
+    runtime: PersistenceRuntime,
     admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
 }
 

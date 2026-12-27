@@ -56,16 +56,13 @@ async fn open_runtime_cache(
 async fn open_storage_runtime(
     config: &GatewayConfig,
     host: Option<&dyn migrations::HostMigrations>,
-) -> anyhow::Result<StorageRuntime> {
+) -> anyhow::Result<PersistenceRuntime> {
     crate::startup_progress::report("storage_connect", "Connecting to storage", 0, None);
     let root = crate::data_paths::resolve_data_dir(&config.data_dir)?;
     let paths = crate::data_paths::DataPaths::new(&root);
     paths.prepare()?;
     let diagnostics = paths.diagnostics();
-    let (storage_kind, storage, sqlite_pool, postgres_pool): StorageRuntime = match config
-        .storage
-        .backend
-    {
+    let storage: DynStorage = match config.storage.backend {
         StorageBackendKind::Sqlite => {
             let pool = if let Some(host) = host {
                 migrations::migrate_sqlite_host(paths, host).await?;
@@ -81,13 +78,7 @@ async fn open_storage_runtime(
                 migrations::migrate_sqlite(&pool, Some(&diagnostics)).await?;
                 pool
             };
-            let sqlite_storage = SqliteStorage::from_pool(pool.clone());
-            (
-                RuntimeStorageKind::Sqlite,
-                Arc::new(sqlite_storage),
-                Some(pool),
-                None,
-            )
+            Arc::new(SqliteStorage::from_pool(pool))
         }
         StorageBackendKind::Postgres => {
             anyhow::ensure!(
@@ -95,15 +86,9 @@ async fn open_storage_runtime(
                 "v1 host migrations cannot run on PostgreSQL v2"
             );
             let db = connect_pg_target(&config.storage.postgres).await?;
-            let pool = sqlx::PgPool::from_native(db.primary().clone());
             let postgres_storage = Pg18DomainStore::new(db);
             postgres_storage.bootstrap().await?;
-            (
-                RuntimeStorageKind::Postgres,
-                Arc::new(postgres_storage),
-                None,
-                Some(pool),
-            )
+            Arc::new(postgres_storage)
         }
     };
 
@@ -113,23 +98,23 @@ async fn open_storage_runtime(
         anyhow::bail!("selected storage backend is not reachable");
     }
 
-    Ok((storage_kind, storage, sqlite_pool, postgres_pool))
+    PersistenceRuntime::new(storage).await
 }
 
 impl PreparedGateway {
     /// 借用已初始化的存储，供宿主在启动后台任务前检查或创建管理员。
     pub fn storage(&self) -> &DynStorage {
-        &self.runtime.1
+        &self.runtime.storage
     }
 
     /// 借用已初始化并完成核心迁移的 SQLite 连接池（若当前后端为 SQLite）。
     pub fn sqlite_pool(&self) -> Option<&SqlitePool> {
-        self.runtime.2.as_ref()
+        self.runtime.sqlite_pool()
     }
 
     /// 借用已初始化并完成核心迁移的 PostgreSQL 连接池（若当前后端为 PostgreSQL）。
     pub fn postgres_pool(&self) -> Option<&Pool<Postgres>> {
-        self.runtime.3.as_ref()
+        self.runtime.postgres_pool()
     }
 
     /// 注入管理面运行时钩子（由 `stravia-admin` 提供）。
@@ -157,13 +142,9 @@ impl PreparedGateway {
         self,
         setup: builder::ExtensionSetup,
     ) -> anyhow::Result<Gateway> {
-        let (kind, storage, sqlite_pool, postgres_pool) = self.runtime;
-        Box::pin(Gateway::from_storage_with_kind(
+        Box::pin(Gateway::from_persistence(
             self.config,
-            storage,
-            kind,
-            sqlite_pool,
-            postgres_pool,
+            self.runtime,
             None,
             setup,
             self.admin_runtime,
@@ -291,12 +272,9 @@ impl Gateway {
         admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
         crate::content_store::install_native_sha256();
-        Box::pin(Self::from_storage_with_kind(
+        Box::pin(Self::from_persistence(
             config,
-            storage,
-            RuntimeStorageKind::Memory,
-            None,
-            None,
+            PersistenceRuntime::new(storage).await?,
             None,
             builder::ExtensionSetup::default(),
             admin_runtime,
@@ -311,12 +289,9 @@ impl Gateway {
         network: VendorNetworkConfig,
         admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
-        Box::pin(Self::from_storage_with_kind(
+        Box::pin(Self::from_persistence(
             config,
-            storage,
-            RuntimeStorageKind::Memory,
-            None,
-            None,
+            PersistenceRuntime::new(storage).await?,
             Some(network),
             builder::ExtensionSetup::default(),
             admin_runtime,
@@ -324,78 +299,21 @@ impl Gateway {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn from_storage_with_kind(
+    async fn from_persistence(
         mut config: GatewayConfig,
-        storage: DynStorage,
-        storage_kind: RuntimeStorageKind,
-        sqlite_pool: Option<SqlitePool>,
-        postgres_pool: Option<Pool<Postgres>>,
+        persistence: PersistenceRuntime,
         vendor_network: Option<VendorNetworkConfig>,
         mut setup: builder::ExtensionSetup,
         admin_runtime: Option<Arc<dyn crate::admin_seam::AdminRuntimeSeam>>,
     ) -> anyhow::Result<Self> {
         let window_mode = config.instance_window_mode()?;
-        // 注入持久存储时沿用同一连接池，避免历史与插件状态落入两个数据库。
-        let sqlite_pool = sqlite_pool.or_else(|| storage.vendor_plugins().sqlite_pool().cloned());
-        let postgres_pool = postgres_pool.or_else(|| {
-            let plugins = storage.vendor_plugins();
-            plugins
-                .pg18_pool()
-                .map(|db| sqlx::PgPool::from_native(db.primary().clone()))
-                .or_else(|| plugins.postgres_pool().cloned())
-        });
-        let storage_kind = if postgres_pool.is_some() {
-            RuntimeStorageKind::Postgres
-        } else if sqlite_pool.is_some() {
-            RuntimeStorageKind::Sqlite
-        } else {
-            storage_kind
-        };
+        let storage = Arc::clone(&persistence.storage);
+        let storage_kind = persistence.kind;
         crate::startup_progress::report("gateway_initialize", "Initializing gateway", 0, None);
         config.data_dir = crate::data_paths::resolve_data_dir(&config.data_dir)?;
         let runtime_cache = open_runtime_cache(&config, storage_kind).await?;
         let paths = crate::data_paths::DataPaths::new(&config.data_dir);
         paths.prepare()?;
-        let history_sqlite_pool = if sqlite_pool.is_none() && postgres_pool.is_none() {
-            #[cfg(any(test, feature = "test-support"))]
-            let pool = if crate::test_support::is_shared_test_cache_active() {
-                Box::pin(crate::test_support::migrated_sqlite_pool()).await?
-            } else {
-                let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .require_write_lease()
-                    .connect("sqlite::memory:")
-                    .await?;
-                migrations::migrate_sqlite(&pool, None).await?;
-                pool
-            };
-            #[cfg(not(any(test, feature = "test-support")))]
-            let pool = {
-                let pool = sqlx::sqlite::SqlitePoolOptions::new()
-                    .max_connections(1)
-                    .require_write_lease()
-                    .connect("sqlite::memory:")
-                    .await?;
-                migrations::migrate_sqlite(&pool, None).await?;
-                pool
-            };
-            Some(pool)
-        } else {
-            sqlite_pool.clone()
-        };
-        if sqlite_pool.is_none() && postgres_pool.is_none() {
-            storage
-                .vendor_plugins()
-                .attach_atomic_history_pool(
-                    history_sqlite_pool
-                        .as_ref()
-                        .expect("memory history pool")
-                        .clone(),
-                    storage.prompt_admissions().as_ref(),
-                )
-                .await?;
-        }
         crate::startup_progress::report(
             "gateway_initialize",
             "Initializing gateway services",
@@ -482,33 +400,13 @@ impl Gateway {
         };
         let retention =
             crate::history_retention::HistoryRetention::from_setting(retention_setting.as_deref());
-        let turn_chains = if let Some(pool) = history_sqlite_pool.as_ref() {
-            turn_chain::SqlTurnChainStore::sqlite(pool.clone(), retention.clone())
-        } else {
-            turn_chain::SqlTurnChainStore::postgres(
-                postgres_pool
-                    .as_ref()
-                    .expect("Gateway requires a SQL history store")
-                    .clone(),
-                retention.clone(),
-            )
-        };
-        let history_content = turn_chains.content_gc();
-        let sql_turn_chains = Arc::new(turn_chains);
+        let domains = persistence.domains(retention.clone(), &paths);
+        let sql_turn_chains = domains.turn_chains;
+        let history_content = sql_turn_chains.content_gc();
         let turn_chains: Arc<dyn stravia_runtime_contract::turn_chain::TurnChainStore> =
             Arc::clone(&sql_turn_chains) as _;
-        let history_markers: Arc<dyn history_marker::HistoryMarkerStore> =
-            if let Some(pool) = history_sqlite_pool.as_ref() {
-                Arc::new(history_marker::SqlHistoryMarkerStore::sqlite(pool.clone()))
-            } else {
-                Arc::new(history_marker::SqlHistoryMarkerStore::postgres(
-                    postgres_pool
-                        .as_ref()
-                        .expect("Gateway requires a SQL history store")
-                        .clone(),
-                ))
-            };
-        let gateway_lease = storage.vendor_plugins().pg18_pool().map(|pool| {
+        let history_markers = domains.history_markers;
+        let gateway_lease = persistence.db().map(|pool| {
             use stravia_runtime_contract::replica_lease::{ReplicaLeaseRegistration, ReplicaRole};
             pool.replica_lease(ReplicaLeaseRegistration::new(
                 stravia_observation::replica_id().to_owned(),
@@ -522,102 +420,23 @@ impl Gateway {
             })?;
         }
         history_markers.recover_public_executions().await?;
-        let agent_definitions = if let Some(pool) = sqlite_pool.as_ref() {
-            agent::AgentDefinitionRegistry::sqlite(pool.clone())
-        } else if let Some(pool) = postgres_pool.as_ref() {
-            agent::AgentDefinitionRegistry::postgres(pool.clone())
-        } else {
-            agent::AgentDefinitionRegistry::default()
-        };
-        let mappings: Arc<dyn stravia_credential_protection::store::MappingStore> =
-            if let Some(pool) = history_sqlite_pool.as_ref() {
-                Arc::new(
-                    stravia_credential_protection::store::SqlMappingStore::sqlite(pool.clone()),
-                )
-            } else {
-                Arc::new(
-                    stravia_credential_protection::store::SqlMappingStore::postgres(
-                        postgres_pool
-                            .as_ref()
-                            .expect("Gateway requires a SQL mapping store")
-                            .clone(),
-                    ),
-                )
-            };
-        let custom_rules = Arc::new(if let Some(pool) = history_sqlite_pool.as_ref() {
-            stravia_credential_protection::SqlCustomRuleStore::sqlite(pool.clone())
-        } else {
-            stravia_credential_protection::SqlCustomRuleStore::postgres(
-                postgres_pool
-                    .as_ref()
-                    .expect("Gateway requires a SQL custom rule store")
-                    .clone(),
-            )
-        });
+        let agent_definitions = domains.agent_definitions;
         let redaction = crate::reversible_redaction::ReversibleRedaction::new(
             Arc::clone(&storage),
             retention.clone(),
-            mappings,
-            custom_rules,
+            domains.mappings,
+            domains.custom_rules,
             runtime_cache.clone(),
         );
-        let upload_grants = Arc::new(
-            agent::upload_grant::UploadGrantIssuer::load(
-                history_sqlite_pool.as_ref(),
-                postgres_pool.as_ref(),
-            )
-            .await?,
-        );
-
-        let (artifact_store, media_derivatives): (
-            Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
-            Option<Arc<stravia_media::MediaDerivativeStore>>,
-        ) = if let Some(pool) = sqlite_pool.as_ref() {
-            let local = Arc::new(agent::LocalArtifactStore::sqlite(
-                pool.clone(),
-                paths.artifacts(),
-            ));
-            let artifacts: Arc<dyn stravia_runtime_contract::artifact::ArtifactStore> =
-                local.clone();
-            (
-                Some(artifacts),
-                Some(Arc::new(stravia_media::MediaDerivativeStore::sqlite(
-                    pool.clone(),
-                    Arc::new(media::ArtifactHost(local)),
-                ))),
-            )
-        } else if let Some(pool) = postgres_pool.as_ref() {
-            let local = Arc::new(agent::LocalArtifactStore::postgres(
-                pool.clone(),
-                paths.artifacts(),
-            ));
-            let artifacts: Arc<dyn stravia_runtime_contract::artifact::ArtifactStore> =
-                local.clone();
-            (
-                Some(artifacts),
-                Some(Arc::new(stravia_media::MediaDerivativeStore::postgres(
-                    Arc::new(storage.vendor_plugins().pg18_store()?),
-                    Arc::new(media::ArtifactHost(local)),
-                ))),
-            )
-        } else {
-            (None, None)
-        };
+        let upload_grants = persistence.upload_grants().await?;
+        let artifact_store = domains.artifact_store;
+        let media_derivatives = domains.media_derivatives;
         if let Some(store) = artifact_store.as_ref() {
             let raw = storage.settings().get("artifact_settings").await?;
             let settings = crate::Gateway::parse_artifact_settings(raw.as_deref())?;
             store.configure(&settings).await?;
         }
-        let compaction = if let Some(pool) = history_sqlite_pool.as_ref() {
-            crate::compaction::Compaction::sqlite(pool.clone())
-        } else {
-            crate::compaction::Compaction::postgres(
-                postgres_pool
-                    .as_ref()
-                    .expect("Gateway requires a SQL history store")
-                    .clone(),
-            )
-        };
+        let compaction = domains.compaction;
         let generation_chains = generation_chain::GenerationChain::from_sql_turn_chain(
             Arc::clone(&sql_turn_chains),
             artifact_store.clone(),
@@ -631,8 +450,8 @@ impl Gateway {
         .with_compaction(compaction.clone());
         generation_chains.rebuild_prefixes().await?;
         let observation = interaction_observation::InteractionObservation::new(
-            history_sqlite_pool.clone(),
-            postgres_pool.clone(),
+            persistence.history_sqlite().cloned(),
+            persistence.postgres_pool().cloned(),
             paths.diagnostics(),
             retention.clone(),
             !matches!(storage_kind, RuntimeStorageKind::Memory),
@@ -653,8 +472,8 @@ impl Gateway {
             .init_before_marketplace(crate::admin_seam::AdminInitContext {
                 storage: &storage,
                 storage_kind,
-                sqlite_pool: sqlite_pool.as_ref(),
-                postgres_pool: postgres_pool.as_ref(),
+                sqlite_pool: persistence.sqlite_pool(),
+                postgres_pool: persistence.postgres_pool(),
                 runtime_cache: &runtime_cache,
                 config: &config,
             })
@@ -768,12 +587,7 @@ impl Gateway {
             storage,
             storage_kind,
             client_installation_id,
-            instance_window: Arc::new(crate::instance_window::Window::new(
-                instance_id.clone(),
-                history_sqlite_pool,
-                postgres_pool.clone(),
-                window_mode,
-            )),
+            instance_window: persistence.instance_window(instance_id.clone(), window_mode),
             instance_id,
             runtime_cache: runtime_cache.clone(),
             http_client,
@@ -823,8 +637,8 @@ impl Gateway {
             policy_resolver: Arc::new(crate::policy::AllowAllPolicyResolver),
             web_search_runner_state: Arc::new(tokio::sync::RwLock::new(None)),
             route_media_mutation: Arc::new(tokio::sync::Mutex::new(())),
-            _sqlite_pool: sqlite_pool,
-            _postgres_pool: postgres_pool,
+            _sqlite_pool: persistence.sqlite_pool().cloned(),
+            _postgres_pool: persistence.postgres_pool().cloned(),
             history_marker_execution_gate: Arc::new(tokio::sync::RwLock::new(())),
             fingerprints,
             model_routing_hold_provider: Default::default(),
@@ -1146,9 +960,7 @@ impl Gateway {
             let maintenance = gw.history_maintenance();
             let artifact_store = gw.artifact_store.clone();
             let gw_retention_sweep = gw.background_clone();
-            let partitions = gateway_lease
-                .clone()
-                .zip(gw.storage.vendor_plugins().pg18_pool().cloned());
+            let partitions = gateway_lease.clone().zip(persistence.db().cloned());
             let cancellation = gw.lifecycle.cancellation.clone();
             let (sweep_sender, sweep_receiver) = tokio::sync::mpsc::channel(1);
             gw.lifecycle.spawn(
@@ -1905,6 +1717,10 @@ mod tests {
         );
         let first = first?;
         let second = second?;
+        assert_eq!(first.storage_kind, RuntimeStorageKind::Sqlite);
+        assert!(first.sqlite_pool().is_some());
+        assert!(first.artifact_store().is_some());
+        assert!(first.media_derivatives.is_some());
         let identity = Arc::clone(&first.client_installation_id);
         assert_eq!(identity, second.client_installation_id);
         assert_eq!(
@@ -1935,6 +1751,10 @@ mod tests {
         ));
         let isolated = Gateway::from_storage(first_config.clone(), isolated_storage).await?;
         assert_ne!(identity, isolated.client_installation_id);
+        assert_eq!(isolated.storage_kind, RuntimeStorageKind::Memory);
+        assert!(isolated.sqlite_pool().is_none());
+        assert!(isolated.artifact_store().is_none());
+        assert!(isolated.media_derivatives.is_none());
         isolated.shutdown().await;
         drop(isolated);
 

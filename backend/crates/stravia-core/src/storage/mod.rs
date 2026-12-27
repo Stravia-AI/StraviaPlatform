@@ -5,6 +5,9 @@ pub mod memory;
 mod memory_workers;
 mod model_changes;
 pub mod money;
+mod persistence;
+pub use persistence::PersistenceBackend;
+pub(crate) use persistence::PersistenceRuntime;
 pub mod pg18;
 pub mod postgres;
 #[cfg(test)]

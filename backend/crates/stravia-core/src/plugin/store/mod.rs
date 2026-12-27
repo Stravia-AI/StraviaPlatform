@@ -258,31 +258,12 @@ impl PluginStore {
         !matches!(self.backend, PluginStoreBackend::Memory(_))
     }
 
-    pub(crate) fn sqlite_pool(&self) -> Option<&sqlx::SqlitePool> {
-        match &self.backend {
-            PluginStoreBackend::Sqlite(pool) => Some(pool),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn pg18_pool(&self) -> Option<&stravia_db::DbPool> {
-        self.pg18_pool.as_deref()
-    }
-
-    pub(crate) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
+    pub(super) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
         let db = self
             .pg18_pool
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("PostgreSQL 18 storage required"))?;
         Ok(crate::storage::pg18::Pg18DomainStore::new(db.clone()))
-    }
-
-    pub(crate) fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
-        // Gateway 启动显式传入 v2 主池，旧测试工厂只发现 v1 池。
-        match &self.backend {
-            PluginStoreBackend::Postgres(pool) if self.pg18_pool.is_none() => Some(pool),
-            _ => None,
-        }
     }
 
     pub(crate) fn memory(
