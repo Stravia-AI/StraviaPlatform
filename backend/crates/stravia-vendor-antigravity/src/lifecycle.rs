@@ -6,7 +6,7 @@ use stravia_protocol_contract::protocol::ir::{
 };
 use stravia_vendor_sdk::{
     PluginError, ProviderSnapshot,
-    state::{self, Cell, Error, Scope},
+    state::{self, AtomicCell, Cell, Scope, Update},
 };
 
 const KEY: &str = "antigravity-lifecycle-v1";
@@ -660,23 +660,16 @@ fn update<T>(
     cell: &Cell,
     mut transition: impl FnMut(Option<State>) -> Result<(State, T), PluginError>,
 ) -> Result<T, PluginError> {
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        let state = snapshot
-            .payload
-            .as_deref()
+    cell.update(|payload| {
+        let state = payload
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| crate::wire::invalid("invalid Antigravity lifecycle state"))?;
         let (state, result) = transition(state)?;
         let bytes = serde_json::to_vec(&state)
             .map_err(|_| crate::wire::invalid("cannot encode Antigravity lifecycle state"))?;
-        match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
-            Ok(()) => return Ok(result),
-            Err(Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(bytes), result))
+    })
 }
 
 pub(crate) struct Reservation {

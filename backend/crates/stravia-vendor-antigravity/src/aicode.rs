@@ -18,8 +18,6 @@ use crate::{
 const ROUTE_STATE_KEY: &str = "antigravity-routing-v1";
 const CONFIG_TTL_MS: i64 = 15 * 60 * 1000;
 const SCOPE_COOLDOWN_MS: i64 = 60 * 60 * 1000;
-#[cfg(target_arch = "wasm32")]
-const MAX_CAS_ATTEMPTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApiBackend {
@@ -142,28 +140,24 @@ pub(crate) fn update_route_state(mut mutate: impl FnMut(&mut RouteState)) {
         ) else {
             return;
         };
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            let Ok(snapshot) = cell.load() else {
-                return;
-            };
-            let mut state = snapshot
-                .payload
-                .as_deref()
-                .and_then(|bytes| serde_json::from_slice::<RouteState>(bytes).ok())
-                .unwrap_or_default();
-            mutate(&mut state);
-            let Ok(bytes) = serde_json::to_vec(&state) else {
-                return;
-            };
-            // 同一份已加载的路由状态无需再等写租约；变更仍按原修订号 CAS。
-            if snapshot.payload.as_deref() == Some(bytes.as_slice()) {
-                return;
-            }
-            match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
-                Ok(()) => return,
-                Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-                Err(_) => return,
-            }
+        use stravia_vendor_sdk::state::{AtomicCell, Update};
+        if cell
+            .update(|payload| {
+                let mut state = payload
+                    .and_then(|bytes| serde_json::from_slice::<RouteState>(bytes).ok())
+                    .unwrap_or_default();
+                mutate(&mut state);
+                let bytes = serde_json::to_vec(&state)
+                    .map_err(|_| crate::wire::invalid("cannot encode Antigravity route state"))?;
+                Ok(Update::Write(Some(bytes), ()))
+            })
+            .is_err()
+        {
+            // 路由缓存仅作提示，不阻断当前请求。
+            GuestHost::new().log(
+                stravia_vendor_sdk::LogLevel::Debug,
+                "Route cache update skipped",
+            );
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

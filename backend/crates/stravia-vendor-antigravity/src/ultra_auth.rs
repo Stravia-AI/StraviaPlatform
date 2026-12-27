@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use stravia_vendor_common::common::{oauth_token_error, plugin_error};
+use stravia_vendor_common::oauth::{pkce_s256_challenge, random_base64url};
 use stravia_vendor_sdk::net::{Coding, Fields, HttpVersion, Options, Request};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
@@ -113,12 +114,12 @@ fn start(
     let state = state
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(random_b64url_32);
-    let verifier = random_b64url_32();
-    let nonce = random_b64url_32();
+        .unwrap_or_else(random_base64url::<32>);
+    let verifier = random_base64url::<32>();
+    let nonce = random_base64url::<32>();
     let dpop_key = DpopJwk::generate();
 
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let challenge = pkce_s256_challenge(&verifier);
     let mut authorize = url::Url::parse(AUTHORIZE_URL)
         .map_err(|_| invalid_err("OAuth authorization endpoint is invalid"))?;
     authorize.query_pairs_mut().extend_pairs([
@@ -691,13 +692,6 @@ fn save_session(host: &GuestHost, session: &UltraAuthSession) -> Result<(), Plug
     let bytes = serde_json::to_vec(session)
         .map_err(|_| invalid_err("failed to encode Google AI Ultra OAuth session"))?;
     host.write_private_state(&bytes)
-}
-
-fn random_b64url_32() -> String {
-    let mut bytes = [0u8; 32];
-    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 fn random_b64url_24() -> String {
