@@ -45,6 +45,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0003_provider_model_fingerprints.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 4,
+        description: "0004_fix_outbound_proxy_default",
+        sql: include_str!("../../../migrations/postgres-v2/0004_fix_outbound_proxy_default.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。

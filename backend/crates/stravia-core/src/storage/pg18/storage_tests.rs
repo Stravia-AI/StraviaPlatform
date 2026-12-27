@@ -27,6 +27,31 @@ async fn fixture() -> Result<(Pg18V2TestDb, Pg18DomainStore)> {
 }
 
 #[tokio::test]
+async fn pg18_outbound_proxy_default_and_custom_upgrade() -> Result<()> {
+    use crate::outbound_proxy::{OutboundProxySettings, SETTINGS_KEY};
+
+    let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = Pg18DomainStore::new(db.pool().clone());
+    let settings = store.settings();
+    let seed = settings.get(SETTINGS_KEY).await?.context("missing seed")?;
+    assert_eq!(
+        OutboundProxySettings::from_setting(Some(&seed))?,
+        OutboundProxySettings::default()
+    );
+
+    let custom = r#"{"proxies":[{"id":"p1","name":"Edge","url":"http://127.0.0.1:8888"}]}"#;
+    settings.set(SETTINGS_KEY, custom).await?;
+    // 在隔离库中模拟已保存自定义代理的 0003 库，确保真正重跑 0004。
+    let removed = sqlx::query("DELETE FROM _stravia_migrations WHERE version = 4")
+        .execute(db.pool().primary())
+        .await?;
+    assert_eq!(removed.rows_affected(), 1);
+    stravia_db::apply_ce_baseline(db.pool()).await?;
+    assert_eq!(settings.get(SETTINGS_KEY).await?.as_deref(), Some(custom));
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_allowance_snapshot_roundtrip() -> Result<()> {
     use super::provider_allowances::AllowanceSample;
     let (db, _) = fixture().await?;

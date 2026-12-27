@@ -305,12 +305,12 @@ async fn execute(
             .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
         "target CE migration mismatch"
     );
-    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0003。后续运行时增量不能悄悄改变迁移目标。
+    // 投影只针对 PG 0111/0112 或 SQLite 0112 ↔ CE 0001..0004。后续运行时增量不能悄悄改变迁移目标。
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _stravia_migrations ORDER BY version")
             .fetch_all(&mut *db)
             .await?;
-    ensure!(versions == [1, 2, 3], "Expected CE baseline 0001..0003");
+    ensure!(versions == [1, 2, 3, 4], "Expected CE baseline 0001..0004");
     // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。
     // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
     exec(
