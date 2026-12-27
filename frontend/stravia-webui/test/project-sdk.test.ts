@@ -229,6 +229,7 @@ test('project capabilities and redaction use encoded project and rule IDs', asyn
     (input: RequestInfo | URL, init?: RequestInit) => {
       const url = requestUrl(input)
       seen.push(`${init?.method} ${url}`)
+      if (init?.method === 'DELETE') return Promise.resolve(Response.json({ ok: true }))
       return Promise.resolve(
         Response.json({ data: url.endsWith('/capabilities') ? projectCapabilitiesFixture('a/b') : {} }),
       )

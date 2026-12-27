@@ -3,6 +3,7 @@ import {
   type Row,
   arrayOf,
   nullable,
+  validEnvelope,
   nullableSafeInteger as nullableInteger,
   nullableText,
   row,
@@ -402,13 +403,10 @@ export function observationData<T>(
   kind?: string,
 ): T {
   if (
-    !row(envelope) ||
+    !validEnvelope(envelope) ||
     Object.keys(envelope).length !== 1 ||
-    'error' in envelope ||
     !row(envelope.data) ||
-    'TaskError' in envelope.data ||
-    'task_error' in envelope.data ||
-    'commit_state' in envelope.data ||
+    'code' in envelope.data ||
     ('error' in envelope.data && key !== 'upstreamError') ||
     !observationSnapshot[key](envelope.data, id, kind)
   )

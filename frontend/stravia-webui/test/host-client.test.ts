@@ -193,6 +193,10 @@ test('successful domain records may contain empty error fields but envelopes can
     respond(() => Response.json(item))
     expect(await hostRequest({ method: 'GET', path: '/items' })).toEqual(item)
   }
+  for (const key of ['error', 'code', 'commit_state', 'TaskError', 'task_error', 'taskError']) {
+    respond(() => Response.json({ data: {}, [key]: 'failure' }))
+    expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toBeInstanceOf(HostApiError)
+  }
   for (const item of [{ error: 'failure' }, { error: { code: 'failure' } }, { data: {}, error: false }]) {
     respond(() => Response.json(item))
     expect(await failure(hostRequest({ method: 'GET', path: '/items' }))).toBeInstanceOf(HostApiError)

@@ -1,4 +1,5 @@
 import { apiBase, authenticatedFetch, parseResourceBlockers } from '#lib/auth.js'
+import { hasFailureState, row as record, validEnvelope } from '#lib/response-checks.js'
 import type { ResourceBlocker } from '#lib/types/worker.js'
 
 export { isTauri, parseResourceBlockers as extractResourceBlockers } from '#lib/auth.js'
@@ -24,10 +25,6 @@ export interface HostResponse<T> {
   status: number
   headers: Headers
   data: T
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export class HostApiError extends Error {
@@ -161,15 +158,23 @@ export async function hostRequest<T>(options: HostRequestOptions): Promise<T | H
           throw new HostApiError(response.status, 'invalid_json', 'Invalid API response', { retry_after: retryAfter })
       }
     }
-    if (
-      !response.ok ||
-      (record(payload) &&
-        (record(payload.error) || nonBlank(payload.error) || ('data' in payload && payload.error != null)))
-    ) {
-      throw normalizeApiError(payload, response.status, retryAfter)
+    if (!response.ok) throw normalizeApiError(payload, response.status, retryAfter)
+    // 扩展还可返回裸领域记录，其中空 error 字段不代表失败。
+    let data = payload
+    if (record(payload)) {
+      if ('data' in payload) {
+        if (!validEnvelope(payload)) throw normalizeApiError(payload, response.status, retryAfter)
+        data = payload.data
+      } else if (
+        hasFailureState(payload) ||
+        record(payload.error) ||
+        nonBlank(payload.error) ||
+        nonBlank(payload.code)
+      ) {
+        throw normalizeApiError(payload, response.status, retryAfter)
+      }
     }
-    const data = (record(payload) && 'data' in payload ? payload.data : payload) as T
-    return options.rawEnvelope ? { status: response.status, headers: response.headers, data } : data
+    return options.rawEnvelope ? { status: response.status, headers: response.headers, data: data as T } : (data as T)
   } finally {
     clearTimeout(timer)
     signal.removeEventListener('abort', abort)

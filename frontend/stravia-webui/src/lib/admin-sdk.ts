@@ -1,5 +1,7 @@
 import { authenticatedFetch, decodeAdmin } from '#lib/auth.js'
 import { createClient } from '#lib/generated/admin/client/index.js'
+import { validEnvelope, validReceipt } from './response-checks.js'
+import * as m from '#lib/paraglide/messages.js'
 
 // SDK 用绝对 URL 构造 Request。网络地址只由 auth.ts 决定，绝不向文档提供的主机发送凭据。
 const origin = 'https://stravia.invalid'
@@ -11,11 +13,9 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
   const { method, headers, signal } = request
   const write = method !== 'GET' && method !== 'HEAD'
   if (write) headers.set('X-Stravia-CSRF', '1')
-  // 401 刷新后需原样重发 JSON，不能把只能消费一次的流传给 authenticatedFetch。
+  // 对齐管理端传输的二进制与 JSON 请求体。
   const binary = ['application/wasm', 'application/zstd'].includes(headers.get('content-type') ?? '')
   const body = request.body ? (binary ? await request.arrayBuffer() : await request.text()) : undefined
-  // 重置只能用相同 request_id 显式核对，禁止身份刷新自动重放。
-  const reset = method === 'POST' && /^\/provider-allowances\/[^/]+\/reset$/.test(url.pathname)
   // 审批页自行恢复会话并保留登录回跳；决定必须由用户再次点击，不能自动重发。
   const approval =
     /^\/cli\/v2\/approvals\/[^/]+$/.test(url.pathname) && (method === 'POST' || !url.pathname.endsWith('/pending'))
@@ -24,15 +24,11 @@ async function send(input: RequestInfo | URL, init?: RequestInit, onReplay?: () 
       /^\/observations\/(interactions|rejections|platform-errors)\/[^/]+\/debug-bundle-tickets$/.test(url.pathname)) ||
     (method === 'DELETE' && ['/observations/debug', '/observations/history'].includes(url.pathname)) ||
     (method === 'PUT' && url.pathname === '/performance/recording')
-  const instanceWrite =
-    write &&
-    /^\/(?:settings\/[^/]+|settings\/outbound-proxy\/(?:system|probe)|updates(?:\/(?:check|notes|channel|skipped-version))?|system\/extensions)$/.test(
-      url.pathname,
-    )
+  // 即使会话续期成功，也不能推断服务端尚未执行写操作。
   const response = await authenticatedFetch(
     url.pathname + url.search,
     { method, headers, signal, body, cache: request.cache },
-    approval ? false : reset || diagnosticWrite || instanceWrite ? 'renew-only' : true,
+    approval ? false : write ? 'renew-only' : true,
     onReplay,
   )
   if (url.pathname === '/observations/contents' && response.status === 304) return response
@@ -81,7 +77,65 @@ export function observationFetch(onReplay: () => void) {
   })
 }
 
-export const adminSdk = {
-  client: createClient({ baseUrl: origin, fetch: Object.assign(send, { preconnect: fetch.preconnect }) }),
-  throwOnError: true,
-} as const
+// SDK 默认返回 { data }。仅按生成的操作模板区分裸回执与可空数据，不匹配展开后的用户输入。
+const bareReceipts = new Map([
+  ['GET /status', 'status'],
+  ['GET /capabilities', 'capabilities'],
+  ['GET /instance-window', 'available'],
+  ['GET /performance/timeline', 'traceEvents'],
+  ['GET /cli/v2/catalog', 'commands'],
+  ['POST /cli/v2/approvals', 'id'],
+  ['GET /cli/v2/approvals/pending', 'pending'],
+  ['GET /cli/v2/approvals/{id}', 'id'],
+  ['GET /cli/v2/approvals/{id}/status', 'status'],
+  ['PUT /account/preferences', 'ok'],
+  ['DELETE /api-keys/{api_key_id}', 'ok'],
+  ['DELETE /projects/{project_id}', 'ok'],
+  ['DELETE /projects/{project_id}/redaction/custom-rules/{rule_id}', 'ok'],
+  ['DELETE /reversible-redaction/custom-rules/{id}', 'ok'],
+])
+const nullableData = new Set([
+  'GET /account/preferences/background',
+  'GET /stats/runtime-resources',
+  'GET /provider-allowances/{provider_id}',
+  'POST /models/actions/unbind',
+  'DELETE /plugin-sources/{source_id}',
+  'DELETE /vendor-plugins/{vendor_id}',
+])
+
+function validResponse(operation: string, value: unknown) {
+  const field = bareReceipts.get(operation)
+  if (field) {
+    if (!validReceipt(value) || 'data' in value) return false
+    return field === 'ok' ? value.ok === true : Object.hasOwn(value, field)
+  }
+  if (operation === 'GET /provider-allowances/{provider_id}' && validReceipt(value) && !Object.keys(value).length)
+    return true
+  if (!validEnvelope(value)) return false
+  return value.data === null ? nullableData.has(operation) : typeof value.data === 'object'
+}
+
+const client = createClient({
+  baseUrl: origin,
+  parseAs: 'json',
+  fetch: Object.assign(send, { preconnect: fetch.preconnect }),
+})
+client.interceptors.response.use((response, request, options) => {
+  if (!response.ok || request.method === 'HEAD' || response.status === 204 || options.parseAs !== 'json')
+    return response
+  const operation = `${request.method} ${options.url}`
+  if (operation === 'GET /performance/snapshot') {
+    options.parseAs = 'text'
+    return response
+  }
+  // 生成客户端对 Content-Length: 0 跳过 responseValidator，必须在这里拒绝。
+  if (response.headers.get('Content-Length') === '0') throw new SyntaxError(m.frontend_error_invalid_admin_json())
+  const validate = options.responseValidator
+  options.responseValidator = async (value) => {
+    if (!validResponse(operation, value)) throw new SyntaxError(m.frontend_error_invalid_admin_json())
+    return validate?.(value)
+  }
+  return response
+})
+
+export const adminSdk = { client, throwOnError: true } as const
