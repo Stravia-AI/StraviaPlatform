@@ -17,7 +17,19 @@ pub use supervisor::{PgLifecycle, PgSidecarSupervisor, ShutdownOutcome};
 
 pub fn runtime_present(bin: &std::path::Path) -> bool {
     ["postgres", "initdb", "pg_ctl"].iter().all(|name| {
-        bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-            .is_file()
+        let Ok(meta) = bin
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+            .symlink_metadata()
+        else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        meta.is_file()
     })
 }

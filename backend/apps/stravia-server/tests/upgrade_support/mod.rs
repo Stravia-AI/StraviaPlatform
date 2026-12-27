@@ -75,15 +75,21 @@ pub async fn failure(root: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 pub fn host(root: &Path) -> Result<tokio::process::Child> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_stravia-server"))
+    host_command(root, Path::new(env!("CARGO_BIN_EXE_stravia-server")))
+        .spawn()
+        .map_err(Into::into)
+}
+pub fn host_command(root: &Path, exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command
         .current_dir(root)
         .args(["--port", "0", "--host", "127.0.0.1", "--data-dir"])
         .arg(root)
         .env_remove("STRAVIA_CONFIG")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?)
+        .kill_on_drop(true);
+    command
 }
 pub async fn output(child: tokio::process::Child) -> Result<String> {
     let out = timeout(Duration::from_secs(120), child.wait_with_output()).await??;

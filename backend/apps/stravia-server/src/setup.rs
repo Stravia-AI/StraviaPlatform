@@ -210,21 +210,31 @@ enum UpgradeTarget {
     Embedded(PathBuf),
 }
 
-fn embedded_runtime() -> anyhow::Result<Option<PathBuf>> {
-    if let Some(bin) = std::env::var_os("STRAVIA_TEST_PG_BIN") {
-        return Ok(Some(bin.into()));
+fn directory_present(path: &Path) -> anyhow::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => bail!(
+            "Expected a PostgreSQL directory, not a symbolic link or file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
     }
+}
+
+fn embedded_runtime() -> anyhow::Result<Option<PathBuf>> {
     let exe = std::env::current_exe()?;
     let Some(prefix) = exe.ancestors().nth(2) else {
         return Ok(None);
     };
-    let bin = prefix.join("lib/stravia/pg18/bin");
-    // 损坏的随包运行时必须报错，不能悄悄改为打开旧库。
-    if !bin.try_exists()? {
+    // 只信任随包布局。即使 bin 整个丢失也不得静默回退到 v1。
+    let runtime = prefix.join("lib/stravia/pg18");
+    if !directory_present(&runtime)? {
         return Ok(None);
     }
+    let bin = runtime.join("bin");
     anyhow::ensure!(
-        stravia_pg_sidecar::runtime_present(&bin),
+        directory_present(&bin)? && stravia_pg_sidecar::runtime_present(&bin),
         "Incomplete embedded PostgreSQL 18 runtime"
     );
     Ok(Some(bin))
@@ -235,31 +245,31 @@ fn upgrade_target(
     database: Option<&DatabaseConfig>,
     runtime: impl FnOnce() -> anyhow::Result<Option<PathBuf>>,
 ) -> anyhow::Result<Option<UpgradeTarget>> {
-    let runtime = if matches!(database, Some(DatabaseConfig::Postgres { .. })) {
-        None
-    } else {
-        runtime()?
-    };
-    if database.is_none() {
-        if let Err(error) = guard_first_setup(root) {
-            if !error.is::<MissingDatabaseConfig>()
-                || runtime.is_none()
-                || !DataPaths::new(root).database().is_file()
-            {
-                return Err(error);
-            }
-        } else if !root.join("pg-data/18").try_exists()? {
-            return Ok(None);
-        }
-    }
     let migrated = legacy_upgrade::completed(root)?;
+    let postgres = matches!(database, Some(DatabaseConfig::Postgres { .. }));
+    let cluster = !postgres
+        && directory_present(&root.join("pg-data"))?
+        && directory_present(&root.join("pg-data/18"))?;
+    if migrated && (cluster || database.is_none()) {
+        bail!(legacy_upgrade::V2_ONLY);
+    }
+    let runtime = if postgres { None } else { runtime()? };
+    if database.is_none()
+        && let Err(error) = guard_first_setup(root)
+        && (!error.is::<MissingDatabaseConfig>()
+            || runtime.is_none()
+            || !DataPaths::new(root).database().is_file())
+    {
+        return Err(error);
+    }
     let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(root, migrated)?;
     let database = database.unwrap_or(&DatabaseConfig::Sqlite {});
     if matches!(database, DatabaseConfig::Sqlite { .. }) {
         if legacy && let Some(bin) = runtime {
             return Ok(Some(UpgradeTarget::Embedded(bin)));
         }
-        if root.join("pg-data/18").try_exists()? {
+        // publishing 有原库和运行时时允许重试，其他残留状态绝不进入首次设置。
+        if cluster || (!migrated && root.join("pg-state.json").try_exists()?) {
             bail!(legacy_upgrade::V2_ONLY);
         }
     }
@@ -270,16 +280,8 @@ fn upgrade_target(
 }
 
 pub(crate) async fn prepare_with_shutdown(
-    startup: ServerStartupConfig,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> anyhow::Result<PreparedServerApp> {
-    prepare_with_runtime(startup, shutdown, embedded_runtime).await
-}
-
-async fn prepare_with_runtime(
     mut startup: ServerStartupConfig,
     shutdown: tokio::sync::watch::Receiver<bool>,
-    runtime: fn() -> anyhow::Result<Option<PathBuf>>,
 ) -> anyhow::Result<PreparedServerApp> {
     startup.gateway.validate_instance_window_mode()?;
     let file = read_server_config(&startup.config_path)?;
@@ -288,7 +290,7 @@ async fn prepare_with_runtime(
     }
     let database = file.and_then(|config| config.database);
     let root = resolve_data_dir(&startup.gateway.data_dir)?;
-    if let Some(target) = upgrade_target(&root, database.as_ref(), runtime)? {
+    if let Some(target) = upgrade_target(&root, database.as_ref(), embedded_runtime)? {
         let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
         // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
         bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
@@ -993,11 +995,6 @@ mod tests {
     use serde_json::{Value, json};
     use stravia_admin::GatewayAdminExt;
 
-    async fn unbundled(startup: ServerStartupConfig) -> anyhow::Result<PreparedServerApp> {
-        let (_shutdown, receiver) = tokio::sync::watch::channel(false);
-        prepare_with_runtime(startup, receiver, || Ok(None)).await
-    }
-
     fn startup(directory: &Path) -> ServerStartupConfig {
         stravia_core::test_support::enable_shared_test_cache();
         ServerStartupConfig {
@@ -1040,22 +1037,80 @@ mod tests {
                 if let Some(state) = state {
                     std::fs::write(config.gateway.data_dir.join("pg-state.json"), state)?;
                 }
-                let error = unbundled(config.clone())
+                let error = prepare_server_app(config.clone())
                     .await
                     .err()
                     .context("existing SQLite files must block first setup")?;
-                assert!(error.is::<MissingDatabaseConfig>());
-                let message = error.to_string();
-                assert!(message.contains("SQLite") && message.contains("PostgreSQL 18"));
+                match state {
+                    None => {
+                        assert!(error.is::<MissingDatabaseConfig>());
+                        let message = error.to_string();
+                        assert!(message.contains("SQLite") && message.contains("PostgreSQL 18"));
+                    }
+                    Some("{invalid") => {
+                        assert!(error.to_string().contains("Invalid pg-state.json"))
+                    }
+                    Some(_) => assert_eq!(error.to_string(), legacy_upgrade::V2_ONLY),
+                }
                 assert_eq!(std::fs::read(&file)?, b"existing data");
                 assert!(!config.config_path.try_exists()?);
             }
             std::fs::write(&config.config_path, "")?;
-            let error = unbundled(config)
+            let error = prepare_server_app(config)
                 .await
                 .err()
                 .context("empty configuration accepted")?;
-            assert!(error.is::<MissingDatabaseConfig>());
+            assert_eq!(error.to_string(), legacy_upgrade::V2_ONLY);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_config_and_orphaned_pg_state_never_offer_setup() -> anyhow::Result<()> {
+        for (state, expected) in [
+            (
+                r#"{"migration_from_sqlite":{"status":"completed"}}"#,
+                legacy_upgrade::V2_ONLY,
+            ),
+            (
+                r#"{"migration_from_sqlite":{"status":"publishing"}}"#,
+                legacy_upgrade::V2_ONLY,
+            ),
+            ("{invalid", "Invalid pg-state.json"),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let config = startup(directory.path());
+            std::fs::create_dir_all(&config.gateway.data_dir)?;
+            std::fs::write(config.gateway.data_dir.join("pg-state.json"), state)?;
+            let error = prepare_server_app(config)
+                .await
+                .err()
+                .context("orphaned PG state entered setup")?;
+            assert_eq!(error.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_pg_cluster_never_offers_setup() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = startup(directory.path());
+        let root = &config.gateway.data_dir;
+        std::fs::create_dir_all(root.join("pg-data"))?;
+        std::os::unix::fs::symlink("missing", root.join("pg-data/18"))?;
+        for migrated in [false, true] {
+            if migrated {
+                std::fs::write(
+                    root.join("pg-state.json"),
+                    r#"{"migration_from_sqlite":{"status":"completed"}}"#,
+                )?;
+            }
+            let error = prepare_server_app(config.clone())
+                .await
+                .err()
+                .context("dangling PG cluster entered setup")?;
+            assert!(error.to_string().contains("symbolic link"));
         }
         Ok(())
     }
@@ -1092,7 +1147,7 @@ mod tests {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000))?;
         // root 等特权用户可能绕过目录权限，无法构造 PermissionDenied。
         let accessible = std::fs::symlink_metadata(paths.database()).is_ok();
-        let result = unbundled(config).await;
+        let result = prepare_server_app(config).await;
         std::fs::set_permissions(&db, permissions)?;
         let error = result.err().context("inaccessible database accepted")?;
         if accessible {
@@ -1348,7 +1403,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_bound(first.app.clone()).await?;
         first.shutdown().await;
-        let restart = unbundled(config.clone()).await?;
+        let restart = prepare_server_app(config.clone()).await?;
         assert_bound(restart.app.clone()).await?;
         restart.shutdown().await;
 
@@ -1362,7 +1417,7 @@ mod tests {
                 .with_gateway_extensions(Arc::new(Host)),
         ] {
             config.extensions = extensions;
-            let error = unbundled(config.clone())
+            let error = prepare_server_app(config.clone())
                 .await
                 .err()
                 .expect("duplicate slot must prevent startup");
@@ -1412,7 +1467,7 @@ mod tests {
         );
         drop(gateway);
 
-        let prepared = unbundled(config).await?;
+        let prepared = prepare_server_app(config).await?;
         assert!(prepared.setup_token.is_none());
         let gateway = prepared
             .shutdown

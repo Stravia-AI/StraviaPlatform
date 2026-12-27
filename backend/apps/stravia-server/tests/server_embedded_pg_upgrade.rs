@@ -8,7 +8,96 @@ use stravia_core::data_paths::{DataPaths, sqlite_sidecar};
 use stravia_server::start_http_server;
 use stravia_worker::crypto::sha256_hex;
 use tokio::{process::Command, time::timeout};
-use upgrade_support::{failure, host, legacy, output, redacted, startup};
+use upgrade_support::{failure, host, host_command, legacy, output, redacted, startup};
+
+// 临时前缀与 Cargo 产物同卷，硬链接避免为每个用例复制大体积服务端。
+fn install(prefix: &Path, exe: &Path, name: &str) -> Result<std::path::PathBuf> {
+    let bin = prefix.join("bin");
+    fs::create_dir_all(&bin)?;
+    let path = bin.join(name);
+    fs::hard_link(exe, &path)?;
+    Ok(path)
+}
+
+fn package() -> Result<tempfile::TempDir> {
+    let prefix = tempfile::tempdir_in(
+        std::env::current_exe()?
+            .parent()
+            .context("test executable parent")?,
+    )?;
+    install(
+        prefix.path(),
+        Path::new(env!("CARGO_BIN_EXE_stravia-server")),
+        "stravia-server",
+    )?;
+    let bin = prefix.path().join("lib/stravia/pg18/bin");
+    fs::create_dir_all(&bin)?;
+    // Nix 的 initdb 依赖原安装目录；用普通可执行文件转发，不向服务进程传测试变量。
+    std::os::unix::fs::symlink(
+        std::env::var_os("STRAVIA_TEST_PG_BIN").context("test runtime")?,
+        prefix.path().join("tools"),
+    )?;
+    for name in ["postgres", "pg_ctl", "initdb"] {
+        let path = bin.join(name);
+        fs::write(
+            &path,
+            "#!/bin/sh\nexec \"${0%/*}/../../../../tools/${0##*/}\" \"$@\"\n",
+        )?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(prefix)
+}
+
+fn packaged_host(root: &Path, prefix: &Path) -> Command {
+    let mut cmd = host_command(root, &prefix.join("bin/stravia-server"));
+    cmd.env_remove("STRAVIA_TEST_PG_BIN");
+    cmd
+}
+
+async fn recover(root: &Path, prefix: &Path, expected: &str) -> Result<()> {
+    let logs = output(packaged_host(root, prefix).arg("recover-admin").spawn()?).await?;
+    assert!(logs.contains(expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn default_binary_ignores_test_override_and_rejects_incomplete_packages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    prepare(root, false)?;
+    fs::write(DataPaths::new(root).database(), b"preserve")?;
+    let evil = root.join("evil");
+    fs::create_dir(&evil)?;
+    for name in ["postgres", "pg_ctl", "initdb"] {
+        let file = evil.join(name);
+        fs::write(&file, "#!/bin/sh\ntouch unexpected-execution\nexit 1\n")?;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+    }
+    let exe = Path::new(env!("CARGO_BIN_EXE_stravia-server"));
+    for value in [evil.as_path(), Path::new("")] {
+        let text = output(
+            host_command(root, exe)
+                .env("STRAVIA_TEST_PG_BIN", value)
+                .spawn()?,
+        )
+        .await?;
+        assert!(text.contains("has no database configuration"));
+        assert!(!root.join("unexpected-execution").exists());
+    }
+    let prefix = tempfile::tempdir_in(exe.parent().context("executable parent")?)?;
+    install(prefix.path(), exe, "stravia-server")?;
+    let tree = prefix.path().join("lib/stravia/pg18");
+    fs::create_dir_all(&tree)?;
+    for name in [None, Some("postgres"), Some("pg_ctl"), Some("initdb")] {
+        if let Some(name) = name {
+            fs::create_dir_all(tree.join("bin"))?;
+            fs::write(tree.join("bin").join(name), b"non-executable")?;
+        }
+        let text = output(packaged_host(root, prefix.path()).spawn()?).await?;
+        assert!(text.contains("Incomplete embedded PostgreSQL 18 runtime"));
+    }
+    Ok(())
+}
 
 fn prepare(root: &Path, configured: bool) -> Result<()> {
     let paths = DataPaths::new(root);
@@ -57,6 +146,23 @@ fn published(root: &Path) -> Result<()> {
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
 async fn missing_config_wal_upgrade_is_observable_and_never_handed_to_v1() -> Result<()> {
+    // 在隔离的随包布局运行真实探针与 SSE，不污染共享 target 或依赖固定端口。
+    let exe = std::env::current_exe()?;
+    if exe.file_name() != Some(std::ffi::OsStr::new("probe-test")) {
+        let prefix = package()?;
+        let probe = install(prefix.path(), &exe, "probe-test")?;
+        let status = Command::new(probe)
+            .env_remove("STRAVIA_TEST_PG_BIN")
+            .args([
+                "--ignored",
+                "--exact",
+                "missing_config_wal_upgrade_is_observable_and_never_handed_to_v1",
+            ])
+            .status()
+            .await?;
+        assert!(status.success());
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     prepare(root, false)?;
@@ -119,7 +225,10 @@ async fn sigterm_reaps_staging_then_restart_retries_once() -> Result<()> {
     prepare(root, true)?;
     let source = legacy(root).await?;
     let before = hashes(root)?;
-    let mut child = host(root)?;
+    let prefix = package()?;
+    recover(root, prefix.path(), "Complete the SQLite upgrade").await?;
+    assert_eq!(before, hashes(root)?);
+    let mut child = packaged_host(root, prefix.path()).spawn()?;
     let pid = timeout(Duration::from_secs(45), async {
         loop {
             anyhow::ensure!(child.try_wait()?.is_none(), "server quit before staging");
@@ -155,9 +264,16 @@ async fn sigterm_reaps_staging_then_restart_retries_once() -> Result<()> {
             .success()
     );
     assert_eq!(before, hashes(root)?);
-    let logs = output(host(root)?).await?;
+    let logs = output(packaged_host(root, prefix.path()).spawn()?).await?;
     assert!(logs.contains("refusing v1 Gateway"));
     published(root)?;
+    recover(root, prefix.path(), "refusing v1 Gateway").await?;
+    fs::rename(
+        DataPaths::new(root).server_config(),
+        root.join("saved.toml"),
+    )?;
+    recover(root, prefix.path(), "server configuration does not exist").await?;
+    assert!(output(host(root)?).await?.contains("refusing v1 Gateway"));
     assert_eq!(before, hashes(root)?);
     source.close().await;
     Ok(())
@@ -180,15 +296,19 @@ async fn long_socket_and_dirty_data_preserve_source() -> Result<()> {
         INSERT INTO provider_cost_plans(id,provider_id,effective_from,basis,created_at) VALUES ('a','p',1706745600000,'payg','2024-02-01T00:00:00Z'),('b','p',1706745600000,'payg','2024-02-01T00:00:01Z')").execute(&source).await?;
         }
         let before = hashes(&root)?;
-        failure(
-            &root,
-            if long {
-                "shorten --data-dir or use external PostgreSQL 18"
-            } else {
-                "repair source data"
-            },
-        )
-        .await?;
+        let prefix = package()?;
+        let logs = output(packaged_host(&root, prefix.path()).spawn()?).await?;
+        if long {
+            assert!(
+                logs.contains("upgrade_preflight")
+                    && logs.contains("shorten --data-dir or use external PostgreSQL 18")
+            );
+            for name in ["pg-data", "pg-run", "stravia.db.v1.bak"] {
+                assert!(!root.join(name).exists());
+            }
+        } else {
+            assert!(logs.contains("repair source data"));
+        }
         assert_eq!(before, hashes(&root)?);
         assert!(!root.join("pg-data/18").exists());
         assert!(!root.join("pg-state.json").exists());
@@ -211,7 +331,12 @@ async fn insufficient_space_never_stages() -> Result<()> {
     let free = rustix::fs::statvfs(root)?;
     let size = free.f_bavail * free.f_frsize / 2 + 1;
     fs::File::create_new(paths.database())?.set_len(size)?;
-    failure(root, "Insufficient space").await?;
+    let prefix = package()?;
+    assert!(
+        output(packaged_host(root, prefix.path()).spawn()?)
+            .await?
+            .contains("Insufficient space")
+    );
     assert_eq!(fs::metadata(paths.database())?.len(), size);
     assert_eq!(fs::read_dir(paths.database_dir())?.count(), 1);
     assert!(!root.join("stravia.db.v1.bak").exists());

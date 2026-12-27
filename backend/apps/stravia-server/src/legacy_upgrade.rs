@@ -327,8 +327,10 @@ async fn embedded(
             StageError::Sidecar(error) => sidecar(error),
         })?;
     staged.publish_stopped(stop).await.map_err(|error| {
-        if stop.load(Ordering::Acquire) {
+        if matches!(error.downcast_ref::<Error>(), Some(Error::Cancelled)) {
             Error::Cancelled
+        } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            Error::Io(io.kind())
         } else {
             sidecar(error)
         }

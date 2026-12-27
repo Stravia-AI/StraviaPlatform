@@ -41,6 +41,13 @@ pub async fn stage_upgrade<'a>(
     space: &(dyn DiskSpace + Sync),
 ) -> Result<StagedUpgrade<'a>, StageError> {
     let root = &pg.root;
+    #[cfg(unix)]
+    crate::Config::socket_path(
+        &std::path::absolute(root)
+            .map_err(|error| StageError::Migration(error.into()))?
+            .join("pg-run"),
+    )
+    .map_err(StageError::Sidecar)?;
     if !pg.prepare_migration().await.map_err(StageError::Sidecar)? {
         return Err(StageError::Migration(MigrationError::TargetNotEmpty));
     }

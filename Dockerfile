@@ -84,16 +84,22 @@ ENV HOME=/home/nonroot \
 # Optional context-relative pg18 install tree (bin/, lib/, share/). Existing CI omits it.
 ARG PG_SIDECAR_DIR=""
 RUN --mount=type=bind,source=.,target=/context,ro \
-    set -eu; install -d -o 65532 -g 65532 -m 0700 /data/pg-data /data/pg-run; \
+    set -eu; test ! -L /data; test ! -L /data/pg-data; test ! -L /data/pg-run; \
+    install -d -o 65532 -g 65532 -m 0700 /data/pg-data /data/pg-run; \
     if [ -n "$PG_SIDECAR_DIR" ]; then \
-        src=$(realpath -e "/context/$PG_SIDECAR_DIR"); case "$src" in /context/*) ;; *) exit 1 ;; esac; \
+        src="/context/${PG_SIDECAR_DIR%/}"; test -d "$src"; test "$(realpath -e "$src")" = "$src"; \
+        invalid=$(find "$src" ! -type d ! -type f -printf x -quit); test -z "$invalid"; \
         dest=/usr/local/lib/stravia/pg18; mkdir -p "$dest"; \
-        cp -a --no-preserve=ownership "$src/." "$dest/"; \
-        chmod -R a+rX,go-w "$dest"; chmod 0755 "$dest/bin/postgres" "$dest/bin/initdb" "$dest/bin/pg_ctl"; \
+        cp -R --no-preserve=mode,ownership "$src/." "$dest/"; \
+        for b in postgres initdb pg_ctl; do test ! -L "$dest/bin/$b"; test -f "$dest/bin/$b"; done; \
+        find "$dest" -type d -exec chmod 00755 {} +; \
+        find "$dest" -type f -exec chmod 0644 {} +; \
+        find "$dest/bin" -maxdepth 1 -type f -exec chmod 0755 {} +; \
     fi
 
 # For bind mounts, chown the data directory to 65532:65532 before starting.
-# Use docker run --stop-timeout 25 to allow HTTP drain and PostgreSQL fast shutdown.
+# Use docker run --stop-timeout 45 or more (30s HTTP drain, 8s normal PG fast stop).
+# During migration allow at least --stop-timeout 150 for the 120s staging PG fast stop.
 STOPSIGNAL SIGTERM
 USER nonroot:nonroot
 EXPOSE 23471

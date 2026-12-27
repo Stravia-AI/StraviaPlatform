@@ -76,7 +76,7 @@ fn effective_user() -> Result<String> {
 
 impl Config {
     #[cfg(unix)]
-    pub fn new(run: &Path) -> Result<Self> {
+    pub(super) fn socket_path(run: &Path) -> Result<&str> {
         use anyhow::Context;
         let path = run
             .to_str()
@@ -87,6 +87,12 @@ impl Config {
             return Err(SocketPathTooLong { bytes, limit }.into());
         }
         ensure!(!path.contains(['\n', '\r']), "invalid socket directory");
+        Ok(path)
+    }
+
+    #[cfg(unix)]
+    pub fn new(run: &Path) -> Result<Self> {
+        let path = Self::socket_path(run)?;
         // 显式空密码覆盖 SQLx 继承的 PGPASSWORD 并阻止其读取 PGPASSFILE，UDS 仅做 peer 认证。
         let mut url = Url::parse("postgres://localhost:5432/postgres?sslmode=disable&password=")?;
         url.set_username(&effective_user()?)

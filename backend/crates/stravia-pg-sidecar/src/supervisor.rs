@@ -108,6 +108,69 @@ async fn failed_completion_save_keeps_publishing_after_clean_shutdown() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN"]
+async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").context("missing test runtime")?;
+    let pg = PgSidecarSupervisor::new(root, &bin);
+    let id = Uuid::new_v4();
+    pg.start_migration(id).await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
+    let outcome = UpgradeOutcome {
+        backup_file: "stravia.db.v1.bak",
+        backup_sha256: "ab".repeat(32),
+        verified_at: chrono::Utc::now(),
+        report: stravia_v1_to_v2::MigrationReport {
+            ok: true,
+            tables: Default::default(),
+            details: Default::default(),
+        },
+    };
+    let cancelled = AtomicBool::new(true);
+    let error = pg
+        .publish_stopped(id, &outcome, &cancelled)
+        .await
+        .expect_err("cancelled before publication");
+    assert!(matches!(
+        error.downcast_ref::<stravia_v1_to_v2::MigrationError>(),
+        Some(stravia_v1_to_v2::MigrationError::Cancelled)
+    ));
+    assert!(!root.join("pg-data/18").exists());
+    cancelled.store(false, Ordering::Release);
+    let path = root.join("pg-state.json");
+    let saved = root.join("saved-state");
+    let error = pg
+        .publish_stopped_with(id, &outcome, &cancelled, |layout, state| {
+            // 发布目录已切换；让完成标记的原子 rename 失败，同时触发晚到的取消。
+            fs::rename(&path, &saved)?;
+            fs::create_dir(&path)?;
+            cancelled.store(true, Ordering::Release);
+            layout.stopped(state)
+        })
+        .await
+        .expect_err("completion rename should fail");
+    assert!(error.is::<std::io::Error>());
+    fs::remove_dir(&path)?;
+    fs::rename(&saved, &path)?;
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(json["migration_from_sqlite"]["status"], "publishing");
+    drop(pg);
+    let restarted = PgSidecarSupervisor::new(root, bin);
+    assert!(restarted.prepare_migration().await?);
+    stravia_v1_to_v2::orchestrator::cleanup_stale_staging(root)?;
+    let next = Uuid::new_v4();
+    restarted.start_migration(next).await?;
+    assert_eq!(restarted.shutdown().await?, ShutdownOutcome::Clean);
+    restarted
+        .publish_stopped(next, &outcome, &AtomicBool::new(false))
+        .await?;
+    assert!(restarted.completed_at()?.is_some());
+    Ok(())
+}
+
 /// 排他生命周期操作。宿主可以在停机和恢复之间排空请求，但不能取走进程句柄。
 pub struct PgLifecycle {
     supervisor: Arc<PgSidecarSupervisor>,
@@ -289,18 +352,28 @@ impl PgSidecarSupervisor {
         outcome: &UpgradeOutcome,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
+        self.publish_stopped_with(id, outcome, cancelled, Layout::stopped)
+            .await
+    }
+
+    async fn publish_stopped_with(
+        &self,
+        id: Uuid,
+        outcome: &UpgradeOutcome,
+        cancelled: &std::sync::atomic::AtomicBool,
+        persist: impl FnOnce(&Layout, &mut State) -> Result<()>,
+    ) -> Result<()> {
         let slot = self.running.lock().await;
         ensure!(slot.is_none(), "migration cluster still running");
         let version = self.binary_version().await?;
         let layout = Layout::prepare(&self.root)?;
-        ensure!(
-            !cancelled.load(std::sync::atomic::Ordering::Acquire),
-            "migration cancelled"
-        );
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(stravia_v1_to_v2::MigrationError::Cancelled.into());
+        }
         layout.publish_migration(id, outcome)?;
         let mut state = layout.load(version)?;
         state.complete()?;
-        layout.stopped(&mut state)
+        persist(&layout, &mut state)
     }
 
     pub(super) async fn publish_migration(&self, id: Uuid, outcome: &UpgradeOutcome) -> Result<()> {
