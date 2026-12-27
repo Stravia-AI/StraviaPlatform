@@ -2,6 +2,7 @@ import importlib.util
 import json
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,11 +14,14 @@ spec = importlib.util.spec_from_file_location(
 )
 selector = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(selector)
+MANIFEST = (Path(__file__).resolve().parents[2] / selector.MANIFEST).read_bytes()
+PLUGINS = {p["vendor_id"]: p["package"] for p in tomllib.loads(MANIFEST.decode())["plugins"]
+           if not p.get("bundled")}
 
 
 def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.yml"):
     names = [
-        package for package, _ in selector.PLUGINS.values() if package not in without
+        package for package in PLUGINS.values() if package not in without
     ] + ["stravia-vendor-common", "stravia-vendor-platform", "stravia-protocol-codec"]
     paths = [f"backend/crates/{name}" for name in names]
     files = {
@@ -54,7 +58,7 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
             deps = (
                 'dependencies = ["stravia-vendor-common", "stravia-protocol-codec", "serde 1.0.0"]\n'
             )
-        if name in {package for package, _ in selector.PLUGINS.values()}:
+        if name in PLUGINS.values():
             manifest = manifest.replace("version.workspace = true", 'version = "1.0.0"')
         files[f"{path}/Cargo.toml"] = manifest
         files[f"{path}/src/lib.rs"] = name
@@ -65,9 +69,11 @@ def tree(version="1.0.0", without=(), workflow_path=".github/workflows/release.y
             f'source = "registry+https://example.com"\n'
         )
     files["Cargo.lock"] = "".join(lock)
-    for _, icon in selector.PLUGINS.values():
-        if icon:
-            files[f"frontend/stravia-webui/src/assets/icons/{icon}"] = "icon"
+    files[selector.MANIFEST] = MANIFEST.decode()
+    files["backend/crates/stravia-vendor-codex/src/lib.rs"] += (
+        'include_str!("../../../../frontend/stravia-webui/src/assets/icons/openai.svg")'
+    )
+    files["frontend/stravia-webui/src/assets/icons/openai.svg"] = "icon"
     return {k: v.encode() for k, v in files.items()}
 
 
@@ -94,7 +100,7 @@ def release(number, tag):
 def catalog_client(*extra):
     client = Mock()
     history = [release(1, selector.LEGACY), *extra]
-    catalogs = {1: catalog(selector.LEGACY, *((name, "0.8.4") for name in selector.PLUGINS))}
+    catalogs = {1: catalog(selector.LEGACY, *((name, "0.8.4") for name in PLUGINS))}
     assets = {item["id"]: [{"id": 2 * item["id"], "name": CATALOG},
                            {"id": 2 * item["id"] + 1, "name": SIGNATURE}]
               for item in history}
@@ -115,6 +121,23 @@ def catalog_client(*extra):
 
 
 class SelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(selector, "blob", return_value=MANIFEST))
+
+    def test_dedicated_plugins_match_manifest(self):
+        self.assertEqual(selector.dedicated_plugins("HEAD"), PLUGINS)
+        self.assertNotIn("base", PLUGINS)
+
+    def test_released_wit_is_not_a_build_input(self):
+        old, new = tree(), tree()
+        root = "backend/crates/stravia-vendor-common/wit/"
+        new[root + "released/index.json"] = b"changed"
+        new[root + "released/stravia-platform@2.0.0/platform.wit"] = b"new"
+        self.assertEqual(self.select(old, new), [])
+        new[root + "deps/stravia-platform/platform.wit"] = b"changed"
+        with self.assertRaisesRegex(ValueError, "version above"):
+            self.select(old, new)
+
     def select(self, old, new, **options):
         trees = {"old": old, "new": new}
 
@@ -132,7 +155,7 @@ class SelectionTests(unittest.TestCase):
             return selector.select("old", "new", **options)
 
     def bump(self, files, *packages):
-        for package in packages or [p for p, _ in selector.PLUGINS.values()]:
+        for package in packages or PLUGINS.values():
             path = f"backend/crates/{package}/Cargo.toml"
             files[path] = files[path].replace(b'"1.0.0"', b'"1.0.1"')
 
@@ -162,7 +185,7 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version above"):
             self.select(old, new)
         self.bump(new)
-        self.assertEqual(self.select(old, new), list(selector.PLUGINS))
+        self.assertEqual(self.select(old, new), list(PLUGINS))
         new = tree()
         new["frontend/stravia-webui/src/assets/icons/openai.svg"] += b"changed"
         with self.assertRaisesRegex(ValueError, "version above"):
@@ -186,7 +209,7 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version above"):
             self.select(old, new)
         self.bump(new)
-        self.assertEqual(self.select(old, new), list(selector.PLUGINS))
+        self.assertEqual(self.select(old, new), list(PLUGINS))
 
     def test_host_only_and_dev_dependencies_never_trigger_plugin_release(self):
         old, new = tree(), tree()
@@ -207,7 +230,7 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version above"):
             self.select(old, new)
         self.bump(new)
-        self.assertEqual(self.select(old, new), list(selector.PLUGINS))
+        self.assertEqual(self.select(old, new), list(PLUGINS))
 
     def test_release_baseline_selection(self):
         def release(tag, **kwargs):

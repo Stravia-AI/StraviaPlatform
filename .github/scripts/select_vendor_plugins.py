@@ -15,16 +15,7 @@ from release_api import (
     ReleaseClient, is_stale_plugin_asset, pages, release_assets, verified_catalog_bytes,
 )
 
-PLUGINS = {
-    "openai-codex": ("stravia-vendor-codex", "openai.svg"),
-    "xai-grok": ("stravia-vendor-grok", "xai.svg"),
-    "command-code": ("stravia-vendor-command-code", None),
-    "devin": ("stravia-vendor-devin", None),
-    "opencode-free": ("stravia-vendor-opencode-free", "opencode-logo-light.svg"),
-    "claude-code": ("stravia-vendor-claudecode", "anthropic.svg"),
-    "antigravity": ("stravia-vendor-antigravity", None),
-    "kiro": ("stravia-vendor-kiro", None),
-}
+MANIFEST = "backend/vendor-plugins.toml"
 MARKER = "stravia-plugin-selection-v1.json"
 WORKFLOW_PATHS = (".github/workflows/plugin-release.yml", ".github/workflows/release.yml")
 PLUGIN_TAG = re.compile(r"plugins-([0-9]{8})\.(0|[1-9][0-9]*)(?:-beta\.(0|[1-9][0-9]*))?")
@@ -92,7 +83,19 @@ def _wasm32_prod_dep_names(manifest):
     return names
 
 
-def snapshot(rev, package, icon, allow_missing=False):
+def dedicated_plugins(rev):
+    plugins = {}
+    for entry in tomllib.loads(blob(rev, MANIFEST).decode())["plugins"]:
+        if entry.get("bundled", False):
+            continue
+        name, package = entry["vendor_id"], entry["package"]
+        if name in plugins or package in plugins.values():
+            raise ValueError(f"Duplicate dedicated plugin: {name} ({package})")
+        plugins[name] = package
+    return plugins
+
+
+def snapshot(rev, package, allow_missing=False):
     """Fingerprint only source inputs and the plugin's wasm32 locked dependency closure."""
     files = git("ls-tree", "-r", "--name-only", rev).splitlines()
     lock = tomllib.loads(blob(rev, "Cargo.lock").decode())
@@ -177,6 +180,8 @@ def snapshot(rev, package, icon, allow_missing=False):
         if not path.startswith(prefix):
             return False
         relative = path[len(prefix):]
+        if relative.startswith("wit/released/"):
+            return False
         return relative in ("Cargo.toml", "build.rs") or relative.startswith(
             ("src/", "messages/", "wit/", "build-support/")
         )
@@ -188,9 +193,13 @@ def snapshot(rev, package, icon, allow_missing=False):
     config["patch_tool"] = taskfile.split("  brand:generate:", 1)[0]
     selected.remove(f"{members[package]}/Cargo.toml")
     selected += [p for p in ("rust-toolchain.toml", ".cargo/config.toml") if p in files]
-    if "backend/vendor-plugins.toml" in files:
-        entries = tomllib.loads(blob(rev, "backend/vendor-plugins.toml").decode())["plugins"]
-        entry = next(p for p in entries if p["package"] == package)
+    if MANIFEST in files:
+        entries = tomllib.loads(blob(rev, MANIFEST).decode())["plugins"]
+        entry = next((p for p in entries if p["package"] == package), None)
+        if entry is None and allow_missing:
+            return None
+        if entry is None:
+            raise ValueError(f"Missing plugin declaration: {package}")
         if rev == LEGACY:
             entry.setdefault("host_version_req", ">=0.8.4")
         config["plugin"] = entry
@@ -209,8 +218,6 @@ def snapshot(rev, package, icon, allow_missing=False):
                 known.add(resource)
                 selected.append(resource)
                 queue.append(resource)
-    if icon:
-        selected.append("frontend/stravia-webui/src/assets/icons/" + icon)
     workflow = read_release_workflow(rev, files)
     config["tool_versions"] = re.findall(r'^  (?:RUST_VERSION|TASK_VERSION):.*$', workflow, re.M)
     return metadata["version"], json.dumps(config, sort_keys=True), [(p, blob(rev, p)) for p in sorted(set(selected))]
@@ -316,7 +323,7 @@ def publication_history(client):
     for release in history:
         tag = release["tag_name"]
         identities = verified_catalog(client, release)
-        if tag == LEGACY and not {(name, LEGACY[1:]) for name in PLUGINS} <= identities:
+        if tag == LEGACY and not {(name, LEGACY[1:]) for name in dedicated_plugins(LEGACY)} <= identities:
             raise ValueError(f"Incomplete plugin baseline {LEGACY}")
         for identity in identities:
             published[identity] = tag
@@ -335,9 +342,9 @@ def check_version(name, version, prerelease, published):
 
 def select(baseline, head="HEAD", *, published, prerelease=False):
     selected = []
-    for name, (package, icon) in PLUGINS.items():
-        old = snapshot(baseline, package, icon, allow_missing=True)
-        new = snapshot(head, package, icon)
+    for name, package in dedicated_plugins(head).items():
+        old = snapshot(baseline, package, allow_missing=True)
+        new = snapshot(head, package)
         if old == new:
             continue
         version = version_key(new[0])
