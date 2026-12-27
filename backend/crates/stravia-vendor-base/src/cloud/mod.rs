@@ -1961,6 +1961,10 @@ fn channel(
         consumes_catalog_models: false,
         capabilities: capabilities.iter().copied().collect::<BTreeSet<_>>(),
         client_header_names: BTreeSet::new(),
+        inference_caps: stravia_vendor_sdk::ChannelInferenceCaps::new(
+            [],
+            stravia_vendor_sdk::CapabilitySupport::Unsupported,
+        ),
         supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     }

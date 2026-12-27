@@ -4,7 +4,7 @@
 //! [`VendorGuest`] for the capabilities it claims, and calls
 //! [`export_vendor!`] once. The generated component exposes the versioned
 //! `stravia:vendor@1.0.0` world and calls host-native protocol codecs and
-//! shared platform helpers via `stravia:codec@1.0.0` and `stravia:platform@1.0.0`.
+//! shared platform helpers via `stravia:codec@1.0.0` and `stravia:platform@2.0.0`.
 //! All model traffic flows through the pure canonical DTOs in
 //! [`stravia_protocol_contract::protocol::ir`].
 //!
@@ -59,7 +59,8 @@ mod message_build_support;
 pub use crate::bindings::stravia::vendor::host::LogLevel;
 pub use descriptor::{
     AuthCallback, AuthCallbackPort, AuthDescriptor, AuthFlow, AuthManualInput, AuthManualInputType,
-    Capability, ChannelDescriptor, ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
+    Capability, CapabilitySupport, ChannelDescriptor, ChannelFeature, ChannelInferenceCaps,
+    ConfigField, ConfigFieldKind, ConfigGroup, ConfigGroupGenerator,
     ConfigGroupGeneratorPlaceholder, DEFAULT_IMAGE_REFERENCE_LIMIT, DataCompatibility,
     DefaultModelsSource, EnumOption, FieldCondition, LocalizedText, MAX_EGRESS_SHAPES,
     MAX_PROVIDER_ICON_BYTES, MODELS_SOURCE_CATALOG, NetworkDeclaration, OriginDeclaration,

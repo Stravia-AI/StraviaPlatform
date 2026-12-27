@@ -175,6 +175,7 @@ impl VendorGuest for ManagementContractVendor {
                     client_header_names: BTreeSet::new(),
                     supports_native_agent_message: false,
                     model_capabilities: BTreeSet::new(),
+                    ..Default::default()
                 }],
                 capabilities,
                 website: None,
@@ -740,6 +741,7 @@ fn core_test_descriptor() -> VendorDescriptor {
                     supports_native_agent_message: false,
                     client_header_names: BTreeSet::new(),
                     model_capabilities: BTreeSet::new(),
+                    ..Default::default()
                 },
                 ChannelDescriptor {
                     id: "oauth".into(),
@@ -777,6 +779,7 @@ fn core_test_descriptor() -> VendorDescriptor {
                     supports_native_agent_message: false,
                     client_header_names: BTreeSet::new(),
                     model_capabilities: BTreeSet::new(),
+                    ..Default::default()
                 },
                 ChannelDescriptor {
                     id: "oauth-manual".into(),
@@ -814,6 +817,7 @@ fn core_test_descriptor() -> VendorDescriptor {
                     supports_native_agent_message: false,
                     client_header_names: BTreeSet::new(),
                     model_capabilities: BTreeSet::new(),
+                    ..Default::default()
                 },
             ],
             capabilities: union_caps,

@@ -392,10 +392,8 @@ impl Operation<'_, '_> {
         .map_err(|error| {
             AttemptFailure::terminal("attachment_delivery_failed", error.to_string())
         })?;
-        let native_custom_tool = execution_handle
-            .pinned_component()
-            .descriptor()
-            .native_custom_tool;
+        let native_custom_tool =
+            execution_handle.has_feature(&stravia_vendor_sdk::ChannelFeature::NativeCustomTool);
         let needs_namespace_projection = prepared.route.egress.is_none_or(|egress| {
             egress.protocol != stravia_runtime_contract::protocol::ids::Protocol::OpenResponses
         });

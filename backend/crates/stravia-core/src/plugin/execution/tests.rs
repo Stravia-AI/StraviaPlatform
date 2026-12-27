@@ -245,6 +245,7 @@ fn header_channel(id: &str, names: &[&str]) -> stravia_vendor_sdk::ChannelDescri
         consumes_catalog_models: false,
         capabilities: BTreeSet::from([stravia_vendor_sdk::Capability::Infer]),
         client_header_names: names.iter().map(|name| (*name).into()).collect(),
+        inference_caps: Default::default(),
         supports_native_agent_message: false,
         model_capabilities: BTreeSet::new(),
     }

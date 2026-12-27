@@ -1,14 +1,14 @@
 //! Official endpoint checks shared by transport selection and protocol preparation.
 use url::Url;
 
-pub(crate) struct OfficialOriginMatcher(&'static str);
+pub struct OfficialOriginMatcher<'a>(pub &'a str);
 
-pub(crate) const OPENAI: OfficialOriginMatcher = OfficialOriginMatcher("api.openai.com");
-pub(crate) const ANTHROPIC: OfficialOriginMatcher = OfficialOriginMatcher("api.anthropic.com");
-pub(crate) const GOOGLE: OfficialOriginMatcher =
+pub const OPENAI: OfficialOriginMatcher<'static> = OfficialOriginMatcher("api.openai.com");
+pub const ANTHROPIC: OfficialOriginMatcher<'static> = OfficialOriginMatcher("api.anthropic.com");
+pub const GOOGLE: OfficialOriginMatcher<'static> =
     OfficialOriginMatcher("generativelanguage.googleapis.com");
 
-impl OfficialOriginMatcher {
+impl OfficialOriginMatcher<'_> {
     fn matches(&self, url: &Url, scheme: &str) -> bool {
         url.scheme() == scheme
             && url.username().is_empty()
@@ -23,11 +23,11 @@ impl OfficialOriginMatcher {
     }
 
     // A concrete endpoint can have query parameters (pagination, API key, etc.).
-    pub(crate) fn matches_https(&self, url: &Url) -> bool {
+    pub fn matches_https(&self, url: &Url) -> bool {
         self.matches(url, "https")
     }
 
-    pub(crate) fn matches_base(&self, base: &str) -> bool {
+    pub fn matches_base(&self, base: &str) -> bool {
         Url::parse(base).is_ok_and(|url| {
             self.matches_https(&url)
                 && url.query().is_none()
@@ -35,16 +35,16 @@ impl OfficialOriginMatcher {
         })
     }
 
-    pub(crate) fn matches_models(&self, endpoint: &str) -> bool {
+    pub fn matches_models(&self, endpoint: &str) -> bool {
         Url::parse(endpoint).is_ok_and(|url| self.matches_https(&url) && url.path() == "/v1/models")
     }
 }
 
-pub(crate) fn official_openai_origin(base: &str) -> bool {
+pub fn official_openai_origin(base: &str) -> bool {
     OPENAI.matches_base(base)
 }
 
-pub(crate) fn official_openai_transport(base: &str, websocket: Option<&str>) -> bool {
+pub fn official_openai_transport(base: &str, websocket: Option<&str>) -> bool {
     official_openai_origin(base)
         && websocket.is_none_or(|endpoint| {
             Url::parse(endpoint).is_ok_and(|url| {
