@@ -2,6 +2,7 @@ use http::header::HeaderMap;
 use serde_json::Value;
 
 use crate::SseEvent;
+use crate::ir_semantics::{AiItemKind, has_compaction, item_kind};
 use crate::registry::ProtocolRegistry;
 use stravia_runtime_contract::protocol::ids::EndpointCapabilities;
 use stravia_runtime_contract::protocol::ids::Protocol;
@@ -251,11 +252,7 @@ fn item_unconditionally_encodes_for_open_responses(
     item: &stravia_runtime_contract::protocol::ir::AiItem,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent, Role};
-    if item.is_compaction()
-        || item.is_compaction_trigger()
-        || item.is_configuration_update()
-        || item.item_reference().is_some()
-    {
+    if item_kind(item).semantics().native_input {
         return true;
     }
     if !matches!(
@@ -876,11 +873,6 @@ fn stream_closed(endpoint: ProtocolEndpoint, direction: TransformDirection) -> T
     }
 }
 
-fn has_compaction(item: &stravia_runtime_contract::protocol::ir::AiItem) -> bool {
-    use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
-    matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {})))
-}
-
 fn anthropic_compaction_error(
     endpoint: ProtocolEndpoint,
     direction: TransformDirection,
@@ -1085,11 +1077,12 @@ fn prune_request(
         request.items.retain(|item| {
             let original_index = index;
             index += 1;
-            let keep = item.unknown_ref().is_none()
+            let kind = item_kind(item);
+            let keep = kind != AiItemKind::Unknown
                 && (matches!(
                     pair.egress.protocol,
                     Protocol::OpenResponses | Protocol::AnthropicMessages
-                ) || (!item.is_compaction_trigger() && !item.is_compaction()));
+                ) || !kind.semantics().compaction);
             if !keep && let Some(removed) = removed.as_deref_mut() {
                 removed.push(original_index);
             }
@@ -1197,14 +1190,10 @@ fn prune_item(
             }
             item.join_custom_tool_text();
         }
-        if item.agent_message_ref().is_some()
+        let kind = item_kind(item);
+        if kind == AiItemKind::AgentMessage
             || (target == Protocol::AnthropicMessages && has_compaction(item))
-            || target == Protocol::OpenResponses
-                && (item.is_compaction()
-                    || item.is_compaction_trigger()
-                    || item.is_configuration_update()
-                    || item.unknown_ref().is_some()
-                    || item.function_call_output_ref().is_some())
+            || target == Protocol::OpenResponses && kind.semantics().preserve_payload
         {
             return;
         }
@@ -1306,13 +1295,7 @@ fn retain_pruned_item(
     dropped_calls: &std::collections::HashSet<stravia_runtime_contract::protocol::ir::ToolCallId>,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::{ContentBlock, MessageContent};
-    if target == Protocol::OpenResponses
-        && (item.is_compaction()
-            || item.is_compaction_trigger()
-            || item.is_configuration_update()
-            || item.unknown_ref().is_some()
-            || item.function_call_output_ref().is_some())
-    {
+    if target == Protocol::OpenResponses && item_kind(item).semantics().preserve_payload {
         return true;
     }
     if item
@@ -1494,13 +1477,8 @@ fn item_needs_pruning(
     preserve_blocks: bool,
 ) -> bool {
     use stravia_runtime_contract::protocol::ir::MessageContent;
-    let passthrough = target == Protocol::OpenResponses
-        && (item.agent_message_ref().is_some()
-            || item.is_compaction()
-            || item.is_compaction_trigger()
-            || item.is_configuration_update()
-            || item.unknown_ref().is_some()
-            || item.function_call_output_ref().is_some());
+    let passthrough =
+        target == Protocol::OpenResponses && item_kind(item).semantics().preserve_payload;
     if !output
         && item
             .meta
@@ -1677,12 +1655,9 @@ fn request_block_representable(
 fn open_responses_output_item_representable(
     item: &stravia_runtime_contract::protocol::ir::AiItem,
 ) -> bool {
-    if item.agent_message_ref().is_some()
-        || item.is_compaction()
-        || item.is_compaction_trigger()
-        || item.is_configuration_update()
-    {
-        return true;
+    let kind = item_kind(item);
+    if kind.semantics().standalone && kind != AiItemKind::Unknown {
+        return kind.semantics().native_output;
     }
     if let Some(raw) = item.unknown_ref() {
         return raw
@@ -1791,10 +1766,7 @@ fn response_item_representable(
     if target == Protocol::OpenResponses {
         open_responses_output_item_representable(item)
     } else {
-        item.agent_message_ref().is_none()
-            && !item.is_compaction()
-            && !item.is_compaction_trigger()
-            && item.unknown_ref().is_none()
+        !item_kind(item).semantics().standalone
     }
 }
 

@@ -253,6 +253,29 @@ fn native_tools_and_choices_use_current_official_types() {
 }
 
 #[test]
+fn responses_native_namespaced_custom_choices_match_by_member_name() {
+    use serde_json::json;
+    let tools = json!([
+        {"type":"namespace","name":"first","tools":[{"type":"function","name":"patch"},{"type":"function","name":"run"}]},
+        {"type":"namespace","name":"second","tools":[{"type":"custom","name":"patch"}]},
+        {"type":"namespace","name":"third","tools":[{"type":"custom","name":"patch"}]},
+        {"type":"custom","name":"edit"}
+    ]);
+    for choice in [
+        json!({"type":"custom","name":"patch"}),
+        json!({"type":"allowed_tools","mode":"auto","tools":[
+            {"type":"custom","name":"patch"},{"type":"custom","name":"edit"},{"type":"function","name":"run"},{"type":"function","name":"second"}
+        ]}),
+    ] {
+        let request = ResponsesDecoder
+            .decode_request(json!({"model":"m","input":"hi","tools":tools,"tool_choice":choice}))
+            .unwrap();
+        let (body, _) = ResponsesEncoder.encode_request(request).unwrap();
+        assert_eq!(body["tool_choice"], choice);
+    }
+}
+
+#[test]
 fn custom_and_allowed_choices_remain_typed_without_tool_definition_passthrough() {
     let request = ResponsesDecoder
         .decode_request(serde_json::json!({

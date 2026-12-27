@@ -2,6 +2,23 @@ use super::*;
 use stravia_runtime_contract::protocol::ir::Usage;
 
 #[test]
+fn responses_native_items_are_never_split_as_assistant_content() {
+    for wire in [
+        serde_json::json!({"type":"configuration_update","text":{"verbosity":"low"}}),
+        serde_json::json!({"type":"agent_message","content":[{"type":"input_text","text":"hi"}]}),
+        serde_json::json!({"type":"compaction","encrypted_content":"opaque"}),
+        serde_json::json!({"type":"compaction_trigger"}),
+        serde_json::json!({"type":"item_reference","id":"msg_saved"}),
+    ] {
+        let mut item = crate::codec::open_responses::decoder::decode_input_item(&wire)
+            .unwrap()
+            .unwrap();
+        item.role = Role::Assistant;
+        assert!(split_assistant_output(&item).is_none(), "{wire}");
+    }
+}
+
+#[test]
 fn chat_reasoning_presence_does_not_become_a_responses_item_or_resource_field() {
     use stravia_runtime_contract::protocol::ir::vendor_ext::CHAT_REASONING_FIELD_META;
 

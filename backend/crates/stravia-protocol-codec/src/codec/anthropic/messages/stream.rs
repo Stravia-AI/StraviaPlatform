@@ -282,7 +282,9 @@ pub fn normalize_client_history_item(item: &mut AiItem) {
 
 impl AnthropicResponseFormatter {
     pub(crate) fn format_response(&self, resp: &AiResponse) -> Value {
-        if resp.stop_reason.as_deref() == Some("compaction") || resp.items.iter().any(|item| item.is_compaction() || item.is_compaction_trigger() || matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {})))) {
+        if resp.stop_reason.as_deref() == Some("compaction")
+            || resp.items.iter().any(crate::ir_semantics::has_compaction)
+        {
             return serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Anthropic compaction is unsupported"}});
         }
         let mut content = Vec::new();
@@ -985,7 +987,11 @@ impl AnthropicStreamFormatter {
 
 impl AnthropicStreamFormatter {
     pub(crate) fn format_deltas(&mut self, deltas: &[AiStreamDelta]) -> Vec<SseEvent> {
-        if deltas.iter().any(|delta| matches!(delta, AiStreamDelta::ItemDone { item, .. } if item.is_compaction() || item.is_compaction_trigger() || matches!(&item.content, MessageContent::Blocks(blocks) if blocks.iter().any(|block| matches!(block, ContentBlock::Compaction { .. } | ContentBlock::CompactionTrigger {})))) || matches!(delta, AiStreamDelta::Done { stop_reason } if stop_reason == "compaction")) {
+        if deltas.iter().any(|delta| match delta {
+            AiStreamDelta::ItemDone { item, .. } => crate::ir_semantics::has_compaction(item),
+            AiStreamDelta::Done { stop_reason } => stop_reason == "compaction",
+            _ => false,
+        }) {
             return vec![SseEvent::new(Some("error"), serde_json::json!({"type": "error", "error": {"type": "invalid_request_error", "message": "Anthropic compaction is unsupported"}}).to_string())];
         }
         let mut events = Vec::new();

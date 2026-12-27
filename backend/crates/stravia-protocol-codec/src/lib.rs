@@ -39,6 +39,7 @@ pub mod codec;
 
 #[cfg(test)]
 mod conversion;
+pub mod ir_semantics;
 pub mod registry;
 #[cfg(test)]
 mod registry_tests;

@@ -25,7 +25,54 @@ use stravia_runtime_contract::protocol::ir::{
 
 use super::types::*;
 
+pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "logit_bias",
+    "logprobs",
+    "top_logprobs",
+    "n",
+    "seed",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "response_format",
+    "reasoning_effort",
+    "user",
+    "metadata",
+    "store",
+    "service_tier",
+    "modalities",
+    "audio",
+    "web_search_options",
+    "verbosity",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "safety_identifier",
+];
+
 pub struct OpenAIDecoder;
+
+#[test]
+fn known_top_level_keys_match_chat_wire_fields() {
+    let request: OpenAIRequest =
+        serde_json::from_value(serde_json::json!({"model":"m", "messages":[]})).unwrap();
+    let wire = serde_json::to_value(request).unwrap();
+    let fields = wire.as_object().unwrap();
+    assert_eq!(fields.len(), KNOWN_TOP_LEVEL_KEYS.len());
+    for key in fields.keys() {
+        assert!(KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()), "{key}");
+    }
+}
 
 impl OpenAIDecoder {
     pub(crate) fn decode_request(&self, body: Value) -> Result<AiRequest> {

@@ -287,11 +287,7 @@ impl ResponsesResponseFormatter {
 }
 
 pub(crate) fn split_assistant_output(item: &AiItem) -> Option<Vec<AiItem>> {
-    if item.role != Role::Assistant
-        || item.unknown_ref().is_some()
-        || item.is_compaction()
-        || item.is_compaction_trigger()
-    {
+    if item.role != Role::Assistant || crate::ir_semantics::item_kind(item).semantics().standalone {
         return None;
     }
     let blocks = match &item.content {

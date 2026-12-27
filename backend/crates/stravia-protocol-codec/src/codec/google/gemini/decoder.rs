@@ -29,7 +29,28 @@ use stravia_runtime_contract::protocol::ir::{
 
 use super::types::*;
 
+pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "contents",
+    "systemInstruction",
+    "generationConfig",
+    "tools",
+    "toolConfig",
+];
+
 pub struct GoogleDecoder;
+
+#[test]
+fn known_top_level_keys_match_gemini_wire_fields() {
+    let request: GoogleRequest = serde_json::from_value(serde_json::json!({
+        "contents":[], "systemInstruction":{"parts":[]}, "generationConfig":{}, "tools":[], "toolConfig":{}
+    })).unwrap();
+    let wire = serde_json::to_value(request).unwrap();
+    let fields = wire.as_object().unwrap();
+    assert_eq!(fields.len(), KNOWN_TOP_LEVEL_KEYS.len());
+    for key in fields.keys() {
+        assert!(KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()), "{key}");
+    }
+}
 
 pub(super) fn decode_tool_choice(value: &Value) -> Option<ToolChoice> {
     let config = value.get("functionCallingConfig")?;

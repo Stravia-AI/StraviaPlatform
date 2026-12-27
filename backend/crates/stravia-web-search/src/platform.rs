@@ -145,6 +145,8 @@ impl Hook for WebSearchHook {
             gateway: self.gateway.clone(),
             principal: context.principal.clone(),
             resolved: context.tools_fixed,
+            // 当前 SessionContext / RouteContext 没有目标原生缓存索引能力声明。
+            supports_index: false,
             native_filters: None,
         })
     }
@@ -154,6 +156,7 @@ struct WebSearchHookSession {
     gateway: Arc<dyn crate::host::PublicSearchHost>,
     principal: Principal,
     resolved: bool,
+    supports_index: bool,
     native_filters: Option<DomainFilters>,
 }
 
@@ -163,14 +166,37 @@ impl HookSession for WebSearchHookSession {
         match event {
             HookEvent::Request { current, .. } if !self.resolved => {
                 self.resolved = true;
-                let native = native_web_search_tool(current);
-                let filters = match native.map(DomainFilters::from_native_tool).transpose() {
+                let mut tools = native_web_search_tools(current);
+                let Some(first) = tools.next() else {
+                    return Ok(ActionBatch::default());
+                };
+                // 接管时会移除全部声明，不能让后置声明的限制被首项覆盖。
+                let mut offline = false;
+                for tool in std::iter::once(first).chain(tools) {
+                    if !tool.blocked_domains.is_empty() {
+                        return Ok(reject(
+                            400,
+                            "invalid_input",
+                            "blocked_domains is not supported",
+                        ));
+                    }
+                    offline |= tool.external_web_access == Some(false);
+                }
+                if offline {
+                    return Ok(if self.supports_index {
+                        ActionBatch::default()
+                    } else {
+                        reject(
+                            422,
+                            "unsupported_feature",
+                            "The target does not support offline web search using a cached index (external_web_access=false)",
+                        )
+                    });
+                }
+                let filters = match DomainFilters::from_native_tool(first) {
                     Ok(filters) => filters,
                     Err(message) => return Ok(reject(400, "invalid_input", &message)),
                 };
-                if native.is_none() {
-                    return Ok(ActionBatch::default());
-                }
                 if authorized_search_access(self.gateway.as_ref(), &self.principal)
                     .await
                     .is_none()
@@ -191,7 +217,7 @@ impl HookSession for WebSearchHookSession {
                         parameters,
                     )),
                 )));
-                self.native_filters = filters;
+                self.native_filters = Some(filters);
                 if matches!(
                     &current.tool_choice,
                     Some(ToolChoice::Native(NativeToolKind::WebSearch))
@@ -286,17 +312,17 @@ pub fn anthropic_web_search_error_code(code: Option<&str>) -> &'static str {
 pub fn native_web_search_requested(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
 ) -> bool {
-    native_web_search_tool(request).is_some()
+    native_web_search_tools(request).next().is_some()
 }
 
-fn native_web_search_tool(
+fn native_web_search_tools(
     request: &stravia_runtime_contract::protocol::ir::AiRequest,
-) -> Option<&WebSearchTool> {
+) -> impl Iterator<Item = &WebSearchTool> {
     request
         .parameters
         .native_tools
         .iter()
-        .find_map(|tool| match tool {
+        .filter_map(|tool| match tool {
             NativeTool::WebSearch(tool) => Some(tool),
             _ => None,
         })
@@ -360,9 +386,6 @@ where
 
 impl DomainFilters {
     fn from_native_tool(tool: &WebSearchTool) -> Result<Self, String> {
-        if !tool.blocked_domains.is_empty() {
-            return Err("blocked_domains is not supported".into());
-        }
         if tool.allowed_domains.is_empty() {
             return Ok(Self::default());
         }
@@ -448,13 +471,16 @@ mod tests {
     use super::*;
     use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest};
 
-    #[test]
-    fn native_blocked_domain_filters_are_rejected_as_unsupported() {
+    #[tokio::test]
+    async fn native_blocked_domain_filters_are_rejected_as_unsupported() {
         let tool = WebSearchTool {
             blocked_domains: vec!["spam.org".into()],
             ..Default::default()
         };
-        assert!(DomainFilters::from_native_tool(&tool).is_err());
+        let actions = search_actions(vec![tool], false, false).await;
+        assert!(
+            matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 400 && r.code == "invalid_input")
+        );
     }
 
     const SEARCH_PATH: &str = "stravia://search";
@@ -633,12 +659,12 @@ mod tests {
         );
     }
 
-    struct ReadySearchHost;
+    struct ReadySearchHost(bool);
 
     #[async_trait]
     impl crate::host::PublicSearchHost for ReadySearchHost {
         async fn authorize(&self, _principal: &Principal) -> Option<crate::host::SearchAccess> {
-            Some(crate::host::SearchAccess {
+            self.0.then_some(crate::host::SearchAccess {
                 transparent_injection_enabled: false,
             })
         }
@@ -679,6 +705,94 @@ mod tests {
         }
     }
 
+    async fn search_actions(
+        tools: Vec<WebSearchTool>,
+        allowed: bool,
+        supports_index: bool,
+    ) -> Vec<HookAction> {
+        use stravia_runtime_contract::hook::{ContextCompleteness, ContextSnapshot};
+        let ctx = hook_session_context(
+            stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24,
+        );
+        let mut session = WebSearchHookSession {
+            gateway: Arc::new(ReadySearchHost(allowed)),
+            principal: ctx.principal.clone(),
+            resolved: false,
+            native_filters: None,
+            supports_index,
+        };
+        let snapshot = ContextSnapshot {
+            system: None,
+            items: vec![],
+            completeness: ContextCompleteness::Full,
+            checkpoints: vec![],
+        };
+        let mut request = AiRequest::new("model", vec![]);
+        request.parameters.native_tools = tools.into_iter().map(NativeTool::WebSearch).collect();
+        request.tool_choice = Some(ToolChoice::Native(NativeToolKind::WebSearch));
+        session
+            .handle(HookEvent::Request {
+                session: &ctx,
+                original: &snapshot,
+                read_scope: ReadExposureScope::NONE,
+                read_declared: false,
+                current: &request,
+                input_start: 0,
+                context: &snapshot,
+                route: None,
+                round: 0,
+            })
+            .await
+            .unwrap()
+            .actions
+    }
+
+    #[tokio::test]
+    async fn native_search_mode_precedes_live_authorization() {
+        let offline = WebSearchTool {
+            external_web_access: Some(false),
+            ..Default::default()
+        };
+        for allowed in [true, false] {
+            let actions = search_actions(vec![offline.clone()], allowed, false).await;
+            assert!(
+                matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 422 && r.code == "unsupported_feature" && r.message.contains("external_web_access=false"))
+            );
+            assert!(
+                search_actions(vec![offline.clone()], allowed, true)
+                    .await
+                    .is_empty()
+            );
+            let blocked = WebSearchTool {
+                blocked_domains: vec!["spam.org".into()],
+                ..offline.clone()
+            };
+            let actions =
+                search_actions(vec![WebSearchTool::default(), blocked], allowed, true).await;
+            assert!(
+                matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 400 && r.code == "invalid_input" && r.message == "blocked_domains is not supported")
+            );
+        }
+        let actions = search_actions(vec![WebSearchTool::default(), offline], true, false).await;
+        assert!(matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 422));
+        for access in [None, Some(true)] {
+            let live = WebSearchTool {
+                external_web_access: access,
+                ..Default::default()
+            };
+            let actions = search_actions(vec![live.clone()], false, false).await;
+            assert!(
+                matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 403 && r.code == "web_search_unavailable")
+            );
+            let actions = search_actions(vec![live], true, false).await;
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, HookAction::ExposeRead { .. }))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn web_search_hook_strips_native_web_search_without_anthropic_whole_turn_buffering() {
         use stravia_runtime_contract::hook::{ContextCompleteness, ContextSnapshot};
@@ -687,7 +801,7 @@ mod tests {
         };
         use stravia_runtime_contract::protocol::ir::CodeExecutionTool;
 
-        let hook = hook(Arc::new(ReadySearchHost));
+        let hook = hook(Arc::new(ReadySearchHost(true)));
         let empty_context = ContextSnapshot {
             system: None,
             items: Vec::new(),

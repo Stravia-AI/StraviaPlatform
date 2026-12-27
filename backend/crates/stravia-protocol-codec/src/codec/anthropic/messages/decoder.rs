@@ -33,7 +33,50 @@ use super::types::{
     DocumentSource as WireDocumentSource,
 };
 
+/// 包括解码前明确拒绝的 compaction，识别不代表支持。
+pub const KNOWN_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "messages",
+    "system",
+    "max_tokens",
+    "stream",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "metadata",
+    "service_tier",
+    "output_config",
+    "context_management",
+    "container",
+    "cache_control",
+    "compaction",
+];
+
 pub struct AnthropicDecoder;
+
+#[test]
+fn known_top_level_keys_cover_messages_wire_and_explicit_rejections() {
+    let request: AnthropicRequest =
+        serde_json::from_value(serde_json::json!({"model":"m", "messages":[]})).unwrap();
+    let mut wire = serde_json::to_value(request).unwrap();
+    wire["compaction"] = serde_json::json!({});
+    let fields = wire.as_object().unwrap();
+    assert_eq!(fields.len(), KNOWN_TOP_LEVEL_KEYS.len());
+    for key in fields.keys() {
+        assert!(KNOWN_TOP_LEVEL_KEYS.contains(&key.as_str()), "{key}");
+    }
+    assert!(
+        AnthropicDecoder
+            .decode_request(wire)
+            .unwrap_err()
+            .to_string()
+            .contains("compaction")
+    );
+}
 
 impl AnthropicDecoder {
     pub(crate) fn decode_request(&self, body: Value) -> Result<AiRequest> {

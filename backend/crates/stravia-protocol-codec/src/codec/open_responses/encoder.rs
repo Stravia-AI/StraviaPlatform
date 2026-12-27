@@ -5,13 +5,13 @@ use http::header::HeaderMap;
 use serde_json::Value;
 use std::sync::Arc;
 
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::protocol::ir::request::ContentBlock;
 use stravia_runtime_contract::protocol::ir::request::MediaSource;
 use stravia_runtime_contract::protocol::ir::request::MessageContent;
 use stravia_runtime_contract::protocol::ir::request::ResponseFormat;
 use stravia_runtime_contract::protocol::ir::request::Role;
 use stravia_runtime_contract::protocol::ir::request::ToolChoice;
+use stravia_runtime_contract::protocol::ir::{AiRequest, NamespaceMember, NativeTool};
 
 /// Encoder for the dated Open Responses request contract.
 pub struct ResponsesEncoder;
@@ -753,7 +753,7 @@ pub(super) fn encode_configuration_update_item(
 fn take_native_compaction_item(
     item: &mut stravia_runtime_contract::protocol::ir::AiItem,
 ) -> Option<Value> {
-    if !item.is_compaction() && !item.is_compaction_trigger() {
+    if !crate::ir_semantics::item_kind(item).semantics().compaction {
         return None;
     }
     let mut wire = item
@@ -1510,15 +1510,22 @@ fn encode_responses_content_block(block: ContentBlock, text_type: &str) -> Optio
     }
 }
 
-fn tool_choice_to_value(
-    tc: &ToolChoice,
-    native_tools: &[stravia_runtime_contract::protocol::ir::NativeTool],
-) -> Value {
-    use stravia_runtime_contract::protocol::ir::{NativeTool, NativeToolKind};
-    let named = |name: &str| {
-        let custom = native_tools
+/// ToolChoice 只携带成员名；同名声明中任一为 Custom 即保留其输入格式。
+pub fn is_custom_tool_name(tools: &[NativeTool], name: &str) -> bool {
+    tools.iter().any(|tool| match tool {
+        NativeTool::Custom(tool) => tool.name == name,
+        NativeTool::Namespace(namespace) => namespace
+            .tools
             .iter()
-            .any(|tool| matches!(tool, NativeTool::Custom(tool) if tool.name == name));
+            .any(|member| matches!(member, NamespaceMember::Custom(tool) if tool.name == name)),
+        _ => false,
+    })
+}
+
+fn tool_choice_to_value(tc: &ToolChoice, native_tools: &[NativeTool]) -> Value {
+    use stravia_runtime_contract::protocol::ir::NativeToolKind;
+    let named = |name: &str| {
+        let custom = is_custom_tool_name(native_tools, name);
         serde_json::json!({"type": if custom { "custom" } else { "function" }, "name": name})
     };
     match tc {

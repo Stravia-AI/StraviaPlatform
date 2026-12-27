@@ -1400,10 +1400,9 @@ impl ResponsesStreamParser {
                         anyhow::anyhow!("completed output item has no canonical representation")
                     })?;
                     self.append_missing_completed_semantics(index, &canonical, deltas)?;
-                    if canonical.agent_message_ref().is_some()
-                        || canonical.is_compaction()
-                        || canonical.is_compaction_trigger()
-                        || canonical.is_configuration_update()
+                    if crate::ir_semantics::item_kind(&canonical)
+                        .semantics()
+                        .native_output
                     {
                         self.completed_native_items.insert(index, item.clone());
                     }
