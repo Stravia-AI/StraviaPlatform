@@ -1,3 +1,4 @@
+import { isCommitted, verifyUncertain } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -11,7 +12,6 @@ import { localizeBackendErrorMessage, unrepresentableThinkingTarget } from '#lib
 import { DraftGuard } from '#lib/draft-guard.svelte.js'
 import { formatList } from '#lib/format.js'
 import { effectiveModelDisplayName } from '#lib/logical-model.js'
-import { isCommitted } from '#lib/project-commit.js'
 import { buildRouteBilling, type RouteBillingDraft } from '#lib/route-billing-form.js'
 import type {
   Provider,
@@ -186,7 +186,10 @@ export function createModelPersistence({
       updated = await write()
       void queryClient.invalidateQueries({ queryKey: ['models'], exact: true })
     } catch (error) {
-      if (!isCommitted(error)) throw error
+      if (!isCommitted(error)) {
+        await verifyUncertain(queryClient, error, [['models']])
+        throw error
+      }
       try {
         updated = await rereadCommittedRoute(queryClient, id)
       } catch {

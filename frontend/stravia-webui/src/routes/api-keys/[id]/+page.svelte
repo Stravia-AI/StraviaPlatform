@@ -1,10 +1,10 @@
 <script lang="ts">
+import { snapshotStale } from '#lib/resource-writes.js'
 import { spendRefresh } from '#lib/spend.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
-import { projectSnapshotStale } from '#lib/project-commit.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -57,7 +57,7 @@ async function returnToApiKeys(): Promise<void> {
         retrying={apiKeysQuery.isFetching} />
     {/if}
     <ApiKeyEditor
-      stale={projectSnapshotStale(queryClient, ['api-keys'], apiKeysQuery)}
+      stale={snapshotStale(queryClient, ['api-keys'], apiKeysQuery)}
       presentation="page"
       {apiKey}
       onSaved={returnToApiKeys} />

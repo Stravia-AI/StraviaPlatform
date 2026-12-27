@@ -1,4 +1,5 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import type { RedactionRule } from '#lib/generated/admin/types.gen.js'
 import * as m from '#lib/paraglide/messages.js'
 import { snapshot } from '$app/navigation'
@@ -6,7 +7,7 @@ import { page } from '$app/state'
 import { tick, untrack } from 'svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { pendingProviderWrites, verifyProviderSnapshot, workerNeedsVerification, admin } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { redactionError } from '#lib/backend-error.js'
 import { formatNumber } from '#lib/format.js'
 
@@ -380,22 +381,17 @@ $effect(() => {
   })
 })
 
-const pendingSettings = pendingProviderWrites(queryClient, 'setting')
+const settingsWriter = snapshotWriter(queryClient, 'setting', { detached: true })
 async function setEnabled(enabled: boolean): Promise<void> {
-  if (pendingSettings.has(settingKey)) return
+  if (settingsWriter.locked(settingKey)) return
   if (!settingQuery.isSuccess || saving || enabled === storedEnabled) return
 
   saving = true
   saveError = ''
   try {
-    const value = await admin.settings.set(settingQuery.data.revision, { key: settingKey, value: enabled })
-    queryClient.setQueryData(queryKey, value)
+    const revision = settingQuery.data.revision
+    await settingsWriter.save(settingKey, () => admin.settings.set(revision, { key: settingKey, value: enabled }))
   } catch (error) {
-    if (
-      workerNeedsVerification(error) ||
-      (error && typeof error === 'object' && 'status' in error && error.status === 409)
-    )
-      void verifyProviderSnapshot(queryClient, 'setting', settingKey)
     saveError = redactionError(error)
     toast.error(saveError)
   } finally {

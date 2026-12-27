@@ -1,4 +1,5 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import { browser } from '$app/env'
 import * as m from '#lib/paraglide/messages.js'
 import { tick } from 'svelte'
@@ -12,13 +13,7 @@ import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import {
-  pendingProviderWrites,
-  verifyProviderSnapshot,
-  workerNeedsVerification,
-  admin,
-  PROXY_MODE_SYSTEM,
-} from '#lib/admin-client.js'
+import { admin, PROXY_MODE_SYSTEM } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -48,27 +43,21 @@ let savingProxy = $state(false)
 let proxyError = $state('')
 let retryProxyMode = $state<string>()
 
-const pendingSettings = pendingProviderWrites(queryClient, 'setting')
+const settingsWriter = snapshotWriter(queryClient, 'setting', { detached: true })
 async function selectProxyMode(nextMode: string): Promise<void> {
-  if (pendingSettings.has('update_proxy_mode')) return
+  if (settingsWriter.locked('update_proxy_mode')) return
   if (savingProxy || proxyPreferenceQuery.data === undefined || nextMode === proxyMode) return
   savingProxy = true
   proxyError = ''
   retryProxyMode = nextMode
   try {
-    const saved = await admin.settings.set(proxyPreferenceQuery.data.revision, {
-      key: 'update_proxy_mode',
-      value: nextMode,
-    })
-    queryClient.setQueryData(['setting', 'update_proxy_mode'], saved)
+    const revision = proxyPreferenceQuery.data.revision
+    await settingsWriter.save('update_proxy_mode', () =>
+      admin.settings.set(revision, { key: 'update_proxy_mode', value: nextMode }),
+    )
     void queryClient.invalidateQueries({ queryKey: ['outbound-proxy-settings'] })
     retryProxyMode = undefined
   } catch (error) {
-    if (
-      workerNeedsVerification(error) ||
-      (error && typeof error === 'object' && 'status' in error && error.status === 409)
-    )
-      void verifyProviderSnapshot(queryClient, 'setting', 'update_proxy_mode')
     proxyError = localizeBackendErrorMessage(error)
   } finally {
     savingProxy = false

@@ -1,3 +1,4 @@
+import { writeOutcome } from '#lib/resource-writes.js'
 import { QueryObserver, type QueryClient } from '@tanstack/svelte-query'
 import type {
   Provider,
@@ -8,7 +9,6 @@ import type {
   ProviderAllowanceResetResult,
   ProviderAllowanceResetOutcome,
 } from './types'
-import { providerWriteOutcome } from './provider-connection-draft'
 import { createUuid } from './uuid'
 
 // 列表接口为纯本地缓存读：空闲时按 60s 低频同步后台 30m 采样结果，后台刷新进行中时按 2s 短轮询收敛。
@@ -530,7 +530,7 @@ export class ProviderAllowanceReadController {
       this.#refreshErrors.delete(id)
       confirmed = true
     } catch (error) {
-      if (providerWriteOutcome(error) !== 'none') {
+      if (writeOutcome(error) !== 'none') {
         confirmed = true
         this.#refreshErrors.set(id, error)
       } else if (!this.#disposed) this.#guardErrors.set(id, error)

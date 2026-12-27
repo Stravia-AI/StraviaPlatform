@@ -1,4 +1,5 @@
 <script lang="ts">
+import { verifySnapshot } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -25,7 +26,6 @@ import {
   isWorkerQuotaExceededError,
   workerDetailQueryOptions,
   workerSwitchPending,
-  verifyProviderSnapshot,
   verifyWorkerFailure,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -247,7 +247,7 @@ $effect(() => {
         liveComponentJobs = patched.jobs
         if (patched.finishedOutcome) {
           componentActions?.componentFinished(event.payload.component_id)
-          void verifyProviderSnapshot(queryClient, 'worker-components', id)
+          void verifySnapshot(queryClient, 'worker-components', id)
           void queryClient.invalidateQueries({ queryKey: ['worker', id] })
         }
       }
@@ -259,7 +259,7 @@ $effect(() => {
         if (jobs) queryClient.setQueryData(queryKey, patched.jobs)
         if (patched.needsRefetch && event.payload.finished && event.payload.worker_id === id) {
           modelActions?.downloadFinished(event.payload.job_id)
-          void verifyProviderSnapshot(queryClient, 'worker-downloads', id)
+          void verifySnapshot(queryClient, 'worker-downloads', id)
         } else if (patched.needsRefetch) void queryClient.invalidateQueries({ queryKey })
         if (patched.completedModel) {
           if (activeView === 'models')

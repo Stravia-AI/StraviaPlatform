@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 import { rejects } from 'node:assert/strict'
+import { adminRequest } from '../src/lib/admin-client'
 import { adminSdk } from '../src/lib/admin-sdk'
 import { apiKeyRotate, projectDelete, projectList, statsRuntimeResources } from '../src/lib/generated/admin/index'
 
@@ -41,6 +42,17 @@ for (const method of ['POST', 'PUT', 'PATCH', 'DELETE', 'GET', 'HEAD'] as const)
     expect(renewals).toBe(1)
   })
 }
+
+test('device removal does not replay after a 401', async () => {
+  let attempts = 0
+  respond((path) => {
+    if (path.endsWith('/auth/state')) return Response.json({ authenticated: true })
+    if (++attempts > 1) return Response.json({ ok: true })
+    return Response.json({ code: 'unauthorized', commit_state: 'none' }, { status: 401 })
+  })
+  await rejects(adminRequest('DELETE', '/cli/devices/example'), { status: 401 })
+  expect(attempts).toBe(1)
+})
 
 test('nullable data and bare success receipts still reject malformed values', async () => {
   respond(() => Response.json({ data: null }))

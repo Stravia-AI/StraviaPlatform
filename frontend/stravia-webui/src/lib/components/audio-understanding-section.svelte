@@ -1,8 +1,8 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
-import { webWriter } from '#lib/admin-client.js'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
@@ -51,7 +51,7 @@ interface Props {
 
 let { config }: Props = $props()
 
-const writer = webWriter(useQueryClient(), 'media-understanding-config')
+const writer = snapshotWriter(useQueryClient(), 'media-understanding-config', { detached: true })
 const write = (action: () => Promise<MediaUnderstandingConfigView>) => writer.save('', action)
 const advancedPanelId = 'media-audio-advanced-panel'
 

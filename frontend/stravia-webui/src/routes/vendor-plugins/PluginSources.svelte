@@ -1,8 +1,9 @@
 <script lang="ts">
+import { needsRebase } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { pluginNeedsReload, pluginSync } from '#lib/plugin-sync.js'
+import { pluginSync } from '#lib/plugin-sync.js'
 import { SvelteMap } from 'svelte/reactivity'
 import { admin as api } from '#lib/admin-client.js'
 import { localizeMarketplaceError } from '#lib/backend-error.js'
@@ -113,7 +114,7 @@ async function runModal(action: () => Promise<SourcePreview> | Promise<boolean>,
     else preview = result
   } catch (caught) {
     if (generation !== modalGeneration) return
-    if (id && pluginNeedsReload(caught)) resetFlow()
+    if (id && needsRebase(caught)) resetFlow()
     error = caught
   } finally {
     if (generation === modalGeneration) busy = false

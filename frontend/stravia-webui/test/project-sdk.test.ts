@@ -1,16 +1,11 @@
+import { isCommitted, refreshSnapshots, snapshotStale } from '#lib/resource-writes.js'
 import { afterEach, expect, test } from 'bun:test'
 import { projectCapabilitiesFixture } from '../e2e/prepare-app'
 import { admin } from '../src/lib/admin-client'
 import { adminSdk } from '../src/lib/admin-sdk'
 import { cliDecideApproval, cliInspectApproval } from '../src/lib/generated/admin/index'
 import { onlineManager, QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import {
-  isCommitted,
-  refreshSnapshots,
-  projectSnapshotStale,
-  recoverCommittedProject,
-  refreshProject,
-} from '../src/lib/project-commit'
+import { recoverCommittedProject, refreshProject } from '../src/lib/project-commit'
 import { decodeAdmin, isResourceConflictError } from '../src/lib/auth'
 
 const originalFetch = globalThis.fetch
@@ -129,7 +124,7 @@ for (const action of ['update', 'delete'] as const) {
       retry: false,
       queryFn: readSnapshot,
     })
-    const stale = () => projectSnapshotStale(client, queryKey, observer.getCurrentResult())
+    const stale = () => snapshotStale(client, queryKey, observer.getCurrentResult())
     client.mount()
     const unsubscribe = observer.subscribe((result) => {
       if (result.data === 'B') finished.resolve()
@@ -281,10 +276,10 @@ for (const queryKey of [
       expect(isCommitted({ commit_state: 'unknown' })).toBeFalse()
       onlineManager.setOnline(false)
       expect(await refreshSnapshots(client, [[queryKey[0]]])).toBe('stale')
-      expect(projectSnapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
+      expect(snapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
       onlineManager.setOnline(true)
       await failed.promise
-      expect(projectSnapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
+      expect(snapshotStale(client, queryKey, observer.getCurrentResult())).toBeTrue()
     } finally {
       unsubscribe()
       client.unmount()

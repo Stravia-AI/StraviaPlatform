@@ -1,4 +1,6 @@
 <script lang="ts">
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import { toast } from 'svelte-sonner'
 import { tick } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
@@ -6,8 +8,7 @@ import { snapshot } from '$app/navigation'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import LightbulbIcon from '@lucide/svelte/icons/lightbulb'
 
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, currencyQueryOptions, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import MetricStrip, { type MetricItem } from '#lib/components/metric-strip.svelte'
 import ProviderCostPlanEditor from '#lib/components/provider-cost-plan-editor.svelte'
@@ -125,7 +126,7 @@ const statsQuery = createQuery(() => ({
 let editorOpen = $state(false)
 let prefill = $state<ProviderCostDraftFields | null>(null)
 
-const pending = pendingProviderWrites(queryClient, 'provider-cost-plans')
+const pending = verifyingWrites(queryClient, 'provider-cost-plans')
 const locked = $derived.by(() => {
   const blocked = pending.has(provider.id)
   const paused = costPlansQuery.isPaused
@@ -144,7 +145,7 @@ function adopt(item: CostSuggestion): void {
 async function appendPlan(input: NewProviderCostPlan): Promise<boolean> {
   const id = provider.id
   if (locked) throw new Error(m.operation_refresh_failed())
-  let outcome: ReturnType<typeof providerWriteOutcome> = 'none'
+  let outcome: ReturnType<typeof writeOutcome> = 'none'
   try {
     const saved = await admin.providers.appendCostPlan(id, input)
     await queryClient.cancelQueries({ queryKey: ['provider-cost-plans', id] })
@@ -155,13 +156,10 @@ async function appendPlan(input: NewProviderCostPlan): Promise<boolean> {
     // 等待新计费方式切换统计查询的 enabled，再收集需要核实的活跃窗口。
     await tick()
   } catch (error) {
-    outcome = providerWriteOutcome(error)
+    outcome = writeOutcome(error)
     if (outcome === 'none') throw error
   }
-  const result = await verifyProviderSnapshot(queryClient, 'provider-cost-plans', id, [
-    ['providers'],
-    ['stats-providers'],
-  ])
+  const result = await verifySnapshot(queryClient, 'provider-cost-plans', id, [['providers'], ['stats-providers']])
   if (outcome !== 'none' || result === 'stale') {
     editorOpen = false
     toast.warning(

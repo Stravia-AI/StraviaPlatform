@@ -1,4 +1,4 @@
-import { extractBackendErrorCode } from '#lib/backend-error.js'
+import { writeOutcome } from '#lib/resource-writes.js'
 import type {
   OAuthCandidateConfiguration,
   Provider,
@@ -96,15 +96,6 @@ export interface ProviderConnectionOAuthHandle {
   /** 已写入成功：丢弃本地 session 状态，不再上报/取消。 */
   consume(): void
   updateProxy(proxyMode: string): Promise<void>
-}
-
-/** 只有明确拒绝、未写入的响应才允许重试；断线、超时和未分类的 5xx 需要续查。 */
-export function providerWriteOutcome(error: unknown): 'committed' | 'unknown' | 'none' {
-  const state = error && typeof error === 'object' && 'commit_state' in error ? error.commit_state : undefined
-  if (state === 'committed' || state === 'none') return state
-  if (extractBackendErrorCode(error) === 'CATALOG_SCOPE_REFRESH_FAILED') return 'none'
-  const status = error && typeof error === 'object' && 'status' in error ? Number(error.status) : 0
-  return state || !status || status === 408 || status >= 500 ? 'unknown' : 'none'
 }
 
 /** 完整保存的异步收尾仍受提交锁保护。 */
@@ -441,7 +432,7 @@ export class ProviderConnectionDraftController {
       return 'saved'
     } catch (error) {
       if (!writing && generation !== this.#epoch) return 'aborted'
-      const outcome = writing ? providerWriteOutcome(error) : 'none'
+      const outcome = writing ? writeOutcome(error) : 'none'
       this.#locked = committed || outcome !== 'none'
       this.#submitError = error
       if (outcome !== 'none' && !committed) {

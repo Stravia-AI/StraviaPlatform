@@ -1,5 +1,5 @@
 <script lang="ts">
-import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { isCommitted, refreshSnapshots, snapshotStale, verifyUncertain } from '#lib/resource-writes.js'
 import { spendRefresh } from '#lib/spend.js'
 import SpendSummary from '#lib/components/spend-summary.svelte'
 import * as m from '#lib/paraglide/messages.js'
@@ -96,11 +96,7 @@ const apiKeysQuery = createQuery(() => {
   }
 })
 const stale = $derived(
-  projectSnapshotStale(
-    queryClient,
-    scopeId === undefined ? ['api-keys'] : ['api-keys', { projectId: scopeId }],
-    apiKeysQuery,
-  ),
+  snapshotStale(queryClient, scopeId === undefined ? ['api-keys'] : ['api-keys', { projectId: scopeId }], apiKeysQuery),
 )
 const apiKeys = $derived(apiKeysQuery.data ?? [])
 const activityQuery = createQuery(() => {
@@ -298,7 +294,10 @@ async function toggleKey(apiKey: ApiKey): Promise<void> {
     if (isCommitted(error)) {
       const result = await refreshSnapshots(queryClient, [['api-keys']])
       if (!disposed) toast.warning(result === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
-    } else if (!disposed) toast.error(localizeBackendErrorMessage(error))
+    } else {
+      await verifyUncertain(queryClient, error, [['api-keys']])
+      if (!disposed) toast.error(localizeBackendErrorMessage(error))
+    }
   } finally {
     actingKeyIds.delete(apiKey.id)
   }
@@ -314,6 +313,7 @@ async function deleteKey(): Promise<void> {
       await admin.apiKeys.delete(id, projectId)
     } catch (error) {
       if (!isCommitted(error)) {
+        await verifyUncertain(queryClient, error, [['api-keys']])
         if (!disposed) toast.error(localizeBackendErrorMessage(error))
         return
       }

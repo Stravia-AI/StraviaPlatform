@@ -1,4 +1,5 @@
 <script lang="ts">
+import { snapshotStale } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import type { Path } from '$app/types'
@@ -6,7 +7,6 @@ import { resolve } from '$app/paths'
 import { useWorkspaceNavigation } from '#lib/workspace-navigation.svelte.js'
 import { page } from '$app/state'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { projectSnapshotStale } from '#lib/project-commit.js'
 import { ScrollArea } from 'bits-ui'
 import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
 import EllipsisIcon from '@lucide/svelte/icons/ellipsis'
@@ -794,9 +794,7 @@ onMount(() => {
                   retrying={projectQuery.isFetching} />
               {/if}
               {#key project.id}
-                <ProjectScope
-                  {project}
-                  stale={projectSnapshotStale(queryClient, ['project', project.id], projectQuery)}>
+                <ProjectScope {project} stale={snapshotStale(queryClient, ['project', project.id], projectQuery)}>
                   {@render children()}
                 </ProjectScope>
               {/key}

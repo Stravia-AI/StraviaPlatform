@@ -1,4 +1,5 @@
 <script lang="ts">
+import { needsVerification } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
@@ -15,13 +16,7 @@ import { toast } from 'svelte-sonner'
 import { onDestroy } from 'svelte'
 import { SvelteSet } from 'svelte/reactivity'
 
-import {
-  admin,
-  isResourceConflictError,
-  workerWriteGuard,
-  workerNeedsVerification,
-  runWorkerWrite,
-} from '#lib/admin-client.js'
+import { admin, isResourceConflictError, workerWriteGuard, runWorkerWrite } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
 import type { Route } from '#lib/types/route.js'
@@ -242,7 +237,7 @@ async function executeDelete(item: WorkerModelInventoryItem, fromConflict = fals
     })
   } catch (err) {
     if (disposed) return
-    if (workerNeedsVerification(err)) {
+    if (needsVerification(err)) {
       closeDelete()
       closeConflict()
     } else if (isResourceConflictError(err)) {
@@ -313,7 +308,7 @@ async function runStorageGc(): Promise<void> {
       void queryClient.invalidateQueries({ queryKey: ['worker', worker.id] })
     })
   } catch (err) {
-    if (workerNeedsVerification(err)) {
+    if (needsVerification(err)) {
       gcPreview = null
       gcDialogOpen = false
       toast.error(localizeBackendErrorMessage(err))

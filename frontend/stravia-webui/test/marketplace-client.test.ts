@@ -1,6 +1,6 @@
+import { needsRebase } from '#lib/resource-writes.js'
 import { afterEach, expect, test } from 'bun:test'
 import { admin } from '../src/lib/admin-client'
-import { pluginNeedsReload } from '../src/lib/plugin-sync'
 
 const originalFetch = globalThis.fetch
 const input = { source_id: 'source', release_id: 1, vendor_id: 'vendor', version: '1.0.0', catalog_sha256: 'digest' }
@@ -30,8 +30,8 @@ test('only explicit non-conflict rejections allow reuse of a plugin baseline', (
     { commit_state: 'partial' },
     { commit_state: 'unknown' },
   ])
-    expect(pluginNeedsReload(error)).toBe(true)
-  expect(pluginNeedsReload({ status: 422, commit_state: 'none' })).toBe(false)
+    expect(needsRebase(error)).toBe(true)
+  expect(needsRebase({ status: 422, commit_state: 'none' })).toBe(false)
 })
 
 test('pending automatic updates require a complete, unique list of vendor IDs', async () => {

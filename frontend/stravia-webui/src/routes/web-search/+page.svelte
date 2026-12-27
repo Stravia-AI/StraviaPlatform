@@ -1,10 +1,11 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
-import { admin, capabilitiesQueryOptions, PROXY_MODE_SYSTEM, webWriter } from '#lib/admin-client.js'
+import { admin, capabilitiesQueryOptions, PROXY_MODE_SYSTEM } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { WEB_SEARCH_FETCH_EXTENSIONS_SLOT } from '#lib/extensions/index.js'
 import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
@@ -25,8 +26,8 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 const queryClient = useQueryClient()
-const searchWriter = webWriter(queryClient, 'web-search-config')
-const accessWriter = webWriter(queryClient, 'web-access-settings')
+const searchWriter = snapshotWriter(queryClient, 'web-search-config')
+const accessWriter = snapshotWriter(queryClient, 'web-access-settings')
 const configQuery = createQuery(() => ({ queryKey: ['web-search-config'], queryFn: admin.webSearch.config.get }))
 const externalRoutesQuery = createQuery(() => ({
   queryKey: ['web-search-external-routes'],

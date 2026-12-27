@@ -1,12 +1,8 @@
+import { needsRebase, needsVerification } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import {
-  accountNeedsVerification,
-  admin,
-  pendingProviderWrites,
-  workerNeedsVerification,
-  verifyProviderSnapshot,
-} from '../src/lib/admin-client'
+import { admin } from '../src/lib/admin-client'
 
 const originalFetch = globalThis.fetch
 afterEach(() => {
@@ -15,9 +11,9 @@ afterEach(() => {
 
 test('a conflict requires a new baseline even when this request did not commit', () => {
   const conflict = { status: 409, code: 'resource_in_use', commit_state: 'none' }
-  expect(accountNeedsVerification(conflict)).toBe(true)
-  expect(workerNeedsVerification(conflict)).toBe(false)
-  expect(accountNeedsVerification({ status: 400, commit_state: 'none' })).toBe(false)
+  expect(needsRebase(conflict)).toBe(true)
+  expect(needsVerification(conflict)).toBe(false)
+  expect(needsRebase({ status: 400, commit_state: 'none' })).toBe(false)
 })
 
 test('currency verification rejects incomplete balances and mixed success envelopes', async () => {
@@ -60,8 +56,8 @@ test('currency verification rejects incomplete balances and mixed success envelo
     queryFn: () => admin.stats.series(),
   })
   const stop = [primary.subscribe(() => {}), keys.subscribe(() => {}), stats.subscribe(() => {})]
-  const verify = () => verifyProviderSnapshot(client, 'currency', 'custom', [['api-keys'], ['stats-series']])
-  const pending = pendingProviderWrites(client, 'currency')
+  const verify = () => verifySnapshot(client, 'currency', 'custom', [['api-keys'], ['stats-series']])
+  const pending = verifyingWrites(client, 'currency')
   try {
     expect(await verify()).toBe('stale')
     expect(stats.getCurrentResult().isRefetchError).toBe(true)
@@ -137,8 +133,8 @@ test('invalid account, key and stats snapshots cannot verify a write', async () 
   const stop = [main.subscribe(() => {}), secondary.subscribe(() => {})]
   try {
     data = { items: [], total: -1 }
-    expect(await verifyProviderSnapshot(client, 'currency', 'custom', [['api-keys']])).toBe('stale')
-    const pending = pendingProviderWrites(client, 'currency')
+    expect(await verifySnapshot(client, 'currency', 'custom', [['api-keys']])).toBe('stale')
+    const pending = verifyingWrites(client, 'currency')
     expect(pending.has('custom')).toBe(true)
     data = { items: [], total: 0 }
     await secondary.refetch()

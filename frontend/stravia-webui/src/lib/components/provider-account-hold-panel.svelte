@@ -1,12 +1,13 @@
 <script lang="ts">
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import BanIcon from '@lucide/svelte/icons/ban'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import TriangleAlertIcon from '@lucide/svelte/icons/triangle-alert'
 import { toast } from 'svelte-sonner'
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
@@ -59,16 +60,16 @@ let {
 }: Props = $props()
 
 const queryClient = useQueryClient()
-const verifying = pendingProviderWrites(queryClient)
+const verifying = verifyingWrites(queryClient, 'providers')
 async function resume(id: string, force: boolean) {
   if (verifying.has(id)) return null
   let result
   try {
     result = await admin.providers.resumeAccountHold(id, force)
   } catch (error) {
-    const outcome = providerWriteOutcome(error)
+    const outcome = writeOutcome(error)
     if (outcome === 'none') throw error
-    const status = await verifyProviderSnapshot(queryClient, 'providers', id, [
+    const status = await verifySnapshot(queryClient, 'providers', id, [
       ['provider', id],
       ['provider-allowances'],
       ['provider-allowance', id],

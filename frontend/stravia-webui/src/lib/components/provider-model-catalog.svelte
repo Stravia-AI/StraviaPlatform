@@ -1,6 +1,6 @@
 <script lang="ts">
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { beforeNavigate, goto, onNavigate, snapshot } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -180,7 +180,7 @@ const editing = new ProviderModelEditing({
   onError: (error: unknown, phase: string) => {
     if (phase !== 'refresh')
       toast.error(
-        phase === 'write' && providerWriteOutcome(error) === 'unknown'
+        phase === 'write' && writeOutcome(error) === 'unknown'
           ? m.providers_write_unknown()
           : localizeBackendErrorMessage(error),
       )
@@ -194,8 +194,8 @@ const modelWriteError = $derived.by(() => {
   if (error === 'creation-not-saved') return m.provider_model_creation_not_saved()
   return localizeBackendErrorMessage(error)
 })
-const pendingModels = pendingProviderWrites(queryClient, 'provider-models')
-const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
+const pendingModels = verifyingWrites(queryClient, 'provider-models')
+const pendingSync = verifyingWrites(queryClient, 'provider-model-sync-state')
 const modelLocked = $derived.by(() => {
   const pending = pendingModels.has(providerId)
   const paused = modelsQuery.isPaused
@@ -583,7 +583,7 @@ async function updateModelQuery(modelId?: string): Promise<void> {
 }
 
 async function refreshModelData(operation: ProviderModelEditingOperation): Promise<void> {
-  const result = await verifyProviderSnapshot(queryClient, 'provider-models', initialProviderId, [
+  const result = await verifySnapshot(queryClient, 'provider-models', initialProviderId, [
     ['models'],
     ...(operation === 'selection' ? [] : [['providers']]),
   ])

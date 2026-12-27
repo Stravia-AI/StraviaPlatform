@@ -1,8 +1,8 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { useQueryClient } from '@tanstack/svelte-query'
-import { webWriter } from '#lib/admin-client.js'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -27,7 +27,7 @@ interface Props {
 
 let { kind, config }: Props = $props()
 
-const writer = webWriter(useQueryClient(), 'media-understanding-config')
+const writer = snapshotWriter(useQueryClient(), 'media-understanding-config', { detached: true })
 const write = (action: () => Promise<MediaUnderstandingConfigView>) => writer.save('', action)
 
 const labels = {

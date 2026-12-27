@@ -1,3 +1,4 @@
+import { writeOutcome } from '#lib/resource-writes.js'
 import { describe, expect, it } from 'bun:test'
 
 import {
@@ -7,7 +8,6 @@ import {
   localizeConsoleStreamError,
 } from '#lib/backend-error.js'
 import { decodeAdmin } from '#lib/auth.js'
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
 
 it('does not expose unrecognized error details', () => {
   for (const code of [undefined, 'HTTP_503', 'unknown_code'])
@@ -156,10 +156,8 @@ describe('localizeConsoleStreamError', () => {
 describe('catalog scope refresh outcome', () => {
   it('treats CATALOG_SCOPE_REFRESH_FAILED 502 as uncommitted while keeping bare 502 unknown', () => {
     expect(
-      providerWriteOutcome(
-        Object.assign(new Error('scope refresh'), { status: 502, code: 'CATALOG_SCOPE_REFRESH_FAILED' }),
-      ),
+      writeOutcome(Object.assign(new Error('scope refresh'), { status: 502, code: 'CATALOG_SCOPE_REFRESH_FAILED' })),
     ).toBe('none')
-    expect(providerWriteOutcome(Object.assign(new Error('gateway'), { status: 502 }))).toBe('unknown')
+    expect(writeOutcome(Object.assign(new Error('gateway'), { status: 502 }))).toBe('unknown')
   })
 })

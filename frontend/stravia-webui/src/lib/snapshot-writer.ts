@@ -1,26 +1,21 @@
 import { createMutation, hashKey, useQueryClient, type QueryKey } from '@tanstack/svelte-query'
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 
-/**
- * 在组件初始化期间创建。返回的提交函数按查询键串行执行写入，失败只拒绝当前调用。
- * 写入完整配置时应在回调内读取最新缓存；分区写入则捕获提交时的输入。响应替换整个快照。
- */
-export function createSnapshotWriter<T>(key: () => QueryKey) {
+/** 同一查询键串行提交。轮到当前写入时才检查跨挂载核验锁并读取最新快照。 */
+export function createSnapshotWriter<T>(key: () => QueryKey, options: { detached?: boolean } = {}) {
   type Write = (current: T | undefined) => Promise<T>
   const client = useQueryClient()
   const mutation = createMutation(() => {
     const queryKey = key()
+    const [scope, id = ''] = queryKey
+    if (typeof scope !== 'string' || typeof id !== 'string' || queryKey.length > 2)
+      throw new TypeError('Expected a snapshot scope and optional resource ID')
+    const writer = snapshotWriter(client, scope, options)
     return {
       mutationKey: queryKey,
       scope: { id: hashKey(queryKey) },
-      // 桌面或本地服务在浏览器报告离线时仍可用，不挂起写入和离开守卫。
       networkMode: 'always' as const,
-      mutationFn: async (write: Write) => {
-        const snapshot = await write(client.getQueryData<T>(queryKey))
-        // 先前发出的读取不能回滚保存结果。
-        await client.cancelQueries({ queryKey, exact: true })
-        client.setQueryData(queryKey, snapshot)
-        return snapshot
-      },
+      mutationFn: (write: Write) => writer.save(id, () => write(client.getQueryData<T>(queryKey))),
     }
   })
   return (write: Write) => mutation.mutateAsync(write)

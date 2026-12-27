@@ -1,5 +1,5 @@
 <script lang="ts">
-import { projectSnapshotStale } from '#lib/project-commit.js'
+import { snapshotStale } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy, untrack } from 'svelte'
@@ -150,7 +150,7 @@ const formError = $derived([connectionError, submitMessage, previewIssueError].f
 const baseline = new DraftBaseline(() => draft.fields)
 const busy = $derived(draft.submitting)
 const stale = $derived.by(() => {
-  const descriptors = projectSnapshotStale(queryClient, ['provider-descriptors'], providerDescriptorsQuery)
+  const descriptors = snapshotStale(queryClient, ['provider-descriptors'], providerDescriptorsQuery)
   const connections = staleProviders
   return descriptors || connections
 })

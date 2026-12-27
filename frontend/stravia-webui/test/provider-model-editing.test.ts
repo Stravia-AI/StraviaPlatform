@@ -114,6 +114,7 @@ describe('provider model editing', () => {
   for (const failure of [
     new TypeError('offline'),
     Object.assign(new Error('timeout'), { status: 408 }),
+    Object.assign(new Error('conflict'), { status: 409 }),
     Object.assign(new Error('unavailable'), { status: 503 }),
     Object.assign(new Error('unknown'), { commit_state: 'unknown' }),
   ]) {
@@ -362,8 +363,8 @@ describe('provider model editing', () => {
     expect(controller.snapshot.dirty).toBe(false)
   })
 
-  test('write failure retains confirmed detail and dirty state', async () => {
-    const failure = Object.assign(new Error('conflict'), { status: 409 })
+  test('explicit rejection retains confirmed detail and dirty state', async () => {
+    const failure = Object.assign(new Error('conflict'), { status: 409, commit_state: 'none' })
     const { controller, errors, refreshes } = harness({}, { updateModel: () => Promise.reject(failure) })
     await controller.select('provider', 'A')
     const confirmed = controller.snapshot.detail
