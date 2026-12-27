@@ -14,6 +14,7 @@ use super::{
     strength,
 };
 use stravia_runtime_contract::Principal;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{
     AiItem, AiRequest, AiResponse, ContentBlock, CustomTool, DocumentSource, MessageContent,
     NamespaceMember, NativeTool, ResponseFormat, TOOL_RESULT_CONTENT_KIND_META,
@@ -1338,24 +1339,22 @@ pub(super) fn request(request: & $($qualifier)* AiRequest, reject_ambiguous: boo
         schema(value, location, visit)?;
         if let Some(description) = description { apply(description, None, location, visit)?; }
     }
-    // Encoders prefer these fidelity-preserving copies over canonical fields.
-    // Select only model-readable carriers, never the arbitrary vendor bag:
-    // authentication, identities, media and opaque signatures must stay intact.
-    for (key, value) in & $($qualifier)* request.meta.vendor.ingress {
-        match key.as_str() {
-            "__anthropic_raw_system" | "__google_raw_system_instruction" => wire_text(value, location.with_source("system_or_history"), visit)?,
+    // 旧快照和原生选项都可能被发送，统一按载体分类，跳过不透明的供应商元数据。
+    let ingress = request.meta.vendor.ingress.$iter().filter_map(|(key, value)| {
+        IngressCarrier::from_key(key).map(|carrier| (carrier, value))
+    });
+    let context = request.provider_options.anthropic.$iter()
+        .flat_map(|options| options.context_edits.$iter())
+        .map(|value| (IngressCarrier::AnthropicContextEdits, value));
+    for (carrier, value) in ingress.chain(context) {
+        match carrier {
+            IngressCarrier::AnthropicSystem | IngressCarrier::GoogleSystemInstruction =>
+                wire_text(value, location.with_source("system_or_history"), visit)?,
             // context_management 整体透传，不能只按 wire_text 的已知正文键扫描。
-            "__anthropic_context_edits" => json_values(value, None, location, visit)?,
-            "__anthropic_raw_messages"
-            | "__google_generation_config"
-            | "prediction" | "response_format" => wire_text(value, location, visit)?,
-            _ => {}
+            IngressCarrier::AnthropicContextEdits => json_values(value, None, location, visit)?,
+            IngressCarrier::AnthropicMessages | IngressCarrier::GoogleGenerationConfig
+            | IngressCarrier::Prediction | IngressCarrier::ResponseFormat => wire_text(value, location, visit)?,
         }
-    }
-    if let Some(options) = & $($qualifier)* request.provider_options.anthropic
-        && let Some(context_edits) = & $($qualifier)* options.context_edits
-    {
-        json_values(context_edits, None, location, visit)?;
     }
     if let Some(metadata) = & $($qualifier)* request.parameters.metadata {
         for (key, text) in metadata { apply(text, Some(key), location, visit)?; }
@@ -2590,10 +2589,99 @@ mod tests {
     }
 
     #[test]
+    fn ingress_carriers_scan_and_redact_only_readable_text() {
+        use IngressCarrier::*;
+        let mapping = mapping_of("sensitive-carrier-label", 'c');
+        let mut request = AiRequest::new("model", vec![]);
+        let carriers = [
+            (
+                AnthropicSystem,
+                serde_json::json!([{"text": mapping.secret}]),
+            ),
+            (
+                GoogleSystemInstruction,
+                serde_json::json!({"parts":[{"text": mapping.secret}]}),
+            ),
+            (
+                AnthropicMessages,
+                serde_json::json!([{"content": mapping.secret}]),
+            ),
+            (
+                GoogleGenerationConfig,
+                serde_json::json!({"responseSchema":{"description": mapping.secret}}),
+            ),
+            (Prediction, serde_json::json!({"content": mapping.secret})),
+            (
+                ResponseFormat,
+                serde_json::json!({"json_schema":{"description": mapping.secret}}),
+            ),
+            (
+                AnthropicContextEdits,
+                serde_json::json!({"future":[mapping.secret]}),
+            ),
+        ];
+        for (carrier, value) in &carriers {
+            carrier.insert(&mut request.meta.vendor.ingress, value.clone());
+        }
+        request
+            .meta
+            .vendor
+            .ingress
+            .insert("opaque".into(), serde_json::json!({"text": mapping.secret}));
+        request
+            .provider_options
+            .anthropic
+            .get_or_insert_default()
+            .context_edits = Some(serde_json::json!({"future": mapping.secret}));
+        let mut sources = Vec::new();
+        read_surface::request(
+            &request,
+            true,
+            Origin::of("request"),
+            &mut |text, _, origin| {
+                assert!(text.contains(&mapping.secret));
+                sources.push(origin.source);
+                Ok(Cow::Borrowed(text))
+            },
+        )
+        .unwrap();
+        assert_eq!(sources.len(), carriers.len() + 1);
+        assert_eq!(
+            sources
+                .iter()
+                .filter(|&&source| source == "system_or_history")
+                .count(),
+            2
+        );
+        redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
+        for (carrier, _) in carriers {
+            assert!(
+                request.meta.vendor.ingress[carrier.key()]
+                    .to_string()
+                    .contains(&mapping.reference),
+                "{carrier:?}"
+            );
+        }
+        assert_eq!(
+            request
+                .provider_options
+                .anthropic
+                .unwrap()
+                .context_edits
+                .unwrap()["future"],
+            mapping.reference
+        );
+        assert_eq!(
+            request.meta.vendor.ingress["opaque"]["text"],
+            mapping.secret
+        );
+    }
+
+    #[test]
     fn anthropic_context_management_scans_and_redacts_nested_values() {
         let mapping = mapping_of("sensitive-context-label", 'c');
         let mut request = AiRequest::new("model", vec![]);
-        let key = "__anthropic_context_edits";
+        let key = IngressCarrier::AnthropicContextEdits.key();
         request.meta.vendor.ingress.insert(
             key.into(),
             serde_json::json!({

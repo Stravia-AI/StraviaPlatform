@@ -13,6 +13,7 @@ use stravia_runtime_contract::protocol::ir::request::MessageContent;
 use stravia_runtime_contract::protocol::ir::request::ResponseFormat;
 use stravia_runtime_contract::protocol::ir::request::Role;
 use stravia_runtime_contract::protocol::ir::request::ToolChoice;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{Modality, ReasoningSummary, native_tool_to_gemini};
 
 pub struct GoogleEncoder;
@@ -24,7 +25,7 @@ impl GoogleEncoder {
         let ingress = &mut req.meta.vendor.ingress;
 
         // ── System instruction ────────────────────────────────────────────────
-        let raw_system = ingress.remove("__google_raw_system_instruction");
+        let raw_system = IngressCarrier::GoogleSystemInstruction.take(ingress);
         let mut system_parts = Vec::new();
         if raw_system.is_none()
             && let Some(text) = req.instructions.take()

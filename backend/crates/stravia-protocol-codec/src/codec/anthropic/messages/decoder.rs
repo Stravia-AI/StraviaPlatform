@@ -22,6 +22,7 @@ use stravia_runtime_contract::protocol::ir::StreamConfig;
 use stravia_runtime_contract::protocol::ir::ToolCall;
 use stravia_runtime_contract::protocol::ir::ToolChoice;
 use stravia_runtime_contract::protocol::ir::ToolSpec;
+use stravia_runtime_contract::protocol::ir::vendor_ext::IngressCarrier;
 use stravia_runtime_contract::protocol::ir::{
     CacheRetention, NativeTool, NativeToolKind, ParameterReset, ReasoningSummary, ServiceTier,
     native_tool_from_anthropic,
@@ -92,7 +93,7 @@ fn context_edits_round_trip_without_ingress_alias() {
             .meta
             .vendor
             .ingress
-            .contains_key("__anthropic_context_edits")
+            .contains_key(IngressCarrier::AnthropicContextEdits.key())
     );
     assert_eq!(
         request
@@ -398,10 +399,10 @@ impl AnthropicDecoder {
         // ── Raw snapshots, never request-control aliases ─────────────────────
         let mut ingress = std::collections::HashMap::new();
         if let Some(v) = raw_messages {
-            ingress.insert("__anthropic_raw_messages".into(), v);
+            IngressCarrier::AnthropicMessages.insert(&mut ingress, v);
         }
         if let Some(v) = raw_system {
-            ingress.insert("__anthropic_raw_system".into(), v);
+            IngressCarrier::AnthropicSystem.insert(&mut ingress, v);
         }
         // ── Build AiRequest ───────────────────────────────────────────────────
         let tools_opt = if user_tools.is_empty() {

@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde_json::{Value, json};
 use stravia_protocol_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA;
-use stravia_protocol_contract::protocol::ir::vendor_ext::STRIPPED_THINKING_ORDINALS;
+use stravia_protocol_contract::protocol::ir::vendor_ext::{
+    IngressCarrier, STRIPPED_THINKING_ORDINALS,
+};
 use stravia_protocol_contract::protocol::ir::{
     AiErrorKind, AiRequest, AiResponse, ContentBlock, MessageContent, Role, ToolChoice,
 };
@@ -854,11 +856,8 @@ fn invalid_upstream(message: &str) -> PluginError {
 fn take_top_level_instruction_parts(request: &mut AiRequest) -> Result<Vec<Value>, PluginError> {
     let instructions = request.instructions.take();
     // Gemini 的原生多 part 快照会盖过独立 System / Developer items；必须先取走。
-    if let Some(mut raw) = request
-        .meta
-        .vendor
-        .ingress
-        .remove("__google_raw_system_instruction")
+    if let Some(mut raw) =
+        IngressCarrier::GoogleSystemInstruction.take(&mut request.meta.vendor.ingress)
         && let Some(text) = instructions.as_deref()
     {
         content(&mut raw)?;

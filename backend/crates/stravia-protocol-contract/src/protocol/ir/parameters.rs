@@ -1,5 +1,6 @@
 //! 统一控制只保存跨协议意图；旧快照在私有读取边界收敛。
 use super::native_tools::*;
+use super::vendor_ext::IngressCarrier;
 use super::{AiRequest, ProtocolExt, ReasoningSummary, ResponseFormat};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -748,7 +749,7 @@ impl AiRequest {
             .into_iter()
             .collect();
         if let Some(context) = bag
-            .remove("__anthropic_context_edits")
+            .remove(IngressCarrier::AnthropicContextEdits.key())
             .filter(|value| !value.is_null())
         {
             self.provider_options
@@ -796,7 +797,10 @@ impl AiRequest {
             ("__anthropic_service_tier", "service_tier"),
             ("__anthropic_output_config", "output_config"),
             ("__anthropic_thinking", "thinking"),
-            ("__google_generation_config", "generation_config"),
+            (
+                IngressCarrier::GoogleGenerationConfig.key(),
+                "generation_config",
+            ),
             ("__google_tool_config", "tool_config"),
             ("__google_raw_tools", "raw_tools"),
             ("__anthropic_metadata", "anthropic_metadata"),
@@ -960,7 +964,7 @@ impl AiRequest {
                 prefer(&mut self.response_format, decode_format(format));
             }
         }
-        if let Some(format) = fields.remove("response_format") {
+        if let Some(format) = fields.remove(IngressCarrier::ResponseFormat.key()) {
             prefer(&mut self.response_format, decode_format(format));
         }
         if let Some(schema) = fields.remove("response_json_schema") {
