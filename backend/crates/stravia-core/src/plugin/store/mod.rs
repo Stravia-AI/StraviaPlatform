@@ -53,6 +53,7 @@ pub(crate) use packages::has_plugin_model_metadata;
 /// Storage-backed vendor plugin packages and their provider-scoped state.
 #[derive(Clone)]
 pub struct PluginStore {
+    pg18_pool: Option<Arc<stravia_db::DbPool>>,
     backend: PluginStoreBackend,
     sqlite_admissions: Arc<sqlite_batch::Groups<admission::Admission>>,
     config_projection: Option<Arc<crate::runtime_config::Projection>>,
@@ -245,6 +246,7 @@ impl PluginStore {
         projection: Arc<crate::runtime_config::Projection>,
     ) -> Self {
         Self {
+            pg18_pool: self.pg18_pool.clone(),
             backend: self.backend.clone(),
             config_projection: Some(projection),
             volatile_store: self.volatile_store.clone(),
@@ -278,6 +280,7 @@ impl PluginStore {
         settings: Arc<RwLock<Vec<(String, String)>>>,
     ) -> Self {
         Self {
+            pg18_pool: None,
             backend: PluginStoreBackend::Memory(MemoryPluginStore {
                 providers,
                 provider_models,
@@ -317,6 +320,7 @@ impl PluginStore {
 
     pub(crate) fn sqlite(pool: sqlx::SqlitePool) -> Self {
         Self {
+            pg18_pool: None,
             backend: PluginStoreBackend::Sqlite(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),
@@ -324,8 +328,17 @@ impl PluginStore {
         }
     }
 
+    pub(crate) fn pg18(pool: stravia_db::DbPool) -> Self {
+        let postgres = Self::postgres(sqlx::PgPool::from_native(pool.primary().clone()));
+        Self {
+            pg18_pool: Some(Arc::new(pool)),
+            ..postgres
+        }
+    }
+
     pub(crate) fn postgres(pool: sqlx::PgPool) -> Self {
         Self {
+            pg18_pool: None,
             backend: PluginStoreBackend::Postgres(pool),
             config_projection: None,
             volatile_store: Arc::new(std::sync::RwLock::new(None)),

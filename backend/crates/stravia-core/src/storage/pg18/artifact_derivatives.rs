@@ -2,9 +2,11 @@
 //! 缓存随任一 artifact 的生命周期级联删除，显式失效按旧目标做 CAS。
 //! content_digest 去重可能让多个引用共享同一对象。发布落败、替换或失效均不删除
 //! artifacts 行或 backend_key；由 artifact 过期回收流程统一清理对象。
-use super::Pg18DomainStore;
+use super::{AudioTranscriptDerivativeStore, Pg18DomainStore};
+use anyhow::Context;
 use anyhow::ensure;
 use stravia_runtime_contract::principal::PrincipalScope;
+use stravia_worker::{AudioTranscriptDerivativeRecord, UpsertAudioTranscriptDerivative};
 
 #[derive(Clone, Copy)]
 pub enum Derivative<'a> {
@@ -48,6 +50,19 @@ impl Pg18DomainStore {
         target: &str,
         duration_ms: Option<i64>,
     ) -> anyhow::Result<bool> {
+        self.publish_at(scope, source, kind, target, duration_ms, None)
+            .await
+    }
+
+    async fn publish_at(
+        &self,
+        scope: &PrincipalScope,
+        source: &str,
+        kind: Derivative<'_>,
+        target: &str,
+        duration_ms: Option<i64>,
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<bool> {
         let (name, key) = kind.key();
         let (route, hash) = match kind {
             Derivative::Media { .. } => (None, None),
@@ -72,11 +87,11 @@ impl Pg18DomainStore {
         // 正向确认旧目标已失效，不把语句快照中尚不可见的并发赢家当成过期记录。
         let inserted = sqlx::query_scalar::<_, bool>(
             "INSERT INTO artifact_derivatives(source_artifact_id,derivative_kind,scope_principal,
-            derivative_key,derivative_artifact_id,stt_route_id,params_hash,audio_duration_ms)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8)
+            derivative_key,derivative_artifact_id,stt_route_id,params_hash,audio_duration_ms,created_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9,clock_timestamp()))
             ON CONFLICT(source_artifact_id,derivative_kind,scope_principal,derivative_key)
             DO UPDATE SET derivative_artifact_id=excluded.derivative_artifact_id,
-                audio_duration_ms=excluded.audio_duration_ms,created_at=clock_timestamp()
+                audio_duration_ms=excluded.audio_duration_ms,created_at=excluded.created_at
             WHERE EXISTS (SELECT FROM artifacts t WHERE t.id=artifact_derivatives.derivative_artifact_id
                 AND (t.state<>'ready' OR t.principal<>excluded.scope_principal OR t.expires_at<=clock_timestamp()))
             RETURNING NEW.derivative_artifact_id=$5 AND OLD.derivative_artifact_id IS DISTINCT FROM $5",
@@ -89,6 +104,7 @@ impl Pg18DomainStore {
         .bind(route)
         .bind(hash)
         .bind(duration_ms)
+        .bind(created_at)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -154,5 +170,80 @@ impl Pg18DomainStore {
         .await?
         .rows_affected()
             == 1)
+    }
+}
+
+fn scope(principal: &str) -> anyhow::Result<PrincipalScope> {
+    PrincipalScope::parse_canonical_storage_key(principal).context("invalid artifact principal")
+}
+
+impl CachedDerivative {
+    fn transcript(
+        self,
+        principal: &str,
+        source: &str,
+    ) -> anyhow::Result<AudioTranscriptDerivativeRecord> {
+        Ok(AudioTranscriptDerivativeRecord {
+            source_artifact_id: source.into(),
+            principal: principal.into(),
+            stt_route_id: self.stt_route_id.context("missing transcript route")?,
+            params_hash: self.params_hash.context("missing transcript parameters")?,
+            derivative_artifact_id: self.derivative_artifact_id,
+            audio_duration_ms: self.audio_duration_ms.map(u64::try_from).transpose()?,
+            created_at: self.created_at.timestamp_millis(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl AudioTranscriptDerivativeStore for Pg18DomainStore {
+    async fn find_derivative(
+        &self,
+        principal: &str,
+        source: &str,
+        route: &str,
+        params_hash: &str,
+    ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
+        self.derivative(
+            &scope(principal)?,
+            source,
+            Derivative::AudioTranscript { route, params_hash },
+        )
+        .await?
+        .map(|row| row.transcript(principal, source))
+        .transpose()
+    }
+    async fn find_latest_for_source(
+        &self,
+        principal: &str,
+        source: &str,
+    ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
+        self.find_latest_for_source(&scope(principal)?, source)
+            .await?
+            .map(|row| row.transcript(principal, source))
+            .transpose()
+    }
+    async fn insert_ignore(&self, input: UpsertAudioTranscriptDerivative) -> anyhow::Result<bool> {
+        self.publish_at(
+            &scope(&input.principal)?,
+            &input.source_artifact_id,
+            Derivative::AudioTranscript {
+                route: &input.stt_route_id,
+                params_hash: &input.params_hash,
+            },
+            &input.derivative_artifact_id,
+            input.audio_duration_ms.map(i64::try_from).transpose()?,
+            Some(
+                chrono::DateTime::from_timestamp_millis(input.created_at)
+                    .context("invalid transcript timestamp")?,
+            ),
+        )
+        .await
+    }
+    async fn delete_by_artifact(&self, id: &str) -> anyhow::Result<u64> {
+        Ok(sqlx::query("DELETE FROM artifact_derivatives WHERE derivative_kind='audio_transcript' AND (source_artifact_id=$1 OR derivative_artifact_id=$1)").bind(id).execute(self.pool.primary()).await?.rows_affected())
+    }
+    async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {
+        Ok(sqlx::query("DELETE FROM artifact_derivatives WHERE derivative_kind='audio_transcript' AND scope_principal=$1").bind(principal).execute(self.pool.primary()).await?.rows_affected())
     }
 }

@@ -102,13 +102,22 @@ impl Pg18DomainStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
-        sqlx::query("INSERT INTO provider_cost_plans(id,provider_id,effective_from,effective_to,basis,period,price_usd_nanos,price_custom_nanos,price_currency,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
-        .bind(&plan.id).bind(&plan.provider_id).bind(millis(plan.effective_from)?).bind(effective_to.map(millis).transpose()?).bind(money::cost_basis_str(plan.basis))
-        .bind(plan.period.map(money::subscription_period_str)).bind(plan.price.as_ref().map(|p|p.usd_nanos)).bind(plan.price.as_ref().and_then(|p|p.custom_nanos))
-        .bind(plan.price_currency.map(money::currency_kind_str)).bind(parse_utc(&plan.created_at)?).execute(&mut *tx).await.map_err(map_sqlx_error)?;
+        insert_plan(&mut tx, plan, effective_to).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
+}
+
+pub(super) async fn insert_plan(
+    tx: &mut Connection,
+    plan: &ProviderCostPlan,
+    effective_to: Option<i64>,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO provider_cost_plans(id,provider_id,effective_from,effective_to,basis,period,price_usd_nanos,price_custom_nanos,price_currency,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)")
+        .bind(&plan.id).bind(&plan.provider_id).bind(millis(plan.effective_from)?).bind(effective_to.map(millis).transpose()?).bind(money::cost_basis_str(plan.basis))
+        .bind(plan.period.map(money::subscription_period_str)).bind(plan.price.as_ref().map(|p|p.usd_nanos)).bind(plan.price.as_ref().and_then(|p|p.custom_nanos))
+        .bind(plan.price_currency.map(money::currency_kind_str)).bind(parse_utc(&plan.created_at)?).execute(tx).await.map_err(map_sqlx_error)?;
+    Ok(())
 }
 
 pub(super) async fn insert_provider(tx: &mut Connection, input: &Provider) -> anyhow::Result<()> {

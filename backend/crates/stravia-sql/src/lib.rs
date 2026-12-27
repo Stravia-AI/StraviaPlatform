@@ -316,6 +316,11 @@ impl<DB: Database> Pool<DB> {
 const SERIAL_WRITER: &str = "serial_writer";
 
 impl Pool<sqlx_native::Postgres> {
+    /// 复用调用方的 PostgreSQL 池，不额外分配写连接。
+    pub fn from_native(pool: sqlx_native::PgPool) -> Self {
+        Self::wrap(pool, None, None)
+    }
+
     /// 同一个串行消费者重复执行的语句和触发器尽量留在同一个后端进程。
     /// 不是数据库互斥机制；跨实例的顺序仍由事务锁保证。
     pub async fn begin_serial_write(&self) -> Result<WriteTransaction<Postgres>, Error> {

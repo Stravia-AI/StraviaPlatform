@@ -1,7 +1,9 @@
-//! PG 18 v2 的独立领域入口，不接管 v1 的 `Storage` 或迁移路径。
+//! PG 18 v2 领域存储；运行时与迁移入口独立于 v1。
 use super::traits::{
-    AdminIdentityStore, ApiKeyStore, AuthAccessStore, OAuthCredentialStore, ProjectStore,
-    SettingsStore, StorageBackend, StorageBootstrap, StorageHealth,
+    AdminIdentityStore, ApiKeyStore, AudioTranscriptDerivativeStore, AuthAccessStore, MoneyStore,
+    OAuthCredentialStore, ProjectStore, PromptAdmissionStore, ProviderModelStore, ProviderStore,
+    RouteStore, SettingsStore, Storage, StorageBackend, StorageBootstrap, StorageHealth,
+    UsageStatsStore, WebProviderStore,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -14,8 +16,11 @@ mod admin_identity;
 mod api_keys;
 pub mod artifact_derivatives;
 mod bootstrap;
+mod cli_grants;
 pub mod domain3_gc;
 pub mod ephemeral_auth_flows;
+mod fingerprints;
+mod money_store;
 pub mod native_compactions;
 mod oauth;
 pub mod plugins;
@@ -29,7 +34,10 @@ pub mod routing_availability;
 pub mod rpm_window_counters;
 mod settings;
 mod spends;
+#[cfg(test)]
+mod storage_tests;
 pub mod turn_nodes;
+mod usage_stats;
 mod web_providers;
 pub(crate) mod window;
 mod workers;
@@ -62,12 +70,16 @@ pub(crate) fn cancelled_binding_publication()
 #[derive(Clone)]
 pub struct Pg18DomainStore {
     pool: DbPool,
+    plugin_store: crate::plugin::PluginStore,
+    route_snapshot: super::RouteSnapshotCache,
     before_key_deleted: Option<Arc<dyn BeforeKeyDeletedHook>>,
 }
 
 impl Pg18DomainStore {
     pub fn new(pool: DbPool) -> Self {
         Self {
+            plugin_store: crate::plugin::PluginStore::pg18(pool.clone()),
+            route_snapshot: Default::default(),
             pool,
             before_key_deleted: None,
         }
@@ -121,6 +133,60 @@ impl Pg18DomainStore {
         self
     }
     pub fn oauth_credentials(&self) -> &dyn OAuthCredentialStore {
+        self
+    }
+}
+
+impl Storage for Pg18DomainStore {
+    fn prompt_admissions(&self) -> Arc<dyn PromptAdmissionStore> {
+        Arc::new(self.clone())
+    }
+    fn vendor_plugins(&self) -> &crate::plugin::PluginStore {
+        &self.plugin_store
+    }
+    fn providers(&self) -> &dyn ProviderStore {
+        self
+    }
+    fn web_providers(&self) -> Option<&dyn WebProviderStore> {
+        Some(self)
+    }
+    fn routes(&self) -> &dyn RouteStore {
+        self
+    }
+    fn fingerprints(&self) -> &dyn super::FingerprintStore {
+        self
+    }
+    fn provider_models(&self) -> &dyn ProviderModelStore {
+        self
+    }
+    fn audio_transcript_derivatives(&self) -> &dyn AudioTranscriptDerivativeStore {
+        self
+    }
+    fn money(&self) -> &dyn MoneyStore {
+        self
+    }
+    fn projects(&self) -> Option<&dyn ProjectStore> {
+        Some(self)
+    }
+    fn api_keys(&self) -> Option<&dyn ApiKeyStore> {
+        Some(self)
+    }
+    fn auth(&self) -> Option<&dyn AuthAccessStore> {
+        Some(self)
+    }
+    fn admin_identity(&self) -> Option<&dyn AdminIdentityStore> {
+        Some(self)
+    }
+    fn cli_grants(&self) -> Option<&dyn super::cli_grants::CliGrantStore> {
+        Some(self)
+    }
+    fn usage_stats(&self) -> &dyn UsageStatsStore {
+        self
+    }
+    fn oauth_credentials(&self) -> &dyn OAuthCredentialStore {
+        self
+    }
+    fn bootstrap(&self) -> &dyn StorageBootstrap {
         self
     }
 }

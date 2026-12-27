@@ -1,4 +1,21 @@
+use crate::storage::pg18::{
+    Pg18DomainStore,
+    plugins::{PluginError, PrivateState},
+};
 use std::collections::BTreeSet;
+
+const PG18_INSTALLED: &str =
+    "SELECT vendor_id,version,source,descriptor::text,digest,revision,data_epoch,
+    floor(extract(epoch FROM installed_at)*1000)::bigint AS installed_at,origin FROM vendor_plugins
+    WHERE ($1::text IS NULL OR vendor_id=$1) ORDER BY vendor_id";
+
+fn package_error(error: PluginError) -> PluginStorageError {
+    match error {
+        PluginError::Stale | PluginError::Conflict => PluginStorageError::Changed,
+        PluginError::Limit => PluginStorageError::Limit,
+        _ => PluginStorageError::Storage,
+    }
+}
 
 use crate::provider_models::{ProviderModelMetadata, ProviderModelPresence, ProviderModelRecord};
 
@@ -223,6 +240,13 @@ impl PluginStore {
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<InstalledPlugin>, PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return sqlx::query_as(PG18_INSTALLED)
+                .bind(None::<&str>)
+                .fetch_all(pool.primary())
+                .await
+                .map_err(storage_error);
+        }
         const SQL: &str = "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins ORDER BY vendor_id";
         match &self.backend {
             PluginStoreBackend::Memory(store) => Ok(store
@@ -248,6 +272,13 @@ impl PluginStore {
         &self,
         vendor_id: &str,
     ) -> Result<Option<InstalledPlugin>, PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return sqlx::query_as(PG18_INSTALLED)
+                .bind(vendor_id)
+                .fetch_optional(pool.primary())
+                .await
+                .map_err(storage_error);
+        }
         const SQL: &str = "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id = $1";
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
@@ -282,7 +313,8 @@ impl PluginStore {
             if let Some(guard) = guard {
                 guard.invalidate_vendor(vendor_id).await;
             }
-            if self.sweep_atomic_journal().await.is_err() {
+            // v2 日志由 collect_plugin_state 按保留期回收。
+            if self.pg18_pool.is_none() && self.sweep_atomic_journal().await.is_err() {
                 tracing::warn!("atomic journal cleanup deferred");
             }
         }
@@ -294,6 +326,12 @@ impl PluginStore {
         vendor_id: &str,
         expected_revision: i64,
     ) -> Result<(), PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return Pg18DomainStore::new(pool.as_ref().clone())
+                .uninstall_plugin(vendor_id, expected_revision)
+                .await
+                .map_err(package_error);
+        }
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
@@ -419,6 +457,7 @@ impl PluginStore {
         drop(guard);
         if result.is_ok()
             && resets.iter().any(|reset| reset.impact.private_state)
+            && self.pg18_pool.is_none()
             && self.sweep_atomic_journal().await.is_err()
         {
             tracing::warn!("atomic journal cleanup deferred");
@@ -433,6 +472,9 @@ impl PluginStore {
         resets: &[ProviderReset],
         automatic: Option<&AutomaticInstall<'_>>,
     ) -> Result<(), PluginStorageError> {
+        // 管理器提交后原样发布 next.revision，不能改用独立安装入口的序列号。
+        // 复用同一事务的来源复检、自动更新授权和预览重置，仅切换 v2 列投影。
+        let pg18 = self.pg18_pool.is_some();
         macro_rules! install {
     ($pool:expr, $lock:literal, $source:literal, $settings:literal, $configuration_lock:expr) => {{
         let mut tx = $pool.begin_write().await.map_err(storage_error)?;
@@ -457,14 +499,14 @@ impl PluginStore {
             }))?;
         }
         if let Some(origin) = parse_install_origin(next)? {
-            let source: Option<(String, String, String, i64, bool)> = sqlx::query_as($source)
+            let source: Option<(String, String, String, i64, bool)> = sqlx::query_as(if pg18 { "SELECT repository_id,fingerprint,source_json::text,trust_revision,enabled FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE" } else { $source })
                 .bind(&origin.source_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
             let Some((repository_id, fingerprint, json, revision, enabled)) = source else {
                 return Err(PluginStorageError::Changed);
             };
             let source: crate::plugin::marketplace::PluginSourceSummary = serde_json::from_str(&json).map_err(|_| PluginStorageError::Storage)?;
             if let Some(automatic) = automatic {
-                let previous: Option<InstalledPlugin> = sqlx::query_as("SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id=$1")
+                let previous: Option<InstalledPlugin> = sqlx::query_as(if pg18 { PG18_INSTALLED } else { "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id=$1" })
                     .bind(&next.vendor_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 automatic.validate_install(next, previous.as_ref(), &source)?;
             }
@@ -484,7 +526,9 @@ impl PluginStore {
         }
         let changed = if let Some(expected) = expected_revision {
             sqlx::query(
-                "UPDATE vendor_plugins SET version=$2, source=$3, digest=$4, revision=$5, data_epoch=$6, installed_at=$7, descriptor=$9, origin=$10 WHERE vendor_id=$1 AND revision=$8",
+                if pg18 {
+                    "UPDATE vendor_plugins SET version=$2,source=$3,digest=$4,revision=$5,data_epoch=$6,installed_at=to_timestamp($7::bigint/1000.0),descriptor=$9::text::jsonb,origin=$10 WHERE vendor_id=$1 AND revision=$8 AND data_epoch<=$6"
+                } else { "UPDATE vendor_plugins SET version=$2, source=$3, digest=$4, revision=$5, data_epoch=$6, installed_at=$7, descriptor=$9, origin=$10 WHERE vendor_id=$1 AND revision=$8" },
             )
             .bind(&next.vendor_id)
             .bind(&next.version)
@@ -502,7 +546,9 @@ impl PluginStore {
             .rows_affected()
         } else {
             sqlx::query(
-                "INSERT INTO vendor_plugins (vendor_id,version,source,digest,revision,data_epoch,installed_at,descriptor,origin) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(vendor_id) DO NOTHING",
+                if pg18 {
+                    "INSERT INTO vendor_plugins(vendor_id,version,source,digest,revision,data_epoch,installed_at,descriptor,origin) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7::bigint/1000.0),$8::text::jsonb,$9) ON CONFLICT(vendor_id) DO NOTHING"
+                } else { "INSERT INTO vendor_plugins (vendor_id,version,source,digest,revision,data_epoch,installed_at,descriptor,origin) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(vendor_id) DO NOTHING" },
             )
             .bind(&next.vendor_id)
             .bind(&next.version)
@@ -522,6 +568,9 @@ impl PluginStore {
             return Err(PluginStorageError::Changed);
         }
         if automatic.is_none() {
+            if pg18 {
+                sqlx::query("DELETE FROM settings WHERE name='vendor_plugin_check:' || $1").bind(&next.vendor_id).execute(&mut *tx).await.map_err(storage_error)?;
+            }
             automatic::clear_evaluation!(tx, &next.vendor_id);
         }
         for reset in resets {
@@ -537,7 +586,7 @@ impl PluginStore {
                 return Err(PluginStorageError::Changed);
             }
             if impact.options {
-                sqlx::query("UPDATE providers SET vendor_options=$2 WHERE id=$1")
+                sqlx::query(if pg18 { "UPDATE providers SET vendor_options=$2::text::jsonb WHERE id=$1" } else { "UPDATE providers SET vendor_options=$2 WHERE id=$1" })
                     .bind(&impact.provider_id)
                     .bind(&reset.retained_options)
                     .execute(&mut *tx)
@@ -545,7 +594,7 @@ impl PluginStore {
                     .map_err(storage_error)?;
             }
             if impact.options || impact.credentials {
-                sqlx::query("UPDATE providers SET adapter_credentials=$2 WHERE id=$1")
+                sqlx::query(if pg18 { "UPDATE providers SET adapter_credentials=$2::text::jsonb WHERE id=$1" } else { "UPDATE providers SET adapter_credentials=$2 WHERE id=$1" })
                     .bind(&impact.provider_id)
                     .bind(&reset.retained_adapter_credentials)
                     .execute(&mut *tx)
@@ -618,7 +667,7 @@ impl PluginStore {
                 ("models", impact.models),
             ] {
                 if reset {
-                    sqlx::query("INSERT INTO vendor_data_recovery (provider_id,data_kind) VALUES ($1,$2) ON CONFLICT(provider_id,data_kind) DO NOTHING")
+                    sqlx::query(if pg18 { "UPDATE providers SET vendor_recovery_kinds=ARRAY(SELECT DISTINCT k FROM unnest(array_append(vendor_recovery_kinds,$2::text)) k ORDER BY k) WHERE id=$1" } else { "INSERT INTO vendor_data_recovery (provider_id,data_kind) VALUES ($1,$2) ON CONFLICT(provider_id,data_kind) DO NOTHING" })
                         .bind(&impact.provider_id)
                         .bind(kind)
                         .execute(&mut *tx)
@@ -697,6 +746,22 @@ impl PluginStore {
         format_version: &str,
         payload: &[u8],
     ) -> Result<(), PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            let state = PrivateState {
+                format: format_version.into(),
+                payload: payload.to_vec(),
+            };
+            return Pg18DomainStore::new(pool.as_ref().clone())
+                .write_plugin_state(vendor_id, provider_id, data_epoch, &state)
+                .await
+                .map_err(|e| {
+                    if e == PluginError::Stale {
+                        PluginStorageError::StaleOperation
+                    } else {
+                        package_error(e)
+                    }
+                });
+        }
         const SQL: &str = "INSERT INTO vendor_private_state (provider_id,vendor_id,format_version,payload,updated_at)
     SELECT p.id,p.vendor,$4,$5,$6 FROM providers p
     JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT d.vendor_id FROM vendor_plugins d WHERE d.vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1))
@@ -772,6 +837,12 @@ impl PluginStore {
         &self,
         provider_id: &str,
     ) -> Result<Vec<String>, PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return Pg18DomainStore::new(pool.as_ref().clone())
+                .vendor_recovery_kinds(provider_id)
+                .await
+                .map_err(|_| PluginStorageError::Storage);
+        }
         const SQL: &str =
             "SELECT data_kind FROM vendor_data_recovery WHERE provider_id=$1 ORDER BY data_kind";
         match &self.backend {
@@ -798,6 +869,13 @@ impl PluginStore {
     }
 
     pub async fn recovered(&self, provider_id: &str, kind: &str) -> Result<(), PluginStorageError> {
+        if let Some(pool) = &self.pg18_pool {
+            return Pg18DomainStore::new(pool.as_ref().clone())
+                .set_plugin_recovery(provider_id, kind, false)
+                .await
+                .map(|_| ())
+                .map_err(package_error);
+        }
         const SQL: &str = "DELETE FROM vendor_data_recovery WHERE provider_id=$1 AND data_kind=$2";
         match &self.backend {
             PluginStoreBackend::Memory(store) => {
