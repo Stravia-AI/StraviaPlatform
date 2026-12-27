@@ -289,7 +289,8 @@ async fn set_node_created_at(store: &SqlTurnChainStore, id: &TurnNodeId, created
             writer.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            sqlx::query("UPDATE turn_nodes SET created_at=to_timestamp($2::bigint/1000.0),gc_candidate_at=clock_timestamp() WHERE id=$1")
+            // 回拨创建时间时同步回拨候选时钟，避免晚于场景固定的回收边界。
+            sqlx::query("UPDATE turn_nodes SET created_at=to_timestamp($2::bigint/1000.0),gc_candidate_at=to_timestamp($2::bigint/1000.0) WHERE id=$1")
                 .bind(id.as_str())
                 .bind(created_at)
                 .execute(pool)
