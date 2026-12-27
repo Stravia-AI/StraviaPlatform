@@ -6,17 +6,14 @@ use super::traits::{
     Storage, WorkerStorage, verify_audio_transcript_derivative_storage_contract,
     verify_worker_storage_contract,
 };
-use super::{MemoryStorage, PostgresStorage, SqliteStorage};
+use super::{MemoryStorage, SqliteStorage, pg18::Pg18DomainStore};
 use crate::error::ResourceInUseError;
 use crate::storage::memory_workers::MemoryWorkerRouteBinding;
+use stravia_core_test_support::Pg18V2TestDb;
 use stravia_worker::{CreateWorker, NoopWorkerDeleteGuard};
 
-#[tokio::test]
-#[ignore = "requires PG 18"]
-async fn shared_worker_storage_contract() -> anyhow::Result<()> {
-    use super::pg18::Pg18DomainStore;
+async fn worker_db() -> anyhow::Result<Pg18V2TestDb> {
     use chrono::DateTime;
-    use stravia_core_test_support::Pg18V2TestDb;
 
     let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = db.pool().primary();
@@ -29,6 +26,13 @@ async fn shared_worker_storage_contract() -> anyhow::Result<()> {
         }
     }
     sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at) VALUES('dl-art','user','audio/wav',10,'dl-art','ready',now()+interval '1 hour')").execute(pool).await?;
+    Ok(db)
+}
+
+#[tokio::test]
+#[ignore = "requires PG 18"]
+async fn shared_worker_storage_contract() -> anyhow::Result<()> {
+    let db = worker_db().await?;
     verify_worker_storage_contract(
         Arc::new(Pg18DomainStore::new(db.pool().clone())),
         Some("dl-art"),
@@ -198,26 +202,13 @@ async fn sqlite_worker_storage_contract_and_on_delete_restrict() -> anyhow::Resu
 
 #[tokio::test]
 async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Result<()> {
-    let Some(url) = std::env::var("DB_URL")
-        .ok()
-        .or_else(|| std::env::var("DATABASE_URL").ok())
-        .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
-    else {
-        return Ok(());
-    };
-    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-        &url,
-        "stravia_worker_storage",
-        10,
-    )
-    .await?;
-
+    let isolated = worker_db().await?;
     let result = async {
-        let pool = isolated.pool.clone();
-        for artifact_id in ["src-art", "deriv-art-1", "deriv-art-2", "dl-art"] {
+        let pool = isolated.pool().primary().clone();
+        for artifact_id in ["src-art", "deriv-art-1", "deriv-art-2"] {
             sqlx::query(
                 "INSERT INTO artifacts (id, principal, mime_type, size, backend_key, state, created_at, expires_at) \
-                 VALUES ($1, 'principal-a', 'audio/wav', 128, $2, 'ready', 1000, 9999999999999)",
+                 VALUES ($1, 'principal-a', 'audio/wav', 128, $2, 'ready', now(), now()+interval '1 hour')",
             )
             .bind(artifact_id)
             .bind(format!("key-{artifact_id}"))
@@ -225,7 +216,7 @@ async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Re
             .await?;
         }
 
-        let storage = Arc::new(PostgresStorage::from_pool(pool.clone()));
+        let storage = Arc::new(Pg18DomainStore::new(isolated.pool().clone()));
         verify_worker_storage_contract(Arc::new(storage.as_ref().clone()), Some("dl-art")).await?;
         verify_audio_transcript_derivative_storage_contract(
             storage.audio_transcript_derivatives(),
@@ -284,7 +275,7 @@ async fn postgres_worker_storage_contract_and_on_delete_restrict() -> anyhow::Re
     }
     .await;
 
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }
 
@@ -757,8 +748,15 @@ async fn verify_route_batch_atomicity(
         )
         .await
         .unwrap_err();
-    match error.downcast_ref::<sqlx::Error>() {
-        Some(sqlx::Error::Database(db)) => assert!(db.is_foreign_key_violation(), "{error}"),
+    use stravia_runtime_contract::db::DbError;
+    match (
+        error.downcast_ref::<sqlx::Error>(),
+        error.downcast_ref::<DbError>(),
+    ) {
+        (Some(sqlx::Error::Database(db)), _) => assert!(db.is_foreign_key_violation(), "{error}"),
+        (_, Some(DbError::ForeignKeyViolation { constraint, .. })) => {
+            assert_eq!(constraint.as_deref(), Some("model_backends_worker_id_fkey"));
+        }
         _ => assert!(error.to_string().contains("worker not found"), "{error}"),
     }
     assert!(store.get("new-tts").await?.is_none());
@@ -986,25 +984,12 @@ async fn sqlite_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Re
 
 #[tokio::test]
 async fn postgres_route_worker_engine_and_seven_purposes_roundtrip() -> anyhow::Result<()> {
-    let Some(url) = std::env::var("DB_URL")
-        .ok()
-        .or_else(|| std::env::var("DATABASE_URL").ok())
-        .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
-    else {
-        return Ok(());
-    };
-    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-        &url,
-        "stravia_worker_routes",
-        10,
-    )
-    .await?;
-    let storage = PostgresStorage::from_pool(isolated.pool.clone());
+    let isolated = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let result = verify_polymorphic_route_roundtrip(
-        &storage,
-        &PostgresStorage::from_pool(isolated.pool.clone()),
+        &Pg18DomainStore::new(isolated.pool().clone()),
+        &Pg18DomainStore::new(isolated.pool().clone()),
     )
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }

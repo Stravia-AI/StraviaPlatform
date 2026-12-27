@@ -1,10 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use sqlx::{PgExecutor, Row};
-use stravia_db::{
-    DbPool, PartitionMaintainer,
-    test_harness::{LocalPg18Cluster, TemplateDb},
-};
+use stravia_db::{DbPool, PartitionMaintainer, test_harness::TemplateDb};
 use stravia_observation::{
     interaction_observation::content_refs,
     pg18::{
@@ -65,8 +62,7 @@ async fn seed(pool: &DbPool, key: InteractionKey<'_>) -> Result<Run> {
 #[tokio::test]
 #[ignore = "requires private PostgreSQL 18 cluster"]
 async fn pg18_history_search() -> Result<()> {
-    let cluster = LocalPg18Cluster::start()?;
-    let template = TemplateDb::get_or_create(cluster.admin_url(), &[]).await?;
+    let template = TemplateDb::shared(&[]).await?;
     let db = template.clone_isolated().await?;
     let pool = db.pool();
     let single = DbPool::connect(pool.config().clone().with_max_connections(1)).await?;

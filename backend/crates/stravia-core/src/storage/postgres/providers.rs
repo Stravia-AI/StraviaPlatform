@@ -1180,15 +1180,14 @@ mod tests {
 
     #[tokio::test]
     async fn model_allowance_suspension_storage_contract() -> anyhow::Result<()> {
-        let Some((isolated, store)) = store_with_connections(3).await? else {
-            return Ok(());
-        };
+        use crate::storage::pg18::Pg18DomainStore;
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let storage = Pg18DomainStore::new(db.pool().clone());
         let result = async {
-            let provider = create_provider(&store, "model-suspension").await?;
-            let other = create_provider(&store, "model-suspension-other").await?;
-            let storage = crate::storage::PostgresStorage::from_pool(store.pool.clone());
+            let provider = create_provider(storage.providers(), "model-suspension").await?;
+            let other = create_provider(storage.providers(), "model-suspension-other").await?;
             crate::storage::traits::verify_model_allowance_suspension_storage_contract(
-                &store,
+                storage.providers(),
                 &storage,
                 &provider.id,
                 &other.id,
@@ -1196,7 +1195,7 @@ mod tests {
             .await
         }
         .await;
-        cleanup(isolated, store).await?;
+        db.cleanup().await?;
         result
     }
 
@@ -1226,10 +1225,7 @@ mod tests {
         isolated.close().await
     }
 
-    async fn create_provider(
-        store: &PostgresProviderStore,
-        name: &str,
-    ) -> anyhow::Result<Provider> {
+    async fn create_provider(store: &dyn ProviderStore, name: &str) -> anyhow::Result<Provider> {
         store
             .create(CreateProviderRecord {
                 name: name.into(),

@@ -14,7 +14,7 @@ use stravia_db::partition_maintainer::{
     CE_GIN_PARTITION_TABLES, CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES,
     LeaderRunOutcome, PartitionMaintainer, PartitionMaintainerConfig, PartitionMaintenancePlan,
 };
-use stravia_db::test_harness::{LocalPg18Cluster, TemplateDb};
+use stravia_db::test_harness::TemplateDb;
 use stravia_db::{ListenStatus, PgNotifyHub, PgNotifySignal};
 use stravia_runtime_contract::db::{DbValue, ExtensionTx};
 use stravia_runtime_contract::replica_lease::{
@@ -24,55 +24,23 @@ use stravia_runtime_contract::schema_extension::{PartitionSpec, PartitionTimeUni
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
-/// 优先使用外部注入的 `STRAVIA_TEST_PG18_URL`，否则自动拉起私有 Unix Socket 隔离 PG 18.7 集群（Drop 自动清理）。
-struct TestClusterGuard {
-    _local: Option<LocalPg18Cluster>,
-    admin_url: String,
-}
-
-impl TestClusterGuard {
-    fn acquire() -> Self {
-        if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
-            && !url.trim().is_empty()
-        {
-            return Self {
-                _local: None,
-                admin_url: url,
-            };
-        }
-        let local = LocalPg18Cluster::start().expect(
-            "failed to start LocalPg18Cluster (set STRAVIA_TEST_PG_BIN or STRAVIA_TEST_PG18_URL)",
-        );
-        let admin_url = local.admin_url().to_owned();
-        Self {
-            _local: Some(local),
-            admin_url,
-        }
-    }
-
-    fn admin_url(&self) -> &str {
-        &self.admin_url
-    }
-}
-
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn pg18_three_layer_harness_speed_and_isolation() {
-    let cluster = TestClusterGuard::acquire();
-
     // Layer 1: 同一 schema_hash 在进程内仅初始化 1 次模板库。
     let t0 = Instant::now();
-    let tpl1 = TemplateDb::get_or_create(cluster.admin_url(), &[])
+    let tpl1 = TemplateDb::shared(&[])
         .await
         .expect("create Layer 1 TemplateDb");
     let first_seed_ms = t0.elapsed().as_millis();
 
     let t1 = Instant::now();
-    let tpl2 = TemplateDb::get_or_create(cluster.admin_url(), &[])
+    let tpl2 = TemplateDb::shared(&[])
         .await
         .expect("reuse cached TemplateDb");
     let cache_hit_ms = t1.elapsed().as_millis();
 
+    assert!(Arc::ptr_eq(&tpl1, &tpl2), "同进程必须复用模板句柄");
     assert_eq!(tpl1.template_name(), tpl2.template_name());
     assert_eq!(tpl1.schema_hash(), tpl2.schema_hash());
     assert!(
@@ -140,10 +108,10 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
 
     // 验证带 extra_sql 的模板库支持自定义扩展 DDL（使用本测试独享 DDL，消除与并行测试共享 `&[]` 模板的竞态）。
     const EXT_MARKER_SQL: &str = "CREATE TABLE _test_harness_ext_marker (id INTEGER PRIMARY KEY);";
-    let ext_tpl = TemplateDb::get_or_create(cluster.admin_url(), &[EXT_MARKER_SQL])
+    let ext_tpl = TemplateDb::shared(&[EXT_MARKER_SQL])
         .await
         .expect("create extended TemplateDb");
-    let ext_tpl2 = TemplateDb::get_or_create(cluster.admin_url(), &[EXT_MARKER_SQL])
+    let ext_tpl2 = TemplateDb::shared(&[EXT_MARKER_SQL])
         .await
         .expect("reuse extended TemplateDb");
     assert_eq!(ext_tpl.template_name(), ext_tpl2.template_name());
@@ -222,10 +190,7 @@ async fn pg18_three_layer_harness_speed_and_isolation() {
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
-    let cluster = TestClusterGuard::acquire();
-    let tpl = TemplateDb::get_or_create(cluster.admin_url(), &[])
-        .await
-        .expect("create TemplateDb");
+    let tpl = TemplateDb::shared(&[]).await.expect("create TemplateDb");
     let iso = tpl.clone_isolated().await.expect("clone isolated db");
     let pool = iso.pool();
     let maintainer = PartitionMaintainer::new(pool.direct().clone());
@@ -630,10 +595,7 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn pg18_notify_reconnect_listen_semantics_and_project_view_in_tx() {
-    let cluster = TestClusterGuard::acquire();
-    let tpl = TemplateDb::get_or_create(cluster.admin_url(), &[])
-        .await
-        .expect("create TemplateDb");
+    let tpl = TemplateDb::shared(&[]).await.expect("create TemplateDb");
     let iso = tpl.clone_isolated().await.expect("clone isolated db");
     let pool = iso.pool();
 

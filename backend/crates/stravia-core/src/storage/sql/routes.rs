@@ -146,7 +146,7 @@ mod tests {
     use super::RoutePurpose;
     use crate::db::models::{CreateTarget, PutRoute};
     use crate::storage::{
-        MemoryStorage, PostgresStorage, RouteSpaceMismatch, SqliteStorage, Storage,
+        MemoryStorage, RouteSpaceMismatch, SqliteStorage, Storage, pg18::Pg18DomainStore,
     };
     use stravia_worker::{CreateManagedSidecarWorker, ReportedWorkerModel};
     use stravia_worker_contract::{
@@ -272,22 +272,9 @@ mod tests {
 
     #[tokio::test]
     async fn postgres_drifted_text_route_can_stop_before_repair() -> anyhow::Result<()> {
-        let Some(url) = std::env::var("DB_URL")
-            .ok()
-            .or_else(|| std::env::var("STRAVIA_TEST_POSTGRES_URL").ok())
-            .or_else(|| std::env::var("DATABASE_URL").ok())
-        else {
-            return Ok(());
-        };
-        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_route_stop",
-            10,
-        )
-        .await?;
-        let result =
-            verify_drifted_route_stop(&PostgresStorage::from_pool(isolated.pool.clone())).await;
-        isolated.close().await?;
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let result = verify_drifted_route_stop(&Pg18DomainStore::new(db.pool().clone())).await;
+        db.cleanup().await?;
         result
     }
 }

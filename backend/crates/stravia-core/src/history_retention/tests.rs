@@ -6,8 +6,7 @@
 //! 队列或 SQL 的内部形态（不变量测试按规格只数各表行数）。
 //!
 //! 同一组场景在 SQLite 与 PostgreSQL 上各跑一遍；PostgreSQL 场景 `#[ignore]`，
-//! 依赖 `STRAVIA_TEST_POSTGRES_URL`（或 `DB_URL` / `DATABASE_URL`）指向隔离的测试库，
-//! 每个场景使用独立 schema 并在结束后清理。
+//! 在本进程私有 PostgreSQL 18 集群中从 v2 模板克隆独立数据库。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -115,7 +114,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new(db: Db, days: u32) -> Self {
+    async fn new(db: Db, days: u32, storage: &dyn crate::storage::Storage) -> Self {
         let retention = HistoryRetention::new(days);
         type Stores = (
             Arc<dyn TurnChainStore>,
@@ -163,19 +162,8 @@ impl Fixture {
             chain.clone(),
         )
         .await;
-        use crate::storage::Storage;
-        let prompt_admissions = match &db {
-            Db::Sqlite(pool) => {
-                crate::storage::SqliteStorage::from_pool(pool.clone()).prompt_admissions()
-            }
-            Db::Postgres(pool) => {
-                crate::storage::PostgresStorage::from_pool(pool.clone()).prompt_admissions()
-            }
-        };
-        let atomic_state = match &db {
-            Db::Sqlite(pool) => crate::plugin::PluginStore::sqlite(pool.clone()),
-            Db::Postgres(pool) => crate::plugin::PluginStore::postgres(pool.clone()),
-        };
+        let prompt_admissions = storage.prompt_admissions();
+        let atomic_state = storage.vendor_plugins().clone();
         let maintenance = HistoryMaintenance {
             retention: retention.clone(),
             resource_lifecycle_hook: Default::default(),
@@ -418,7 +406,7 @@ impl Fixture {
                 connection.commit().await
             }
             Db::Postgres(pool) => {
-                sqlx::query("UPDATE reversible_redaction_mappings SET last_detected_at = last_detected_at - $1 WHERE reference = $2")
+                sqlx::query("UPDATE reversible_redaction_mappings SET last_detected_at = last_detected_at - $1::bigint * INTERVAL '1 millisecond' WHERE reference = $2")
                     .bind(shift)
                     .bind(reference)
                     .execute(pool)
@@ -874,31 +862,26 @@ where
     let pool = crate::test_support::migrated_sqlite_pool()
         .await
         .expect("SQLite test database");
-    scenario(Fixture::new(Db::Sqlite(pool), days).await).await;
+    let storage = crate::storage::SqliteStorage::from_pool(pool.clone());
+    scenario(Fixture::new(Db::Sqlite(pool), days, &storage).await).await;
 }
 
-/// 在隔离 schema 中运行 PostgreSQL 场景，结束后无论成败都清理。
+/// 在隔离数据库中运行 PostgreSQL 场景，结束后无论成败都清理。
 async fn run_postgres<F, Fut>(days: u32, scenario: F)
 where
     F: FnOnce(Fixture) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
-        .or_else(|_| std::env::var("DB_URL"))
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .expect("set STRAVIA_TEST_POSTGRES_URL to run PostgreSQL history retention scenarios");
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "history_retention", 4)
-            .await
-            .expect("isolated PostgreSQL schema");
-
-    let scenario_pool = isolated.pool.clone();
+    let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[])
+        .await
+        .expect("isolated history retention database");
+    let storage = crate::storage::pg18::Pg18DomainStore::new(isolated.pool().clone());
+    let scenario_pool = PgPool::from_native(isolated.pool().primary().clone());
     let result = tokio::spawn(async move {
-        scenario(Fixture::new(Db::Postgres(scenario_pool), days).await).await;
+        scenario(Fixture::new(Db::Postgres(scenario_pool), days, &storage).await).await;
     })
     .await;
-
-    isolated.close().await.expect("drop isolated schema");
+    isolated.cleanup().await.expect("drop isolated database");
     if let Err(error) = result {
         if error.is_panic() {
             std::panic::resume_unwind(error.into_panic());
@@ -916,7 +899,7 @@ macro_rules! both_backends {
         }
 
         #[tokio::test(flavor = "multi_thread")]
-        #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+        #[ignore = "requires local PG 18 binaries"]
         async fn $postgres() {
             run_postgres($days, $scenario).await;
         }
@@ -1149,7 +1132,7 @@ async fn atomic_checkpoints_survive_active_leases_and_expire_after_release(fx: F
             connection.commit().await.unwrap();
         }
         Db::Postgres(pool) => {
-            sqlx::query("UPDATE vendor_atomic_leases SET expires_at_ms = 0")
+            sqlx::query("UPDATE vendor_atomic_leases SET expires_at = 'epoch'")
                 .execute(pool)
                 .await
                 .unwrap();
@@ -2076,9 +2059,7 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
 
     let mut tables: Vec<String> = [
         "turn_nodes",
-        "turn_node_payloads",
         "turn_node_contents",
-        "turn_node_retention",
         "turn_node_markers",
         "turn_node_redaction_mappings",
         "turn_node_compactions",
@@ -2101,10 +2082,14 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
     .map(str::to_owned)
     .collect();
     tables.extend(fx.queue_tables().await);
-    assert!(
-        tables.iter().any(|table| table == "turn_node_gc"),
-        "queue discovery finds the reclaim queues: {tables:?}"
-    );
+    // PG 18 将载荷、保留状态和回收标记折叠进主表；清空主表同时覆盖这些状态。
+    if matches!(fx.db, Db::Sqlite(_)) {
+        tables.extend(["turn_node_payloads".into(), "turn_node_retention".into()]);
+        assert!(
+            tables.iter().any(|table| table == "turn_node_gc"),
+            "queue discovery finds the reclaim queues: {tables:?}"
+        );
+    }
     for table in tables {
         assert_eq!(fx.count(&table).await, 0, "{table} must be empty");
     }
@@ -2402,7 +2387,7 @@ async fn publication_waits_for_an_in_flight_reclaim(fx: Fixture) {
     assert!(fx.mapping_readable(&mapping).await);
 }
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_publication_waits_for_an_in_flight_reclaim() {
     run_postgres(1, publication_waits_for_an_in_flight_reclaim).await;
 }
@@ -2434,7 +2419,7 @@ async fn reclaim_waits_for_an_in_flight_publication(fx: Fixture) {
     assert!(fx.marker_text(&marker).await.is_none());
 }
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_reclaim_waits_for_an_in_flight_publication() {
     run_postgres(1, reclaim_waits_for_an_in_flight_publication).await;
 }
@@ -2510,7 +2495,7 @@ async fn publication_does_not_wait_for_node_reclaim_blocked_on_a_commit(fx: Fixt
     assert!(fx.compaction_readable(&pending.state).await);
 }
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_publication_does_not_wait_for_node_reclaim_blocked_on_a_commit() {
     run_postgres(
         1,
@@ -2590,7 +2575,7 @@ async fn marker_reclaim_orders_content_locks_across_its_whole_batch(fx: Fixture)
     assert_eq!(remaining, 0, "every expired marker is reclaimed");
 }
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_marker_reclaim_orders_content_locks_across_its_whole_batch() {
     run_postgres(
         1,
@@ -2623,7 +2608,7 @@ async fn startup_recovery_waits_for_an_in_flight_reclaim(fx: Fixture) {
         .expect("recover public executions");
 }
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_startup_recovery_waits_for_an_in_flight_reclaim() {
     run_postgres(1, startup_recovery_waits_for_an_in_flight_reclaim).await;
 }
@@ -2671,7 +2656,7 @@ async fn reclaim_skips_dependencies_held_by_a_committing_writer(fx: Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_reclaim_skips_dependencies_held_by_a_committing_writer() {
     run_postgres(1, reclaim_skips_dependencies_held_by_a_committing_writer).await;
 }
@@ -2730,7 +2715,7 @@ async fn content_reclaim_skips_rows_held_by_a_writer(fx: Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_content_reclaim_skips_rows_held_by_a_writer() {
     run_postgres(1, content_reclaim_skips_rows_held_by_a_writer).await;
 }
@@ -2807,7 +2792,7 @@ async fn sibling_source_edges_released_concurrently_still_enqueue_the_source(fx:
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires local PG 18 binaries"]
 async fn postgres_sibling_source_edges_released_concurrently_still_enqueue_the_source() {
     run_postgres(
         1,
