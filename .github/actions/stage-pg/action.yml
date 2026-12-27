@@ -1,0 +1,44 @@
+name: Stage PostgreSQL 18
+description: Verify the native runtime from this release run before bundling.
+inputs:
+  target:
+    description: Sidecar target (OS-architecture)
+    required: true
+  destination:
+    description: Context-relative runtime directory
+    default: backend/apps/stravia-desktop/pg18
+runs:
+  using: composite
+  steps:
+    - uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+      with:
+        name: pg18-sidecar-${{ inputs.target }}
+        path: ${{ runner.temp }}/pg18-release-${{ inputs.target }}
+    - shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        DESTINATION: ${{ inputs.destination }}
+      run: |
+        set -euo pipefail
+        destination="$PWD/$DESTINATION"
+        cd "$RUNNER_TEMP/pg18-release-$TARGET"
+        suffix=tar.xz
+        exe=''
+        if [[ $TARGET == windows-* ]]; then suffix=zip; exe=.exe; fi
+        shopt -s nullglob
+        archives=(stravia-pg-18.*-"$TARGET"."$suffix")
+        [[ ${#archives[@]} == 1 ]] || { echo "Expected one PG 18 archive for $TARGET" >&2; exit 1; }
+        archive=${archives[0]}
+        [[ $(sha256sum "$archive") == "$(<"$archive.sha256")" ]] || { echo "Invalid PG 18 digest for $TARGET" >&2; exit 1; }
+        if [[ $suffix == zip ]]; then
+          python3 -m zipfile -e "$archive" .
+        else
+          tar -xJf "$archive" runtime
+        fi
+        [[ -z $(find runtime -type l -print -quit) ]]
+        mv -T runtime "$destination"
+        for tool in postgres initdb pg_ctl; do
+          file="$destination/bin/$tool$exe"
+          [[ -f $file && -s $file ]]
+          chmod 0755 "$file"
+        done

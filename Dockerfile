@@ -61,14 +61,14 @@ RUN --mount=type=cache,id=stravia-cargo-registry,target=/usr/local/cargo/registr
     fi; \
     install -d -m 0750 /out/data
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/Stravia-AI/StraviaPlatform" \
       org.opencontainers.image.licenses="AGPL-3.0-only"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates curl \
+        ca-certificates curl zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 nonroot \
     && useradd --uid 65532 --gid nonroot --create-home --shell /usr/sbin/nologin nonroot
@@ -81,7 +81,7 @@ ENV HOME=/home/nonroot \
     STRAVIA_PORT=23471 \
     STRAVIA_DATA_DIR=/data
 
-# Optional context-relative pg18 install tree (bin/, lib/, share/). Existing CI omits it.
+# Source builds may provide a target-native pg18 tree (bin/, lib/, share/).
 ARG PG_SIDECAR_DIR=""
 RUN --mount=type=bind,source=.,target=/context,ro \
     set -eu; test ! -L /data; test ! -L /data/pg-data; test ! -L /data/pg-run; \
@@ -102,6 +102,9 @@ RUN --mount=type=bind,source=.,target=/context,ro \
 # During migration allow at least --stop-timeout 150 for the 120s staging PG fast stop.
 STOPSIGNAL SIGTERM
 USER nonroot:nonroot
+RUN set -eu; if [ -n "$PG_SIDECAR_DIR" ]; then \
+        for b in postgres initdb pg_ctl; do /usr/local/lib/stravia/pg18/bin/"$b" --version; done; \
+    fi
 EXPOSE 23471
 
 # /healthz reports liveness (200 during migrations). Route traffic only once /readyz succeeds (503 during migrations).

@@ -6,6 +6,15 @@ Server 压缩包发布 Linux x86_64/ARM64 GNU 和 Windows x86_64/ARM64 版本；
 
 容器 WebUI 依赖安装层必须同时复制 workspace manifests、`bun.lock` 和 `patches/`，再运行锁定安装；补丁变化必须使该层缓存失效。不得因补丁仅用于桌面测试而从容器安装输入或 `patchedDependencies` 中移除它。Rust 编译层还必须保留 `frontend/stravia-webui/src/assets/icons/` 的原始 SVG（供 Vendor Plugins 编译时内嵌品牌图标）和 `frontend/stravia-webui/static/stravia-logo.svg`（供 Gateway 与插件管理器内嵌）；WebUI 的 `dist` 不能替代这些源文件。
 
+## PostgreSQL 18 随包运行时
+
+主版 `release.yml` 通过 `workflow_call` 复用 `pg-sidecar.yml`，使用固定版本与源码 SHA-256 构建六个平台，不依赖历史运行。手动 `workflow_dispatch` 只验证构建，不发布。`.github/actions/stage-pg` 从同一次运行取 `pg18-sidecar-<目标>`，核对归档 SHA-256，将 `runtime/` 暂存为 `pg18/`。Linux 和 macOS 取 `.tar.xz`，Windows 取 `.zip`；目标为 `linux`、`macos` 或 `windows` 加 `-x86_64` 或 `-aarch64`。
+
+- Server 解压后从 `<包名>/bin/stravia-server`（Windows 加 `.exe`）启动，保留相邻的 `<包名>/lib/stravia/pg18/`，不要只复制可执行文件。Windows 需安装对应架构的 Microsoft Visual C++ 运行库。
+- 发布镜像直接复用两份 Linux Server 归档，构建上下文为 `linux/{amd64,arm64}/{stravia-server,pg18}`。源码镜像在上下文根放目标平台的 `pg18/`，传 `--build-arg PG_SIDECAR_DIR=pg18`；省略时不内嵌。两者均安装到 `/usr/local/lib/stravia/pg18/`，构建时使用非 root 用户检查工具能否启动。
+- Desktop 发布前将目标平台的 `runtime/` 放到 `backend/apps/stravia-desktop/pg18/`。Linux / Windows 由 `tauri.release.conf.json` 把整棵目录放到资源根；macOS 交叉打包在签名前复制到 `Contents/Resources/pg18/`。普通 Cargo 测试和默认 Tauri 构建不依赖暂存目录，也不生成含运行时的安装包。
+- POSIX 本地开发使用 `task dev:server` 或 `task dev:desktop`，由 `task prepare:pg-sidecar` 从 `PATH` 校验 PostgreSQL 18 并在 Cargo 目标目录生成启动脚本。Nix Server 包直接引用 `postgresql_18` 闭包。两类脚本均不可替换成软链，也不可跨机器单独分发。
+
 ## 独立 CLI 归档与本地验证
 
 [安装和命名规则](design/stravia-cli.md#安装独立客户端)。`cli-release.yml` 从 `cli-vX.Y.Z`（可带预发布后缀）校验 `backend/apps/stravia-cli/Cargo.toml` 的独立版本，在 Linux x64 原生冒烟，单独发布六包和 `SHA256SUMS`。`0.8.4` 已随主版发布，不重复发布。每个归档的根目录 `stravia-cli-v<版本>-<平台>` 包含 `stravia`（Windows 为 `stravia.exe`）和 `LICENSE`。汇总时核对全部六包、可执行权限与机器架构，再纳入 `SHA256SUMS`，不加入 Desktop updater 清单或 Server 容器。

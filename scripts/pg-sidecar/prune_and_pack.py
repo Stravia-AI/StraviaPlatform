@@ -216,23 +216,13 @@ def _copy_libpq(install_root: Path, out_dir: Path, target: str) -> list[Path]:
         real_candidates = sorted(
             p for p in lib_dir.glob("libpq.so.5.*") if p.is_file() and not p.is_symlink()
         )
-        if not real_candidates:
-            fallback = lib_dir / "libpq.so.5"
-            if not fallback.is_file():
-                raise FileNotFoundError(f"libpq.so.5 not found in {lib_dir}")
-            dst = out_lib / "libpq.so.5"
-            _copy_file_preserving_mode(fallback, dst)
-            copied.append(dst)
-        else:
-            real_src = real_candidates[-1]
-            real_dst = out_lib / real_src.name
-            _copy_file_preserving_mode(real_src, real_dst)
-            copied.append(real_dst)
-            soname_link = out_lib / "libpq.so.5"
-            if soname_link.exists() or soname_link.is_symlink():
-                soname_link.unlink()
-            os.symlink(real_src.name, soname_link)
-            copied.append(soname_link)
+        # Docker 和桌面打包均要求真实文件；直接保留加载器需要的 SONAME。
+        src = real_candidates[-1] if real_candidates else lib_dir / "libpq.so.5"
+        if not src.is_file():
+            raise FileNotFoundError(f"libpq.so.5 not found in {lib_dir}")
+        dst = out_lib / "libpq.so.5"
+        _copy_file_preserving_mode(src, dst)
+        copied.append(dst)
     elif target.startswith("macos-"):
         lib_dir = install_root / "lib"
         out_lib = out_dir / "lib"

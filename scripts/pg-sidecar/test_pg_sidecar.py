@@ -945,6 +945,8 @@ class PruneAndPackTests(unittest.TestCase):
             self.assertFalse((out / "bin" / "psql").exists())
             self.assertFalse((out / "include").exists())
             self.assertFalse((out / "lib" / "libpq.a").exists())
+            self.assertTrue((out / "lib/libpq.so.5").is_file())
+            self.assertFalse(any(path.is_symlink() for path in out.rglob("*")))
 
             # All 5 whitelisted contrib extensions + plpgsql must be preserved.
             for ext in packer.ALLOWED_CONTRIB_EXTENSIONS:

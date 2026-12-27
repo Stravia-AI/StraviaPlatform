@@ -53,6 +53,11 @@ class PackageMacosCrossTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            pg_bin = root / "pg18/bin"
+            pg_bin.mkdir(parents=True)
+            for tool in ("postgres", "initdb", "pg_ctl"):
+                (pg_bin / tool).write_bytes(b"fake-macho")
+                (pg_bin / tool).chmod(0o755)
             app_dir = packager.assemble_app_bundle(
                 binary=binary,
                 tauri_conf=conf,
@@ -72,6 +77,9 @@ class PackageMacosCrossTests(unittest.TestCase):
                 self.assertIn("Stravia.app/Contents/MacOS/stravia-desktop", tar.getnames())
                 self.assertIn("Stravia.app/Contents/Info.plist", tar.getnames())
                 self.assertIn("Stravia.app/Contents/Resources/icon.icns", tar.getnames())
+                for tool in ("postgres", "initdb", "pg_ctl"):
+                    member = tar.getmember(f"Stravia.app/Contents/Resources/pg18/bin/{tool}")
+                    self.assertTrue(member.isfile() and member.mode & 0o111)
 
     def test_convert_raw_image_to_udzo_dmg_roundtrip_and_checksums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  postgresql_18,
   stdenvAdapters,
   bun,
   bun2nix,
@@ -192,6 +193,9 @@ let
     "backend/crates/stravia-web-access"
     "backend/crates/stravia-web-access-contract"
     "backend/crates/stravia-sql"
+    "backend/crates/stravia-db"
+    "backend/crates/stravia-v1-to-v2"
+    "backend/crates/stravia-pg-sidecar"
   ];
 
   # 仅包含 vendor Wasm 构建所需的真实源码与跨 crate 静态资源；
@@ -240,12 +244,14 @@ let
       "backend"
       "backend/crates"
       "backend/retired-vendor-channels.json"
+      "backend/migrations"
       "frontend"
       "frontend/stravia-webui"
       "frontend/stravia-webui/static"
       "frontend/stravia-webui/static/stravia-logo.svg"
     ]
     || inTree ".cargo" path
+    || inTree "backend/migrations/postgres-v2" path
     || (inAnyTree coreCrateDirs path && !(isCrateTestDir path) && !(isVendorFixtureDir path))
   );
 
@@ -804,6 +810,13 @@ rustStdenv.mkDerivation (
       install -Dm755 "target/${cargoProfileDir}/stravia-server" "$out/bin/stravia-server"
       install -Dm644 LICENSE "$out/share/licenses/stravia-server/LICENSE"
       install -Dm644 LICENSE-PLUGINS "$out/share/licenses/stravia-server/LICENSE-PLUGINS"
+      # 宿主拒绝软链；直接执行 store 中的工具，保留 PostgreSQL 的 share/lib 查找路径。
+      pg_bin="$out/lib/stravia/pg18/bin"
+      mkdir -p "$pg_bin"
+      for tool in postgres initdb pg_ctl; do
+        printf '#!${stdenv.shell}\nexec "${postgresql_18}/bin/%s" "$@"\n' "$tool" > "$pg_bin/$tool"
+        chmod 0755 "$pg_bin/$tool"
+      done
       runHook postInstall
     '';
     passthru = {

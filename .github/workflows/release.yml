@@ -204,6 +204,12 @@ jobs:
           }
           echo "source=pi" >> "$GITHUB_OUTPUT"
 
+  pg-sidecar:
+    needs: prepare
+    uses: ./.github/workflows/pg-sidecar.yml
+    secrets:
+      REGISTRY_PACKAGE_TOKEN: ${{ secrets.REGISTRY_PACKAGE_TOKEN }}
+
   build-shared-assets:
     name: Build shared WebUI & bundled base vendor once
     needs: prepare
@@ -308,9 +314,7 @@ jobs:
 
   build-linux-x64:
     name: Linux builds (x64 server + desktop)
-    needs:
-      - prepare
-      - build-shared-assets
+    needs: [prepare, build-shared-assets, pg-sidecar]
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
@@ -402,6 +406,10 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: linux-x86_64
+
       - name: Build & package Linux x86_64 server
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -409,8 +417,9 @@ jobs:
           set -euo pipefail
           cargo build --locked -p stravia-server --release --target x86_64-unknown-linux-gnu
           asset="stravia-server-v${VERSION}-linux-x86_64-gnu"
-          mkdir -p "package/${asset}" dist-server-x64
-          install -m 0755 target/x86_64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
+          mkdir -p "package/${asset}/bin" "package/${asset}/lib/stravia" dist-server-x64
+          cp -a backend/apps/stravia-desktop/pg18 "package/${asset}/lib/stravia/"
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/stravia-server "package/${asset}/bin/stravia-server"
           install -m 0644 LICENSE "package/${asset}/LICENSE"
           if command -v pigz >/dev/null 2>&1; then
             tar -C package -I 'pigz -6' -cf "dist-server-x64/${asset}.tar.gz" "${asset}"
@@ -452,6 +461,18 @@ jobs:
             echo "Expected 1 x86_64 AppImage, found ${#bundles[@]}" >&2
             exit 1
           fi
+          bundle_abs="$(realpath "${bundles[0]}")"
+          (
+            verify_dir="$(mktemp -d)"
+            trap 'rm -rf "$verify_dir"' EXIT
+            cd "$verify_dir"
+            "$bundle_abs" --appimage-extract >/dev/null
+            for tool in postgres initdb pg_ctl; do
+              files=(squashfs-root/usr/lib/*/pg18/bin/"$tool")
+              [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} && -x ${files[0]} ]]
+              "${files[0]}" --version
+            done
+          )
           asset="stravia-desktop-v${VERSION}-linux-x86_64.AppImage"
           cp "${bundles[0]}" "dist-desktop-x64/${asset}"
           cp "${bundles[0]}.sig" "dist-desktop-x64/${asset}.sig"
@@ -514,9 +535,7 @@ jobs:
 
   build-linux-arm64-server:
     name: Linux server cross-build (aarch64)
-    needs:
-      - prepare
-      - build-shared-assets
+    needs: [prepare, build-shared-assets, pg-sidecar]
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
@@ -587,6 +606,10 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: linux-aarch64
+
       - name: Build & package Linux aarch64 server (cross)
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -598,8 +621,9 @@ jobs:
           set -euo pipefail
           cargo build --locked -p stravia-server --release --target aarch64-unknown-linux-gnu
           asset="stravia-server-v${VERSION}-linux-aarch64-gnu"
-          mkdir -p "package/${asset}" dist-server-arm64
-          install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/stravia-server"
+          mkdir -p "package/${asset}/bin" "package/${asset}/lib/stravia" dist-server-arm64
+          cp -a backend/apps/stravia-desktop/pg18 "package/${asset}/lib/stravia/"
+          install -m 0755 target/aarch64-unknown-linux-gnu/release/stravia-server "package/${asset}/bin/stravia-server"
           install -m 0644 LICENSE "package/${asset}/LICENSE"
           if command -v pigz >/dev/null 2>&1; then
             tar -C package -I 'pigz -6' -cf "dist-server-arm64/${asset}.tar.gz" "${asset}"
@@ -659,9 +683,7 @@ jobs:
   # sharing cargo-xwin SDK, target/<triple>/release/, sccache, and prebuilt WebUI dist.
   build-windows:
     name: Windows builds (${{ matrix.suffix }} server + desktop)
-    needs:
-      - prepare
-      - build-shared-assets
+    needs: [prepare, build-shared-assets, pg-sidecar]
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
@@ -768,6 +790,10 @@ jobs:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
 
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: ${{ matrix.suffix }}
+
       - name: Build & package Windows server + desktop NSIS (shared target/)
         shell: bash
         env:
@@ -792,8 +818,9 @@ jobs:
 
           cargo xwin build --locked -p stravia-server --release --target "${TARGET_TRIPLE}"
           server_asset="stravia-server-v${VERSION}-${SUFFIX}"
-          mkdir -p "package/${server_asset}" dist-server
-          cp "target/${TARGET_TRIPLE}/release/stravia-server.exe" "package/${server_asset}/stravia-server.exe"
+          mkdir -p "package/${server_asset}/bin" "package/${server_asset}/lib/stravia" dist-server
+          cp -a backend/apps/stravia-desktop/pg18 "package/${server_asset}/lib/stravia/"
+          cp "target/${TARGET_TRIPLE}/release/stravia-server.exe" "package/${server_asset}/bin/stravia-server.exe"
           cp LICENSE "package/${server_asset}/LICENSE"
           (cd package && zip -r "../dist-server/${server_asset}.zip" "${server_asset}")
 
@@ -876,9 +903,7 @@ jobs:
   # then bundle AppImage using host aarch64 binfmt (only linuxdeploy/appimagetool run under QEMU).
   build-linux-arm64-desktop:
     name: Desktop cross-build (linux-aarch64)
-    needs:
-      - prepare
-      - build-shared-assets
+    needs: [prepare, build-shared-assets, pg-sidecar]
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:arm64-desktop
@@ -970,6 +995,10 @@ jobs:
         env:
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: bash .github/scripts/prepare_cargo_deps.sh
+
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: linux-aarch64
 
       - name: Cross-compile & package Linux aarch64 desktop AppImage
         env:
@@ -1077,6 +1106,11 @@ jobs:
           (
             cd "${verify_dir}"
             "${bundle_abs}" --appimage-extract >/dev/null
+            for tool in postgres initdb pg_ctl; do
+              files=(squashfs-root/usr/lib/*/pg18/bin/"$tool")
+              [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} && -x ${files[0]} ]]
+              [[ $(file "${files[0]}") == *"ARM aarch64"* ]]
+            done
             file_bin="$(file squashfs-root/usr/bin/stravia-desktop)"
             echo "Bundled binary: ${file_bin}"
             if [[ "${file_bin}" != *"ARM aarch64"* ]]; then
@@ -1158,9 +1192,7 @@ jobs:
 
   build-macos-cross:
     name: Desktop cross-build (${{ matrix.suffix }}, osxcross)
-    needs:
-      - prepare
-      - build-shared-assets
+    needs: [prepare, build-shared-assets, pg-sidecar]
     runs-on: ubuntu-latest
     container:
       image: git.stravia.cn/stravia/stravia-ci:macos-cross
@@ -1274,6 +1306,10 @@ jobs:
           CMAKE_TOOLCHAIN_FILE: ${{ github.workspace }}/${{ matrix.cmake_file }}
         run: cargo build --locked -p stravia-desktop --release --features tauri/custom-protocol --target ${{ matrix.target }}
 
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: ${{ matrix.arch == 'arm64' && 'macos-aarch64' || 'macos-x86_64' }}
+
       - name: Package .app, rcodesign (Hardened Runtime + entitlements), updater archive, and .dmg
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -1336,14 +1372,16 @@ jobs:
   docker-build:
     name: Docker cross-validation (${{ matrix.platform }})
     if: needs.prepare.outputs.publish != 'true'
-    needs: prepare
+    needs: [prepare, pg-sidecar]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux/amd64
+            pg_target: linux-x86_64
           - platform: linux/arm64
+            pg_target: linux-aarch64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1368,6 +1406,11 @@ jobs:
         with:
           platforms: arm64
 
+      - uses: ./.github/actions/stage-pg
+        with:
+          target: ${{ matrix.pg_target }}
+          destination: pg18
+
       - name: Build image via BuildKit cross-compilation without publishing
         env:
           PLATFORM: ${{ matrix.platform }}
@@ -1375,6 +1418,7 @@ jobs:
         run: |
           docker buildx build \
             --platform "${PLATFORM}" \
+            --build-arg PG_SIDECAR_DIR=pg18 \
             --provenance=false \
             --sbom=false \
             --label "org.opencontainers.image.source=${GITHUB_RELEASE_SERVER_URL}/${GITHUB_RELEASE_REPOSITORY}" \
@@ -1711,14 +1755,17 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p docker-context/linux/amd64 docker-context/linux/arm64
-          tar -xzf "prebuilt-server/amd64/stravia-server-v${VERSION}-linux-x86_64-gnu.tar.gz" \
-            -O "stravia-server-v${VERSION}-linux-x86_64-gnu/stravia-server" \
-            > docker-context/linux/amd64/stravia-server
-          tar -xzf "prebuilt-server/arm64/stravia-server-v${VERSION}-linux-aarch64-gnu.tar.gz" \
-            -O "stravia-server-v${VERSION}-linux-aarch64-gnu/stravia-server" \
-            > docker-context/linux/arm64/stravia-server
-          chmod 0755 docker-context/linux/amd64/stravia-server docker-context/linux/arm64/stravia-server
+          for arch in amd64 arm64; do
+            cpu=x86_64
+            if [[ $arch == arm64 ]]; then cpu=aarch64; fi
+            asset="stravia-server-v${VERSION}-linux-${cpu}-gnu"
+            context="docker-context/linux/$arch"
+            mkdir -p "$context"
+            tar -xzf "prebuilt-server/$arch/$asset.tar.gz" -C "$context" --strip-components=1 \
+              "$asset/bin/stravia-server" "$asset/lib/stravia/pg18"
+            mv "$context/bin/stravia-server" "$context/stravia-server"
+            mv "$context/lib/stravia/pg18" "$context/pg18"
+          done
           amd64_info="$(file docker-context/linux/amd64/stravia-server)"
           arm64_info="$(file docker-context/linux/arm64/stravia-server)"
           echo "amd64 binary: ${amd64_info}"
@@ -1778,6 +1825,7 @@ jobs:
             -- \
             docker buildx build \
               --file .github/docker/release.Dockerfile \
+              --build-arg PG_SIDECAR_DIR=pg18 \
               --platform linux/amd64,linux/arm64 \
               --push \
               --provenance=false \

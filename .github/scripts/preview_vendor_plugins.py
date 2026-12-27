@@ -33,12 +33,19 @@ def extract_host(version, directory):
     with archive.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != checksums[filename]:
             raise ValueError(f"Invalid released host digest: {filename}")
-    binary = directory / "stravia-server"
-    with tarfile.open(archive) as bundle, binary.open("wb") as output:
-        member = bundle.getmember(f"{name}/stravia-server")
-        if not member.isfile():
-            raise ValueError("Expected a regular host executable")
-        shutil.copyfileobj(bundle.extractfile(member), output)
+    with tarfile.open(archive) as bundle:
+        # 旧版插件仍须在其声明的最低宿主版本上预览。
+        executable = f"{name}/bin/stravia-server"
+        if executable not in bundle.getnames():
+            executable = f"{name}/stravia-server"
+        binary = directory / executable
+        members = [item for item in bundle if item.name == executable
+                   or item.name.startswith(f"{name}/lib/stravia/pg18/")]
+        if not bundle.getmember(executable).isfile() or any(
+            not (item.isdir() or item.isfile()) for item in members
+        ):
+            raise ValueError("Expected regular host package files")
+        bundle.extractall(directory, members=members, filter="data")
     binary.chmod(0o700)
     return binary
 

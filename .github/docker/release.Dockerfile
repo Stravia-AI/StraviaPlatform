@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.source="https://github.com/Stravia-AI/StraviaPlat
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl \
+        ca-certificates curl zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 nonroot \
     && useradd --uid 65532 --gid nonroot --create-home --shell /usr/sbin/nologin nonroot \
@@ -27,9 +27,8 @@ ENV HOME=/home/nonroot \
     STRAVIA_PORT=23471 \
     STRAVIA_DATA_DIR=/data
 
-# Optional install tree under ${TARGETOS}/${TARGETARCH}/, e.g. PG_SIDECAR_DIR=pg18
-# selects linux/amd64/pg18 and linux/arm64/pg18 respectively. Existing CI omits it.
-ARG PG_SIDECAR_DIR=""
+# Select linux/amd64/pg18 and linux/arm64/pg18 from the matching Server archives.
+ARG PG_SIDECAR_DIR=pg18
 RUN --mount=type=bind,source=.,target=/context,ro \
     set -eu; test ! -L /data; test ! -L /data/pg-data; test ! -L /data/pg-run; \
     install -d -o 65532 -g 65532 -m 0700 /data/pg-data /data/pg-run; \
@@ -49,6 +48,7 @@ RUN --mount=type=bind,source=.,target=/context,ro \
 # During migration allow at least --stop-timeout 150 for the 120s staging PG fast stop.
 STOPSIGNAL SIGTERM
 USER nonroot:nonroot
+RUN set -eu; for b in postgres initdb pg_ctl; do /usr/local/lib/stravia/pg18/bin/"$b" --version; done
 EXPOSE 23471
 
 # /healthz reports liveness (200 during migrations). Route traffic only once /readyz succeeds (503 during migrations).

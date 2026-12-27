@@ -1,13 +1,10 @@
-name: Build Minimal PostgreSQL 18 Desktop Sidecar (Draft)
+name: Build Minimal PostgreSQL 18 Sidecar
 
-# Phase 0 独立构建草案：仅支持手动 workflow_dispatch 触发，
-# 不挂 push / pull_request，不触碰现有 ci.yml / release.yml 发布流水线。
 on:
   workflow_dispatch:
-    inputs:
+    inputs: &pg_inputs
       pg_version:
         description: "PostgreSQL 18.x release version"
-        required: true
         default: "18.7"
         type: string
       pg_sha256:
@@ -17,12 +14,10 @@ on:
         type: string
       lz4_version:
         description: "Upstream LZ4 version (BSD-2-Clause, statically compiled into PG 18)"
-        required: true
         default: "1.10.0"
         type: string
       lz4_sha256:
         description: "Pinned SHA-256 of lz4-<version>.tar.gz"
-        required: true
         default: "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
         type: string
       minimal_encodings:
@@ -30,12 +25,18 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs: *pg_inputs
+    secrets:
+      REGISTRY_PACKAGE_TOKEN:
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: pg-sidecar-${{ github.ref }}
+  group: pg-sidecar-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

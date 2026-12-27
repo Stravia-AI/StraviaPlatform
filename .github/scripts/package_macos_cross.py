@@ -118,6 +118,7 @@ def assemble_app_bundle(
     dst_bin.chmod(dst_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     shutil.copy2(icon_icns, resources_dir / "icon.icns")
+    shutil.copytree(tauri_conf.parent / "pg18", resources_dir / "pg18")
     (contents / "Info.plist").write_bytes(
         build_info_plist(
             product_name=product_name,
