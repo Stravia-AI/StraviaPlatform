@@ -146,16 +146,36 @@ struct SetupStateResponse {
     username: Option<String>,
 }
 
+impl DatabaseConfig {
+    fn postgres_target(&self) -> Option<stravia_db::PgPoolConfig> {
+        let Self::Postgres {
+            url, direct_url, ..
+        } = self
+        else {
+            return None;
+        };
+        let mut target = stravia_db::PgPoolConfig::server(url);
+        target.direct_url.clone_from(direct_url);
+        Some(target)
+    }
+}
+
+enum GatewayPurpose {
+    Startup,
+    RecoverAdmin,
+}
+
 async fn prepare_gateway(
     config: GatewayConfig,
+    database: &DatabaseConfig,
+    purpose: GatewayPurpose,
     hook: Option<&dyn crate::PostPrepareHook>,
 ) -> anyhow::Result<stravia_core::PreparedGateway> {
-    // 恢复管理员、首次设置及移除旧库后的重启也不能把 v1 SQLx 迁移写入 v2。
-    if config.storage.backend == StorageBackendKind::Postgres
-        && let Some(url) = config.storage.postgres.url.as_deref()
-    {
-        legacy_upgrade::guard_v1_gateway(url).await?;
-    }
+    // 共享会话锁覆盖检查和 v1 迁移，不能在 prepare 前释放。专用连接只在本作用域持有。
+    let _guard = match database.postgres_target() {
+        Some(target) => Some(legacy_upgrade::guard_v1_gateway(&target, purpose).await?),
+        None => None,
+    };
     match hook {
         Some(hook) => hook.prepare_gateway(config).await,
         None => Gateway::prepare(config).await,
@@ -180,15 +200,18 @@ fn external_target(
             "Existing SQLite data detected. Configure an external PostgreSQL 18 url in server.toml and restart, or use a distribution with embedded PostgreSQL 18."
         ),
         DatabaseConfig::Sqlite {} => Ok(None),
-        DatabaseConfig::Postgres {
-            url, direct_url, ..
-        } if legacy => {
-            let mut target = stravia_db::PgPoolConfig::server(url);
-            target.direct_url.clone_from(direct_url);
-            Ok(Some(target))
-        }
+        DatabaseConfig::Postgres { .. } if legacy => Ok(database.postgres_target()),
         DatabaseConfig::Postgres { .. } => Ok(None),
     }
+}
+
+fn upgrade_target(
+    root: &Path,
+    database: &DatabaseConfig,
+) -> anyhow::Result<Option<stravia_db::PgPoolConfig>> {
+    let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(root, false)?;
+    let migrated = legacy_upgrade::completed(root)?;
+    external_target(database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)
 }
 
 pub(crate) async fn prepare_with_shutdown(
@@ -202,11 +225,7 @@ pub(crate) async fn prepare_with_shutdown(
     }
     if let Some(database) = file.and_then(|config| config.database) {
         let root = resolve_data_dir(&startup.gateway.data_dir)?;
-        let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(&root, false)?;
-        let migrated = legacy_upgrade::completed(&root)?;
-        if let Some(target) =
-            external_target(&database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)?
-        {
+        if let Some(target) = upgrade_target(&root, &database)? {
             let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
             // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
             bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
@@ -214,6 +233,8 @@ pub(crate) async fn prepare_with_shutdown(
         let gateway_config = gateway_config(&startup.gateway, &database)?;
         let prepared = prepare_gateway(
             gateway_config,
+            &database,
+            GatewayPurpose::Startup,
             startup.extensions.post_prepare_hook.as_deref(),
         )
         .await
@@ -387,9 +408,19 @@ pub async fn recover_admin_with_hook(
 ) -> anyhow::Result<()> {
     let database = read_database_config(config_path)?
         .context("server configuration does not exist; initial setup is required")?;
-    let prepared = prepare_gateway(gateway_config(&base, &database)?, hook)
-        .await
-        .context("open configured database")?;
+    if upgrade_target(&resolve_data_dir(&base.data_dir)?, &database)?.is_some() {
+        bail!(
+            "Complete the SQLite upgrade through server startup and use a v2-capable recovery tool"
+        );
+    }
+    let prepared = prepare_gateway(
+        gateway_config(&base, &database)?,
+        &database,
+        GatewayPurpose::RecoverAdmin,
+        hook,
+    )
+    .await
+    .context("open configured database")?;
     let auth = AdminAuth::new(Arc::clone(prepared.storage()));
     if !auth.has_admin().await.map_err(auth_to_anyhow)? {
         bail!("configured database has no administrator; complete initial setup instead");
@@ -603,6 +634,8 @@ async fn complete_setup(
     };
     let prepared = match prepare_gateway(
         gateway_config,
+        &database,
+        GatewayPurpose::Startup,
         runtime.startup.extensions.post_prepare_hook.as_deref(),
     )
     .await

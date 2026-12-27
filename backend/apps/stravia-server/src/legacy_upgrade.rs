@@ -1,5 +1,6 @@
 //! 外接 PG 18：目录排他锁由 host 持有，跨卷副本再在直连会话上串行化。
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -10,19 +11,19 @@ use std::{
 use serde_json::{Value, json};
 use sqlx::{Connection, postgres::PgConnectOptions};
 use stravia_core::{
-    data_paths::{DataPaths, migration_staging},
+    data_paths::{DataPaths, sqlite_sidecar},
     startup_progress,
 };
 use stravia_db::{PgPoolConfig, baseline::check_ce_migrations_applied};
 use stravia_v1_to_v2::{
     MigrationError as Error, MigrationProgress, MigrationSource, MigrationStage, Progress,
     orchestrator::{
-        SystemSpace, TargetKind, UpgradeOutcome, preflight_disk_space,
-        prepare_isolated_sqlite_copy, run_seamless_upgrade,
+        DiskSpace, SystemSpace, TargetKind, cleanup_stale_staging, prepare_isolated_sqlite_copy,
+        run_seamless_upgrade,
     },
     verify_only,
 };
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use uuid::Uuid;
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
@@ -43,13 +44,39 @@ fn database<E>(_: E) -> Error {
     }
 }
 
-pub(super) async fn guard_v1_gateway(url: &str) -> anyhow::Result<()> {
-    let mut db = Pg::connect(url).await.map_err(database)?;
-    let v2: bool = sqlx::query_scalar("SELECT to_regclass('public._stravia_migrations') IS NOT NULL OR to_regclass('_stravia_migrations') IS NOT NULL")
-        .fetch_one(&mut db).await.map_err(database)?;
-    db.close().await.map_err(database)?;
+pub(super) async fn guard_v1_gateway(
+    target: &PgPoolConfig,
+    purpose: super::GatewayPurpose,
+) -> anyhow::Result<Pg> {
+    let mut db = direct_session(target.effective_direct_url()).await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_try_advisory_lock_shared($1)")
+        .bind(LOCK)
+        .persistent(false)
+        .fetch_one(&mut db)
+        .await
+        .map_err(database)?;
+    anyhow::ensure!(
+        locked,
+        "SQLite migration in progress; wait for the upgrade before starting a v1 Gateway"
+    );
+    let (v2, v1): (bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('public._stravia_migrations') IS NOT NULL
+         OR to_regclass('_stravia_migrations') IS NOT NULL
+         OR to_regclass('public._stravia_ee_migrations') IS NOT NULL,
+         to_regclass('_sqlx_migrations') IS NOT NULL",
+    )
+    .persistent(false)
+    .fetch_one(&mut db)
+    .await
+    .map_err(database)?;
     anyhow::ensure!(!v2, V2_ONLY);
-    Ok(())
+    if matches!(purpose, super::GatewayPurpose::RecoverAdmin) {
+        anyhow::ensure!(
+            v1,
+            "Admin recovery requires an existing v1 PostgreSQL database; no schema was created"
+        );
+    }
+    Ok(db)
 }
 
 fn read_state(root: &Path) -> Result<Value> {
@@ -70,12 +97,9 @@ pub(super) fn completed(root: &Path) -> Result<bool> {
     Ok(read_state(root)?["migration_from_sqlite"]["status"] == "completed")
 }
 
-fn publish(root: &Path, outcome: UpgradeOutcome) -> Result<()> {
+fn publish(root: &Path, migration: Value) -> Result<()> {
     let mut state = read_state(root)?;
-    state["migration_from_sqlite"] = json!({
-        "status":"completed", "backup_file":outcome.backup_file,
-        "backup_sha256":outcome.backup_sha256, "verified_at":outcome.verified_at,
-    });
+    state["migration_from_sqlite"] = migration;
     let temp = tempfile::NamedTempFile::new_in(root)?;
     serde_json::to_writer(&temp, &state).map_err(std::io::Error::other)?;
     temp.as_file().sync_all()?;
@@ -85,7 +109,7 @@ fn publish(root: &Path, outcome: UpgradeOutcome) -> Result<()> {
     Ok(())
 }
 
-async fn lock(url: &str) -> Result<Pg> {
+async fn direct_session(url: &str) -> Result<Pg> {
     // 直连启动参数必须原样到达后端；拒绝不支持或忽略 options 的事务代理。
     let nonce = Uuid::new_v4().simple().to_string();
     let opts = url
@@ -95,6 +119,7 @@ async fn lock(url: &str) -> Result<Pg> {
     let mut db = Pg::connect_with(&opts).await.map_err(database)?;
     let direct: Option<String> =
         sqlx::query_scalar("SELECT current_setting('stravia.migration_session', true)")
+            .persistent(false)
             .fetch_one(&mut db)
             .await
             .map_err(database)?;
@@ -103,7 +128,13 @@ async fn lock(url: &str) -> Result<Pg> {
             "Set database.direct_url to a direct PostgreSQL 18 connection, not a transaction pool",
         ));
     }
+    Ok(db)
+}
+
+async fn lock(url: &str) -> Result<Pg> {
+    let mut db = direct_session(url).await?;
     sqlx::query("SELECT pg_catalog.pg_advisory_lock($1)")
+        .persistent(false)
         .bind(LOCK)
         .execute(&mut db)
         .await
@@ -111,13 +142,65 @@ async fn lock(url: &str) -> Result<Pg> {
     Ok(db)
 }
 
+// 外卷只创建一份私有快照，不预留本地备份空间。命名与编排器的崩溃回收规则一致。
+fn verification_staging(root: &Path) -> Result<tempfile::TempDir> {
+    cleanup_stale_staging(root)?;
+    let paths = DataPaths::new(root);
+    let dir = paths.database_dir();
+    let (_, available_bytes) = SystemSpace.available(&dir)?;
+    let mut required_bytes = 256u64 << 20;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        match fs::symlink_metadata(sqlite_sidecar(&paths.database(), suffix)) {
+            Ok(meta) => required_bytes = required_bytes.saturating_add(meta.len()),
+            Err(e) if !suffix.is_empty() && e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if required_bytes > available_bytes {
+        return Err(Error::DiskSpace {
+            required_bytes,
+            available_bytes,
+            path: dir,
+        });
+    }
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    Ok(builder
+        .prefix(&format!(".stravia-migrate-{}", Uuid::new_v4()))
+        .rand_bytes(0)
+        .tempdir_in(dir)?)
+}
+
+fn finish_verification(
+    result: Result<stravia_v1_to_v2::MigrationReport>,
+    cleanup: std::io::Result<()>,
+) -> Result<()> {
+    if let Err(e) = cleanup {
+        if matches!(&result, Ok(report) if report.ok) {
+            return Err(e.into());
+        }
+        tracing::warn!(kind=?e.kind(), "Failed to clean verification staging");
+    }
+    match result {
+        Ok(report) if report.ok => Ok(()),
+        Ok(_) | Err(Error::VerifyFailed { .. }) => Err(Error::TargetNotEmpty),
+        Err(error) => Err(error),
+    }
+}
+
 async fn under_lock(
     root: &Path,
-    db: &mut Pg,
+    session: &Mutex<Pg>,
     url: &str,
     progress: &mut Progress<'_>,
+    stop: &AtomicBool,
 ) -> Result<&'static str> {
     let done = completed(root)?;
+    let mut db = session.lock().await;
     let (empty, ledger): (bool,bool) = sqlx::query_as(
         "SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace),
          current_schema()='public' AND to_regclass('public._stravia_migrations') IS NOT NULL
@@ -125,23 +208,30 @@ async fn under_lock(
          AND to_regclass('public._stravia_ee_migrations') IS NULL")
         .fetch_one(&mut *db).await.map_err(database)?;
     if !empty {
-        if !ledger || !check_ce_migrations_applied(db).await.map_err(database)? {
+        if !ledger
+            || !check_ce_migrations_applied(&mut db)
+                .await
+                .map_err(database)?
+        {
             return Err(Error::TargetNotEmpty);
         }
+        drop(db);
         if !done {
             // 基线在逐表导入之前提交；无共享卷时仅凭账本或若干业务行不能判定成功。
             // 在私有副本上复用全表验证，不向已有目标写入或重复导入。
-            preflight_disk_space(root, TargetKind::External)?;
-            let staging = migration_staging(&DataPaths::new(root).database_dir())
-                .map_err(|_| unsupported("Cannot stage SQLite for verification"))?;
-            let copy = prepare_isolated_sqlite_copy(root, staging.path(), progress).await?;
-            let result = verify_only(MigrationSource::Sqlite(&copy), url, progress).await;
-            staging.close()?;
-            match result {
-                Ok(report) if report.ok => {}
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                _ => return Err(Error::TargetNotEmpty),
+            let staging = verification_staging(root)?;
+            let result = async {
+                let copy = prepare_isolated_sqlite_copy(root, staging.path(), progress).await?;
+                verify_only(MigrationSource::Sqlite(&copy), url, progress).await
             }
+            .await;
+            finish_verification(result, staging.close())?;
+            // 远端切流后业务数据会继续变化，已全量核验的副本不能每次拿旧快照重比。
+            check_publication(session, stop).await?;
+            publish(
+                root,
+                json!({"status":"completed", "verified_remote":true, "verified_at":chrono::Utc::now()}),
+            )?;
         }
         return Ok("SQLite upgrade already completed");
     }
@@ -150,19 +240,38 @@ async fn under_lock(
             "Inconsistent pg-state.json: completed migration but empty PostgreSQL target; check database configuration",
         ));
     }
+    drop(db);
     let outcome = run_seamless_upgrade(
         root,
         TargetKind::External,
         &SystemSpace,
         progress,
-        || async { Ok(url.to_owned()) },
+        || async {
+            session.lock().await.ping().await.map_err(database)?;
+            Ok(url.to_owned())
+        },
     )
     .await?;
     if !outcome.report.ok {
         return Err(unsupported("Verification failed"));
     }
-    publish(root, outcome)?;
+    check_publication(session, stop).await?;
+    publish(
+        root,
+        json!({
+            "status":"completed", "backup_file":outcome.backup_file,
+            "backup_sha256":outcome.backup_sha256, "verified_at":outcome.verified_at,
+        }),
+    )?;
     Ok("SQLite upgrade verified and published")
+}
+
+async fn check_publication(session: &Mutex<Pg>, stop: &AtomicBool) -> Result<()> {
+    session.lock().await.ping().await.map_err(database)?;
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Cancelled);
+    }
+    Ok(())
 }
 
 fn phase(stage: MigrationStage) -> &'static str {
@@ -178,14 +287,17 @@ fn phase(stage: MigrationStage) -> &'static str {
     }
 }
 
-fn log(started: Instant, event: MigrationProgress) {
+fn log(root: &Path, started: Instant, event: MigrationProgress) {
     tracing::info!(
         event = "sqlite_to_pg18_migration",
         stage = phase(event.stage),
         completed = event.completed,
         total = event.total,
         elapsed_ms = started.elapsed().as_millis(),
-        backup_file = "stravia.db.v1.bak"
+        backup_file = root
+            .join("stravia.db.v1.bak")
+            .is_file()
+            .then_some("stravia.db.v1.bak")
     );
 }
 
@@ -198,7 +310,7 @@ async fn upgrade(
     let started = Instant::now();
     let initial = *latest.borrow();
     startup_progress::report(phase(initial.stage), initial.message, 0, None);
-    log(started, initial);
+    log(root, started, initial);
     let stop = AtomicBool::new(false);
     let mut prev = initial;
     let mut progress = Progress::new(&stop, |event| {
@@ -215,7 +327,7 @@ async fn upgrade(
                 .total
                 .is_some_and(|n| event.completed.abs_diff(prev.completed) >= n.div_ceil(10))
         {
-            log(started, event);
+            log(root, started, event);
             prev = event;
         }
     });
@@ -223,16 +335,17 @@ async fn upgrade(
     heartbeat.tick().await;
     let waiting = lock(url);
     tokio::pin!(waiting);
-    let mut db = loop {
+    let db = loop {
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|v| *v) => return Err(Error::Cancelled),
-            _ = heartbeat.tick() => log(started, initial),
+            _ = heartbeat.tick() => log(root, started, initial),
             result = &mut waiting => break result?,
         }
     };
+    let session = Mutex::new(db);
     let result = {
-        let work = under_lock(root, &mut db, url, &mut progress);
+        let work = under_lock(root, &session, url, &mut progress, &stop);
         tokio::pin!(work);
         loop {
             tokio::select! {
@@ -241,33 +354,84 @@ async fn upgrade(
                     stop.store(true, Ordering::Release);
                     break work.await;
                 }
-                _ = heartbeat.tick() => log(started, *latest.borrow()),
+                _ = heartbeat.tick() => {
+                    log(root, started, *latest.borrow());
+                    // 只有 work 正在使用该连接时才跳过心跳；失锁后在安全点取消，禁止发布。
+                    if let Ok(mut db) = session.try_lock()
+                        && let Err(error) = db.ping().await {
+                        drop(db);
+                        stop.store(true, Ordering::Release);
+                        break match work.await {
+                            Err(Error::Cancelled) => Err(database(error)),
+                            result => result,
+                        };
+                    }
+                }
                 result = &mut work => break result,
             }
         }
     };
     // 独立连接绝不归池；关闭会话在成功、失败、取消时均释放锁。
-    if db.close().await.is_err() {
+    finish_session(result, session.into_inner().close().await)
+}
+
+fn finish_session<T>(result: Result<T>, close: sqlx::Result<()>) -> Result<T> {
+    if close.is_err() {
         tracing::warn!("Failed to close migration lock session");
-        result?;
-        return Err(database(()));
     }
     result
 }
 
-fn diagnostic(root: &Path, stage: &str, error: &Error) -> std::io::Result<PathBuf> {
+// 编排器自行写部分错误的报告，但不返回路径。目录实例锁下只复用本次新增的规范报告。
+fn reports(dir: &Path) -> std::io::Result<HashSet<PathBuf>> {
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Err(ErrorKind::InvalidInput.into()),
+        Ok(_) => {}
+    }
+    let mut paths = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some((date, id)) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("migration-v2-report-"))
+            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|s| s.split_once('-'))
+            && date
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'T' | b'Z'))
+            && Uuid::parse_str(id).is_ok()
+            && entry.file_type()?.is_file()
+        {
+            paths.insert(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn diagnostic(
+    root: &Path,
+    before: std::io::Result<HashSet<PathBuf>>,
+    error: &Error,
+) -> std::io::Result<PathBuf> {
     let dir = DataPaths::new(root).diagnostics();
+    let before = before?;
+    if let Some(path) = reports(&dir)?.difference(&before).next() {
+        return Ok(path.clone());
+    }
     match fs::create_dir(&dir) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists && dir.symlink_metadata()?.is_dir() => {}
         result => result?,
     }
     let path = dir.join(format!(
         "migration-v2-report-{}-{}.json",
-        chrono::Utc::now().timestamp_millis(),
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%fZ"),
         Uuid::new_v4()
     ));
     let temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&temp, &json!({"stage":stage,"report":error.report()}))?;
+    serde_json::to_writer_pretty(&temp, &error.report())?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(&path)?;
     Ok(path)
@@ -284,9 +448,10 @@ pub(super) async fn run(
         total: None,
         message: "Waiting for PostgreSQL migration lock",
     });
+    let before = reports(&DataPaths::new(root).diagnostics());
     upgrade(root, target.effective_direct_url(), shutdown, &latest).await.map_err(|error| {
         let stage = phase(latest.borrow().stage);
-        let report = match diagnostic(root, stage, &error) {
+        let report = match diagnostic(root, before, &error) {
             Ok(path) => path.display().to_string(),
             Err(e) => format!("unavailable ({:?}); check diagnostics directory permissions and space", e.kind()),
         };
@@ -294,7 +459,7 @@ pub(super) async fn run(
             Error::TargetNotEmpty => "TargetNotEmpty: provide a fresh empty database",
             Error::DiskSpace { .. } => "Free space on the data volume",
             Error::DirtyData { .. } => "Review the reported constraints and repair source data offline",
-            _ => "Check the source and direct PostgreSQL 18 connection; use a fresh target if import was interrupted",
+            _ => "Check the source and direct PostgreSQL 18 connection; preserve the target for inspection",
         };
         tracing::error!(stage, report, advice, "SQLite upgrade failed");
         anyhow::anyhow!("SQLite upgrade failed at {stage}: {error}. {advice}. Report: {report}")
@@ -305,6 +470,63 @@ pub(super) async fn run(
 mod tests {
     use super::super::{DatabaseConfig, external_target, read_database_config};
     use super::*;
+
+    #[test]
+    fn close_failure_does_not_reverse_publication() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        publish(root.path(), json!({"status":"completed"}))?;
+        let result = finish_session(Ok("published"), Err(sqlx::Error::PoolClosed))?;
+        assert_eq!(result, "published");
+        assert!(completed(root.path())?);
+        assert!(matches!(
+            finish_session::<()>(Err(Error::Cancelled), Err(sqlx::Error::PoolClosed)),
+            Err(Error::Cancelled)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn remote_errors_survive_cleanup_failure() {
+        for error in [
+            database(()),
+            Error::Cancelled,
+            Error::SourceModified,
+            Error::Io(ErrorKind::PermissionDenied),
+            Error::DiskSpace {
+                required_bytes: 2,
+                available_bytes: 1,
+                path: PathBuf::new(),
+            },
+            Error::DirtyData {
+                summary: "dirty".into(),
+                report: Box::new(Error::Cancelled.report()),
+            },
+        ] {
+            let expected = std::mem::discriminant(&error);
+            let actual = finish_verification(Err(error), Err(ErrorKind::Other.into()))
+                .expect_err("primary error");
+            assert_eq!(std::mem::discriminant(&actual), expected);
+        }
+        let mut success = Error::Cancelled.report();
+        success.ok = true;
+        assert!(matches!(
+            finish_verification(Ok(success), Err(ErrorKind::PermissionDenied.into())),
+            Err(Error::Io(ErrorKind::PermissionDenied))
+        ));
+    }
+
+    #[test]
+    fn remote_staging_is_reclaimed_after_interruption() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let paths = DataPaths::new(root.path());
+        fs::create_dir(paths.database_dir())?;
+        fs::write(paths.database(), b"fixture")?;
+        let stale = verification_staging(root.path())?.keep();
+        assert!(stale.exists());
+        cleanup_stale_staging(root.path())?;
+        assert!(!stale.exists());
+        Ok(())
+    }
 
     #[test]
     fn sqlite_cutover_refuses_legacy_without_a_destination() -> anyhow::Result<()> {
