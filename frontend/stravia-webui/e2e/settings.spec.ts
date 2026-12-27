@@ -1759,7 +1759,8 @@ test('proxy URL verification does not hold the editor or retry a rejected read',
     systemReads = 0
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) => {
     systemReads++
-    return route.fulfill({ status: 401, json: { code: 'unauthorized', commit_state: 'none' } })
+    // A 401 triggers session renewal and replay; reject only the system proxy read.
+    return route.fulfill({ status: 403, json: { code: 'forbidden', commit_state: 'none' } })
   })
   await page.route('**/api/v1/settings/outbound_proxy', async (route) => {
     if (route.request().method() === 'PUT') {
