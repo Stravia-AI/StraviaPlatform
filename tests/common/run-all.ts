@@ -8,11 +8,25 @@ import {
   writeFileSync,
 } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { finished } from "node:stream/promises";
+import {
+  auditWorkspace,
+  discoveryArgs,
+  discoveryEnv,
+  localArgs,
+  localCapabilities,
+  parseDiscovery,
+} from "./rust-capabilities";
 
 const started = performance.now();
 const repository = resolve(import.meta.dir, "../..");
+const mode = process.argv[2];
+if (mode === "--discover-rust") {
+  console.log(await auditWorkspace(repository));
+  process.exit(0);
+}
+if (mode && mode !== "--rust-ignored") throw new Error(`Unknown mode: ${mode}`);
 const preparation = spawnSync("task", ["prepare:crates"], {
   cwd: repository,
   stdio: "inherit",
@@ -51,6 +65,7 @@ const environment: NodeJS.ProcessEnv = {
 delete environment.DB_URL;
 delete environment.DATABASE_URL;
 delete environment.STRAVIA_TEST_POSTGRES_URL;
+delete environment.STRAVIA_TEST_PG18_URL;
 delete environment.STRAVIA_STORAGE_TEST_POSTGRES_URLS;
 delete environment.STRAVIA_TEST_REDIS_URL;
 delete environment.STRAVIA_STORAGE_HARNESS_BINARY;
@@ -68,8 +83,7 @@ interface RustBinary {
 }
 interface RustManifest {
   name: string;
-  localIgnored: string[];
-  externallyGated: string[];
+  ignored: ReturnType<typeof parseDiscovery>;
 }
 const results: Result[] = [];
 const rustManifest: RustManifest[] = [];
@@ -156,76 +170,15 @@ const workspace = [
   "--features",
   "stravia-server/test-harness",
 ];
-const localIgnored: Record<string, true> = {
-  "admin_routes::projects_tests::postgres_cli_history_requires_current_observation_body_access": true,
-  "agent::artifact::tests::postgres_download_lifecycle_survives_reconstruction": true,
-  "compaction::retention_tests::postgres_retention_contracts": true,
-  "plugin::store::atomic_journal_tests::postgres_journal_persistence": true,
-  "plugin::store::atomic_state_tests::postgres_atomic_operations_do_not_serialize_on_unrelated_provider": true,
-  "interaction_observation::snapshot_tests::postgres_credential_discoveries_match_persisted_contract": true,
-  "provider_model_history::postgres_admin_history_preserves_batches_and_retention": true,
-  "route_output_modality::postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity": true,
-  postgres_write_leases_preserve_database_lock_concurrency: true,
-  postgres_queries_transactions_and_database_errors_keep_their_results: true,
-  paid_model_passes_through_without_injection: true,
-  required_choice_with_complete_tools_does_not_trigger_native_400: true,
-  separate_component_stores_derive_session_without_private_state: true,
-  client_named_tool_overrides_placeholder: true,
-  discovery_lists_only_free_models: true,
-  device_flow_mints_once_and_keeps_account_token_out_of_inference: true,
-  pending_slowdown_denial_expiry_and_entitlement_are_explicit_and_redacted: true,
-  manual_key_is_rejected_and_discovery_does_not_claim_unknown_model_capabilities: true,
-  responses_stream_preserves_tools_results_and_real_encrypted_reasoning: true,
-  invalid_origins_credentials_refresh_and_upstream_errors_never_fallback: true,
-  failed_response_stream_remains_a_terminal_failure: true,
-  locally_expired_device_code_never_polls_or_onboards: true,
-  meta_projection_omits_foreign_controls_and_keeps_supported_native_values: true,
-  model_gates_and_continuation_do_not_invent_capabilities_or_mix_replay_modes: true,
-  streaming_function_arguments_and_terminal_usage_reach_the_consumer: true,
-  device_pending_approval_profile_and_expiry: true,
-  device_denied_expired_and_unverified_org_membership: true,
-  signed_in_catalog_and_organization_balance: true,
-  route_alias_uses_the_target_model_and_requires_sign_in: true,
-  billing_and_midstream_failure_never_complete_successfully: true,
-  authorization_code_exchange_fills_identity_from_bootstrap: true,
-  inference_is_sent_in_claude_code_shape_and_tool_names_round_trip: true,
-  always_on_default_summary_preserves_explicit_omission_and_effort: true,
-  responses_tail_prefill_is_dropped_without_losing_completed_tool_history: true,
-  responses_auto_truncation_sends_complete_tool_continuation_history: true,
-  declared_future_native_effort_survives_claude_code_normalization: true,
-  scoped_ids_survive_reload_without_reusing_http_request_ids: true,
-  oauth_and_inference_enforce_native_wire_at_real_http_boundary: true,
-  native_images_preserve_selected_model_and_references_at_real_http_boundary: true,
-  boolean_tool_schemas_preserve_constraints_at_real_http_boundary: true,
-  no_code_continuation_error_requires_requested_id_before_response_created: true,
-  affinity_and_account_headers_follow_actual_codex_frames: true,
-  large_reasoning_signature_completes: true,
-  http_sse_without_content_type_emits_before_eof: true,
-  http_sse_with_content_type_emits_before_eof: true,
-  http_reasoning_ignores_unsupported_logprobs: true,
-  websocket_ignores_chat_logprobs_without_disabling_reasoning: true,
-  http_nonstream_client_uses_native_stream: true,
-  http_malformed_and_truncated_sse_fail: true,
-  http_non_success_json_keeps_status: true,
-  http_compaction_uses_the_trigger_stream_and_preserves_error: true,
-  real_base_executes_with_stable_wasi_patches_and_mixed_imports: true,
-  "runtime::compilation_cache_tests::in_memory_compilation_reuses_live_components_and_recompiles_after_release": true,
-  "runtime::residency_tests::idle_plugin_is_released_and_restored_from_the_persistent_cache": true,
-  "runtime::residency_tests::leased_plugin_is_kept_and_its_idle_period_restarts_when_returned": true,
-  "runtime::residency_tests::concurrent_first_use_restores_once": true,
-  "runtime::residency_tests::a_source_cannot_swap_in_different_code_for_an_admitted_plugin": true,
-  "runtime::residency_tests::plugins_without_a_persistent_cache_stay_resident": true,
-  "runtime::residency_tests::admitted_plugin_is_restored_without_loading_and_verified_on_first_use": true,
-  "runtime::residency_tests::missing_foreign_or_unusable_records_do_not_restore": true,
-  "runtime::residency_tests::a_record_that_disagrees_with_the_component_fails_first_use_and_is_dropped": true,
-  "runtime_cache::tests::redis_expiry_eviction_remove_budget_and_namespace": true,
-};
 
 async function runRustBinaries(
   binaries: RustBinary[],
-  requireLocalIgnored: boolean,
   postgresUrls: string[],
 ): Promise<void> {
+  const initdb = Bun.which("initdb");
+  const pgBin = environment.STRAVIA_TEST_PG_BIN || (initdb && dirname(initdb));
+  if (!pgBin)
+    throw new Error("Set STRAVIA_TEST_PG_BIN to PostgreSQL 18 bin directory");
   const failures: unknown[] = [];
   let next = 0;
   await Promise.all(
@@ -233,54 +186,35 @@ async function runRustBinaries(
       const env = {
         DB_URL: postgresUrls[worker],
         STRAVIA_TEST_POSTGRES_URL: postgresUrls[worker],
+        STRAVIA_TEST_PG18_URL: postgresUrls[worker],
+        STRAVIA_TEST_PG_BIN: pgBin,
         STRAVIA_TEST_CACHE_DIR: join(repository, "target", "test-runtime-cache"),
       };
       while (next < binaries.length) {
         const binary = binaries[next++];
         const label = `rust-${basename(binary.executable, executableSuffix)}`;
-        try {
-          await run(
-            label,
-            [binary.executable, `--test-threads=${rustThreads}`],
-            { env },
-          );
-        } catch (error) {
-          failures.push(error);
+        if (mode !== "--rust-ignored") {
+          try {
+            await run(
+              label,
+              [binary.executable, `--test-threads=${rustThreads}`],
+              { env },
+            );
+          } catch (error) {
+            failures.push(error);
+          }
         }
         try {
           const listing = await run(
             `${label}-ignored-list`,
-            [binary.executable, "--list", "--ignored"],
-            {
-              capture: true,
-            },
+            [binary.executable, ...discoveryArgs],
+            { capture: true, env: discoveryEnv },
           );
-          const ignored = listing
-            .split(/\r?\n/)
-            .filter((line) => line.endsWith(": test"))
-            .map((line) => line.slice(0, -6));
-          const selected = ignored.filter((name) =>
-            Object.hasOwn(localIgnored, name),
-          );
-          rustManifest.push({
-            name: binary.name,
-            localIgnored: selected,
-            externallyGated: ignored.filter(
-              (name) => !Object.hasOwn(localIgnored, name),
-            ),
-          });
-          if (selected.length > 0) {
-            await run(
-              `${label}-local-ignored`,
-              [
-                binary.executable,
-                "--ignored",
-                "--exact",
-                `--test-threads=${rustThreads}`,
-                ...selected,
-              ],
-              { env },
-            );
+          const ignored = parseDiscovery(binary.name, listing);
+          rustManifest.push({ name: binary.name, ignored });
+          const args = localArgs(ignored, rustThreads);
+          if (args) {
+            await run(`${label}-local-ignored`, [binary.executable, ...args], { env });
           }
         } catch (error) {
           failures.push(error);
@@ -288,14 +222,15 @@ async function runRustBinaries(
       }
     }),
   );
-  const selected = new Set(rustManifest.flatMap((entry) => entry.localIgnored));
-  const missing = Object.keys(localIgnored).filter(
-    (name) => !selected.has(name),
+  const ignored = rustManifest.flatMap((entry) => entry.ignored);
+  const selected = ignored.filter((test) => test.local);
+  console.log(
+    `Rust ignored: ${selected.length} local, ${ignored.length - selected.length} gated`,
   );
-  if (requireLocalIgnored && missing.length > 0)
-    failures.push(
-      new Error(`Missing local Rust scenarios: ${missing.join(", ")}`),
-    );
+  for (const required of localCapabilities) {
+    if (!selected.some((test) => test.capability === required))
+      failures.push(new Error(`No local Rust tests discovered for ${required}`));
+  }
   if (failures.length > 0)
     throw new AggregateError(failures, "Rust test failures");
 }
@@ -323,7 +258,7 @@ const compose = [
 let ownsPostgres = false;
 let failure: unknown;
 
-try {
+async function runMatrix() {
   if (process.platform !== "win32" && process.platform !== "linux")
     throw new Error(
       "The complete native desktop matrix currently requires Windows or Linux",
@@ -476,6 +411,18 @@ try {
     ...postgresDatabaseCommands,
   ]);
 
+  if (mode === "--rust-ignored") {
+    // 两个构建任务自行准备 Web 与 Vendor 依赖；CI 不重复跑默认单测及 E2E。
+    for (const target of ["workspace", "desktop-tests"]) {
+      await run(`rust-build-${target}`, [
+        "task",
+        "--color=false",
+        `build:test:${target}`,
+      ]);
+    }
+    return runRustBinaries(await loadRustBinaries(true, true), rustPostgresUrls);
+  }
+
   // 所有构建与 freshness 检查均在总计时内；按无共享写入目录的依赖 DAG 并行准备，再并行运行隔离的产品面。
   const [pythonReady, { webReady, desktopWebReady }, { vendorsReady, fixturesReady }] =
     await Promise.all([
@@ -531,31 +478,7 @@ try {
     ["task", "--color=false", "build:test:desktop-tests"],
     webReady && vendorsReady,
   );
-  const binaries: RustBinary[] = [];
-  const seen = new Set<string>();
-  for (const [mode, ready] of [
-    ["workspace", workspaceReady],
-    ["desktop-tests", desktopTestsReady],
-  ] as const) {
-    if (!ready) continue;
-    const manifest = await Bun.file(
-      join(repository, "target", "test-artifacts", mode, "manifest.json"),
-    ).json();
-    for (const artifact of manifest.artifacts) {
-      if (seen.has(artifact.executable)) continue;
-      seen.add(artifact.executable);
-      binaries.push({ name: artifact.name, executable: artifact.executable });
-    }
-  }
-  const priority: Record<string, number> = {
-    stravia_core: 0,
-    integration: 1,
-  };
-  binaries.sort(
-    (a, b) =>
-      (priority[a.name] ?? 3) - (priority[b.name] ?? 3) ||
-      a.name.localeCompare(b.name),
-  );
+  const binaries = await loadRustBinaries(workspaceReady, desktopTestsReady);
   const servicesReady = await prepare(
     "release-server-and-harness",
     ["task", "--color=false", "build:test:services"],
@@ -607,8 +530,8 @@ try {
   );
   // 已编译的 Rust 测试不执行 Cargo/生成；可与隔离 feature graph 的真实 dev:server 并行。
   const rustOutcomes = Promise.allSettled(
-    binaries.length > 0
-      ? [runRustBinaries(binaries, workspaceReady, rustPostgresUrls)]
+    workspaceReady || desktopTestsReady
+      ? [runRustBinaries(binaries, rustPostgresUrls)]
       : [],
   );
   // dev:server 完成后才启动 doctests 与 WebUI，避免 Cargo 与 Paraglide 生成过程争用。
@@ -828,6 +751,41 @@ try {
       failures,
       "Full matrix failed; inspect per-suite logs",
     );
+}
+
+async function loadRustBinaries(
+  workspaceReady: boolean,
+  desktopTestsReady: boolean,
+) {
+  const binaries: RustBinary[] = [];
+  const seen = new Set<string>();
+  for (const [mode, ready] of [
+    ["workspace", workspaceReady],
+    ["desktop-tests", desktopTestsReady],
+  ] as const) {
+    if (!ready) continue;
+    const manifest = await Bun.file(
+      join(repository, "target", "test-artifacts", mode, "manifest.json"),
+    ).json();
+    for (const artifact of manifest.artifacts) {
+      if (seen.has(artifact.executable)) continue;
+      seen.add(artifact.executable);
+      binaries.push({ name: artifact.name, executable: artifact.executable });
+    }
+  }
+  const priority: Record<string, number> = {
+    stravia_core: 0,
+    integration: 1,
+  };
+  return binaries.sort(
+    (a, b) =>
+      (priority[a.name] ?? 3) - (priority[b.name] ?? 3) ||
+      a.name.localeCompare(b.name),
+  );
+}
+
+try {
+  await runMatrix();
 } catch (error) {
   failure = error;
 } finally {
