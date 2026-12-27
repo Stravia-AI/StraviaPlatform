@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use stravia_vendor_common::oauth;
 use stravia_vendor_sdk::{AuthResponse, AuthStep, guest::auth_failure, net::Request, state};
 use url::Url;
 
@@ -38,7 +39,7 @@ fn start(host: &GuestHost, redirect: String, state: String) -> Result<AuthRespon
         // 设备只绑定本次授权，不能使用尚未保存的 Provider 或共享安装标识。
         device: uuid::Uuid::new_v4().urn().to_string(),
     };
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(session.verifier.as_bytes()));
+    let challenge = oauth::pkce_s256_challenge(&session.verifier);
     let mut url = Url::parse("https://auth.openai.com/api/accounts/authorize").expect("static URL");
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
@@ -107,10 +108,7 @@ fn request(
             "content-type",
             b"application/x-www-form-urlencoded".to_vec(),
         );
-        url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs(params.iter().copied())
-            .finish()
-            .into_bytes()
+        oauth::encode_form(params).into_bytes()
     } else {
         Vec::new()
     };

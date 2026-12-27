@@ -219,11 +219,9 @@ fn conversation_branch(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| plugin_error(ErrorKind::Invalid, "invalid host atomic_admission_id"))?;
     let cell = state::open(Scope::Conversation, "kiro-branch-v1")?;
-    loop {
-        let snapshot = cell.load()?;
-        let inherited = snapshot
-            .payload
-            .as_deref()
+    use state::{AtomicCell, Update};
+    cell.update(|payload| {
+        let inherited = payload
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| plugin_error(ErrorKind::Trapped, "invalid Kiro branch state"))?;
@@ -234,14 +232,14 @@ fn conversation_branch(
                 .map(serde_json::to_vec)
                 .transpose()
                 .map_err(|_| plugin_error(ErrorKind::Trapped, "cannot encode Kiro branch state"))?;
-            match cell.compare_exchange(snapshot.revision, payload.as_deref()) {
-                Ok(()) => (),
-                Err(state::Error::Conflict) => continue,
-                Err(error) => return Err(error.into()),
-            }
+            Ok(Update::Write(
+                payload,
+                next.map(|branch| branch.conversation),
+            ))
+        } else {
+            Ok(Update::Keep(next.map(|branch| branch.conversation)))
         }
-        return Ok(next.map(|branch| branch.conversation));
-    }
+    })
 }
 
 fn infer(

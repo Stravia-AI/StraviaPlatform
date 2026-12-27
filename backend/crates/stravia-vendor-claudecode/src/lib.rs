@@ -103,9 +103,9 @@ fn prompt_id_for_turn(turn: usize) -> Result<String, PluginError> {
     )
     .map_err(PluginError::from)?;
     let fresh = uuid::Uuid::new_v4().to_string();
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        if let Some(bytes) = snapshot.payload.as_deref() {
+    use stravia_vendor_sdk::state::{AtomicCell, Update};
+    cell.update(|payload| {
+        if let Some(bytes) = payload {
             let existing: Value = serde_json::from_slice(bytes)
                 .map_err(|_| invalid("invalid Claude prompt state"))?;
             if existing.get("turn").and_then(Value::as_u64) == Some(turn as u64) {
@@ -113,17 +113,14 @@ fn prompt_id_for_turn(turn: usize) -> Result<String, PluginError> {
                     .get("id")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
+                    .map(Update::Keep)
                     .ok_or_else(|| invalid("invalid Claude prompt identity"));
             }
         }
         let bytes = serde_json::to_vec(&serde_json::json!({"turn": turn, "id": fresh}))
             .map_err(|_| invalid("cannot encode Claude prompt state"))?;
-        match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
-            Ok(()) => return Ok(fresh),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(bytes), fresh.clone()))
+    })
 }
 
 fn net_options() -> Options {
@@ -703,19 +700,14 @@ fn update_session(
     cell: &stravia_vendor_sdk::state::Cell,
     mut update: impl FnMut(&mut SessionStore) -> Result<bool, PluginError>,
 ) -> Result<(), PluginError> {
-    loop {
-        let snapshot = cell.load().map_err(PluginError::from)?;
-        let mut latest = SessionStore::from_bytes(snapshot.payload.as_deref()).map_err(invalid)?;
+    use stravia_vendor_sdk::state::{AtomicCell, Update};
+    cell.update(|payload| {
+        let mut latest = SessionStore::from_bytes(payload).map_err(invalid)?;
         if !update(&mut latest)? {
-            return Ok(());
+            return Ok(Update::Keep(()));
         }
-        let bytes = latest.to_bytes().map_err(invalid)?;
-        match cell.compare_exchange(snapshot.revision, Some(&bytes)) {
-            Ok(()) => return Ok(()),
-            Err(stravia_vendor_sdk::state::Error::Conflict) => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+        Ok(Update::Write(Some(latest.to_bytes().map_err(invalid)?), ()))
+    })
 }
 
 enum ThreadRejection {

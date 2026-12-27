@@ -412,7 +412,7 @@ pub(super) fn stabilize(session: &NativeSession, body: &mut Value) -> Result<(),
         .to_owned();
     let instruction_hash = digest(&Value::String(instructions.clone()))?;
     let cell = state::open(state::Scope::Conversation, "codex-lite-history")?;
-    loop {
+    state::retry_conflicts(|| {
         let snapshot = journal::load(&cell)?;
         let old: Option<Checkpoint> = snapshot
             .payload
@@ -530,7 +530,7 @@ pub(super) fn stabilize(session: &NativeSession, body: &mut Value) -> Result<(),
         if !retry {
             match journal::compare_exchange(&cell, snapshot.revision, Some(&encoded), head) {
                 Ok(()) => {}
-                Err(state::Error::Conflict) => continue,
+                Err(state::Error::Conflict) => return Ok(None),
                 Err(error) => return Err(error.into()),
             }
         }
@@ -573,6 +573,6 @@ pub(super) fn stabilize(session: &NativeSession, body: &mut Value) -> Result<(),
                 input.splice(at..at, update.items);
             }
         }
-        return Ok(());
-    }
+        Ok(Some(()))
+    })
 }

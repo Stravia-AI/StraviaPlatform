@@ -3,13 +3,10 @@
 //! 端点、client id、scope 与请求形态跟随 oh-my-pi v18.4.2 的
 //! `catalog/src/compat/rules/auth/anthropic.kdl` 与 `registry/oauth/anthropic.ts`。
 
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use stravia_vendor_common::oauth::{self, Callback, unix_millis};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
     read_http_body,
@@ -119,17 +116,17 @@ fn start(host: &GuestHost, redirect_uri: String) -> Result<AuthResponse, PluginE
     if redirect_uri.trim().is_empty() {
         return Err(invalid("OAuth start requires a redirect URI"));
     }
-    let state = hex(&random_bytes::<16>());
-    let code_verifier = base64url(&random_bytes::<96>());
-    let code_challenge = base64url(&Sha256::digest(code_verifier.as_bytes()));
-    host.write_private_state(
-        &serde_json::to_vec(&AuthState {
+    let state = oauth::random_hex(1);
+    let code_verifier = oauth::random_base64url::<96>();
+    let code_challenge = oauth::pkce_s256_challenge(&code_verifier);
+    oauth::write_state(
+        host,
+        &AuthState {
             version: 1,
             code_verifier,
             state: state.clone(),
             redirect_uri: redirect_uri.clone(),
-        })
-        .map_err(|_| invalid("OAuth state could not be encoded"))?,
+        },
     )?;
     Ok(AuthResponse::Authorization {
         url: authorize_url(&redirect_uri, &code_challenge, &state),
@@ -141,26 +138,24 @@ fn start(host: &GuestHost, redirect_uri: String) -> Result<AuthResponse, PluginE
 }
 
 fn authorize_url(redirect_uri: &str, code_challenge: &str, state: &str) -> String {
-    let query = [
-        ("client_id", CLIENT_ID),
-        ("response_type", "code"),
-        ("redirect_uri", redirect_uri),
-        ("scope", SCOPE),
-        ("code_challenge", code_challenge),
-        ("code_challenge_method", "S256"),
-        ("state", state),
-        ("code", "true"),
-    ]
-    .iter()
-    .map(|(key, value)| format!("{key}={}", form_encode(value)))
-    .collect::<Vec<_>>()
-    .join("&");
-    format!("{AUTHORIZE_URL}?{query}")
+    oauth::build_url(
+        AUTHORIZE_URL,
+        &[
+            ("client_id", CLIENT_ID),
+            ("response_type", "code"),
+            ("redirect_uri", redirect_uri),
+            ("scope", SCOPE),
+            ("code_challenge", code_challenge),
+            ("code_challenge_method", "S256"),
+            ("state", state),
+            ("code", "true"),
+        ],
+    )
 }
 
 fn exchange(host: &GuestHost, callback_url: String) -> Result<AuthResponse, PluginError> {
     let state = read_state(host)?;
-    let callback = parse_callback(&callback_url)?;
+    let callback = Callback::Query.parse(&callback_url)?;
     if callback.get("state").map(String::as_str) != Some(state.state.as_str()) {
         return Err(auth_error("Claude OAuth callback state mismatch"));
     }
@@ -390,100 +385,13 @@ fn fetch_bootstrap(host: &GuestHost, access_token: &str) -> Option<BootstrapAcco
 }
 
 fn read_state(host: &GuestHost) -> Result<AuthState, PluginError> {
-    let bytes = host
-        .read_private_state()?
-        .ok_or_else(|| auth_error("Claude OAuth session state is missing"))?;
-    let state: AuthState = serde_json::from_slice(&bytes)
-        .map_err(|_| auth_error("Claude OAuth session state is invalid"))?;
+    let state: AuthState = oauth::read_state(host, "Claude OAuth", ErrorKind::Auth)?;
     if state.version != 1 {
         return Err(auth_error(
             "Claude OAuth session state version is unsupported",
         ));
     }
     Ok(state)
-}
-
-/// 宿主的 Wasm 运行时为 `uuid` v4 提供密码学随机源；每个 v4 UUID 贡献 122
-/// 位随机量，这里只取足够字节，不依赖额外的随机数 crate。
-fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut bytes = [0_u8; N];
-    for chunk in bytes.chunks_mut(16) {
-        let uuid = uuid::Uuid::new_v4();
-        chunk.copy_from_slice(&uuid.as_bytes()[..chunk.len()]);
-    }
-    bytes
-}
-
-fn base64url(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// `application/x-www-form-urlencoded`：与浏览器 `URLSearchParams` 相同，空格
-/// 编码为 `+`，只保留 `*-._` 与字母数字。
-fn form_encode(value: &str) -> String {
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
-                encoded.push(char::from(byte));
-            }
-            b' ' => encoded.push('+'),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    encoded
-}
-
-fn parse_callback(url: &str) -> Result<BTreeMap<String, String>, PluginError> {
-    let raw = url.trim();
-    if raw.is_empty() || !raw.contains("://") {
-        return Err(invalid("OAuth callback must be an absolute URL"));
-    }
-    let mut values = BTreeMap::new();
-    let Some((_, query)) = raw.split_once('?') else {
-        return Ok(values);
-    };
-    for pair in query.split('#').next().unwrap_or(query).split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        values
-            .entry(form_decode(key)?)
-            .or_insert(form_decode(value)?);
-    }
-    Ok(values)
-}
-
-fn form_decode(value: &str) -> Result<String, PluginError> {
-    let bytes = value.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => decoded.push(b' '),
-            b'%' => {
-                let hex = bytes
-                    .get(index + 1..index + 3)
-                    .and_then(|hex| std::str::from_utf8(hex).ok())
-                    .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-                    .ok_or_else(|| invalid("OAuth callback contains invalid percent-encoding"))?;
-                decoded.push(hex);
-                index += 2;
-            }
-            byte => decoded.push(byte),
-        }
-        index += 1;
-    }
-    String::from_utf8(decoded).map_err(|_| invalid("OAuth callback is not valid UTF-8"))
-}
-
-fn unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -538,12 +446,12 @@ mod tests {
 
     #[test]
     fn callback_parsing_decodes_query_and_ignores_fragment() {
-        let values =
-            parse_callback("http://localhost:54545/callback?code=a%2Bb+c&state=s#fragment")
-                .unwrap();
+        let values = Callback::Query
+            .parse("http://localhost:54545/callback?code=a%2Bb+c&state=s#fragment")
+            .unwrap();
         assert_eq!(values["code"], "a+b c");
         assert_eq!(values["state"], "s");
-        assert!(parse_callback("code#state").is_err());
+        assert!(Callback::Query.parse("code#state").is_err());
     }
 
     #[test]

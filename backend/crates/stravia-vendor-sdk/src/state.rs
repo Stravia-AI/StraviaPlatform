@@ -147,6 +147,67 @@ impl Cell {
     }
 }
 
+/// 单次计算的结果。`Keep` 不改写原始字节，`Write(None, ..)` 写入删除标记。
+pub enum Update<T> {
+    Keep(T),
+    Write(Option<Vec<u8>>, T),
+}
+
+/// 每次冲突都必须重新加载并计算；仅在 CAS 冲突时返回 `Ok(None)`。
+/// 带 journal head 的更新也共用此上限，不能在重试路径中重发外部请求。
+pub fn retry_conflicts<T>(
+    mut attempt: impl FnMut() -> Result<Option<T>, crate::PluginError>,
+) -> Result<T, crate::PluginError> {
+    const MAX_CAS_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_CAS_ATTEMPTS {
+        if let Some(result) = attempt()? {
+            return Ok(result);
+        }
+    }
+    Err(Error::Conflict.into())
+}
+
+/// 宿主 cell 与本地测试替身共用同一条更新路径。
+pub trait AtomicCell {
+    fn load(&self) -> Result<Snapshot, Error>;
+    fn compare_exchange(&self, revision: u64, payload: Option<&[u8]>) -> Result<(), Error>;
+
+    /// `reduce` 必须可重放；仅返回最终成功或无需写入那一次的结果。
+    fn update<T>(
+        &self,
+        mut reduce: impl FnMut(Option<&[u8]>) -> Result<Update<T>, crate::PluginError>,
+    ) -> Result<T, crate::PluginError> {
+        retry_conflicts(|| {
+            let snapshot = self.load()?;
+            match reduce(snapshot.payload.as_deref())? {
+                Update::Keep(result) => Ok(Some(result)),
+                Update::Write(payload, result) => {
+                    // 尚未创建的 cell 与已删除的 cell 都没有 payload，不能跳过首次删除。
+                    if snapshot.payload == payload && (payload.is_some() || snapshot.revision != 0)
+                    {
+                        return Ok(Some(result));
+                    }
+                    match self.compare_exchange(snapshot.revision, payload.as_deref()) {
+                        Ok(()) => Ok(Some(result)),
+                        Err(Error::Conflict) => Ok(None),
+                        Err(error) => Err(error.into()),
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl AtomicCell for Cell {
+    fn load(&self) -> Result<Snapshot, Error> {
+        Cell::load(self)
+    }
+
+    fn compare_exchange(&self, revision: u64, payload: Option<&[u8]>) -> Result<(), Error> {
+        Cell::compare_exchange(self, revision, payload)
+    }
+}
+
 /// Immutable journal entries and atomic cell/head snapshots.
 ///
 /// Journal handles are operation-bound host resources and are released on drop.
@@ -226,6 +287,74 @@ pub mod journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Contended(std::cell::Cell<u64>);
+
+    impl AtomicCell for Contended {
+        fn load(&self) -> Result<Snapshot, Error> {
+            let revision = self.0.get();
+            Ok(Snapshot {
+                revision,
+                payload: Some(revision.to_le_bytes().to_vec()),
+            })
+        }
+
+        fn compare_exchange(&self, revision: u64, payload: Option<&[u8]>) -> Result<(), Error> {
+            assert_eq!(revision, self.0.get());
+            assert!(payload.is_none());
+            self.0.set(revision + 1);
+            Err(Error::Conflict)
+        }
+    }
+
+    #[test]
+    fn update_reloads_after_conflicts_and_skips_identical_writes() {
+        let cell = Contended(0.into());
+        let result = cell
+            .update(|payload| {
+                let bytes = payload.unwrap();
+                if bytes == 2_u64.to_le_bytes() {
+                    Ok(Update::Write(Some(bytes.to_vec()), true))
+                } else {
+                    Ok(Update::Write(None, false))
+                }
+            })
+            .unwrap();
+        assert!(result);
+        assert_eq!(cell.0.get(), 2);
+    }
+
+    #[test]
+    fn deleting_a_missing_cell_creates_a_tombstone_once() {
+        struct Missing(std::cell::Cell<u64>);
+        impl AtomicCell for Missing {
+            fn load(&self) -> Result<Snapshot, Error> {
+                Ok(Snapshot {
+                    revision: self.0.get(),
+                    payload: None,
+                })
+            }
+
+            fn compare_exchange(&self, revision: u64, payload: Option<&[u8]>) -> Result<(), Error> {
+                assert!(payload.is_none());
+                self.0.set(revision + 1);
+                Ok(())
+            }
+        }
+        let cell = Missing(0.into());
+        for _ in 0..2 {
+            cell.update(|_| Ok(Update::Write(None, ()))).unwrap();
+            assert_eq!(cell.0.get(), 1);
+        }
+    }
+
+    #[test]
+    fn persistent_conflicts_exhaust_the_budget() {
+        let cell = Contended(0.into());
+        let error = cell.update(|_| Ok(Update::Write(None, ()))).unwrap_err();
+        assert_eq!(cell.0.get(), 8);
+        assert_eq!(error.message, Error::Conflict.to_string());
+    }
 
     #[test]
     fn host_errors_preserve_code_and_message() {

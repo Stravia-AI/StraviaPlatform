@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use stravia_vendor_common::oauth::{self, Callback, encode_rfc3986, unix_millis};
 use stravia_vendor_sdk::{
     AuthRequest, AuthResponse, AuthStep, ErrorKind, GuestHost, PluginError, ProviderSnapshot,
 };
@@ -70,8 +70,7 @@ fn start(
         return Err(invalid("OAuth start requires a redirect URI and state"));
     }
     let code_verifier = generate_verifier();
-    let code_challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(Sha256::digest(code_verifier.as_bytes()));
+    let code_challenge = oauth::pkce_s256_challenge(&code_verifier);
     let auth_state = AuthState {
         version: 1,
         code_verifier,
@@ -79,26 +78,20 @@ fn start(
         redirect_uri: redirect_uri.clone(),
         account_id: None,
     };
-    host.write_private_state(
-        &serde_json::to_vec(&auth_state)
-            .map_err(|_| invalid("OAuth state could not be encoded"))?,
-    )?;
-    let url = build_url(
-        AUTHORIZE_URL,
-        &[
-            ("response_type", "code"),
-            ("client_id", CLIENT_ID),
-            ("redirect_uri", &redirect_uri),
-            ("scope", SCOPE),
-            ("code_challenge", &code_challenge),
-            ("code_challenge_method", "S256"),
-            ("state", &state),
-            ("id_token_add_organizations", "true"),
-            ("codex_cli_simplified_flow", "true"),
-        ],
-    );
+    oauth::write_state(host, &auth_state)?;
+    let query = encode_rfc3986(&[
+        ("response_type", "code"),
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", &redirect_uri),
+        ("scope", SCOPE),
+        ("code_challenge", &code_challenge),
+        ("code_challenge_method", "S256"),
+        ("state", &state),
+        ("id_token_add_organizations", "true"),
+        ("codex_cli_simplified_flow", "true"),
+    ]);
     Ok(AuthResponse::Authorization {
-        url,
+        url: format!("{AUTHORIZE_URL}?{query}"),
         user_code: None,
         verification_uri: Some("https://auth.openai.com".into()),
         interval_seconds: None,
@@ -108,7 +101,7 @@ fn start(
 
 fn exchange(host: &GuestHost, callback_url: String) -> Result<AuthResponse, PluginError> {
     let mut state = read_state(host)?;
-    let callback = parse_callback(&callback_url)?;
+    let callback = Callback::QueryAndFragment.parse(&callback_url)?;
     if callback.get("state").map(String::as_str) != Some(state.state.as_str()) {
         return Err(auth_error("OpenAI OAuth callback state mismatch"));
     }
@@ -122,7 +115,7 @@ fn exchange(host: &GuestHost, callback_url: String) -> Result<AuthResponse, Plug
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| auth_error("OpenAI OAuth callback omitted authorization code"))?;
-    let form = encode_form(&[
+    let form = encode_rfc3986(&[
         ("grant_type", "authorization_code"),
         ("code", code),
         ("redirect_uri", &state.redirect_uri),
@@ -166,7 +159,7 @@ fn refresh_with_token(
             "OpenAI OAuth refresh token is missing or malformed",
         ));
     }
-    let form = encode_form(&[
+    let form = encode_rfc3986(&[
         ("grant_type", "refresh_token"),
         ("client_id", CLIENT_ID),
         ("refresh_token", refresh_token),
@@ -299,11 +292,7 @@ fn credentials_response(
 }
 
 fn read_state(host: &GuestHost) -> Result<AuthState, PluginError> {
-    let bytes = host
-        .read_private_state()?
-        .ok_or_else(|| auth_error("OpenAI OAuth session state is missing"))?;
-    let state: AuthState = serde_json::from_slice(&bytes)
-        .map_err(|_| auth_error("OpenAI OAuth session state is invalid"))?;
+    let state: AuthState = oauth::read_state(host, "OpenAI OAuth", ErrorKind::Auth)?;
     if state.version != 1 {
         return Err(auth_error(
             "OpenAI OAuth session state version is unsupported",
@@ -313,12 +302,7 @@ fn read_state(host: &GuestHost) -> Result<AuthState, PluginError> {
 }
 
 pub(super) fn generate_verifier() -> String {
-    format!(
-        "{}{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple(),
-    )
+    oauth::random_hex(3)
 }
 
 pub(crate) fn account_id_from_jwt(token: &str) -> Option<String> {
@@ -358,11 +342,7 @@ pub(crate) fn supports_builtin_image_model(provider: &ProviderSnapshot) -> bool 
 }
 
 fn jwt_auth_claim(token: &str, claim: &str) -> Option<String> {
-    let payload = token.split('.').nth(1)?;
-    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .ok()?;
-    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    let claims = oauth::unverified_jwt_claims(token, false)?;
     let nested_pointer = format!("/https:~1~1api.openai.com~1auth/{claim}");
     let flat_key = format!("https://api.openai.com/auth.{claim}");
     claims
@@ -372,96 +352,6 @@ fn jwt_auth_claim(token: &str, claim: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
-}
-
-fn build_url(base: &str, params: &[(&str, &str)]) -> String {
-    format!(
-        "{base}?{}",
-        params
-            .iter()
-            .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
-            .collect::<Vec<_>>()
-            .join("&")
-    )
-}
-
-fn encode_form(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn parse_callback(url: &str) -> Result<BTreeMap<String, String>, PluginError> {
-    let raw = url.trim();
-    if raw.is_empty() || !raw.contains("://") {
-        return Err(invalid("OAuth callback must be an absolute URL"));
-    }
-    let mut values = BTreeMap::new();
-    for section in [
-        raw.split_once('?')
-            .map(|(_, value)| value.split('#').next().unwrap_or(value)),
-        raw.split_once('#').map(|(_, value)| value),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for pair in section.split('&') {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            values
-                .entry(percent_decode(key)?)
-                .or_insert(percent_decode(value)?);
-        }
-    }
-    Ok(values)
-}
-
-fn percent_encode(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
-fn percent_decode(value: &str) -> Result<String, PluginError> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let raw = value.as_bytes();
-    let mut index = 0;
-    while index < raw.len() {
-        match raw[index] {
-            b'+' => {
-                bytes.push(b' ');
-                index += 1;
-            }
-            b'%' if index + 2 < raw.len() => {
-                let hex = std::str::from_utf8(&raw[index + 1..index + 3])
-                    .ok()
-                    .and_then(|value| u8::from_str_radix(value, 16).ok())
-                    .ok_or_else(|| invalid("OAuth callback contains invalid percent encoding"))?;
-                bytes.push(hex);
-                index += 3;
-            }
-            b'%' => return Err(invalid("OAuth callback contains invalid percent encoding")),
-            byte => {
-                bytes.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| invalid("OAuth callback is not UTF-8"))
-}
-
-fn unix_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
