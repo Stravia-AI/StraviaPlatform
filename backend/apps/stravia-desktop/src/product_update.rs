@@ -76,7 +76,7 @@ enum DownloadedUpdate {
 }
 
 #[derive(Debug)]
-enum InstallFailure {
+pub(super) enum InstallFailure {
     Failed(String),
     RestartRequired(String),
 }
@@ -455,99 +455,10 @@ async fn download_verified_update(
     Ok((update, bytes, downloaded_bytes, atomic_optional(&total)))
 }
 
-#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
-enum SidecarPause {
-    #[cfg(all(windows, not(feature = "desktop-e2e")))]
-    WorkerOnly(crate::worker_sidecar::supervisor::UpdatePause),
-    WithPostgres(crate::pg_sidecar::PgUpdatePause),
-}
-
-#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
-impl SidecarPause {
-    async fn finish(self, result: Result<(), String>) -> Result<(), InstallFailure> {
-        let Err(install) = result else {
-            match self {
-                #[cfg(all(windows, not(feature = "desktop-e2e")))]
-                Self::WorkerOnly(worker) => worker.commit(),
-                Self::WithPostgres(guard) => guard.commit(),
-            }
-            return Ok(());
-        };
-        let rollback = match self {
-            #[cfg(all(windows, not(feature = "desktop-e2e")))]
-            Self::WorkerOnly(worker) => worker.rollback().await.map(|()| false),
-            Self::WithPostgres(guard) => guard
-                .rollback()
-                .await
-                .map(|outcome| outcome.restart_required()),
-        };
-        match rollback {
-            Ok(true) => Err(InstallFailure::RestartRequired(install)),
-            Ok(false) => Err(InstallFailure::Failed(install)),
-            Err(error) => Err(InstallFailure::Failed(format!(
-                "{install}; sidecar recovery failed: {error:#}. Restart Desktop."
-            ))),
-        }
-    }
-}
-
-#[cfg(any(test, all(windows, not(feature = "desktop-e2e"))))]
-async fn drain_for_update<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    gateway: &Gateway,
-    shutdown_http: impl Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
-    // 授权长轮询不监听 Gateway 取消令牌，必须先结束审批再等待 HTTP 排空。
-    if let Some(approvals) = app.try_state::<crate::cli_approval::Approvals>() {
-        approvals.shutdown();
-    }
-    shutdown_http.await?;
-    app.state::<crate::commands::NativeAdminSession>()
-        .revoke()
-        .await
-        .map_err(|_| anyhow::anyhow!("cannot revoke desktop administrator session"))?;
-    gateway.shutdown().await;
-    Ok(())
-}
-
 #[cfg(all(windows, not(feature = "desktop-e2e")))]
-async fn pause_sidecar_for_update(
-    app: &AppHandle,
-    gateway: &Gateway,
-    drained: &mut bool,
-) -> Result<SidecarPause, String> {
-    let pg = app.try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>();
-    let worker = app
-        .state::<Arc<crate::worker_sidecar::supervisor::DesktopWorkerSupervisor>>()
-        .pause_for_update()
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(pg) = pg else {
-        return Ok(SidecarPause::WorkerOnly(worker));
-    };
-    // Windows 每次启动 PG 都轮换凭据，旧 Gateway 必须在 PG 停机前排空。
-    // 重启事件沿用 lib.rs 的退出清理，释放实例锁后由新进程重建完整运行时。
-    let drain = async {
-        *drained = true;
-        drain_for_update(app, gateway, async {
-            let runtime = app.state::<Arc<crate::DesktopGatewayRuntime>>();
-            runtime.request_shutdown();
-            gateway.request_shutdown();
-            runtime.shutdown().await
-        })
-        .await
-    };
-    let restart_app = app.clone();
-    use crate::pg_sidecar::update_guard::PauseForUpdate;
-    pg.pause_with_worker(
-        Some(Box::new(worker)),
-        Some(Box::pin(drain)),
-        Some(Box::new(move || restart_app.request_restart())),
-    )
-    .await
-    .map(SidecarPause::WithPostgres)
-    .map_err(|error| format!("{error:#}"))
-}
+use crate::lifecycle::pause_sidecar_for_update;
+#[cfg(test)]
+use crate::lifecycle::{Lifecycle, SidecarPause};
 
 #[tauri::command]
 pub async fn install_product_update(
@@ -571,7 +482,7 @@ pub async fn install_product_update(
         DownloadedUpdate::Verified { update, bytes } => {
             let install_update = (*update).clone();
             #[cfg(windows)]
-            let pause = pause_sidecar_for_update(&app, &gateway, &mut drained).await;
+            let pause = pause_sidecar_for_update(&app, &mut drained).await;
             #[cfg(not(windows))]
             let pause = Ok::<(), String>(());
             match tokio::task::spawn_blocking(move || {
@@ -947,11 +858,13 @@ mod tests {
                     .status(),
                 reqwest::StatusCode::CONFLICT
             );
-            drain_for_update(app.handle(), &gateway, async {
-                gateway.request_shutdown();
-                server.shutdown().await
-            })
-            .await?;
+            assert!(app.manage(gateway.clone()));
+            Lifecycle::installed(app.handle())
+                .drain_for_update(async {
+                    assert!(gateway.shutdown_token().is_cancelled());
+                    server.shutdown().await
+                })
+                .await?;
             assert_eq!(
                 requests.next().await.expect("pending request")?.status(),
                 reqwest::StatusCode::SERVICE_UNAVAILABLE

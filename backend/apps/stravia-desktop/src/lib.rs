@@ -5,6 +5,12 @@ mod desktop_gateway_runtime;
 mod desktop_icons;
 mod host;
 pub use host::{DesktopHostConfig, DesktopHostHooks};
+#[macro_use]
+mod ipc;
+pub use ipc::DESKTOP_COMMANDS;
+mod lifecycle;
+use lifecycle::shutdown_desktop;
+
 pub mod legacy_upgrade;
 pub mod pg_sidecar;
 mod product_update;
@@ -27,7 +33,7 @@ use stravia_admin::identity::AdminAuth;
 use stravia_core::{Gateway, config::GatewayConfig, data_paths::DataPaths};
 use stravia_server::build_http_app;
 use tauri::{
-    Emitter, Manager,
+    Emitter, Manager, generate_handler,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     webview::DownloadEvent,
@@ -333,44 +339,7 @@ fn run_desktop(
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            startup::get_desktop_startup_state,
-            commands::get_legacy_backup_notice,
-            commands::delete_legacy_backup,
-            commands::export_migration_report,
-            startup::restart_desktop,
-            startup::exit_desktop,
-            startup::open_desktop_logs,
-            commands::get_admin_session,
-            cli_approval::get_cli_approval,
-            cli_approval::decide_cli_approval,
-            commands::reset_provider_allowance,
-            commands::get_server_port,
-            commands::get_desktop_port_state,
-            commands::set_desktop_fixed_port,
-            commands::recheck_desktop_fixed_port,
-            commands::set_desktop_external_access,
-            commands::get_desktop_client_settings,
-            commands::set_desktop_launch_at_login,
-            commands::set_desktop_silent_start,
-            commands::plan_connect_client,
-            commands::apply_connect_client,
-            commands::set_desktop_locale,
-            product_update::get_desktop_update_state,
-            product_update::download_product_update,
-            product_update::install_product_update,
-            worker_sidecar::commands::get_desktop_worker_state,
-            worker_sidecar::commands::enable_desktop_worker,
-            worker_sidecar::commands::disable_desktop_worker,
-            worker_sidecar::commands::restart_desktop_worker,
-            worker_sidecar::commands::pick_desktop_worker_path,
-            worker_sidecar::commands::open_desktop_worker_logs,
-            worker_sidecar::commands::check_desktop_worker_core_update,
-            worker_sidecar::commands::install_desktop_worker_core_update,
-            worker_sidecar::commands::import_desktop_worker_offline_package,
-            worker_sidecar::commands::migrate_desktop_worker_runtime_root,
-            worker_sidecar::commands::purge_desktop_worker_storage,
-        ])
+        .invoke_handler(desktop_commands!(generate_handler))
         .build(context);
 
     let application = match application {
@@ -440,71 +409,6 @@ fn run_desktop(
             }
         }
     });
-}
-
-async fn shutdown_sidecar_before_http<F, Fut>(
-    supervisor: Option<&Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>,
-    shutdown_http: F,
-) where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ()>,
-{
-    // 必须在停止 HTTP 服务前先向 Sidecar 发 ServerGoingAway + 关闭 stdin，
-    // 给予 5 秒优雅排空窗口，超时强杀整棵进程树。
-    if let Some(supervisor) = supervisor {
-        supervisor.shutdown().await;
-    }
-    shutdown_http().await;
-}
-
-pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupController) {
-    startup.request_shutdown();
-    startup.wait_for_initialization().await;
-    if let Some(approvals) = app.try_state::<cli_approval::Approvals>() {
-        approvals.shutdown();
-    }
-    let supervisor = app.try_state::<Arc<worker_sidecar::supervisor::DesktopWorkerSupervisor>>();
-    shutdown_sidecar_before_http(supervisor.as_deref(), || async {
-        if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>() {
-            runtime.request_shutdown();
-        }
-        // 手动同步 HTTP 请求也在等待后台发现，必须先取消发现才能正常排空。
-        if let Some(gateway) = app.try_state::<Gateway>() {
-            gateway.request_shutdown();
-        }
-        if let Some(runtime) = app.try_state::<Arc<DesktopGatewayRuntime>>()
-            && runtime.shutdown().await.is_err()
-        {
-            tracing::warn!("desktop HTTP runtime did not stop cleanly");
-            startup.diagnostics().record(
-                "WARN",
-                "http",
-                "desktop HTTP runtime did not stop cleanly during shutdown",
-            );
-        }
-    })
-    .await;
-    if let Some(session) = app.try_state::<commands::NativeAdminSession>()
-        && session.revoke().await.is_err()
-    {
-        tracing::warn!("native administrator session revocation failed during shutdown");
-        startup.diagnostics().record(
-            "WARN",
-            "session",
-            "native administrator session revocation failed during shutdown",
-        );
-    }
-    if let Some(gateway) = app.try_state::<Gateway>() {
-        gateway.shutdown().await;
-    }
-    let pg = app.try_state::<Arc<pg_sidecar::PgSidecarSupervisor>>();
-    shutdown_postgres(pg.as_deref().map(Arc::as_ref), startup).await;
-    startup.mark_clean_shutdown();
-    // 必须在 request_restart() 拉起新实例前释放目录独占锁，否则 macOS `open -n`
-    // 在旧进程 exit(0) 之前启动新进程，会直接撞上 DataPaths::lock() 冲突进入恢复页。
-    if let Some(lock) = app.try_state::<InstanceLock>() {
-        lock.release();
-    }
 }
 
 struct InstanceLock(parking_lot::Mutex<Option<std::fs::File>>);
@@ -615,6 +519,8 @@ async fn initialize_desktop(
     let mut gateway = None;
     let mut session = None;
     let mut runtime = None;
+    let mut approvals = None;
+    let mut worker = None;
     let mut installed = false;
 
     let result: anyhow::Result<()> = async {
@@ -700,6 +606,7 @@ async fn initialize_desktop(
             return Ok(());
         }
 
+        lifecycle::ensure_available(&app)?;
         let endpoint = {
             stage = StartupStage::DatabaseUpgrade;
             startup.stage(&app, stage);
@@ -814,6 +721,7 @@ async fn initialize_desktop(
         startup.stage(&app, stage);
         let mut http = host::http_config(routes, admin_auth);
         http.extensions = cli_approval::install(&app, gateway_ref, http.admin_auth.clone(), http.extensions)?;
+        approvals = Some(app.state::<cli_approval::Approvals>());
         let app_router = build_http_app(Gateway::clone(gateway_ref), http)
             .layer(axum::middleware::map_response_with_state(app.clone(), cli_approval::notify_step_up));
         let state_root = host.state_root(&data_dir);
@@ -877,25 +785,6 @@ async fn initialize_desktop(
         if startup.is_shutting_down() {
             return Ok(());
         }
-        anyhow::ensure!(
-            app.try_state::<Arc<dyn desktop_gateway_runtime::DesktopPreferenceStore>>()
-                .is_none()
-                && app.try_state::<Gateway>().is_none()
-                && app.try_state::<commands::NativeAdminSession>().is_none()
-                && app.try_state::<Arc<DesktopGatewayRuntime>>().is_none()
-                && app
-                    .try_state::<product_update::DesktopUpdateState>()
-                    .is_none(),
-            "desktop business state was already installed"
-        );
-        let native_session = session
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("native session state is missing"))?;
-        let port_installed = app.manage(Arc::clone(&port_store));
-        let gateway_installed = app.manage(Gateway::clone(gateway_ref));
-        let runtime_installed = app.manage(Arc::clone(runtime_ref));
-        let update_installed = app.manage(product_update::DesktopUpdateState::default());
-        let session_installed = app.manage(native_session);
         let default_worker_runtime_root =
             worker_sidecar::WorkerLayout::default_runtime_root(&app, &state_root);
         let worker_state_dir = worker_sidecar::WorkerLayout::state_dir_for_data_dir(&state_root);
@@ -908,16 +797,8 @@ async fn initialize_desktop(
             worker_state_dir,
             environment.updater_url.as_deref(),
         );
-        let worker_installed = app.manage(Arc::clone(&worker_supervisor));
-        anyhow::ensure!(
-            port_installed
-                && gateway_installed
-                && runtime_installed
-                && update_installed
-                && session_installed
-                && worker_installed,
-            "desktop business state installation raced with another initializer"
-        );
+        worker = Some(Arc::clone(&worker_supervisor));
+        lifecycle::install(&app, &port_store, gateway_ref, runtime_ref, &worker_supervisor, &mut session)?;
         installed = true;
         if startup.is_shutting_down() {
             return Ok(());
@@ -989,13 +870,15 @@ async fn initialize_desktop(
     .await;
 
     if !installed {
-        cleanup_partial_startup(
-            runtime.as_ref(),
-            session.as_ref(),
-            gateway.as_ref(),
-            pg_supervisor.as_deref(),
-            &startup,
-        )
+        lifecycle::Lifecycle {
+            approvals: approvals.as_deref(),
+            worker: worker.as_ref(),
+            runtime: runtime.as_deref(),
+            session: session.as_ref(),
+            gateway: gateway.as_ref(),
+            pg: pg_supervisor.as_ref(),
+        }
+        .shutdown(&startup)
         .await;
     }
     if startup.is_shutting_down() && !installed {
@@ -1010,54 +893,6 @@ async fn initialize_desktop(
         if !startup.is_shutting_down() {
             show_main_window(&app);
         }
-    }
-}
-
-async fn cleanup_partial_startup(
-    runtime: Option<&Arc<DesktopGatewayRuntime>>,
-    session: Option<&commands::NativeAdminSession>,
-    gateway: Option<&Gateway>,
-    pg: Option<&pg_sidecar::PgSidecarSupervisor>,
-    startup: &StartupController,
-) {
-    if let Some(runtime) = runtime
-        && runtime.shutdown().await.is_err()
-    {
-        tracing::warn!("partial desktop HTTP runtime did not stop cleanly");
-        startup.diagnostics().record(
-            "WARN",
-            "http",
-            "partial desktop HTTP runtime did not stop cleanly",
-        );
-    }
-    if let Some(session) = session
-        && session.revoke().await.is_err()
-    {
-        tracing::warn!("partial native administrator session revocation failed");
-        startup.diagnostics().record(
-            "WARN",
-            "session",
-            "partial native administrator session revocation failed",
-        );
-    }
-    if let Some(gateway) = gateway {
-        gateway.shutdown().await;
-    }
-    shutdown_postgres(pg, startup).await;
-}
-
-async fn shutdown_postgres(
-    pg: Option<&pg_sidecar::PgSidecarSupervisor>,
-    startup: &StartupController,
-) {
-    if let Some(pg) = pg
-        && matches!(
-            pg.shutdown().await,
-            Err(_) | Ok(pg_sidecar::ShutdownOutcome::Immediate)
-        )
-    {
-        tracing::warn!("desktop PostgreSQL did not stop cleanly");
-        startup.record_pg_shutdown_failure();
     }
 }
 
@@ -1488,7 +1323,8 @@ fn show_native_fatal_error(product: &str, _message: &str) {
 mod tests {
     use super::{
         DesktopHostConfig, InstanceLock, StartupController, StartupDiagnostics,
-        prepare_desktop_data, shutdown_sidecar_before_http,
+        lifecycle::{Lifecycle, shutdown_postgres},
+        prepare_desktop_data,
     };
     use stravia_core::data_paths::DataPaths;
 
@@ -1502,11 +1338,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_preinstalled_postgres_before_initialization() -> anyhow::Result<()> {
+        use tauri::Manager;
+        let root = tempfile::tempdir()?;
+        let app = tauri::test::mock_app();
+        super::lifecycle::ensure_available(app.handle())?;
+        let pg = std::sync::Arc::new(super::pg_sidecar::PgSidecarSupervisor::new(
+            root.path(),
+            root.path(),
+        ));
+        assert!(app.manage(pg));
+        assert!(super::lifecycle::ensure_available(app.handle()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_startup_cancels_discovery_before_http_drain() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let startup = early_startup(&dir);
+        let builder = stravia_core::GatewayBuilder::new(stravia_core::config::GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            catalog_background_refresh: false,
+            marketplace_background_refresh: false,
+            allowance_background_refresh: false,
+            ..Default::default()
+        });
+        let (gateway, _) = super::host::build_gateway(&(), builder).await?;
+        let cancel = gateway.shutdown_token();
+        assert!(!cancel.is_cancelled());
+        Lifecycle {
+            gateway: Some(&gateway),
+            ..Default::default()
+        }
+        .shutdown_with_http(&startup, async {
+            assert!(cancel.is_cancelled());
+            Ok(())
+        })
+        .await;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires STRAVIA_TEST_PG_BIN"]
     async fn partial_startup_stops_pg_sidecar_before_clean_shutdown() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").expect("test PG runtime");
-        let pg = super::pg_sidecar::PgSidecarSupervisor::new(dir.path(), bin);
+        let pg = std::sync::Arc::new(super::pg_sidecar::PgSidecarSupervisor::new(dir.path(), bin));
         for cancelled in [false, true] {
             let startup = early_startup(&dir);
             let marker = startup
@@ -1518,11 +1395,16 @@ mod tests {
             if cancelled {
                 startup.request_shutdown();
             }
-            super::cleanup_partial_startup(None, None, None, Some(&pg), &startup).await;
+            Lifecycle {
+                pg: Some(&pg),
+                ..Default::default()
+            }
+            .shutdown(&startup)
+            .await;
             assert!(pg.try_socket_or_dsn().is_none());
             assert!(!dir.path().join("pg-data/18/postmaster.pid").try_exists()?);
             assert!(marker.is_file());
-            super::shutdown_postgres(Some(&pg), &startup).await;
+            shutdown_postgres(Some(&pg), &startup).await;
             startup.mark_clean_shutdown();
             assert!(!marker.try_exists()?);
         }
@@ -1538,8 +1420,13 @@ mod tests {
         std::fs::rename(&state, dir.path().join("saved-state"))?;
         std::fs::create_dir(&state)?;
         startup.request_shutdown();
-        super::cleanup_partial_startup(None, None, None, Some(&pg), &startup).await;
-        super::shutdown_postgres(Some(&pg), &startup).await;
+        Lifecycle {
+            pg: Some(&pg),
+            ..Default::default()
+        }
+        .shutdown(&startup)
+        .await;
+        shutdown_postgres(Some(&pg), &startup).await;
         startup.mark_clean_shutdown();
         assert!(marker.is_file());
         Ok(())
@@ -1783,22 +1670,37 @@ mod tests {
             Arc::new(LocalActiveCoreProvider),
             Arc::new(NoopSink),
         );
+        use tauri::Manager;
+        let app = tauri::test::mock_app();
+        assert!(app.manage(Arc::clone(&supervisor)));
+        assert!(super::lifecycle::ensure_available(app.handle()).is_err());
+        let mut drained = false;
+        let pause = super::lifecycle::pause_sidecar_for_update(app.handle(), &mut drained)
+            .await
+            .unwrap();
+        assert!(!drained);
+        assert!(matches!(
+            pause.finish(Err("cancelled".into())).await,
+            Err(super::product_update::InstallFailure::Failed(_))
+        ));
         let _ = supervisor.enable().await.expect("enable");
 
         let timeline_http = Arc::clone(&timeline);
         let supervisor_check = Arc::clone(&supervisor);
-        shutdown_sidecar_before_http(Some(&supervisor), || async move {
-            assert_eq!(
-                supervisor_check.state().process_state,
-                DesktopWorkerProcessState::Stopped,
-                "sidecar must already be stopped before HTTP shutdown begins"
-            );
-            timeline_http
-                .lock()
-                .expect("lock")
-                .push("http_runtime_shutdown".to_string());
-        })
-        .await;
+        Lifecycle::installed(app.handle())
+            .shutdown_with_http(&early_startup(&dir), async move {
+                assert_eq!(
+                    supervisor_check.state().process_state,
+                    DesktopWorkerProcessState::Stopped,
+                    "sidecar must already be stopped before HTTP shutdown begins"
+                );
+                timeline_http
+                    .lock()
+                    .expect("lock")
+                    .push("http_runtime_shutdown".to_string());
+                Ok(())
+            })
+            .await;
 
         let recorded = timeline.lock().expect("lock").clone();
         assert_eq!(
