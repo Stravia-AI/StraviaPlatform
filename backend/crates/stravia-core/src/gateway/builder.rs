@@ -287,7 +287,7 @@ impl GatewayBuilder {
             );
             PreparedGateway {
                 config: self.config,
-                runtime: (RuntimeStorageKind::Memory, storage, None, None),
+                runtime: PersistenceRuntime::new(storage).await?,
                 admin_runtime: None,
             }
         } else {

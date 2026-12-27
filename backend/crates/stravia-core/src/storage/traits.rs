@@ -1575,6 +1575,11 @@ pub trait AdminIdentityStore: Send + Sync {
 
 #[async_trait]
 pub trait StorageBootstrap: Send + Sync {
+    /// 注入存储时沿用原后端。内存实现没有持久池；装饰器应转发 bootstrap。
+    fn persistence_backend(&self) -> anyhow::Result<Option<super::PersistenceBackend>> {
+        Ok(None)
+    }
+
     async fn health(&self) -> anyhow::Result<StorageHealth>;
 }
 

@@ -144,6 +144,7 @@ pub struct ProviderAccountHoldState {
 }
 
 impl ProviderAccountHoldState {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&mut self, cleared_at_micros: i64, updated_at: String) {
         self.held = false;
         self.reason = None;

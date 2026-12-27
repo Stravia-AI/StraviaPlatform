@@ -1,10 +1,15 @@
 pub mod cli_grants;
 pub mod fingerprints;
 pub mod maintenance;
+#[cfg(any(test, feature = "test-support"))]
 pub mod memory;
+#[cfg(any(test, feature = "test-support"))]
 mod memory_workers;
 mod model_changes;
 pub mod money;
+mod persistence;
+pub use persistence::PersistenceBackend;
+pub(crate) use persistence::PersistenceRuntime;
 pub mod pg18;
 pub mod postgres;
 #[cfg(test)]
@@ -281,6 +286,7 @@ pub async fn bump_config_epoch(store: &dyn SettingsStore) -> anyhow::Result<()> 
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub use memory::MemoryStorage;
 pub use postgres::PostgresStorage;
 pub use sqlite::SqliteStorage;

@@ -43,6 +43,7 @@ impl PluginStore {
             PluginStoreBackend::Postgres(pool) => {
                 clear_sql!(pool, "SELECT pg_advisory_xact_lock(7342179085017261)")
             }
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let lock = admissions
                     .memory_history_lock()
@@ -78,7 +79,7 @@ impl PluginStore {
     async fn collect_conversation_atomic_state(
         &self,
         cutoff_ms: i64,
-        admissions: &dyn crate::storage::PromptAdmissionStore,
+        _admissions: &dyn crate::storage::PromptAdmissionStore,
     ) -> anyhow::Result<u64> {
         let now = chrono::Utc::now().timestamp_millis();
         macro_rules! checkpoint_predicate {
@@ -121,6 +122,7 @@ impl PluginStore {
                     .await?;
                 Ok(stats.deleted)
             }
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 // Serialize memory publication with collection. SQL turn and compaction
                 // attachments take the revision lock, but never the memory lock.
@@ -138,7 +140,7 @@ impl PluginStore {
                     .collect();
                 for (principal, admission_id) in data.atomic_lineages.keys() {
                     if !live.contains(&(principal.clone(), admission_id.clone()))
-                        && admissions.get(principal, admission_id).await?.is_some()
+                        && _admissions.get(principal, admission_id).await?.is_some()
                     {
                         live.insert((principal.clone(), admission_id.clone()));
                     }

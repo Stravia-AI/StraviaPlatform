@@ -69,7 +69,7 @@ pub(crate) fn cancelled_binding_publication()
 
 #[derive(Clone)]
 pub struct Pg18DomainStore {
-    pool: DbPool,
+    pub(super) pool: DbPool,
     plugin_store: crate::plugin::PluginStore,
     route_snapshot: super::RouteSnapshotCache,
     before_key_deleted: Option<Arc<dyn BeforeKeyDeletedHook>>,

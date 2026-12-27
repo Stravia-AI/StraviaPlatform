@@ -1,8 +1,8 @@
-use super::{
-    MemoryAtomicCheckpoint, MemoryPluginStore, PluginStorageError, PluginStore, PluginStoreBackend,
-    admission, storage_error,
-};
+#[cfg(any(test, feature = "test-support"))]
+use super::{MemoryAtomicCheckpoint, MemoryPluginStore};
+use super::{PluginStorageError, PluginStore, PluginStoreBackend, admission, storage_error};
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) async fn validate_memory_atomic_mirror(
     store: &MemoryPluginStore,
     principal: &str,
@@ -25,6 +25,7 @@ pub(super) async fn validate_memory_atomic_mirror(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct MemoryAtomicMirror<'a> {
     principal: &'a str,
     admission: &'a str,
@@ -38,6 +39,7 @@ struct MemoryAtomicMirror<'a> {
     create_lineage: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn mirror_memory_atomic(
     store: &MemoryPluginStore,
     operation: &MemoryAtomicMirror<'_>,
@@ -199,9 +201,11 @@ pub(crate) async fn checkpoint_atomic_state_in_tx_postgres(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PluginStore {
     pub(crate) fn has_history_pool(&self) -> bool {
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => store
                 .history_pool
                 .read()
@@ -286,7 +290,9 @@ impl PluginStore {
             .expect("history pool lock poisoned") = Some(pool);
         Ok(())
     }
+}
 
+impl PluginStore {
     #[cfg(test)]
     pub(crate) async fn acquire_atomic_state_lease(
         &self,
@@ -361,6 +367,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let now = chrono::Utc::now().timestamp_millis();
@@ -492,6 +499,7 @@ impl PluginStore {
             expected_epoch,
         };
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(_) => anyhow::bail!("atomic prompt admission requires SQL"),
             PluginStoreBackend::Sqlite(pool) => self.sqlite_admissions.submit(pool, job).await,
             PluginStoreBackend::Postgres(_) => job.write_postgres(self.pg18_store()?).await,
@@ -555,6 +563,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let current_epoch = self.history_epoch().await?;
@@ -731,6 +740,7 @@ impl PluginStore {
         match &self.backend {
             PluginStoreBackend::Sqlite(pool) => release!(pool, false),
             PluginStoreBackend::Postgres(pool) => release!(pool, true),
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let key = (principal.to_owned(), admission.to_owned(), lease.to_owned());
@@ -794,6 +804,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 if !data

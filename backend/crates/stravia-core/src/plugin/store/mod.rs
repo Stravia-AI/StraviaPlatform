@@ -1,3 +1,4 @@
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -6,11 +7,14 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use stravia_vendor_sdk::state::MAX_PAYLOAD_BYTES;
 
+#[cfg(any(test, feature = "test-support"))]
 use tokio::sync::RwLock;
 
-use crate::db::models::Provider;
-use crate::provider_models::ProviderModelRecord;
-use crate::storage::memory::MemoryOAuthCredentialStore;
+#[cfg(any(test, feature = "test-support"))]
+use crate::{
+    db::models::Provider, provider_models::ProviderModelRecord,
+    storage::memory::MemoryOAuthCredentialStore,
+};
 
 mod admission;
 mod atomic_cells;
@@ -38,6 +42,7 @@ pub(crate) mod sqlite_batch;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(test, feature = "test-support"))]
 use atomic_lineage::validate_memory_atomic_mirror;
 pub(crate) use atomic_lineage::{
     checkpoint_atomic_state_in_tx_postgres, checkpoint_atomic_state_in_tx_sqlite,
@@ -62,11 +67,13 @@ pub struct PluginStore {
 
 #[derive(Clone)]
 enum PluginStoreBackend {
+    #[cfg(any(test, feature = "test-support"))]
     Memory(MemoryPluginStore),
     Sqlite(sqlx::SqlitePool),
     Postgres(sqlx::PgPool),
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct MemoryPluginStore {
     providers: Arc<RwLock<Vec<Provider>>>,
@@ -78,10 +85,13 @@ struct MemoryPluginStore {
     fallback_epoch: Arc<std::sync::atomic::AtomicI64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 type AtomicLineageCells = HashMap<(String, String), BTreeSet<(String, String, String)>>;
+#[cfg(any(test, feature = "test-support"))]
 type BoundaryFactCandidates =
     HashMap<(String, String, String, i64, String, String), BTreeSet<String>>;
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct MemoryPluginData {
     installed: BTreeMap<String, InstalledPlugin>,
@@ -105,6 +115,7 @@ struct MemoryPluginData {
     atomic_lineage_branched: HashMap<(String, String), bool>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct MemoryAtomicCheckpoint {
     admission_id: String,
     lease_id: String,
@@ -132,6 +143,7 @@ pub(crate) struct AtomicStateSnapshot {
     pub journal_head: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone)]
 struct MemoryPrivateState {
     vendor_id: String,
@@ -161,6 +173,7 @@ impl InstalledPlugin {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn resolve_installed_plugin<'a>(
     installed: &'a BTreeMap<String, InstalledPlugin>,
     vendor_id: &str,
@@ -255,21 +268,10 @@ impl PluginStore {
     }
 
     pub(crate) fn is_persistent(&self) -> bool {
-        !matches!(self.backend, PluginStoreBackend::Memory(_))
+        self.is_sql_backed()
     }
 
-    pub(crate) fn sqlite_pool(&self) -> Option<&sqlx::SqlitePool> {
-        match &self.backend {
-            PluginStoreBackend::Sqlite(pool) => Some(pool),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn pg18_pool(&self) -> Option<&stravia_db::DbPool> {
-        self.pg18_pool.as_deref()
-    }
-
-    pub(crate) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
+    pub(super) fn pg18_store(&self) -> anyhow::Result<crate::storage::pg18::Pg18DomainStore> {
         let db = self
             .pg18_pool
             .as_deref()
@@ -277,14 +279,7 @@ impl PluginStore {
         Ok(crate::storage::pg18::Pg18DomainStore::new(db.clone()))
     }
 
-    pub(crate) fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
-        // Gateway 启动显式传入 v2 主池，旧测试工厂只发现 v1 池。
-        match &self.backend {
-            PluginStoreBackend::Postgres(pool) if self.pg18_pool.is_none() => Some(pool),
-            _ => None,
-        }
-    }
-
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn memory(
         providers: Arc<RwLock<Vec<Provider>>>,
         provider_models: Arc<RwLock<Vec<ProviderModelRecord>>>,
@@ -309,6 +304,7 @@ impl PluginStore {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn remove_memory_provider_data(&self, provider_id: &str) {
         let PluginStoreBackend::Memory(store) = &self.backend else {
             unreachable!("memory provider cleanup requires the memory plugin backend");

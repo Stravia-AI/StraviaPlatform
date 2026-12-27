@@ -7,6 +7,10 @@ pub(super) struct PostgresBootstrap {
 
 #[async_trait]
 impl StorageBootstrap for PostgresBootstrap {
+    fn persistence_backend(&self) -> anyhow::Result<Option<crate::storage::PersistenceBackend>> {
+        anyhow::bail!("PostgreSQL 18 storage required")
+    }
+
     async fn health(&self) -> anyhow::Result<StorageHealth> {
         let health = self.adapter.health().await;
         Ok(StorageHealth {

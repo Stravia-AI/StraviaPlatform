@@ -7,6 +7,12 @@ pub(super) struct SqliteBootstrap {
 
 #[async_trait]
 impl StorageBootstrap for SqliteBootstrap {
+    fn persistence_backend(&self) -> anyhow::Result<Option<crate::storage::PersistenceBackend>> {
+        Ok(Some(crate::storage::PersistenceBackend::sqlite(
+            self.pool.clone(),
+        )))
+    }
+
     async fn health(&self) -> anyhow::Result<StorageHealth> {
         let can_connect = sqlx::query("SELECT 1").execute(&self.pool).await.is_ok();
         // The SQLx migration creates `models`; its presence is the minimum schema check.

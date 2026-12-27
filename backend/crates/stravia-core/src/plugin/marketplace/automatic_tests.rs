@@ -89,7 +89,12 @@ async fn test_gateway(
         test_plugin_marketplace_url: url,
         ..Default::default()
     };
-    if storage.vendor_plugins().pg18_pool().is_some() {
+    if storage
+        .bootstrap()
+        .persistence_backend()
+        .unwrap()
+        .is_some_and(|backend| backend.is_pg18())
+    {
         config.cache.redis_url =
             Some(std::env::var("STRAVIA_TEST_REDIS_URL").expect("isolated Redis URL"));
     }

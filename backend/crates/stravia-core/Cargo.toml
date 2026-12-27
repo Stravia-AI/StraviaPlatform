@@ -149,6 +149,7 @@ url = { workspace = true }
 stable_deref_trait = { workspace = true }
 
 [dev-dependencies]
+stravia-core = { path = ".", features = ["test-support"] }
 stravia-worker = { workspace = true, features = ["test-support"] }
 stravia-observation-test-support = { path = "../stravia-observation-test-support" }
 stravia-core-test-support = { workspace = true, features = ["pg18"] }

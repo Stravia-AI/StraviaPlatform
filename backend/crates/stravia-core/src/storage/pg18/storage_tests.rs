@@ -188,9 +188,22 @@ async fn pg18_credential_roundtrip() -> Result<()> {
 }
 
 #[tokio::test]
-async fn plugin_pool_is_not_a_legacy_gateway_pool() -> Result<()> {
+async fn injected_pg18_storage_supplies_gateway_domains() -> Result<()> {
     let (db, store) = fixture().await?;
-    assert!(store.vendor_plugins().postgres_pool().is_none());
+    let runtime = crate::storage::PersistenceRuntime::new(std::sync::Arc::new(store)).await?;
+    assert!(runtime.sqlite_pool().is_none());
+    assert!(runtime.db().is_some());
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(runtime.postgres_pool().unwrap())
+        .await?;
+    assert_eq!(database, db.database_name());
+    assert_eq!(
+        database,
+        sqlx::query_scalar::<_, String>("SELECT current_database()")
+            .fetch_one(runtime.db().unwrap().primary())
+            .await?
+    );
+    drop(runtime);
     db.cleanup().await
 }
 

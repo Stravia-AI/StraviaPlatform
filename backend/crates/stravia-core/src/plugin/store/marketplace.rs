@@ -1,9 +1,12 @@
-use std::collections::{BTreeMap, HashMap};
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use super::{PluginStorageError, PluginStore, PluginStoreBackend};
 use crate::plugin::marketplace::{CachedCatalog, MarketError, PluginSourceSummary};
 use anyhow::{Context, Result};
 
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub(super) struct MemoryMarketplace {
     pub(super) sources: BTreeMap<String, PluginSourceSummary>,
@@ -43,6 +46,7 @@ const ENQUEUE_POSTGRES: &str = "INSERT INTO settings(name,value)
     ON CONFLICT(name) DO UPDATE SET value=excluded.value, updated_at=CURRENT_TIMESTAMP
     WHERE $3 IS NOT NULL OR settings.value NOT LIKE 'refresh:%'";
 
+#[cfg(any(test, feature = "test-support"))]
 fn enqueue_memory(
     data: &super::MemoryPluginData,
     settings: &mut Vec<(String, String)>,
@@ -102,6 +106,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(store
                 .data
                 .read()
@@ -130,6 +135,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 Ok(store.data.read().await.marketplace.sources.get(id).cloned())
             }
@@ -157,6 +163,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let data = store.data.read().await;
                 enqueue_memory(
@@ -256,6 +263,7 @@ impl PluginStore {
             Ok((source, auto_update.is_some()))
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let mut source = data
@@ -309,6 +317,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(_) => Ok(None),
             PluginStoreBackend::Sqlite(pool) => load!(pool),
             PluginStoreBackend::Postgres(pool) => load!(pool),
@@ -376,6 +385,7 @@ impl PluginStore {
             Ok(())
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let current = data
@@ -432,6 +442,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let current = data
@@ -461,6 +472,7 @@ impl PluginStore {
             rows.into_iter().map(|row| serde_json::from_str(&row).context("invalid persisted catalog")).collect()
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(store
                 .data
                 .read()
@@ -537,6 +549,7 @@ impl PluginStore {
             tx.commit().await?; Ok(generation)
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let source = data
@@ -633,6 +646,7 @@ impl PluginStore {
             tx.commit().await?; Ok(())
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let market = &mut data.marketplace;
@@ -737,6 +751,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 anyhow::ensure!(
@@ -818,6 +833,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let source = data
@@ -863,6 +879,7 @@ impl PluginStore {
             Ok(())
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 anyhow::ensure!(
@@ -905,6 +922,7 @@ impl PluginStore {
             Ok(conflict)
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 anyhow::ensure!(
@@ -946,6 +964,7 @@ impl PluginStore {
             }).collect())
         }} }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(store
                 .data
                 .read()
@@ -976,6 +995,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(*store
                 .data
                 .read()

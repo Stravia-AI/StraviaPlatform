@@ -3,10 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::plugin::atomic_lease::PendingModelTurn;
 use crate::plugin::execution::AtomicConversationContext;
 
-use super::{
-    PluginStorageError, PluginStore, PluginStoreBackend, storage_error,
-    validate_memory_atomic_mirror,
-};
+#[cfg(any(test, feature = "test-support"))]
+use super::validate_memory_atomic_mirror;
+use super::{PluginStorageError, PluginStore, PluginStoreBackend, storage_error};
 
 /// 已发布推理结果的来源。不含模型、路由、刷新令牌或插件版本。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,6 +323,7 @@ impl PluginStore {
                 true,
                 None
             ),
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 let key = (principal.to_owned(), admission.clone());
@@ -403,6 +403,7 @@ impl PluginStore {
             PluginStoreBackend::Postgres(pool) => {
                 read_sql!(pool, "l.expires_at>to_timestamp($4::bigint/1000.0)")
             }
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 // 先完成外部 SQLite 镜像与历史 epoch 的异步校验，避免持有内存读锁跨越 SQLite I/O。
                 validate_memory_atomic_mirror(store, principal, admission, lease).await?;
