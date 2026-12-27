@@ -2338,8 +2338,6 @@ mod tests {
                     kind: AiErrorKind::ServiceUnavailable,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: fixture.policy_state.now_ms(),
-                    jitter_sample: 0.5,
                 },
             ),
             AttemptFailureDisposition::TryNextTarget
@@ -3080,8 +3078,6 @@ mod tests {
                         kind: AiErrorKind::Timeout,
                         client_output_committed: false,
                         retry_after: None,
-                        now_ms: fixture.policy_state.now_ms(),
-                        jitter_sample: 0.5,
                     },
                 ),
                 AttemptFailureDisposition::TryNextTarget

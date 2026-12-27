@@ -38,6 +38,115 @@ use super::{
     VendorFailureCredentialVersion, VendorRequest, VendorSessionScope,
 };
 
+impl PreparedVendorExecution {
+    /// ADR-0111 优先于 ADR-0073。Continue 表示已在原租约内恢复，调用方必须重装快照再发送；
+    /// Break 携带条件写后的凭据代际，供连接检查确认。刷新本身失败不是旧凭据失效的证据。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn govern_failure(
+        &self,
+        gateway: &Gateway,
+        hold: Option<&stravia_vendor_sdk::AccountHoldSignal>,
+        rejected: bool,
+        recovered: &mut bool,
+        allow_recovery: impl FnOnce() -> bool,
+        parent: Option<&CancellationToken>,
+        cancellation: CancellationToken,
+        deadline: Deadline,
+        observer: Option<&crate::interaction_observation::RunObserver>,
+    ) -> anyhow::Result<std::ops::ControlFlow<VendorFailureCredentialVersion>> {
+        let mut version = self.credential_version();
+        if let Some(signal) = hold {
+            gateway
+                .record_provider_account_hold(
+                    self.provider_id(),
+                    self.account_hold_evidence(signal),
+                )
+                .await;
+        } else if rejected {
+            if !*recovered && allow_recovery() {
+                let runtime = gateway.admin_runtime();
+                let refresh = Box::pin(runtime.recover_provider_auth_with_lease(
+                    gateway,
+                    self.provider_id(),
+                    self,
+                    cancellation.clone(),
+                    deadline.clone(),
+                    observer,
+                ));
+                // 流式调用有独立的操作令牌。只中断刷新，不丢弃已经确认的账号/凭据证据。
+                if let Some(parent) = parent {
+                    tokio::select! {
+                        biased;
+                        _ = parent.cancelled() => {
+                            cancellation.cancel();
+                            return Err(RuntimeError::Cancelled.into());
+                        }
+                        () = deadline.wait() => {
+                            cancellation.cancel();
+                            return Err(RuntimeError::DeadlineExceeded.into());
+                        }
+                        result = refresh => result?,
+                    }
+                } else {
+                    refresh.await?;
+                }
+                *recovered = true;
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+            if gateway
+                .mark_provider_credential_invalid(self.provider_id(), version)
+                .await
+            {
+                version.provider_revision += 1;
+            }
+        }
+        Ok(std::ops::ControlFlow::Break(
+            VendorFailureCredentialVersion(version),
+        ))
+    }
+
+    pub(crate) async fn govern_runtime_failure(
+        &self,
+        gateway: &Gateway,
+        error: &anyhow::Error,
+        context: &VendorCallContext,
+        recovered: &mut bool,
+        reserve: impl FnOnce() -> bool,
+    ) -> anyhow::Result<std::ops::ControlFlow<VendorFailureCredentialVersion>> {
+        let hold = error
+            .downcast_ref::<RuntimeError>()
+            .and_then(RuntimeError::account_hold_signal);
+        self.govern_failure(
+            gateway,
+            hold.as_ref(),
+            is_credential_rejection(error),
+            recovered,
+            || self.oauth_connection_id().is_some() && reserve(),
+            None,
+            context.cancellation.clone(),
+            context.deadline.clone(),
+            context.observer.as_ref(),
+        )
+        .await
+    }
+
+    pub(crate) async fn reload_snapshot(
+        &self,
+        gateway: &Gateway,
+        context: &VendorCallContext,
+    ) -> anyhow::Result<Self> {
+        gateway
+            .prepare_vendor_execution_with_lease(
+                self,
+                self.provider_id(),
+                self.provider.model.as_deref(),
+                self.kind,
+                context,
+            )
+            .await
+    }
+}
+
 impl Gateway {
     pub async fn execute_prepared_vendor(
         &self,
@@ -79,98 +188,38 @@ impl Gateway {
                 .await;
         }
 
-        let error = match retry
-            .run(context, || {
-                self.execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
-            })
-            .await
-        {
-            Ok(execution) => return Ok(execution),
-            Err(error) => {
-                if let Some(signal) = error
-                    .downcast_ref::<RuntimeError>()
-                    .and_then(RuntimeError::account_hold_signal)
-                {
-                    self.record_provider_account_hold(
-                        &prepared.provider_id,
-                        prepared.account_hold_evidence(&signal),
-                    )
-                    .await;
-                    return Err(error);
-                }
-                if is_credential_rejection(&error) {
-                    error
-                } else {
-                    return Err(error);
-                }
-            }
-        };
-        if prepared.oauth_connection_id().is_none() {
-            let mut version = prepared.credential_version();
-            if self
-                .mark_provider_credential_invalid(&prepared.provider_id, version)
+        let mut recovered = false;
+        let mut prepared = prepared;
+        loop {
+            let error = match retry
+                .run(context, || {
+                    self.execute_prepared_vendor_once(prepared.clone(), request.clone(), context)
+                })
                 .await
             {
-                version.provider_revision += 1;
-            }
-            return Err(if prepared.kind == Operation::ConnectionCheck {
-                error.context(VendorFailureCredentialVersion(version))
-            } else {
-                error
-            });
-        }
-
-        // 管理查询与推理遵守同一规则：先恢复 OAuth，再确认新凭据是否仍被拒绝。
-        // 刷新服务的暂时故障直接返回，不把旧 access token 的 401 升级为授权撤销。
-        Box::pin(self.admin_runtime().recover_provider_auth_with_lease(
-            self,
-            &prepared.provider_id,
-            &prepared,
-            context.cancellation.clone(),
-            context.deadline.clone(),
-            context.observer.as_ref(),
-        ))
-        .await?;
-        let refreshed = self
-            .prepare_vendor_execution_with_lease(
-                &prepared,
-                &prepared.provider_id,
-                prepared.provider.model.as_deref(),
-                prepared.kind,
-                context,
-            )
-            .await?;
-        let mut version = refreshed.credential_version();
-        let result = retry
-            .run(context, || {
-                self.execute_prepared_vendor_once(refreshed.clone(), request.clone(), context)
-            })
-            .await;
-        if let Err(error) = &result {
-            if let Some(signal) = error
-                .downcast_ref::<RuntimeError>()
-                .and_then(RuntimeError::account_hold_signal)
+                Ok(execution) => return Ok(execution),
+                Err(error) => error,
+            };
+            match prepared
+                .govern_runtime_failure(self, &error, context, &mut recovered, || true)
+                .await?
             {
-                self.record_provider_account_hold(
-                    &prepared.provider_id,
-                    refreshed.account_hold_evidence(&signal),
-                )
-                .await;
-            } else if is_credential_rejection(error)
-                && self
-                    .mark_provider_credential_invalid(&prepared.provider_id, version)
-                    .await
-            {
-                version.provider_revision += 1;
+                std::ops::ControlFlow::Continue(()) => {
+                    prepared = prepared.reload_snapshot(self, context).await?
+                }
+                std::ops::ControlFlow::Break(version) => {
+                    return Err(
+                        if prepared.kind == Operation::ConnectionCheck
+                            && (recovered || is_credential_rejection(&error))
+                        {
+                            error.context(version)
+                        } else {
+                            error
+                        },
+                    );
+                }
             }
         }
-        result.map_err(|error| {
-            if prepared.kind == Operation::ConnectionCheck {
-                error.context(VendorFailureCredentialVersion(version))
-            } else {
-                error
-            }
-        })
     }
 
     pub async fn execute_prepared_vendor_once(

@@ -7,14 +7,65 @@ use stravia_runtime_contract::protocol::ir::{AiError, AiErrorKind};
 use stravia_vendor_runtime::{RuntimeError, RuntimeEvent};
 use stravia_vendor_sdk::{Capability, Operation, OperationOutput};
 
+use super::provider::{AttemptCostContext, AttemptObservation};
+use super::provider_route::{Action, Attempt, Failure, Outcome, ProviderOperation, ProviderRoute};
 use crate::Gateway;
 use crate::db::models::RouteConfig;
 use crate::plugin::execution::PreparedVendorExecution;
 use crate::plugin::{VendorCallContext, VendorEvent, VendorPublicationFence, VendorRequest};
-use crate::router::selector::AttemptFailureSignal;
-use crate::router::{AttemptFailureDisposition, RouteSelector, selected_target_key};
+use crate::router::{RouteSelector, selected_target_key};
 
-use super::provider::{AttemptCostContext, AttemptObservation};
+#[derive(Default)]
+struct CapabilityRetry {
+    prepared: Option<PreparedVendorExecution>,
+    recovered: bool,
+}
+
+// 独立能力没有推理 IR。仅将带操作域的请求摘要作为一个规范项，缓存不保存原文或媒体。
+fn capability_prefix(
+    request: &VendorRequest,
+) -> anyhow::Result<stravia_runtime_contract::protocol::ir::CanonicalPrefixView> {
+    use stravia_runtime_contract::protocol::ir::canonical::{hash_bytes, hash_hex};
+    use stravia_runtime_contract::protocol::ir::{
+        AiItem, AiRequest, CanonicalPrefixView, MessageContent, Role,
+    };
+    let payload = match request {
+        VendorRequest::Search(input) => serde_json::to_vec(&("search", input))?,
+        VendorRequest::MediaImage(input) => {
+            // 避免为指纹再次展开引用图片的 Base64；穷尽解构确保新增请求字段时同步审查。
+            let stravia_vendor_sdk::MediaImageRequest {
+                prompt,
+                references,
+                aspect_ratio,
+                resolution,
+                background,
+            } = input;
+            let references: Vec<_> = references
+                .iter()
+                .map(|r| (&r.media_type, hash_bytes(&r.bytes)))
+                .collect();
+            serde_json::to_vec(&(
+                "media_image",
+                prompt,
+                references,
+                aspect_ratio,
+                resolution,
+                background,
+            ))?
+        }
+        _ => anyhow::bail!("Unsupported independent Vendor operation"),
+    };
+    Ok(CanonicalPrefixView::from_request(AiRequest::new(
+        "vendor-route",
+        vec![AiItem {
+            role: Role::User,
+            content: MessageContent::Text(std::sync::Arc::new(hash_hex(&hash_bytes(&payload)))),
+            tool_calls: None,
+            tool_call_id: None,
+            meta: None,
+        }],
+    )))
+}
 
 pub struct VendorRouteExecution {
     pub output: OperationOutput,
@@ -277,13 +328,22 @@ impl Gateway {
         principal: &Principal,
         route: &RouteConfig,
         request: VendorRequest,
-        mut context: VendorCallContext,
+        context: VendorCallContext,
     ) -> anyhow::Result<VendorRouteExecution> {
         let cancellation = context.cancellation.clone();
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(RuntimeError::Cancelled.into()),
-            result = async {
+            result = self.run_capability(principal, route, request, context) => result,
+        }
+    }
+    async fn run_capability(
+        &self,
+        principal: &Principal,
+        route: &RouteConfig,
+        request: VendorRequest,
+        mut context: VendorCallContext,
+    ) -> anyhow::Result<VendorRouteExecution> {
         let (capability, operation) = match &request {
             VendorRequest::Search(_) => (Capability::Search, Operation::Search),
             VendorRequest::MediaImage(_) => (Capability::MediaImage, Operation::MediaImage),
@@ -296,7 +356,8 @@ impl Gateway {
             &mut context,
         )
         .await?;
-        self.validate_vendor_route_capability(route, capability).await?;
+        self.validate_vendor_route_capability(route, capability)
+            .await?;
 
         let (image_reference_count, requires_transparent_image_background) = match &request {
             VendorRequest::MediaImage(request) => (
@@ -305,476 +366,446 @@ impl Gateway {
             ),
             _ => (0, false),
         };
-        let requires_image = image_reference_count > 0;
+
         let estimated_input_tokens = estimated_input_tokens(&request);
-        let mut capability_observation =
+        let capability_observation =
             CapabilityObservation::new(context.observer.clone(), route, estimated_input_tokens);
 
         let selector = self.independent_vendor_selector(
             image_reference_count,
             requires_transparent_image_background,
         );
-        let mut last_error: Option<RouteFailure> = None;
-        let mut vendor_leases: BTreeMap<String, PreparedVendorExecution> = BTreeMap::new();
-        let mut excluded = std::collections::HashSet::new();
-        let mut excluded_vendors = std::collections::HashSet::<String>::new();
-        'targets: loop {
-            let mut policy = match selector
-                .select_independent_with_worker_queue(
-                    &self.model_cache,
-                    &self.rpm_admission,
-                    &context.root_request,
-                    principal,
-                    &route.id,
-                    estimated_input_tokens,
-                    requires_image,
-                    context.observer.as_ref(),
-                    &excluded,
-                    &excluded_vendors,
-                    &context.cancellation,
-                    &context.deadline,
-                )
-                .await
-            {
-                Ok(policy) => policy,
-                Err(error)
-                    if last_error.is_some() && super::preserves_attempt_failure(&error.code) =>
-                {
-                    break 'targets;
+
+        let prefix = capability_prefix(&request)?;
+        ProviderRoute {
+            gateway: self,
+            principal,
+            route,
+            prefix: &prefix,
+            capability,
+            cancellation: &context.cancellation,
+            deadline: &context.deadline,
+        }
+        .run(CapabilityOperation {
+            request,
+            context: &context,
+            operation,
+            selector,
+            estimated_input_tokens,
+            image_reference_count,
+            requires_transparent_image_background,
+            observation: capability_observation,
+            vendor_leases: BTreeMap::new(),
+        })
+        .await
+    }
+}
+struct CapabilityOperation<'a> {
+    request: VendorRequest,
+    context: &'a VendorCallContext,
+    operation: Operation,
+    selector: RouteSelector,
+    estimated_input_tokens: u64,
+    image_reference_count: usize,
+    requires_transparent_image_background: bool,
+    observation: CapabilityObservation,
+    vendor_leases: BTreeMap<String, PreparedVendorExecution>,
+}
+#[async_trait::async_trait]
+impl ProviderOperation for CapabilityOperation<'_> {
+    type Output = VendorRouteExecution;
+    type Error = anyhow::Error;
+    type Failure = RouteFailure;
+    type Retry = CapabilityRetry;
+    async fn cancelled(&mut self) {
+        any_vendor_cancelled(&self.vendor_leases).await
+    }
+    fn interrupt(&self) -> anyhow::Error {
+        if self.context.deadline.is_exceeded() {
+            RuntimeError::DeadlineExceeded.into()
+        } else {
+            RuntimeError::Cancelled.into()
+        }
+    }
+    fn selection_error(error: super::ModelTurnError) -> anyhow::Error {
+        match error.code.as_str() {
+            "model_unavailable" => anyhow::anyhow!("Route has no eligible Target"),
+            "route_purpose_unconfigured" => {
+                anyhow::anyhow!("Route purpose is unconfigured; select and save a purpose")
+            }
+            _ => error.into(),
+        }
+    }
+    fn finish(&self, last: Option<RouteFailure>) -> anyhow::Error {
+        last.map(|failure| failure.error)
+            .unwrap_or_else(|| anyhow::anyhow!("Route has no eligible Target"))
+    }
+    async fn select(
+        &mut self,
+        driver: &ProviderRoute<'_>,
+        excluded: &std::collections::HashSet<String>,
+        excluded_vendors: &std::collections::HashSet<String>,
+    ) -> Result<crate::router::RouteAttemptPolicy, super::ModelTurnError> {
+        let context = self.context;
+        self.selector
+            .select_independent_with_worker_queue(
+                &driver.gateway.model_cache,
+                &driver.gateway.rpm_admission,
+                &context.root_request,
+                driver.principal,
+                &driver.route.id,
+                self.estimated_input_tokens,
+                self.image_reference_count > 0,
+                context.observer.as_ref(),
+                excluded,
+                excluded_vendors,
+                &context.cancellation,
+                &context.deadline,
+            )
+            .await
+    }
+    async fn execute(
+        &mut self,
+        driver: &ProviderRoute<'_>,
+        slot: Attempt<'_>,
+        retry: &mut CapabilityRetry,
+    ) -> anyhow::Result<Outcome<VendorRouteExecution, RouteFailure>> {
+        let gateway = driver.gateway;
+        let principal = driver.principal;
+        let route = driver.route;
+        let capability = driver.capability;
+        let context = self.context;
+        let request = &self.request;
+        let operation = self.operation;
+        let vendor_leases = &mut self.vendor_leases;
+        let capability_observation = &mut self.observation;
+        let image_reference_count = self.image_reference_count;
+        let requires_image = image_reference_count > 0;
+        let requires_transparent_image_background = self.requires_transparent_image_background;
+        let policy = &mut *slot.policy;
+        let target = slot.target;
+        let (target_provider_id, target_model_id) =
+            target.destination.as_provider().expect("Provider Route");
+        let prepared = &mut retry.prepared;
+        let provider = tokio::select! {
+            biased;
+            _ = any_vendor_cancelled(vendor_leases) => {
+                return Err(RuntimeError::Cancelled.into());
+            }
+            result = gateway.storage.providers().get(target_provider_id.as_str()) => result?,
+        }
+        .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
+        if !provider.is_enabled {
+            return Ok(Outcome::Skip);
+        }
+        let attempt = {
+            AttemptObservation::new(
+                context.observer.clone(),
+                capability_observation.id.clone(),
+                selected_target_key(target),
+                provider.id.clone(),
+                provider.name.clone(),
+                target_model_id.clone().into(),
+                provider.protocol.clone(),
+                provider.base_url.clone(),
+                None,
+                AttemptCostContext {
+                    pricing: target.pricing.clone(),
+                    worker_cost: None,
+                    cost_basis: provider.cost_basis,
+                    billing: route.billing.clone(),
+                    billable: true,
+                    currency: gateway.custom_currency_snapshot(),
+                    route_purpose: route.purpose,
+                },
+            )
+            .with_usage_ledger(context.root_request.confirmed_usage.clone())
+        };
+        let preparation_failure = if prepared.is_none() {
+            let vendor_id = provider
+                .vendor
+                .as_deref()
+                .map(str::trim)
+                .filter(|vendor| !vendor.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("Target Provider has no Vendor plugin"))?;
+            let existing_lease = vendor_leases.get(&vendor_id).cloned();
+            let preparation = tokio::select! {
+                biased;
+                _ = any_vendor_cancelled(vendor_leases) => {
+                    Err(RuntimeError::Cancelled.into())
                 }
-                Err(error)
-                    if matches!(
-                        error.code.as_str(),
-                        "target_rpm_exceeded" | "deadline_exceeded"
-                    ) && last_error.as_ref().is_some_and(|failure| {
-                        failure.retry_kind == Some(AiErrorKind::QuotaExceeded)
-                    }) =>
-                {
-                    break 'targets;
+                result = async {
+                    if let Some(lease) = existing_lease.as_ref() {
+                        gateway.prepare_vendor_execution_with_lease(
+                            lease,
+                            target_provider_id.as_str(),
+                            Some(target_model_id.as_str()),
+                            operation,
+                            context,
+                        )
+                        .await
+                    } else {
+                        gateway.prepare_vendor_execution(
+                            target_provider_id.as_str(),
+                            Some(target_model_id.as_str()),
+                            operation,
+                            context,
+                        )
+                        .await
+                    }
+                } => result,
+            };
+            match preparation {
+                Ok(execution) => {
+                    vendor_leases
+                        .entry(execution.vendor_id().to_owned())
+                        .or_insert_with(|| execution.clone());
+                    *prepared = Some(execution);
+                    None
                 }
                 Err(error) => {
-                    return Err(match error.code.as_str() {
-                        "model_unavailable" => anyhow::anyhow!("Route has no eligible Target"),
-                        "route_purpose_unconfigured" => anyhow::anyhow!(
-                            "Route purpose is unconfigured; select and save a purpose"
-                        ),
-                        _ => error.into(),
-                    });
-                }
-            };
-            // A Route owns one admission lease per Vendor it has actually reached.
-            // Later Targets for that Vendor freeze new connection snapshots under
-            // the same component and cancellation boundary; untouched Vendors stay lazy.
-            let Some(target) = policy.next_healthy() else {
-                break;
-            };
-            let Some((target_provider_id, target_model_id)) = target.destination.as_provider() else {
-                excluded.insert(selected_target_key(&target));
-                continue 'targets;
-            };
-            let mut prepared: Option<PreparedVendorExecution> = None;
-            let mut auth_recovered = false;
-            loop {
-                if context.cancellation.is_cancelled() {
-                    return Err(RuntimeError::Cancelled.into());
-                }
-                if !policy.retry_current() {
-                    break;
-                }
-                let provider = tokio::select! {
-                    biased;
-                    _ = any_vendor_cancelled(&vendor_leases) => {
-                        return Err(RuntimeError::Cancelled.into());
-                    }
-                    result = self.storage.providers().get(target_provider_id.as_str()) => result?,
-                }
-                .ok_or_else(|| anyhow::anyhow!("Target Provider is unavailable"))?;
-                if !provider.is_enabled {
-                    policy.skip_current();
-                    excluded.insert(selected_target_key(&target));
-                    continue 'targets;
-                }
-                let attempt = {
-                    AttemptObservation::new(
-                        context.observer.clone(),
-                        capability_observation.id.clone(),
-                        selected_target_key(&target),
-                        provider.id.clone(),
-                        provider.name.clone(),
-                        target_model_id.clone().into(),
-                        provider.protocol.clone(),
-                        provider.base_url.clone(),
-                        None,
-                        AttemptCostContext {
-                            pricing: target.pricing.clone(),
-                            worker_cost: None,
-                            cost_basis: provider.cost_basis,
-                            billing: route.billing.clone(),
-                            billable: true,
-                            currency: self.custom_currency_snapshot(),
-                            route_purpose: route.purpose,
-                        },
-                    )
-                    .with_usage_ledger(context.root_request.confirmed_usage.clone())
-                };
-                let preparation_failure = if prepared.is_none() {
-                    let vendor_id = provider
-                        .vendor
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|vendor| !vendor.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| anyhow::anyhow!("Target Provider has no Vendor plugin"))?;
-                    let existing_lease = vendor_leases.get(&vendor_id).cloned();
-                    let preparation = tokio::select! {
-                        biased;
-                        _ = any_vendor_cancelled(&vendor_leases) => {
-                            Err(RuntimeError::Cancelled.into())
-                        }
-                        result = async {
-                            if let Some(lease) = existing_lease.as_ref() {
-                                self.prepare_vendor_execution_with_lease(
-                                    lease,
-                                    target_provider_id.as_str(),
-                                    Some(target_model_id.as_str()),
-                                    operation,
-                                    &context,
-                                )
-                                .await
-                            } else {
-                                self.prepare_vendor_execution(
-                                    target_provider_id.as_str(),
-                                    Some(target_model_id.as_str()),
-                                    operation,
-                                    &context,
-                                )
-                                .await
-                            }
-                        } => result,
-                    };
-                    match preparation {
-                        Ok(execution) => {
-                            vendor_leases
-                                .entry(execution.vendor_id().to_owned())
-                                .or_insert_with(|| execution.clone());
-                            prepared = Some(execution);
-                            None
-                        }
-                        Err(error) => {
-                            if error.is::<crate::plugin::execution::ProviderDisabledError>() {
-                                Some(RouteFailure::new(
-                                    super::ModelTurnError::new(
-                                        "target_ineligible",
-                                        "Target Provider is disabled",
-                                    )
-                                    .into(),
-                                    false,
-                                ))
-                            } else {
-                                Some(RouteFailure::new(error, false))
-                            }
-                        }
-                    }
-                } else {
-                    None
-                };
-                if context.cancellation.is_cancelled() {
-                    return Err(RuntimeError::Cancelled.into());
-                }
-                if !policy.retry_current() {
-                    break;
-                }
-                if !self.route_target_output_matches(
-                    &route.model_id,
-                    target_provider_id.as_str(),
-                    target_model_id.as_str(),
-                    capability,
-                ).await? || (requires_transparent_image_background && prepared.as_ref().is_some_and(|execution| {
-                    !execution.descriptor().supports_transparent_image_background
-                })) || (image_reference_count > 0 && prepared.as_ref().is_some_and(|execution| {
-                    let selector = execution.provider().model_metadata.as_ref()
-                        .and_then(|metadata| metadata.selector.as_deref());
-                    image_reference_count > execution.descriptor().max_image_references_for(target_model_id.as_str(), selector)
-                })) {
-                    break;
-                }
-                let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let result = if let Some(failure) = preparation_failure {
-                    Err(failure)
-                } else {
-                    let mut attempt_context = clone_context(&context);
-                    if capability == Capability::Search {
-                        if let Some(level) = resolved_search_thinking_level(route, &target) {
-                            attempt_context.metadata.insert(
-                                "default_thinking_level".into(),
-                                serde_json::Value::String(level),
-                            );
-                        } else {
-                            attempt_context.metadata.remove("default_thinking_level");
-                        }
-                    }
-                    attempt_context.send_admission = Some(crate::rpm::SendAdmission {
-                        admission: self.rpm_admission.clone(),
-                        root: context.root_request.clone(),
-                        key: crate::rpm::DestinationKey::for_target(&target),
-                        cancellation: context.cancellation.clone(),
-                        deadline: context.deadline.clone(),
-                        failure: std::sync::Arc::default(),
-                        sent: sent.clone(),
-                        upstream_state: None,
-                        eligibility: Some(crate::rpm::runtime::SendEligibility {
-                            storage: self.storage.clone(),
-                            routes: self.model_cache.clone(),
-                            admitted_component: prepared
-                                .as_ref()
-                                .expect("prepared execution exists after admission")
-                                .pinned_component(),
-                            admitted_provider_id: prepared
-                                .as_ref()
-                                .expect("prepared execution exists after admission")
-                                .descriptor()
-                                .provider_id
-                                .clone(),
-                            route_id: route.id.to_string(),
-                            target: target.destination.clone(),
-                            principal: principal.clone(),
-                            authorization: super::ModelTurnAuthorization::CapabilityGrant,
-                            health: policy.state().clone(),
-                            target_key: selected_target_key(&target),
-                            epoch: policy.current_epoch(),
-                            single_attempt: policy.current_is_probe(),
-                            capability,
-                            requires_video: false,
-                            requires_image,
-                            image_reference_count,
-                            requires_transparent_image_background,
-                        }),
-                    });
-                    attempt_context.model_turn_id = Some(capability_observation.id.clone());
-                    attempt_context.attempt_id = Some(attempt.id.clone());
-                    Box::pin(self.execute_independent_attempt(
-                        prepared
-                            .as_mut()
-                            .expect("prepared execution exists after admission"),
-                        clone_request(&request),
-                        attempt_context,
-                        &vendor_leases,
-                        &mut auth_recovered,
-                        || {
-                            policy.state().try_record_recovery_failure(
-                                &selected_target_key(&target),
-                                policy.current_epoch(),
-                                target.target_retry_budget,
-                                target.target_cooldown_ms,
+                    if error.is::<crate::plugin::execution::ProviderDisabledError>() {
+                        Some(RouteFailure::new(
+                            super::ModelTurnError::new(
+                                "target_ineligible",
+                                "Target Provider is disabled",
                             )
-                        },
-                    ))
-                    .await
-                };
-                match result {
-                    Ok(execution) => {
-                        let output_matches = matches!(
-                            (&request, &execution.output),
-                            (VendorRequest::Search(_), OperationOutput::Search(_))
-                                | (VendorRequest::MediaImage(_), OperationOutput::MediaImage(_))
-                        );
-                        if !output_matches {
-                            // 本地协议契约失败，不是上游错误。
-                            attempt.finish(
-                                "failed",
-                                None,
-                                Some("vendor_output_invalid".into()),
-                                None,
-                                Some(&crate::interaction_observation::FailureDiagnostic {
-                                    source: Some("platform".into()),
-                                    code: Some("vendor_output_invalid".into()),
-                                    message: Some(
-                                        "Vendor returned an output for the wrong operation".into(),
-                                    ),
-                                    status_code: None,
-                                    upstream_code: None,
-                                }),
-                            );
-                            anyhow::bail!("Vendor returned an output for the wrong operation");
-                        }
-                        let image_count = operation_image_count(&execution.output);
-                        if let Some(usage) = operation_usage(&execution.output) {
-                            attempt.confirm_usage_with_physical(usage, image_count, None, None);
-                        } else if image_count.is_some() {
-                            attempt.confirm_confirmed_usage(
-                                crate::interaction_observation::ConfirmedUsage {
-                                    image_count,
-                                    ..Default::default()
-                                },
-                            );
-                        } else {
-                            attempt.record_unreported_usage();
-                        }
-                        attempt.finish("completed", None, None, None, None);
-                        let target_id = selected_target_key(&target);
-                        policy
-                            .state()
-                            .record_success(
-                                policy.context(),
-                                &target_id,
-                                policy.current_epoch(),
-                            )
-                            .await;
-                        policy.accept_current();
-                        capability_observation.finish("completed");
-                        let (provider_id, upstream_model) = target
-                            .destination
-                            .into_parts()
-                            .expect("capability execution only selects provider targets");
-                        return Ok(VendorRouteExecution {
-                            output: execution.output,
-                            publication: execution.publication,
-                            provider_id: provider_id.into(),
-                            upstream_model: upstream_model.into(),
-                            target_id,
-                        });
-                    }
-                    Err(failure) => {
-                        if let Some(error) = failure.error.downcast_ref::<super::ModelTurnError>()
-                            && matches!(
-                                error.code.as_str(),
-                                "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
-                            )
-                        {
-                            if !sent.load(std::sync::atomic::Ordering::Acquire) {
-                                policy.release_unsent_exception();
-                            }
-                            // 未发送的本地失败：来源固定为 platform，不能计入上游错误。
-                            attempt.finish(
-                                "failed",
-                                None,
-                                Some(error.code.clone()),
-                                None,
-                                Some(&crate::interaction_observation::FailureDiagnostic {
-                                    source: Some("platform".into()),
-                                    code: Some(error.code.clone()),
-                                    message: Some(error.message.clone()),
-                                    status_code: None,
-                                    upstream_code: None,
-                                }),
-                            );
-                            policy.skip_current();
-                            if matches!(error.code.as_str(), "target_ineligible" | "target_purpose_mismatch") {
-                                excluded.insert(selected_target_key(&target));
-                                last_error = Some(failure);
-                            }
-                            continue 'targets;
-                        }
-                        // ADR-0111：确定性上游账号受限/需验证证据 → 持久化账号挂起。
-                        if let Some(execution) = &prepared
-                            && let Some(signal) = failure
-                                .error
-                                .downcast_ref::<RuntimeError>()
-                                .and_then(RuntimeError::account_hold_signal)
-                        {
-                            self.record_provider_account_hold(
-                                target_provider_id.as_str(),
-                                execution.account_hold_evidence(&signal),
-                            )
-                            .await;
-                        } else if let Some(execution) = &prepared
-                            && execution.oauth_connection_id().is_none()
-                            && crate::plugin::execution::is_credential_rejection(&failure.error)
-                        {
-                            // ADR-0073：上游确认的凭据拒绝按执行快照的凭据代际
-                            // 条件写 Provider 失效；失败只记 warn，不影响重试决策。
-                            self.mark_provider_credential_invalid(
-                                target_provider_id.as_str(),
-                                execution.credential_version(),
-                            )
-                            .await;
-                        }
-                        let secrets = context
-                            .observer
-                            .as_ref()
-                            .map(crate::interaction_observation::RunObserver::protected_secrets);
-                        let diagnostic = failure.diagnostic(secrets.as_ref());
-                        attempt.finish(
-                            "failed",
-                            diagnostic.status_code,
-                            Some(failure.code.to_owned()),
-                            None,
-                            Some(&diagnostic),
-                        );
-                        if failure.vendor_invalid_request {
-                            policy.skip_current();
-                            if let Some(vendor) = self
-                                .storage
-                                .providers()
-                                .get(target_provider_id.as_str())
-                                .await
-                                .ok()
-                                .flatten()
-                                .and_then(|provider| {
-                                    crate::router::vendor_rejection::normalize_vendor(
-                                        provider.vendor.as_deref(),
-                                    )
-                                })
-                            {
-                                excluded_vendors.insert(vendor);
-                            }
-                            last_error = Some(failure);
-                            break;
-                        }
-                        let Some(kind) = failure.retry_kind.clone() else {
-                            return Err(failure.error);
-                        };
-                        if let Some(delay) = super::model_allowance_retry_after(
-                            &target,
-                            Some(&kind),
-                            diagnostic.status_code,
-                            failure.retry_after,
-                        ) && super::suspend_model_allowance(self, &target, delay).await
-                        {
-                            policy.skip_current();
-                            last_error = Some(failure);
-                            break;
-                        }
-                        let disposition = policy.record_failure(
-                            &target,
-                            AttemptFailureSignal {
-                                kind,
-                                client_output_committed: false,
-                                retry_after: failure.retry_after,
-                                now_ms: self.route_policy_state.now_ms(),
-                                jitter_sample: rand::random(),
-                            },
-                        );
-                        let retry_after = failure.retry_after;
-                        last_error = Some(failure);
-                        match disposition {
-                            AttemptFailureDisposition::RetrySame { delay } => {
-                                // Retry-After 在首 Token 窗口内时完整等待；
-                                // 总 deadline 放不下时保留上游错误并切换 Target。
-                                if retry_after.is_some() && delay >= context.deadline.remaining() {
-                                    policy.skip_current();
-                                    break;
-                                }
-                                wait_for_retry(delay, &context, &vendor_leases).await?;
-                            }
-                            AttemptFailureDisposition::TryNextTarget => break,
-                            AttemptFailureDisposition::Stop => {
-                                return Err(last_error.expect("failed attempt").error);
-                            }
-                        }
+                            .into(),
+                            false,
+                        ))
+                    } else {
+                        Some(RouteFailure::new(error, false))
                     }
                 }
             }
-            excluded.insert(selected_target_key(&target));
+        } else {
+            None
+        };
+        if context.cancellation.is_cancelled() {
+            return Err(RuntimeError::Cancelled.into());
         }
+        if !policy.retry_current() {
+            return Ok(Outcome::Skip);
+        }
+        if (requires_transparent_image_background
+            && prepared.as_ref().is_some_and(|execution| {
+                !execution.descriptor().supports_transparent_image_background
+            }))
+            || (image_reference_count > 0
+                && prepared.as_ref().is_some_and(|execution| {
+                    let selector = execution
+                        .provider()
+                        .model_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.selector.as_deref());
+                    image_reference_count
+                        > execution
+                            .descriptor()
+                            .max_image_references_for(target_model_id.as_str(), selector)
+                }))
+        {
+            return Ok(Outcome::Skip);
+        }
+        let result = if let Some(failure) = preparation_failure {
+            Err(failure)
+        } else {
+            let mut attempt_context = clone_context(context);
+            if capability == Capability::Search {
+                if let Some(level) = resolved_search_thinking_level(route, target) {
+                    attempt_context.metadata.insert(
+                        "default_thinking_level".into(),
+                        serde_json::Value::String(level),
+                    );
+                } else {
+                    attempt_context.metadata.remove("default_thinking_level");
+                }
+            }
+            attempt_context.send_admission = Some(crate::rpm::SendAdmission {
+                admission: gateway.rpm_admission.clone(),
+                root: context.root_request.clone(),
+                key: crate::rpm::DestinationKey::for_target(target),
+                cancellation: context.cancellation.clone(),
+                deadline: context.deadline.clone(),
+                failure: std::sync::Arc::default(),
+                sent: slot.sent.clone(),
+                upstream_state: None,
+                eligibility: Some(crate::rpm::runtime::SendEligibility {
+                    storage: gateway.storage.clone(),
+                    routes: gateway.model_cache.clone(),
+                    admitted_component: prepared
+                        .as_ref()
+                        .expect("prepared execution exists after admission")
+                        .pinned_component(),
+                    admitted_provider_id: prepared
+                        .as_ref()
+                        .expect("prepared execution exists after admission")
+                        .descriptor()
+                        .provider_id
+                        .clone(),
+                    route_id: route.id.to_string(),
+                    target: target.destination.clone(),
+                    principal: principal.clone(),
+                    authorization: super::ModelTurnAuthorization::CapabilityGrant,
+                    health: policy.state().clone(),
+                    target_key: selected_target_key(target),
+                    epoch: policy.current_epoch(),
+                    single_attempt: policy.current_is_probe(),
+                    capability,
+                    requires_video: false,
+                    requires_image,
+                    image_reference_count,
+                    requires_transparent_image_background,
+                }),
+            });
+            attempt_context.model_turn_id = Some(capability_observation.id.clone());
+            attempt_context.attempt_id = Some(attempt.id.clone());
+            Box::pin(
+                gateway.execute_independent_attempt(
+                    prepared
+                        .as_mut()
+                        .expect("prepared execution exists after admission"),
+                    clone_request(request),
+                    attempt_context,
+                    vendor_leases,
+                    &mut retry.recovered,
+                    || {
+                        policy.state().try_record_recovery_failure(
+                            &selected_target_key(target),
+                            policy.current_epoch(),
+                            target.target_retry_budget,
+                            target.target_cooldown_ms,
+                        )
+                    },
+                ),
+            )
+            .await
+        };
+        match result {
+            Ok(execution) => {
+                let output_matches = matches!(
+                    (request, &execution.output),
+                    (VendorRequest::Search(_), OperationOutput::Search(_))
+                        | (VendorRequest::MediaImage(_), OperationOutput::MediaImage(_))
+                );
+                if !output_matches {
+                    // 本地协议契约失败，不是上游错误。
+                    attempt.finish(
+                        "failed",
+                        None,
+                        Some("vendor_output_invalid".into()),
+                        None,
+                        Some(&crate::interaction_observation::FailureDiagnostic {
+                            source: Some("platform".into()),
+                            code: Some("vendor_output_invalid".into()),
+                            message: Some(
+                                "Vendor returned an output for the wrong operation".into(),
+                            ),
+                            status_code: None,
+                            upstream_code: None,
+                        }),
+                    );
+                    anyhow::bail!("Vendor returned an output for the wrong operation");
+                }
+                let image_count = operation_image_count(&execution.output);
+                if let Some(usage) = operation_usage(&execution.output) {
+                    attempt.confirm_usage_with_physical(usage, image_count, None, None);
+                } else if image_count.is_some() {
+                    attempt.confirm_confirmed_usage(
+                        crate::interaction_observation::ConfirmedUsage {
+                            image_count,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    attempt.record_unreported_usage();
+                }
+                attempt.finish("completed", None, None, None, None);
+                let target_id = selected_target_key(target);
+                policy
+                    .state()
+                    .record_success(policy.context(), &target_id, policy.current_epoch())
+                    .await;
+                capability_observation.finish("completed");
+                let (provider_id, upstream_model) = target
+                    .destination
+                    .clone()
+                    .into_parts()
+                    .expect("capability execution only selects provider targets");
+                Ok(Outcome::Success(VendorRouteExecution {
+                    output: execution.output,
+                    publication: execution.publication,
+                    provider_id: provider_id.into(),
+                    upstream_model: upstream_model.into(),
+                    target_id,
+                }))
+            }
+            Err(failure) => {
+                if let Some(error) = failure.error.downcast_ref::<super::ModelTurnError>()
+                    && matches!(
+                        error.code.as_str(),
+                        "target_rpm_busy" | "target_ineligible" | "target_purpose_mismatch"
+                    )
+                {
+                    // 未发送的本地失败：来源固定为 platform，不能计入上游错误。
+                    attempt.finish(
+                        "failed",
+                        None,
+                        Some(error.code.clone()),
+                        None,
+                        Some(&crate::interaction_observation::FailureDiagnostic {
+                            source: Some("platform".into()),
+                            code: Some(error.code.clone()),
+                            message: Some(error.message.clone()),
+                            status_code: None,
+                            upstream_code: None,
+                        }),
+                    );
 
-        Err(last_error
-            .map(|failure| failure.error)
-            .unwrap_or_else(|| anyhow::anyhow!("Route has no eligible Target")))
-            } => result,
+                    return Ok(Outcome::Failed(Failure {
+                        code: error.code.clone(),
+                        action: Action::Local { reroute: true },
+                        terminal: false,
+                        error: failure,
+                    }));
+                }
+                let secrets = context
+                    .observer
+                    .as_ref()
+                    .map(crate::interaction_observation::RunObserver::protected_secrets);
+                let diagnostic = failure.diagnostic(secrets.as_ref());
+                attempt.finish(
+                    "failed",
+                    diagnostic.status_code,
+                    Some(failure.code.to_owned()),
+                    None,
+                    Some(&diagnostic),
+                );
+
+                let action = if failure.vendor_invalid_request {
+                    Action::Vendor
+                } else if let Some(kind) = failure.retry_kind.clone() {
+                    Action::Upstream {
+                        kind: Some(kind),
+                        retry_same: true,
+                        transport_failure: false,
+                        retry_after: failure.retry_after,
+                        status: diagnostic.status_code,
+                    }
+                } else {
+                    Action::Local { reroute: false }
+                };
+                Ok(Outcome::Failed(Failure {
+                    code: failure.code.into(),
+                    action,
+                    terminal: false,
+                    error: failure,
+                }))
+            }
         }
     }
-
+}
+impl Gateway {
     async fn execute_independent_attempt(
         &self,
         prepared: &mut PreparedVendorExecution,
@@ -782,79 +813,41 @@ impl Gateway {
         mut context: VendorCallContext,
         route_leases: &BTreeMap<String, PreparedVendorExecution>,
         auth_recovered: &mut bool,
-        allow_recovery: impl FnOnce() -> bool,
+        allow_recovery: impl Fn() -> bool,
     ) -> Result<crate::plugin::VendorExecution, RouteFailure> {
-        if prepared.oauth_connection_id().is_none() {
-            return self
+        loop {
+            let failure = match self
                 .execute_independent_attempt_once(
                     prepared.clone(),
-                    request,
+                    request.clone(),
                     &mut context,
                     route_leases,
                 )
-                .await;
-        }
-        match self
-            .execute_independent_attempt_once(
-                prepared.clone(),
-                request.clone(),
-                &mut context,
-                route_leases,
-            )
-            .await
-        {
-            Ok(execution) => return Ok(execution),
-            Err(failure) if crate::plugin::execution::is_credential_rejection(&failure.error) => {
-                if *auth_recovered || !allow_recovery() {
-                    self.mark_provider_credential_invalid(
-                        prepared.provider_id(),
-                        prepared.credential_version(),
-                    )
-                    .await;
-                    return Err(failure);
+                .await
+            {
+                Ok(execution) => return Ok(execution),
+                Err(failure) => failure,
+            };
+            match prepared
+                .govern_runtime_failure(
+                    self,
+                    &failure.error,
+                    &context,
+                    auth_recovered,
+                    &allow_recovery,
+                )
+                .await
+                .map_err(|error| RouteFailure::new(error, true))?
+            {
+                std::ops::ControlFlow::Break(_) => return Err(failure),
+                std::ops::ControlFlow::Continue(()) => {
+                    *prepared = prepared
+                        .reload_snapshot(self, &context)
+                        .await
+                        .map_err(|error| RouteFailure::new(error, false))?;
                 }
             }
-            Err(failure) => return Err(failure),
         }
-        self.admin_runtime()
-            .recover_provider_auth_with_lease(
-                self,
-                prepared.provider_id(),
-                prepared,
-                context.cancellation.clone(),
-                context.deadline.clone(),
-                context.observer.as_ref(),
-            )
-            .await
-            .map_err(|error| RouteFailure::new(error, true))?;
-        *auth_recovered = true;
-        let refreshed = self
-            .prepare_vendor_execution_with_lease(
-                prepared,
-                prepared.provider_id(),
-                prepared.provider().model.as_deref(),
-                request.operation(),
-                &context,
-            )
-            .await
-            .map_err(|error| RouteFailure::new(error, false))?;
-        // Keep the refreshed connection snapshot for ordinary retries too, while
-        // retaining the Target's original component lease and recovery boundary.
-        *prepared = refreshed;
-        // 独立能力只在完整结果返回后提交，恢复可重发，但不重放失败事件。
-        let result = self
-            .execute_independent_attempt_once(prepared.clone(), request, &mut context, route_leases)
-            .await;
-        if let Err(failure) = &result
-            && crate::plugin::execution::is_credential_rejection(&failure.error)
-        {
-            self.mark_provider_credential_invalid(
-                prepared.provider_id(),
-                prepared.credential_version(),
-            )
-            .await;
-        }
-        result
     }
 
     async fn execute_independent_attempt_once(
@@ -998,17 +991,6 @@ impl RouteFailure {
                     kind,
                     AiErrorKind::ContextLengthExceeded | AiErrorKind::ContentFiltered
                 )
-            })
-            .map(|kind| {
-                // 错误类别可能合并不同 HTTP 状态；同 Target 重试范围不能因此扩大，
-                // 但仍然是上游失败，按非瞬时失败直接换 Target。
-                let transient_status =
-                    upstream_status.is_none_or(super::is_retryable_same_target_status);
-                if kind.is_retryable() && !transient_status {
-                    AiErrorKind::Unknown
-                } else {
-                    kind
-                }
             });
         let retry_after = runtime.and_then(RuntimeError::retry_after);
         let code = match runtime {
@@ -1161,22 +1143,6 @@ fn estimated_input_tokens(request: &VendorRequest) -> u64 {
     bytes.div_ceil(4) as u64
 }
 
-async fn wait_for_retry(
-    delay: Duration,
-    context: &VendorCallContext,
-    vendor_leases: &BTreeMap<String, PreparedVendorExecution>,
-) -> anyhow::Result<()> {
-    tokio::select! {
-        biased;
-        _ = context.cancellation.cancelled() => Err(RuntimeError::Cancelled.into()),
-        _ = any_vendor_cancelled(vendor_leases) => Err(RuntimeError::Cancelled.into()),
-        () = context.deadline.wait() => {
-            Err(RuntimeError::DeadlineExceeded.into())
-        }
-        _ = tokio::time::sleep(delay) => Ok(()),
-    }
-}
-
 async fn any_vendor_cancelled(vendor_leases: &BTreeMap<String, PreparedVendorExecution>) {
     if vendor_leases.is_empty() {
         std::future::pending::<()>().await;
@@ -1191,6 +1157,113 @@ async fn any_vendor_cancelled(vendor_leases: &BTreeMap<String, PreparedVendorExe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search(query: &str) -> VendorRequest {
+        VendorRequest::Search(stravia_vendor_sdk::SearchRequest {
+            query: query.to_owned(),
+            continuation: None,
+            allowed_domains: vec![],
+            language: None,
+            max_sources: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn capability_rejection_is_scoped_to_exact_payload() {
+        let (_dir, gateway, _, key) =
+            crate::model_turn::tests::gateway_with_captured_model("rejection", true).await;
+        let principal = Principal::new(key.id);
+        let state = &gateway.route_policy_state;
+        let prefix = capability_prefix(&search("query")).unwrap();
+        state
+            .record_vendor_rejection(&principal, "route", &prefix, "custom")
+            .await;
+        assert!(
+            matches!(state.request_rejection(&principal, "route", &capability_prefix(&search("query")).unwrap()).await,
+            Some(crate::router::vendor_rejection::RejectionScope::Vendors(vendors)) if vendors.contains("custom"))
+        );
+        assert!(
+            state
+                .request_rejection(
+                    &principal,
+                    "route",
+                    &capability_prefix(&search("different")).unwrap()
+                )
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn output_mismatch_refunds_root_cooldown_exception() {
+        use stravia_runtime_contract::{CancellationToken, Deadline};
+        let (_dir, gateway, _, key) =
+            crate::model_turn::tests::gateway_with_captured_model("mismatch", true).await;
+        let route = gateway
+            .model_cache
+            .load()
+            .resolve("mismatch")
+            .unwrap()
+            .clone();
+        let principal = Principal::new(key.id);
+        let context = VendorCallContext::new(
+            CancellationToken::new(),
+            Deadline::fixed(std::time::Instant::now() + Duration::from_secs(30)),
+        );
+        let selector = gateway.independent_vendor_selector(0, false);
+        let select = async || {
+            selector
+                .select_independent(
+                    &principal,
+                    &route,
+                    1,
+                    false,
+                    None,
+                    &context.root_request.cooldown,
+                )
+                .await
+                .unwrap()
+        };
+        let mut policy = select().await;
+        let target = policy.next_healthy().unwrap();
+        gateway.route_policy_state.record_failure(
+            &selected_target_key(&target),
+            policy.current_epoch(),
+            0,
+            60_000,
+        );
+        drop(policy);
+        // 模拟已选中的目标在发送前不再匹配请求的输出类型。
+        let request = search("query");
+        let prefix = capability_prefix(&request).unwrap();
+        let result = ProviderRoute {
+            gateway: &gateway,
+            principal: &principal,
+            route: &route,
+            prefix: &prefix,
+            capability: Capability::Search,
+            cancellation: &context.cancellation,
+            deadline: &context.deadline,
+        }
+        .run(CapabilityOperation {
+            request,
+            context: &context,
+            operation: Operation::Search,
+            selector: gateway.independent_vendor_selector(0, false),
+            estimated_input_tokens: 1,
+            image_reference_count: 0,
+            requires_transparent_image_background: false,
+            observation: CapabilityObservation::new(None, &route, 1),
+            vendor_leases: BTreeMap::new(),
+        })
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string() == "Route has no eligible Target")
+        );
+        let mut policy = select().await;
+        assert!(policy.next_healthy().is_some());
+        assert!(policy.current_is_probe());
+    }
 
     #[test]
     fn capability_failure_diagnostic_redacts_protected_secrets_and_standalone_keys() {

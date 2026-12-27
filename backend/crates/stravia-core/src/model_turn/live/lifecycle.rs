@@ -309,22 +309,12 @@ impl Operation<'_, '_> {
             ));
         }
 
-        let kind = if prepared.compact {
-            stravia_vendor_sdk::Operation::Compact
-        } else {
-            stravia_vendor_sdk::Operation::Infer
-        };
         let execution_handle = match prepared.execution.take() {
             Some(execution) => execution,
             None => {
-                let mut execution = gateway
-                    .prepare_vendor_execution_with_lease(
-                        &prepared.pinned_execution,
-                        &prepared.route.provider_id,
-                        Some(&prepared.actual_model),
-                        kind,
-                        &context,
-                    )
+                let mut execution = prepared
+                    .pinned_execution
+                    .reload_snapshot(gateway, &context)
                     .await
                     .map_err(|_| {
                         if operation_cancellation.is_cancelled() || deadline.is_exceeded() {
@@ -346,7 +336,8 @@ impl Operation<'_, '_> {
                 execution
             }
         };
-        prepared.attempt_credential_version = Some(execution_handle.credential_version());
+        // 凭据代际与账号挂起证据必须来自同一次执行的快照。
+        prepared.pinned_execution = execution_handle.clone();
         let connection_changed = execution_handle.protocol().trim() != prepared.protocol_hint
             || target_namespace(
                 &prepared.route.provider_id,
