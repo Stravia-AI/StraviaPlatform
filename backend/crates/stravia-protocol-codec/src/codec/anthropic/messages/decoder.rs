@@ -78,6 +78,38 @@ fn known_top_level_keys_cover_messages_wire_and_explicit_rejections() {
     );
 }
 
+#[test]
+fn context_edits_round_trip_without_ingress_alias() {
+    let context = serde_json::json!({"edits":[{"type":"clear_thinking_20251015","keep":"all"}]});
+    let request = AnthropicDecoder
+        .decode_request(serde_json::json!({
+            "model":"model", "messages":[{"role":"user","content":"hello"}],
+            "context_management":context
+        }))
+        .unwrap();
+    assert!(
+        !request
+            .meta
+            .vendor
+            .ingress
+            .contains_key("__anthropic_context_edits")
+    );
+    assert_eq!(
+        request
+            .provider_options
+            .anthropic
+            .as_ref()
+            .unwrap()
+            .context_edits
+            .as_ref(),
+        Some(&context)
+    );
+    let (body, _) = super::encoder::AnthropicEncoder
+        .encode_request(request)
+        .unwrap();
+    assert_eq!(body["context_management"], context);
+}
+
 impl AnthropicDecoder {
     pub(crate) fn decode_request(&self, body: Value) -> Result<AiRequest> {
         let mut resets = Vec::new();
@@ -365,10 +397,6 @@ impl AnthropicDecoder {
 
         // ── Raw snapshots, never request-control aliases ─────────────────────
         let mut ingress = std::collections::HashMap::new();
-        if let Some(value) = req.context_management.filter(|value| !value.is_null()) {
-            ingress.insert("__anthropic_context_edits".into(), value);
-        }
-
         if let Some(v) = raw_messages {
             ingress.insert("__anthropic_raw_messages".into(), v);
         }
@@ -400,6 +428,13 @@ impl AnthropicDecoder {
         ai_req.parallel_tool_calls = disable_parallel_tool_calls.map(|disabled| !disabled);
         ai_req.response_format = response_format;
         ai_req.reasoning = reasoning;
+        if let Some(context) = req.context_management.filter(|value| !value.is_null()) {
+            ai_req
+                .provider_options
+                .anthropic
+                .get_or_insert_default()
+                .context_edits = Some(context);
+        }
         ai_req.parameters.top_k = req.top_k;
         let container = req.container.as_ref().and_then(|value| {
             value

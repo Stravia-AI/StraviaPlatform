@@ -139,7 +139,7 @@ impl ReferenceScanner {
                 {
                     if json {
                         let escaped = serde_json::to_string(&mapping.secret)
-                            .map_err(|_| RedactionError::InvalidText)?;
+                            .map_err(|_| RedactionError::SerializationFailed)?;
                         output.push_str(&escaped[1..escaped.len() - 1]);
                     } else {
                         output.push_str(&mapping.secret);
@@ -169,7 +169,7 @@ impl ReferenceScanner {
         Ok(())
     }
 
-    /// Read-only verification against known references: returns `Err(InvalidText)`
+    /// Read-only verification against known references: returns `Err(MalformedEncodedText)`
     /// as soon as a complete active reference is observed in the backslash-dropped
     /// view after a non-`\u` illegal escape.
     fn check_char(
@@ -186,7 +186,7 @@ impl ReferenceScanner {
                     .iter()
                     .any(|mapping| mapping.reference == self.pending && text::active(mapping))
                 {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::MalformedEncodedText);
                 }
                 self.pending.clear();
             }
@@ -234,7 +234,7 @@ impl JsonScanner {
                     }
                     '{' | '[' => {
                         if self.objects.len() >= 128 {
-                            return Err(RedactionError::InvalidText);
+                            return Err(RedactionError::MalformedEncodedText);
                         }
                         self.objects.push(ch == '{');
                         self.expect_key = ch == '{';
@@ -252,7 +252,7 @@ impl JsonScanner {
             }
             if !self.escape.is_empty() {
                 if (ch as u32) < 0x20 {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::MalformedEncodedText);
                 }
                 if self.escape.len() == 1 {
                     match ch {
@@ -313,15 +313,15 @@ impl JsonScanner {
                 }
                 // Inside `\uXXXX` (or UTF-16 surrogate pair `\uD800\uDC00`): strict fail-closed.
                 if !ch.is_ascii() {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::MalformedEncodedText);
                 }
                 let next_pos = self.escape.len();
                 match next_pos {
                     2..=5 | 8..=11 if !ch.is_ascii_hexdigit() => {
-                        return Err(RedactionError::InvalidText);
+                        return Err(RedactionError::MalformedEncodedText);
                     }
-                    6 if ch != '\\' => return Err(RedactionError::InvalidText),
-                    7 if ch != 'u' => return Err(RedactionError::InvalidText),
+                    6 if ch != '\\' => return Err(RedactionError::MalformedEncodedText),
+                    7 if ch != 'u' => return Err(RedactionError::MalformedEncodedText),
                     _ => {}
                 }
                 self.escape.push(ch);
@@ -331,9 +331,9 @@ impl JsonScanner {
                 }
                 if bytes.len() == 6 {
                     let high = u16::from_str_radix(&self.escape[2..6], 16)
-                        .map_err(|_| RedactionError::InvalidText)?;
+                        .map_err(|_| RedactionError::MalformedEncodedText)?;
                     if (0xdc00..=0xdfff).contains(&high) {
-                        return Err(RedactionError::InvalidText);
+                        return Err(RedactionError::MalformedEncodedText);
                     }
                     if (0xd800..=0xdbff).contains(&high) {
                         continue;
@@ -342,9 +342,12 @@ impl JsonScanner {
                     continue;
                 }
                 let token = format!("\"{}\"", self.escape);
-                let decoded: String =
-                    serde_json::from_str(&token).map_err(|_| RedactionError::InvalidText)?;
-                let decoded = decoded.chars().next().ok_or(RedactionError::InvalidText)?;
+                let decoded: String = serde_json::from_str(&token)
+                    .map_err(|_| RedactionError::MalformedEncodedText)?;
+                let decoded = decoded
+                    .chars()
+                    .next()
+                    .ok_or(RedactionError::MalformedEncodedText)?;
                 if !self.drop_references.pending.is_empty() {
                     self.drop_references.check_char(decoded, false, mappings)?;
                 }
@@ -375,7 +378,7 @@ impl JsonScanner {
                     // RFC 8259 forbids only unescaped C0 control characters (< 0x20);
                     // U+007F and C1 controls (e.g. U+0085 NEL) are valid JSON string chars.
                     if (ch as u32) < 0x20 {
-                        return Err(RedactionError::InvalidText);
+                        return Err(RedactionError::MalformedEncodedText);
                     }
                     if !self.drop_references.pending.is_empty() {
                         self.drop_references.check_char(ch, false, mappings)?;
@@ -400,7 +403,7 @@ impl JsonScanner {
 
     fn finish(&mut self) -> Result<String, RedactionError> {
         if self.escape.starts_with("\\u") {
-            return Err(RedactionError::InvalidText);
+            return Err(RedactionError::MalformedEncodedText);
         }
         self.references.pending.clear();
         let mut output = std::mem::take(&mut self.references.spelling);
@@ -1171,9 +1174,9 @@ mod tests {
             assert!(
                 matches!(
                     scanner.push(bad, &mappings, &mut used),
-                    Err(RedactionError::InvalidText)
+                    Err(RedactionError::MalformedEncodedText)
                 ),
-                "expected InvalidText for {bad:?}"
+                "expected MalformedEncodedText for {bad:?}"
             );
         }
 
@@ -1183,7 +1186,10 @@ mod tests {
         scanner
             .push("{\"k\":\"\\u00", &mappings, &mut used)
             .unwrap();
-        assert!(matches!(scanner.finish(), Err(RedactionError::InvalidText)));
+        assert!(matches!(
+            scanner.finish(),
+            Err(RedactionError::MalformedEncodedText)
+        ));
     }
 
     #[test]
@@ -1367,14 +1373,14 @@ mod tests {
             let mut saw_err = false;
             for ch in obfuscated.chars() {
                 if let Err(err) = scanner.push(&ch.to_string(), &mappings, &mut used) {
-                    assert!(matches!(err, RedactionError::InvalidText));
+                    assert!(matches!(err, RedactionError::MalformedEncodedText));
                     saw_err = true;
                     break;
                 }
             }
             if !saw_err {
                 assert!(
-                    matches!(scanner.finish(), Err(RedactionError::InvalidText)),
+                    matches!(scanner.finish(), Err(RedactionError::MalformedEncodedText)),
                     "obfuscated streaming reference must fail closed: {obfuscated:?}"
                 );
             }
@@ -1395,7 +1401,7 @@ mod tests {
             assert!(
                 matches!(
                     text::restore_response(&mut non_stream_resp, &mappings),
-                    Err(RedactionError::InvalidText)
+                    Err(RedactionError::MalformedEncodedText)
                 ),
                 "non-streaming must also fail closed for {obfuscated:?}"
             );

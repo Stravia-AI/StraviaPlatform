@@ -4,6 +4,13 @@ use crate::protocol::ir::{AiError, AiErrorKind, AiRequest, AiResponse, AiStreamD
 pub use stravia_protocol_contract::redaction::{ProviderProof, RedactionError, RedactionTrace};
 
 pub const REDACTION_INVALID_TEXT_CODE: &str = "redaction_invalid_text";
+pub const REDACTION_MALFORMED_ENCODED_TEXT_CODE: &str = "redaction_malformed_encoded_text";
+pub const REDACTION_UNREDACTABLE_JSON_KEY_CODE: &str = "redaction_unredactable_json_key";
+pub const REDACTION_UNREDACTABLE_AGENT_ROUTING_HEADER_CODE: &str =
+    "redaction_unredactable_agent_routing_header";
+pub const REDACTION_INVALID_TOOL_RESULT_CONTENT_KIND_CODE: &str =
+    "redaction_invalid_tool_result_content_kind";
+pub const REDACTION_SERIALIZATION_FAILED_CODE: &str = "redaction_serialization_failed";
 pub const REDACTION_AMBIGUOUS_TOOL_RESULT_CODE: &str = "redaction_ambiguous_tool_result";
 pub const REDACTION_ENGINE_FAILED_CODE: &str = "redaction_engine_failed";
 pub const REVERSIBLE_REDACTION_FAILED_CODE: &str = "reversible_redaction_failed";
@@ -17,6 +24,15 @@ pub const PLATFORM_REDACTION_ERROR_MARKER: &str = "__stravia_platform_redaction_
 pub fn canonical_redaction_error_code(code: &str) -> Option<&'static str> {
     match code {
         REDACTION_INVALID_TEXT_CODE => Some(REDACTION_INVALID_TEXT_CODE),
+        REDACTION_MALFORMED_ENCODED_TEXT_CODE => Some(REDACTION_MALFORMED_ENCODED_TEXT_CODE),
+        REDACTION_UNREDACTABLE_JSON_KEY_CODE => Some(REDACTION_UNREDACTABLE_JSON_KEY_CODE),
+        REDACTION_UNREDACTABLE_AGENT_ROUTING_HEADER_CODE => {
+            Some(REDACTION_UNREDACTABLE_AGENT_ROUTING_HEADER_CODE)
+        }
+        REDACTION_INVALID_TOOL_RESULT_CONTENT_KIND_CODE => {
+            Some(REDACTION_INVALID_TOOL_RESULT_CONTENT_KIND_CODE)
+        }
+        REDACTION_SERIALIZATION_FAILED_CODE => Some(REDACTION_SERIALIZATION_FAILED_CODE),
         REDACTION_AMBIGUOUS_TOOL_RESULT_CODE => Some(REDACTION_AMBIGUOUS_TOOL_RESULT_CODE),
         REDACTION_ENGINE_FAILED_CODE => Some(REDACTION_ENGINE_FAILED_CODE),
         REVERSIBLE_REDACTION_FAILED_CODE => Some(REVERSIBLE_REDACTION_FAILED_CODE),
@@ -28,9 +44,13 @@ pub fn canonical_redaction_error_code(code: &str) -> Option<&'static str> {
 /// Maps any canonical redaction error code to its `(AiErrorKind, HTTP status)`.
 pub fn redaction_error_classification(code: &str) -> Option<(AiErrorKind, u16)> {
     match canonical_redaction_error_code(code)? {
-        REDACTION_INVALID_TEXT_CODE | REDACTION_AMBIGUOUS_TOOL_RESULT_CODE => {
-            Some((AiErrorKind::InvalidRequest, 422))
-        }
+        REDACTION_INVALID_TEXT_CODE
+        | REDACTION_MALFORMED_ENCODED_TEXT_CODE
+        | REDACTION_UNREDACTABLE_JSON_KEY_CODE
+        | REDACTION_UNREDACTABLE_AGENT_ROUTING_HEADER_CODE
+        | REDACTION_INVALID_TOOL_RESULT_CONTENT_KIND_CODE
+        | REDACTION_SERIALIZATION_FAILED_CODE
+        | REDACTION_AMBIGUOUS_TOOL_RESULT_CODE => Some((AiErrorKind::InvalidRequest, 422)),
         REDACTION_ENGINE_FAILED_CODE | REVERSIBLE_REDACTION_FAILED_CODE => {
             Some((AiErrorKind::ServerError, 500))
         }
@@ -140,6 +160,15 @@ impl From<RedactionError> for ModelTurnError {
     fn from(error: RedactionError) -> Self {
         let code = match error {
             RedactionError::InvalidText => REDACTION_INVALID_TEXT_CODE,
+            RedactionError::MalformedEncodedText => REDACTION_MALFORMED_ENCODED_TEXT_CODE,
+            RedactionError::UnredactableJsonKey => REDACTION_UNREDACTABLE_JSON_KEY_CODE,
+            RedactionError::UnredactableAgentRoutingHeader => {
+                REDACTION_UNREDACTABLE_AGENT_ROUTING_HEADER_CODE
+            }
+            RedactionError::InvalidToolResultContentKind => {
+                REDACTION_INVALID_TOOL_RESULT_CONTENT_KIND_CODE
+            }
+            RedactionError::SerializationFailed => REDACTION_SERIALIZATION_FAILED_CODE,
             RedactionError::AmbiguousToolResult => REDACTION_AMBIGUOUS_TOOL_RESULT_CODE,
             RedactionError::Detection => REDACTION_ENGINE_FAILED_CODE,
             RedactionError::Storage => REDACTION_STORAGE_UNAVAILABLE_CODE,
@@ -153,9 +182,13 @@ impl From<RedactionError> for ModelTurnError {
 /// (`422`), outbound restoration text corruption is an internal failure (`500`).
 pub fn outbound_restore_error(error: RedactionError) -> ModelTurnError {
     let code = match error {
-        RedactionError::InvalidText | RedactionError::AmbiguousToolResult => {
-            REVERSIBLE_REDACTION_FAILED_CODE
-        }
+        RedactionError::InvalidText
+        | RedactionError::MalformedEncodedText
+        | RedactionError::UnredactableJsonKey
+        | RedactionError::UnredactableAgentRoutingHeader
+        | RedactionError::InvalidToolResultContentKind
+        | RedactionError::SerializationFailed
+        | RedactionError::AmbiguousToolResult => REVERSIBLE_REDACTION_FAILED_CODE,
         RedactionError::Detection => REDACTION_ENGINE_FAILED_CODE,
         RedactionError::Storage => REDACTION_STORAGE_UNAVAILABLE_CODE,
     };

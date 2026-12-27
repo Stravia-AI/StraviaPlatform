@@ -87,10 +87,12 @@ fn output_defaults_clamp_known_and_fallback_values_to_context_window() {
 }
 pub mod parameters;
 pub mod platform_tool_activity;
+pub mod provider;
 pub mod repair;
 pub mod request;
 pub mod response;
 pub mod schema;
+pub mod semantics;
 pub mod stream;
 pub mod usage;
 pub mod vendor_ext;
@@ -131,6 +133,7 @@ pub use platform_tool_activity::{
     format_history_marker_md, is_pure_stravia_activity_text, is_stravia_activity_line,
     is_stravia_signature_marker, strip_stravia_activity_lines,
 };
+pub use provider::{AnthropicProviderOptions, ProviderOptions};
 
 // ── Request ───────────────────────────────────────────────────────────────────
 pub use request::{
@@ -143,6 +146,9 @@ pub use request::{
     TOOL_RESULT_CONTENT_KIND_META, ToolArgumentsFormat, ToolCall, ToolCallId, ToolChoice,
     ToolOutputKind, ToolResultContentKind, ToolSpec,
 };
+
+// ── Item semantics ───────────────────────────────────────────────────────────
+pub use semantics::{AiItemKind, AiItemSemantics, has_compaction, item_kind};
 
 // ── Response ──────────────────────────────────────────────────────────────────
 pub use response::{AiResponse, NativeCompactionResponse};

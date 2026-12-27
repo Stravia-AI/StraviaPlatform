@@ -431,12 +431,12 @@ struct DecodedString<'a>(#[serde(borrow)] Cow<'a, str>);
 fn decode_string(raw: &str) -> Result<Cow<'_, str>, RedactionError> {
     serde_json::from_str::<DecodedString<'_>>(raw)
         .map(|decoded| decoded.0)
-        .map_err(|_| RedactionError::InvalidText)
+        .map_err(|_| RedactionError::MalformedEncodedText)
 }
 
 /// Security boundary for malformed/truncated JSON tool arguments:
 ///
-/// 1. **Strict fail-closed (`Err(RedactionError::InvalidText)`)** on any
+/// 1. **Strict fail-closed (`Err(RedactionError::MalformedEncodedText)`)** on any
 ///    construct that can obfuscate secrets/references via parser differentials:
 ///    - Broken, incomplete, or non-hex `\uXXXX` escapes (e.g. `\u002`, `\uZZZZ`,
 ///      unclosed `\u` at EOF);
@@ -481,11 +481,11 @@ struct LenientJsonString {
 }
 
 fn parse_hex4(slice: Option<&str>) -> Result<u16, RedactionError> {
-    let hex = slice.ok_or(RedactionError::InvalidText)?;
+    let hex = slice.ok_or(RedactionError::MalformedEncodedText)?;
     if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(RedactionError::InvalidText);
+        return Err(RedactionError::MalformedEncodedText);
     }
-    u16::from_str_radix(hex, 16).map_err(|_| RedactionError::InvalidText)
+    u16::from_str_radix(hex, 16).map_err(|_| RedactionError::MalformedEncodedText)
 }
 
 fn decode_json_string_lenient(
@@ -503,7 +503,7 @@ fn decode_json_string_lenient(
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x20 {
-            return Err(RedactionError::InvalidText);
+            return Err(RedactionError::MalformedEncodedText);
         }
         if b != b'\\' {
             let ch = content[i..].chars().next().expect("character boundary");
@@ -518,7 +518,7 @@ fn decode_json_string_lenient(
         // Backslash escape sequence.
         if i + 1 >= bytes.len() {
             if closed {
-                return Err(RedactionError::InvalidText);
+                return Err(RedactionError::MalformedEncodedText);
             }
             // Lone trailing `\` from `max_tokens` truncation.
             if view_drop.is_none() {
@@ -542,7 +542,7 @@ fn decode_json_string_lenient(
         }
         let esc = bytes[i + 1];
         if esc < 0x20 {
-            return Err(RedactionError::InvalidText);
+            return Err(RedactionError::MalformedEncodedText);
         }
         match esc {
             b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
@@ -569,21 +569,22 @@ fn decode_json_string_lenient(
                 // Any malformed/unclosed `\u` fails closed immediately.
                 let code = parse_hex4(content.get(i + 2..i + 6))?;
                 if (0xDC00..=0xDFFF).contains(&code) {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::MalformedEncodedText);
                 }
                 let (decoded, next) = if (0xD800..=0xDBFF).contains(&code) {
                     if bytes.get(i + 6) != Some(&b'\\') || bytes.get(i + 7) != Some(&b'u') {
-                        return Err(RedactionError::InvalidText);
+                        return Err(RedactionError::MalformedEncodedText);
                     }
                     let low = parse_hex4(content.get(i + 8..i + 12))?;
                     if !(0xDC00..=0xDFFF).contains(&low) {
-                        return Err(RedactionError::InvalidText);
+                        return Err(RedactionError::MalformedEncodedText);
                     }
                     let scalar = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                    let ch = char::from_u32(scalar).ok_or(RedactionError::InvalidText)?;
+                    let ch = char::from_u32(scalar).ok_or(RedactionError::MalformedEncodedText)?;
                     (ch, i + 12)
                 } else {
-                    let ch = char::from_u32(code as u32).ok_or(RedactionError::InvalidText)?;
+                    let ch =
+                        char::from_u32(code as u32).ok_or(RedactionError::MalformedEncodedText)?;
                     (ch, i + 6)
                 };
                 view_keep.push(decoded);
@@ -646,8 +647,8 @@ fn rewrite_lenient_json_content(
         return match visit(&lenient.view_keep, context)? {
             Cow::Borrowed(_) => Ok(None),
             Cow::Owned(replaced) => {
-                let encoded =
-                    serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?;
+                let encoded = serde_json::to_string(&replaced)
+                    .map_err(|_| RedactionError::SerializationFailed)?;
                 Ok(Some(if closed {
                     encoded
                 } else {
@@ -671,7 +672,7 @@ fn rewrite_lenient_json_content(
                 Cow::Borrowed(_) => rebuilt_content.push_str(&content[*raw_start..*raw_end]),
                 Cow::Owned(replaced) => {
                     let encoded = serde_json::to_string(&replaced)
-                        .map_err(|_| RedactionError::InvalidText)?;
+                        .map_err(|_| RedactionError::SerializationFailed)?;
                     rebuilt_content.push_str(&encoded[1..encoded.len() - 1]);
                     changed = true;
                 }
@@ -693,12 +694,12 @@ fn rewrite_lenient_json_content(
     };
     let verified = decode_json_string_lenient(verify_target, closed)?;
     if matches!(visit(&verified.view_keep, context)?, Cow::Owned(_)) {
-        return Err(RedactionError::InvalidText);
+        return Err(RedactionError::MalformedEncodedText);
     }
     if let Some(after_drop) = &verified.view_drop
         && matches!(visit(after_drop, context)?, Cow::Owned(_))
     {
-        return Err(RedactionError::InvalidText);
+        return Err(RedactionError::MalformedEncodedText);
     }
 
     if !changed {
@@ -733,7 +734,7 @@ fn json_values(
                 // JSON deltas, so fail closed if a credential/reference appears
                 // in a key position instead of silently leaking it upstream.
                 if matches!(visit(key, None)?, Cow::Owned(_)) {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::UnredactableJsonKey);
                 }
                 json_values(value, Some(key), visit)?;
             }
@@ -782,7 +783,7 @@ fn arguments_text(arguments: &mut String, visit: &mut Visitor<'_>) -> Result<(),
             // Never silently skip a registered credential/reference in a valid
             // JSON object key position: fail closed so plaintext cannot leak.
             if matches!(visit(&decoded, None)?, Cow::Owned(_)) {
-                return Err(RedactionError::InvalidText);
+                return Err(RedactionError::UnredactableJsonKey);
             }
             context = Some(decoded);
             continue;
@@ -790,7 +791,8 @@ fn arguments_text(arguments: &mut String, visit: &mut Visitor<'_>) -> Result<(),
         if let Cow::Owned(replaced) = visit(&decoded, context.as_deref())? {
             out.push_str(&arguments[copied..start]);
             out.push_str(
-                &serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?,
+                &serde_json::to_string(&replaced)
+                    .map_err(|_| RedactionError::SerializationFailed)?,
             );
             copied = cursor;
         }
@@ -875,7 +877,7 @@ fn malformed_arguments_text(
                         start,
                         end,
                         serde_json::to_string(&replaced)
-                            .map_err(|_| RedactionError::InvalidText)?,
+                            .map_err(|_| RedactionError::SerializationFailed)?,
                     ));
                 }
                 context = Some(decoded);
@@ -885,7 +887,8 @@ fn malformed_arguments_text(
                 edits.push((
                     start,
                     end,
-                    serde_json::to_string(&replaced).map_err(|_| RedactionError::InvalidText)?,
+                    serde_json::to_string(&replaced)
+                        .map_err(|_| RedactionError::SerializationFailed)?,
                 ));
             }
         } else {
@@ -1035,7 +1038,8 @@ fn encoded_tool_result_replacement(
     kind: ToolResultContentKind,
     visit: &mut Visitor<'_>,
 ) -> Result<Option<String>, RedactionError> {
-    let mut value: Value = serde_json::from_str(text).map_err(|_| RedactionError::InvalidText)?;
+    let mut value: Value =
+        serde_json::from_str(text).map_err(|_| RedactionError::MalformedEncodedText)?;
     let mut changed = false;
     tool_result(&mut value, Some(kind), true, &mut |text, context| {
         let replaced = visit(text, context)?;
@@ -1045,7 +1049,7 @@ fn encoded_tool_result_replacement(
     if changed {
         return serde_json::to_string(&value)
             .map(Some)
-            .map_err(|_| RedactionError::InvalidText);
+            .map_err(|_| RedactionError::SerializationFailed);
     }
     Ok(None)
 }
@@ -1240,7 +1244,7 @@ pub(super) fn item_text(item: & $($qualifier)* AiItem, reject_ambiguous: bool, l
     };
     let encoded_kind = if item.role == stravia_runtime_contract::protocol::ir::Role::Tool {
         item.meta.as_ref().and_then(|meta| meta.get(TOOL_RESULT_CONTENT_KIND_META))
-        .map(|kind| serde_json::from_value::<ToolResultContentKind>(kind.clone()).map_err(|_| RedactionError::InvalidText))
+        .map(|kind| serde_json::from_value::<ToolResultContentKind>(kind.clone()).map_err(|_| RedactionError::InvalidToolResultContentKind))
         .transpose()?
     } else { None };
     match & $($qualifier)* item.content {
@@ -1347,6 +1351,11 @@ pub(super) fn request(request: & $($qualifier)* AiRequest, reject_ambiguous: boo
             | "prediction" | "response_format" => wire_text(value, location, visit)?,
             _ => {}
         }
+    }
+    if let Some(options) = & $($qualifier)* request.provider_options.anthropic
+        && let Some(context_edits) = & $($qualifier)* options.context_edits
+    {
+        json_values(context_edits, None, location, visit)?;
     }
     if let Some(metadata) = & $($qualifier)* request.parameters.metadata {
         for (key, text) in metadata { apply(text, Some(key), location, visit)?; }
@@ -1509,7 +1518,9 @@ fn append_context(
     context: Option<&str>,
 ) -> Result<(), RedactionError> {
     if let Some(key) = context {
-        output.push_str(&serde_json::to_string(key).map_err(|_| RedactionError::InvalidText)?);
+        output.push_str(
+            &serde_json::to_string(key).map_err(|_| RedactionError::SerializationFailed)?,
+        );
         output.push_str(" = ");
     }
     output.push_str(text);
@@ -1636,7 +1647,8 @@ fn read_encoded_tool_result(
     kind: ToolResultContentKind,
     visit: &mut ReadVisitor<'_>,
 ) -> Result<(), RedactionError> {
-    let value: Value = serde_json::from_str(text).map_err(|_| RedactionError::InvalidText)?;
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| RedactionError::MalformedEncodedText)?;
     read_tool_result(&value, Some(kind), true, visit)
 }
 
@@ -1737,7 +1749,7 @@ pub fn redact_request(
                     replace(value, &candidates, &mut routing_used),
                     Cow::Owned(_)
                 ) {
-                    return Err(RedactionError::InvalidText);
+                    return Err(RedactionError::UnredactableAgentRoutingHeader);
                 }
             }
         }
@@ -1803,7 +1815,8 @@ pub(super) fn restore_unknown(
     if let Ok(mut value) = serde_json::from_str::<Value>(raw) {
         if let Some(event) = value.get_mut("__open_responses_event") {
             if restore_unknown_json(event, mappings, used)? {
-                *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+                *raw = serde_json::to_string(&value)
+                    .map_err(|_| RedactionError::SerializationFailed)?;
             }
             return Ok(false);
         }
@@ -1814,7 +1827,8 @@ pub(super) fn restore_unknown(
             .get("__google_response_metadata")
             .is_some_and(Value::is_object);
         if restore_unknown_json(&mut value, mappings, used)? {
-            *raw = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+            *raw =
+                serde_json::to_string(&value).map_err(|_| RedactionError::SerializationFailed)?;
         }
         return Ok(!response_metadata);
     }
@@ -1831,7 +1845,8 @@ pub(super) fn restore_unknown(
         && let Ok(mut value) = serde_json::from_str::<Value>(payload)
     {
         if restore_unknown_json(&mut value, mappings, used)? {
-            let encoded = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+            let encoded =
+                serde_json::to_string(&value).map_err(|_| RedactionError::SerializationFailed)?;
             *raw = format!("{prefix}: {encoded}");
         }
         return Ok(false);
@@ -1876,7 +1891,8 @@ fn restore_sse_data_block(
         return Ok(false);
     };
     if restore_unknown_json(&mut value, mappings, used)? {
-        let encoded = serde_json::to_string(&value).map_err(|_| RedactionError::InvalidText)?;
+        let encoded =
+            serde_json::to_string(&value).map_err(|_| RedactionError::SerializationFailed)?;
         let trailing_nl = if raw[start..block_end].ends_with("\r\n") {
             "\r\n"
         } else if raw[start..block_end].ends_with('\n') {
@@ -2239,6 +2255,21 @@ mod tests {
     }
 
     #[test]
+    fn invalid_tool_result_kind_is_distinct_from_malformed_text() {
+        let mut item = AiItem::function_call_output("call", Value::String("result".into()));
+        item.meta = Some(
+            stravia_runtime_contract::protocol::ir::AiItemMetadata::boxed(serde_json::json!({
+                (TOOL_RESULT_CONTENT_KIND_META): "unsupported"
+            })),
+        );
+        let request = AiRequest::new("model", vec![item]);
+        assert!(matches!(
+            request_texts(&request, true),
+            Err(RedactionError::InvalidToolResultContentKind)
+        ));
+    }
+
+    #[test]
     fn legacy_encoded_tool_results_fail_closed_and_restore_without_guessing() {
         let mapping = Mapping {
             reference: format!("{PREFIX}{}{SUFFIX}", "c".repeat(IDENTIFIER_LEN)),
@@ -2458,7 +2489,10 @@ mod tests {
         ] {
             let mut request = make_request(author, recipient);
             let error = redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap_err();
-            assert!(matches!(error, RedactionError::InvalidText));
+            assert!(matches!(
+                error,
+                RedactionError::UnredactableAgentRoutingHeader
+            ));
             assert!(!format!("{error:?}").contains(&mapping.secret));
         }
 
@@ -2505,6 +2539,54 @@ mod tests {
         let mut expected = message;
         expected.content[0] = AgentMessagePart::Text(mapping.reference.clone());
         assert_eq!(request.items[0].agent_message_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn typed_context_edits_protect_nested_values_and_reject_secret_keys() {
+        let mapping = mapping_of("sensitive-context-label", 'c');
+        let mappings = std::slice::from_ref(&mapping);
+        let mut request = AiRequest::new("model", vec![]);
+        request
+            .provider_options
+            .anthropic
+            .get_or_insert_default()
+            .context_edits = Some(serde_json::json!({
+            "edits":[{"exclude_tools":[mapping.secret], "future":{"nested":mapping.secret}}]
+        }));
+        assert!(
+            request_texts(&request, true)
+                .unwrap()
+                .iter()
+                .any(|text| text.contains(&mapping.secret))
+        );
+        redact_all(&mut request, mappings).unwrap();
+        let context = request
+            .provider_options
+            .anthropic
+            .as_mut()
+            .unwrap()
+            .context_edits
+            .take()
+            .unwrap();
+        assert!(!context.to_string().contains(&mapping.secret));
+        assert_eq!(context["edits"][0]["exclude_tools"][0], mapping.reference);
+        assert_eq!(context["edits"][0]["future"]["nested"], mapping.reference);
+        let mut restored = context["edits"][0]["exclude_tools"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        restore_plain_text(&mut restored, mappings, &mut BTreeSet::new());
+        assert_eq!(restored, mapping.secret);
+        request
+            .provider_options
+            .anthropic
+            .as_mut()
+            .unwrap()
+            .context_edits = Some(serde_json::json!({"edits":[{(mapping.secret.clone()):true}]}));
+        assert!(matches!(
+            redact_all(&mut request, mappings),
+            Err(RedactionError::UnredactableJsonKey)
+        ));
     }
 
     #[test]
@@ -2632,14 +2714,14 @@ mod tests {
             assert!(
                 matches!(
                     request_texts(&make_request(malformed), true),
-                    Err(RedactionError::InvalidText)
+                    Err(RedactionError::MalformedEncodedText)
                 ),
                 "detection must fail closed on broken \\u/control char: {malformed:?}"
             );
             let mut request = make_request(malformed);
             assert!(matches!(
                 redact_all(&mut request, std::slice::from_ref(&mapping)),
-                Err(RedactionError::InvalidText)
+                Err(RedactionError::MalformedEncodedText)
             ));
             let mut item =
                 AiItem::function_call(stravia_runtime_contract::protocol::ir::ToolCall {
@@ -2651,7 +2733,7 @@ mod tests {
             let mut used = BTreeSet::new();
             assert!(matches!(
                 restore_item(&mut item, std::slice::from_ref(&mapping), &mut used),
-                Err(RedactionError::InvalidText)
+                Err(RedactionError::MalformedEncodedText)
             ));
         }
 
@@ -2665,7 +2747,7 @@ mod tests {
         let mut req_obfuscated = make_request(obfuscated);
         assert!(matches!(
             redact_all(&mut req_obfuscated, std::slice::from_ref(&mapping)),
-            Err(RedactionError::InvalidText)
+            Err(RedactionError::MalformedEncodedText)
         ));
 
         // Adversarial backslash-insertion obfuscation splitting a reference:
@@ -2685,7 +2767,7 @@ mod tests {
         let mut used = BTreeSet::new();
         assert!(matches!(
             restore_item(&mut item_obf, std::slice::from_ref(&mapping), &mut used),
-            Err(RedactionError::InvalidText)
+            Err(RedactionError::MalformedEncodedText)
         ));
     }
 
@@ -3160,7 +3242,7 @@ source {} reader",
             let mut args = valid_key_secret;
             let err = arguments_text(&mut args, &mut |text, _| replace(text, secret, reference))
                 .expect_err("valid JSON secret in object key must fail closed");
-            assert!(matches!(err, RedactionError::InvalidText));
+            assert!(matches!(err, RedactionError::UnredactableJsonKey));
         }
     }
 

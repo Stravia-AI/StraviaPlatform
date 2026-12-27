@@ -747,6 +747,16 @@ impl AiRequest {
         let mut bag: Map<String, Value> = std::mem::take(&mut self.meta.vendor.ingress)
             .into_iter()
             .collect();
+        if let Some(context) = bag
+            .remove("__anthropic_context_edits")
+            .filter(|value| !value.is_null())
+        {
+            self.provider_options
+                .anthropic
+                .get_or_insert_default()
+                .context_edits
+                .get_or_insert(context);
+        }
         self.import_controls("legacy", &mut bag);
         self.meta.vendor.ingress = bag
             .into_iter()
