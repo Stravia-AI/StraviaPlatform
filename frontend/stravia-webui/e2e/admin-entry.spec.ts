@@ -141,9 +141,7 @@ test('HTTP management and HTTPS proxy sessions retain browser cookie boundaries'
     await page.goto(`${secureOrigin}/setup`)
     await expect(page.locator('#setup-token')).toBeVisible()
     expect(await page.evaluate(() => window.isSecureContext)).toBe(true)
-    const login = await backend.setup(plainOrigin, async (path, body, status) => {
-      expect(await api(page, `/api/v1${path}`, 'POST', body)).toBe(status)
-    })
+    const login = await backend.setup(plainOrigin, secureOrigin)
     await page.goto(`${plainOrigin}/login`)
     expect(await page.evaluate(() => window.isSecureContext)).toBe(false)
     await login(page)

@@ -117,12 +117,33 @@ async function launch(directory: string, { proxy, catalog }: ServerOptions, data
         reject(new Error(`Server exited before readiness (${code})`))
       })
     })
-    const setup = async (
-      clientOrigin: string,
-      post: (path: string, body: unknown, status: number) => Promise<unknown>,
-    ) => {
+    const setup = async (clientOrigin: string, origin = clientOrigin) => {
+      // Playwright 会把请求体写入 trace。仅在测试进程内直连本地服务，复现受信代理的来源头。
+      const headers = new Headers({ 'content-type': 'application/json', 'x-stravia-csrf': '1', origin })
+      if (proxy) {
+        const entry = new URL(origin)
+        headers.set('x-forwarded-host', entry.host)
+        headers.set('x-forwarded-proto', entry.protocol.slice(0, -1))
+      }
+      const post = async (path: string, body: unknown, status: number) => {
+        const response = await fetch(`http://127.0.0.1:${port}/api/v1${path}`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(body),
+          redirect: 'error',
+          proxy: false,
+        }).catch(() => {
+          throw new Error(`POST ${path} failed`)
+        })
+        await response.body?.cancel()
+        if (response.status !== status) throw new Error(`POST ${path}: ${response.status}`)
+        return response.headers
+      }
       const password = randomUUID()
-      await post('/setup/claim', { token }, 204)
+      const claim = await post('/setup/claim', { token }, 204)
+      const session = claim.getSetCookie().find((value) => value.startsWith('stravia_setup='))
+      if (!session) throw new Error('Missing setup session')
+      headers.set('cookie', session.split(';', 1)[0])
       await post(
         '/setup/complete',
         {
@@ -219,7 +240,7 @@ export const test = base.extend<Fixtures>({
         if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()}`)
         return response.status() === 204 ? (undefined as T) : (await response.json()).data
       }
-      const login = await backend.setup(origin, (path, body) => api(path, 'POST', body))
+      const login = await backend.setup(origin)
       await page.goto(`${origin}/login`)
       await login(page)
       await expect(page).toHaveURL(`${origin}/projects/default`)
@@ -287,7 +308,7 @@ export const test = base.extend<Fixtures>({
         const goto = (path: string) => page.goto(`${origin}${path}`)
         await goto('/setup')
         await expect(page.locator('#setup-token')).toBeVisible()
-        const login = await backend.setup(origin, (path, body) => api(page, path, 'POST', body))
+        const login = await backend.setup(origin)
         await goto('/login')
         await login(page)
         await expect(page.getByRole('main').getByRole('heading', { name: 'Default', exact: true })).toBeVisible()
