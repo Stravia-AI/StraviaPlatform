@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use stravia_core_test_support::Pg18V2TestDb;
-use stravia_runtime_contract::db::DbError;
+use stravia_runtime_contract::{Principal, db::DbError};
 
 fn assert_storage(_: &Pg18DomainStore)
 where
@@ -24,6 +24,13 @@ async fn fixture() -> Result<(Pg18V2TestDb, Pg18DomainStore)> {
     assert_storage(&store);
     sqlx::query("INSERT INTO providers(id,name,vendor,protocol,base_url,api_key) VALUES ('p','P','sample','openai','https://example.invalid','')").execute(db.pool().primary()).await?;
     Ok((db, store))
+}
+
+#[tokio::test]
+async fn plugin_pool_is_not_a_legacy_gateway_pool() -> Result<()> {
+    let (db, store) = fixture().await?;
+    assert!(store.vendor_plugins().postgres_pool().is_none());
+    db.cleanup().await
 }
 
 #[tokio::test]
@@ -44,12 +51,13 @@ async fn plugin_package_and_private_state() -> Result<()> {
     };
     plugins.install(&package, None, &[]).await?;
     let first = plugins.get("sample").await?.context("installed")?;
+    let bytes = b"exchange-complete\0\xff";
     plugins
-        .write_private_state("sample", "p", 1, "1", b"{}")
+        .write_private_state("sample", "p", 1, "1", bytes)
         .await?;
     assert_eq!(
         plugins.read_private_state("sample", "p").await?,
-        Some(("1".into(), b"{}".to_vec()))
+        Some(("1".into(), bytes.to_vec()))
     );
     package.version = "2.0.0".into();
     package.revision = first.revision + 1;
@@ -181,40 +189,63 @@ async fn cli_exchange_rotate_and_revoke() -> Result<()> {
 async fn transcript_round_trip() -> Result<()> {
     let (db, store) = fixture().await?;
     let audio = store.audio_transcript_derivatives();
-    let principal = stravia_runtime_contract::principal::PrincipalScope::for_project("p", None)
-        .context("project")?
-        .canonical_storage_key();
-    sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at) SELECT id,$1,'audio/wav',1,id,'ready',now()+interval '1 hour' FROM unnest(ARRAY['src','dst']) AS id").bind(&principal).execute(db.pool().primary()).await?;
-    let input = stravia_worker::UpsertAudioTranscriptDerivative {
-        principal: principal.clone(),
-        source_artifact_id: "src".into(),
-        derivative_artifact_id: "dst".into(),
-        stt_route_id: "r".into(),
-        params_hash: "h".into(),
-        audio_duration_ms: Some(123),
-        created_at: 12345,
-    };
-    assert!(audio.insert_ignore(input.clone()).await?);
-    assert!(!audio.insert_ignore(input.clone()).await?);
+    let key = Principal::new("k").continuation_key();
+    let cli = Principal::cli("u".into(), "p".into()).continuation_key();
+    for (principal, other, source, target) in
+        [(&key, &cli, "src", "dst"), (&cli, &key, "audio", "text")]
+    {
+        sqlx::query("INSERT INTO artifacts(id,principal,mime_type,size,backend_key,state,expires_at) SELECT id,$1,'audio/wav',1,id,'ready',now()+interval '1 hour' FROM unnest(ARRAY[$2::text,$3::text]) AS id").bind(principal).bind(source).bind(target).execute(db.pool().primary()).await?;
+        let input = stravia_worker::UpsertAudioTranscriptDerivative {
+            principal: principal.clone(),
+            source_artifact_id: source.into(),
+            derivative_artifact_id: target.into(),
+            stt_route_id: "r".into(),
+            params_hash: "h".into(),
+            audio_duration_ms: Some(123),
+            created_at: 12345,
+        };
+        assert!(audio.insert_ignore(input.clone()).await?);
+        assert!(!audio.insert_ignore(input.clone()).await?);
+        assert_eq!(
+            audio
+                .find_derivative(principal, source, "r", "h")
+                .await?
+                .context("found")?
+                .created_at,
+            12345
+        );
+        assert_eq!(
+            audio
+                .find_latest_for_source(principal, source)
+                .await?
+                .context("latest")?
+                .audio_duration_ms,
+            Some(123)
+        );
+        assert!(audio.find_latest_for_source(other, source).await?.is_none());
+        assert_eq!(audio.delete_by_artifact(target).await?, 1);
+        assert!(audio.insert_ignore(input).await?);
+        assert_eq!(audio.purge_principal(principal).await?, 1);
+    }
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn missing_spend_owners_are_not_found() -> Result<()> {
+    let (db, store) = fixture().await?;
+    let money = store.money();
+    let key = money
+        .reset_api_key_spend("missing")
+        .await
+        .expect_err("missing key");
+    let project = money
+        .reset_project_spend("missing")
+        .await
+        .expect_err("missing project");
     assert_eq!(
-        audio
-            .find_derivative(&principal, "src", "r", "h")
-            .await?
-            .context("found")?
-            .created_at,
-        12345
+        [key.to_string(), project.to_string()],
+        ["api key not found: missing", "project not found: missing"]
     );
-    assert_eq!(
-        audio
-            .find_latest_for_source(&principal, "src")
-            .await?
-            .context("latest")?
-            .audio_duration_ms,
-        Some(123)
-    );
-    assert_eq!(audio.delete_by_artifact("dst").await?, 1);
-    assert!(audio.insert_ignore(input).await?);
-    assert_eq!(audio.purge_principal(&principal).await?, 1);
     db.cleanup().await
 }
 

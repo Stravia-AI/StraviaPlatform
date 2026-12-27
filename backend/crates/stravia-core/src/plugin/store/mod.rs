@@ -266,8 +266,9 @@ impl PluginStore {
     }
 
     pub(crate) fn postgres_pool(&self) -> Option<&sqlx::PgPool> {
+        // Gateway 只用该入口发现 v1 池，不能向其下发 v2 连接。
         match &self.backend {
-            PluginStoreBackend::Postgres(pool) => Some(pool),
+            PluginStoreBackend::Postgres(pool) if self.pg18_pool.is_none() => Some(pool),
             _ => None,
         }
     }

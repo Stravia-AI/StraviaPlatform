@@ -4,6 +4,7 @@ use crate::storage::{
     spend::{Owner, SpendChange},
     traits::{ApiKeySpend, UserSpend, UserSpendChange},
 };
+use anyhow::Context;
 
 fn kind(owner: Owner) -> i16 {
     match owner {
@@ -76,9 +77,13 @@ pub(super) async fn change(
     };
     sqlx::query(parent)
         .bind(id)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sqlx_error)?
+        .with_context(|| match owner {
+            Owner::Key => format!("api key not found: {id}"),
+            Owner::Project => format!("project not found: {id}"),
+        })?;
     let kind = kind(owner);
     let mut row = lock(conn, kind, id).await?;
     row.spend

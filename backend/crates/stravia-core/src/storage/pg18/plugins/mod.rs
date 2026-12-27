@@ -284,8 +284,7 @@ impl Pg18DomainStore {
         if state.payload.len() > 262144 {
             return Err(PluginError::Limit);
         }
-        serde_json::from_slice::<serde::de::IgnoredAny>(&state.payload)
-            .map_err(|_| PluginError::Invalid)?;
+        // 私有状态是由插件按 format 解读的不透明字节。
         let mut tx = self.pool.primary().begin().await?;
         owner(&mut tx, vendor, provider, epoch).await?;
         sqlx::query(

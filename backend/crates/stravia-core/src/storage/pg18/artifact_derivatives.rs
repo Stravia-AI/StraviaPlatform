@@ -50,13 +50,20 @@ impl Pg18DomainStore {
         target: &str,
         duration_ms: Option<i64>,
     ) -> anyhow::Result<bool> {
-        self.publish_at(scope, source, kind, target, duration_ms, None)
-            .await
+        self.publish_at(
+            &scope.canonical_storage_key(),
+            source,
+            kind,
+            target,
+            duration_ms,
+            None,
+        )
+        .await
     }
 
     async fn publish_at(
         &self,
-        scope: &PrincipalScope,
+        principal: &str,
         source: &str,
         kind: Derivative<'_>,
         target: &str,
@@ -68,13 +75,12 @@ impl Pg18DomainStore {
             Derivative::Media { .. } => (None, None),
             Derivative::AudioTranscript { route, params_hash } => (Some(route), Some(params_hash)),
         };
-        let principal = scope.canonical_storage_key();
         let mut tx = self.pool.primary().begin().await?;
         let ready = sqlx::query(
             "SELECT id FROM artifacts WHERE principal=$1 AND id IN ($2,$3) AND state='ready'
             AND expires_at>clock_timestamp() ORDER BY id FOR SHARE",
         )
-        .bind(&principal)
+        .bind(principal)
         .bind(source)
         .bind(target)
         .fetch_all(&mut *tx)
@@ -118,7 +124,8 @@ impl Pg18DomainStore {
         kind: Derivative<'_>,
     ) -> sqlx::Result<Option<CachedDerivative>> {
         let (name, key) = kind.key();
-        self.live_derivative(scope, source, name, Some(&key)).await
+        self.live_derivative(&scope.canonical_storage_key(), source, name, Some(&key))
+            .await
     }
 
     /// 不限定 STT 路由或参数时，取同主体、同源最新的有效转录。
@@ -127,13 +134,18 @@ impl Pg18DomainStore {
         scope: &PrincipalScope,
         source: &str,
     ) -> sqlx::Result<Option<CachedDerivative>> {
-        self.live_derivative(scope, source, "audio_transcript", None)
-            .await
+        self.live_derivative(
+            &scope.canonical_storage_key(),
+            source,
+            "audio_transcript",
+            None,
+        )
+        .await
     }
 
     async fn live_derivative(
         &self,
-        scope: &PrincipalScope,
+        principal: &str,
         source: &str,
         name: &str,
         key: Option<&str>,
@@ -146,7 +158,7 @@ impl Pg18DomainStore {
             AND s.principal=$3 AND t.principal=$3 AND s.state='ready' AND t.state='ready'
             AND least(s.expires_at,t.expires_at)>clock_timestamp()
             ORDER BY d.created_at DESC,d.derivative_key DESC LIMIT 1")
-            .bind(source).bind(name).bind(scope.canonical_storage_key()).bind(key).fetch_optional(self.pool.primary()).await
+            .bind(source).bind(name).bind(principal).bind(key).fetch_optional(self.pool.primary()).await
     }
 
     pub async fn invalidate_derivative(
@@ -173,8 +185,10 @@ impl Pg18DomainStore {
     }
 }
 
-fn scope(principal: &str) -> anyhow::Result<PrincipalScope> {
-    PrincipalScope::parse_canonical_storage_key(principal).context("invalid artifact principal")
+// STT 与 artifacts 共用 continuation_key，按原值匹配，不转换为项目作用域键。
+fn artifact_principal(principal: &str) -> anyhow::Result<&str> {
+    ensure!(!principal.trim().is_empty(), "invalid artifact principal");
+    Ok(principal)
 }
 
 impl CachedDerivative {
@@ -204,28 +218,30 @@ impl AudioTranscriptDerivativeStore for Pg18DomainStore {
         route: &str,
         params_hash: &str,
     ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
-        self.derivative(
-            &scope(principal)?,
-            source,
-            Derivative::AudioTranscript { route, params_hash },
-        )
-        .await?
-        .map(|row| row.transcript(principal, source))
-        .transpose()
+        let (name, key) = Derivative::AudioTranscript { route, params_hash }.key();
+        self.live_derivative(artifact_principal(principal)?, source, name, Some(&key))
+            .await?
+            .map(|row| row.transcript(principal, source))
+            .transpose()
     }
     async fn find_latest_for_source(
         &self,
         principal: &str,
         source: &str,
     ) -> anyhow::Result<Option<AudioTranscriptDerivativeRecord>> {
-        self.find_latest_for_source(&scope(principal)?, source)
-            .await?
-            .map(|row| row.transcript(principal, source))
-            .transpose()
+        self.live_derivative(
+            artifact_principal(principal)?,
+            source,
+            "audio_transcript",
+            None,
+        )
+        .await?
+        .map(|row| row.transcript(principal, source))
+        .transpose()
     }
     async fn insert_ignore(&self, input: UpsertAudioTranscriptDerivative) -> anyhow::Result<bool> {
         self.publish_at(
-            &scope(&input.principal)?,
+            artifact_principal(&input.principal)?,
             &input.source_artifact_id,
             Derivative::AudioTranscript {
                 route: &input.stt_route_id,
@@ -244,6 +260,6 @@ impl AudioTranscriptDerivativeStore for Pg18DomainStore {
         Ok(sqlx::query("DELETE FROM artifact_derivatives WHERE derivative_kind='audio_transcript' AND (source_artifact_id=$1 OR derivative_artifact_id=$1)").bind(id).execute(self.pool.primary()).await?.rows_affected())
     }
     async fn purge_principal(&self, principal: &str) -> anyhow::Result<u64> {
-        Ok(sqlx::query("DELETE FROM artifact_derivatives WHERE derivative_kind='audio_transcript' AND scope_principal=$1").bind(principal).execute(self.pool.primary()).await?.rows_affected())
+        Ok(sqlx::query("DELETE FROM artifact_derivatives WHERE derivative_kind='audio_transcript' AND scope_principal=$1").bind(artifact_principal(principal)?).execute(self.pool.primary()).await?.rows_affected())
     }
 }
