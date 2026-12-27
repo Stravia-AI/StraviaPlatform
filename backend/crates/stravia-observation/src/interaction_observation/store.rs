@@ -5825,7 +5825,7 @@ mod tests {
     // 两库共享：旧水位重读、合并终态、同批部分修订和重复确认必须给出同一条时间线。
     async fn late_usage_snapshot_scenario(store: &ObservationStore) -> anyhow::Result<()> {
         let id = "usage-snapshot";
-        admit_tool_run(store, id, None, "alice").await?;
+        admit_tool_run_at(store, id, None, "alice", 1).await?;
         let turn = RunEvent::ModelTurnStarted {
             retention_detached: false,
             model_turn_id: id.into(),
@@ -6560,6 +6560,16 @@ mod tests {
             ObservationStore::Postgres(..) => chrono::Utc::now().timestamp_millis(),
             ObservationStore::Sqlite(..) => 1,
         };
+        admit_tool_run_at(store, id, parent, principal, now).await
+    }
+
+    async fn admit_tool_run_at(
+        store: &ObservationStore,
+        id: &str,
+        parent: Option<&str>,
+        principal: &str,
+        now: i64,
+    ) -> anyhow::Result<()> {
         store
             .admit(Admission {
                 metadata: None,
@@ -7783,7 +7793,7 @@ mod tests {
         let sql = "SELECT r.id,r.last_active_at,i.last_active_at FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id IN ('pending','active') ORDER BY r.id";
         Ok(match store {
             ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
-            ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+            ObservationStore::Postgres(pool, _) => sqlx::query_as("SELECT r.id,(extract(epoch FROM r.last_active_at)*1000)::bigint,(extract(epoch FROM i.last_active_at)*1000)::bigint FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE r.id IN ('pending','active') ORDER BY r.id").fetch_all(pool).await?,
         })
     }
 
@@ -7986,15 +7996,9 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_obs_wait_test",
-            1,
-        )
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 1).await?;
         let result = async {
-            let store =
-                ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
+            let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
             confirmed_usage_scenario(&store).await?;
             late_usage_snapshot_scenario(&store).await?;
             sibling_result_scenario(&store, "failed-sibling", "failed").await?;
@@ -8004,7 +8008,8 @@ mod tests {
             run_watermark_scenario(&store).await
         }
         .await;
-        let cleanup = isolated.close().await;
+        pool.close().await;
+        let cleanup = isolated.cleanup().await;
         result?;
         cleanup?;
         Ok(())
@@ -8175,7 +8180,7 @@ mod tests {
             discoveries: Vec::new(),
             omitted_discoveries: 0,
         };
-        admit_tool_run(store, "interleaved", None, "alice").await?;
+        admit_tool_run_at(store, "interleaved", None, "alice", 1).await?;
 
         let first = store
             .persist_run_events(
@@ -8352,7 +8357,14 @@ mod tests {
             (10, 9)
         );
         assert!(reordered[0].sequence < reordered[1].sequence);
-        let sql = "SELECT i.last_active_at,r.last_active_at FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id WHERE r.id='interleaved'";
+        let sql = match store {
+            ObservationStore::Sqlite(..) => {
+                "SELECT i.last_active_at,r.last_active_at FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id WHERE r.id='interleaved'"
+            }
+            ObservationStore::Postgres(..) => {
+                "SELECT (extract(epoch FROM i.last_active_at)*1000)::bigint,(extract(epoch FROM r.last_active_at)*1000)::bigint FROM interaction_observations i JOIN inference_run_observations r ON r.interaction_id=i.id WHERE r.id='interleaved'"
+            }
+        };
         let activity: (i64, i64) = match store {
             ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_one(pool).await?,
             ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_one(pool).await?,
@@ -8395,22 +8407,17 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_obs_batch_test",
-            1,
-        )
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 1).await?;
         let result = async {
-            let store =
-                ObservationStore::Postgres(isolated.pool.clone(), FlightRecorderEngine::degraded());
+            let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
             interleaved_batch_scenario(&store).await?;
             pending_tools_replacement_scenario(&store).await?;
             delivered_markers_replacement_scenario(&store).await?;
             tail_candidates_scenario(&store).await
         }
         .await;
-        let cleanup = isolated.close().await;
+        pool.close().await;
+        let cleanup = isolated.cleanup().await;
         result?;
         cleanup?;
         Ok(())
@@ -9279,7 +9286,7 @@ mod tests {
     // 相同 Attempt ID 的补发不能吞掉新的 Turn，也不能挪动已登记的尝试归属。
     async fn paired_start_scenario(store: &ObservationStore) -> anyhow::Result<()> {
         let run = "paired-turns";
-        admit_tool_run(store, run, None, "owner").await?;
+        admit_tool_run_at(store, run, None, "owner", 1).await?;
         let (writes, commit) = store
             .with_batch(true, async {
                 for (id, at) in [("first-turn", 40), ("next-turn", 10)] {
@@ -9341,7 +9348,24 @@ mod tests {
         type Snapshot = (String, Option<String>, Option<i64>, i64, i64, bool);
         let rows: Vec<Snapshot> = match store {
             ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
-            ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+            ObservationStore::Postgres(pool, _) => {
+                type Time = chrono::DateTime<chrono::Utc>;
+                sqlx::query_as::<_, (String, Option<String>, Option<Time>, i64, Time, bool)>(sql)
+                    .fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .map(|(id, provider, start, count, active, last)| {
+                        (
+                            id,
+                            provider,
+                            start.map(|t| t.timestamp_millis()),
+                            count,
+                            active.timestamp_millis(),
+                            last,
+                        )
+                    })
+                    .collect()
+            }
         };
         assert_eq!(
             rows,
@@ -9371,7 +9395,7 @@ mod tests {
         let (writes, commit) = store
             .with_batch(true, async {
                 for id in ["wm-active", "wm-delivered", "wm-finished"] {
-                    admit_tool_run(store, id, None, "alice").await?;
+                    admit_tool_run_at(store, id, None, "alice", 1).await?;
                     store.persist_run_event(id, id, &content, 42).await?;
                 }
                 let last = store
@@ -9397,7 +9421,38 @@ mod tests {
         type Snapshot = (String, i64, i64, i64, i64, Option<i64>, Option<i64>, i64);
         let rows: Vec<Snapshot> = match store {
             ObservationStore::Sqlite(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
-            ObservationStore::Postgres(pool, _) => sqlx::query_as(sql).fetch_all(pool).await?,
+            ObservationStore::Postgres(pool, _) => {
+                type Time = chrono::DateTime<chrono::Utc>;
+                sqlx::query_as::<
+                    _,
+                    (
+                        String,
+                        Time,
+                        Time,
+                        i64,
+                        i64,
+                        Option<Time>,
+                        Option<Time>,
+                        Time,
+                    ),
+                >(sql)
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|(id, run, interaction, rs, is, finish, delivery, event)| {
+                    (
+                        id,
+                        run.timestamp_millis(),
+                        interaction.timestamp_millis(),
+                        rs,
+                        is,
+                        finish.map(|t| t.timestamp_millis()),
+                        delivery.map(|t| t.timestamp_millis()),
+                        event.timestamp_millis(),
+                    )
+                })
+                .collect()
+            }
         };
         let finished = store.max_sequence().await?;
         assert_eq!(

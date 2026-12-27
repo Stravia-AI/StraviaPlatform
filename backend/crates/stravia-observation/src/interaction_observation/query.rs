@@ -4490,7 +4490,7 @@ mod tests {
                     .fetch_all(pool).await?)?
             }
             ObservationStore::Postgres(pool, _) => {
-                sqlx::query("UPDATE inference_run_observations SET delivery_completed_at=13916,finished_at=14000 WHERE id='known-input'")
+                sqlx::query("UPDATE inference_run_observations SET delivery_completed_at=to_timestamp(13.916),finished_at=to_timestamp(14) WHERE id='known-input'")
                     .execute(pool).await?;
                 map_postgres_events(sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE run_id='known-input' AND kind='target_attempt_finished'")
                     .fetch_all(pool).await?)?
@@ -4560,16 +4560,11 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 DB_URL");
             return Ok(());
         };
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_obs_run_filter_test",
-            8,
-        )
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 0, 1).await?;
         let result = async {
             let directory = tempfile::tempdir()?;
             let store = ObservationStore::Postgres(
-                isolated.pool.clone(),
+                pool.clone(),
                 crate::flight_recorder::FlightRecorderEngine::new(
                     directory.path().to_path_buf(),
                     7,
@@ -4584,7 +4579,8 @@ mod tests {
             forest_activity_pages(&store).await
         }
         .await;
-        let cleanup = isolated.close().await;
+        pool.close().await;
+        let cleanup = isolated.cleanup().await;
         result?;
         cleanup?;
         Ok(())
@@ -6001,7 +5997,8 @@ mod tests {
                     .await?;
             }
             ObservationStore::Postgres(pool, _) => {
-                sqlx::query("UPDATE rejected_request_observations SET failure_json=$1 WHERE id=$2")
+                // JSONB 禁止非法 JSON，保留损坏文本作为非对象值验证回退。
+                sqlx::query("UPDATE rejected_request_observations SET failure_json=to_jsonb($1::text) WHERE id=$2")
                     .bind(failure_json)
                     .bind(id)
                     .execute(pool)
@@ -6904,18 +6901,14 @@ mod tests {
             eprintln!("跳过 PostgreSQL 动态验证：未显式设置 STRAVIA_TEST_POSTGRES_URL 或 DB_URL");
             return Ok(());
         };
-        let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "stravia_obs_client_error_groups",
-            4,
-        )
-        .await?;
+        let (isolated, pool) = crate::test_db::pg18_fixture(&url, 1_700_000_000_000, 4).await?;
         let store = ObservationStore::Postgres(
-            isolated.pool.clone(),
+            pool.clone(),
             crate::flight_recorder::FlightRecorderEngine::degraded(),
         );
         let result = client_error_groups_scenario(&store).await;
-        let cleanup = isolated.close().await;
+        pool.close().await;
+        let cleanup = isolated.cleanup().await;
         result?;
         cleanup?;
         Ok(())

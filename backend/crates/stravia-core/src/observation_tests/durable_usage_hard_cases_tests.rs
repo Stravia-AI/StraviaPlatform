@@ -11,6 +11,9 @@ use crate::{
     storage::{Storage, UsageStatsStore, postgres::PostgresStorage, sqlite::SqliteStorage},
 };
 
+mod pg18;
+
+const KEY_SPEND: &str = "SELECT COALESCE(SUM(spent_usd_unconverted_nanos),0)::bigint FROM spend_ledgers WHERE owner_kind=1 AND owner_id='key'";
 const QUARTER: i64 = 900_000;
 const START: i64 = 1_800_000;
 const BATCH: i64 = START + 10 * QUARTER;
@@ -173,6 +176,10 @@ async fn cross_quarter_and_weighted_metrics(
         300,
     )
     .await?;
+    assert_weighted_metrics(stats).await
+}
+
+async fn assert_weighted_metrics(stats: &dyn UsageStatsStore) -> anyhow::Result<()> {
     let before = stats
         .stats_overview(window(START, START + QUARTER), StatsFilter::All)
         .await?;
@@ -237,7 +244,7 @@ async fn cross_quarter_and_weighted_metrics(
     Ok(())
 }
 
-async fn retention_and_failed_clear(
+async fn expire_completed(
     db: &Database,
     stats: &dyn UsageStatsStore,
     observation: &ObservationStore,
@@ -313,6 +320,15 @@ async fn retention_and_failed_clear(
         Some(60)
     );
 
+    Ok(())
+}
+
+async fn legacy_failed_clear(
+    db: &Database,
+    stats: &dyn UsageStatsStore,
+    observation: &ObservationStore,
+) -> anyhow::Result<()> {
+    let selected = window(START, START + 4 * QUARTER);
     db.seed("protected", START, START, 1000, 7, 0).await?;
     // A summary write error must roll back the source revision, not commit uncounted usage.
     db.install_fault("stats_usage_buckets", "UPDATE").await?;
@@ -397,11 +413,7 @@ async fn retention_and_failed_clear(
     Ok(())
 }
 
-async fn retention_across_batches(
-    db: &Database,
-    stats: &dyn UsageStatsStore,
-    observation: &ObservationStore,
-) -> anyhow::Result<()> {
+async fn seed_retention_batches(db: &Database) -> anyhow::Result<()> {
     // 两类 owner 均须清完，不能把任一类的耗尽误当作整个清理结束。
     for index in 0..205 {
         db.seed(&format!("batch-{index:04}"), START, START, 1000, 2, 0)
@@ -421,6 +433,14 @@ UPDATE interaction_observations SET last_active_at=2 WHERE id='batch-fresh';",
         db.execute(format!("INSERT INTO rejected_request_observations (id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence) VALUES ('batch-rejected-{index:04}',1,'POST','/v1/responses','responses','admission','rejected',400,false,0)"))
             .await?;
     }
+    Ok(())
+}
+
+async fn retention_across_batches(
+    db: &Database,
+    stats: &dyn UsageStatsStore,
+    observation: &ObservationStore,
+) -> anyhow::Result<()> {
     let before = stats
         .stats_overview(StatsWindow::default(), StatsFilter::All)
         .await?;
@@ -471,11 +491,7 @@ UPDATE interaction_observations SET last_active_at=2 WHERE id='batch-fresh';",
     Ok(())
 }
 
-async fn failed_parent_delete_restores_children_and_usage(
-    db: &Database,
-    stats: &dyn UsageStatsStore,
-    observation: &ObservationStore,
-) -> anyhow::Result<()> {
+async fn seed_atomic_retention(db: &Database) -> anyhow::Result<()> {
     db.seed("atomic-retention", START, START, 1000, 11, 0)
         .await?;
     let payload = match db {
@@ -490,6 +506,26 @@ INSERT INTO observation_delivered_markers (principal,marker_reference,run_id,int
 INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_hash,expires_at) VALUES ('atomic-retention','atomic-retention','owner','fixture',0);"
     ))
     .await?;
+    Ok(())
+}
+
+async fn failed_parent_delete_restores_children_and_usage(
+    db: &Database,
+    stats: &dyn UsageStatsStore,
+    observation: &ObservationStore,
+) -> anyhow::Result<()> {
+    let (tool, marker, pending) = match db {
+        Database::Sqlite(_) => (
+            "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
+            "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
+            "SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_id='atomic-retention'",
+        ),
+        Database::Postgres(_) => (
+            "SELECT COUNT(*) FROM observation_ephemeral_refs WHERE interaction_id='atomic-retention' AND ref_kind=2",
+            "SELECT COUNT(*) FROM observation_ephemeral_refs WHERE interaction_id='atomic-retention' AND ref_kind=1",
+            "SELECT COUNT(*) FROM stats_rollup_outbox WHERE source_id='atomic-retention'",
+        ),
+    };
     let before = stats
         .stats_overview(StatsWindow::default(), StatsFilter::All)
         .await?;
@@ -503,8 +539,8 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
         "SELECT COUNT(*) FROM model_turn_observations WHERE id='atomic-retention'",
         "SELECT COUNT(*) FROM target_attempt_observations WHERE id='atomic-retention'",
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
-        "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
-        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
+        tool,
+        marker,
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
     ] {
         assert_eq!(db.scalar(sql).await?, 1);
@@ -523,10 +559,10 @@ INSERT INTO observation_tail_sources (run_id,interaction_id,principal,last_unit_
     );
     for sql in [
         "SELECT COUNT(*) FROM observation_events WHERE interaction_id='atomic-retention'",
-        "SELECT COUNT(*) FROM observation_pending_tools WHERE interaction_id='atomic-retention'",
-        "SELECT COUNT(*) FROM observation_delivered_markers WHERE interaction_id='atomic-retention'",
+        tool,
+        marker,
         "SELECT COUNT(*) FROM observation_tail_sources WHERE interaction_id='atomic-retention'",
-        "SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_id='atomic-retention'",
+        pending,
     ] {
         assert_eq!(db.scalar(sql).await?, 0);
     }
@@ -620,11 +656,7 @@ async fn seed_batch_interaction(db: &Database, interaction: &str) -> anyhow::Res
     .await
 }
 
-async fn ordered_batch_usage_and_billing(
-    db: &Database,
-    stats: &dyn UsageStatsStore,
-    observation: &ObservationStore,
-) -> anyhow::Result<()> {
+async fn seed_ordered_batches(db: &Database, stats: &dyn UsageStatsStore) -> anyhow::Result<i64> {
     db.execute("INSERT INTO api_keys (id,token,name) VALUES ('key','sk-test','Test key')")
         .await?;
     let spend_before: i64 = db
@@ -640,6 +672,10 @@ async fn ordered_batch_usage_and_billing(
     assert_eq!(db.scalar("SELECT COUNT(*) FROM stats_usage_checkpoints WHERE source_kind='attempt' AND source_id='batch-one-b'").await?, 0);
     assert_eq!(db.scalar("SELECT request_count FROM stats_usage_checkpoints WHERE source_kind='run' AND source_id='batch-one' AND scope='provider' AND identity='provider'").await?, 1);
 
+    Ok(spend_before)
+}
+
+async fn persist_and_check_revisions(observation: &ObservationStore) -> anyhow::Result<()> {
     // 同一批也保持收到顺序：首个尝试既有提前确认也有迟到修订，第二个在终态之后才收到确认。
     persist_batch(
         observation,
@@ -767,6 +803,15 @@ async fn ordered_batch_usage_and_billing(
         assert_eq!(revised.payload["usage"]["cache_write_tokens"], 2);
     }
 
+    Ok(())
+}
+
+async fn assert_batch_rollup(
+    db: &Database,
+    stats: &dyn UsageStatsStore,
+    spend_before: i64,
+) -> anyhow::Result<()> {
+    let selected = window(BATCH, BATCH + QUARTER);
     let after = stats.stats_overview(selected, StatsFilter::All).await?;
     assert_eq!(after.total_requests, 2);
     assert_eq!(after.total_input_tokens, Some(38));
@@ -775,27 +820,37 @@ async fn ordered_batch_usage_and_billing(
     assert_eq!(after.total_cache_write_tokens, Some(4));
     assert_eq!(after.total_reasoning_tokens, None);
     assert_eq!(after.upstream_request_count, 4);
+    let (buckets, at, spend) = match db {
+        Database::Sqlite(_) => (
+            "stats_usage_buckets",
+            BATCH.to_string(),
+            "SELECT COALESCE(CAST(SUM(spent_usd_unconverted_nanos) AS BIGINT),0) FROM api_key_spend WHERE api_key_id='key'",
+        ),
+        Database::Postgres(_) => (
+            "usage_rollups_15m",
+            format!("to_timestamp({BATCH}/1000.0)"),
+            KEY_SPEND,
+        ),
+    };
     let billing: i64 = db
         .scalar_with(format!(
-            "SELECT COALESCE(CAST(SUM(billing_usd_unconverted_nanos) AS BIGINT),0) FROM stats_usage_buckets WHERE scope='global' AND bucket_start={BATCH}"
+            "SELECT COALESCE(CAST(SUM(billing_usd_unconverted_nanos) AS BIGINT),0) FROM {buckets} WHERE scope='global' AND bucket_start={at}"
         ))
         .await?;
     assert_eq!(billing, 80, "each charged finish contributes once");
     let charged: i64 = db
         .scalar_with(format!(
-            "SELECT COALESCE(CAST(SUM(billing_charged_count) AS BIGINT),0) FROM stats_usage_buckets WHERE scope='global' AND bucket_start={BATCH}"
+            "SELECT COALESCE(CAST(SUM(billing_charged_count) AS BIGINT),0) FROM {buckets} WHERE scope='global' AND bucket_start={at}"
         ))
         .await?;
     assert_eq!(charged, 2);
     let cost: i64 = db
         .scalar_with(format!(
-            "SELECT COALESCE(CAST(SUM(cost_usd_unconverted_nanos) AS BIGINT),0) FROM stats_usage_buckets WHERE scope='global' AND bucket_start={BATCH}"
+            "SELECT COALESCE(CAST(SUM(cost_usd_unconverted_nanos) AS BIGINT),0) FROM {buckets} WHERE scope='global' AND bucket_start={at}"
         ))
         .await?;
     assert_eq!(cost, 200);
-    let spend_after: i64 = db
-        .scalar("SELECT COALESCE(CAST(SUM(spent_usd_unconverted_nanos) AS BIGINT),0) FROM api_key_spend WHERE api_key_id='key'")
-        .await?;
+    let spend_after: i64 = db.scalar(spend).await?;
     assert_eq!(
         spend_after - spend_before,
         80,
@@ -962,8 +1017,6 @@ async fn malformed_block_id_fails_the_write(
     db: &Database,
     observation: &ObservationStore,
 ) -> anyhow::Result<()> {
-    db.seed("malformed-block", BATCH, BATCH, 1000, 20, 0)
-        .await?;
     let batch = [(
         RunEvent::ClientVisibleContent {
             text: "hi".into(),
@@ -991,11 +1044,7 @@ async fn malformed_block_id_fails_the_write(
     Ok(())
 }
 
-async fn project_key_history(
-    db: &Database,
-    stats: &dyn UsageStatsStore,
-    observation: &ObservationStore,
-) -> anyhow::Result<()> {
+async fn seed_project_history(db: &Database) -> anyhow::Result<()> {
     // Same key and route in a single time bucket; neither current ownership nor the
     // marginal key/model totals can distinguish these interleaved observations.
     for (id, project, output) in [
@@ -1008,6 +1057,13 @@ INSERT INTO inference_run_observations (id,interaction_id,ingress_protocol,route
 INSERT INTO model_turn_observations (id,run_id,interaction_id,route_id,model_display_name,api_key_id,api_key_name,status,started_at,finished_at,last_event_sequence,project_id) VALUES ('{id}','{id}','{id}','route','Test model','key','Test key','completed',1800000,1800010,0,'{project}');
 INSERT INTO target_attempt_observations (id,model_turn_id,run_id,interaction_id,target_id,provider_id,provider_name,upstream_model,protocol,status,started_at,finished_at,duration_ms,input_tokens,output_tokens,cache_read_tokens,usage_recorded,last_event_sequence,project_id,billing_state,billing_usd_nanos) VALUES ('{id}','{id}','{id}','{id}','target','provider','Provider','upstream','responses','completed',1800000,1800010,10,12,{output},5,true,0,'{project}','charged',{output} * 1000);")).await?;
     }
+    Ok(())
+}
+
+async fn project_key_history(
+    stats: &dyn UsageStatsStore,
+    observation: &ObservationStore,
+) -> anyhow::Result<()> {
     let selected = window(START, START + QUARTER);
     for clear in [false, true] {
         if clear {
@@ -1047,14 +1103,22 @@ async fn sqlite_durable_usage_hard_cases() -> anyhow::Result<()> {
     let observation = db.observation(directory.path())?;
     let result = async {
         cross_quarter_and_weighted_metrics(&db, storage.usage_stats()).await?;
-        retention_and_failed_clear(&db, storage.usage_stats(), &observation).await?;
+        expire_completed(&db, storage.usage_stats(), &observation).await?;
+        legacy_failed_clear(&db, storage.usage_stats(), &observation).await?;
+        seed_retention_batches(&db).await?;
         retention_across_batches(&db, storage.usage_stats(), &observation).await?;
+        seed_atomic_retention(&db).await?;
         failed_parent_delete_restores_children_and_usage(&db, storage.usage_stats(), &observation)
             .await?;
-        ordered_batch_usage_and_billing(&db, storage.usage_stats(), &observation).await?;
+        let spend = seed_ordered_batches(&db, storage.usage_stats()).await?;
+        persist_and_check_revisions(&observation).await?;
+        assert_batch_rollup(&db, storage.usage_stats(), spend).await?;
         admission_follow_ups_commit_with_the_admission(&db, &observation).await?;
+        db.seed("malformed-block", BATCH, BATCH, 1000, 20, 0)
+            .await?;
         malformed_block_id_fails_the_write(&db, &observation).await?;
-        project_key_history(&db, storage.usage_stats(), &observation).await
+        seed_project_history(&db).await?;
+        project_key_history(storage.usage_stats(), &observation).await
     }
     .await;
     pool.close().await;
@@ -1094,22 +1158,10 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
                 current_schema.as_deref() == Some(schema.as_str()),
                 "PostgreSQL hard-case fixture did not select its isolated schema"
             );
-            let directory = tempfile::tempdir()?;
+            // 保留原有 URL 解析和隔离校验，并验证 v1 PG 触发器生成的加权历史口径。
             let db = Database::Postgres(pool.clone());
-            let observation = db.observation(directory.path())?;
             cross_quarter_and_weighted_metrics(&db, storage.usage_stats()).await?;
-            retention_and_failed_clear(&db, storage.usage_stats(), &observation).await?;
-            retention_across_batches(&db, storage.usage_stats(), &observation).await?;
-            failed_parent_delete_restores_children_and_usage(
-                &db,
-                storage.usage_stats(),
-                &observation,
-            )
-            .await?;
-            ordered_batch_usage_and_billing(&db, storage.usage_stats(), &observation).await?;
-            admission_follow_ups_commit_with_the_admission(&db, &observation).await?;
-            malformed_block_id_fails_the_write(&db, &observation).await?;
-            project_key_history(&db, storage.usage_stats(), &observation).await
+            pg18::exercise().await
         }
         .await;
         pool.close().await;

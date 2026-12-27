@@ -7761,6 +7761,7 @@ dependencies = [
  "stravia-protocol-codec",
  "stravia-runtime-contract",
  "stravia-sql",
+ "stravia-v1-to-v2",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
  "stravia-web-access",

@@ -2882,7 +2882,10 @@ mod tests {
                 .bind(bits & 1 != 0)
                 .execute(&pool).await.unwrap();
         }
-        migrate_postgres(&pool, None).await.unwrap();
+        // 0049 合并旧开关；0084 会移除此中间契约，必须在该迁移的版本边界断言。
+        super::migrate_postgres_through(&pool, Some(49))
+            .await
+            .unwrap();
         for bits in 0..8 {
             let (json, enabled): (String, bool) = sqlx::query_as("SELECT transparent_injections::text, transparent_injection_enabled FROM api_keys WHERE id = $1")
                 .bind(format!("key-{bits}"))
@@ -2943,6 +2946,7 @@ mod tests {
                 .is_err()
             );
         }
+        migrate_postgres(&pool, None).await.unwrap();
         isolated.close().await.unwrap();
     }
 
@@ -4210,6 +4214,7 @@ mod tests {
             }
         };
         // Preserve cleanup even when a migration or assertion panics.
+        let source_url = stravia_db::test_harness::with_database_name(&url, &database).unwrap();
         let scenario_pool = pool.clone();
         let result = tokio::spawn(async move {
         let pool = scenario_pool;
@@ -4345,7 +4350,15 @@ mod tests {
         assert_eq!(parent_projection, None);
         use stravia_runtime_contract::turn_chain::{TurnChainStore, TurnNodeId, TurnNodeKind};
         let principal = stravia_runtime_contract::Principal::new("alice");
-        let restored = crate::turn_chain::SqlTurnChainStore::postgres(pool.clone(), crate::history_retention::HistoryRetention::for_tests())
+        // 旧库完成原地迁移后，经真实离线升级导入独立 PG 18，当前运行时只读取 v2。
+        let target = stravia_db::test_harness::LocalPg18Cluster::start().unwrap();
+        stravia_v1_to_v2::migrate_and_verify(
+            stravia_v1_to_v2::MigrationSource::Postgres(&source_url),
+            target.admin_url(),
+            &mut stravia_v1_to_v2::Progress::new(&std::sync::atomic::AtomicBool::new(false), |_| {}),
+        ).await.unwrap();
+        let v2 = sqlx::PgPool::connect(target.admin_url()).await.unwrap();
+        let restored = crate::turn_chain::SqlTurnChainStore::postgres(v2.clone(), crate::history_retention::HistoryRetention::for_tests())
             .materialize(
                 &principal,
                 TurnNodeKind::Response,
@@ -4358,7 +4371,7 @@ mod tests {
         use crate::history_marker::{
             HiddenHistorySegment, HistoryMarkerStore, SqlHistoryMarkerStore,
         };
-        let marker = SqlHistoryMarkerStore::postgres(pool.clone())
+        let marker = SqlHistoryMarkerStore::postgres(v2.clone())
             .resolve(&principal, marker_reference)
             .await
             .unwrap()
@@ -4368,6 +4381,8 @@ mod tests {
             serde_json::to_value(marker.segment.unwrap()).unwrap(),
             serde_json::to_value(expected_segment).unwrap()
         );
+        v2.close().await;
+        target.stop();
         let source: String = sqlx::query_scalar(
             "SELECT source_generation_id FROM native_compactions WHERE id='pg-compaction'",
         )

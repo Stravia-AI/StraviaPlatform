@@ -230,7 +230,7 @@ impl GroupSqlDialect {
                  ELSE f.code END"
             }
             Self::Postgres => {
-                "CASE WHEN f.failure_json IS NOT NULL AND pg_input_is_valid(f.failure_json,'jsonb') THEN \
+                "CASE WHEN jsonb_typeof(f.failure_json::jsonb)='object' THEN \
                  CASE WHEN jsonb_typeof((f.failure_json::jsonb)->'code')='string' \
                  THEN (f.failure_json::jsonb)->>'code' ELSE NULL END \
                  ELSE f.code END"
@@ -248,7 +248,7 @@ impl GroupSqlDialect {
                  ELSE CASE WHEN f.status_code BETWEEN 0 AND 65535 THEN f.status_code ELSE NULL END END"
             }
             Self::Postgres => {
-                "CASE WHEN f.failure_json IS NOT NULL AND pg_input_is_valid(f.failure_json,'jsonb') THEN \
+                "CASE WHEN jsonb_typeof(f.failure_json::jsonb)='object' THEN \
                  CASE WHEN jsonb_typeof((f.failure_json::jsonb)->'status_code')='number' \
                  AND ((f.failure_json::jsonb)->>'status_code') ~ '^[0-9]{1,5}$' \
                  THEN CASE WHEN CAST((f.failure_json::jsonb)->>'status_code' AS BIGINT)<=65535 \

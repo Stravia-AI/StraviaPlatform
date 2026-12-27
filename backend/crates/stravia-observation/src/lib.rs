@@ -32,6 +32,29 @@ pub mod test_db {
         Ok((template, db))
     }
 
+    /// 按场景的固定毫秒时间补齐历史分区，不改变生产分区窗口。
+    pub(crate) async fn pg18_fixture(
+        url: &str,
+        at: i64,
+        connections: u32,
+    ) -> anyhow::Result<(stravia_db::test_harness::IsolatedTestDb, sqlx::PgPool)> {
+        let template = stravia_db::test_harness::TemplateDb::get_or_create(url, &[]).await?;
+        let db = template.clone_isolated().await?;
+        let day = chrono::DateTime::from_timestamp_millis(at)
+            .unwrap()
+            .date_naive();
+        let maintainer = db.pool().partition_maintainer();
+        for spec in stravia_db::PartitionMaintenancePlan::ce_default().daily_specs {
+            maintainer.ensure_daily_partitions(&spec, day, day).await?;
+        }
+        // 验证事件序号连续性的用例沿用单连接，避免不同会话各自缓存的 ID 段交错。
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(connections)
+            .connect(db.database_url())
+            .await?;
+        Ok((db, pool))
+    }
+
     pub(crate) fn noop_generations() -> Arc<dyn crate::seam::AncestorHistorySource> {
         Arc::new(crate::seam::NoopAncestorHistorySource)
     }
