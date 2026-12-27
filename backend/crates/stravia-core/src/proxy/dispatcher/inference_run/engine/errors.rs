@@ -1,4 +1,8 @@
 use super::*;
+use crate::proxy::error_envelope::{
+    CanonicalErrorCode as Code, ErrorSource, ProtocolErrorEnvelope,
+};
+use stravia_runtime_contract::protocol::ids::Protocol;
 
 pub(super) fn composition_error_response(
     error: crate::tool_composition::CompositionError,
@@ -78,23 +82,17 @@ fn coded_error_response_with_diagnostic(
     public_message: &str,
     diagnostic_message: &str,
 ) -> Response {
-    let mut response = (
-        status,
-        axum::Json(serde_json::json!({
-            "error": {
-                "code": code,
-                "message": public_message,
-            }
-        })),
-    )
-        .into_response();
-    response
-        .extensions_mut()
-        .insert(crate::interaction_observation::FailureDiagnostic::platform(
-            code,
+    let mut response = ProtocolErrorEnvelope::new(status, code, public_message)
+        .response(Protocol::OpenAICompatible);
+    if diagnostic_message != public_message
+        && let Some(diagnostic) = response
+            .extensions_mut()
+            .get_mut::<crate::interaction_observation::FailureDiagnostic>()
+    {
+        diagnostic.message = Some(crate::interaction_observation::redact_text(
             diagnostic_message,
-            status.as_u16(),
         ));
+    }
     response
 }
 
@@ -114,12 +112,12 @@ pub(super) fn inference_access_error_response(error: GatewayError) -> Response {
     match error {
         GatewayError::Unauthorized {
             reason: AuthFailure::Expired,
-        } => error.render(None),
+        } => ProtocolErrorEnvelope::from(error).response(Protocol::OpenAICompatible),
         GatewayError::Unauthorized { .. } => error_response(401, "invalid api key"),
         GatewayError::Forbidden {
             reason: AccessDenial::ModelNotAllowed,
         } => error_response(403, "api key not allowed for this model"),
-        _ => error.render(None),
+        _ => ProtocolErrorEnvelope::from(error).response(Protocol::OpenAICompatible),
     }
 }
 
@@ -143,20 +141,17 @@ pub(crate) fn error_response(status: u16, message: &str) -> Response {
             source: anyhow::anyhow!("{}", message),
         },
     };
-    err.render(None)
+    ProtocolErrorEnvelope::from(err).response(Protocol::OpenAICompatible)
 }
 
 pub(crate) fn hook_failure_response(error: impl std::fmt::Display) -> Response {
-    tracing::error!(error = %error, "inference hook failed");
-    let mut response = error_response(500, "hook_failed");
-    response
-        .extensions_mut()
-        .insert(crate::interaction_observation::FailureDiagnostic::platform(
-            "hook_failed",
-            error.to_string(),
-            500,
-        ));
-    response
+    tracing::error!("inference hook failed");
+    coded_error_response_with_diagnostic(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "hook_failed",
+        "Internal server error.",
+        &error.to_string(),
+    )
 }
 
 pub(super) fn model_turn_error_outcome(
@@ -206,36 +201,40 @@ pub(super) fn model_turn_error_status(
     {
         return status;
     }
-    match error.code.as_str() {
-        "cancelled" => StatusCode::from_u16(499).expect("valid cancellation status"),
-        "deadline_exceeded" => StatusCode::GATEWAY_TIMEOUT,
-        "model_not_found" | "STRAVIA_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "model_unavailable"
-        | "provider_unavailable"
-        | "target_ineligible"
-        | "model_routing_hold" => StatusCode::SERVICE_UNAVAILABLE,
-        "target_rpm_exceeded" | "allowance_suspended" => StatusCode::TOO_MANY_REQUESTS,
-        "target_rpm_queue_full" => StatusCode::SERVICE_UNAVAILABLE,
-        "input_modality_unsupported"
-        | "native_image_generation_unsupported"
-        | "compaction_unsupported"
-        | "compaction_target_mismatch"
-        | "invalid_compaction_state"
-        | "vendor_request_invalid"
-        | "upstream_invalid_request"
-        | "compaction_conflict"
-        | "tool_namespace_collision"
-        | "invalid_request" => StatusCode::BAD_REQUEST,
-        "protocol_lossy_rejected" | "STRAVIA_PROTOCOL_LOSSY_REJECTED" => {
-            StatusCode::UNPROCESSABLE_ENTITY
+    match Code::from(error.code.as_str()) {
+        Code::Cancelled => StatusCode::from_u16(499).expect("valid cancellation status"),
+        Code::DeadlineExceeded => StatusCode::GATEWAY_TIMEOUT,
+        Code::ModelNotFound | Code::Missing => StatusCode::NOT_FOUND,
+        Code::ModelUnavailable
+        | Code::ProviderUnavailable
+        | Code::TargetIneligible
+        | Code::ModelRoutingHold
+        | Code::TargetRpmQueueFull => StatusCode::SERVICE_UNAVAILABLE,
+        Code::TargetRpmExceeded | Code::TargetRpmBusy | Code::AllowanceSuspended => {
+            StatusCode::TOO_MANY_REQUESTS
         }
-        "api_key_model_forbidden" | "capability_forbidden" | "STRAVIA_FORBIDDEN" => {
+        Code::InputModalityUnsupported
+        | Code::NativeImageGenerationUnsupported
+        | Code::CompactionUnsupported
+        | Code::CompactionTargetMismatch
+        | Code::InvalidCompactionState
+        | Code::VendorRequestInvalid
+        | Code::UpstreamInvalidRequest
+        | Code::CompactionConflict
+        | Code::SealedAgentMessageUnsupported
+        | Code::ToolNamespaceCollision
+        | Code::InvalidRequest => StatusCode::BAD_REQUEST,
+        Code::ProtocolLossyRejected | Code::Lossy => StatusCode::UNPROCESSABLE_ENTITY,
+        Code::ApiKeyModelForbidden | Code::CapabilityForbidden | Code::Forbidden => {
             StatusCode::FORBIDDEN
         }
-        "STRAVIA_AUTH_ERROR" => StatusCode::UNAUTHORIZED,
-        code => stravia_runtime_contract::redaction::redaction_error_classification(code)
-            .and_then(|(_, status)| StatusCode::from_u16(status).ok())
-            .unwrap_or(StatusCode::BAD_GATEWAY),
+        Code::Auth => StatusCode::UNAUTHORIZED,
+        Code::Redaction(code) => {
+            stravia_runtime_contract::redaction::redaction_error_classification(code)
+                .and_then(|(_, status)| StatusCode::from_u16(status).ok())
+                .unwrap_or(StatusCode::BAD_GATEWAY)
+        }
+        _ => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -257,94 +256,46 @@ pub(super) fn model_turn_error_response(
     error: stravia_runtime_contract::model_turn::ModelTurnError,
 ) -> Response {
     let status = model_turn_error_status(&error);
-    if matches!(
+    let mut envelope = ProtocolErrorEnvelope::new(
+        status,
         error.code.as_str(),
-        "target_rpm_exceeded" | "target_rpm_queue_full"
+        model_turn_public_message(&error, status),
+    );
+    envelope.retry_after_secs = error.retry_after_secs;
+    if matches!(
+        envelope.code,
+        Code::TargetRpmExceeded
+            | Code::TargetRpmQueueFull
+            | Code::TargetRpmBusy
+            | Code::Redaction(_)
+            | Code::AttachmentIngestFailed
     ) {
-        let mut response = coded_error_response(status, &error.code, &error.message);
-        if let Some(seconds) = error.retry_after_secs {
-            response.headers_mut().insert(
-                reqwest::header::RETRY_AFTER,
-                reqwest::header::HeaderValue::from_str(&seconds.to_string())
-                    .expect("valid seconds"),
-            );
-        }
-        return response;
+        return envelope.response(Protocol::OpenAICompatible);
     }
-    if let Some(body) = error.upstream_body {
+    if let Some(mut body) = error.upstream_body {
+        crate::interaction_observation::redact_value(&mut body);
+        envelope.source = ErrorSource::Upstream;
+        envelope.upstream_code = crate::interaction_observation::upstream_body_code(&body);
+        // 保留已经净化的原生错误（如 compaction），其他入口用信封重新投影。
         let mut response = (status, axum::Json(body)).into_response();
         response
             .extensions_mut()
-            .insert(crate::model_turn::UpstreamErrorResponse);
-        return response;
-    }
-    if stravia_runtime_contract::redaction::canonical_redaction_error_code(&error.code).is_some() {
-        let mut response = (
-            status,
-            axum::Json(serde_json::json!({
-                "error": {
-                    "code": error.code,
-                    "message": error.message,
-                    "retryable": false,
-                }
-            })),
-        )
-            .into_response();
-        response.extensions_mut().insert(
-            crate::interaction_observation::FailureDiagnostic::platform(
-                error.code,
-                error.message,
-                status.as_u16(),
-            ),
-        );
-        return response;
-    }
-    if error.code == "attachment_ingest_failed" {
-        let public_message = model_turn_public_message(&error, status);
-        return coded_error_response_with_diagnostic(
-            status,
-            &error.code,
-            public_message,
-            &error.message,
-        );
-    }
-    if let Some(status) = error
-        .upstream_status
-        .and_then(|status| StatusCode::from_u16(status).ok())
-    {
-        let mut response = coded_error_response(status, &error.code, &error.message);
+            .insert(envelope.to_failure_diagnostic());
+        response.extensions_mut().insert(envelope);
         response
             .extensions_mut()
             .insert(crate::model_turn::UpstreamErrorResponse);
         return response;
     }
-    if error.code.starts_with("STRAVIA_") {
-        let message = model_turn_public_message(&error, status).to_owned();
-        let code = error.code;
-        let mut response = (
-            status,
-            axum::Json(serde_json::json!({
-                "error": {
-                    "type": code,
-                    "code": status.as_u16(),
-                    "message": message,
-                }
-            })),
-        )
-            .into_response();
-        // 运行收口按稳定错误码集合区分错误的请求（模型不存在、无权使用模型）；
-        // 本分支此前不落诊断，导致这些 Run 永远无法归类。
-        response.extensions_mut().insert(
-            crate::interaction_observation::FailureDiagnostic::platform(
-                code,
-                message.clone(),
-                status.as_u16(),
-            ),
-        );
+    if error.upstream_status.is_some() {
+        envelope.source = ErrorSource::Upstream;
+        let mut response = envelope.response(Protocol::OpenAICompatible);
         response
-    } else {
-        coded_error_response(status, &error.code, &error.message)
+            .extensions_mut()
+            .insert(crate::model_turn::UpstreamErrorResponse);
+        return response;
     }
+    envelope.response(Protocol::OpenAICompatible)
 }
 
 pub(super) fn model_turn_execute_failure(
@@ -370,6 +321,39 @@ pub(super) fn model_turn_execute_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_turn_rejections_keep_codes_and_retry_hints() {
+        use stravia_runtime_contract::model_turn::ModelTurnError;
+        for (code, status) in [
+            ("tool_namespace_collision", 400),
+            ("sealed_agent_message_unsupported", 400),
+            ("target_rpm_exceeded", 429),
+            ("target_rpm_queue_full", 503),
+            ("model_routing_hold", 503),
+        ] {
+            let mut error = ModelTurnError::new(code, "Failed");
+            error.retry_after_secs = code.starts_with("target_rpm_").then_some(12);
+            let response = crate::proxy::error_envelope::project(
+                model_turn_error_response(error),
+                Protocol::OpenResponses,
+            );
+            assert_eq!(response.status().as_u16(), status);
+            if code.starts_with("target_rpm_") {
+                assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "12");
+            }
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["error"]["code"], code);
+            if status == 400 {
+                assert_eq!(body["error"]["type"], "invalid_request");
+            }
+        }
+    }
 
     #[test]
     fn fingerprint_routing_hold_returns_service_unavailable() {

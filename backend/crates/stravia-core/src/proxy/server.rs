@@ -152,11 +152,8 @@ async fn observe_inference_ingress(
         });
         if let Some(capture) = observer.capture() {
             let body = std::mem::replace(request.body_mut(), Body::empty());
-            let mut stream = CapturedBodyStream::new(body, capture, protocol.to_string());
-            if protocol == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24 {
-                // 不能在解析前逐块落盘：密封项可能横跨任意 HTTP 分片。
-                stream.deferred = Some((context.extensions.clone(), bytes::BytesMut::new()));
-            }
+            // 所有 JSON 入口都延迟到解析成功后再记录原文；密封项可能横跨任意分片。
+            let stream = CapturedBodyStream::new(body, capture, context.extensions.clone());
             *request.body_mut() = Body::from_stream(stream);
         }
         context.extensions.insert(observer);
@@ -164,68 +161,54 @@ async fn observe_inference_ingress(
     next.run(request).await
 }
 
-pub(super) struct ResponsesCapture(pub bytes::Bytes);
+pub(super) struct JsonCapture {
+    pub bytes: bytes::Bytes,
+    pub byte_len: usize,
+}
 
 struct CapturedBodyStream {
-    deferred: Option<(super::context::ContextBag, bytes::BytesMut)>,
+    extensions: super::context::ContextBag,
+    buffer: bytes::BytesMut,
     inner: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, axum::Error>> + Send>>,
     capture: IngressCapture,
-    protocol: String,
-    captured_bytes: usize,
+    byte_len: usize,
     overflowed: bool,
     finalized: bool,
 }
 
 impl CapturedBodyStream {
-    fn new(body: Body, capture: IngressCapture, protocol: String) -> Self {
+    fn new(body: Body, capture: IngressCapture, extensions: super::context::ContextBag) -> Self {
         Self {
             inner: Box::pin(body.into_data_stream()),
             capture,
-            protocol,
-            deferred: None,
-            captured_bytes: 0,
+            extensions,
+            buffer: bytes::BytesMut::new(),
+            byte_len: 0,
             overflowed: false,
             finalized: false,
         }
     }
 
     fn capture_chunk(&mut self, chunk: &bytes::Bytes) {
+        self.byte_len = self.byte_len.saturating_add(chunk.len());
         if self.overflowed {
             return;
         }
         let limit = PROXY_JSON_BODY_LIMIT_BYTES.min(IngressCapture::MAX_BODY_BYTES);
-        let remaining = limit.saturating_sub(self.captured_bytes);
-        let captured = chunk.slice(..chunk.len().min(remaining));
-        let captured_len = captured.len();
-        if !captured.is_empty() {
-            self.captured_bytes += captured_len;
-            if let Some((_, buffer)) = &mut self.deferred {
-                buffer.extend_from_slice(&captured);
-            } else {
-                self.capture.record(RunEvent::Wire {
-                    direction: "client_to_platform".into(),
-                    transport: "http".into(),
-                    protocol: self.protocol.clone(),
-                    message_type: "body_chunk".into(),
-                    model_turn_id: None,
-                    attempt_id: None,
-                    status_code: None,
-                    url: None,
-                    headers: crate::flight_recorder::WireHeaders::Empty,
-                    payload: crate::interaction_observation::WirePayload::Bytes(captured),
-                });
-            }
-        }
-        if captured_len != chunk.len() {
+        let remaining = limit.saturating_sub(self.buffer.len());
+        self.buffer
+            .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if chunk.len() > remaining {
             self.overflowed = true;
             self.capture.mark_partial("run_size_limit");
         }
     }
 
     fn finish_complete(&mut self) {
-        if let Some((extensions, buffer)) = self.deferred.take() {
-            extensions.insert(ResponsesCapture(buffer.freeze()));
-        }
+        self.extensions.insert(JsonCapture {
+            bytes: self.buffer.split().freeze(),
+            byte_len: self.byte_len,
+        });
         self.finalized = true;
     }
 

@@ -1,9 +1,8 @@
 //! Thin ingress shell: POST /v1/chat/completions
 
-use axum::Json;
-use axum::extract::{State, rejection::JsonRejection};
+use crate::proxy::ingress::ProtocolJson;
+use axum::extract::State;
 use axum::http::HeaderMap;
-use axum::response::IntoResponse;
 use axum::response::Response;
 use serde_json::Value;
 
@@ -19,34 +18,20 @@ pub async fn handler(
     State(gw): State<Gateway>,
     mut ctx: axum::extract::Extension<RequestContext>,
     headers: HeaderMap,
-    body: Result<Json<Value>, JsonRejection>,
+    body: ProtocolJson<Value>,
 ) -> Response {
     ctx.ingress_protocol = OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1;
-    let body = match body {
-        Ok(Json(body)) => body,
-        Err(rejection) => {
-            let observer = observation::begin(
-                &gw,
-                &ctx,
-                "POST",
-                "/v1/chat/completions",
-                OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
-            );
-            return observation::reject(
-                observer,
-                "decode",
-                "invalid_json",
-                rejection.into_response(),
-            );
-        }
-    };
-    let mut observer = observation::begin(
+    let observer = observation::begin(
         &gw,
         &ctx,
         "POST",
         "/v1/chat/completions",
         OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
     );
+    let (body, mut observer) = match body.observed(&ctx, observer) {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
     observation::record_unknown_fields(&mut observer, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, &body);
     let flat_headers: std::collections::HashMap<String, String> = headers
         .iter()
@@ -65,14 +50,14 @@ pub async fn handler(
         .expect("registered ingress adapter");
     let request = match pair.decode_request(body) {
         Ok(request) => request,
-        Err(error) => {
+        Err(_) => {
             return observation::reject(
                 observer,
                 "decode",
                 "invalid_request",
-                crate::proxy::dispatcher::decode_error_response(format!(
-                    "invalid request: {error}"
-                )),
+                crate::proxy::dispatcher::decode_error_response(
+                    "Invalid Chat Completions request.",
+                ),
             );
         }
     };
