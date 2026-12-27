@@ -159,6 +159,7 @@ impl LocalArtifactStore {
             self.fetch_s3(s3, &object_id, &cache.path, row.size as u64)
                 .await?;
             return Ok(ArtifactReader {
+                expires_at: row.expires_at,
                 artifact: ArtifactRef {
                     id: id.clone(),
                     mime_type: row.mime_type,
@@ -175,6 +176,7 @@ impl LocalArtifactStore {
             ));
         };
         Ok(ArtifactReader {
+            expires_at: row.expires_at,
             artifact: ArtifactRef {
                 id: id.clone(),
                 mime_type: row.mime_type,

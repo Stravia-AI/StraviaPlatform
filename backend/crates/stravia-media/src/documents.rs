@@ -244,15 +244,17 @@ pub async fn cached_document_derivative(
     principal: &Principal,
     source_id: &ArtifactId,
 ) -> Result<Option<DocumentDerivative>, MediaStoreError> {
-    let Some((manifest_artifact, Some(manifest))) =
-        store.find_verified_derivative(principal, source_id).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(DocumentDerivative {
+    let lookup = store.find_verified_derivative(principal, source_id).await?;
+    Ok(lookup.cached.and_then(as_document))
+}
+
+fn as_document(
+    (manifest_artifact, manifest): (ArtifactRef, Option<DocumentManifest>),
+) -> Option<DocumentDerivative> {
+    Some(DocumentDerivative {
         manifest_artifact,
-        manifest,
-    }))
+        manifest: manifest?,
+    })
 }
 
 /// Parses a manifest derivative Artifact.
@@ -357,10 +359,10 @@ pub async fn document_derivative(
     cancellation: &CancellationToken,
     deadline: Instant,
 ) -> Result<DocumentDerivative, MediaPreprocessError> {
-    if let Some(existing) = cached_document_derivative(store, principal, &source.id)
-        .await
-        .map_err(MediaPreprocessError::from)?
-    {
+    let mut lookup = store
+        .find_verified_derivative(principal, &source.id)
+        .await?;
+    if let Some(existing) = lookup.cached.take().and_then(as_document) {
         return Ok(existing);
     }
     let format =
@@ -390,12 +392,7 @@ pub async fn document_derivative(
 
     // Stored embedded images inherit the source Artifact's retention so links
     // do not dangle behind the source's lifetime.
-    let retention = staging_retention.max(
-        store
-            .remaining_source_retention(principal, &source.id)
-            .await
-            .map_err(MediaPreprocessError::from)?,
-    );
+    let retention = staging_retention.max(lookup.remaining_retention());
 
     let mut targets = Vec::with_capacity(extracted.images.len());
     let mut images = Vec::with_capacity(extracted.images.len());

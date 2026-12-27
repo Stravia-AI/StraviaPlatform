@@ -7990,7 +7990,6 @@ dependencies = [
  "serde",
  "serde_json",
  "stravia-runtime-contract",
- "stravia-sql",
  "stravia-web-access",
  "stravia-workspace-hack",
  "thiserror 2.0.21",

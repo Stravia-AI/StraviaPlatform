@@ -1008,7 +1008,7 @@ async fn pg18_download_lifecycle_survives_reconstruction() {
     let root = tempfile::tempdir().unwrap();
     let store = LocalArtifactStore::postgres(pool.clone(), root.path());
     let owner = Principal::new("pg-owner");
-    let media = stravia_media::MediaDerivativeStore::postgres(
+    let media = stravia_media::MediaDerivativeStore::new(
         Arc::new(crate::storage::pg18::Pg18DomainStore::new(
             isolated.pool().clone(),
         )),
@@ -1024,6 +1024,22 @@ async fn pg18_download_lifecycle_survives_reconstruction() {
         )
         .await
         .unwrap();
+    let source_expiry = store.open(&owner, &artifact.id).await.unwrap().expires_at;
+    assert!(source_expiry > chrono::Utc::now().timestamp_millis());
+    let profile = media
+        .get_or_create_profile_derivative(
+            &owner,
+            &artifact.id,
+            "preview",
+            Bytes::from_static(b"preview"),
+            Duration::from_secs(1),
+            "image/jpeg",
+        )
+        .await
+        .unwrap();
+    let preview = store.open(&owner, &profile.artifact().id).await.unwrap();
+    assert!(preview.expires_at >= source_expiry);
+    drop(preview);
     media
         .record_keep_original(&owner, &artifact.id, "original")
         .await

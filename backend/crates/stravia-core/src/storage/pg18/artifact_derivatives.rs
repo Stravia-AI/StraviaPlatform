@@ -35,9 +35,6 @@ impl MediaMappings for Pg18DomainStore {
             .map(|row| row.map(|r| r.derivative_artifact_id))
             .map_err(|e| MediaStoreError::Storage(e.to_string()))
     }
-    async fn expires_at(&self, principal: &str, source: &str) -> sqlx::Result<Option<i64>> {
-        sqlx::query_scalar("SELECT (extract(epoch FROM expires_at)*1000)::bigint FROM artifacts WHERE principal=$1 AND id=$2 AND state='ready'").bind(principal).bind(source).fetch_optional(self.pool.primary()).await
-    }
 }
 use anyhow::Context;
 use anyhow::ensure;

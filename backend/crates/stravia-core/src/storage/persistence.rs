@@ -18,7 +18,7 @@ use crate::{
     history_marker::{HistoryMarkerStore, SqlHistoryMarkerStore},
     history_retention::HistoryRetention,
     instance_window::Window,
-    media::ArtifactHost,
+    media::{ArtifactHost, SqliteMediaMappings},
     turn_chain::SqlTurnChainStore,
 };
 
@@ -158,8 +158,8 @@ impl PersistenceRuntime {
                         Arc::new(LocalArtifactStore::sqlite(pool.clone(), paths.artifacts()));
                     domains.agent_definitions = AgentDefinitionRegistry::sqlite(pool.clone());
                     domains.artifact_store = Some(local.clone());
-                    domains.media_derivatives = Some(Arc::new(MediaDerivativeStore::sqlite(
-                        pool.clone(),
+                    domains.media_derivatives = Some(Arc::new(MediaDerivativeStore::new(
+                        Arc::new(SqliteMediaMappings(pool.clone())),
                         Arc::new(ArtifactHost(local)),
                     )));
                 }
@@ -181,7 +181,7 @@ impl PersistenceRuntime {
                     compaction: Compaction::postgres(pool.clone()),
                     agent_definitions: AgentDefinitionRegistry::postgres(pool.clone()),
                     artifact_store: Some(local.clone()),
-                    media_derivatives: Some(Arc::new(MediaDerivativeStore::postgres(
+                    media_derivatives: Some(Arc::new(MediaDerivativeStore::new(
                         store.clone(),
                         Arc::new(ArtifactHost(local)),
                     ))),
