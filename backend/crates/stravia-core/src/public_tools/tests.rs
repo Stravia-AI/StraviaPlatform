@@ -1472,17 +1472,15 @@ async fn web_search_requires_project_capability_independently_from_transparent_i
     let app = test_app().await;
     let project_id =
         isolate_public_key_project(&app.gateway, &app.key_id, "Search project", Vec::new()).await;
-    stravia_web_search::SettingsWebSearchConfigStore::new(Arc::new(
-        crate::web_search::host::SearchSettings(app.gateway.storage.clone()),
-    ))
-    .save(&stravia_web_search::WebSearchConfig {
-        revision: 1,
-        enabled: true,
-        backend: None,
-        updated_at: "2026-08-17T00:00:00Z".into(),
-    })
-    .await
-    .expect("enable Web Search gate");
+    stravia_web_search::SettingsWebSearchConfigStore::new(app.gateway.storage.settings())
+        .save(&stravia_web_search::WebSearchConfig {
+            revision: 1,
+            enabled: true,
+            backend: None,
+            updated_at: "2026-08-17T00:00:00Z".into(),
+        })
+        .await
+        .expect("enable Web Search gate");
     let calls = Arc::new(AtomicUsize::new(0));
     let reader = read::ReadTool::with_search_handler(
         &app.gateway,

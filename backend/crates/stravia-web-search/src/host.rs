@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use stravia_runtime_contract::Principal;
+use stravia_runtime_contract::{CancellationToken, Principal, SettingsStore};
 
 use crate::{WebSearchConfig, WebSearchError, WebSearchRunner};
 
@@ -9,30 +9,24 @@ pub struct SearchAccess {
     pub transparent_injection_enabled: bool,
 }
 
+/// 入口预检和实际执行都按当前主体解析项目配置，不能用全局配置替代。
 #[async_trait]
-pub trait PublicSearchHost: Send + Sync {
+pub trait WebSearchHost: Send + Sync {
     async fn authorize(&self, principal: &Principal) -> Option<SearchAccess>;
     async fn runner_ready(&self) -> bool;
-    async fn config(&self) -> Result<WebSearchConfig, WebSearchError>;
     async fn config_for_principal(
         &self,
-        _principal: &Principal,
-    ) -> Result<WebSearchConfig, WebSearchError> {
-        self.config().await
-    }
+        principal: &Principal,
+    ) -> Result<WebSearchConfig, WebSearchError>;
     async fn runner(&self) -> Result<WebSearchRunner, WebSearchError>;
-}
-
-#[async_trait]
-pub trait SearchSettingsHost: Send + Sync {
-    async fn get(&self, key: &str) -> Result<Option<String>, WebSearchError>;
-    async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError>;
-    async fn compare_and_set(
+    async fn execute_external_search(
         &self,
-        key: &str,
-        expected: Option<&str>,
-        value: &str,
-    ) -> Result<bool, WebSearchError>;
+        principal: &Principal,
+        route_id: &str,
+        request: stravia_vendor_sdk::SearchRequest,
+        cancellation: CancellationToken,
+        deadline: std::time::Instant,
+    ) -> Result<ExternalSearchExecution, WebSearchError>;
 }
 
 /// Opaque host publication lease held across report validation and Turn commit.
@@ -54,18 +48,6 @@ pub struct ExternalSearchExecution {
     pub target_id: String,
 }
 
-#[async_trait]
-pub trait ExternalSearchHost: Send + Sync {
-    async fn execute_external_search(
-        &self,
-        principal: &Principal,
-        route_id: &str,
-        request: stravia_vendor_sdk::SearchRequest,
-        cancellation: stravia_runtime_contract::CancellationToken,
-        deadline: std::time::Instant,
-    ) -> Result<ExternalSearchExecution, WebSearchError>;
-}
-
 #[derive(Clone)]
 pub struct SearchRoute {
     pub id: String,
@@ -77,7 +59,7 @@ pub struct SearchRoute {
 
 #[async_trait]
 pub trait SearchAdminHost: Send + Sync {
-    fn settings(&self) -> Arc<dyn SearchSettingsHost>;
+    fn settings(&self) -> &dyn SettingsStore;
     fn config_lock(&self) -> Arc<tokio::sync::Mutex<()>>;
     async fn models(&self) -> Result<Vec<SearchRoute>, ()>;
     async fn validate_external_route(&self, route_id: &str) -> Result<(), ()>;

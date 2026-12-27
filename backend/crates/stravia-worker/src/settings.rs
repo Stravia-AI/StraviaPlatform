@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use stravia_worker_contract::{HubKind, MirrorPreference, RedactedSecret};
 use tokio::sync::Mutex;
 
-use crate::store::SettingsStore;
+use stravia_runtime_contract::SettingsStore;
 
 /// Persistent unique instance UUID stored in `settings.instance_id` (strictly
 /// independent from `client_installation_id`).

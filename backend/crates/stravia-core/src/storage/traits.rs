@@ -1148,7 +1148,8 @@ pub trait ProviderModelStore: Send + Sync {
     async fn delete_manual(&self, provider_id: &str, model_id: &str) -> anyhow::Result<bool>;
 }
 
-pub use stravia_worker::store::{SettingsStore, WorkerStorage, WorkerStore};
+pub use stravia_runtime_contract::SettingsStore;
+pub use stravia_worker::store::{WorkerStorage, WorkerStore};
 
 /// Durable cumulative spend for one API Key. A missing row is zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]

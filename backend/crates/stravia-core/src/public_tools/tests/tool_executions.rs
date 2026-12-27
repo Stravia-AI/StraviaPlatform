@@ -434,17 +434,15 @@ impl SearchReadHandler for ControlledSearch {
 
 async fn fixture(fail: bool) -> (TestApp, ReadTool, Arc<ControlledSearch>) {
     let app = test_app().await;
-    stravia_web_search::SettingsWebSearchConfigStore::new(Arc::new(
-        crate::web_search::host::SearchSettings(app.gateway.storage.clone()),
-    ))
-    .save(&stravia_web_search::WebSearchConfig {
-        revision: 1,
-        enabled: true,
-        backend: None,
-        updated_at: "2026-10-17T00:00:00Z".into(),
-    })
-    .await
-    .unwrap();
+    stravia_web_search::SettingsWebSearchConfigStore::new(app.gateway.storage.settings())
+        .save(&stravia_web_search::WebSearchConfig {
+            revision: 1,
+            enabled: true,
+            backend: None,
+            updated_at: "2026-10-17T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
     let upstream = Arc::new(ControlledSearch {
         calls: Arc::new(AtomicUsize::new(0)),
         entered: Arc::new(tokio::sync::Notify::new()),

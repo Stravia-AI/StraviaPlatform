@@ -1,61 +1,31 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use async_trait::async_trait;
+use super::{SearchReport, SearchSource, SearchTurnId, WebSearchInput, WebSearchRunPolicy};
+use crate::host::{ExternalSearchExecution, WebSearchHost};
 
-use super::{
-    BackendOutput, SearchBackend, SearchBackendInput, SearchCompletion, SearchReport, SearchSource,
-    WebSearchBackendKind, WebSearchError,
-};
-use crate::host::ExternalSearchHost;
-
-#[derive(Clone)]
-pub struct ExternalSearchBackend {
-    host: Arc<dyn ExternalSearchHost>,
-}
-
-impl ExternalSearchBackend {
-    pub fn new(host: Arc<dyn ExternalSearchHost>) -> Self {
-        Self { host }
-    }
-}
-
-#[async_trait]
-impl SearchBackend for ExternalSearchBackend {
-    fn kind(&self) -> WebSearchBackendKind {
-        WebSearchBackendKind::External
-    }
-
-    async fn run(&self, input: SearchBackendInput) -> Result<BackendOutput, WebSearchError> {
-        let super::ResolvedWebSearchBackend::External { route_id } = &input.binding;
-        let execution = self
-            .host
-            .execute_external_search(
-                &input.principal,
-                route_id,
-                stravia_vendor_sdk::SearchRequest {
-                    query: input.query,
-                    continuation: None,
-                    allowed_domains: input.policy.allowed_domains,
-                    language: None,
-                    max_sources: Some(20),
-                },
-                input.cancellation,
-                input.deadline,
-            )
-            .await?;
-        let report = project_response(&input.turn_id, &execution.response);
-
-        Ok(BackendOutput {
-            completion: SearchCompletion::Complete,
-            report,
-            usage: execution.response.usage,
-            publication: Some(execution.publication),
-            provider_id: Some(execution.provider_id),
-            upstream_model: Some(execution.upstream_model),
-            target_id: Some(execution.target_id),
-        })
-    }
+pub(super) async fn run(
+    host: &dyn WebSearchHost,
+    input: &WebSearchInput,
+    policy: &WebSearchRunPolicy,
+    turn_id: &SearchTurnId,
+    route_id: &str,
+) -> Result<(SearchReport, ExternalSearchExecution), super::WebSearchError> {
+    let execution = host
+        .execute_external_search(
+            &input.principal,
+            route_id,
+            stravia_vendor_sdk::SearchRequest {
+                query: input.query.clone(),
+                continuation: None,
+                allowed_domains: policy.allowed_domains.clone(),
+                language: None,
+                max_sources: Some(20),
+            },
+            input.cancellation.clone(),
+            input.deadline,
+        )
+        .await?;
+    Ok((project_response(turn_id, &execution.response), execution))
 }
 
 fn project_response(
