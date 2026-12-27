@@ -44,6 +44,66 @@ pub(super) struct Running {
     endpoint: PgEndpoint,
 }
 
+impl Running {
+    fn commit_migration(&mut self) -> Result<()> {
+        // 停机还会持久化当前状态；写盘失败时必须保留 publishing。
+        let mut next = self.state.clone();
+        next.complete()?;
+        self.layout.save(&next)?;
+        self.state = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN"]
+async fn failed_completion_save_keeps_publishing_after_clean_shutdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let pg = PgSidecarSupervisor::new(
+        root,
+        std::env::var_os("STRAVIA_TEST_PG_BIN").context("missing test runtime")?,
+    );
+    let id = Uuid::new_v4();
+    pg.start_migration(id).await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
+    Layout::prepare(root)?.publish_migration(
+        id,
+        &UpgradeOutcome {
+            backup_file: "stravia.db.v1.bak",
+            backup_sha256: "ab".repeat(32),
+            verified_at: chrono::Utc::now(),
+            report: stravia_v1_to_v2::MigrationReport {
+                ok: true,
+                tables: Default::default(),
+                details: Default::default(),
+            },
+        },
+    )?;
+    pg.start().await?;
+    // 用目录占住 rename 目标，仅阻断完成标记这次写入，停机前恢复正常写盘。
+    let state = root.join("pg-state.json");
+    let saved = root.join("saved-state");
+    fs::rename(&state, &saved)?;
+    fs::create_dir(&state)?;
+    let error = pg
+        .running
+        .lock()
+        .await
+        .as_mut()
+        .context("missing running database")?
+        .commit_migration()
+        .expect_err("rename should fail");
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    fs::remove_dir(&state)?;
+    fs::rename(&saved, &state)?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(state)?)?;
+    assert_eq!(json["migration_from_sqlite"]["status"], "publishing");
+    Ok(())
+}
+
 impl PgSidecarSupervisor {
     pub fn new(root: impl Into<PathBuf>, bin: impl Into<PathBuf>) -> Self {
         Self {
@@ -84,7 +144,7 @@ impl PgSidecarSupervisor {
         cmd
     }
 
-    async fn binary_version(&self) -> Result<String> {
+    pub(crate) async fn binary_version(&self) -> Result<String> {
         let mut version = String::new();
         for name in ["postgres", "initdb", "pg_ctl"] {
             let out = self
@@ -188,8 +248,7 @@ impl PgSidecarSupervisor {
         let layout = Layout::prepare(&self.root)?;
         layout.publish_migration(id, outcome)?;
         let pg = slot.insert(self.launch_in(layout, self.binary_version().await?).await?);
-        pg.state.complete()?;
-        pg.layout.save(&pg.state)
+        pg.commit_migration()
     }
 
     pub(super) async fn launch(&self) -> Result<Running> {

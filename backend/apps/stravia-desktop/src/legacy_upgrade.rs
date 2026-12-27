@@ -138,7 +138,13 @@ fn failure_report(dir: &Path, before: &BTreeSet<PathBuf>, code: &str) -> io::Res
         Utc::now().format("%Y%m%dT%H%M%S%fZ"),
         Uuid::new_v4()
     ));
-    let file = fs::File::create_new(&path)?;
+    let mut options = fs::File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.create_new(true).write(true).open(&path)?;
     serde_json::to_writer(&file, &serde_json::json!({"ok":false,"error":code}))?;
     file.sync_all()?;
     Ok(path)
@@ -153,7 +159,7 @@ pub async fn start(
 ) -> Result<(PgSidecarSupervisor, Option<orchestrator::BackupNotice>), UpgradeFailure> {
     let dir = DataPaths::new(root).diagnostics();
     let before = reports(&dir);
-    let mut result = start_with_space(root, bin, cancelled, notify, &SystemSpace).await;
+    let mut result = start_inner(root, bin, cancelled, notify).await;
     if let Err(error) = &mut result
         && error.code != "cancelled"
     {
@@ -165,12 +171,11 @@ pub async fn start(
     result
 }
 
-async fn start_with_space(
+async fn start_inner(
     root: &Path,
     bin: &Path,
     cancelled: &AtomicBool,
-    mut notify: impl FnMut(StartupProgress) + Send,
-    space: &(dyn DiskSpace + Sync),
+    notify: impl FnMut(StartupProgress) + Send,
 ) -> Result<(PgSidecarSupervisor, Option<orchestrator::BackupNotice>), UpgradeFailure> {
     if ["postgres", "initdb", "pg_ctl"].iter().any(|name| {
         !bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
@@ -191,6 +196,19 @@ async fn start_with_space(
         pg.start().await.map_err(UpgradeFailure::sidecar)?;
         return Ok((pg, notice));
     }
+    // 在拷贝大库前验证随包组件可执行且版本匹配，启动时仍由监督器复核。
+    pg.binary_version().await.map_err(UpgradeFailure::sidecar)?;
+    upgrade_with_space(root, &pg, cancelled, notify, &SystemSpace).await?;
+    Ok((pg, None))
+}
+
+async fn upgrade_with_space(
+    root: &Path,
+    pg: &PgSidecarSupervisor,
+    cancelled: &AtomicBool,
+    mut notify: impl FnMut(StartupProgress) + Send,
+    space: &(dyn DiskSpace + Sync),
+) -> Result<(), UpgradeFailure> {
     if !pg
         .prepare_migration()
         .await
@@ -219,10 +237,16 @@ async fn start_with_space(
     )
     .await;
     let stopped = pg.shutdown().await.map_err(UpgradeFailure::sidecar)?;
-    if init_failed || stopped == ShutdownOutcome::Immediate {
+    if init_failed {
         return Err(UpgradeFailure::new(
             "pg_sidecar",
-            "The temporary PostgreSQL 18 database could not start or stop cleanly.",
+            "The temporary PostgreSQL 18 database could not start.",
+        ));
+    }
+    if stopped == ShutdownOutcome::Immediate {
+        return Err(UpgradeFailure::new(
+            "pg_sidecar",
+            "The temporary PostgreSQL 18 database did not stop cleanly. It was not published.",
         ));
     }
     let outcome = result?;
@@ -233,7 +257,7 @@ async fn start_with_space(
         pg.shutdown().await.map_err(UpgradeFailure::sidecar)?;
         return Err(UpgradeFailure::sidecar(error));
     }
-    Ok((pg, None))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -260,12 +284,27 @@ mod tests {
         };
         assert_eq!(failure.code, "pg_sidecar");
         assert!(failure.details.contains("PostgreSQL 18"));
-        let report = fs::read_to_string(failure.report_path.expect("report"))?;
+        let path = failure.report_path.expect("report");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+        }
+        let report = fs::read_to_string(path)?;
         assert!(!report.contains("private-marker"));
         for name in ["postgres", "initdb", "pg_ctl"] {
             fs::File::create_new(root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))?;
         }
-        let Err(failure) = start_with_space(root, root, &cancelled, |_| {}, &Full).await else {
+        let Err(failure) = start(root, root, &cancelled, |_| {
+            panic!("copied before binary validation")
+        })
+        .await
+        else {
+            panic!("invalid binaries accepted")
+        };
+        assert_eq!(failure.code, "pg_sidecar");
+        let pg = PgSidecarSupervisor::new(root, root);
+        let Err(failure) = upgrade_with_space(root, &pg, &cancelled, |_| {}, &Full).await else {
             panic!("full disk accepted")
         };
         assert_eq!(failure.code, "disk_space");

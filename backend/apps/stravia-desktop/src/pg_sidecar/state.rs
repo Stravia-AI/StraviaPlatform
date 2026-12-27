@@ -15,7 +15,7 @@ use uuid::Uuid;
 const RELATIVE_DATA: &str = "pg-data/18";
 const AUTH_MODE: &str = "peer_uds_or_scram_loopback";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
     schema_version: u32,
@@ -32,7 +32,7 @@ pub(super) struct State {
     pending_major_upgrade: Option<serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Migration {
     status: String,

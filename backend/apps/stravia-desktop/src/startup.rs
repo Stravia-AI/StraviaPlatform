@@ -70,7 +70,7 @@ pub(crate) struct StartupError {
     pub code: String,
     pub details: String,
     #[serde(rename = "reportPath", skip_serializing_if = "Option::is_none")]
-    pub report_path: Option<PathBuf>,
+    pub report_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -106,6 +106,7 @@ pub(crate) struct StartupController {
     initialization_done: AtomicBool,
     initialized: tokio::sync::Notify,
     shutdown_cleanup_started: AtomicBool,
+    pg_shutdown_failed: AtomicBool,
     shutdown_complete: AtomicBool,
     shutdown_finished: tokio::sync::Notify,
 }
@@ -138,6 +139,7 @@ impl StartupController {
             initialization_done: AtomicBool::new(false),
             initialized: tokio::sync::Notify::new(),
             shutdown_cleanup_started: AtomicBool::new(false),
+            pg_shutdown_failed: AtomicBool::new(false),
             shutdown_complete: AtomicBool::new(false),
             shutdown_finished: tokio::sync::Notify::new(),
         }
@@ -227,11 +229,9 @@ impl StartupController {
         details: &str,
         upgrade: Option<&crate::legacy_upgrade::UpgradeFailure>,
     ) {
-        if self.transition_failure(stage, details, upgrade).is_none() {
-            return;
+        if let Some(snapshot) = self.transition_failure(stage, details, upgrade) {
+            publish(app, &snapshot);
         }
-        self.diagnostics().record("ERROR", stage.code(), details);
-        publish(app, &self.snapshot());
     }
 
     fn transition_failure(
@@ -246,12 +246,17 @@ impl StartupController {
         }
         lifecycle.snapshot.status = StartupStatus::Failed;
         lifecycle.snapshot.stage = stage;
+        let code = upgrade.map_or(stage.code(), |e| e.code);
         lifecycle.snapshot.error = Some(StartupError {
-            code: upgrade.map_or(stage.code(), |e| e.code).to_string(),
+            code: code.to_string(),
             details: upgrade.map_or_else(|| details.to_string(), |e| e.details.clone()),
-            report_path: upgrade.and_then(|e| e.report_path.clone()),
+            report_path: upgrade
+                .and_then(|e| e.report_path.as_deref())
+                .map(|path| path.to_string_lossy().into_owned()),
         });
-        Some(lifecycle.snapshot.clone())
+        drop(lifecycle);
+        self.diagnostics().record("ERROR", code, details);
+        Some(self.snapshot())
     }
 
     pub(crate) fn ready(&self, app: &tauri::AppHandle) -> bool {
@@ -341,8 +346,20 @@ impl StartupController {
         }
     }
 
+    pub(crate) fn record_pg_shutdown_failure(&self) {
+        // 部分启动清理已取走进程时，最终退出拿到的 AlreadyStopped 不能覆盖首次失败。
+        self.pg_shutdown_failed.store(true, Ordering::Release);
+        self.diagnostics().record(
+            "WARN",
+            "postgres",
+            "desktop PostgreSQL did not stop cleanly during shutdown",
+        );
+    }
+
     pub(crate) fn mark_clean_shutdown(&self) {
-        self.diagnostics().mark_clean();
+        if !self.pg_shutdown_failed.load(Ordering::Acquire) {
+            self.diagnostics().mark_clean();
+        }
     }
 
     pub(crate) fn install_diagnostics(&self, diagnostics: Arc<StartupDiagnostics>) {
@@ -781,17 +798,25 @@ mod tests {
                 message: "postgres://private-marker".into(),
             },
         );
-        error.report_path = Some("diagnostics/migration-v2-report-test.json".into());
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(
+                b"invalid-\xff/diagnostics/migration-v2-report-test.json",
+            ))
+        };
+        #[cfg(not(unix))]
+        let path = PathBuf::from("diagnostics/migration-v2-report-test.json");
+        error.report_path = Some(path.clone());
         let failed = controller
             .transition_failure(StartupStage::DatabaseUpgrade, "fallback", Some(&error))
             .expect("failed");
         let json = serde_json::to_value(failed)?;
         assert_eq!(json["stage"], "database_upgrade");
         assert_eq!(json["error"]["code"], "database");
-        assert_eq!(
-            json["error"]["reportPath"],
-            "diagnostics/migration-v2-report-test.json"
-        );
+        assert_eq!(json["error"]["reportPath"], path.to_string_lossy().as_ref());
+        let log = fs::read_to_string(controller.diagnostics().path().expect("startup log"))?;
+        assert!(log.contains("database") && !log.contains("private-marker"));
         assert!(!json.to_string().contains("private-marker"));
         assert!(controller.transition_progress(event).is_none());
         controller.request_shutdown();

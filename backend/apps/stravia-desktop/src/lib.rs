@@ -461,18 +461,9 @@ pub(crate) async fn shutdown_desktop(app: &tauri::AppHandle, startup: &StartupCo
     if let Some(gateway) = app.try_state::<Gateway>() {
         gateway.shutdown().await;
     }
-    if let Some(pg) = app.try_state::<Arc<pg_sidecar::PgSidecarSupervisor>>()
-        && let outcome @ (Err(_) | Ok(pg_sidecar::ShutdownOutcome::Immediate)) = pg.shutdown().await
-    {
-        tracing::warn!(?outcome, "desktop PostgreSQL did not stop cleanly");
-        startup.diagnostics().record(
-            "WARN",
-            "postgres",
-            "desktop PostgreSQL did not stop cleanly during shutdown",
-        );
-    } else {
-        startup.mark_clean_shutdown();
-    }
+    let pg = app.try_state::<Arc<pg_sidecar::PgSidecarSupervisor>>();
+    shutdown_postgres(pg.as_deref().map(Arc::as_ref), startup).await;
+    startup.mark_clean_shutdown();
     // 必须在 request_restart() 拉起新实例前释放目录独占锁，否则 macOS `open -n`
     // 在旧进程 exit(0) 之前启动新进程，会直接撞上 DataPaths::lock() 冲突进入恢复页。
     if let Some(lock) = app.try_state::<InstanceLock>() {
@@ -576,6 +567,17 @@ async fn prepare_desktop_data(
 // 接入 v2 工厂时由此配置受管 endpoint，实例锁、退出与更新共用同一个 supervisor。
 const PG18_GATEWAY: Option<fn(GatewayConfig, &pg_sidecar::PgEndpoint) -> GatewayConfig> = None;
 
+fn has_pg_layout(root: &std::path::Path) -> std::io::Result<bool> {
+    for name in ["pg-state.json", "pg-data/18"] {
+        match root.join(name).symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 async fn initialize_desktop(
     app: tauri::AppHandle,
     data_dir: anyhow::Result<PathBuf>,
@@ -589,6 +591,7 @@ async fn initialize_desktop(
     let product = host.product_name;
     let _done = InitializationDone(Arc::clone(&startup));
     let mut stage = StartupStage::DataDirectory;
+    let mut pg_supervisor = None;
     let mut gateway = None;
     let mut session = None;
     let mut runtime = None;
@@ -689,9 +692,8 @@ async fn initialize_desktop(
                 &startup.upgrade_cancelled,
                 |event| startup.progress(&app, event),
             ).await?;
-            let pg = Arc::new(supervisor);
-            if !app.manage(Arc::clone(&pg)) {
-                pg.shutdown().await?;
+            let pg = pg_supervisor.insert(Arc::new(supervisor));
+            if !app.manage(Arc::clone(pg)) {
                 anyhow::bail!("PostgreSQL supervisor was already installed");
             }
             if startup.is_shutting_down() {
@@ -704,7 +706,7 @@ async fn initialize_desktop(
                 .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL endpoint"))?;
             Some((configure, endpoint))
         } else {
-            if data_dir.join("pg-state.json").try_exists()? {
+            if has_pg_layout(&data_dir)? {
                 stage = StartupStage::DatabaseUpgrade;
                 return Err(legacy_upgrade::UpgradeFailure::unsupported_gateway().into());
             }
@@ -980,21 +982,20 @@ async fn initialize_desktop(
             runtime.as_ref(),
             session.as_ref(),
             gateway.as_ref(),
+            pg_supervisor.as_deref(),
             &startup,
         )
         .await;
     }
     if startup.is_shutting_down() && !installed {
-        startup.mark_clean_shutdown();
-    } else if let Err(error) = result {
+        // shutdown_desktop 等待初始化结束后统一处理关机标记。
+        return;
+    }
+    if let Err(error) = result {
         let details = safe_error_details(stage, &error, product);
-        tracing::error!(code = stage.code(), %details, "desktop startup failed");
-        startup.fail(
-            &app,
-            stage,
-            &details,
-            error.downcast_ref::<legacy_upgrade::UpgradeFailure>(),
-        );
+        let upgrade = error.downcast_ref::<legacy_upgrade::UpgradeFailure>();
+        tracing::error!(code = upgrade.map_or(stage.code(), |e| e.code), %details, "desktop startup failed");
+        startup.fail(&app, stage, &details, upgrade);
         if !startup.is_shutting_down() {
             show_main_window(&app);
         }
@@ -1005,6 +1006,7 @@ async fn cleanup_partial_startup(
     runtime: Option<&Arc<DesktopGatewayRuntime>>,
     session: Option<&commands::NativeAdminSession>,
     gateway: Option<&Gateway>,
+    pg: Option<&pg_sidecar::PgSidecarSupervisor>,
     startup: &StartupController,
 ) {
     if let Some(runtime) = runtime
@@ -1029,6 +1031,22 @@ async fn cleanup_partial_startup(
     }
     if let Some(gateway) = gateway {
         gateway.shutdown().await;
+    }
+    shutdown_postgres(pg, startup).await;
+}
+
+async fn shutdown_postgres(
+    pg: Option<&pg_sidecar::PgSidecarSupervisor>,
+    startup: &StartupController,
+) {
+    if let Some(pg) = pg
+        && matches!(
+            pg.shutdown().await,
+            Err(_) | Ok(pg_sidecar::ShutdownOutcome::Immediate)
+        )
+    {
+        tracing::warn!("desktop PostgreSQL did not stop cleanly");
+        startup.record_pg_shutdown_failure();
     }
 }
 
@@ -1470,6 +1488,66 @@ mod tests {
         )
         .diagnostics;
         StartupController::new_with_previous_failure(diagnostics, false)
+    }
+
+    #[test]
+    fn startup_detects_pg_layout_even_without_state_or_with_dangling_links() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        assert!(!super::has_pg_layout(root)?);
+        std::fs::create_dir_all(root.join("pg-data/18"))?;
+        assert!(super::has_pg_layout(root)?);
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir()?;
+            std::os::unix::fs::symlink("missing", other.path().join("pg-state.json"))?;
+            assert!(super::has_pg_layout(other.path())?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires STRAVIA_TEST_PG_BIN"]
+    async fn partial_startup_stops_pg_sidecar_before_clean_shutdown() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").expect("test PG runtime");
+        let pg = super::pg_sidecar::PgSidecarSupervisor::new(dir.path(), bin);
+        for cancelled in [false, true] {
+            let startup = early_startup(&dir);
+            let marker = startup
+                .diagnostics()
+                .path()
+                .expect("startup log")
+                .with_file_name("startup-incomplete");
+            pg.start().await?;
+            if cancelled {
+                startup.request_shutdown();
+            }
+            super::cleanup_partial_startup(None, None, None, Some(&pg), &startup).await;
+            assert!(pg.try_socket_or_dsn().is_none());
+            assert!(!dir.path().join("pg-data/18/postmaster.pid").try_exists()?);
+            assert!(marker.is_file());
+            super::shutdown_postgres(Some(&pg), &startup).await;
+            startup.mark_clean_shutdown();
+            assert!(!marker.try_exists()?);
+        }
+        // 让部分清理阶段的停机写盘失败；最终 AlreadyStopped 不得误清标记。
+        let startup = early_startup(&dir);
+        let marker = startup
+            .diagnostics()
+            .path()
+            .expect("startup log")
+            .with_file_name("startup-incomplete");
+        pg.start().await?;
+        let state = dir.path().join("pg-state.json");
+        std::fs::rename(&state, dir.path().join("saved-state"))?;
+        std::fs::create_dir(&state)?;
+        startup.request_shutdown();
+        super::cleanup_partial_startup(None, None, None, Some(&pg), &startup).await;
+        super::shutdown_postgres(Some(&pg), &startup).await;
+        startup.mark_clean_shutdown();
+        assert!(marker.is_file());
+        Ok(())
     }
 
     #[tokio::test]

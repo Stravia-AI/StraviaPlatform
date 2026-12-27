@@ -167,6 +167,22 @@ async fn interrupted_wal_upgrade_retries_publishes_and_skips_completed() -> Resu
         backup.metadata()?.len()
     );
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
+    // 已切流后即便正式库缺失或损坏，也不能重新导入过时的 SQLite 数据。
+    let cluster = data.join("18");
+    fs::rename(&cluster, data.join("saved-cluster"))?;
+    for damaged in [false, true] {
+        if damaged {
+            fs::create_dir(&cluster)?;
+            fs::write(cluster.join("PG_VERSION"), "17")?;
+        }
+        let Err(failure) = start(root, &bin, &stop, |_| panic!("unexpected reimport")).await else {
+            panic!("missing or damaged cluster accepted")
+        };
+        assert_eq!(failure.code, "pg_sidecar");
+        assert!(!cluster.join("global/pg_control").try_exists()?);
+        let json: Value = serde_json::from_slice(&fs::read(&state)?)?;
+        assert_eq!(json["migration_from_sqlite"]["status"], "completed");
+    }
     assert_eq!(hash(&backup)?, digest);
     assert_eq!(backup.metadata()?.modified()?, modified);
     assert_eq!(source(root)?, before);
