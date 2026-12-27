@@ -29,12 +29,14 @@ class BuildClosureTest(unittest.TestCase):
         manifests = {
             path.parent.relative_to(ROOT).as_posix()
             for pattern in ("backend/apps/*/Cargo.toml", "backend/crates/*/Cargo.toml",
-                            "backend/crates/*/fixtures/*/Cargo.toml")
+                            "backend/crates/*/fixtures/*/Cargo.toml", "backend/tests/*/Cargo.toml")
             for path in ROOT.glob(pattern)
         }
         self.assertCountEqual(members, manifests)
         graph = evaluate(ROOT)
-        for name in ("stravia-db", "stravia-pg-sidecar", "stravia-v1-to-v2", "stravia-sql"):
+        self.assertIn("backend/crates/stravia-api-contract", graph["cliCrateDirs"])
+        self.assertNotIn("backend/tests/vendor-acceptance", graph["coreCrateDirs"])
+        for name in ("stravia-db", "stravia-pg-sidecar", "stravia-v1-to-v2", "stravia-sql", "stravia-host"):
             self.assertIn(f"backend/crates/{name}", graph["coreCrateDirs"])
         self.assertNotIn("backend/apps/stravia-server", graph["coreCrateDirs"])
         vendors = graph["vendorCrateDirs"]

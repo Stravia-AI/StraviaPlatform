@@ -7,6 +7,7 @@ const reasons = {
     "requires PG 18 and isolated STRAVIA_TEST_POSTGRES_URL",
     "requires private PostgreSQL 18 cluster",
     "isolated PG18 binaries",
+    "requires local PG 18 binaries",
     "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL",
     "requires STRAVIA_TEST_PG18_URL pointing to an isolated PG 18 instance",
     "requires STRAVIA_TEST_PG_BIN",
