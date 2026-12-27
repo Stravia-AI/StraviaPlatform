@@ -8,8 +8,10 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 7;
 pub const MIN_RETENTION_DAYS: u32 = 1;
 pub const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
-pub const PG_GC_LOCK: &str = stravia_credential_protection::store::PG_GC_LOCK;
-pub const PG_GC_LOCK_SHARED: &str = stravia_credential_protection::store::PG_GC_LOCK_SHARED;
+/// 历史回收先取独占锁，批量确认先取共享锁，避免释放触发器与写入方以不同顺序锁行。
+/// PG 18 脱敏映射按 gc_candidate_at 和行锁回收，不参与这把历史协调锁。
+pub const PG_GC_LOCK: &str = "SELECT pg_advisory_xact_lock(8900089)";
+pub const PG_GC_LOCK_SHARED: &str = "SELECT pg_advisory_xact_lock_shared(8900089)";
 
 /// 共享正文存储的回收入口；必须在所有引用方回收之后调用。
 #[derive(Clone)]
@@ -95,4 +97,50 @@ impl HistoryRetention {
     pub fn deadline(&self, since_ms: i64) -> i64 {
         since_ms.saturating_add(self.window_millis())
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn pg18_mapping_gc_respects_candidate_and_does_not_need_history_lock() -> anyhow::Result<()> {
+    use stravia_credential_protection::store::{DetectedSecret, MappingStore, SqlMappingStore};
+    use stravia_runtime_contract::Principal;
+
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+    let mappings = SqlMappingStore::postgres(pool.clone());
+    let principal = Principal::new("mapping-gc");
+    let mut guard = pool.begin().await?;
+    sqlx::query(PG_GC_LOCK).execute(&mut *guard).await?;
+    let registered = mappings
+        .intern(&principal, &[DetectedSecret::from("sample")])
+        .await?;
+    let mapping = &registered.mappings[0];
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        mappings.publish(&principal, std::slice::from_ref(&mapping.reference)),
+    )
+    .await??;
+    guard.rollback().await?;
+
+    let now = mapping.last_detected_at + 2 * DAY_MILLIS;
+    sqlx::query(
+        "UPDATE reversible_redaction_mappings SET gc_candidate_at=to_timestamp($1::bigint/1000.0)",
+    )
+    .bind(now + 1)
+    .execute(&pool)
+    .await?;
+    let retention = HistoryRetention::days_to_window(1);
+    assert_eq!(mappings.sweep(now, retention).await?, 0);
+    assert_eq!(mappings.sweep(now + 1, retention).await?, 1);
+
+    // v1 迁入但未进入旧回收队列的映射没有标记，也要按未发布期限回收。
+    mappings
+        .intern(&principal, &[DetectedSecret::from("pending")])
+        .await?;
+    sqlx::query("UPDATE reversible_redaction_mappings SET gc_candidate_at=NULL")
+        .execute(&pool)
+        .await?;
+    assert_eq!(mappings.sweep(now, retention).await?, 1);
+    Ok(())
 }

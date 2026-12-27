@@ -94,7 +94,7 @@ backend!(run_sqlite, sqlx::SqliteConnection<'_>, None::<&str>);
 backend!(
     run_postgres,
     sqlx::PgConnection<'_>,
-    Some(stravia_credential_protection::store::PG_GC_LOCK)
+    Some(stravia_observation::history_retention::PG_GC_LOCK)
 );
 
 const CLEANUP_PHASE: &str = "credential_cleanup";
