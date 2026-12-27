@@ -311,6 +311,8 @@ pub enum ArtifactSource {
 
 #[derive(Debug, Clone)]
 pub struct ArtifactReader {
+    /// 打开时读取的资产过期时间（Unix 毫秒），不随后续续期更新。
+    pub expires_at: i64,
     pub artifact: ArtifactRef,
     pub source: ArtifactSource,
     /// Retain for the full read, including lazy streaming of `source`.

@@ -9,6 +9,7 @@ use stravia_media::host::{
     MediaAgentHost, MediaArtifactHost, MediaAuthorizationError, MediaHost, MediaRoute,
     MediaRuntime, MediaTarget,
 };
+use stravia_media::store::{MediaMappings, MediaStoreError};
 use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::agent::AgentDefinitionId;
 use stravia_runtime_contract::agent::AgentEventStream;
@@ -95,6 +96,52 @@ impl MediaAgentHost for AgentHost {
     }
     fn run(&self, input: AgentInput) -> AgentEventStream {
         self.0.run(input)
+    }
+}
+
+pub(crate) struct SqliteMediaMappings(pub sqlx::SqlitePool);
+
+#[async_trait]
+impl MediaMappings for SqliteMediaMappings {
+    async fn publish(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+        target: &str,
+    ) -> Result<bool, MediaStoreError> {
+        let storage_error = |error: sqlx::Error| MediaStoreError::Storage(error.to_string());
+        let mut connection = self.0.begin_write().await.map_err(storage_error)?;
+        let result = sqlx::query(
+            "INSERT OR IGNORE INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(principal)
+        .bind(source)
+        .bind(profile)
+        .bind(target)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&mut *connection)
+        .await
+        .map_err(storage_error)?;
+        connection.commit().await.map_err(storage_error)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn lookup(
+        &self,
+        principal: &str,
+        source: &str,
+        profile: &str,
+    ) -> Result<Option<String>, MediaStoreError> {
+        sqlx::query_scalar(
+            "SELECT derivative_artifact_id FROM media_derivatives WHERE principal = ? AND source_artifact_id = ? AND profile_key = ?",
+        )
+        .bind(principal)
+        .bind(source)
+        .bind(profile)
+        .fetch_optional(&self.0)
+        .await
+        .map_err(|error| MediaStoreError::Storage(error.to_string()))
     }
 }
 

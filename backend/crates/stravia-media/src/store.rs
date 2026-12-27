@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use sqlx::SqlitePool;
 use tokio::io::AsyncReadExt;
 
 use crate::documents::DocumentManifest;
@@ -61,30 +60,31 @@ pub trait MediaMappings: Send + Sync {
         source: &str,
         profile: &str,
     ) -> Result<Option<String>, MediaStoreError>;
-    async fn expires_at(&self, principal: &str, source: &str) -> sqlx::Result<Option<i64>>;
 }
 
-enum MediaDatabase {
-    Sqlite(SqlitePool),
-    Postgres(Arc<dyn MediaMappings>),
+pub(crate) struct SourceLookup<T> {
+    pub cached: Option<T>,
+    expires_at: i64,
+}
+
+impl<T> SourceLookup<T> {
+    pub fn remaining_retention(&self) -> Duration {
+        let remaining_ms = self
+            .expires_at
+            .saturating_sub(chrono::Utc::now().timestamp_millis());
+        Duration::from_millis(u64::try_from(remaining_ms).unwrap_or_default())
+    }
 }
 
 pub struct MediaDerivativeStore {
-    database: MediaDatabase,
+    mappings: Arc<dyn MediaMappings>,
     artifacts: Arc<dyn MediaArtifactHost>,
 }
 
 impl MediaDerivativeStore {
-    pub fn sqlite(pool: SqlitePool, artifacts: Arc<dyn MediaArtifactHost>) -> Self {
+    pub fn new(mappings: Arc<dyn MediaMappings>, artifacts: Arc<dyn MediaArtifactHost>) -> Self {
         Self {
-            database: MediaDatabase::Sqlite(pool),
-            artifacts,
-        }
-    }
-
-    pub fn postgres(pool: Arc<dyn MediaMappings>, artifacts: Arc<dyn MediaArtifactHost>) -> Self {
-        Self {
-            database: MediaDatabase::Postgres(pool),
+            mappings,
             artifacts,
         }
     }
@@ -183,6 +183,7 @@ impl MediaDerivativeStore {
         Ok(self
             .find_verified_derivative(principal, source_id)
             .await?
+            .cached
             .map(|(derivative, _)| MediaDerivative { derivative }))
     }
 
@@ -190,20 +191,16 @@ impl MediaDerivativeStore {
         &self,
         principal: &Principal,
         source_id: &ArtifactId,
-    ) -> Result<Option<(ArtifactRef, Option<DocumentManifest>)>, MediaStoreError> {
-        self.artifacts
-            .open(principal, source_id)
-            .await
-            .map_err(MediaStoreError::from)?;
-        let Some(derivative_id) = self
+    ) -> Result<SourceLookup<(ArtifactRef, Option<DocumentManifest>)>, MediaStoreError> {
+        let expires_at = self.artifacts.open(principal, source_id).await?.expires_at;
+        let cached = match self
             .mapped_derivative(principal, source_id, MEDIA_UNDERSTANDING_PROFILE_KEY)
             .await?
-        else {
-            return Ok(None);
+        {
+            Some(id) => Some(self.verified_derivative(principal, &id).await?),
+            None => None,
         };
-        self.verified_derivative(principal, &derivative_id)
-            .await
-            .map(Some)
+        Ok(SourceLookup { cached, expires_at })
     }
 
     /// Looks up a cached derivative or keep-original marker under a specific
@@ -214,26 +211,36 @@ impl MediaDerivativeStore {
         source_id: &ArtifactId,
         profile_key: &str,
     ) -> Result<Option<ProfileDerivativeLookup>, MediaStoreError> {
-        let source_reader = self
-            .artifacts
-            .open(principal, source_id)
-            .await
-            .map_err(MediaStoreError::from)?;
-        let Some(derivative_id) = self
+        Ok(self
+            .lookup_profile(principal, source_id, profile_key)
+            .await?
+            .cached)
+    }
+
+    async fn lookup_profile(
+        &self,
+        principal: &Principal,
+        source_id: &ArtifactId,
+        profile_key: &str,
+    ) -> Result<SourceLookup<ProfileDerivativeLookup>, MediaStoreError> {
+        let source = self.artifacts.open(principal, source_id).await?;
+        let cached = match self
             .mapped_derivative(principal, source_id, profile_key)
             .await?
-        else {
-            return Ok(None);
+        {
+            None => None,
+            Some(id) if id == *source_id => {
+                Some(ProfileDerivativeLookup::KeepOriginal(source.artifact))
+            }
+            Some(id) => Some(ProfileDerivativeLookup::Derivative(
+                self.verified_profile_derivative(principal, &id, profile_key)
+                    .await?,
+            )),
         };
-        if derivative_id == *source_id {
-            return Ok(Some(ProfileDerivativeLookup::KeepOriginal(
-                source_reader.artifact,
-            )));
-        }
-        let derivative = self
-            .verified_profile_derivative(principal, &derivative_id, profile_key)
-            .await?;
-        Ok(Some(ProfileDerivativeLookup::Derivative(derivative)))
+        Ok(SourceLookup {
+            cached,
+            expires_at: source.expires_at,
+        })
     }
 
     pub async fn get_or_create_derivative(
@@ -244,17 +251,11 @@ impl MediaDerivativeStore {
         retention: Duration,
         derivative_mime: &str,
     ) -> Result<MediaDerivative, MediaStoreError> {
-        if let Some(existing) = self.find_derivative(principal, source_id).await? {
-            return Ok(existing);
+        let lookup = self.find_verified_derivative(principal, source_id).await?;
+        if let Some((derivative, _)) = lookup.cached {
+            return Ok(MediaDerivative { derivative });
         }
-        self.artifacts
-            .open(principal, source_id)
-            .await
-            .map_err(MediaStoreError::from)?;
-        let retention = retention.max(
-            self.remaining_source_retention(principal, source_id)
-                .await?,
-        );
+        let retention = retention.max(lookup.remaining_retention());
 
         let candidate = self
             .artifacts
@@ -294,20 +295,13 @@ impl MediaDerivativeStore {
         retention: Duration,
         derivative_mime: &str,
     ) -> Result<ProfileDerivativeLookup, MediaStoreError> {
-        if let Some(existing) = self
-            .find_profile_derivative(principal, source_id, profile_key)
-            .await?
-        {
+        let lookup = self
+            .lookup_profile(principal, source_id, profile_key)
+            .await?;
+        if let Some(existing) = lookup.cached {
             return Ok(existing);
         }
-        self.artifacts
-            .open(principal, source_id)
-            .await
-            .map_err(MediaStoreError::from)?;
-        let retention = retention.max(
-            self.remaining_source_retention(principal, source_id)
-                .await?,
-        );
+        let retention = retention.max(lookup.remaining_retention());
         let candidate = self
             .artifacts
             .create_ready_bytes(principal, derivative_mime, bytes, retention)
@@ -361,43 +355,14 @@ impl MediaDerivativeStore {
         // may already back the winner's or another source's mapping. A loser
         // never deletes it; unreferenced candidates are left to retention
         // cleanup.
-        let created_at = chrono::Utc::now().timestamp_millis();
-        let principal_key = principal.continuation_key();
-        let rows_affected = match &self.database {
-            MediaDatabase::Sqlite(pool) => {
-                let mut connection = pool
-                    .begin_write()
-                    .await
-                    .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
-                let result = sqlx::query(
-                    "INSERT OR IGNORE INTO media_derivatives (principal, source_artifact_id, profile_key, derivative_artifact_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                )
-                .bind(&principal_key)
-                .bind(source_id.as_str())
-                .bind(profile_key)
-                .bind(derivative_id.as_str())
-                .bind(created_at)
-                .execute(&mut *connection)
-                .await
-                .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
-                connection
-                    .commit()
-                    .await
-                    .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
-                result.rows_affected()
-            }
-            MediaDatabase::Postgres(store) => {
-                return store
-                    .publish(
-                        &principal_key,
-                        source_id.as_str(),
-                        profile_key,
-                        derivative_id.as_str(),
-                    )
-                    .await;
-            }
-        };
-        Ok(rows_affected == 1)
+        self.mappings
+            .publish(
+                &principal.continuation_key(),
+                source_id.as_str(),
+                profile_key,
+                derivative_id.as_str(),
+            )
+            .await
     }
 
     pub async fn promote(
@@ -412,55 +377,20 @@ impl MediaDerivativeStore {
             .map_err(MediaStoreError::from)
     }
 
-    pub(crate) async fn remaining_source_retention(
-        &self,
-        principal: &Principal,
-        source_id: &ArtifactId,
-    ) -> Result<Duration, MediaStoreError> {
-        let principal_key = principal.continuation_key();
-        let expires_at = match &self.database {
-            MediaDatabase::Sqlite(pool) => {
-                sqlx::query_scalar::<_, i64>(
-                    "SELECT expires_at FROM artifacts WHERE id = ? AND principal = ? AND state = 'ready'",
-                )
-                .bind(source_id.as_str())
-                .bind(&principal_key)
-                .fetch_optional(pool)
-                .await
-            }
-            MediaDatabase::Postgres(store) => store.expires_at(&principal_key,source_id.as_str()).await,
-        }
-        .map_err(|error| {
-            MediaStoreError::Storage(error.to_string())
-        })?
-        .ok_or(MediaStoreError::Unavailable)?;
-        let remaining_ms = expires_at.saturating_sub(chrono::Utc::now().timestamp_millis());
-        Ok(Duration::from_millis(
-            u64::try_from(remaining_ms).unwrap_or_default(),
-        ))
-    }
-
     async fn mapped_derivative(
         &self,
         principal: &Principal,
         source_id: &ArtifactId,
         profile_key: &str,
     ) -> Result<Option<ArtifactId>, MediaStoreError> {
-        let principal_key = principal.continuation_key();
-        let id = match &self.database {
-            MediaDatabase::Sqlite(pool) => {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT derivative_artifact_id FROM media_derivatives WHERE principal = ? AND source_artifact_id = ? AND profile_key = ?",
-                )
-                .bind(&principal_key)
-                .bind(source_id.as_str())
-                .bind(profile_key)
-                .fetch_optional(pool)
-                .await
-            }
-            MediaDatabase::Postgres(store) => return store.lookup(&principal_key,source_id.as_str(),profile_key).await.map(|id|id.map(ArtifactId::new)),
-        }
-        .map_err(|error| MediaStoreError::Storage(error.to_string()))?;
+        let id = self
+            .mappings
+            .lookup(
+                &principal.continuation_key(),
+                source_id.as_str(),
+                profile_key,
+            )
+            .await?;
         Ok(id.map(ArtifactId::new))
     }
 

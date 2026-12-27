@@ -581,8 +581,8 @@ impl Gateway {
                 local.clone();
             (
                 Some(artifacts),
-                Some(Arc::new(stravia_media::MediaDerivativeStore::sqlite(
-                    pool.clone(),
+                Some(Arc::new(stravia_media::MediaDerivativeStore::new(
+                    Arc::new(media::SqliteMediaMappings(pool.clone())),
                     Arc::new(media::ArtifactHost(local)),
                 ))),
             )
@@ -595,7 +595,7 @@ impl Gateway {
                 local.clone();
             (
                 Some(artifacts),
-                Some(Arc::new(stravia_media::MediaDerivativeStore::postgres(
+                Some(Arc::new(stravia_media::MediaDerivativeStore::new(
                     Arc::new(storage.vendor_plugins().pg18_store()?),
                     Arc::new(media::ArtifactHost(local)),
                 ))),

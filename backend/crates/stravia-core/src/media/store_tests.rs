@@ -33,8 +33,8 @@ mod tests {
             .expect("SQLite pool");
         let root = data_dir.path().join("artifacts");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(pool.clone(), &root));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner");
@@ -83,8 +83,8 @@ mod tests {
         assert!(derivative_expiry >= source_expiry);
 
         let reconstructed_artifacts = Arc::new(LocalArtifactStore::sqlite(pool.clone(), &root));
-        let reconstructed = MediaDerivativeStore::sqlite(
-            pool,
+        let reconstructed = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool)),
             Arc::new(super::super::ArtifactHost(Arc::clone(
                 &reconstructed_artifacts,
             ))),
@@ -121,8 +121,8 @@ mod tests {
             pool.clone(),
             data_dir.path().join("artifacts"),
         ));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner");
@@ -185,8 +185,8 @@ mod tests {
             pool.clone(),
             data_dir.path().join("artifacts"),
         ));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner");
@@ -243,8 +243,8 @@ mod tests {
             pool.clone(),
             data_dir.path().join("artifacts"),
         ));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(artifacts)),
         );
         let owner = Principal::new("owner");
@@ -344,8 +344,8 @@ mod tests {
             pool.clone(),
             data_dir.path().join("artifacts"),
         ));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner");
@@ -453,8 +453,8 @@ mod tests {
             pool.clone(),
             data_dir.path().join("artifacts"),
         ));
-        let store = MediaDerivativeStore::sqlite(
-            pool.clone(),
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool.clone())),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner");
@@ -564,8 +564,8 @@ mod tests {
             .expect("SQLite pool");
         let root = data_dir.path().join("artifacts");
         let artifacts = Arc::new(LocalArtifactStore::sqlite(pool.clone(), &root));
-        let store = MediaDerivativeStore::sqlite(
-            pool,
+        let store = MediaDerivativeStore::new(
+            Arc::new(super::super::SqliteMediaMappings(pool)),
             Arc::new(super::super::ArtifactHost(Arc::clone(&artifacts))),
         );
         let owner = Principal::new("owner-profile");
