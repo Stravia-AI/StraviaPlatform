@@ -1,3 +1,4 @@
+use crate::official_origin::ANTHROPIC;
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
 
@@ -206,10 +207,7 @@ fn infer(
     ensure_success(
         &response,
         "Anthropic inference",
-        stravia_vendor_common::account_hold::is_official_host(
-            &provider.base_url,
-            &["api.anthropic.com"],
-        ),
+        ANTHROPIC.matches_base(&provider.base_url),
         Some(crate::generic::classify_anthropic_error),
     )?;
     common::decode_inference_with_error_classifier(
@@ -236,6 +234,7 @@ fn discover(
         Some(source) => source.to_owned(),
         None => common::endpoint_url(&provider.base_url, "/v1/models")?,
     };
+    let official_models = ANTHROPIC.matches_models(&url);
     if let Some(cursor) = request
         .cursor
         .as_deref()
@@ -265,10 +264,7 @@ fn discover(
     ensure_success(
         &response,
         "Anthropic model discovery",
-        stravia_vendor_common::account_hold::is_official_host(
-            &provider.base_url,
-            &["api.anthropic.com"],
-        ),
+        official_models,
         None,
     )?;
     let bytes = stravia_vendor_sdk::read_http_body(&response, MAX_MODELS_BODY)?;
@@ -382,7 +378,7 @@ pub(crate) fn connection_check(
     let value = common_check::read_json(&response)?;
     crate::connection_check::validate_models(&value, &["data", "models"], &["id", "name"])?;
     Ok(ConnectionCheckResponse {
-        verified: if api_key.is_some() && official_anthropic_origin(&provider.base_url) {
+        verified: if api_key.is_some() && ANTHROPIC.matches_base(&provider.base_url) {
             ConnectionCheckVerification::EndpointAndCredentials
         } else {
             // A custom base URL may serve a public inventory that ignores the
@@ -390,14 +386,6 @@ pub(crate) fn connection_check(
             // endpoint.
             ConnectionCheckVerification::Endpoint
         },
-    })
-}
-
-fn official_anthropic_origin(base_url: &str) -> bool {
-    url::Url::parse(base_url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("api.anthropic.com")
-            && url.port_or_known_default() == Some(443)
     })
 }
 

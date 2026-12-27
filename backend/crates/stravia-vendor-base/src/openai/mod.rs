@@ -1,3 +1,4 @@
+use crate::official_origin::{OPENAI, official_openai_origin, official_openai_transport};
 use std::collections::{BTreeMap, BTreeSet};
 use stravia_vendor_common::common;
 use stravia_vendor_common::connection_check as common_check;
@@ -352,12 +353,13 @@ fn responses_websocket_url(provider: &ProviderSnapshot) -> Result<String, Plugin
         return Ok(url.to_owned());
     }
     let url = endpoint(provider.base_url.as_str(), "/v1/responses");
-    let Some(rest) = url.strip_prefix("https://") else {
+    let mut url = url::Url::parse(&url).map_err(|_| invalid("invalid OpenAI Responses URL"))?;
+    if url.scheme() != "https" || url.set_scheme("wss").is_err() {
         return Err(invalid(
             "official OpenAI Responses WebSocket requires an https base URL",
         ));
-    };
-    Ok(format!("wss://{rest}"))
+    }
+    Ok(url.into())
 }
 
 fn infer_responses_websocket(
@@ -459,6 +461,7 @@ fn discover(
         .filter(|source| !source.is_empty() && *source != MODELS_SOURCE_CATALOG)
         .map(str::to_owned)
         .map_or_else(|| common::model_discovery_url(&provider.base_url), Ok)?;
+    let official_models = OPENAI.matches_models(&url);
     let mut headers = stravia_vendor_sdk::net::Fields::new();
     headers.append("accept", "application/json");
     if let Some(api_key) = credential(&provider, "apiKey") {
@@ -473,11 +476,7 @@ fn discover(
         },
         &crate::net_options(),
     )?;
-    ensure_success(
-        &response,
-        "OpenAI model discovery",
-        official_openai_origin(&provider.base_url),
-    )?;
+    ensure_success(&response, "OpenAI model discovery", official_models)?;
     let body = stravia_vendor_sdk::read_http_body(&response, MAX_MODELS_BODY)?;
     let value: Value = serde_json::from_slice(&body)
         .map_err(|_| retryable("OpenAI model discovery returned invalid JSON"))?;
@@ -626,19 +625,7 @@ pub(super) fn configured_websocket_url(provider: &ProviderSnapshot) -> Option<&s
 }
 
 fn native_agent_origin(provider: &ProviderSnapshot, websocket_url: Option<&str>) -> bool {
-    official_openai_origin(&provider.base_url)
-        && websocket_url.is_none_or(|url| {
-            url.strip_prefix("wss://")
-                .is_some_and(|rest| official_openai_origin(&format!("https://{rest}")))
-        })
-}
-
-fn official_openai_origin(base_url: &str) -> bool {
-    url::Url::parse(base_url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("api.openai.com")
-            && url.port_or_known_default() == Some(443)
-    })
+    official_openai_transport(&provider.base_url, websocket_url)
 }
 
 pub(super) fn required_model(provider: &ProviderSnapshot) -> Result<&str, PluginError> {
@@ -821,6 +808,17 @@ mod tests {
             &provider,
             Some("wss://example.invalid/v1/responses")
         ));
+        for endpoint in [
+            "wss://user@api.openai.com/v1/responses",
+            "wss://api.openai.com/v1/responses-extra",
+            "wss://api.openai.com/v1/responses?proxy=1",
+            "ws://api.openai.com/v1/responses",
+        ] {
+            assert!(
+                !native_agent_origin(&provider, Some(endpoint)),
+                "{endpoint}"
+            );
+        }
         provider.base_url = "https://example.invalid/v1".into();
         assert!(!native_agent_origin(&provider, None));
     }

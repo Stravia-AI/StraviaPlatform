@@ -5,6 +5,7 @@
 //! https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CachePointBlock.html .
 //! Model `compat` gates follow omp's resolved model contract, not protocol identity:
 //! https://github.com/can1357/oh-my-pi/blob/v18.10.4/packages/ai/src/providers/openai-shared.ts .
+use crate::official_origin::{ANTHROPIC, official_openai_origin, official_openai_transport};
 use serde_json::{Map, Value};
 use stravia_protocol_contract::protocol::ids::{MidConversationSystem, Protocol, ProtocolEndpoint};
 use stravia_protocol_contract::protocol::ir::AiRequest;
@@ -17,20 +18,14 @@ fn instruction_capability(
     websocket_url: Option<&str>,
 ) -> MidConversationSystem {
     use MidConversationSystem::{Native, NativeWithClearAt, UserReminder};
-    let base = provider.base_url.trim_end_matches('/');
+    let base = &provider.base_url;
     match (provider.provider_id.as_str(), endpoint.protocol) {
         ("openai", Protocol::OpenAICompatible | Protocol::OpenResponses)
-            if matches!(base, "https://api.openai.com" | "https://api.openai.com/v1")
-                && websocket_url.is_none_or(|url| url == "wss://api.openai.com/v1/responses") =>
+            if official_openai_transport(base, websocket_url) =>
         {
             Native
         }
-        ("anthropic", Protocol::AnthropicMessages)
-            if matches!(
-                base,
-                "https://api.anthropic.com" | "https://api.anthropic.com/v1"
-            ) =>
-        {
+        ("anthropic", Protocol::AnthropicMessages) if ANTHROPIC.matches_base(base) => {
             match provider
                 .model_metadata
                 .as_ref()
@@ -195,12 +190,6 @@ fn compatible_sampling(
     projected
 }
 
-fn official_openai_origin(base: &str) -> bool {
-    url::Url::parse(base)
-        .ok()
-        .is_some_and(|url| url.host_str() == Some("api.openai.com"))
-}
-
 fn official_reasoning_model(model: &str) -> bool {
     ["o1", "o3", "o4", "gpt-5"].iter().any(|prefix| {
         model == *prefix
@@ -300,6 +289,23 @@ mod tests {
             .unwrap()
             .decode_request(fixtures[name].take())
             .unwrap()
+    }
+
+    #[test]
+    fn official_openai_base_requires_a_secure_versioned_origin() {
+        for (base, expected) in [
+            ("https://api.openai.com", true),
+            ("https://API.OPENAI.COM.:443/v1/", true),
+            ("https://api.openai.com/v1", true),
+            ("http://api.openai.com", false),
+            ("https://api.openai.com:8443", false),
+            ("https://user@api.openai.com", false),
+            ("https://api.openai.com.evil.com", false),
+            ("https://api.openai.com/v1beta", false),
+            ("https://api.openai.com/v1?proxy=1", false),
+        ] {
+            assert_eq!(official_openai_origin(base), expected, "{base}");
+        }
     }
 
     #[test]
