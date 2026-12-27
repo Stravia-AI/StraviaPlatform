@@ -89,7 +89,7 @@ impl Source {
                     rows,
                 )
             }
-            MigrationSource::Sqlite(path) => {
+            MigrationSource::Sqlite(path, sqlite) => {
                 // immutable 不会回放 WAL 或热日志。只允许已停写并完成 checkpoint 的快照。
                 let path = path.canonicalize().context("Cannot locate SQLite source")?;
                 for suffix in ["-wal", "-journal"] {
@@ -119,9 +119,7 @@ impl Source {
                         .await?,
                     "{EE_SOURCE}"
                 );
-                stravia_core::migrations::check_sqlite_source_history(&mut db)
-                    .await
-                    .context(UPGRADE)?;
+                sqlite.check_history(&mut db).await.context(UPGRADE)?;
                 let rows = sqlx::query_as::<_, (i64, bool, Vec<u8>)>(
                     "SELECT version,success,checksum FROM _sqlx_migrations ORDER BY version",
                 )

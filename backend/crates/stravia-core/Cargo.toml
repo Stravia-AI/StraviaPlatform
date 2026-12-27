@@ -21,6 +21,7 @@ utoipa = { workspace = true }
 hex = { workspace = true }
 stravia-core-test-support = { workspace = true, optional = true }
 stravia-runtime-contract = { workspace = true }
+stravia-host = { workspace = true, features = ["sqlite-upgrade"] }
 stravia-db = { workspace = true }
 stravia-protocol-codec = { workspace = true }
 stravia-vendor-sdk = { workspace = true }

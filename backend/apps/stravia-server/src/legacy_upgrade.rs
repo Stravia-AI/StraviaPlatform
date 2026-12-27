@@ -1,24 +1,23 @@
 //! 两种升级共用宿主探针、取消和诊断。外接 PG 在直连会话上跨卷串行化。
 use super::UpgradeTarget;
+use sqlx::{Connection, postgres::PgConnectOptions};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use stravia_pg_sidecar::{PgSidecarSupervisor, SocketPathTooLong, StageError};
-
-use serde_json::{Value, json};
-use sqlx::{Connection, postgres::PgConnectOptions};
 use stravia_core::{
     data_paths::{DataPaths, sqlite_sidecar},
+    migrations::V1SqliteUpgrade,
     startup_progress,
 };
 #[cfg(test)]
 use stravia_db::PgPoolConfig;
 use stravia_db::baseline::check_ce_migrations_applied;
+use stravia_pg_sidecar::{ExternalUpgrade, PgSidecarSupervisor, SocketPathTooLong, StageError};
 use stravia_v1_to_v2::{
     MigrationError as Error, MigrationProgress, MigrationSource, MigrationStage, Progress,
     orchestrator::{
@@ -34,7 +33,6 @@ pub(super) type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 type Result<T> = std::result::Result<T, Error>;
 // SHA-256("stravia:ce:sqlite-to-pg18:v2") 前 8 字节按大端有符号数解释。
 const LOCK: i64 = i64::from_be_bytes(0xfdee_2353_6ff6_fdfdu64.to_be_bytes());
-const STATE: &str = "pg-state.json";
 pub(super) const MISSING_TARGET: &str = "Existing PostgreSQL data detected. Restore the embedded PostgreSQL 18 runtime or configure the migrated database before startup.";
 
 fn unsupported(message: &str) -> Error {
@@ -70,34 +68,18 @@ pub(super) async fn guard(url: &str, recovery: bool) -> anyhow::Result<Pg> {
     Ok(db)
 }
 
-fn read_state(root: &Path) -> Result<Value> {
-    let path = root.join(STATE);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(json!({})),
-        Err(e) => return Err(e.into()),
-        Ok(meta) if !meta.is_file() => return Err(unsupported("Invalid pg-state.json file type")),
-        Ok(_) => {}
+fn state_error(error: anyhow::Error) -> Error {
+    match error.downcast_ref::<std::io::Error>() {
+        Some(io) => Error::Io(io.kind()),
+        None if error.is::<fs::TryLockError>() => {
+            unsupported("PostgreSQL sidecar already supervised")
+        }
+        None => unsupported("Invalid pg-state.json"),
     }
-    serde_json::from_reader::<_, Value>(File::open(path)?)
-        .ok()
-        .filter(Value::is_object)
-        .ok_or_else(|| unsupported("Invalid pg-state.json"))
 }
 
 pub(super) fn completed(root: &Path) -> Result<bool> {
-    Ok(read_state(root)?["migration_from_sqlite"]["status"] == "completed")
-}
-
-fn publish(root: &Path, migration: Value) -> Result<()> {
-    let mut state = read_state(root)?;
-    state["migration_from_sqlite"] = migration;
-    let temp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&temp, &state).map_err(std::io::Error::other)?;
-    temp.as_file().sync_all()?;
-    temp.persist(root.join(STATE)).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    File::open(root)?.sync_all()?;
-    Ok(())
+    stravia_pg_sidecar::migration_completed(root).map_err(state_error)
 }
 
 async fn direct_session(url: &str) -> Result<Pg> {
@@ -190,7 +172,8 @@ async fn under_lock(
     progress: &mut Progress<'_>,
     stop: &AtomicBool,
 ) -> Result<&'static str> {
-    let done = completed(root)?;
+    let publication = ExternalUpgrade::begin(root).map_err(state_error)?;
+    let done = publication.completed();
     let mut db = session.lock().await;
     let (empty, ledger): (bool,bool) = sqlx::query_as(
         "SELECT NOT EXISTS (SELECT FROM pg_class WHERE relnamespace='public'::regnamespace),
@@ -212,17 +195,21 @@ async fn under_lock(
             // 在私有副本上复用全表验证，不向已有目标写入或重复导入。
             let staging = verification_staging(root)?;
             let result = async {
-                let copy = prepare_isolated_sqlite_copy(root, staging.path(), progress).await?;
-                verify_only(MigrationSource::Sqlite(&copy), url, progress).await
+                let copy =
+                    prepare_isolated_sqlite_copy(&V1SqliteUpgrade, root, staging.path(), progress)
+                        .await?;
+                verify_only(
+                    MigrationSource::Sqlite(&copy, &V1SqliteUpgrade),
+                    url,
+                    progress,
+                )
+                .await
             }
             .await;
             finish_verification(result, staging.close())?;
             // 远端切流后业务数据会继续变化，已全量核验的副本不能每次拿旧快照重比。
             check_publication(session, stop).await?;
-            publish(
-                root,
-                json!({"status":"completed", "verified_remote":true, "verified_at":chrono::Utc::now()}),
-            )?;
+            publication.publish_verified_remote().map_err(state_error)?;
         }
         return Ok("SQLite upgrade already completed");
     }
@@ -235,6 +222,7 @@ async fn under_lock(
     let outcome = run_seamless_upgrade(
         root,
         TargetKind::External,
+        &V1SqliteUpgrade,
         &SystemSpace,
         progress,
         || async {
@@ -247,13 +235,7 @@ async fn under_lock(
         return Err(unsupported("Verification failed"));
     }
     check_publication(session, stop).await?;
-    publish(
-        root,
-        json!({
-            "status":"completed", "backup_file":outcome.backup_file,
-            "backup_sha256":outcome.backup_sha256, "verified_at":outcome.verified_at,
-        }),
-    )?;
+    publication.publish_import(&outcome).map_err(state_error)?;
     Ok("SQLite upgrade verified and published")
 }
 
@@ -309,12 +291,13 @@ async fn embedded(
 ) -> Result<&'static str> {
     let pg = PgSidecarSupervisor::new(root, bin);
     pg.binary_version().await.map_err(sidecar)?;
-    let staged = stravia_pg_sidecar::stage_upgrade(&pg, stop, progress, &SystemSpace)
-        .await
-        .map_err(|error| match error {
-            StageError::Migration(error) => error,
-            StageError::Sidecar(error) => sidecar(error),
-        })?;
+    let staged =
+        stravia_pg_sidecar::stage_upgrade(&pg, stop, progress, &V1SqliteUpgrade, &SystemSpace)
+            .await
+            .map_err(|error| match error {
+                StageError::Migration(error) => error,
+                StageError::Sidecar(error) => sidecar(error),
+            })?;
     staged.publish_stopped(stop).await.map_err(|error| {
         if matches!(error.downcast_ref::<Error>(), Some(Error::Cancelled)) {
             Error::Cancelled
@@ -520,9 +503,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn external_publication_respects_supervisor_lock() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let run = root.path().join("pg-run");
+        fs::create_dir(&run)?;
+        let lock = fs::File::create(run.join("supervisor.lock"))?;
+        lock.try_lock()?;
+        assert!(ExternalUpgrade::begin(root.path()).is_err());
+        assert!(!completed(root.path())?);
+        Ok(())
+    }
+
+    #[test]
     fn close_failure_does_not_reverse_publication() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
-        publish(root.path(), json!({"status":"completed"}))?;
+        ExternalUpgrade::begin(root.path())?.publish_verified_remote()?;
         let result = finish_session(Ok("published"), Err(sqlx::Error::PoolClosed))?;
         assert_eq!(result, "published");
         assert!(completed(root.path())?);

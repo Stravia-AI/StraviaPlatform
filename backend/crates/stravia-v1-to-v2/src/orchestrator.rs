@@ -17,9 +17,9 @@ use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
-use stravia_core::{
+use stravia_host::{
+    SqliteUpgrade,
     data_paths::{DataPaths, migration_staging, sqlite_sidecar},
-    migrations, startup_progress,
 };
 use tokio::{
     fs::File as AsyncFile,
@@ -261,12 +261,13 @@ fn private_file(path: &Path) -> Result<File> {
 
 /// staging_dir 必须是宿主刚创建的空目录；返回的副本仅在其生命周期内有效。
 pub async fn prepare_isolated_sqlite_copy(
+    sqlite: &dyn SqliteUpgrade,
     root: &Path,
     staging_dir: &Path,
     progress: &mut Progress<'_>,
 ) -> Result<PathBuf> {
     let copy = recover_copy(root, staging_dir, progress).await?;
-    upgrade_copy(&copy, progress).await?;
+    upgrade_copy(sqlite, &copy, progress).await?;
     Ok(copy)
 }
 
@@ -368,26 +369,28 @@ async fn validate_source(pool: &SqlitePool) -> Result<()> {
     }
     Ok(())
 }
-async fn upgrade_copy(copy: &Path, progress: &mut Progress<'_>) -> Result<()> {
+async fn upgrade_copy(
+    sqlite: &dyn SqliteUpgrade,
+    copy: &Path,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
     progress.emit(SqliteUpgrade, 0, None, "Preparing SQLite snapshot")?;
     let pool = open_copy(copy).await?;
-    let result = migrate_copy(&pool, progress).await;
+    let result = migrate_copy(sqlite, &pool, progress).await;
     close_snapshot(pool, copy, result).await
 }
-async fn migrate_copy(pool: &SqlitePool, progress: &mut Progress<'_>) -> Result<()> {
+async fn migrate_copy(
+    sqlite: &dyn SqliteUpgrade,
+    pool: &SqlitePool,
+    progress: &mut Progress<'_>,
+) -> Result<()> {
     let baseline = source::sqlite_baseline();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let migration = startup_progress::observe_startup(
-        move |event| {
-            // 观察者不跨任务；关闭只会发生在整个升级被放弃时。
-            let _ = sender.send(event);
-        },
-        migrations::run_sqlite_migrator(pool, &baseline, None),
-    );
+    let migration = sqlite.migrate_copy(pool, &baseline, sender);
     tokio::pin!(migration);
     loop {
         tokio::select! {
-            Some(event)=receiver.recv()=>progress.emit(SqliteUpgrade,event.completed,event.total,event.label)?,
+            Some((completed, total, label))=receiver.recv()=>progress.emit(SqliteUpgrade,completed,total,label)?,
             result=&mut migration=>{
                 result.map_err(|_|unsupported("Incompatible SQLite history or failed upgrade to 0112"))?;
                 break;
@@ -583,6 +586,7 @@ fn diagnostics(root: &Path, error: &Error) -> Result<()> {
 pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
     root: &Path,
     kind: TargetKind,
+    sqlite: &dyn SqliteUpgrade,
     space: &(dyn DiskSpace + Sync),
     progress: &mut Progress<'_>,
     init_target: impl FnOnce() -> F,
@@ -595,11 +599,12 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
     let staging = staging(root)?;
     let result = async {
         let (copy, backup_sha256) = recover_and_archive(root, staging.path(), progress).await?;
-        upgrade_copy(&copy, progress).await?;
+        upgrade_copy(sqlite, &copy, progress).await?;
         before.check(&db)?;
         progress.emit(PgInit, 0, None, "Preparing PostgreSQL 18")?;
         let target = init_target().await?;
-        let report = migrate_and_verify(MigrationSource::Sqlite(&copy), &target, progress).await?;
+        let report =
+            migrate_and_verify(MigrationSource::Sqlite(&copy, sqlite), &target, progress).await?;
         before.check(&db)?;
         progress.emit(Cutover, 0, None, "Ready for cutover")?;
         Ok(UpgradeOutcome {

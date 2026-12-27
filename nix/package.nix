@@ -194,6 +194,7 @@ let
     "backend/crates/stravia-web-access-contract"
     "backend/crates/stravia-sql"
     "backend/crates/stravia-db"
+    "backend/crates/stravia-host"
     "backend/crates/stravia-v1-to-v2"
     "backend/crates/stravia-pg-sidecar"
   ];

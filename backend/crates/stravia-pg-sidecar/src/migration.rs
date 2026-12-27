@@ -38,6 +38,7 @@ pub async fn stage_upgrade<'a>(
     pg: &'a PgSidecarSupervisor,
     cancelled: &AtomicBool,
     progress: &mut Progress<'_>,
+    sqlite: &dyn stravia_v1_to_v2::SqliteUpgrade,
     space: &(dyn DiskSpace + Sync),
 ) -> Result<StagedUpgrade<'a>, StageError> {
     let root = &pg.root;
@@ -53,17 +54,24 @@ pub async fn stage_upgrade<'a>(
     }
     let id = Uuid::new_v4();
     let mut init_error = None;
-    let result = run_seamless_upgrade(root, TargetKind::Embedded, space, progress, || async {
-        pg.start_migration(id)
-            .await
-            .map(|endpoint| endpoint.expose_dsn().to_owned())
-            .map_err(|error| {
-                init_error = Some(error);
-                MigrationError::Database {
-                    message: "pg_sidecar".into(),
-                }
-            })
-    })
+    let result = run_seamless_upgrade(
+        root,
+        TargetKind::Embedded,
+        sqlite,
+        space,
+        progress,
+        || async {
+            pg.start_migration(id)
+                .await
+                .map(|endpoint| endpoint.expose_dsn().to_owned())
+                .map_err(|error| {
+                    init_error = Some(error);
+                    MigrationError::Database {
+                        message: "pg_sidecar".into(),
+                    }
+                })
+        },
+    )
     .await;
     let stopped = pg.shutdown().await;
     if matches!(stopped, Err(_) | Ok(ShutdownOutcome::Immediate)) {

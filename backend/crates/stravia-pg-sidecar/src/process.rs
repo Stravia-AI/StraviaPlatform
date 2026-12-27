@@ -1,9 +1,9 @@
-use crate::process_tree::ManagedProcessTree;
 use anyhow::{Context, Result};
 use std::{
     process::{ExitStatus, Stdio},
     time::Duration,
 };
+use stravia_host::ManagedProcessTree;
 use tokio::{
     io::AsyncReadExt,
     process::{ChildStderr, Command},

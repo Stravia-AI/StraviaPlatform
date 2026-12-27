@@ -205,12 +205,10 @@ async fn special_characters_are_one_socket_directory_and_lock_excludes_second_su
     pg.start().await?;
     // libpq -h 把逗号当作多主机分隔符；以产品使用的 SQLx DSN 做独立探活。
     let endpoint = pg.try_socket_or_dsn().expect("ready");
-    let adapter = stravia_core::storage::postgres::PostgresAdapter::connect(
-        stravia_core::storage::sql::config::SqlBackendConfig::with_url(endpoint.expose_dsn()),
-    )
-    .await?;
-    adapter.ping().await?;
-    adapter.pool().close().await;
+    use sqlx_pg::Connection;
+    let mut db = sqlx_pg::PgConnection::connect(endpoint.expose_dsn()).await?;
+    db.ping().await?;
+    db.close().await?;
     assert!(root.join("pg-run/.s.PGSQL.5432").exists());
     for path in ["pg-run/supervisor.lock", "pg-state.json"] {
         assert_eq!(

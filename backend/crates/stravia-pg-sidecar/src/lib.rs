@@ -5,14 +5,13 @@ mod identity;
 mod migration;
 pub use migration::{StageError, StagedUpgrade, stage_upgrade};
 mod process;
-mod process_tree;
 mod state;
 mod supervisor;
 #[cfg(all(test, windows))]
 mod windows_tests;
 
 pub use config::{Config, PgEndpoint, PgEndpointFingerprint, SocketPathTooLong};
-pub use process_tree::ManagedProcessTree;
+pub use state::{ExternalUpgrade, migration_completed};
 pub use supervisor::{PgLifecycle, PgSidecarSupervisor, ShutdownOutcome};
 
 pub fn runtime_present(bin: &std::path::Path) -> bool {

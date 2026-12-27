@@ -139,6 +139,31 @@ pub async fn check_sqlite_source_history(
     Ok(())
 }
 
+pub struct V1SqliteUpgrade;
+
+#[async_trait::async_trait]
+impl stravia_host::SqliteUpgrade for V1SqliteUpgrade {
+    async fn check_history(&self, db: &mut sqlx::SqliteConnection<'_>) -> anyhow::Result<()> {
+        check_sqlite_source_history(db).await
+    }
+
+    async fn migrate_copy(
+        &self,
+        pool: &SqlitePool,
+        baseline: &Migrator,
+        progress: tokio::sync::mpsc::UnboundedSender<(u64, Option<u64>, &'static str)>,
+    ) -> anyhow::Result<()> {
+        crate::startup_progress::observe_startup(
+            move |event| {
+                // 观察者不跨任务；关闭只会发生在整个升级被放弃时。
+                let _ = progress.send((event.completed, event.total, event.label));
+            },
+            run_sqlite_migrator(pool, baseline, None),
+        )
+        .await
+    }
+}
+
 struct SqliteMigrationConnection {
     connection: Option<WriteConnection<Sqlite>>,
     foreign_keys_may_be_off: bool,

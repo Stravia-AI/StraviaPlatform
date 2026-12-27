@@ -15,11 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 use stravia_db::{DbPool, PartitionMaintenancePlan, PgPoolConfig};
+pub use stravia_host::SqliteUpgrade;
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 pub enum MigrationSource<'a> {
     Postgres(&'a str),
-    Sqlite(&'a Path),
+    Sqlite(&'a Path, &'a dyn SqliteUpgrade),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -216,6 +216,7 @@ async fn upgrade_with_space(
         pg,
         cancelled,
         &mut Progress::new(cancelled, |event| notify(progress(event))),
+        &stravia_core::migrations::V1SqliteUpgrade,
         space,
     )
     .await

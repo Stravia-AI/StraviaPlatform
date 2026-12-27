@@ -12,7 +12,7 @@ use std::{
 };
 use stravia_core::{
     data_paths::{DataPaths, sqlite_sidecar},
-    migrations::run_sqlite_migrator,
+    migrations::{V1SqliteUpgrade, run_sqlite_migrator},
 };
 use stravia_db::test_harness::LocalPg18Cluster;
 use stravia_v1_to_v2::{MigrationError, MigrationStage, Progress, orchestrator::*};
@@ -111,6 +111,7 @@ async fn disk_refusal_precedes_staging_and_init() -> Result<()> {
     let result = run_seamless_upgrade(
         root,
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &Available(1),
         &mut Progress::new(&stop, |_| {}),
         || async { panic!("must not start PG") },
@@ -145,6 +146,7 @@ async fn split_mount_adds_its_own_buffer_to_pg_size() -> Result<()> {
     let result = run_seamless_upgrade(
         root,
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &Split,
         &mut Progress::new(&stop, |_| {}),
         || async { panic!("must not start PG") },
@@ -240,6 +242,7 @@ async fn ee_is_rejected_before_backup_or_upgrade() -> Result<()> {
     let result = run_seamless_upgrade(
         root.path(),
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &Available(u64::MAX),
         &mut Progress::new(&stop, |event| {
             assert_ne!(event.stage, MigrationStage::SqliteUpgrade)
@@ -279,7 +282,9 @@ async fn rollback_journal_recovers_before_backup_and_private_upgrade() -> Result
         (111, 7)
     );
     let dir = tempfile::tempdir()?;
-    let copy = prepare_isolated_sqlite_copy(root.path(), dir.path(), &mut progress).await?;
+    let copy =
+        prepare_isolated_sqlite_copy(&V1SqliteUpgrade, root.path(), dir.path(), &mut progress)
+            .await?;
     assert_eq!(read_backup(&copy).await?, (112, 7));
     #[cfg(unix)]
     {
@@ -315,6 +320,7 @@ async fn changed_database_aborts_before_sqlite_open() -> Result<()> {
     let result = run_seamless_upgrade(
         root,
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &Available(u64::MAX),
         &mut progress,
         || async { panic!("must not start PG") },
@@ -385,6 +391,7 @@ async fn dirty_snapshot_preserves_original_and_redacts_report() -> Result<()> {
     let result = run_seamless_upgrade(
         root,
         TargetKind::External,
+        &V1SqliteUpgrade,
         &Available(u64::MAX),
         &mut Progress::new(&stop, |_| {}),
         || async { Ok("not-a-dsn-marker".into()) },
@@ -409,6 +416,7 @@ async fn dirty_snapshot_preserves_original_and_redacts_report() -> Result<()> {
     let retry = run_seamless_upgrade(
         root,
         TargetKind::External,
+        &V1SqliteUpgrade,
         &Available(u64::MAX),
         &mut Progress::new(&stop, |_| {}),
         || async { Ok("not-a-dsn-marker".into()) },
@@ -507,6 +515,7 @@ async fn interrupted_0111_wal_upgrade_recovers_to_verified_pg18() -> Result<()> 
     let result = run_seamless_upgrade(
         root,
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &SystemSpace,
         &mut cancel,
         || async { panic!("cancel before PG") },
@@ -542,6 +551,7 @@ async fn interrupted_0111_wal_upgrade_recovers_to_verified_pg18() -> Result<()> 
     let outcome = run_seamless_upgrade(
         root,
         TargetKind::Embedded,
+        &V1SqliteUpgrade,
         &SystemSpace,
         &mut Progress::new(&stop, |p| events.push(p)),
         || async { Ok(cluster.admin_url().into()) },
