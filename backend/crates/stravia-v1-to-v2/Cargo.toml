@@ -16,7 +16,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-stravia-core.workspace = true
+stravia-host = { workspace = true, features = ["sqlite-upgrade"] }
 stravia-db.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
@@ -31,4 +31,5 @@ rustix = { workspace = true, features = ["fs"] }
 sysinfo = { workspace = true, features = ["disk"] }
 
 [dev-dependencies]
+stravia-core.workspace = true
 stravia-db = { workspace = true, features = ["test-harness"] }

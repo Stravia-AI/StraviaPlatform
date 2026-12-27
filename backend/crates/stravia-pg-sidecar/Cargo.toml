@@ -15,7 +15,8 @@ chrono = { workspace = true, features = ["clock"] }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-stravia-core = { workspace = true }
+sqlx-pg.workspace = true
+stravia-host.workspace = true
 stravia-v1-to-v2 = { path = "../stravia-v1-to-v2" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "process", "sync", "time", "rt", "macros"] }
@@ -28,11 +29,10 @@ url = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-stravia-worker = { workspace = true }
+rand.workspace = true
+hex.workspace = true
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
-  "Win32_Security",
-  "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",
 ] }

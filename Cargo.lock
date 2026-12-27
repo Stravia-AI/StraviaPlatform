@@ -7749,6 +7749,7 @@ dependencies = [
  "stravia-core-test-support",
  "stravia-credential-protection",
  "stravia-db",
+ "stravia-host",
  "stravia-media",
  "stravia-media-test-support",
  "stravia-observation",
@@ -7882,6 +7883,7 @@ dependencies = [
  "sha2 0.11.3",
  "stravia-admin",
  "stravia-core",
+ "stravia-host",
  "stravia-media",
  "stravia-pg-sidecar",
  "stravia-runtime-contract",
@@ -7951,6 +7953,21 @@ dependencies = [
  "urlencoding",
  "walkdir 3.1.0",
  "wit-parser 0.264.0",
+]
+
+[[package]]
+name = "stravia-host"
+version = "0.8.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs 7.0.0",
+ "libc",
+ "stravia-sql",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8058,12 +8075,14 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures",
+ "hex",
  "libc",
+ "rand 0.10.5",
  "serde",
  "serde_json",
- "stravia-core",
+ "sqlx",
+ "stravia-host",
  "stravia-v1-to-v2",
- "stravia-worker",
  "tempfile",
  "tokio",
  "tracing",
@@ -8219,6 +8238,7 @@ dependencies = [
  "sha2 0.11.3",
  "stravia-core",
  "stravia-db",
+ "stravia-host",
  "stravia-sql",
  "sysinfo",
  "tempfile",

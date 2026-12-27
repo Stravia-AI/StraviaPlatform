@@ -3,10 +3,9 @@ use super::{
     process::{self, Diagnostic, Postmaster},
     state::{Layout, State, atomic_write},
 };
-#[cfg(windows)]
-use crate::process_tree::ManagedProcessTree;
 use anyhow::{Context, Result, bail, ensure};
 use futures::FutureExt;
+use sqlx_pg::{Connection, PgConnection};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -14,7 +13,8 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use stravia_core::storage::{postgres::PostgresAdapter, sql::config::SqlBackendConfig};
+#[cfg(windows)]
+use stravia_host::ManagedProcessTree;
 use stravia_v1_to_v2::orchestrator::UpgradeOutcome;
 use tokio::{
     process::Command,
@@ -635,18 +635,13 @@ fn postmaster_pid(data: &Path) -> Result<u32> {
 
 impl PgEndpoint {
     async fn probe(&self) -> bool {
-        let cfg = SqlBackendConfig {
-            max_connections: 1,
-            min_connections: 0,
-            acquire_timeout: Duration::from_secs(1),
-            ..SqlBackendConfig::with_url(self.expose_dsn())
-        };
-        let Ok(adapter) = PostgresAdapter::connect(cfg).await else {
-            return false;
-        };
-        let result = adapter.ping().await;
-        adapter.pool().close().await;
-        result.is_ok()
+        timeout(Duration::from_secs(1), async {
+            let mut db = PgConnection::connect(self.expose_dsn()).await?;
+            db.ping().await?;
+            db.close().await
+        })
+        .await
+        .is_ok_and(|result| result.is_ok())
     }
 }
 

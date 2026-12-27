@@ -46,7 +46,6 @@ use super::{
         OfflinePackageKind, ProgressEmitter, StagedCoreRelease, WorkerDistributionConfig,
         WorkerDistributionService,
     },
-    process_tree::ManagedProcessTree,
     storage::{
         DiskSpaceChecker, MigrationTransferOptions, SystemDiskSpaceChecker, TransferOutcome,
         WorkerStoragePurgeScope, compute_disk_usage_breakdown, directory_size_bytes,
@@ -54,6 +53,7 @@ use super::{
         transfer_runtime_root, validate_migration_target,
     },
 };
+use stravia_host::ManagedProcessTree;
 
 #[async_trait]
 pub(crate) trait SidecarHostBridge: Send + Sync {

@@ -26,7 +26,9 @@ pub struct Args {
 pub async fn run(args: Args, migrate: bool) -> Result<()> {
     let source = match (&args.source_pg_url, &args.source_sqlite) {
         (Some(url), None) => MigrationSource::Postgres(url),
-        (None, Some(path)) => MigrationSource::Sqlite(path),
+        (None, Some(path)) => {
+            MigrationSource::Sqlite(path, &stravia_core::migrations::V1SqliteUpgrade)
+        }
         _ => anyhow::bail!("Expected exactly one v1 source"),
     };
     let cancelled = AtomicBool::new(false);

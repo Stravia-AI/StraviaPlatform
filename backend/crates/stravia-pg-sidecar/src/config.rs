@@ -114,9 +114,7 @@ impl Config {
 
     #[cfg(windows)]
     pub fn new(_run: &Path) -> Result<Self> {
-        use stravia_worker::crypto::{generate_transfer_token, sha256_hex};
-        // 复用直接依赖的 32 字节系统随机源，独立生成并摘要为 SQL 安全的十六进制口令。
-        let password = sha256_hex(generate_transfer_token().as_bytes());
+        let password = hex::encode(rand::random::<[u8; 32]>());
         let mut url = Url::parse(
             "postgres://postgres@127.0.0.1/postgres?sslmode=disable&hostaddr=127.0.0.1",
         )?;
