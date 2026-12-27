@@ -1244,9 +1244,9 @@ impl ObservationStore {
                 }
                 let sequence:i64 = sqlx::query_scalar(
 "WITH owner AS (
- INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at)
- SELECT COALESCE((SELECT partition_day FROM interaction_observations WHERE id=$1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13
- ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at)
+ INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id)
+ SELECT COALESCE((SELECT partition_day FROM interaction_observations WHERE id=$1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,$23
+ ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id
  RETURNING partition_day,id
  ), admitted AS (
  INSERT INTO inference_run_observations (partition_day,id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,request_model,grouping_reason)
@@ -1265,6 +1265,7 @@ impl ObservationStore {
                 .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
                 .bind(admission.grouping_reason).bind(encode_attrs(&admitted)?)
                 .bind(admission.metadata.and_then(|m| m.cli_user_id.as_deref()))
+                .bind(crate::replica_id())
                 .fetch_one(&mut *tx).await?;
                 let mut follow_ups = Vec::new();
                 let mut follow_up_failure = None;
@@ -1417,29 +1418,56 @@ impl ObservationStore {
                         append_header(&mut tx, interaction_id, run_id, item.at, &item.kind).await?,
                     );
                 }
-                if prepared.input_units.is_some() {
-                    sequences.push(
-                        append_header(
-                            &mut tx,
-                            interaction_id,
-                            run_id,
-                            start.input_at,
-                            "user_input_recorded",
-                        )
-                        .await?,
-                    );
-                }
-                if let Some(tools) = &prepared.tools {
-                    sequences.push(
-                        append_header(
-                            &mut tx,
-                            interaction_id,
-                            run_id,
-                            tools.first_at,
-                            "client_tool_result",
-                        )
-                        .await?,
-                    );
+                if start.tools_first {
+                    if let Some(tools) = &prepared.tools {
+                        sequences.push(
+                            append_header(
+                                &mut tx,
+                                interaction_id,
+                                run_id,
+                                tools.first_at,
+                                "client_tool_result",
+                            )
+                            .await?,
+                        );
+                    }
+                    if prepared.input_units.is_some() {
+                        sequences.push(
+                            append_header(
+                                &mut tx,
+                                interaction_id,
+                                run_id,
+                                start.input_at,
+                                "user_input_recorded",
+                            )
+                            .await?,
+                        );
+                    }
+                } else {
+                    if prepared.input_units.is_some() {
+                        sequences.push(
+                            append_header(
+                                &mut tx,
+                                interaction_id,
+                                run_id,
+                                start.input_at,
+                                "user_input_recorded",
+                            )
+                            .await?,
+                        );
+                    }
+                    if let Some(tools) = &prepared.tools {
+                        sequences.push(
+                            append_header(
+                                &mut tx,
+                                interaction_id,
+                                run_id,
+                                tools.first_at,
+                                "client_tool_result",
+                            )
+                            .await?,
+                        );
+                    }
                 }
                 let result = write_turn_start_postgres(
                     &mut tx,
@@ -3800,7 +3828,7 @@ fn missing_attempt_revision(
 }
 
 macro_rules! usage_change {
-    ($name:ident, $conn:ty, $predicate:literal, $terminal:literal) => {
+    ($name:ident, $conn:ty, $predicate:literal, $terminal:literal, $finished_at:literal) => {
         async fn $name(
             tx: &mut $conn,
             run_id: &str,
@@ -3809,7 +3837,9 @@ macro_rules! usage_change {
             pending: &[ObservationEvent],
         ) -> anyhow::Result<UsageChange> {
             let row = sqlx::query(concat!(
-                "SELECT model_turn_id,status,status_code,error_code,finished_at,duration_ms,first_token_ms,",
+                "SELECT model_turn_id,status,status_code,error_code,",
+                $finished_at,
+                ",duration_ms,first_token_ms,",
                 "last_event_sequence,usage_recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,",
                 "reasoning_tokens,image_count,input_characters,audio_duration_ms FROM target_attempt_observations WHERE ",
                 $predicate
@@ -3903,15 +3933,16 @@ usage_change!(
     usage_change_sqlite,
     sqlx::SqliteConnection<'_>,
     "id=? AND run_id=?",
-    "SELECT kind,attrs FROM observation_events WHERE sequence=? AND run_id=? AND kind IN ('target_attempt_finished','model_turn_finished')"
+    "SELECT kind,attrs FROM observation_events WHERE sequence=? AND run_id=? AND kind IN ('target_attempt_finished','model_turn_finished')",
+    "finished_at"
 );
 usage_change!(
     usage_change_postgres,
     sqlx::PgConnection<'_>,
     "id=$1 AND run_id=$2 FOR UPDATE",
-    "SELECT kind,attrs FROM observation_events WHERE sequence=$1 AND run_id=$2 AND kind IN ('target_attempt_finished','model_turn_finished')"
+    "SELECT kind,attrs FROM observation_events WHERE sequence=$1 AND run_id=$2 AND kind IN ('target_attempt_finished','model_turn_finished')",
+    "(extract(epoch from finished_at)*1000)::bigint AS finished_at"
 );
-
 async fn set_run_sequence(
     tx: &mut sqlx::PgConnection<'_>,
     rid: &str,
@@ -6435,12 +6466,168 @@ mod tests {
         db.cleanup().await?;
         Ok(())
     }
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_recovery_keeps_interaction_owned_by_live_replica() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        admit_tool_run(&store, "owned-live", None, "owner").await?;
+        let lease = db.pool().replica_lease(
+            stravia_runtime_contract::replica_lease::ReplicaLeaseRegistration::new(
+                crate::replica_id(),
+                stravia_runtime_contract::replica_lease::ReplicaRole::Gateway,
+            ),
+        );
+        use stravia_runtime_contract::replica_lease::ReplicaLease;
+        lease.acquire().await?;
+        store.recover_after_restart().await?;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM interaction_observations WHERE id=$1")
+                .bind("owned-live")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(status, "running");
+        lease.release().await?;
+        db.cleanup().await?;
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_turn_start_tools_first_keeps_kind_and_content_alignment() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        admit_tool_run(&store, "tools-first-pg", None, "owner").await?;
+        let turn = RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            model_turn_id: "tools-turn".into(),
+            route_id: "route".into(),
+            route_purpose: None,
+            model_display_name: None,
+            estimated_input_tokens: None,
+        };
+        let events = store
+            .persist_turn_start(
+                "tools-first-pg",
+                "tools-first-pg",
+                TurnStart {
+                    turn: &turn,
+                    at: 2,
+                    attempt: None,
+                    attempt_at: 2,
+                    input: Some(&["question".into()]),
+                    input_at: 4,
+                    tool_results: &[(
+                        RunEvent::ClientToolResult {
+                            tool_id: "call".into(),
+                            content: serde_json::json!("result"),
+                            is_error: false,
+                        },
+                        3,
+                    )],
+                    tools_first: true,
+                    leading: &[],
+                },
+            )
+            .await?
+            .context("turn start missing")?;
+        assert_eq!(
+            events.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+            vec![
+                "model_turn_started",
+                "client_tool_result",
+                "user_input_recorded"
+            ]
+        );
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as("SELECT e.kind,c.tool_id FROM observation_events e LEFT JOIN observation_event_contents c ON c.partition_day=e.partition_day AND c.sequence=e.sequence WHERE e.interaction_id=$1 AND e.kind IN ('client_tool_result','user_input_recorded') ORDER BY e.sequence").bind("tools-first-pg").fetch_all(&pool).await?;
+        assert_eq!(rows[0].0, "client_tool_result");
+        assert_eq!(rows[0].1.as_deref(), Some("call"));
+        assert_eq!(rows[1].0, "user_input_recorded");
+        db.cleanup().await?;
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_usage_confirmed_handles_timestamptz_before_and_after_finish() -> anyhow::Result<()>
+    {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool, FlightRecorderEngine::degraded());
+        admit_tool_run(&store, "usage-times", None, "owner").await?;
+        let turn = RunEvent::ModelTurnStarted {
+            retention_detached: false,
+            model_turn_id: "usage-turn".into(),
+            route_id: "route".into(),
+            route_purpose: None,
+            model_display_name: None,
+            estimated_input_tokens: None,
+        };
+        store
+            .persist_run_event("usage-times", "usage-times", &turn, 1)
+            .await?;
+        let started = RunEvent::TargetAttemptStarted {
+            model_turn_id: "usage-turn".into(),
+            attempt_id: "usage-attempt".into(),
+            target_id: "target".into(),
+            backend_kind: crate::types::BackendKind::Provider,
+            provider_id: Some("provider".into()),
+            provider_name: Some("provider".into()),
+            worker_id: None,
+            worker_name: None,
+            engine_id: None,
+            upstream_model: "model".into(),
+            protocol: "responses".into(),
+            route_purpose: None,
+            upstream_url: "http://localhost".into(),
+            cost_basis: None,
+        };
+        store
+            .persist_run_event("usage-times", "usage-times", &started, 2)
+            .await?;
+        let usage = || RunEvent::UsageConfirmed {
+            model_turn_id: "usage-turn".into(),
+            attempt_id: "usage-attempt".into(),
+            usage: ConfirmedUsage {
+                input_tokens: Some(3),
+                output_tokens: Some(2),
+                ..Default::default()
+            },
+        };
+        store
+            .persist_run_event("usage-times", "usage-times", &usage(), 3)
+            .await?;
+        let finished = RunEvent::TargetAttemptFinished {
+            model_turn_id: "usage-turn".into(),
+            attempt_id: "usage-attempt".into(),
+            status: "completed".into(),
+            status_code: None,
+            error_code: None,
+            error: None,
+            duration_ms: 1,
+            first_token_ms: None,
+            usage: None,
+            amounts: None,
+        };
+        store
+            .persist_run_event("usage-times", "usage-times", &finished, 4)
+            .await?;
+        store
+            .persist_run_event("usage-times", "usage-times", &usage(), 5)
+            .await?;
+        db.cleanup().await?;
+        Ok(())
+    }
     async fn admit_tool_run(
         store: &ObservationStore,
         id: &str,
         parent: Option<&str>,
         principal: &str,
     ) -> anyhow::Result<()> {
+        let now = match store {
+            ObservationStore::Postgres(..) => chrono::Utc::now().timestamp_millis(),
+            ObservationStore::Sqlite(..) => 1,
+        };
         store
             .admit(Admission {
                 metadata: None,
@@ -6457,7 +6644,7 @@ mod tests {
                 generation_root_id: None,
                 generation_parent_id: None,
                 has_new_user: true,
-                ingress_received_at: 0,
+                ingress_received_at: now,
                 parent_run_id: parent,
                 parent_interaction_id: None,
                 debug_enabled: false,
@@ -6466,7 +6653,7 @@ mod tests {
                 diagnostic_source_run_id: None,
                 interrupt_parent: false,
                 follow_ups: &[],
-                now: 1,
+                now,
             })
             .await?;
         Ok(())

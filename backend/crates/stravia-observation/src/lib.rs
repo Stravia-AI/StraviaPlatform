@@ -39,3 +39,9 @@ pub mod test_db {
     }
 }
 pub mod types;
+
+/// 本进程在所有 PG 观测与 History Marker 写入中复用的副本身份。
+pub fn replica_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(stravia_runtime_contract::identifier::new_id)
+}

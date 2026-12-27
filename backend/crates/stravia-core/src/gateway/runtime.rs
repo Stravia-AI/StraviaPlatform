@@ -501,6 +501,19 @@ impl Gateway {
                         .clone(),
                 ))
             };
+        let gateway_lease = storage.vendor_plugins().pg18_pool().map(|pool| {
+            use stravia_runtime_contract::replica_lease::{ReplicaLeaseRegistration, ReplicaRole};
+            pool.replica_lease(ReplicaLeaseRegistration::new(
+                stravia_observation::replica_id().to_owned(),
+                ReplicaRole::Gateway,
+            ))
+        });
+        if let Some(lease) = &gateway_lease {
+            use stravia_runtime_contract::replica_lease::ReplicaLease;
+            lease.acquire().await.map_err(|error| {
+                anyhow::anyhow!("gateway replica lease acquire failed: {error}")
+            })?;
+        }
         history_markers.recover_public_executions().await?;
         let agent_definitions = if let Some(pool) = sqlite_pool.as_ref() {
             agent::AgentDefinitionRegistry::sqlite(pool.clone())
@@ -1126,16 +1139,9 @@ impl Gateway {
             let maintenance = gw.history_maintenance();
             let artifact_store = gw.artifact_store.clone();
             let gw_retention_sweep = gw.background_clone();
-            let partitions = gw.storage.vendor_plugins().pg18_pool().map(|pool| {
-                use stravia_runtime_contract::replica_lease::{
-                    ReplicaLeaseRegistration, ReplicaRole,
-                };
-                let lease = pool.replica_lease(ReplicaLeaseRegistration::new(
-                    uuid::Uuid::new_v4().to_string(),
-                    ReplicaRole::Gateway,
-                ));
-                (pool.clone(), lease)
-            });
+            let partitions = gateway_lease
+                .clone()
+                .zip(gw.storage.vendor_plugins().pg18_pool().cloned());
             let cancellation = gw.lifecycle.cancellation.clone();
             let (sweep_sender, sweep_receiver) = tokio::sync::mpsc::channel(1);
             gw.lifecycle.spawn(
@@ -1158,11 +1164,11 @@ impl Gateway {
                     if let Err(error) = sweep {
                         tracing::warn!(error = ?error, "history retention sweep failed");
                     }
-                    if let Some((pool, lease)) = &partitions {
+                    if let Some((lease, pool)) = &partitions {
                         use stravia_runtime_contract::replica_lease::ReplicaLease;
                         let days = std::num::NonZeroU32::new(maintenance.retention.days())
                             .unwrap_or(std::num::NonZeroU32::MIN);
-                        match lease.acquire().await {
+                        match lease.heartbeat().await {
                             Ok(_) => {
                                 if let Err(error) = stravia_observation::pg18::retention::maintain(
                                     pool,
@@ -1177,15 +1183,9 @@ impl Gateway {
                                         "observation partition maintenance failed"
                                     );
                                 }
-                                if let Err(error) = lease.release().await {
-                                    tracing::warn!(
-                                        ?error,
-                                        "partition maintenance lease release failed"
-                                    );
-                                }
                             }
                             Err(error) => {
-                                tracing::warn!(?error, "partition maintenance lease unavailable")
+                                tracing::warn!(?error, "gateway replica lease heartbeat failed")
                             }
                         }
                     }

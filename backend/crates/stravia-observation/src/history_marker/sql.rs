@@ -64,8 +64,7 @@ macro_rules! backend {
 }
 
 fn process_id() -> &'static str {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(stravia_runtime_contract::identifier::new_id)
+    crate::replica_id()
 }
 
 #[derive(Clone)]
