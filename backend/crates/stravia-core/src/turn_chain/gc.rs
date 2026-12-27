@@ -173,6 +173,7 @@ pub(super) async fn sweep(store: &SqlTurnChainStore, now: i64) -> anyhow::Result
         Backend::Postgres(pool) => {
             return crate::storage::pg18::Pg18DomainStore::collect_turns(
                 pool,
+                now,
                 std::time::Duration::from_millis(window.try_into()?),
             )
             .await;

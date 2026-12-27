@@ -1,6 +1,7 @@
 //! 每表一批，按依赖关系释放边。领取和复查分两条语句，READ COMMITTED 下
 //! 第二条语句能看见刚提交的引用；持有行锁后新的 FK 引用不能越过删除。
 use super::{Connection, Pg18DomainStore};
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use sqlx::{AssertSqlSafe, Connection as _};
 use std::time::Duration;
@@ -142,22 +143,22 @@ impl Entity {
         &self,
         conn: &mut Connection,
         id: &str,
+        now: DateTime<Utc>,
         retention_ms: i64,
         stats: &mut GcStats,
     ) -> sqlx::Result<Option<i64>> {
         let filter = format!("{}=$1::text::{}", self.key, self.id_type);
         let check = format!(
-            "SELECT ({}),({}),clock_timestamp() FROM {} e WHERE {filter}",
+            "SELECT ({}),({}) FROM {} e WHERE {filter}",
             self.referenced, self.deadline, self.table
         );
-        let mut query = sqlx::query_as::<_, (bool, Option<DateTime<Utc>>, DateTime<Utc>)>(
-            AssertSqlSafe(check.as_str()),
-        )
-        .bind(id);
+        let mut query =
+            sqlx::query_as::<_, (bool, Option<DateTime<Utc>>)>(AssertSqlSafe(check.as_str()))
+                .bind(id);
         if self.table != "contents" {
             query = query.bind(retention_ms);
         }
-        let (referenced, deadline, now) = query.fetch_one(&mut *conn).await?;
+        let (referenced, deadline) = query.fetch_one(&mut *conn).await?;
         if referenced || deadline.is_none_or(|at| at > now) {
             let update = format!(
                 "UPDATE {} SET gc_candidate_at=$2 WHERE {filter}",
@@ -181,10 +182,11 @@ impl Entity {
         for &(table, key, targets) in self.releases {
             let mark=format!("WITH locked AS MATERIALIZED (
                 SELECT {key} FROM {table} WHERE {key} IN ({targets}) ORDER BY {key} FOR NO KEY UPDATE NOWAIT
-            ) UPDATE {table} SET gc_candidate_at=coalesce(gc_candidate_at,clock_timestamp())
+            ) UPDATE {table} SET gc_candidate_at=coalesce(gc_candidate_at,$2)
               WHERE {key} IN (SELECT {key} FROM locked)");
             sqlx::query(AssertSqlSafe(mark.as_str()))
                 .bind(id)
+                .bind(now)
                 .execute(&mut *conn)
                 .await?;
         }
@@ -226,22 +228,50 @@ impl Pg18DomainStore {
             limit,
             retention,
             ENTITIES,
+            None,
         )
         .await
     }
     pub(crate) async fn collect_compactions(
         pool: &sqlx::PgPool,
+        now: i64,
         retention: Duration,
     ) -> anyhow::Result<u64> {
-        let stats = Self::collect(pool, 256, retention, std::slice::from_ref(&COMPACTION)).await?;
-        Ok(stats.deleted as u64)
+        Self::collect_history(pool, now, retention, &COMPACTION).await
     }
     pub(crate) async fn collect_turns(
         pool: &sqlx::PgPool,
+        now: i64,
         retention: Duration,
     ) -> anyhow::Result<u64> {
-        let stats = Self::collect(pool, 256, retention, std::slice::from_ref(&TURN_NODE)).await?;
-        Ok(stats.deleted as u64)
+        Self::collect_history(pool, now, retention, &TURN_NODE).await
+    }
+
+    async fn collect_history(
+        pool: &sqlx::PgPool,
+        now: i64,
+        retention: Duration,
+        entity: &Entity,
+    ) -> anyhow::Result<u64> {
+        const BATCH: u32 = 256;
+        let now =
+            DateTime::from_timestamp_millis(now).context("invalid history sweep timestamp")?;
+        let mut deleted = 0;
+        loop {
+            let stats = Self::collect(
+                pool,
+                BATCH,
+                retention,
+                std::slice::from_ref(entity),
+                Some(now),
+            )
+            .await?;
+            deleted += stats.deleted as u64;
+            // 整批都仍被引用也会清空候选，不能让后面的到期行留到下次维护。
+            if stats.claimed < BATCH as usize {
+                return Ok(deleted);
+            }
+        }
     }
 
     async fn collect(
@@ -249,6 +279,7 @@ impl Pg18DomainStore {
         limit: u32,
         retention: Duration,
         entities: &[Entity],
+        history_now: Option<DateTime<Utc>>,
     ) -> anyhow::Result<GcStats> {
         let mut stats = GcStats::default();
         for entity in entities {
@@ -265,23 +296,37 @@ impl Pg18DomainStore {
                 .execute(&mut *tx)
                 .await?;
             let mut scopes = Vec::new();
-            // statement_timestamp 是稳定的索引上界；clock_timestamp 再核实时钟。
+            // 历史维护按本轮保留期筛选，不能把尚未到期的行推迟到旧保留期末，否则缩短保留期会漏删。
+            let (now, due) = match history_now {
+                Some(now) => (
+                    now,
+                    format!("gc_candidate_at <= $3 AND ({}) <= $3", entity.deadline),
+                ),
+                None => (
+                    sqlx::query_scalar("SELECT clock_timestamp()")
+                        .fetch_one(&mut *tx)
+                        .await?,
+                    "gc_candidate_at <= $2".to_owned(),
+                ),
+            };
             let claim = format!(
-                "SELECT {key}::text FROM {table} WHERE gc_candidate_at <= clock_timestamp()
-                AND gc_candidate_at <= statement_timestamp() ORDER BY gc_candidate_at, {table}.{key}
+                "SELECT {key}::text FROM {table} e WHERE {due}
+                ORDER BY gc_candidate_at, e.{key}
                 LIMIT $1 FOR UPDATE SKIP LOCKED",
                 key = entity.key,
                 table = entity.table
             );
-            let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(claim.as_str()))
-                .bind(i64::from(limit))
-                .fetch_all(&mut *tx)
-                .await?;
+            let mut query =
+                sqlx::query_scalar(AssertSqlSafe(claim.as_str())).bind(i64::from(limit));
+            if history_now.is_some() {
+                query = query.bind(retention_ms);
+            }
+            let ids: Vec<String> = query.bind(now).fetch_all(&mut *tx).await?;
             stats.claimed += ids.len();
             for id in ids {
                 let mut row = tx.begin().await?;
                 match entity
-                    .collect(&mut row, &id, retention_ms, &mut stats)
+                    .collect(&mut row, &id, now, retention_ms, &mut stats)
                     .await
                 {
                     Ok(scope) => {
@@ -299,12 +344,13 @@ impl Pg18DomainStore {
                             60
                         };
                         let defer = format!(
-                            "UPDATE {} SET gc_candidate_at=clock_timestamp()+$2::integer*interval '1 second' WHERE {}=$1::text::{}",
+                            "UPDATE {} SET gc_candidate_at=$3::timestamptz+$2::integer*interval '1 second' WHERE {}=$1::text::{}",
                             entity.table, entity.key, entity.id_type
                         );
                         sqlx::query(AssertSqlSafe(defer.as_str()))
                             .bind(id)
                             .bind(seconds)
+                            .bind(now)
                             .execute(&mut *tx)
                             .await?;
                         stats.blocked += 1;

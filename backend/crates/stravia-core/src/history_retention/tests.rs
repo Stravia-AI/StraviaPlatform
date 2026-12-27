@@ -221,7 +221,8 @@ impl Fixture {
     /// 等墙钟推进到下一毫秒并返回边界 `t`：此前写入的 `created_at` / 发布时刻都 `<= t`，
     /// 此后写入的都 `> t`。用于把 `now` 精确放在两次写入之间；不是用 sleep 掩盖竞态。
     async fn tick(&self) -> i64 {
-        let boundary = now_ms();
+        // PostgreSQL 的 clock_timestamp() 还有亚毫秒部分，边界向上取整。
+        let boundary = now_ms() + 1;
         while now_ms() <= boundary {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1277,7 +1278,16 @@ async fn clear_history_reports_multiple_failures_after_clearing_admissions(mut f
     assert!(message.contains("interaction_observations"), "{message}");
     assert!(message.contains("atomic state journal"), "{message}");
     assert!(message.contains("resource cleanup failed"), "{message}");
-    assert!(message.contains("vendor_atomic_journal_pins"), "{message}");
+    match fx.db {
+        Db::Sqlite(_) => assert!(message.contains("vendor_atomic_journal_pins"), "{message}"),
+        Db::Postgres(_) => {
+            assert!(
+                message.contains("atomic state journal: plugin storage failure (42P01)"),
+                "{message}"
+            );
+            assert!(!message.contains("vendor_atomic_journal_pins"), "{message}");
+        }
+    }
     assert!(
         message.contains("some cleanup may have succeeded"),
         "{message}"
@@ -1954,7 +1964,7 @@ both_backends!(
 );
 
 /// 不变量：`now` 越过所有下限并扫完后，节点、Marker、映射、压缩登记、正文、正文范围
-/// 与所有回收队列都为空。任何一种引用关系缺少释放触发器，都会在这里留下残余。
+/// 与所有回收队列都为空。任何一种引用关系缺少释放处理，都会在这里留下残余。
 async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
     let shared = "invariant shared body ".repeat(28);
     let shared_marker = fx.thinking_marker(&shared, true).await;
@@ -2023,7 +2033,7 @@ async fn nothing_is_left_behind_once_every_floor_has_passed(fx: Fixture) {
     .await;
 
     // 依赖已越过自己的下限而节点仍在期内：先扫一轮，让依赖的水位越过它们；
-    // 之后它们只能靠引用释放触发器重新入队，缺任何一条都会在最后留下残余。
+    // 之后它们只能靠引用释放重新入队，缺任何一条都会在最后留下残余。
     fx.sweep(t_deps + fx.window()).await;
 
     // Observation 的交互与正文：用户输入与 Turn/Marker 共用一份正文，另有可见输出与工具结果。
@@ -2451,9 +2461,10 @@ async fn wait_until_blocked_by(pool: &PgPool, holder: i32) {
     panic!("no transaction became blocked by the lock holder");
 }
 
-/// 节点回收在等待在途提交（持有 `turn_nodes` 的 ROW EXCLUSIVE）结束期间，不得持有咨询锁：
-/// Marker 发布、映射发布与原生压缩确认（取咨询锁共享模式）照常完成，不排在回收等待之后。
-async fn publication_does_not_wait_for_node_reclaim_blocked_on_a_commit(fx: Fixture) {
+/// 在途提交持有表锁与父节点外键锁时，节点回收应跳过父节点，其他节点和依赖发布照常推进。
+async fn node_reclaim_and_publication_progress_during_commit(fx: Fixture) {
+    let parent = fx.commit(None, &Refs::answer("held parent")).await;
+    let free = fx.commit(None, &Refs::answer("free node")).await;
     let marker = fx
         .thinking_marker("publish beside node reclaim", false)
         .await;
@@ -2468,27 +2479,25 @@ async fn publication_does_not_wait_for_node_reclaim_blocked_on_a_commit(fx: Fixt
         .execute(&mut *commit)
         .await
         .expect("commit holds the turn_nodes table lock");
-    let holder = backend_pid(&mut commit).await;
-
-    let reclaiming = fx.maintenance.sweep_history(t + n);
-    let observing = async {
-        wait_until_blocked_by(&pool, holder).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            fx.publish_marker(&marker).await;
-            fx.publish_mapping(&mapping).await;
-            fx.confirm_compaction(&pending.record).await;
-        })
-        .await
-        .expect("publication must not queue behind a node reclaim that waits for a commit");
-        assert!(fx.mapping_readable(&mapping).await);
-        commit.commit().await.expect("finish commit");
+    fx.hold_key_share(&mut commit, "turn_nodes", "id", parent.as_str())
+        .await;
+    let publishing = async {
+        fx.publish_marker(&marker).await;
+        fx.publish_mapping(&mapping).await;
+        fx.confirm_compaction(&pending.record).await;
     };
     let (swept, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-        tokio::join!(reclaiming, observing)
+        tokio::join!(fx.maintenance.turn_chain.sweep_history(t + n), publishing)
     })
     .await
-    .expect("node reclaim resumes once the commit ends");
-    swept.expect("sweep_history");
+    .expect("neither node reclaim nor publication waits for the commit");
+    assert_eq!(swept.expect("node reclaim"), 1);
+    assert!(fx.turn_readable(&parent).await);
+    assert!(!fx.turn_readable(&free).await);
+    assert!(fx.mapping_readable(&mapping).await);
+    commit.commit().await.expect("finish commit");
+    fx.sweep(t + n).await;
+    assert!(!fx.turn_readable(&parent).await);
     assert!(fx.marker_readable(&marker).await);
     // 发布已完成但没有规则重新检出；回收恢复后，映射仍按原检出时间到期。
     assert!(!fx.mapping_readable(&mapping).await);
@@ -2496,12 +2505,8 @@ async fn publication_does_not_wait_for_node_reclaim_blocked_on_a_commit(fx: Fixt
 }
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires local PG 18 binaries"]
-async fn postgres_publication_does_not_wait_for_node_reclaim_blocked_on_a_commit() {
-    run_postgres(
-        1,
-        publication_does_not_wait_for_node_reclaim_blocked_on_a_commit,
-    )
-    .await;
+async fn postgres_node_reclaim_and_publication_progress_during_commit() {
+    run_postgres(1, node_reclaim_and_publication_progress_during_commit).await;
 }
 
 /// Marker 回收整批释放的正文按 ID 全局有序入队：同批里先处理的 Marker 的正文 ID 更大时，
@@ -2720,9 +2725,7 @@ async fn postgres_content_reclaim_skips_rows_held_by_a_writer() {
     run_postgres(1, content_reclaim_skips_rows_held_by_a_writer).await;
 }
 
-/// 两个事务各自删除同一来源的兄弟引用（互相看不到对方尚未提交的删除）：
-/// 释放触发器对来源行加锁串行化它们，后者看到前者的提交，来源因此必定入队。
-/// 来源的期限扫描窗口已经越过，入队只可能来自释放触发器。
+/// PG 18 在删边前补标来源，不能补标时保留引用并退避；并发回收最终必须释放来源。
 async fn sibling_source_edges_released_concurrently_still_enqueue_the_source(fx: Fixture) {
     let n = fx.window();
     let source = fx.native_compaction(None, &[], true).await;
@@ -2737,54 +2740,26 @@ async fn sibling_source_edges_released_concurrently_still_enqueue_the_source(fx:
     fx.sweep(t_source + n).await;
     assert!(fx.compaction_readable(&source.state).await);
 
-    let mut first = fx.pg().begin().await.expect("first transaction");
-    sqlx::query("DELETE FROM native_compactions WHERE id = $1")
-        .bind(&left.record.id)
-        .execute(&mut *first)
+    let due = fx.tick().await + n;
+    let mut holder = fx.pg().begin().await.expect("hold source");
+    sqlx::query_scalar::<_, i32>("SELECT 1 FROM native_compactions WHERE id=$1 FOR UPDATE")
+        .bind(&source.record.id)
+        .fetch_one(&mut *holder)
         .await
-        .expect("delete left referrer");
+        .expect("lock source");
+    fx.sweep_without_waiting(due).await;
+    holder.commit().await.expect("release source");
+    fx.sweep(due).await;
+    assert!(fx.compaction_readable(&left.state).await);
+    assert!(fx.compaction_readable(&right.state).await);
 
-    let pool = fx.pg().clone();
-    let right_id = right.record.id.clone();
-    let second = tokio::spawn(async move {
-        let mut second = pool.begin().await.expect("second transaction");
-        sqlx::query("DELETE FROM native_compactions WHERE id = $1")
-            .bind(&right_id)
-            .execute(&mut *second)
-            .await
-            .expect("delete right referrer");
-        second
-    });
-    // 第二个事务应当卡在来源行的锁上；等它确实在等锁（或已经完成）再提交第一个事务。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    while !second.is_finished() {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity \
-             WHERE datname = current_database() AND wait_event_type = 'Lock' \
-             AND query LIKE 'DELETE FROM native_compactions%'",
-        )
-        .fetch_one(fx.pg())
-        .await
-        .expect("lock waiters");
-        if waiting > 0 {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the second delete neither waits nor finishes"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    first.commit().await.expect("first commit");
-    second
-        .await
-        .expect("second transaction task")
-        .commit()
-        .await
-        .expect("second commit");
-
-    // 来源失去最后一条引用后可以回收：既没有漏入队，也没有留下残余。
-    fx.sweep(t_source + n).await;
+    let retry = due + HOUR;
+    let (a, b) = tokio::join!(fx.sweep(retry), fx.sweep(retry));
+    assert!(a + b > 0, "at least one collector must release a sibling");
+    // 若两批各领取一条边，争抢同一来源锁失败的一批会退避到下一轮。
+    fx.sweep(retry + HOUR).await;
+    assert!(!fx.compaction_readable(&left.state).await);
+    assert!(!fx.compaction_readable(&right.state).await);
     assert!(
         !fx.compaction_readable(&source.state).await,
         "the source record is reclaimed once both referrers are gone"
