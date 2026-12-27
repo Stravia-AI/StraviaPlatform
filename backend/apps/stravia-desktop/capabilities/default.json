@@ -26,6 +26,7 @@
     "allow-get-admin-session",
     "allow-get-cli-approval",
     "allow-decide-cli-approval",
+    "allow-reset-provider-allowance",
     "allow-get-server-port",
     "allow-get-desktop-port-state",
     "allow-set-desktop-fixed-port",
