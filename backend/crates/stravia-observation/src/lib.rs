@@ -24,14 +24,12 @@ pub mod test_db {
     pub use stravia_observation_test_support::test_db::*;
 
     pub(crate) async fn pg18() -> anyhow::Result<(
-        stravia_db::test_harness::LocalPg18Cluster,
+        Arc<stravia_db::test_harness::TemplateDb>,
         stravia_db::test_harness::IsolatedTestDb,
     )> {
-        use stravia_db::test_harness::{LocalPg18Cluster, TemplateDb};
-        let cluster = LocalPg18Cluster::start()?;
-        let template = TemplateDb::create_unregistered(cluster.admin_url(), &[]).await?;
+        let template = stravia_db::test_harness::TemplateDb::shared(&[]).await?;
         let db = template.clone_isolated().await?;
-        Ok((cluster, db))
+        Ok((template, db))
     }
 
     pub(crate) fn noop_generations() -> Arc<dyn crate::seam::AncestorHistorySource> {

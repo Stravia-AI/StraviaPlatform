@@ -1086,9 +1086,7 @@ mod tests {
 
     #[tokio::test]
     async fn retired_price_upgrade_preserves_snapshot_and_decimal_precision() {
-        let Some((admin, pool, schema, _)) = postgres_storage_before_cutover(true).await else {
-            return;
-        };
+        let (admin, pool, _) = postgres_storage(Some(5)).await;
         let metadata = r#"{"id":"model","reasoning_efforts":["high","custom"],"modalities":{"input":["text","audio"],"output":["audio"]},"custom":"keep","cost":{"input":0.1234567890123456789012345678,"output":2,"cache_read":3,"cache_write":4,"reasoning":5,"input_audio":6,"output_audio":7,"context_over_200k":{"input":0.1234567890123456789012345678,"reasoning":5,"input_audio":6,"output_audio":7},"tiers":[{"tier":{"type":"context","size":100},"input":0.1234567890123456789012345678,"reasoning":5,"input_audio":6,"output_audio":7},{"tier":{"type":"context","size":200},"output":2,"reasoning":8}]}}"#;
         sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('provider', 'Provider', 'openai', 'https://example.com', 'key')")
             .execute(&pool).await.unwrap();
@@ -1148,14 +1146,12 @@ mod tests {
             "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name IN ('provider_models','provider_model_cost_rules') AND column_name IN ('cost_reasoning','cost_input_audio','cost_output_audio')")
             .fetch_one(&pool).await.unwrap();
         assert_eq!(removed_columns, 0);
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
     async fn model_specification_upgrade_preserves_data_and_target_maps() {
-        let Some((admin, pool, schema, _)) = postgres_storage_before_cutover(true).await else {
-            return;
-        };
+        let (admin, pool, _) = postgres_storage(Some(5)).await;
         sqlx::raw_sql(r#"INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('provider', 'Provider', 'openai', 'https://example.com', 'key');
             INSERT INTO models (id, model_id) VALUES ('route', 'client-model');
             INSERT INTO model_backends (id, model_id, provider_id, model) VALUES ('target', 'route', 'provider', 'model');
@@ -1248,67 +1244,38 @@ mod tests {
         assert_eq!(map, original_map);
         let state: (i64, Option<String>) = sqlx::query_as("SELECT revision, metadata_source_provider_id FROM provider_models WHERE model_id = 'model'").fetch_one(&pool).await.unwrap();
         assert_eq!(state, (7, Some("catalog".into())));
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     use super::*;
     use crate::provider_models::{ModelCost, SourceStamp};
     use crate::thinking::{ThinkingLevelMapping, ThinkingMappingSource};
 
-    async fn postgres_storage() -> Option<(
-        crate::test_support::IsolatedPostgresSchema,
-        PgPool,
-        String,
-        PostgresStorage,
-    )> {
-        postgres_storage_before_cutover(false).await
+    use stravia_db::test_harness::IsolatedTestDb;
+
+    async fn postgres_storage(version: Option<i64>) -> (IsolatedTestDb, PgPool, PostgresStorage) {
+        use crate::storage::sql::config::SqlBackendConfig;
+        let isolated = stravia_core_test_support::legacy_postgres_db(
+            &crate::test_support::CoreMigrations,
+            version,
+        )
+        .await
+        .expect("isolated provider model database");
+        let storage = PostgresStorage::connect(SqlBackendConfig {
+            max_connections: 4,
+            ..SqlBackendConfig::with_url(isolated.database_url())
+        })
+        .await
+        .expect("connect provider model storage");
+        (isolated, storage.pool().clone(), storage)
     }
 
-    async fn postgres_storage_before_cutover(
-        before_cutover: bool,
-    ) -> Option<(
-        crate::test_support::IsolatedPostgresSchema,
-        PgPool,
-        String,
-        PostgresStorage,
-    )> {
-        let Ok(url) = std::env::var("DB_URL") else {
-            eprintln!("skip PostgreSQL restore verification: DB_URL is not set");
-            return None;
-        };
-        let isolated = if before_cutover {
-            crate::test_support::IsolatedPostgresSchema::connect_through(
-                &url,
-                "stravia_restore_test",
-                5,
-                4,
-            )
-            .await
-            .expect("pre-cutover isolated PostgreSQL schema")
-        } else {
-            crate::test_support::IsolatedPostgresSchema::connect_latest(
-                &url,
-                "stravia_restore_test",
-                4,
-            )
-            .await
-            .expect("isolated PostgreSQL schema")
-        };
-        let pool = isolated.pool.clone();
-        let schema = isolated.schema().to_owned();
-        let storage = PostgresStorage::from_pool(pool.clone());
-        Some((isolated, pool, schema, storage))
-    }
-
-    async fn cleanup(
-        isolated: crate::test_support::IsolatedPostgresSchema,
-        _pool: PgPool,
-        _schema: &str,
-    ) {
+    async fn cleanup(isolated: IsolatedTestDb, pool: PgPool) {
+        pool.close().await;
         isolated
-            .close()
+            .cleanup()
             .await
-            .expect("drop isolated PostgreSQL schema");
+            .expect("drop isolated PostgreSQL database");
     }
 
     async fn seed_provider_and_model(storage: &PostgresStorage, pool: &PgPool) {
@@ -1339,9 +1306,7 @@ mod tests {
 
     #[tokio::test]
     async fn route_projection_batches_legacy_specs_and_alias_candidates() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         sqlx::query(
             "UPDATE provider_models SET metadata_json = $1::jsonb WHERE model_id = 'model'",
@@ -1364,7 +1329,7 @@ mod tests {
                 .unwrap();
             assert_eq!(rows[&key].metadata.registered_output(), Some(128_000));
         }
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     async fn insert_route(pool: &PgPool, storage_id: &str, route_id: &str, enabled: bool) {
@@ -1496,9 +1461,7 @@ mod tests {
 
     #[tokio::test]
     async fn restore_applies_snapshot_targets_and_epoch_atomically() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         insert_route(&pool, "route-1", "route-a", true).await;
         insert_route(&pool, "route-2", "route-b", false).await;
@@ -1628,14 +1591,12 @@ mod tests {
             }
         );
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
     async fn restore_conflict_and_not_found_leave_state_untouched() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         insert_route(&pool, "route-1", "route-a", true).await;
         insert_target(
@@ -1690,14 +1651,12 @@ mod tests {
             TargetThinkingControl::Hidden
         );
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
     async fn restore_permit_failure_rolls_back_everything() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         insert_route(&pool, "route-1", "route-a", true).await;
         insert_target(
@@ -1746,14 +1705,12 @@ mod tests {
             TargetThinkingControl::Hidden
         );
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
     async fn restore_map_failure_rolls_back_everything() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         insert_route(&pool, "route-1", "route-a", true).await;
         let original_map = target_map(&[(
@@ -1810,14 +1767,12 @@ mod tests {
         assert_eq!(config_epoch(&pool).await, epoch_before);
         assert_eq!(target_map_in_db(&pool, "target-1").await, original_map);
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
     async fn restore_waits_for_route_writer_and_uses_latest_override() {
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         seed_provider_and_model(&storage, &pool).await;
         insert_route(&pool, "route-1", "route-a", true).await;
         insert_target(&pool, "target-1", "route-1", Some("other-model"), 0, &[]).await;
@@ -1858,7 +1813,7 @@ mod tests {
         });
 
         // 根据实际锁等待释放并发写入，不用固定延迟猜测调度顺序。
-        let relation = format!("{schema}.models");
+        let relation = "public.models";
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let waiting: i64 = sqlx::query_scalar(
@@ -1866,7 +1821,7 @@ mod tests {
                  ((locktype IN ('relation', 'tuple') AND relation = to_regclass($1)) OR \
                   (locktype = 'transactionid' AND transactionid::text = $2))",
             )
-            .bind(&relation)
+            .bind(relation)
             .bind(&blocker_xid)
             .fetch_one(&pool)
             .await
@@ -1915,7 +1870,7 @@ mod tests {
             }
         );
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 
     #[tokio::test]
@@ -1923,9 +1878,7 @@ mod tests {
         use crate::db::models::RoutePurpose;
         use crate::provider_models::ModelModalities;
 
-        let Some((admin, pool, schema, storage)) = postgres_storage().await else {
-            return;
-        };
+        let (admin, pool, storage) = postgres_storage(None).await;
         for provider_id in ["text-only", "search-only", "disabled-only"] {
             sqlx::query(
                 "INSERT INTO providers (id, name, protocol, base_url, api_key)
@@ -2015,6 +1968,6 @@ mod tests {
         assert_eq!(counts["disabled-only"].available, 0);
         assert_eq!(counts["disabled-only"].route_purposes(true), vec![]);
 
-        cleanup(admin, pool, &schema).await;
+        cleanup(admin, pool).await;
     }
 }

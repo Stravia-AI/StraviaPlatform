@@ -1256,15 +1256,33 @@ pub fn decode_zstd_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::decode_all(raw)
 }
 
+/// 用原迁移器生成旧版契约或前缀迁移模板。与 v2 共用私有集群，不共用表。
+#[cfg(feature = "pg18")]
+pub async fn legacy_postgres_db(
+    migrations: &impl Migrations,
+    version: Option<i64>,
+) -> anyhow::Result<stravia_db::test_harness::IsolatedTestDb> {
+    use stravia_db::test_harness::TemplateDb;
+    use stravia_runtime_contract::db::DbError;
+    let key = migrations.postgres_template_cache_key(version);
+    let template = TemplateDb::legacy_local(&key, |db| async move {
+        let pool = PgPool::from_native(db.primary().clone());
+        migrations
+            .migrate_postgres_through(&pool, version)
+            .await
+            .map_err(|err| DbError::Connection(format!("legacy template migration: {err:#}")))
+    })
+    .await?;
+    Ok(template.clone_isolated().await?)
+}
+
 /// 基于 `stravia-db::test_harness` 的 PostgreSQL 18 Clean-Slate v2 测试数据库句柄（Layer 1–3）。
 ///
 /// 与既有 SQLite / 106 迁移 [`IsolatedPostgresSchema`] 并行共存，供后续 `PR-2.x` 按域渐进切入，
 /// 不修改任何历史测试夹具行为。
 #[cfg(feature = "pg18")]
 pub struct Pg18V2TestDb {
-    // 字段声明顺序决定 Drop 顺序：必须先释放隔离库连接，再停机可选的本地 PG 18 临时集群。
     isolated: stravia_db::test_harness::IsolatedTestDb,
-    _local_cluster: Option<stravia_db::test_harness::LocalPg18Cluster>,
 }
 
 #[cfg(feature = "pg18")]
@@ -1274,30 +1292,14 @@ impl Pg18V2TestDb {
         let template =
             stravia_db::test_harness::TemplateDb::get_or_create(admin_url, extra_sql).await?;
         let isolated = template.clone_isolated().await?;
-        Ok(Self {
-            isolated,
-            _local_cluster: None,
-        })
+        Ok(Self { isolated })
     }
 
-    /// 优先连接 `STRAVIA_TEST_PG18_URL`，未配置时自动拉起私有隔离 [`stravia_db::test_harness::LocalPg18Cluster`]
-    /// 并以无全局缓存的独立模板库克隆 v2 测试库（避免向进程级 `TEMPLATE_REGISTRY` 泄漏临时集群条目；
-    /// 建议测试结束时显式调用 [`Self::cleanup`]）。
+    /// 从共享模板克隆独立数据库。测试结束时显式调用 [`Self::cleanup`]。
     pub async fn open_from_env_or_local(extra_sql: &[&str]) -> anyhow::Result<Self> {
-        if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
-            && !url.trim().is_empty()
-        {
-            return Self::clone_from_admin_url(url.trim(), extra_sql).await;
-        }
-        let local = stravia_db::test_harness::LocalPg18Cluster::start()?;
-        let template =
-            stravia_db::test_harness::TemplateDb::create_unregistered(local.admin_url(), extra_sql)
-                .await?;
+        let template = stravia_db::test_harness::TemplateDb::shared(extra_sql).await?;
         let isolated = template.clone_isolated().await?;
-        Ok(Self {
-            isolated,
-            _local_cluster: Some(local),
-        })
+        Ok(Self { isolated })
     }
 
     pub fn pool(&self) -> &stravia_db::DbPool {
@@ -1319,14 +1321,9 @@ impl Pg18V2TestDb {
         Ok(self.isolated.begin_rollback_tx().await?)
     }
 
-    /// 显式关闭隔离库并删除数据库（若持有本地临时集群则一并停机清理）。
+    /// 显式关闭隔离库并删除数据库，其他用例仍可复用同一模板。
     pub async fn cleanup(self) -> anyhow::Result<()> {
-        let Self {
-            isolated,
-            _local_cluster,
-        } = self;
-        isolated.cleanup().await?;
-        drop(_local_cluster);
+        self.isolated.cleanup().await?;
         Ok(())
     }
 }

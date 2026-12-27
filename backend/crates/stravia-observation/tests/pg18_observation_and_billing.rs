@@ -3,10 +3,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::future::try_join_all;
 use std::{num::NonZeroU32, time::Duration};
 use stravia_db::LeaderRunOutcome;
-use stravia_db::{
-    CE_DAILY_DETACH_ORDER, DbPool,
-    test_harness::{LocalPg18Cluster, TemplateDb},
-};
+use stravia_db::{CE_DAILY_DETACH_ORDER, DbPool, test_harness::TemplateDb};
 use stravia_observation::{
     billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis},
     pg18::{
@@ -27,8 +24,7 @@ use tokio::time::timeout;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires private PostgreSQL 18 cluster"]
 async fn pg18_observation_and_billing() -> Result<()> {
-    let cluster = LocalPg18Cluster::start()?;
-    let template = TemplateDb::get_or_create(cluster.admin_url(), &[]).await?;
+    let template = TemplateDb::shared(&[]).await?;
     let db = template.clone_isolated().await?;
     let pool = db.pool();
     // 夹具默认异步提交，用临时测试约束检查真实写入时的会话值，而非检查 SQL 源码。

@@ -315,27 +315,18 @@ async fn sqlite_admission_writes_queue_behind_write_lease() -> anyhow::Result<()
 
 #[tokio::test]
 async fn postgres_contract_and_reopen() -> anyhow::Result<()> {
-    let Ok(url) = std::env::var("DB_URL") else {
-        return Ok(());
-    };
-    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-        &url,
-        "stravia_prompt_admissions",
-        2,
-    )
-    .await?;
-    let options: sqlx::postgres::PgConnectOptions = url.parse()?;
-    let options = options.options([("search_path", isolated.schema())]);
+    use super::pg18::Pg18DomainStore;
+    let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let result = async {
-        let storage = super::postgres::PostgresStorage::from_pool(isolated.pool.clone());
-        contract(storage.prompt_admissions().as_ref()).await?;
+        let storage = Pg18DomainStore::new(isolated.pool().clone());
+        contract(storage.prompt_admissions()).await?;
         drop(storage);
-        isolated.pool.close().await;
-        let reopened = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options)
-            .await?;
-        let store = super::postgres::PostgresStorage::from_pool(reopened).prompt_admissions();
+        isolated.pool().close().await;
+        let reopened = Pg18DomainStore::connect(
+            stravia_db::PgPoolConfig::server(isolated.database_url()).with_max_connections(1),
+        )
+        .await?;
+        let store = reopened.prompt_admissions();
         assert_eq!(
             store.get("alice", "left").await?,
             Some(record("left", "alice", Some("root"), 2, 2, "hash-b"))
@@ -351,9 +342,9 @@ async fn postgres_contract_and_reopen() -> anyhow::Result<()> {
             )?)
         );
         assert_eq!(window.context_window_index, Some(3));
-        retention_contract(store.as_ref()).await
+        retention_contract(store).await
     }
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }

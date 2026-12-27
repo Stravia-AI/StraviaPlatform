@@ -134,10 +134,50 @@ impl TemplateDb {
     /// 同一进程内相同 `(admin_url, schema_hash)` 只会创建并初始化 1 次模板库，后续调用直接复用；
     /// 模板名使用进程级随机 nonce（`stravia_tpl_<hash12>_<nonce8>`），彻底避免并行 CI 容器同 PID 碰撞。
     pub async fn get_or_create(admin_url: &str, extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
-        let normalized_admin = with_database_name(admin_url, "postgres")?;
-        let schema_hash = compute_schema_hash(extra_sql);
-        let key = (normalized_admin.clone(), schema_hash.clone());
+        Self::cached(
+            admin_url,
+            compute_schema_hash(extra_sql),
+            |pool| async move {
+                apply_ce_baseline(&pool).await?;
+                for sql in extra_sql.iter().filter(|sql| !sql.trim().is_empty()) {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+                        .execute(pool.direct())
+                        .await
+                        .map_err(map_sqlx_error)?;
+                }
+                Ok(())
+            },
+        )
+        .await
+    }
 
+    /// 仅在本进程私有集群为旧版迁移测试建模板，绝不在 v2 基线上叠加 v1 表。
+    pub async fn legacy_local<F: Future<Output = Result<(), DbError>>>(
+        migration_key: &str,
+        seed: impl FnOnce(DbPool) -> F,
+    ) -> Result<Arc<Self>, DbError> {
+        let hash = hex::encode(Sha256::digest(format!("legacy:{migration_key}")));
+        Self::cached(LocalPg18Cluster::shared_admin_url()?, hash, seed).await
+    }
+
+    /// 默认使用本进程私有集群，仅专用 PG18 测试变量可显式指定隔离测试实例。
+    pub async fn shared(extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
+        if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
+            && !url.trim().is_empty()
+        {
+            return Self::get_or_create(url.trim(), extra_sql).await;
+        }
+        Self::get_or_create(LocalPg18Cluster::shared_admin_url()?, extra_sql).await
+    }
+
+    async fn cached<F: Future<Output = Result<(), DbError>>>(
+        admin_url: &str,
+        schema_hash: String,
+        seed: impl FnOnce(DbPool) -> F,
+    ) -> Result<Arc<Self>, DbError> {
+        let normalized_admin = with_database_name(admin_url, "postgres")?;
+
+        let key = (normalized_admin.clone(), schema_hash.clone());
         let registry = template_registry();
         if let Some(existing) = registry.get_cached(&key) {
             return Ok(existing);
@@ -157,8 +197,7 @@ impl TemplateDb {
         );
         validate_sql_identifier("template_db", &template_name)?;
 
-        create_template_database(&normalized_admin, &template_name, extra_sql).await?;
-
+        create_template_database(&normalized_admin, &template_name, seed).await?;
         let tpl = Arc::new(Self {
             admin_url: normalized_admin,
             template_name,
@@ -167,25 +206,6 @@ impl TemplateDb {
         });
         registry.insert_cached(key, Arc::clone(&tpl));
         Ok(tpl)
-    }
-
-    /// 创建不登记进全局进程缓存的独立模板库，专供生命周期随句柄结束的私有临时 [`LocalPg18Cluster`]
-    /// 使用，避免短命集群在静态 `TEMPLATE_REGISTRY` 中累积过期条目。
-    pub async fn create_unregistered(admin_url: &str, extra_sql: &[&str]) -> Result<Self, DbError> {
-        let normalized_admin = with_database_name(admin_url, "postgres")?;
-        let schema_hash = compute_schema_hash(extra_sql);
-        let suffix = &Uuid::new_v4().simple().to_string()[..8];
-        let template_name = format!("{TEMPLATE_DB_PREFIX}{}_{}", &schema_hash[..12], suffix);
-        validate_sql_identifier("template_db", &template_name)?;
-
-        create_template_database(&normalized_admin, &template_name, extra_sql).await?;
-
-        Ok(Self {
-            admin_url: normalized_admin,
-            template_name,
-            schema_hash,
-            clone_lock: AsyncRwLock::new(()),
-        })
     }
 
     /// 模板库名称。
@@ -422,6 +442,30 @@ pub struct LocalPg18Cluster {
 }
 
 impl LocalPg18Cluster {
+    /// 静态值不会自动 Drop；由进程退出回调持有并释放唯一的停机权。
+    fn shared_admin_url() -> Result<&'static str, DbError> {
+        static URL: OnceLock<Result<String, String>> = OnceLock::new();
+        static OWNER: std::sync::Mutex<Option<LocalPg18Cluster>> = std::sync::Mutex::new(None);
+        extern "C" fn stop() {
+            let cluster = OWNER.lock().unwrap_or_else(|p| p.into_inner()).take();
+            drop(cluster);
+        }
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        URL.get_or_init(|| {
+            let cluster = Self::start().map_err(|err| err.to_string())?;
+            // SAFETY: 回调为静态 C 函数，不借用测试线程或 Tokio 运行时；OnceLock 仅注册一次。
+            if unsafe { atexit(stop) } != 0 {
+                return Err("failed to register PG 18 cluster cleanup".into());
+            }
+            let url = cluster.admin_url.clone();
+            *OWNER.lock().unwrap_or_else(|p| p.into_inner()) = Some(cluster);
+            Ok(url)
+        })
+        .as_deref()
+        .map_err(|err| DbError::Connection(err.clone()))
+    }
     /// 启动一个新的隔离本地 PG 18 测试集群（开启 `builtin C.UTF-8` 与测试级快写参数）。
     pub fn start() -> Result<Self, DbError> {
         let pg_bin_dir = std::env::var_os("STRAVIA_TEST_PG_BIN")
@@ -593,10 +637,10 @@ impl Drop for LocalPg18Cluster {
     }
 }
 
-async fn create_template_database(
+async fn create_template_database<F: Future<Output = Result<(), DbError>>>(
     admin_url: &str,
     template_name: &str,
-    extra_sql: &[&str],
+    seed: impl FnOnce(DbPool) -> F,
 ) -> Result<(), DbError> {
     let quoted_tpl = quote_pg_ident(template_name)?;
 
@@ -655,20 +699,7 @@ async fn create_template_database(
         }
     };
 
-    let seed_res: Result<(), DbError> = async {
-        apply_ce_baseline(&pool).await?;
-        for sql in extra_sql {
-            if sql.trim().is_empty() {
-                continue;
-            }
-            sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
-                .execute(pool.direct())
-                .await
-                .map_err(map_sqlx_error)?;
-        }
-        Ok(())
-    }
-    .await;
+    let seed_res = seed(pool.clone()).await;
 
     // 必须彻底关闭全部连接到模板库的会话，后续 CREATE DATABASE ... TEMPLATE 才能瞬间克隆成功。
     pool.close().await;

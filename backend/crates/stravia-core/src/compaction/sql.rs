@@ -439,7 +439,7 @@ impl Store {
         }
         match self {
             Self::Sqlite(pool) => sweep!(pool, "", ""),
-            Self::Postgres(pool) => Pg18DomainStore::collect_compactions(pool, retention)
+            Self::Postgres(pool) => Pg18DomainStore::collect_compactions(pool, now, retention)
                 .await
                 .map_err(storage),
         }

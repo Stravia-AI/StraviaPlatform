@@ -251,7 +251,7 @@ store!(postgres, sqlx::PgPool, sqlx::PgConnection<'_>);
 #[cfg(test)]
 mod account_tests {
     use super::*;
-    use crate::storage::{PostgresStorage, SqliteStorage, Storage};
+    use crate::storage::{SqliteStorage, Storage, pg18::Pg18DomainStore};
     async fn concurrent(a: &dyn Storage, b: &dyn Storage) -> Result<()> {
         let (x, y) = tokio::join!(
             a.money().save_custom_currency("A", 1.into(), None),
@@ -317,18 +317,13 @@ mod account_tests {
     }
     #[tokio::test]
     async fn postgres_account_conflicts() -> Result<()> {
-        let Ok(url) = std::env::var("STRAVIA_TEST_POSTGRES_URL") else {
-            return Ok(());
-        };
-        let isolated =
-            crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_quota", 10)
-                .await?;
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let result = concurrent(
-            &PostgresStorage::from_pool(isolated.pool.clone()),
-            &PostgresStorage::from_pool(isolated.pool.clone()),
+            &Pg18DomainStore::new(db.pool().clone()),
+            &Pg18DomainStore::new(db.pool().clone()),
         )
         .await;
-        isolated.close().await?;
+        db.cleanup().await?;
         result
     }
 }
