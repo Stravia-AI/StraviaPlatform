@@ -42,11 +42,12 @@ impl PluginStore {
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                 sqlite
             ),
-            PluginStoreBackend::Postgres(pool) => sweep!(
-                pool,
-                "SELECT pg_advisory_xact_lock(7342179085017261)",
-                postgres
-            ),
+            // 单独回收日志时不提前清理仍在保留期内的 lineage。
+            PluginStoreBackend::Postgres(_) => Ok(self
+                .pg18_store()?
+                .collect_plugin_state(256, std::time::Duration::from_secs(3_155_760_000))
+                .await?
+                .deleted),
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let mut data = store.data.write().await;

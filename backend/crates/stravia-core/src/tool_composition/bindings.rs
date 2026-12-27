@@ -53,14 +53,14 @@ pub(super) async fn resolve(
     macro_rules! lookup {
         ($pool:expr,$db:ty) => {{
             for chunk in candidates.chunks(400) {
-                let mut query = sqlx::QueryBuilder::<$db>::new("SELECT d.child_id,d.marker_reference,d.generation_id,m.principal,m.published_at FROM tool_child_deliveries d JOIN history_markers m ON m.reference = d.marker_reference WHERE d.child_id IN (");
+                let mut query = sqlx::QueryBuilder::<$db>::new("SELECT d.child_id,d.marker_reference,d.generation_id,m.principal,m.published_at IS NOT NULL FROM tool_child_deliveries d JOIN history_markers m ON m.reference = d.marker_reference WHERE d.child_id IN (");
                 let mut list = query.separated(",");
                 for id in chunk { list.push_bind(id); }
                 list.push_unseparated(")");
-                let rows = query.build_query_as::<(String,String,String,String,Option<i64>)>().fetch_all($pool).await.map_err(unavailable)?;
-                for (id,reference,generation,principal,published_at) in rows {
+                let rows = query.build_query_as::<(String,String,String,String,bool)>().fetch_all($pool).await.map_err(unavailable)?;
+                for (id,reference,generation,principal,published) in rows {
                     if owner != principal { return Err(HistoryMarkerError::InvalidPayload); }
-                    bindings.insert(id, Binding {reference,generation,published:published_at.is_some()});
+                    bindings.insert(id, Binding {reference,generation,published});
                 }
             }
         }};

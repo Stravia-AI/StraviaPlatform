@@ -1,4 +1,4 @@
-//! 只用临时 PG 18 集群。v1 Gateway 尚未切换；成功导入也必须在挂载 v1 前退出。
+//! 只用临时 PG 18 集群，验证导入后直接启动 v2。
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 mod upgrade_support;
@@ -20,11 +20,11 @@ fn configure(root: &Path, cluster: &LocalPg18Cluster) -> Result<()> {
     let paths = DataPaths::new(root);
     paths.prepare()?;
     fs::create_dir_all(paths.database_dir())?;
-    // 主池指向不可达端点，证明锁、迁移与验证均使用直连。
+    // 升级走直连，随后 Gateway 使用主池。
     fs::write(
         paths.server_config(),
         format!(
-            "[database]\nbackend='postgres'\nurl='postgresql://localhost:1/unreachable'\ndirect_url='{}&application_name=private-dsn-marker'\n",
+            "[database]\nbackend='postgres'\nurl='{0}'\ndirect_url='{0}&application_name=private-dsn-marker'\n",
             cluster.admin_url()
         ),
     )?;
@@ -106,7 +106,7 @@ async fn shared_volume_wal_upgrade_is_serialized_and_observable() -> Result<()> 
         pg.close().await?;
         let text = events.text().await?;
         redacted(&text);
-        assert!(text.contains("upgrade_preflight") && text.contains("failed"));
+        assert!(text.contains("upgrade_preflight") && text.contains("ready"));
         Ok::<_, anyhow::Error>(())
     };
     let (a, b, observed) = timeout(Duration::from_secs(120), async {
@@ -114,21 +114,14 @@ async fn shared_volume_wal_upgrade_is_serialized_and_observable() -> Result<()> 
     })
     .await?;
     observed?;
-    let errors = format!(
-        "{} {}",
-        a.expect_err("v1 must stop"),
-        b.expect_err("v1 must stop")
-    );
-    redacted(&errors);
-    ensure!(
-        errors.contains("already completed") && errors.contains("verified and published"),
-        "{errors}"
-    );
+    assert!(a?.is_some() && b?.is_some());
     assert_eq!(
         client.get(format!("{base}/healthz")).send().await?.status(),
-        503
+        200
     );
     server.shutdown().await?;
+    first.shutdown().await;
+    second.shutdown().await;
     let mut pg = Pg::connect(cluster.admin_url()).await?;
     let state: Value = serde_json::from_slice(&fs::read(root.join("pg-state.json"))?)?;
     let migration = &state["migration_from_sqlite"];
@@ -172,18 +165,17 @@ async fn independent_hosts_verify_remote_completion_before_skipping() -> Result<
         )?;
     }
     let mut pg = hold(&cluster).await?;
-    let one = host(a.path())?;
-    let two = host(b.path())?;
-    wait_for_replicas(&mut pg, 2).await?;
-    pg.close().await?;
-    let (first, second) = tokio::try_join!(output(one), output(two))?;
-    let text = first + &second;
-    ensure!(
-        text.contains("already completed")
-            && text.contains("verified and published")
-            && text.contains("sqlite_to_pg18_migration"),
-        "expected a single import and remote verification: {text}"
-    );
+    let mut one = startup(a.path())?;
+    let mut two = startup(b.path())?;
+    let release = async {
+        wait_for_replicas(&mut pg, 2).await?;
+        pg.close().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (first, second, ()) = tokio::try_join!(one.prepare(), two.prepare(), release)?;
+    assert!(first.is_some() && second.is_some());
+    one.shutdown().await;
+    two.shutdown().await;
     let remote = if a.path().join("stravia.db.v1.bak").exists() {
         b.path()
     } else {
@@ -197,7 +189,13 @@ async fn independent_hosts_verify_remote_completion_before_skipping() -> Result<
     sqlx::query("UPDATE instance_window_counts SET cumulative=8")
         .execute(&mut pg)
         .await?;
-    failure(remote, "already completed").await?;
+    let mut restart = startup(remote)?;
+    assert!(restart.prepare().await?.is_some());
+    restart.shutdown().await;
+    let count: i64 = sqlx::query_scalar("SELECT cumulative FROM instance_window_counts")
+        .fetch_one(&mut pg)
+        .await?;
+    assert_eq!(count, 8);
     source.close().await;
     Ok(())
 }
@@ -327,8 +325,9 @@ async fn bare_v2_ledger_never_proves_import_or_allows_v1() -> Result<()> {
     let pool =
         stravia_db::DbPool::connect(stravia_db::PgPoolConfig::server(cluster.admin_url())).await?;
     stravia_db::apply_ce_baseline(&pool).await?;
-    failure(root, "refusing v1 Gateway").await?;
-    recovery_failure(root, "refusing v1 Gateway").await?;
+    let mut fresh = startup(root)?;
+    assert!(fresh.prepare().await?.is_some());
+    fresh.shutdown().await;
     let orphan = paths
         .database_dir()
         .join(format!(".stravia-migrate-{}", uuid::Uuid::new_v4()));
@@ -362,7 +361,7 @@ async fn recovery_failure(root: &Path, expected: &str) -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
-async fn recovery_and_fresh_replicas_cannot_pollute_upgrade_target() -> Result<()> {
+async fn recovery_cannot_pollute_upgrade_target() -> Result<()> {
     let cluster = LocalPg18Cluster::start()?;
     let temp = tempfile::tempdir()?;
     let root = temp.path();
@@ -375,14 +374,7 @@ async fn recovery_and_fresh_replicas_cannot_pollute_upgrade_target() -> Result<(
             cluster.admin_url()
         ),
     )?;
-    let pg = hold(&cluster).await?;
-    timeout(
-        Duration::from_secs(15),
-        failure(root, "migration in progress"),
-    )
-    .await??;
-    pg.close().await?;
-    recovery_failure(root, "existing v1").await?;
+    recovery_failure(root, "existing v2").await?;
     let source = legacy(root).await?;
     let before = snapshot(root)?;
     recovery_failure(root, "upgrade").await?;
@@ -400,7 +392,7 @@ async fn recovery_and_fresh_replicas_cannot_pollute_upgrade_target() -> Result<(
     )?;
     fs::write(paths.server_config(), "[database]\nbackend='sqlite'\n")?;
     let before = snapshot(root)?;
-    recovery_failure(root, "Existing SQLite data").await?;
+    recovery_failure(root, "Existing PostgreSQL data").await?;
     assert!(before == snapshot(root)?);
     source.close().await;
     Ok(())

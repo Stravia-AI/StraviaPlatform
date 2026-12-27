@@ -92,6 +92,7 @@ pub struct ServerStartupConfig {
 pub struct PreparedServerApp {
     pub app: Router,
     pub setup_token: Option<String>,
+    sidecar: Option<stravia_pg_sidecar::PgSidecarSupervisor>,
     shutdown: Arc<Mutex<Option<Gateway>>>,
 }
 
@@ -108,6 +109,11 @@ impl PreparedServerApp {
         if let Some(gateway) = self.shutdown.lock().await.take() {
             gateway.shutdown().await;
         }
+        if let Some(pg) = self.sidecar
+            && let Err(error) = pg.shutdown().await
+        {
+            tracing::warn!(%error, "embedded PostgreSQL shutdown failed");
+        }
     }
 }
 
@@ -115,6 +121,7 @@ struct SetupRuntime {
     current: Arc<RwLock<Router>>,
     shutdown: Arc<Mutex<Option<Gateway>>>,
     startup: ServerStartupConfig,
+    upgraded_database: Option<DatabaseConfig>,
     setup_token: Mutex<Option<String>>,
     setup_session: Mutex<Option<String>>,
     completion: Mutex<()>,
@@ -160,22 +167,10 @@ impl DatabaseConfig {
     }
 }
 
-enum GatewayPurpose {
-    Startup,
-    RecoverAdmin,
-}
-
 async fn prepare_gateway(
     config: GatewayConfig,
-    database: &DatabaseConfig,
-    purpose: GatewayPurpose,
     hook: Option<&dyn crate::PostPrepareHook>,
 ) -> anyhow::Result<stravia_core::PreparedGateway> {
-    // 共享会话锁覆盖检查和 v1 迁移，不能在 prepare 前释放。专用连接只在本作用域持有。
-    let _guard = match database.postgres_target() {
-        Some(target) => Some(legacy_upgrade::guard_v1_gateway(&target, purpose).await?),
-        None => None,
-    };
     match hook {
         Some(hook) => hook.prepare_gateway(config).await,
         None => Gateway::prepare(config).await,
@@ -250,10 +245,13 @@ fn upgrade_target(
     let cluster = !postgres
         && directory_present(&root.join("pg-data"))?
         && directory_present(&root.join("pg-data/18"))?;
-    if migrated && (cluster || database.is_none()) {
-        bail!(legacy_upgrade::V2_ONLY);
-    }
     let runtime = if postgres { None } else { runtime()? };
+    if migrated && !postgres {
+        anyhow::ensure!(cluster, legacy_upgrade::MISSING_TARGET);
+        return Ok(Some(UpgradeTarget::Embedded(
+            runtime.context(legacy_upgrade::MISSING_TARGET)?,
+        )));
+    }
     if database.is_none()
         && let Err(error) = guard_first_setup(root)
         && (!error.is::<MissingDatabaseConfig>()
@@ -270,7 +268,7 @@ fn upgrade_target(
         }
         // publishing 有原库和运行时时允许重试，其他残留状态绝不进入首次设置。
         if cluster || (!migrated && root.join("pg-state.json").try_exists()?) {
-            bail!(legacy_upgrade::V2_ONLY);
+            bail!(legacy_upgrade::MISSING_TARGET);
         }
     }
     Ok(
@@ -288,19 +286,36 @@ pub(crate) async fn prepare_with_shutdown(
     if let Some(cache) = file.as_ref().and_then(|config| config.cache.as_ref()) {
         startup.gateway.cache = cache.gateway_cache()?;
     }
-    let database = file.and_then(|config| config.database);
+    let mut database = file.and_then(|config| config.database);
     let root = resolve_data_dir(&startup.gateway.data_dir)?;
+    let mut sidecar = None;
+    let mut upgraded_database = None;
     if let Some(target) = upgrade_target(&root, database.as_ref(), embedded_runtime)? {
-        let outcome = legacy_upgrade::run(&root, &target, shutdown).await?;
-        // PR-4.2/4.3：在此交给支持 v2 的 post_prepare_hook，不能回退到 migrate_postgres_host。
-        bail!("{outcome}: {}", legacy_upgrade::V2_ONLY);
+        if !matches!(target, UpgradeTarget::Embedded(_)) || !legacy_upgrade::completed(&root)? {
+            legacy_upgrade::run(&root, &target, shutdown).await?;
+        }
+        if let UpgradeTarget::Embedded(bin) = target {
+            let pg = stravia_pg_sidecar::PgSidecarSupervisor::new(&root, bin);
+            pg.start().await?;
+            let endpoint = pg
+                .try_socket_or_dsn()
+                .context("missing embedded PostgreSQL endpoint")?;
+            database = Some(DatabaseConfig::Postgres {
+                url: endpoint.expose_dsn().to_owned(),
+                direct_url: None,
+                max_connections: default_max_connections(),
+                min_connections: default_min_connections(),
+                idle_timeout_seconds: None,
+            });
+            sidecar = Some(pg);
+        }
+        // 升级后即使尚未创建管理员，首次设置也不能重新选择原 SQLite 库。
+        upgraded_database.clone_from(&database);
     }
     if let Some(database) = database {
         let gateway_config = gateway_config(&startup.gateway, &database)?;
         let prepared = prepare_gateway(
             gateway_config,
-            &database,
-            GatewayPurpose::Startup,
             startup.extensions.post_prepare_hook.as_deref(),
         )
         .await
@@ -328,6 +343,7 @@ pub(crate) async fn prepare_with_shutdown(
             return Ok(PreparedServerApp {
                 app,
                 setup_token: None,
+                sidecar,
                 shutdown: Arc::new(Mutex::new(Some(gateway))),
             });
         }
@@ -340,6 +356,7 @@ pub(crate) async fn prepare_with_shutdown(
         current: current.clone(),
         shutdown: Arc::clone(&shutdown),
         startup,
+        upgraded_database,
         setup_token: Mutex::new(Some(setup_token.clone())),
         setup_session: Mutex::new(None),
         completion: Mutex::new(()),
@@ -350,6 +367,7 @@ pub(crate) async fn prepare_with_shutdown(
     Ok(PreparedServerApp {
         app,
         setup_token: Some(setup_token),
+        sidecar,
         shutdown,
     })
 }
@@ -440,15 +458,16 @@ pub fn gateway_config(
         }
         DatabaseConfig::Postgres {
             url,
+            direct_url,
             max_connections,
             min_connections,
             idle_timeout_seconds,
-            ..
         } => {
             config.storage = GatewayStorageConfig {
                 backend: StorageBackendKind::Postgres,
                 postgres: SqlStorageConfig {
                     url: Some(url.trim().to_string()),
+                    direct_url: direct_url.clone(),
                     max_connections: *max_connections,
                     min_connections: *min_connections,
                     idle_timeout: idle_timeout_seconds.map(Duration::from_secs),
@@ -483,14 +502,12 @@ pub async fn recover_admin_with_hook(
             "Complete the SQLite upgrade through server startup and use a v2-capable recovery tool"
         );
     }
-    let prepared = prepare_gateway(
-        gateway_config(&base, &database)?,
-        &database,
-        GatewayPurpose::RecoverAdmin,
-        hook,
-    )
-    .await
-    .context("open configured database")?;
+    if let Some(target) = database.postgres_target() {
+        legacy_upgrade::require_existing(target.effective_direct_url()).await?;
+    }
+    let prepared = prepare_gateway(gateway_config(&base, &database)?, hook)
+        .await
+        .context("open configured database")?;
     let auth = AdminAuth::new(Arc::clone(prepared.storage()));
     if !auth.has_admin().await.map_err(auth_to_anyhow)? {
         bail!("configured database has no administrator; complete initial setup instead");
@@ -635,15 +652,18 @@ async fn test_database(
     if let Err(response) = authorize_setup(&runtime, &origin, &headers, true).await {
         return *response;
     }
-    let database = input.database;
-    let config = match gateway_config(&runtime.startup.gateway, &database) {
+    let database = runtime
+        .upgraded_database
+        .as_ref()
+        .unwrap_or(&input.database);
+    let config = match gateway_config(&runtime.startup.gateway, database) {
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
     };
     if Gateway::check_runtime_cache(&config).await.is_err() {
         return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
     }
-    match preflight_database(&runtime.startup.gateway.data_dir, &database).await {
+    match preflight_database(&runtime.startup.gateway.data_dir, database).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => auth_error(StatusCode::BAD_REQUEST, "database_unavailable"),
     }
@@ -677,8 +697,11 @@ async fn complete_setup(
         )
             .into_response();
     }
-    let database = input.database;
-    let gateway_config = match gateway_config(&runtime.startup.gateway, &database) {
+    let database = runtime
+        .upgraded_database
+        .as_ref()
+        .unwrap_or(&input.database);
+    let gateway_config = match gateway_config(&runtime.startup.gateway, database) {
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
     };
@@ -687,7 +710,7 @@ async fn complete_setup(
         tracing::warn!(error = %error, "runtime cache preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
     }
-    if let Err(error) = preflight_database(&runtime.startup.gateway.data_dir, &database).await {
+    if let Err(error) = preflight_database(&runtime.startup.gateway.data_dir, database).await {
         tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
     }
@@ -695,7 +718,13 @@ async fn complete_setup(
     // 首次设置需先验证旧配置及目标目录，把新内容写入同目录临时文件。
     // 历史冲突时直接丢弃临时文件；仅在双账迁移成功后原子发布。
     let path = &runtime.startup.config_path;
-    let staged = match stage_database_config(path, &database) {
+    // 保留升级时的原配置，受管 sidecar 的临时连接信息不能落盘。
+    let staged = match runtime
+        .upgraded_database
+        .is_none()
+        .then(|| stage_database_config(path, database))
+        .transpose()
+    {
         Ok(staged) => staged,
         Err(error) => {
             tracing::warn!(error = %error, "server configuration staging failed");
@@ -704,8 +733,6 @@ async fn complete_setup(
     };
     let prepared = match prepare_gateway(
         gateway_config,
-        &database,
-        GatewayPurpose::Startup,
         runtime.startup.extensions.post_prepare_hook.as_deref(),
     )
     .await
@@ -716,7 +743,9 @@ async fn complete_setup(
             return auth_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
-    if let Err(error) = staged.persist(path) {
+    if let Some(staged) = staged
+        && let Err(error) = staged.persist(path)
+    {
         tracing::warn!(error = %error.error, "atomic server configuration replacement failed");
         return auth_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed");
     }
@@ -1050,7 +1079,7 @@ mod tests {
                     Some("{invalid") => {
                         assert!(error.to_string().contains("Invalid pg-state.json"))
                     }
-                    Some(_) => assert_eq!(error.to_string(), legacy_upgrade::V2_ONLY),
+                    Some(_) => assert_eq!(error.to_string(), legacy_upgrade::MISSING_TARGET),
                 }
                 assert_eq!(std::fs::read(&file)?, b"existing data");
                 assert!(!config.config_path.try_exists()?);
@@ -1060,7 +1089,7 @@ mod tests {
                 .await
                 .err()
                 .context("empty configuration accepted")?;
-            assert_eq!(error.to_string(), legacy_upgrade::V2_ONLY);
+            assert_eq!(error.to_string(), legacy_upgrade::MISSING_TARGET);
         }
         Ok(())
     }
@@ -1070,11 +1099,11 @@ mod tests {
         for (state, expected) in [
             (
                 r#"{"migration_from_sqlite":{"status":"completed"}}"#,
-                legacy_upgrade::V2_ONLY,
+                legacy_upgrade::MISSING_TARGET,
             ),
             (
                 r#"{"migration_from_sqlite":{"status":"publishing"}}"#,
-                legacy_upgrade::V2_ONLY,
+                legacy_upgrade::MISSING_TARGET,
             ),
             ("{invalid", "Invalid pg-state.json"),
         ] {

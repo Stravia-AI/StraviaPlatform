@@ -47,10 +47,10 @@ impl PluginStore {
         const SQL: &str = "UPDATE settings SET value=$1,updated_at=CURRENT_TIMESTAMP
             WHERE value=$2 AND substr(name,1,length($3))=$3 RETURNING name";
         macro_rules! transition {
-            ($pool:expr, $gate:literal) => {{
+            ($pool:expr, $sql:expr $(, $gate:literal)?) => {{
                 let mut tx = $pool.begin_write().await?;
-                sqlx::query($gate).execute(&mut *tx).await?;
-                let keys: Vec<String> = sqlx::query_scalar(SQL).bind(next).bind(batch).bind(BATCH_PREFIX).fetch_all(&mut *tx).await?;
+                $(sqlx::query($gate).execute(&mut *tx).await?;)?
+                let keys: Vec<String> = sqlx::query_scalar($sql).bind(next).bind(batch).bind(BATCH_PREFIX).fetch_all(&mut *tx).await?;
                 // 批次锁已持有。清除旧 preparing 或导致读取失败的坏记录，下一次刷新可以重新评估。
                 if next == FAILED_BATCH {
                     for key in keys {
@@ -79,11 +79,18 @@ impl PluginStore {
             }
             PluginStoreBackend::Sqlite(pool) => transition!(
                 pool,
+                SQL,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1"
             ),
-            PluginStoreBackend::Postgres(pool) => {
-                transition!(pool, "SELECT pg_advisory_xact_lock(7342179085017261)")
-            }
+            // 批次状态和 vendor_plugin_check: 租约分别由安装与检查流程消费。
+            // 按安装清理顺序锁定本批次，不串行化无关插件。
+            PluginStoreBackend::Postgres(pool) => transition!(
+                pool,
+                "WITH locked AS MATERIALIZED (SELECT name FROM settings
+                 WHERE value=$2 AND starts_with(name,$3) ORDER BY name FOR UPDATE)
+                 UPDATE settings SET value=$1,updated_at=CURRENT_TIMESTAMP
+                 WHERE name IN (SELECT name FROM locked) AND value=$2 RETURNING name"
+            ),
         }
         Ok(())
     }

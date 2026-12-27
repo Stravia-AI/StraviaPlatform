@@ -46,15 +46,14 @@ async fn postgres_prefix_batch(
         .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
         .unzip();
     let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT q.id,q.prefix_item_count,q.prefix_completed_at FROM (SELECT DISTINCT * FROM unnest(",
+        "SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint FROM (SELECT DISTINCT * FROM unnest(",
     );
     sql.push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]) AS p(hash,items)) u \
         CROSS JOIN LATERAL (SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
         WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=")
         .push_bind(principal).push(") AND n.kind=").push_bind(kind.as_str())
         .push(" AND n.prefix_namespace=").push_bind(namespace)
-        .push(" AND n.prefix_item_count=u.items AND NOT EXISTS(SELECT 1 FROM turn_node_retention r \
-            WHERE r.node_pk=n.node_pk AND r.deleting)");
+        .push(" AND n.prefix_item_count=u.items AND NOT n.deleting");
     match lookup {
         PrefixLookup::Projection(query) => {
             sql.push(" AND n.prefix_projection_version=")
@@ -184,12 +183,28 @@ macro_rules! insert_node {
 }
 
 // 冲突时 RETURNING 为空，不会给旧节点写入载荷或重置其回收状态。
-const INSERT_NODE_POSTGRES: &str = concat!(
-    "WITH added AS (",
-    insert_node!(),
-    "), payload AS (INSERT INTO turn_node_payloads(node_pk,payload) SELECT node_pk,$14 FROM added) ",
-    "INSERT INTO turn_node_retention(node_pk,deleting) SELECT node_pk,FALSE FROM added RETURNING node_pk"
-);
+const INSERT_NODE_POSTGRES: &str = "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
+    prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
+    prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
+    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,clock_timestamp()) \
+    ON CONFLICT(id) DO NOTHING RETURNING node_pk";
+
+macro_rules! live_node {
+    (sqlite) => {
+        "NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"
+    };
+    (postgres) => {
+        "NOT n.deleting"
+    };
+}
+macro_rules! completed_at {
+    (sqlite) => {
+        "n.prefix_completed_at"
+    };
+    (postgres) => {
+        "(extract(epoch FROM n.prefix_completed_at)*1000)::bigint"
+    };
+}
 
 fn deadline_from_unix_millis(expires_at: i64, now: i64) -> std::time::Instant {
     let remaining =
@@ -308,7 +323,7 @@ impl SqlTurnChainStore {
     ) -> Result<Vec<StoredAncestorRow>, TurnUnavailable> {
         let principal = principal.continuation_key();
         macro_rules! select {
-            ($pool:expr, $db:ty, $backend:ident, $known_start:literal, $known_end:literal) => {{
+            ($pool:expr, $db:ty, $backend:ident, $payload:literal, $join:literal, $known_start:literal, $known_end:literal) => {{
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "WITH RECURSIVE ancestors(node_pk,parent_pk,scope_id,kind,created_at) AS (\
                      SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.created_at FROM turn_nodes n \
@@ -317,19 +332,18 @@ impl SqlTurnChainStore {
                 );
                 query.push_bind(id.as_str()).push(" AND s.principal=").push_bind(&principal)
                     .push(" AND n.kind=").push_bind(kind.as_str())
-                    .push(" AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+                    .push(" AND ").push(live_node!($backend)).push(" \
                            UNION SELECT n.node_pk,n.parent_pk,n.scope_id,n.kind,n.created_at FROM ancestors a \
                            CROSS JOIN turn_nodes n \
                            WHERE n.node_pk=a.parent_pk AND n.scope_id=a.scope_id AND n.kind=a.kind \
-                           AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)");
+                           AND ").push(live_node!($backend));
                 if let Some(known) = known {
                     query.push($known_start).push_bind(known).push($known_end);
                 }
-                query.push(") SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,parent.id AS parent_id,n.payload_version,\
-                            p.payload,a.created_at,").push(content::reference_projection!($backend))
+                query.push(") SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,parent.id AS parent_id,n.payload_version,")
+                    .push($payload).push(content::reference_projection!($backend))
                     .push(" FROM ancestors a JOIN turn_nodes n ON n.node_pk=a.node_pk \
-                            LEFT JOIN turn_nodes parent ON parent.node_pk=n.parent_pk \
-                            LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk");
+                            LEFT JOIN turn_nodes parent ON parent.node_pk=n.parent_pk ").push($join);
                 query.build_query_as::<StoredAncestorRow>().fetch_all($pool).await
             }};
         }
@@ -338,6 +352,8 @@ impl SqlTurnChainStore {
                 pool,
                 sqlx::Sqlite,
                 sqlite,
+                "p.payload,a.created_at,",
+                "LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk",
                 " AND n.id NOT IN (SELECT value FROM json_each(",
                 "))"
             ),
@@ -345,6 +361,8 @@ impl SqlTurnChainStore {
                 pool,
                 sqlx::Postgres,
                 postgres,
+                "n.payload,(extract(epoch FROM a.created_at)*1000)::bigint AS created_at,",
+                "",
                 " AND n.id NOT IN (SELECT jsonb_array_elements_text(",
                 "::jsonb))"
             ),
@@ -675,30 +693,38 @@ fn prefix_rebuild_order(nodes: &mut [PrefixRebuildNode]) -> Vec<usize> {
     order
 }
 
-const PREFIX_REBUILD_STALE_EXISTS_SQL: &str = "\
+macro_rules! prefix_rebuild_stale_exists_sql {
+    ($backend:ident) => {
+        concat!(
+            "\
     SELECT EXISTS(\
         SELECT 1 FROM turn_nodes n \
         WHERE n.kind='response' \
         AND n.prefix_namespace IS NOT NULL AND n.prefix_namespace NOT LIKE $1 \
-        AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)\
-    )";
+        AND ",
+            live_node!($backend),
+            "\
+    )"
+        )
+    };
+}
 
-const PREFIX_REBUILD_ANCESTORS_SQL: &str = "\
+macro_rules! prefix_rebuild_ancestors_sql { ($backend:ident) => { concat!("\
     WITH RECURSIVE ancestors(node_pk,scope_id,parent_pk,completed_at,stale) AS (\
-        SELECT n.node_pk,n.scope_id,n.parent_pk,n.prefix_completed_at,1 FROM turn_nodes n \
+        SELECT n.node_pk,n.scope_id,n.parent_pk,",completed_at!($backend),",1 FROM turn_nodes n \
         WHERE n.kind='response' \
         AND n.prefix_namespace IS NOT NULL AND n.prefix_namespace NOT LIKE $1 \
-        AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+        AND ",live_node!($backend)," \
         UNION SELECT n.node_pk,n.scope_id,n.parent_pk,\
-        CASE WHEN n.prefix_namespace IS NOT NULL THEN n.prefix_completed_at ELSE NULL END,\
+        CASE WHEN n.prefix_namespace IS NOT NULL THEN ",completed_at!($backend)," ELSE NULL END,\
         CASE WHEN n.prefix_namespace IS NOT NULL AND n.prefix_namespace NOT LIKE $1 THEN 1 ELSE 0 END \
         FROM ancestors a JOIN turn_nodes n ON n.node_pk=a.parent_pk AND n.scope_id=a.scope_id \
         WHERE n.kind='response' \
-        AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)\
+        AND ",live_node!($backend),"\
     ) \
     SELECT n.node_pk,n.id,n.scope_id,n.parent_pk,p.id AS parent_id,a.completed_at,a.stale \
     FROM ancestors a JOIN turn_nodes n ON n.node_pk=a.node_pk \
-    LEFT JOIN turn_nodes p ON p.node_pk=n.parent_pk";
+    LEFT JOIN turn_nodes p ON p.node_pk=n.parent_pk") }; }
 
 struct PrefixUpdateRow {
     node_pk: i64,
@@ -711,7 +737,7 @@ struct PrefixUpdateRow {
 }
 
 macro_rules! prefix_rebuild_io {
-    ($fetch:ident, $clear:ident, $update:ident, $db:ty, $conn:ty) => {
+    ($payload:literal, $fetch:ident, $clear:ident, $update:ident, $db:ty, $conn:ty) => {
         async fn $fetch(
             connection: &mut $conn,
             nodes: &[PrefixRebuildNode],
@@ -721,9 +747,7 @@ macro_rules! prefix_rebuild_io {
                 return Ok(Vec::new());
             }
             let mut payload_query = sqlx::QueryBuilder::<$db>::new(
-                "SELECT n.node_pk, n.payload_version, p.payload \
-                 FROM turn_nodes n LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk \
-                 WHERE n.node_pk IN (",
+                $payload,
             );
             let mut list = payload_query.separated(",");
             for &index in indices {
@@ -854,6 +878,7 @@ macro_rules! prefix_rebuild_io {
 }
 
 prefix_rebuild_io!(
+    "SELECT n.node_pk,n.payload_version,p.payload FROM turn_nodes n LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.node_pk IN (",
     fetch_rebuild_batch_sqlite,
     clear_prefixes_batch_sqlite,
     update_prefixes_batch_sqlite,
@@ -861,6 +886,7 @@ prefix_rebuild_io!(
     sqlx::SqliteConnection<'_>
 );
 prefix_rebuild_io!(
+    "SELECT n.node_pk,n.payload_version,n.payload FROM turn_nodes n WHERE n.node_pk IN (",
     fetch_rebuild_batch_postgres,
     clear_prefixes_batch_postgres,
     update_prefixes_batch_postgres,
@@ -888,19 +914,20 @@ impl SqlTurnChainStore {
             }
         };
         macro_rules! rebuild_batched {
-            ($pool:expr, $fetch:ident, $restore:ident, $clear:ident, $update:ident, $lock:literal) => {{
-                let has_stale: bool = sqlx::query_scalar(PREFIX_REBUILD_STALE_EXISTS_SQL)
-                    .bind(&stale)
-                    .fetch_one($pool)
-                    .await
-                    .map_err(storage)?;
+            ($pool:expr, $backend:ident, $fetch:ident, $restore:ident, $clear:ident, $update:ident, $lock:literal) => {{
+                let has_stale: bool =
+                    sqlx::query_scalar(prefix_rebuild_stale_exists_sql!($backend))
+                        .bind(&stale)
+                        .fetch_one($pool)
+                        .await
+                        .map_err(storage)?;
                 if !has_stale {
                     return Ok(());
                 }
                 report_progress(0, None);
                 let mut reader = $pool.acquire().await.map_err(storage)?;
                 let mut nodes: Vec<PrefixRebuildNode> =
-                    sqlx::query_as(PREFIX_REBUILD_ANCESTORS_SQL)
+                    sqlx::query_as(prefix_rebuild_ancestors_sql!($backend))
                         .bind(&stale)
                         .fetch_all(&mut *reader)
                         .await
@@ -994,6 +1021,7 @@ impl SqlTurnChainStore {
         match &self.backend {
             Backend::Sqlite(pool) => rebuild_batched!(
                 pool,
+                sqlite,
                 fetch_rebuild_batch_sqlite,
                 restore_upgrade_cached_sqlite,
                 clear_prefixes_batch_sqlite,
@@ -1002,6 +1030,7 @@ impl SqlTurnChainStore {
             ),
             Backend::Postgres(pool) => rebuild_batched!(
                 pool,
+                postgres,
                 fetch_rebuild_batch_postgres,
                 restore_upgrade_cached_postgres,
                 clear_prefixes_batch_postgres,
@@ -1111,7 +1140,7 @@ impl PreparedTurn {
         let prefix = commit.reusable_prefix.as_ref();
         let projection = prefix.and_then(|prefix| prefix.projection.as_ref());
         macro_rules! persist {
-            ($conn:expr, $lock:literal, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
+            ($conn:expr, $backend:ident, $lock:literal, $checkpoint_lock:literal, $inline_lock:literal, $postgres:expr, $lineage_lock:literal, $checkpoint_share:literal, $resolve_scope:path, $deps:ident, $put:ident, $apply_turns:path, $inline_ckpt:path) => {{
                 let transaction = $conn;
                 if !$lock.is_empty() { sqlx::query($lock).execute(&mut *transaction).await.map_err(commit_storage)?; }
                 // 共享正文存储的 scope 协议：已有 scope 加 `FOR KEY SHARE`，防止清理方在提交前删除它。
@@ -1123,17 +1152,17 @@ impl PreparedTurn {
                         // 一条父边至多到达一个根。UNION 终止损坏的环；只有到达同
                         // scope、同 kind、未删除的根才返回 seed，不传输整条祖先链。
                         let parent_pk: Option<i64> = sqlx::query_scalar(
-                            "WITH RECURSIVE seed AS (\
+                            concat!("WITH RECURSIVE seed AS (\
                              SELECT n.node_pk,n.parent_pk FROM turn_nodes n \
                              WHERE n.id=$1 AND n.scope_id=$2 AND n.kind=$3 \
-                             AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)\
+                             AND ",live_node!($backend),"\
                              ), ancestors(node_pk,parent_pk) AS (\
                              SELECT node_pk,parent_pk FROM seed UNION \
                              SELECT n.node_pk,n.parent_pk FROM ancestors a \
                              CROSS JOIN turn_nodes n \
                              WHERE n.node_pk=a.parent_pk AND n.scope_id=$2 AND n.kind=$3 \
-                             AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)) \
-                             SELECT node_pk FROM seed WHERE EXISTS(SELECT 1 FROM ancestors WHERE parent_pk IS NULL)",
+                             AND ",live_node!($backend),") \
+                             SELECT node_pk FROM seed WHERE EXISTS(SELECT 1 FROM ancestors WHERE parent_pk IS NULL)"),
                         ).bind(parent.as_str()).bind(scope).bind(commit.kind.as_str())
                             .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
                         if parent_pk.is_none() {
@@ -1201,7 +1230,7 @@ impl PreparedTurn {
                     )
                     .await
                     .map_err(map_inline_atomic_error)?;
-                    sqlx::query("INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) VALUES($1,$2,$3)")
+                    sqlx::query(if $postgres { "UPDATE turn_nodes SET atomic_checkpoint_principal=$2,atomic_checkpoint_id=$3 WHERE node_pk=$1" } else { "INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) VALUES($1,$2,$3)" })
                         .bind(node_pk).bind(principal).bind(&inline.checkpoint_id)
                         .execute(&mut *transaction).await.map_err(commit_storage)?;
                 } else if let Some(checkpoint_id) = commit.atomic_checkpoint_id.as_ref() {
@@ -1211,22 +1240,24 @@ impl PreparedTurn {
                         sqlx::query($checkpoint_lock)
                             .execute(&mut *transaction).await.map_err(commit_storage)?;
                     }
-                    let lease_sql = concat!(
+                    let lease_sql = if $postgres {
+                        "SELECT (extract(epoch FROM l.expires_at)*1000)::bigint FROM vendor_atomic_leases l JOIN vendor_atomic_checkpoints c USING(principal,admission_id,lease_id) WHERE c.principal=$1 AND c.checkpoint_id=$2 FOR UPDATE OF l FOR KEY SHARE OF c"
+                    } else { concat!(
                         "SELECT l.expires_at_ms FROM vendor_atomic_leases l ",
                         "JOIN vendor_atomic_checkpoints c ON c.principal=l.principal AND c.admission_id=l.admission_id AND c.lease_id=l.lease_id ",
                         "WHERE c.principal=$1 AND c.checkpoint_id=$2", $lineage_lock
-                    );
+                    ) };
                     let expires_at: Option<i64> = sqlx::query_scalar(lease_sql)
                         .bind(principal).bind(checkpoint_id)
                         .fetch_optional(&mut *transaction).await.map_err(commit_storage)?;
                     if !expires_at.is_some_and(|expiry| expiry > chrono::Utc::now().timestamp_millis()) {
                         return Err(TurnCommitError::AtomicStateUnavailable);
                     }
-                    let linked = sqlx::query(concat!(
+                    let linked = sqlx::query(if $postgres { "UPDATE turn_nodes SET atomic_checkpoint_principal=$2,atomic_checkpoint_id=$3 WHERE node_pk=$1" } else { concat!(
                         "INSERT INTO turn_node_atomic_checkpoints(node_pk,principal,checkpoint_id) ",
                         "SELECT $1,principal,checkpoint_id FROM vendor_atomic_checkpoints ",
                         "WHERE principal=$2 AND checkpoint_id=$3", $checkpoint_share
-                    )).bind(node_pk).bind(principal).bind(checkpoint_id)
+                    ) }).bind(node_pk).bind(principal).bind(checkpoint_id)
                         .execute(&mut *transaction).await.map_err(commit_storage)?.rows_affected();
                     if linked != 1 {
                         return Err(TurnCommitError::AtomicStateUnavailable);
@@ -1247,6 +1278,7 @@ impl PreparedTurn {
             CommitConnection::Sqlite(conn) => {
                 persist!(
                     conn,
+                    sqlite,
                     "",
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
                     "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
@@ -1262,6 +1294,7 @@ impl PreparedTurn {
             }
             CommitConnection::Postgres(conn) => persist!(
                 conn,
+                postgres,
                 "LOCK TABLE turn_nodes IN ROW EXCLUSIVE MODE",
                 "",
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
@@ -1320,11 +1353,18 @@ impl TurnChainStore for SqlTurnChainStore {
                     .await
             }
             Backend::Postgres(pool) => {
-                sqlx::query_scalar(query)
-                    .bind(id.as_str())
-                    .bind(&principal)
-                    .fetch_all(pool)
-                    .await
+                sqlx::query_scalar(
+                    "SELECT m.reference FROM turn_nodes n \
+                     JOIN content_scopes s ON s.id=n.scope_id \
+                     LEFT JOIN turn_node_redaction_mappings m ON m.node_pk=n.node_pk \
+                     WHERE n.id=$1 AND s.principal=$2 \
+                     AND NOT n.deleting \
+                     ORDER BY m.reference",
+                )
+                .bind(id.as_str())
+                .bind(&principal)
+                .fetch_all(pool)
+                .await
             }
         }
         .map_err(storage)?;
@@ -1403,20 +1443,18 @@ impl TurnChainStore for SqlTurnChainStore {
             .saturating_sub(self.retention.window_millis());
         let ids = serde_json::to_string(ids).map_err(storage)?;
         macro_rules! query {
-            ($pool:expr, $ids:literal) => {
-                sqlx::query_as::<_, (String, Option<Vec<u8>>)>(concat!(
-                    "SELECT n.id,p.payload FROM turn_nodes n ",
-                    "JOIN content_scopes s ON s.id=n.scope_id ",
-                    "LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk ",
-                    "WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 ",
-                    "AND n.id IN (", $ids, ") ",
-                    "AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"
-                )).bind(&principal).bind(cutoff).bind(&ids).fetch_all($pool).await
+            ($pool:expr, $sql:literal) => {
+                sqlx::query_as::<_, (String, Option<Vec<u8>>)>($sql)
+                    .bind(&principal)
+                    .bind(cutoff)
+                    .bind(&ids)
+                    .fetch_all($pool)
+                    .await
             };
         }
         let rows = match &self.backend {
-            Backend::Sqlite(pool) => query!(pool, "SELECT value FROM json_each($3)"),
-            Backend::Postgres(pool) => query!(pool, "SELECT jsonb_array_elements_text($3::jsonb)"),
+            Backend::Sqlite(pool) => query!(pool, "SELECT n.id,p.payload FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id LEFT JOIN turn_node_payloads p ON p.node_pk=n.node_pk WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>$2 AND n.id IN (SELECT value FROM json_each($3)) AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)"),
+            Backend::Postgres(pool) => query!(pool, "SELECT n.id,n.payload FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id WHERE n.kind='agent' AND s.principal=$1 AND n.created_at>to_timestamp($2::bigint/1000.0) AND n.id IN (SELECT jsonb_array_elements_text($3::text::jsonb)) AND NOT n.deleting"),
         }
         .map_err(storage)?;
         rows.into_iter()
@@ -1464,7 +1502,10 @@ impl TurnChainStore for SqlTurnChainStore {
                     .await
             }
             Backend::Postgres(pool) => {
-                sqlx::query_scalar(query)
+                sqlx::query_scalar("SELECT n.kind FROM turn_nodes n \
+                     JOIN content_scopes s ON s.id=n.scope_id \
+                     WHERE n.id=$1 AND s.principal=$2 AND n.created_at>to_timestamp($3::bigint/1000.0) \
+                     AND NOT n.deleting")
                     .bind(id.as_str())
                     .bind(&principal)
                     .bind(cutoff)
@@ -1532,14 +1573,13 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         let principal = principal.continuation_key();
         macro_rules! select {
-            ($pool:expr, $db:ty, $values:literal) => {{
+            ($pool:expr, $db:ty, $backend:ident, $values:literal) => {{
                 let mut builder = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
-                     WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=",
+                    concat!("SELECT n.id,n.prefix_item_count,",completed_at!($backend)," FROM turn_nodes n WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal="),
                 );
                 builder.push_bind(&principal).push(") AND n.kind=").push_bind(kind.as_str())
                     .push(" AND prefix_namespace=").push_bind(&query.namespace)
-                    .push(" AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)")
+                    .push(" AND ").push(live_node!($backend))
                     .push(" AND (prefix_fingerprint,prefix_item_count) IN (").push($values);
                 for (index, (fingerprint, count)) in query.fingerprints.iter().enumerate() {
                     if index > 0 { builder.push(","); }
@@ -1569,7 +1609,7 @@ impl TurnChainStore for SqlTurnChainStore {
             }};
         }
         let rows = match &self.backend {
-            Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, "VALUES "),
+            Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, sqlite, "VALUES "),
             Backend::Postgres(pool) if query.fingerprints.len() >= PG_PREFIX_BATCH => {
                 postgres_prefix_batch(
                     pool,
@@ -1580,7 +1620,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 )
                 .await
             }
-            Backend::Postgres(pool) => select!(pool, sqlx::Postgres, ""),
+            Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
         .map_err(storage)?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
@@ -1615,10 +1655,9 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         let principal = principal.continuation_key();
         macro_rules! select {
-            ($pool:expr, $db:ty, $values:literal) => {{
+            ($pool:expr, $db:ty, $backend:ident, $values:literal) => {{
                 let mut builder = sqlx::QueryBuilder::<$db>::new(
-                    "SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
-                     WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=",
+                    concat!("SELECT n.id,n.prefix_item_count,",completed_at!($backend)," FROM turn_nodes n WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal="),
                 );
                 builder
                     .push_bind(&principal)
@@ -1648,7 +1687,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 builder
                     .push(") AND n.prefix_namespace=")
                     .push_bind(namespace)
-                    .push(" AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting)")
+                    .push(" AND ").push(live_node!($backend))
                     .push(" ORDER BY n.prefix_item_count DESC,n.prefix_completed_at DESC,n.id DESC");
                 builder
                     .build_query_as::<(String, i64, i64)>()
@@ -1657,7 +1696,7 @@ impl TurnChainStore for SqlTurnChainStore {
             }};
         }
         let rows = match &self.backend {
-            Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, "VALUES "),
+            Backend::Sqlite(pool) => select!(pool, sqlx::Sqlite, sqlite, "VALUES "),
             Backend::Postgres(pool) if projection.context_fingerprints.len() >= PG_PREFIX_BATCH => {
                 postgres_prefix_batch(
                     pool,
@@ -1668,7 +1707,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 )
                 .await
             }
-            Backend::Postgres(pool) => select!(pool, sqlx::Postgres, ""),
+            Backend::Postgres(pool) => select!(pool, sqlx::Postgres, postgres, ""),
         }
         .map_err(storage)?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
@@ -1693,16 +1732,15 @@ impl TurnChainStore for SqlTurnChainStore {
     ) -> Result<Vec<ReusablePrefixCandidate>, TurnUnavailable> {
         let principal = principal.continuation_key();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let query = "SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes p \
+        macro_rules! children {
+            ($pool:expr,$backend:ident) => {
+                sqlx::query_as::<_, (String, i64, i64)>(concat!("SELECT n.id,n.prefix_item_count,",completed_at!($backend)," FROM turn_nodes p \
                      JOIN turn_nodes n ON n.parent_pk=p.node_pk AND n.scope_id=p.scope_id AND n.kind=p.kind \
                      WHERE p.id=$1 AND p.kind=$2 \
                        AND p.scope_id=(SELECT id FROM content_scopes WHERE principal=$3) \
                        AND n.prefix_controls_fingerprint=$4 \
-                       AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
-                     ORDER BY n.prefix_item_count DESC,n.node_pk DESC LIMIT $5";
-        macro_rules! children {
-            ($pool:expr) => {
-                sqlx::query_as::<_, (String, i64, i64)>(query)
+                       AND ",live_node!($backend)," \
+                     ORDER BY n.prefix_item_count DESC,n.node_pk DESC LIMIT $5"))
                     .bind(parent.as_str())
                     .bind(kind.as_str())
                     .bind(&principal)
@@ -1713,8 +1751,8 @@ impl TurnChainStore for SqlTurnChainStore {
             };
         }
         let rows = match &self.backend {
-            Backend::Sqlite(pool) => children!(pool),
-            Backend::Postgres(pool) => children!(pool),
+            Backend::Sqlite(pool) => children!(pool, sqlite),
+            Backend::Postgres(pool) => children!(pool, postgres),
         }
         .map_err(storage)?;
         rows.into_iter()
@@ -1760,8 +1798,7 @@ impl TurnChainStore for SqlTurnChainStore {
                 "SELECT n.id FROM turn_nodes n \
                  WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=$1) \
                    AND n.kind=$2 \
-                   AND n.created_at>=$3 \
-                   AND NOT EXISTS(SELECT 1 FROM turn_node_retention r WHERE r.node_pk=n.node_pk AND r.deleting) \
+                   AND n.created_at>=to_timestamp($3::bigint/1000.0) AND NOT n.deleting \
                  ORDER BY n.created_at DESC,n.node_pk DESC LIMIT $4",
             )
             .bind(&principal)
@@ -1785,12 +1822,13 @@ impl TurnChainStore for SqlTurnChainStore {
     ) -> Result<(), TurnUnavailable> {
         let stale = format!("{namespace_prefix}%");
         macro_rules! rebuild {
-            ($pool:expr, $fetch:ident, $restore:ident, $clear:ident, $update:ident, $lock:literal) => {{
-                let has_stale: bool = sqlx::query_scalar(PREFIX_REBUILD_STALE_EXISTS_SQL)
-                    .bind(&stale)
-                    .fetch_one($pool)
-                    .await
-                    .map_err(storage)?;
+            ($pool:expr, $backend:ident, $fetch:ident, $restore:ident, $clear:ident, $update:ident, $lock:literal) => {{
+                let has_stale: bool =
+                    sqlx::query_scalar(prefix_rebuild_stale_exists_sql!($backend))
+                        .bind(&stale)
+                        .fetch_one($pool)
+                        .await
+                        .map_err(storage)?;
                 if !has_stale {
                     return Ok(());
                 }
@@ -1802,7 +1840,7 @@ impl TurnChainStore for SqlTurnChainStore {
                         .map_err(storage)?;
                 }
                 let mut nodes: Vec<PrefixRebuildNode> =
-                    sqlx::query_as(PREFIX_REBUILD_ANCESTORS_SQL)
+                    sqlx::query_as(prefix_rebuild_ancestors_sql!($backend))
                         .bind(&stale)
                         .fetch_all(&mut *transaction)
                         .await
@@ -1860,6 +1898,7 @@ impl TurnChainStore for SqlTurnChainStore {
         match &self.backend {
             Backend::Sqlite(pool) => rebuild!(
                 pool,
+                sqlite,
                 fetch_rebuild_batch_sqlite,
                 restore_upgrade_cached_sqlite,
                 clear_prefixes_batch_sqlite,
@@ -1868,6 +1907,7 @@ impl TurnChainStore for SqlTurnChainStore {
             ),
             Backend::Postgres(pool) => rebuild!(
                 pool,
+                postgres,
                 fetch_rebuild_batch_postgres,
                 restore_upgrade_cached_postgres,
                 clear_prefixes_batch_postgres,

@@ -90,10 +90,18 @@ async fn open_storage_runtime(
             )
         }
         StorageBackendKind::Postgres => {
-            let backend_config = to_sql_backend_config(&config.storage.postgres, "postgres")?;
-            let postgres_storage = PostgresStorage::connect(backend_config).await?;
-            let pool = postgres_storage.pool().clone();
-            migrations::migrate_postgres_host(&pool, &diagnostics, host).await?;
+            anyhow::ensure!(
+                host.is_none(),
+                "v1 host migrations cannot run on PostgreSQL v2"
+            );
+            let db = stravia_db::DbPool::connect(pg_config(&config.storage.postgres)?).await?;
+            let pool = sqlx::PgPool::from_native(db.primary().clone());
+            check_pg_target(&pool).await?;
+            if db.has_dedicated_direct_pool() {
+                check_pg_target(&sqlx::PgPool::from_native(db.direct().clone())).await?;
+            }
+            let postgres_storage = Pg18DomainStore::new(db);
+            postgres_storage.bootstrap().await?;
             (
                 RuntimeStorageKind::Postgres,
                 Arc::new(postgres_storage),
@@ -1570,25 +1578,64 @@ impl Gateway {
     }
 }
 
-fn to_sql_backend_config(
-    config: &SqlStorageConfig,
-    backend: &str,
-) -> anyhow::Result<SqlBackendConfig> {
-    let url = config
-        .configured_url()
-        .with_context(|| format!("{backend} backend selected but storage url is empty"))?;
-    Ok(SqlBackendConfig {
-        url,
-        max_connections: config.max_connections,
-        min_connections: config.min_connections,
-        idle_timeout: config.idle_timeout,
-        ..Default::default()
-    })
+fn pg_config(config: &SqlStorageConfig) -> anyhow::Result<stravia_db::PgPoolConfig> {
+    let mut pg = stravia_db::PgPoolConfig::server(
+        config
+            .configured_url()
+            .context("postgres storage url is empty")?,
+    );
+    pg.direct_url.clone_from(&config.direct_url);
+    pg.max_connections = config.max_connections;
+    pg.min_connections = config.min_connections;
+    if let Some(timeout) = config.idle_timeout {
+        pg.idle_timeout_secs = timeout.as_secs();
+    }
+    Ok(pg)
+}
+
+async fn check_pg_target(pool: &Pool<Postgres>) -> anyhow::Result<()> {
+    let (version, legacy): (i32, bool) = sqlx::query_as(
+        "SELECT current_setting('server_version_num')::int,
+         to_regclass('_stravia_migrations') IS NULL AND
+         (to_regclass('_sqlx_migrations') IS NOT NULL OR to_regclass('providers') IS NOT NULL)",
+    )
+    .fetch_one(pool)
+    .await?;
+    validate_pg_target(version, legacy)
+}
+
+fn validate_pg_target(version: i32, legacy: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        version >= 180000,
+        "请先将外部 PostgreSQL 升级至 18 或更高版本后重启服务。当前 server_version_num={version}"
+    );
+    anyhow::ensure!(
+        !legacy,
+        "检测到 PostgreSQL v1 旧库。请先备份原库，使用 stravia-v1-to-v2 一次性迁移到全新的 PostgreSQL 18+ 空库，然后切换连接并重启。"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pg_target_requires_18_and_clean_migration() {
+        assert!(
+            validate_pg_target(160016, true)
+                .unwrap_err()
+                .to_string()
+                .contains("升级至 18")
+        );
+        assert!(
+            validate_pg_target(180007, true)
+                .unwrap_err()
+                .to_string()
+                .contains("stravia-v1-to-v2")
+        );
+        validate_pg_target(180000, false).unwrap();
+    }
 
     #[tokio::test]
     async fn postgres_external_cache_is_optional() -> anyhow::Result<()> {
@@ -1607,14 +1654,8 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated STRAVIA_TEST_POSTGRES_URL"]
-    async fn v1_postgres_gateway_starts_without_redis() -> anyhow::Result<()> {
-        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "gateway_no_redis",
-            4,
-        )
-        .await?;
+    async fn pg18_gateway_starts_without_redis() -> anyhow::Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let dir = tempfile::tempdir()?;
         let mut config = GatewayConfig {
             data_dir: dir.path().to_path_buf(),
@@ -1622,7 +1663,10 @@ mod tests {
             ..Default::default()
         };
         config.storage.backend = StorageBackendKind::Postgres;
-        config.storage.postgres.url = Some(isolated.isolated_url()?);
+        config.storage.postgres.url = Some(db.database_url().to_owned());
+        config.catalog_background_refresh = false;
+        config.marketplace_background_refresh = false;
+        config.allowance_background_refresh = false;
         let result = async {
             let gw = Gateway::new(config).await?;
             let previous = gw.model_cache.load_full();
@@ -1641,7 +1685,7 @@ mod tests {
             Ok(())
         }
         .await;
-        isolated.close().await?;
+        db.cleanup().await?;
         result
     }
 
@@ -1650,18 +1694,10 @@ mod tests {
     async fn gateway_stops_projection_on_shutdown_and_last_owner_drop() -> anyhow::Result<()> {
         use storage::pg18::routing_availability::{AVAILABILITY_CHANNEL, RoutingAvailability};
         use stravia_db::{PgNotifyHub, PgNotifySignal};
-        // Gateway 仍用 v1 存储，另用 v2 夹具验证挂接边界，不在 v1 上建任何 v2 表。
         let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let pool = db.pool();
         let hub = Arc::new(pool.connect_notify_hub().await?);
         hub.listen("shutdown_barrier").await?;
-        let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-        let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
-            &url,
-            "gateway_projection",
-            4,
-        )
-        .await?;
         for graceful in [true, false] {
             let directory = tempfile::tempdir()?;
             let mut config = GatewayConfig {
@@ -1669,7 +1705,7 @@ mod tests {
                 ..Default::default()
             };
             config.storage.backend = StorageBackendKind::Postgres;
-            config.storage.postgres.url = Some(isolated.isolated_url()?);
+            config.storage.postgres.url = Some(db.database_url().to_owned());
             let gw = Gateway::new(config).await?;
             let projection = Arc::new(RoutingAvailability::attach(pool.clone(), &hub).await?);
             gw.attach_pg18_availability(projection.clone())?;
@@ -1694,7 +1730,7 @@ mod tests {
             .context("listener released")?
             .shutdown()
             .await;
-        isolated.close().await
+        db.cleanup().await
     }
 
     #[tokio::test]

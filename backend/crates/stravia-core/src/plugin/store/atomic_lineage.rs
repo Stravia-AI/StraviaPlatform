@@ -165,7 +165,7 @@ pub(crate) async fn checkpoint_atomic_state_in_tx_postgres(
     checkpoint: &str,
     lease: &str,
 ) -> Result<(), PluginStorageError> {
-    let exists: Option<i64> = sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4 FOR UPDATE")
+    let exists: Option<i64> = sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at>to_timestamp($4::bigint/1000.0) FOR UPDATE")
         .bind(principal)
         .bind(admission)
         .bind(lease)
@@ -176,7 +176,7 @@ pub(crate) async fn checkpoint_atomic_state_in_tx_postgres(
     if exists.is_none() {
         return Err(PluginStorageError::StaleOperation);
     }
-    let inserted = sqlx::query("INSERT INTO vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at_ms,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,$5,(SELECT boundary_head FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3),(SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3)) ON CONFLICT(principal,checkpoint_id) DO NOTHING")
+    let inserted = sqlx::query("INSERT INTO vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,to_timestamp($5::bigint/1000.0),(SELECT boundary_head FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3),(SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3)) ON CONFLICT(principal,checkpoint_id) DO NOTHING")
         .bind(principal)
         .bind(checkpoint)
         .bind(admission)
@@ -349,10 +349,10 @@ impl PluginStore {
                     }
                 }
                 let changed = if renew {
-                    sqlx::query("UPDATE vendor_atomic_leases SET expires_at_ms=$4 WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$5")
+                    sqlx::query(if $pg { "UPDATE vendor_atomic_leases SET expires_at=to_timestamp($4::bigint/1000.0) WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at>to_timestamp($5::bigint/1000.0)" } else { "UPDATE vendor_atomic_leases SET expires_at_ms=$4 WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$5" })
                         .bind(principal).bind(admission).bind(lease).bind(now + 120_000).bind(now).execute(&mut *tx).await.map_err(storage_error)?.rows_affected()
                 } else {
-                    sqlx::query("INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) SELECT principal,admission_id,$3,$4 FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 ON CONFLICT DO NOTHING")
+                    sqlx::query(if $pg { "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at) SELECT principal,admission_id,$3,to_timestamp($4::bigint/1000.0) FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 ON CONFLICT DO NOTHING" } else { "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) SELECT principal,admission_id,$3,$4 FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2 ON CONFLICT DO NOTHING" })
                         .bind(principal).bind(admission).bind(lease).bind(now + 120_000).execute(&mut *tx).await.map_err(storage_error)?.rows_affected()
                 };
                 if changed != 1 { return Err(PluginStorageError::StaleOperation); }
@@ -484,7 +484,7 @@ impl PluginStore {
         expected_epoch: i64,
         prompt: crate::storage::PromptAdmission,
     ) -> anyhow::Result<(crate::storage::PromptAdmission, String, bool)> {
-        let mut job = admission::Admission {
+        let job = admission::Admission {
             forked_parent: false,
             prompt,
             parent_checkpoint,
@@ -494,12 +494,7 @@ impl PluginStore {
         match &self.backend {
             PluginStoreBackend::Memory(_) => anyhow::bail!("atomic prompt admission requires SQL"),
             PluginStoreBackend::Sqlite(pool) => self.sqlite_admissions.submit(pool, job).await,
-            PluginStoreBackend::Postgres(pool) => {
-                let mut tx = pool.begin_write().await?;
-                job.write_postgres(&mut tx).await?;
-                tx.commit().await?;
-                Ok((job.prompt, job.lease, job.forked_parent))
-            }
+            PluginStoreBackend::Postgres(_) => job.write_postgres(self.pg18_store()?).await,
         }
     }
 
@@ -547,12 +542,12 @@ impl PluginStore {
                         sqlx::query("INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) SELECT vendor_id,provider_id,principal,$3,cell_key,revision,payload,journal_head FROM vendor_atomic_checkpoint_cells WHERE principal=$1 AND checkpoint_id=$2")
                             .bind(principal).bind(parent).bind(admission).execute(&mut *tx).await.map_err(storage_error)?;
                     }
-                    sqlx::query("INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(principal).bind(admission).bind(chrono::Utc::now().timestamp_millis()).bind(current_epoch).bind(boundary_head).bind(model_turn_cursor).bind(branched).execute(&mut *tx).await.map_err(storage_error)?;
+                    sqlx::query(if $pg { "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,to_timestamp($3::bigint/1000.0),$4,$5,$6,$7)" } else { "INSERT INTO vendor_atomic_lineages(principal,admission_id,created_at_ms,history_epoch,boundary_head,model_turn_cursor,branched) VALUES($1,$2,$3,$4,$5,$6,$7)" }).bind(principal).bind(admission).bind(chrono::Utc::now().timestamp_millis()).bind(current_epoch).bind(boundary_head).bind(model_turn_cursor).bind(branched).execute(&mut *tx).await.map_err(storage_error)?;
                 } else if expected_epoch.is_some() {
                     let lineage_epoch: i64 = sqlx::query_scalar("SELECT history_epoch FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2").bind(principal).bind(admission).fetch_one(&mut *tx).await.map_err(storage_error)?;
                     if lineage_epoch != current_epoch { return Err(PluginStorageError::StaleOperation); }
                 }
-                let inserted = sqlx::query("INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+                let inserted = sqlx::query(if $pg { "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at) VALUES($1,$2,$3,to_timestamp($4::bigint/1000.0)) ON CONFLICT DO NOTHING" } else { "INSERT INTO vendor_atomic_leases(principal,admission_id,lease_id,expires_at_ms) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING" })
                     .bind(principal).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis() + 120_000).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
                 if inserted != 1 { return Err(PluginStorageError::StaleOperation); }
                 tx.commit().await.map_err(storage_error)?;
@@ -787,9 +782,9 @@ impl PluginStore {
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))").bind(principal).bind(admission).execute(&mut *tx).await.map_err(storage_error)?;
                 }
-                let exists: Option<i64> = sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4").bind(principal).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+                let exists: Option<i64> = sqlx::query_scalar(if $pg { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at>to_timestamp($4::bigint/1000.0)" } else { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4" }).bind(principal).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 if exists.is_none() { return Err(PluginStorageError::StaleOperation); }
-                let inserted = sqlx::query("INSERT INTO vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at_ms,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,$5,(SELECT boundary_head FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3),(SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3)) ON CONFLICT(principal,checkpoint_id) DO NOTHING")
+                let inserted = sqlx::query(if $pg { "INSERT INTO vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,to_timestamp($5::bigint/1000.0),(SELECT boundary_head FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3),(SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3)) ON CONFLICT(principal,checkpoint_id) DO NOTHING" } else { "INSERT INTO vendor_atomic_checkpoints(principal,checkpoint_id,admission_id,lease_id,created_at_ms,boundary_head,model_turn_cursor) VALUES($1,$2,$3,$4,$5,(SELECT boundary_head FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3),(SELECT model_turn_cursor FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$3)) ON CONFLICT(principal,checkpoint_id) DO NOTHING" })
                     .bind(principal).bind(checkpoint).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis()).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
                 if inserted != 1 { return Err(PluginStorageError::Changed); }
                 sqlx::query("INSERT INTO vendor_atomic_checkpoint_cells(principal,checkpoint_id,vendor_id,provider_id,cell_key,revision,payload,journal_head) SELECT principal,$3,vendor_id,provider_id,cell_key,revision,payload,journal_head FROM vendor_atomic_cells WHERE principal=$1 AND admission_id=$2")

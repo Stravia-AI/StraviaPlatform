@@ -165,34 +165,23 @@ backend!(
     [] as [&str; 0],
     ""
 );
-backend!(
-    scan_postgres,
-    collect_postgres,
-    prune_postgres,
-    crate::content_store::postgres::prune_scopes,
-    crate::content_store::postgres::enqueue_unreferenced,
-    sqlx::PgPool,
-    sqlx::PgConnection<'_>,
-    sqlx::Postgres,
-    [
-        "LOCK TABLE turn_nodes IN SHARE ROW EXCLUSIVE MODE",
-        crate::history_retention::PG_GC_LOCK
-    ],
-    " FOR UPDATE OF n SKIP LOCKED"
-);
 
 pub(super) async fn sweep(store: &SqlTurnChainStore, now: i64) -> anyhow::Result<u64> {
     let window = store.retention.window_millis();
-    match &store.backend {
-        Backend::Sqlite(pool) => scan_sqlite(pool, now, window).await?,
-        Backend::Postgres(pool) => scan_postgres(pool, now, window).await?,
-    }
+    let pool = match &store.backend {
+        Backend::Sqlite(pool) => pool,
+        Backend::Postgres(pool) => {
+            return crate::storage::pg18::Pg18DomainStore::collect_turns(
+                pool,
+                std::time::Duration::from_millis(window.try_into()?),
+            )
+            .await;
+        }
+    };
+    scan_sqlite(pool, now, window).await?;
     let mut removed = 0u64;
     loop {
-        let (visited, count, progress) = match &store.backend {
-            Backend::Sqlite(pool) => collect_sqlite(pool, now, window).await?,
-            Backend::Postgres(pool) => collect_postgres(pool, now, window).await?,
-        };
+        let (visited, count, progress) = collect_sqlite(pool, now, window).await?;
         removed = removed.saturating_add(count);
         if progress == 0 {
             if visited == 0 {
@@ -203,9 +192,6 @@ pub(super) async fn sweep(store: &SqlTurnChainStore, now: i64) -> anyhow::Result
     }
     // 节点回收只负责登记；正文在节点引用全部移除后重检并删除。
     // 依赖（Marker）释放的正文由 `HistoryMaintenance` 在最后再回收一次。
-    match &store.backend {
-        Backend::Sqlite(pool) => crate::content_store::sweep_sqlite(pool).await?,
-        Backend::Postgres(pool) => crate::content_store::sweep_postgres(pool).await?,
-    };
+    crate::content_store::sweep_sqlite(pool).await?;
     Ok(removed)
 }

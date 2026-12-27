@@ -16,7 +16,9 @@ use stravia_core::{
     data_paths::{DataPaths, sqlite_sidecar},
     startup_progress,
 };
-use stravia_db::{PgPoolConfig, baseline::check_ce_migrations_applied};
+#[cfg(test)]
+use stravia_db::PgPoolConfig;
+use stravia_db::baseline::check_ce_migrations_applied;
 use stravia_v1_to_v2::{
     MigrationError as Error, MigrationProgress, MigrationSource, MigrationStage, Progress,
     orchestrator::{
@@ -33,7 +35,7 @@ type Result<T> = std::result::Result<T, Error>;
 // SHA-256("stravia:ce:sqlite-to-pg18:v2") 前 8 字节按大端有符号数解释。
 const LOCK: i64 = i64::from_be_bytes(0xfdee_2353_6ff6_fdfdu64.to_be_bytes());
 const STATE: &str = "pg-state.json";
-pub(super) const V2_ONLY: &str = "PostgreSQL v2 detected; refusing v1 Gateway migrations. Start a v2-capable server with this database.";
+pub(super) const MISSING_TARGET: &str = "Existing PostgreSQL data detected. Restore the embedded PostgreSQL 18 runtime or configure the migrated database before startup.";
 
 fn unsupported(message: &str) -> Error {
     Error::Unsupported {
@@ -46,39 +48,18 @@ fn database<E>(_: E) -> Error {
     }
 }
 
-pub(super) async fn guard_v1_gateway(
-    target: &PgPoolConfig,
-    purpose: super::GatewayPurpose,
-) -> anyhow::Result<Pg> {
-    let mut db = direct_session(target.effective_direct_url()).await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_catalog.pg_try_advisory_lock_shared($1)")
-        .bind(LOCK)
-        .persistent(false)
-        .fetch_one(&mut db)
-        .await
-        .map_err(database)?;
+pub(super) async fn require_existing(url: &str) -> anyhow::Result<()> {
+    let mut db = direct_session(url).await?;
+    let existing: bool =
+        sqlx::query_scalar("SELECT to_regclass('_stravia_migrations') IS NOT NULL")
+            .fetch_one(&mut db)
+            .await
+            .map_err(database)?;
     anyhow::ensure!(
-        locked,
-        "SQLite migration in progress; wait for the upgrade before starting a v1 Gateway"
+        existing,
+        "Admin recovery requires an existing v2 PostgreSQL database; no schema was created"
     );
-    let (v2, v1): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('public._stravia_migrations') IS NOT NULL
-         OR to_regclass('_stravia_migrations') IS NOT NULL
-         OR to_regclass('public._stravia_ee_migrations') IS NOT NULL,
-         to_regclass('_sqlx_migrations') IS NOT NULL",
-    )
-    .persistent(false)
-    .fetch_one(&mut db)
-    .await
-    .map_err(database)?;
-    anyhow::ensure!(!v2, V2_ONLY);
-    if matches!(purpose, super::GatewayPurpose::RecoverAdmin) {
-        anyhow::ensure!(
-            v1,
-            "Admin recovery requires an existing v1 PostgreSQL database; no schema was created"
-        );
-    }
-    Ok(db)
+    Ok(())
 }
 
 fn read_state(root: &Path) -> Result<Value> {

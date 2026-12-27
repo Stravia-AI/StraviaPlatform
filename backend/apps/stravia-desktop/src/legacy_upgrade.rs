@@ -46,12 +46,6 @@ impl UpgradeFailure {
         (Uuid::parse_str(id).ok()?.to_string() == id).then_some(name)
     }
 
-    pub(crate) fn unsupported_gateway() -> Self {
-        Self::new(
-            "unsupported",
-            "This data directory requires a gateway with PostgreSQL 18 v2 storage support. The legacy database was not opened.",
-        )
-    }
     pub(crate) fn missing_runtime() -> Self {
         Self::new(
             "pg_sidecar",

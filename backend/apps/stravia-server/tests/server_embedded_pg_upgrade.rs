@@ -195,22 +195,27 @@ async fn missing_config_wal_upgrade_is_observable_and_never_handed_to_v1() -> Re
         );
         let text = events.text().await?;
         redacted(&text);
-        assert!(text.contains("upgrade_") && text.contains("failed"));
+        assert!(text.contains("upgrade_") && text.contains("ready"));
         Ok::<_, anyhow::Error>(())
     };
     let (result, observed) = timeout(Duration::from_secs(120), async {
         tokio::join!(app.prepare(), observe)
     })
     .await?;
-    let error = result.expect_err("v1 must not open v2");
-    assert!(error.to_string().contains("refusing v1 Gateway"), "{error}");
+    assert!(result?.is_some());
     observed?;
     server.shutdown().await?;
     app.shutdown().await;
     published(root)?;
-    let state = fs::read(root.join("pg-state.json"))?;
-    failure(root, "refusing v1 Gateway").await?;
-    assert!(state == fs::read(root.join("pg-state.json"))?);
+    let state: Value = serde_json::from_slice(&fs::read(root.join("pg-state.json"))?)?;
+    let mut restart = startup(root)?;
+    assert!(restart.prepare().await?.is_some());
+    restart.shutdown().await;
+    let after: Value = serde_json::from_slice(&fs::read(root.join("pg-state.json"))?)?;
+    assert_eq!(
+        state["migration_from_sqlite"],
+        after["migration_from_sqlite"]
+    );
     assert!(!DataPaths::new(root).server_config().exists());
     assert_eq!(before, hashes(root)?);
     source.close().await;
@@ -264,16 +269,48 @@ async fn sigterm_reaps_staging_then_restart_retries_once() -> Result<()> {
             .success()
     );
     assert_eq!(before, hashes(root)?);
-    let logs = output(packaged_host(root, prefix.path()).spawn()?).await?;
-    assert!(logs.contains("refusing v1 Gateway"));
+    let mut restarted = packaged_host(root, prefix.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    timeout(Duration::from_secs(120), async {
+        loop {
+            anyhow::ensure!(
+                restarted.try_wait()?.is_none(),
+                "server quit before cutover"
+            );
+            if root.join("pg-data/18/postmaster.pid").is_file()
+                && root.join("pg-run/.s.PGSQL.5432").exists()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(restarted.id().context("server pid")?.to_string())
+            .status()
+            .await?
+            .success()
+    );
+    timeout(Duration::from_secs(45), restarted.wait()).await??;
     published(root)?;
-    recover(root, prefix.path(), "refusing v1 Gateway").await?;
+    recover(root, prefix.path(), "Complete the SQLite upgrade").await?;
     fs::rename(
         DataPaths::new(root).server_config(),
         root.join("saved.toml"),
     )?;
     recover(root, prefix.path(), "server configuration does not exist").await?;
-    assert!(output(host(root)?).await?.contains("refusing v1 Gateway"));
+    failure(root, "Restore the embedded PostgreSQL").await?;
+    assert!(
+        output(host(root)?)
+            .await?
+            .contains("Restore the embedded PostgreSQL")
+    );
     assert_eq!(before, hashes(root)?);
     source.close().await;
     Ok(())

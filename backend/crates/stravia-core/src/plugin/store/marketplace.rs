@@ -89,10 +89,11 @@ impl PluginStore {
     pub async fn list_sources(&self) -> Result<Vec<PluginSourceSummary>> {
         macro_rules! load {
             ($pool:expr) => {{
-                let rows: Vec<String> =
-                    sqlx::query_scalar("SELECT source_json FROM vendor_plugin_sources ORDER BY id")
-                        .fetch_all($pool)
-                        .await?;
+                let rows: Vec<String> = sqlx::query_scalar(
+                    "SELECT CAST(source_json AS TEXT) FROM vendor_plugin_sources ORDER BY id",
+                )
+                .fetch_all($pool)
+                .await?;
                 rows.into_iter()
                     .map(|row| {
                         serde_json::from_str(&row).context("invalid persisted plugin source")
@@ -118,11 +119,12 @@ impl PluginStore {
     pub async fn get_source(&self, id: &str) -> Result<Option<PluginSourceSummary>> {
         macro_rules! load {
             ($pool:expr) => {{
-                let row: Option<String> =
-                    sqlx::query_scalar("SELECT source_json FROM vendor_plugin_sources WHERE id=$1")
-                        .bind(id)
-                        .fetch_optional($pool)
-                        .await?;
+                let row: Option<String> = sqlx::query_scalar(
+                    "SELECT CAST(source_json AS TEXT) FROM vendor_plugin_sources WHERE id=$1",
+                )
+                .bind(id)
+                .fetch_optional($pool)
+                .await?;
                 row.map(|s| serde_json::from_str(&s).context("invalid persisted plugin source"))
                     .transpose()
             }};
@@ -241,7 +243,7 @@ impl PluginStore {
             let row: Option<String> = sqlx::query_scalar($lock).bind(&expected.id).fetch_optional(&mut *tx).await?;
             let mut source: PluginSourceSummary = serde_json::from_str(&row.ok_or(PluginStorageError::Changed)?)?;
             apply(&mut source)?;
-            sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, enabled=$3 WHERE id=$1")
+            sqlx::query(if self.pg18_pool.is_some() { "UPDATE vendor_plugin_sources SET source_json=$2::text::jsonb, enabled=$3 WHERE id=$1" } else { "UPDATE vendor_plugin_sources SET source_json=$2, enabled=$3 WHERE id=$1" })
                 .bind(&source.id).bind(serde_json::to_string(&source)?).bind(source.enabled).execute(&mut *tx).await?;
             if auto_update == Some(false) || supersede {
                 sqlx::query($clear).bind(super::automatic::BATCH_PREFIX).bind(&source.id).execute(&mut *tx).await?;
@@ -289,7 +291,7 @@ impl PluginStore {
                 "DELETE FROM settings WHERE name IN (SELECT $1 || vendor_id FROM vendor_plugins WHERE source='marketplace' AND origin::jsonb->>'source_id'=$2)",
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
                 "INSERT INTO settings (name,value,updated_at) VALUES ('vendor_plugin_auto_update_revision','1',CURRENT_TIMESTAMP) ON CONFLICT(name) DO UPDATE SET value=(CASE WHEN settings.value ~ '^[0-9]+$' THEN settings.value::bigint ELSE 0 END+1)::text,updated_at=EXCLUDED.updated_at",
-                "SELECT source_json FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT source_json::text FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
     }
@@ -359,10 +361,10 @@ impl PluginStore {
         macro_rules! put { ($pool:expr) => {{
             let mut tx = $pool.begin_write().await?;
             let result = if let Some(old) = &expected_json {
-                sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8")
+                sqlx::query(if self.pg18_pool.is_some() { "UPDATE vendor_plugin_sources SET source_json=$2::text::jsonb, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8::text::jsonb" } else { "UPDATE vendor_plugin_sources SET source_json=$2, repository_id=$3, repository=$4, fingerprint=$5, trust_revision=$6, enabled=$7 WHERE id=$1 AND source_json=$8" })
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).bind(old).execute(&mut *tx).await?
             } else {
-                sqlx::query("INSERT INTO vendor_plugin_sources (id,source_json,repository_id,repository,fingerprint,trust_revision,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
+                sqlx::query(if self.pg18_pool.is_some() { "INSERT INTO vendor_plugin_sources (id,source_json,repository_id,repository,fingerprint,trust_revision,enabled) VALUES ($1,$2::text::jsonb,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING" } else { "INSERT INTO vendor_plugin_sources (id,source_json,repository_id,repository,fingerprint,trust_revision,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING" })
                     .bind(&source.id).bind(&json).bind(source.repository_id.to_string()).bind(&source.repository).bind(&source.fingerprint).bind(source.trust_revision).bind(source.enabled).execute(&mut *tx).await?
             };
             anyhow::ensure!(result.rows_affected() == 1, PluginStorageError::Changed);
@@ -415,12 +417,15 @@ impl PluginStore {
         macro_rules! delete {
             ($pool:expr) => {{
                 let mut tx = $pool.begin_write().await?;
-                let result =
-                    sqlx::query("DELETE FROM vendor_plugin_sources WHERE id=$1 AND source_json=$2")
-                        .bind(id)
-                        .bind(&json)
-                        .execute(&mut *tx)
-                        .await?;
+                let result = sqlx::query(if self.pg18_pool.is_some() {
+                    "DELETE FROM vendor_plugin_sources WHERE id=$1 AND source_json=$2::text::jsonb"
+                } else {
+                    "DELETE FROM vendor_plugin_sources WHERE id=$1 AND source_json=$2"
+                })
+                .bind(id)
+                .bind(&json)
+                .execute(&mut *tx)
+                .await?;
                 anyhow::ensure!(result.rows_affected() == 1, PluginStorageError::Changed);
                 tx.commit().await?;
                 Ok(())
@@ -452,7 +457,7 @@ impl PluginStore {
 
     pub async fn list_catalogs(&self, source_id: &str) -> Result<Vec<CachedCatalog>> {
         macro_rules! load { ($pool:expr) => {{
-            let rows: Vec<String> = sqlx::query_scalar("SELECT catalog_json FROM vendor_plugin_catalogs WHERE source_id=$1 ORDER BY release_id").bind(source_id).fetch_all($pool).await?;
+            let rows: Vec<String> = sqlx::query_scalar("SELECT CAST(catalog_json AS TEXT) FROM vendor_plugin_catalogs WHERE source_id=$1 ORDER BY release_id").bind(source_id).fetch_all($pool).await?;
             rows.into_iter().map(|row| serde_json::from_str(&row).context("invalid persisted catalog")).collect()
         }} }
         match &self.backend {
@@ -527,7 +532,7 @@ impl PluginStore {
                 sqlx::query($enqueue).bind(super::automatic::BATCH_PREFIX).bind(batch)
                     .bind(serde_json::to_string(&[&source.id])?).execute(&mut *tx).await?;
             }
-            let generation: i64 = sqlx::query_scalar("UPDATE vendor_plugin_check_sequence SET generation=generation+1 WHERE id=1 RETURNING generation").fetch_one(&mut *tx).await?;
+            let generation: i64 = sqlx::query_scalar(if self.pg18_pool.is_some() { "SELECT nextval('vendor_plugin_check_seq')" } else { "UPDATE vendor_plugin_check_sequence SET generation=generation+1 WHERE id=1 RETURNING generation" }).fetch_one(&mut *tx).await?;
             sqlx::query("UPDATE vendor_plugin_sources SET check_generation=$2 WHERE id=$1").bind(&expected.id).bind(generation).execute(&mut *tx).await?;
             tx.commit().await?; Ok(generation)
         }} }
@@ -584,7 +589,7 @@ impl PluginStore {
                 "SELECT pg_advisory_xact_lock(7342179085017261)",
                 "SELECT b.value FROM vendor_plugins p LEFT JOIN settings b ON b.name=($1 || p.vendor_id) WHERE p.source='marketplace' AND p.origin::jsonb->>'source_id'=$2",
                 ENQUEUE_POSTGRES,
-                "SELECT source_json, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT source_json::text, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
     }
@@ -622,9 +627,9 @@ impl PluginStore {
             ensure_current(&source, expected.trust_revision)?;
             anyhow::ensure!(source.enabled == expected.enabled && source.include_prerelease == expected.include_prerelease, PluginStorageError::Changed);
             source.checked_at = Some(checked_at); source.succeeded_at = Some(checked_at); source.mirrored = Some(mirrored); if !source.error.as_ref().is_some_and(|error| error.code == "key_changed") { source.error = None; }
-            sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2, incomplete=$3 WHERE id=$1").bind(source_id).bind(serde_json::to_string(&source)?).bind(incomplete).execute(&mut *tx).await?;
+            sqlx::query(if self.pg18_pool.is_some() { "UPDATE vendor_plugin_sources SET source_json=$2::text::jsonb, incomplete=$3 WHERE id=$1" } else { "UPDATE vendor_plugin_sources SET source_json=$2, incomplete=$3 WHERE id=$1" }).bind(source_id).bind(serde_json::to_string(&source)?).bind(incomplete).execute(&mut *tx).await?;
             sqlx::query("DELETE FROM vendor_plugin_catalogs WHERE source_id=$1").bind(source_id).execute(&mut *tx).await?;
-            for (id, json) in &encoded { sqlx::query("INSERT INTO vendor_plugin_catalogs (source_id,release_id,catalog_json) VALUES ($1,$2,$3)").bind(source_id).bind(id).bind(json).execute(&mut *tx).await?; }
+            for (id, json) in &encoded { sqlx::query(if self.pg18_pool.is_some() { "INSERT INTO vendor_plugin_catalogs (source_id,release_id,catalog_json) VALUES ($1,$2,$3::text::jsonb)" } else { "INSERT INTO vendor_plugin_catalogs (source_id,release_id,catalog_json) VALUES ($1,$2,$3)" }).bind(source_id).bind(id).bind(json).execute(&mut *tx).await?; }
             tx.commit().await?; Ok(())
         }} }
         match &self.backend {
@@ -667,7 +672,7 @@ impl PluginStore {
             ),
             PluginStoreBackend::Postgres(pool) => replace!(
                 pool,
-                "SELECT source_json, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT source_json::text, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
     }
@@ -718,11 +723,15 @@ impl PluginStore {
                 let mut source: PluginSourceSummary = serde_json::from_str(&json)?;
                 ensure_current(&source, expected_trust_revision)?;
                 update(&mut source, checked_at, mirrored, error);
-                sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2 WHERE id=$1")
-                    .bind(source_id)
-                    .bind(serde_json::to_string(&source)?)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(if self.pg18_pool.is_some() {
+                    "UPDATE vendor_plugin_sources SET source_json=$2::text::jsonb WHERE id=$1"
+                } else {
+                    "UPDATE vendor_plugin_sources SET source_json=$2 WHERE id=$1"
+                })
+                .bind(source_id)
+                .bind(serde_json::to_string(&source)?)
+                .execute(&mut *tx)
+                .await?;
                 tx.commit().await?;
                 Ok(())
             }};
@@ -750,7 +759,7 @@ impl PluginStore {
             ),
             PluginStoreBackend::Postgres(pool) => record!(
                 pool,
-                "SELECT source_json, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT source_json::text, check_generation FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
     }
@@ -795,11 +804,15 @@ impl PluginStore {
                     old_fingerprint,
                     new_fingerprint,
                 )?;
-                sqlx::query("UPDATE vendor_plugin_sources SET source_json=$2 WHERE id=$1")
-                    .bind(source_id)
-                    .bind(serde_json::to_string(&source)?)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(if self.pg18_pool.is_some() {
+                    "UPDATE vendor_plugin_sources SET source_json=$2::text::jsonb WHERE id=$1"
+                } else {
+                    "UPDATE vendor_plugin_sources SET source_json=$2 WHERE id=$1"
+                })
+                .bind(source_id)
+                .bind(serde_json::to_string(&source)?)
+                .execute(&mut *tx)
+                .await?;
                 tx.commit().await?;
                 Ok(())
             }};
@@ -820,7 +833,7 @@ impl PluginStore {
             ),
             PluginStoreBackend::Postgres(pool) => mark_sql!(
                 pool,
-                "SELECT source_json FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
+                "SELECT source_json::text FROM vendor_plugin_sources WHERE id=$1 FOR UPDATE"
             ),
         }
     }
@@ -1263,6 +1276,14 @@ mod tests {
         plugin.origin = Some(serde_json::to_string(&new_origin)?);
         store.install(&plugin, None, &[]).await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn pg18_cache_and_ledger_regressions() -> Result<()> {
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+        let store = PluginStore::pg18(db.pool().clone());
+        cache_and_ledger_regressions(&store).await?;
+        db.cleanup().await
     }
 
     #[tokio::test]

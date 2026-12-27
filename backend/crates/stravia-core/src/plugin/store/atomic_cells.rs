@@ -7,7 +7,7 @@ use super::{
 
 type AtomicLoadRow = (i64, Option<i64>, Option<Vec<u8>>, Option<String>);
 
-const ATOMIC_LOAD_SQL: &str = "WITH args AS (SELECT CAST($1 AS TEXT) AS provider_id, CAST($2 AS TEXT) AS vendor_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS TEXT) AS cell_key, CAST($7 AS BIGINT) AS now_ms, CAST($8 AS BIGINT) AS fence) SELECT v.data_epoch, c.revision, c.payload, c.journal_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) LEFT JOIN vendor_atomic_cells c ON c.provider_id=a.provider_id AND c.vendor_id=a.vendor_id AND c.principal=a.principal AND c.admission_id=a.admission_id AND c.cell_key=a.cell_key WHERE (a.fence IS NULL OR EXISTS (SELECT 1 FROM vendor_atomic_provider_fences f WHERE f.provider_id=a.provider_id AND f.generation=a.fence)) AND (a.principal='' OR EXISTS (SELECT 1 FROM vendor_atomic_leases l WHERE l.principal=a.principal AND l.admission_id=a.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms))";
+macro_rules! atomic_load_sql { ($expiry:literal) => { concat!("WITH args AS (SELECT CAST($1 AS TEXT) AS provider_id, CAST($2 AS TEXT) AS vendor_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS TEXT) AS cell_key, CAST($7 AS BIGINT) AS now_ms, CAST($8 AS BIGINT) AS fence) SELECT v.data_epoch, c.revision, c.payload, c.journal_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) LEFT JOIN vendor_atomic_cells c ON c.provider_id=a.provider_id AND c.vendor_id=a.vendor_id AND c.principal=a.principal AND c.admission_id=a.admission_id AND c.cell_key=a.cell_key WHERE (a.fence IS NULL OR EXISTS (SELECT 1 FROM vendor_atomic_provider_fences f WHERE f.provider_id=a.provider_id AND f.generation=a.fence)) AND (a.principal='' OR EXISTS (SELECT 1 FROM vendor_atomic_leases l WHERE l.principal=a.principal AND l.admission_id=a.admission_id AND l.lease_id=a.lease_id AND ", $expiry, "))") }; }
 
 fn atomic_load_result(
     row: Option<AtomicLoadRow>,
@@ -37,7 +37,7 @@ type BoundaryRow = (
     Option<Vec<u8>>,
 );
 
-const BOUNDARY_CANDIDATES_SQL: &str = "WITH RECURSIVE args AS (SELECT CAST($1 AS TEXT) AS vendor_id, CAST($2 AS TEXT) AS provider_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS BIGINT) AS now_ms), valid AS (SELECT g.boundary_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) JOIN vendor_atomic_lineages g ON g.principal=a.principal AND g.admission_id=a.admission_id JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id AND l.lease_id=a.lease_id AND l.expires_at_ms>a.now_ms), chain AS (SELECT f.*, 0 AS depth FROM vendor_atomic_boundary_facts f JOIN valid v ON f.node_id=v.boundary_head JOIN args a ON f.principal=a.principal UNION ALL SELECT f.*, c.depth+1 FROM vendor_atomic_boundary_facts f JOIN chain c ON f.node_id=c.previous_id JOIN args a ON f.principal=a.principal) SELECT c.boundary_id,c.window_id,c.source_admission_id,c.source_item_gap,c.source_unit_gap,c.prefix_hash,c.controls_hash FROM valid v CROSS JOIN args a LEFT JOIN chain c ON c.vendor_id=a.vendor_id AND c.provider_id=a.provider_id AND c.provider_fence=(SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=a.provider_id) ORDER BY c.depth DESC";
+macro_rules! boundary_candidates_sql { ($expiry:literal) => { concat!("WITH RECURSIVE args AS (SELECT CAST($1 AS TEXT) AS vendor_id, CAST($2 AS TEXT) AS provider_id, CAST($3 AS TEXT) AS principal, CAST($4 AS TEXT) AS admission_id, CAST($5 AS TEXT) AS lease_id, CAST($6 AS BIGINT) AS now_ms), valid AS (SELECT g.boundary_head FROM args a JOIN providers p ON p.id=a.provider_id AND p.vendor=a.vendor_id JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) JOIN vendor_atomic_lineages g ON g.principal=a.principal AND g.admission_id=a.admission_id JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id AND l.lease_id=a.lease_id AND ", $expiry, "), chain AS (SELECT f.*, 0 AS depth FROM vendor_atomic_boundary_facts f JOIN valid v ON f.node_id=v.boundary_head JOIN args a ON f.principal=a.principal UNION ALL SELECT f.*, c.depth+1 FROM vendor_atomic_boundary_facts f JOIN chain c ON f.node_id=c.previous_id JOIN args a ON f.principal=a.principal) SELECT c.boundary_id,c.window_id,c.source_admission_id,c.source_item_gap,c.source_unit_gap,c.prefix_hash,c.controls_hash FROM valid v CROSS JOIN args a LEFT JOIN chain c ON c.vendor_id=a.vendor_id AND c.provider_id=a.provider_id AND c.provider_fence=(SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=a.provider_id) ORDER BY c.depth DESC") }; }
 
 fn decode_boundary_rows(
     rows: Vec<BoundaryRow>,
@@ -81,7 +81,7 @@ impl PluginStore {
         provider: &str,
         epoch: i64,
     ) -> Result<i64, PluginStorageError> {
-        const EXISTING: &str = "SELECT v.data_epoch, f.generation FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) LEFT JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2";
+        const EXISTING: &str = "SELECT v.data_epoch, f.generation FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) LEFT JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2";
         macro_rules! open {
             ($pool:expr, $gate:literal, $revision:literal, $pg:expr) => {{
                 // The snapshot validates owner, epoch and fence together. A later reset
@@ -99,7 +99,7 @@ impl PluginStore {
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('provider:' || $1),hashtext($2))").bind(vendor).bind(provider).execute(&mut *tx).await.map_err(storage_error)?;
                 }
-                let valid: Option<i64> = sqlx::query_scalar("SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2")
+                let valid: Option<i64> = sqlx::query_scalar("SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2")
                     .bind(provider).bind(vendor).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 if valid != Some(epoch) { return Err(PluginStorageError::StaleOperation); }
                 let existing: Option<i64> = sqlx::query_scalar("SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=$1").bind(provider).fetch_optional(&mut *tx).await.map_err(storage_error)?;
@@ -159,7 +159,7 @@ impl PluginStore {
             PluginStoreBackend::Postgres(pool) => open!(
                 pool,
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
-                "SELECT nextval('vendor_atomic_revision_seq')",
+                "SELECT 1::bigint",
                 true
             ),
         }
@@ -172,7 +172,7 @@ impl PluginStore {
         epoch: i64,
         fence: i64,
     ) -> Result<(), PluginStorageError> {
-        const SQL: &str = "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2 AND f.generation=$3";
+        const SQL: &str = "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2 AND f.generation=$3";
         let valid = match &self.backend {
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
@@ -261,29 +261,32 @@ impl PluginStore {
                 Ok(candidates)
             }
             PluginStoreBackend::Sqlite(pool) => {
-                let rows: Vec<BoundaryRow> = sqlx::query_as(BOUNDARY_CANDIDATES_SQL)
-                    .bind(vendor)
-                    .bind(provider)
-                    .bind(principal)
-                    .bind(admission)
-                    .bind(lease)
-                    .bind(chrono::Utc::now().timestamp_millis())
-                    .fetch_all(pool)
-                    .await
-                    .map_err(storage_error)?;
+                let rows: Vec<BoundaryRow> =
+                    sqlx::query_as(boundary_candidates_sql!("l.expires_at_ms>a.now_ms"))
+                        .bind(vendor)
+                        .bind(provider)
+                        .bind(principal)
+                        .bind(admission)
+                        .bind(lease)
+                        .bind(chrono::Utc::now().timestamp_millis())
+                        .fetch_all(pool)
+                        .await
+                        .map_err(storage_error)?;
                 decode_boundary_rows(rows)
             }
             PluginStoreBackend::Postgres(pool) => {
-                let rows: Vec<BoundaryRow> = sqlx::query_as(BOUNDARY_CANDIDATES_SQL)
-                    .bind(vendor)
-                    .bind(provider)
-                    .bind(principal)
-                    .bind(admission)
-                    .bind(lease)
-                    .bind(chrono::Utc::now().timestamp_millis())
-                    .fetch_all(pool)
-                    .await
-                    .map_err(storage_error)?;
+                let rows: Vec<BoundaryRow> = sqlx::query_as(boundary_candidates_sql!(
+                    "l.expires_at>to_timestamp(a.now_ms/1000.0)"
+                ))
+                .bind(vendor)
+                .bind(provider)
+                .bind(principal)
+                .bind(admission)
+                .bind(lease)
+                .bind(chrono::Utc::now().timestamp_millis())
+                .fetch_all(pool)
+                .await
+                .map_err(storage_error)?;
                 decode_boundary_rows(rows)
             }
         }
@@ -449,39 +452,42 @@ impl PluginStore {
                     ));
                 }
                 PluginStoreBackend::Sqlite(pool) => {
-                    let row: Option<AtomicLoadRow> = sqlx::query_as(ATOMIC_LOAD_SQL)
-                        .bind(provider_id)
-                        .bind(vendor_id)
-                        .bind(principal)
-                        .bind(admission)
-                        .bind(lease)
-                        .bind(key)
-                        .bind(chrono::Utc::now().timestamp_millis())
-                        .bind(provider_fence)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(storage_error)?;
+                    let row: Option<AtomicLoadRow> =
+                        sqlx::query_as(atomic_load_sql!("l.expires_at_ms>a.now_ms"))
+                            .bind(provider_id)
+                            .bind(vendor_id)
+                            .bind(principal)
+                            .bind(admission)
+                            .bind(lease)
+                            .bind(key)
+                            .bind(chrono::Utc::now().timestamp_millis())
+                            .bind(provider_fence)
+                            .fetch_optional(pool)
+                            .await
+                            .map_err(storage_error)?;
                     return atomic_load_result(row, data_epoch);
                 }
                 PluginStoreBackend::Postgres(pool) => {
-                    let row: Option<AtomicLoadRow> = sqlx::query_as(ATOMIC_LOAD_SQL)
-                        .bind(provider_id)
-                        .bind(vendor_id)
-                        .bind(principal)
-                        .bind(admission)
-                        .bind(lease)
-                        .bind(key)
-                        .bind(chrono::Utc::now().timestamp_millis())
-                        .bind(provider_fence)
-                        .fetch_optional(pool)
-                        .await
-                        .map_err(storage_error)?;
+                    let row: Option<AtomicLoadRow> = sqlx::query_as(atomic_load_sql!(
+                        "l.expires_at>to_timestamp(a.now_ms/1000.0)"
+                    ))
+                    .bind(provider_id)
+                    .bind(vendor_id)
+                    .bind(principal)
+                    .bind(admission)
+                    .bind(lease)
+                    .bind(key)
+                    .bind(chrono::Utc::now().timestamp_millis())
+                    .bind(provider_fence)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(storage_error)?;
                     return atomic_load_result(row, data_epoch);
                 }
             }
         }
         macro_rules! sql {
-            ($pool:expr, $lock:literal, $owner:literal, $revision:literal, $pg:expr) => {{
+            ($pool:expr, $lock:literal, $owner:literal, $pg:expr) => {{
                 let mut tx = $pool.begin_write().await.map_err(storage_error)?;
                 sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
                 if $pg {
@@ -496,7 +502,7 @@ impl PluginStore {
                     if current != Some(fence) { return Err(PluginStorageError::StaleOperation); }
                 }
                 if !principal.is_empty() {
-                    let exists: Option<i64> = sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4")
+                    let exists: Option<i64> = sqlx::query_scalar(if $pg { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at>to_timestamp($4::bigint/1000.0)" } else { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4" })
                         .bind(principal).bind(admission).bind(lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                     if exists.is_none() { return Err(PluginStorageError::StaleOperation); }
                 }
@@ -511,7 +517,11 @@ impl PluginStore {
                                 .bind(vendor_id).bind(provider_id).bind(principal).bind(admission).fetch_one(&mut *tx).await.map_err(storage_error)?;
                             if count >= 16 { return Err(PluginStorageError::Limit); }
                         }
-                        let revision: i64 = sqlx::query_scalar($revision).fetch_one(&mut *tx).await.map_err(storage_error)?;
+                        let revision: i64 = if $pg {
+                            i64::try_from(snapshot.revision).ok().and_then(|r| r.checked_add(1)).ok_or(PluginStorageError::Storage)?
+                        } else {
+                            sqlx::query_scalar("UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision").fetch_one(&mut *tx).await.map_err(storage_error)?
+                        };
                         sqlx::query("INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(vendor_id,provider_id,principal,admission_id,cell_key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,journal_head=NULL")
                             .bind(vendor_id).bind(provider_id).bind(principal).bind(admission).bind(key).bind(revision).bind(payload).execute(&mut *tx).await.map_err(storage_error)?;
                         changed = true;
@@ -603,15 +613,13 @@ impl PluginStore {
             PluginStoreBackend::Sqlite(pool) => sql!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
-                "UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
                 false
             ),
             PluginStoreBackend::Postgres(pool) => sql!(
                 pool,
                 "SELECT pg_advisory_xact_lock_shared(7342179085017261)",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
-                "SELECT nextval('vendor_atomic_revision_seq')",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
                 true
             ),
         }

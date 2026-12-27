@@ -265,14 +265,8 @@ async fn mark_deleting(store: &SqlTurnChainStore, id: &TurnNodeId) {
             writer.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            sqlx::query(queue)
-                .bind(id.as_str())
-                .execute(pool)
-                .await
-                .unwrap();
             sqlx::query(
-                "UPDATE turn_node_retention SET deleting = TRUE \
-                 WHERE node_pk = (SELECT node_pk FROM turn_nodes WHERE id = $1)",
+                "UPDATE turn_nodes SET deleting = TRUE, gc_candidate_at=clock_timestamp() WHERE id = $1",
             )
             .bind(id.as_str())
             .execute(pool)
@@ -295,7 +289,7 @@ async fn set_node_created_at(store: &SqlTurnChainStore, id: &TurnNodeId, created
             writer.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            sqlx::query("UPDATE turn_nodes SET created_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE turn_nodes SET created_at=to_timestamp($2::bigint/1000.0),gc_candidate_at=clock_timestamp() WHERE id=$1")
                 .bind(id.as_str())
                 .bind(created_at)
                 .execute(pool)
@@ -333,7 +327,7 @@ async fn assert_redaction_references_contract(store: &SqlTurnChainStore) {
                 writer.commit().await.unwrap();
             }
             Backend::Postgres(pool) => {
-                sqlx::query(insert)
+                sqlx::query("INSERT INTO reversible_redaction_mappings (reference,principal,secret,created_at,last_detected_at,pending_until) VALUES($1,$2,$3,to_timestamp($4::bigint/1000.0),to_timestamp($4::bigint/1000.0),to_timestamp($5::bigint/1000.0))")
                     .bind(reference)
                     .bind(owner.continuation_key())
                     .bind("fixture")
@@ -542,21 +536,6 @@ async fn assert_node_kind_contract(store: &SqlTurnChainStore) {
 }
 
 async fn begin_collecting_first_reference(store: &SqlTurnChainStore, id: &TurnNodeId) {
-    macro_rules! begin {
-        ($pool:expr, $enqueue:path) => {{
-            let mut connection = $pool.acquire().await.unwrap();
-            let removed: Vec<i64> = sqlx::query_scalar(
-                "DELETE FROM turn_node_contents \
-                 WHERE node_pk = (SELECT node_pk FROM turn_nodes WHERE id = $1) AND ordinal = 0 \
-                 RETURNING content_id",
-            )
-            .bind(id.as_str())
-            .fetch_all(&mut *connection)
-            .await
-            .unwrap();
-            $enqueue(&mut connection, &removed).await.unwrap();
-        }};
-    }
     match &store.backend {
         Backend::Sqlite(pool) => {
             let mut transaction = pool.begin_write().await.unwrap();
@@ -575,7 +554,8 @@ async fn begin_collecting_first_reference(store: &SqlTurnChainStore, id: &TurnNo
             transaction.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            begin!(pool, crate::content_store::postgres::enqueue_unreferenced)
+            sqlx::query("WITH removed AS (DELETE FROM turn_node_contents WHERE node_pk=(SELECT node_pk FROM turn_nodes WHERE id=$1) AND ordinal=0 RETURNING content_id) UPDATE contents SET gc_candidate_at=clock_timestamp() WHERE id IN (SELECT content_id FROM removed)")
+                .bind(id.as_str()).execute(pool).await.unwrap();
         }
     }
 }
@@ -1716,7 +1696,9 @@ async fn assert_postgres_concurrent_commits_and_gc(store: &SqlTurnChainStore) {
         })
         .await
         .expect("anchor branch");
-    let sweep_now = retreat_then_advance(store, boundary).await;
+    // PG 18 用数据库时钟领取回收候选，直接设置过期时间而不改产品保留期。
+    set_node_created_at(store, &expired, boundary - BEYOND_RETENTION_MS).await;
+    let sweep_now = boundary;
 
     let writers: Vec<_> = (0..12)
         .map(|index| {
@@ -2101,19 +2083,10 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
-async fn postgres_reusable_prefix_store_contract_when_configured() {
-    let Some(url) = std::env::var("DB_URL")
-        .ok()
-        .or_else(|| std::env::var("DATABASE_URL").ok())
-    else {
-        return;
-    };
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "stravia_prefix_test", 4)
-            .await
-            .expect("isolated PostgreSQL schema");
+async fn pg18_reusable_prefix_store_contract() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let store = SqlTurnChainStore::postgres(
-        isolated.pool.clone(),
+        sqlx::PgPool::from_native(db.pool().primary().clone()),
         crate::history_retention::HistoryRetention::for_tests(),
     );
     assert_prefix_rebuild_decodes_shared_ancestors_once(&store).await;
@@ -2128,10 +2101,7 @@ async fn postgres_reusable_prefix_store_contract_when_configured() {
     assert_deleting_retention_contract(&store).await;
     assert_node_kind_contract(&store).await;
     assert_redaction_references_contract(&store).await;
-    isolated
-        .close()
-        .await
-        .expect("drop isolated PostgreSQL schema");
+    db.cleanup().await
 }
 
 #[tokio::test]
@@ -2714,7 +2684,11 @@ async fn ancestor_suffix_rows(
             .fetch_all(pool)
             .await
             .unwrap(),
-        Backend::Postgres(pool) => sqlx::query_as(query!(postgres))
+        Backend::Postgres(pool) => sqlx::query_as(concat!(
+            "SELECT n.node_pk,n.scope_id,n.parent_pk,n.id,parent.id AS parent_id,n.payload_version,n.payload,(extract(epoch FROM n.created_at)*1000)::bigint AS created_at,",
+            super::content::reference_projection!(postgres),
+            " FROM turn_nodes n JOIN content_scopes s ON s.id=n.scope_id LEFT JOIN turn_nodes parent ON parent.node_pk=n.parent_pk WHERE n.id=$1 AND s.principal=$2"
+        ))
             .bind(id.as_str())
             .bind(&principal)
             .fetch_all(pool)
@@ -2863,7 +2837,14 @@ async fn assert_expired_query_cutoff_proof_falls_back_to_current_facts(store: &S
     );
     assert!(chain.expires_at > cutoff_deadline);
     // 保留期过后整条链被回收；旧证明不能让已被删除的持久祖先复活。
-    sweep_beyond_retention(store).await;
+    if matches!(store.backend, Backend::Postgres(_)) {
+        for id in [&child, &root] {
+            set_node_created_at(store, id, now_millis() - BEYOND_RETENTION_MS).await;
+            store.sweep_history(now_millis()).await.unwrap();
+        }
+    } else {
+        sweep_beyond_retention(store).await;
+    }
     assert!(
         matches!(
             store
@@ -3426,13 +3407,13 @@ async fn assert_request_context_contract(store: &SqlTurnChainStore) {
     // 超出保留期的叶子被回收后，上下文读取同样不可用。
     // 共用的 PostgreSQL 存储里可能还有更早的断言留下的节点，它们同样越过了回收时钟，
     // 所以只要求 expired 被回收（随后的读取断言它已不可用）。
-    assert!(
-        store
-            .sweep_history(retreat_then_advance(store, boundary).await)
-            .await
-            .unwrap()
-            >= 1
-    );
+    let sweep_at = if matches!(store.backend, Backend::Postgres(_)) {
+        set_node_created_at(store, &expired, boundary - BEYOND_RETENTION_MS).await;
+        boundary
+    } else {
+        retreat_then_advance(store, boundary).await
+    };
+    assert!(store.sweep_history(sweep_at).await.unwrap() >= 1);
     assert!(matches!(
         store
             .materialize_in_context(&owner, TurnNodeKind::Response, &expired, &mut context)
@@ -3523,7 +3504,7 @@ async fn assert_request_context_contract(store: &SqlTurnChainStore) {
             writer.commit().await.unwrap();
         }
         Backend::Postgres(pool) => {
-            sqlx::query(query)
+            sqlx::query("UPDATE turn_nodes SET payload=$1 WHERE id=$2")
                 .bind(vec![0u8])
                 .bind(corrupt.as_str())
                 .execute(pool)

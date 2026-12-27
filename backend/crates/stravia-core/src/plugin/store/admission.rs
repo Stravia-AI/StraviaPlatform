@@ -81,37 +81,23 @@ macro_rules! fork_and_insert {
 
 impl Admission {
     pub(super) async fn write_postgres(
-        &mut self,
-        conn: &mut sqlx::PgConnection<'_>,
-    ) -> anyhow::Result<()> {
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(7342179085017261)")
-            .execute(&mut *conn)
+        self,
+        store: crate::storage::pg18::Pg18DomainStore,
+    ) -> anyhow::Result<(PromptAdmission, String, bool)> {
+        let inserted = store
+            .admit_plugin(
+                &self.prompt,
+                self.expected_epoch,
+                self.parent_checkpoint.as_deref(),
+                &self.lease,
+                1024,
+            )
             .await?;
-        let epoch: i64 =
-            sqlx::query_scalar("SELECT epoch FROM prompt_admission_epoch WHERE id=1 FOR SHARE")
-                .fetch_one(&mut *conn)
-                .await?;
-        if self.expected_epoch != epoch {
-            return Err(PluginStorageError::StaleOperation.into());
-        }
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))")
-            .bind(&self.prompt.principal)
-            .bind(&self.prompt.id)
-            .execute(&mut *conn)
-            .await?;
-        let lineage_epoch: Option<i64> = sqlx::query_scalar(
-            "SELECT history_epoch FROM vendor_atomic_lineages WHERE principal=$1 AND admission_id=$2",
-        )
-        .bind(&self.prompt.principal)
-        .bind(&self.prompt.id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        fork_and_insert!(
-            self,
-            conn,
-            lineage_epoch,
-            crate::storage::postgres::prompt_admissions::insert_in_tx
-        )
+        Ok((
+            self.prompt,
+            self.lease,
+            inserted && self.parent_checkpoint.is_some(),
+        ))
     }
 }
 

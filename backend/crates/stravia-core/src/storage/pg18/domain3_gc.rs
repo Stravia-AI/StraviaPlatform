@@ -56,20 +56,43 @@ struct Entity {
     releases: &'static [(&'static str, &'static str, &'static str)],
 }
 
-const ENTITIES: &[Entity] = &[
-    Entity {
-        table:"turn_nodes",key:"node_pk",id_type:"bigint",
-        referenced:"EXISTS(SELECT FROM turn_nodes WHERE parent_pk=e.node_pk)
+const TURN_NODE: Entity = Entity {
+    table: "turn_nodes",
+    key: "node_pk",
+    id_type: "bigint",
+    referenced: "EXISTS(SELECT FROM turn_nodes WHERE parent_pk=e.node_pk)
                  OR EXISTS(SELECT FROM native_compactions WHERE source_generation_id=e.id)",
-        deadline:"CASE WHEN e.deleting THEN e.gc_candidate_at ELSE e.created_at + $2::bigint * interval '1 millisecond' END",
-        releases:&[
-            ("turn_nodes","node_pk","SELECT parent_pk FROM turn_nodes WHERE node_pk=$1::text::bigint"),
-            ("native_compactions","id","SELECT record_id FROM turn_node_compactions WHERE node_pk=$1::text::bigint"),
-            ("history_markers","reference","SELECT reference FROM turn_node_markers WHERE node_pk=$1::text::bigint"),
-            ("reversible_redaction_mappings","reference","SELECT reference FROM turn_node_redaction_mappings WHERE node_pk=$1::text::bigint"),
-            ("contents","id","SELECT content_id FROM turn_node_contents WHERE node_pk=$1::text::bigint"),
-        ],
-    },
+    deadline: "CASE WHEN e.deleting THEN e.gc_candidate_at ELSE e.created_at + $2::bigint * interval '1 millisecond' END",
+    releases: &[
+        (
+            "turn_nodes",
+            "node_pk",
+            "SELECT parent_pk FROM turn_nodes WHERE node_pk=$1::text::bigint",
+        ),
+        (
+            "native_compactions",
+            "id",
+            "SELECT record_id FROM turn_node_compactions WHERE node_pk=$1::text::bigint",
+        ),
+        (
+            "history_markers",
+            "reference",
+            "SELECT reference FROM turn_node_markers WHERE node_pk=$1::text::bigint",
+        ),
+        (
+            "reversible_redaction_mappings",
+            "reference",
+            "SELECT reference FROM turn_node_redaction_mappings WHERE node_pk=$1::text::bigint",
+        ),
+        (
+            "contents",
+            "id",
+            "SELECT content_id FROM turn_node_contents WHERE node_pk=$1::text::bigint",
+        ),
+    ],
+};
+const ENTITIES: &[Entity] = &[
+    TURN_NODE,
     Entity {
         table:"native_compactions",key:"id",id_type:"text",
         referenced:"EXISTS(SELECT FROM turn_node_compactions WHERE record_id=e.id)
@@ -189,8 +212,30 @@ impl Pg18DomainStore {
         limit: u32,
         retention: Duration,
     ) -> anyhow::Result<GcStats> {
+        Self::collect(
+            &sqlx::PgPool::from_native(self.pool.primary().clone()),
+            limit,
+            retention,
+            ENTITIES,
+        )
+        .await
+    }
+    pub(crate) async fn collect_turns(
+        pool: &sqlx::PgPool,
+        retention: Duration,
+    ) -> anyhow::Result<u64> {
+        let stats = Self::collect(pool, 256, retention, std::slice::from_ref(&TURN_NODE)).await?;
+        Ok(stats.deleted as u64)
+    }
+
+    async fn collect(
+        pool: &sqlx::PgPool,
+        limit: u32,
+        retention: Duration,
+        entities: &[Entity],
+    ) -> anyhow::Result<GcStats> {
         let mut stats = GcStats::default();
-        for entity in ENTITIES {
+        for entity in entities {
             // 与凭据保护的 expiry_cutoff 共用检出续期节流宽限窗。
             let floor = if entity.table == "reversible_redaction_mappings" {
                 retention.saturating_add(RENEWAL_GRANULARITY)
@@ -198,7 +243,7 @@ impl Pg18DomainStore {
                 retention
             };
             let retention_ms = i64::try_from(floor.as_millis())?;
-            let mut tx = self.pool.primary().begin().await?;
+            let mut tx = pool.migration_pool().begin().await?;
             // 让延迟外键也在 DELETE 的保存点内报错，而不是等外层提交。
             sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
                 .execute(&mut *tx)

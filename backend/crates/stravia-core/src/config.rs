@@ -20,6 +20,7 @@ pub enum SystemProxySource {
 #[derive(Debug, Clone)]
 pub struct SqlStorageConfig {
     pub url: Option<String>,
+    pub direct_url: Option<String>,
     pub max_connections: u32,
     pub min_connections: u32,
     pub idle_timeout: Option<Duration>,
@@ -39,6 +40,7 @@ impl Default for SqlStorageConfig {
     fn default() -> Self {
         Self {
             url: None,
+            direct_url: None,
             max_connections: 10,
             min_connections: 1,
             idle_timeout: Some(Duration::from_secs(300)),

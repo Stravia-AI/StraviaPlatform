@@ -242,7 +242,7 @@ impl PluginStore {
             _ => {}
         }
         macro_rules! sql {
-            ($pool:expr, $lock:literal, $owner:literal, $content:ident, $pg:expr, $revision:literal) => {{
+            ($pool:expr, $lock:literal, $owner:literal, $content:ident, $pg:expr) => {{
                 let mut tx = $pool.begin_write().await.map_err(storage_error)?;
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock_shared(7342179085017261)").execute(&mut *tx).await.map_err(storage_error)?;
@@ -251,7 +251,7 @@ impl PluginStore {
                 }
                 sqlx::query($lock).execute(&mut *tx).await.map_err(storage_error)?;
                 let epoch: Option<i64> = sqlx::query_scalar($owner).bind(&s.provider_id).bind(&s.vendor_id).fetch_optional(&mut *tx).await.map_err(storage_error)?;
-                let lease: Option<i64> = sqlx::query_scalar("SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4")
+                let lease: Option<i64> = sqlx::query_scalar(if $pg { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at>to_timestamp($4::bigint/1000.0)" } else { "SELECT CAST(1 AS BIGINT) FROM vendor_atomic_leases WHERE principal=$1 AND admission_id=$2 AND lease_id=$3 AND expires_at_ms>$4" })
                     .bind(&s.principal).bind(&s.admission).bind(&s.lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 if epoch != Some(s.data_epoch) || lease.is_none() { return Err(PluginStorageError::StaleOperation); }
                 let fence: Option<i64> = sqlx::query_scalar("SELECT generation FROM vendor_atomic_provider_fences WHERE provider_id=$1")
@@ -330,7 +330,11 @@ impl PluginStore {
                             let used: i64 = sqlx::query_scalar("SELECT CAST(COALESCE(SUM(n.logical_size),0) AS BIGINT) FROM vendor_atomic_cells c JOIN vendor_atomic_journal_nodes n ON n.node_id=c.journal_head WHERE c.principal=$1 AND c.admission_id=$2 AND NOT (c.vendor_id=$3 AND c.provider_id=$4 AND c.cell_key=$5)")
                                 .bind(&s.principal).bind(&s.admission).bind(&s.vendor_id).bind(&s.provider_id).bind(&s.key).fetch_one(&mut *tx).await.map_err(storage_error)?;
                             if u64::try_from(used).map_err(|_| PluginStorageError::Storage)?.checked_add(head_size).filter(|v| *v <= JOURNAL_LIMIT).is_none() { return Err(PluginStorageError::Limit); }
-                            let revision: i64 = sqlx::query_scalar($revision).fetch_one(&mut *tx).await.map_err(storage_error)?;
+                            let revision: i64 = if $pg {
+                                current_revision.checked_add(1).ok_or(PluginStorageError::Storage)?
+                            } else {
+                                sqlx::query_scalar("UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision").fetch_one(&mut *tx).await.map_err(storage_error)?
+                            };
                             sqlx::query("INSERT INTO vendor_atomic_cells(vendor_id,provider_id,principal,admission_id,cell_key,revision,payload,journal_head) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(vendor_id,provider_id,principal,admission_id,cell_key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload,journal_head=excluded.journal_head")
                                 .bind(&s.vendor_id).bind(&s.provider_id).bind(&s.principal).bind(&s.admission).bind(&s.key).bind(revision).bind(payload).bind(head).execute(&mut *tx).await.map_err(storage_error)?;
                             if current.as_ref().and_then(|(_, old)| old.as_deref()) != head {
@@ -363,18 +367,16 @@ impl PluginStore {
             PluginStoreBackend::Sqlite(pool) => sql!(
                 pool,
                 "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2",
                 sqlite,
-                false,
-                "UPDATE vendor_atomic_revision SET revision=revision+1 WHERE id=1 RETURNING revision"
+                false
             ),
             PluginStoreBackend::Postgres(pool) => sql!(
                 pool,
                 "SELECT 1",
-                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor LIKE '%\"kind\":\"fallback\"%' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
+                "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) WHERE p.id=$1 AND p.vendor=$2 FOR SHARE OF p,v",
                 postgres,
-                true,
-                "SELECT nextval('vendor_atomic_revision_seq')"
+                true
             ),
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;

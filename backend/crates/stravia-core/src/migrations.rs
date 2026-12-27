@@ -970,14 +970,6 @@ pub async fn run_postgres_migrator(
     run_postgres_locked(pool, migrator, diagnostics, None).await
 }
 
-pub(crate) async fn migrate_postgres_host(
-    pool: &PgPool,
-    diagnostics: &Path,
-    host: Option<&dyn HostMigrations>,
-) -> anyhow::Result<()> {
-    run_postgres_locked(pool, &POSTGRES_MIGRATOR, Some(diagnostics), host).await
-}
-
 async fn run_postgres_locked(
     pool: &PgPool,
     migrator: &Migrator,

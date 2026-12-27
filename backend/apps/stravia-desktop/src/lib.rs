@@ -598,22 +598,6 @@ async fn prepare_desktop_data(
     Ok(Some(InstanceLock::new(paths.lock()?)))
 }
 
-// PR-4.2/4.3：Core 的 open_storage_runtime 目前只提供 v1 工厂；不能把 v2
-// 集群交给 migrate_postgres_host，也不能在切流后继续向旧 SQLite 写入。
-// 接入 v2 工厂时由此配置受管 endpoint，实例锁、退出与更新共用同一个 supervisor。
-const PG18_GATEWAY: Option<fn(GatewayConfig, &pg_sidecar::PgEndpoint) -> GatewayConfig> = None;
-
-fn has_pg_layout(root: &std::path::Path) -> std::io::Result<bool> {
-    for name in ["pg-state.json", "pg-data/18"] {
-        match root.join(name).symlink_metadata() {
-            Ok(_) => return Ok(true),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(false)
-}
-
 async fn initialize_desktop(
     app: tauri::AppHandle,
     data_dir: anyhow::Result<PathBuf>,
@@ -716,7 +700,7 @@ async fn initialize_desktop(
             return Ok(());
         }
 
-        let pg_config = if let Some(configure) = PG18_GATEWAY {
+        let endpoint = {
             stage = StartupStage::DatabaseUpgrade;
             startup.stage(&app, stage);
             let bin = app.path().resource_dir()
@@ -738,15 +722,8 @@ async fn initialize_desktop(
             if let Some(notice) = notice {
                 anyhow::ensure!(app.manage(notice), "backup notice was already installed");
             }
-            let endpoint = pg.try_socket_or_dsn()
-                .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL endpoint"))?;
-            Some((configure, endpoint))
-        } else {
-            if has_pg_layout(&data_dir)? {
-                stage = StartupStage::DatabaseUpgrade;
-                return Err(legacy_upgrade::UpgradeFailure::unsupported_gateway().into());
-            }
-            None
+            pg.try_socket_or_dsn()
+                .ok_or_else(|| anyhow::anyhow!("missing PostgreSQL endpoint"))?
         };
         stage = StartupStage::Gateway;
         startup.stage(&app, stage);
@@ -757,7 +734,7 @@ async fn initialize_desktop(
             let parity = host.is_community_e2e() && std::env::var_os("STRAVIA_CLI_PARITY_PYTHON").is_some();
             #[cfg(feature = "desktop-e2e")]
             let model = std::env::var("STRAVIA_CLI_PARITY_MODEL").ok().filter(|_| parity);
-            let config = GatewayConfig {
+            let mut config = GatewayConfig {
                     data_dir: data_dir.clone(),
                     product_updates_enabled: host.product_updates_enabled,
                     product_version: host.product_version.clone(),
@@ -785,10 +762,8 @@ async fn initialize_desktop(
                     test_tool_wait_elapsed: model.is_some(),
                     ..Default::default()
                 };
-            let config = match pg_config {
-                Some((configure, endpoint)) => configure(config, &endpoint),
-                None => config,
-            };
+            config.storage.backend = stravia_core::config::StorageBackendKind::Postgres;
+            config.storage.postgres.url = Some(endpoint.expose_dsn().to_owned());
             stravia_core::startup_progress::observe_startup(
                 move |progress| progress_startup.progress(&progress_app, progress),
                 async {
@@ -1524,22 +1499,6 @@ mod tests {
         )
         .diagnostics;
         StartupController::new_with_previous_failure(diagnostics, false)
-    }
-
-    #[test]
-    fn startup_detects_pg_layout_even_without_state_or_with_dangling_links() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let root = dir.path();
-        assert!(!super::has_pg_layout(root)?);
-        std::fs::create_dir_all(root.join("pg-data/18"))?;
-        assert!(super::has_pg_layout(root)?);
-        #[cfg(unix)]
-        {
-            let other = tempfile::tempdir()?;
-            std::os::unix::fs::symlink("missing", other.path().join("pg-state.json"))?;
-            assert!(super::has_pg_layout(other.path())?);
-        }
-        Ok(())
     }
 
     #[tokio::test]

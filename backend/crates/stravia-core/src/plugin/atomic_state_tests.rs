@@ -2369,6 +2369,16 @@ async fn memory_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn pg18_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+        db.pool().clone(),
+    ));
+    scenario(storage).await?;
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let pool = crate::test_support::migrated_sqlite_file_pool(directory.path()).await?;

@@ -229,7 +229,7 @@ pub(crate) async fn apply_pending_model_turns_in_tx_postgres(
             .fetch_one(&mut *tx)
             .await
             .map_err(storage_error)?;
-    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT g.model_turn_cursor FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT g.model_turn_cursor FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at>to_timestamp($5::bigint/1000.0)")
         .bind(principal)
         .bind(admission)
         .bind(epoch)
@@ -292,7 +292,7 @@ impl PluginStore {
                 if $pg {
                     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('lineage:' || $1),hashtext($2))").bind(principal).bind(&admission).execute(&mut *tx).await.map_err(storage_error)?;
                 }
-                let row: Option<(Option<String>, bool)> = sqlx::query_as("SELECT g.model_turn_cursor, g.branched FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5")
+                let row: Option<(Option<String>, bool)> = sqlx::query_as(if $pg { "SELECT g.model_turn_cursor, g.branched FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at>to_timestamp($5::bigint/1000.0)" } else { "SELECT g.model_turn_cursor, g.branched FROM vendor_atomic_lineages g JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=$3 AND l.lease_id=$4 AND l.expires_at_ms>$5" })
                     .bind(principal).bind(&admission).bind(epoch).bind(&lease).bind(chrono::Utc::now().timestamp_millis()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
                 let (encoded, branched) = row.ok_or(PluginStorageError::StaleOperation)?;
                 let previous: Option<ModelTurnCursor> = encoded.as_deref().map(serde_json::from_str).transpose().map_err(|_| PluginStorageError::Storage)?;
@@ -371,15 +371,14 @@ impl PluginStore {
         let principal = &context.principal;
         let admission = context.admission_id.as_str();
         let lease = context.atomic_lease_id.as_str();
-        const SQL: &str = "SELECT g.model_turn_cursor, g.branched \
+        macro_rules! read_sql {
+            ($pool:expr, $expiry:literal) => {{
+                let row: Option<(Option<String>, bool)> = sqlx::query_as(concat!("SELECT g.model_turn_cursor, g.branched \
             FROM vendor_atomic_lineages g \
             JOIN vendor_atomic_leases l ON l.principal=g.principal AND l.admission_id=g.admission_id \
             JOIN prompt_admission_epoch e ON e.id=1 \
             WHERE g.principal=$1 AND g.admission_id=$2 AND g.history_epoch=e.epoch \
-            AND l.lease_id=$3 AND l.expires_at_ms>$4";
-        macro_rules! read_sql {
-            ($pool:expr) => {{
-                let row: Option<(Option<String>, bool)> = sqlx::query_as(SQL)
+            AND l.lease_id=$3 AND ", $expiry))
                     .bind(principal)
                     .bind(admission)
                     .bind(lease)
@@ -400,8 +399,10 @@ impl PluginStore {
             }};
         }
         match &self.backend {
-            PluginStoreBackend::Sqlite(pool) => read_sql!(pool),
-            PluginStoreBackend::Postgres(pool) => read_sql!(pool),
+            PluginStoreBackend::Sqlite(pool) => read_sql!(pool, "l.expires_at_ms>$4"),
+            PluginStoreBackend::Postgres(pool) => {
+                read_sql!(pool, "l.expires_at>to_timestamp($4::bigint/1000.0)")
+            }
             PluginStoreBackend::Memory(store) => {
                 // 先完成外部 SQLite 镜像与历史 epoch 的异步校验，避免持有内存读锁跨越 SQLite I/O。
                 validate_memory_atomic_mirror(store, principal, admission, lease).await?;
