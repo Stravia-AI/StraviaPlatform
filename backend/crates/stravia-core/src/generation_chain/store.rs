@@ -779,6 +779,7 @@ struct PrefixVerifyContext<'a> {
 }
 
 impl GenerationChainStore {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_turn_chain(
         turn_chain: Arc<dyn TurnChainStore>,
         runtime_cache: RuntimeCache,

@@ -6,7 +6,7 @@ mod engine;
 
 use axum::http::HeaderMap;
 use axum::response::Response;
-use futures::Stream;
+use futures::{FutureExt, Stream};
 use tracing::Instrument as _;
 
 use crate::Gateway;
@@ -117,12 +117,8 @@ impl Run {
         let span = tracing::info_span!(target: "stravia::perf", "proxy.inference_run.orchestrate", status = tracing::field::Empty);
         let response = crate::rpm::scope_root_request(
             crate::rpm::RootRequest::default(),
-            // 根作用域只持有指针，不能把整个编排 Future 再嵌入 HTTP worker 栈帧。
-            Box::pin(engine::orchestrate(
-                self.input,
-                &mut self.inference_run,
-                &mut self.phase,
-            )),
+            // 根作用域只持有指针，同时截断 HTTP 入口对整个编排 Future 的 Send 求解。
+            engine::orchestrate(self.input, &mut self.inference_run, &mut self.phase).boxed(),
         )
         .instrument(span.clone())
         .await;

@@ -17,6 +17,7 @@ use base64::engine::general_purpose::{
     URL_SAFE as BASE64_URL_SAFE, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
 };
 use bytes::Bytes;
+use futures::FutureExt;
 use futures::stream::{self, StreamExt};
 use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
@@ -1617,6 +1618,7 @@ impl ImageGenerationService {
             background: validated.background,
         };
 
+        // 在两个 HTTP 入口共用的批处理边界擦除具体 Future，避免递归求解 Buffered 内部的 Send。
         let execution_result = self
             .execute_batch(
                 &principal,
@@ -1630,6 +1632,7 @@ impl ImageGenerationService {
                 cancellation,
                 deadline,
             )
+            .boxed()
             .await;
 
         match execution_result {

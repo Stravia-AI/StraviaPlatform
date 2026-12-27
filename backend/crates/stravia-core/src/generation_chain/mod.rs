@@ -603,6 +603,7 @@ impl PreparedCompactionInput {
 }
 
 impl GenerationChain {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn from_turn_chain(
         turn_chain: Arc<dyn TurnChainStore>,
         artifacts: Option<Arc<dyn stravia_runtime_contract::artifact::ArtifactStore>>,
