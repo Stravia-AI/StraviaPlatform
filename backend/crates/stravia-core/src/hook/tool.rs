@@ -82,6 +82,12 @@ impl PlatformToolRegistry {
         self.tools.get(id).is_some_and(|tool| tool.is_composite())
     }
 
+    pub(crate) fn composed_only(&self, parent: &ToolId, child: &ToolId) -> bool {
+        self.tools
+            .get(parent)
+            .is_some_and(|tool| tool.is_composite() && tool.composed_only(child))
+    }
+
     pub fn parallel_safe(&self, id: &ToolId) -> bool {
         self.tools.get(id).is_some_and(|tool| tool.parallel_safe())
     }
@@ -182,6 +188,7 @@ impl PlatformToolRegistry {
     ) -> crate::tool_execution::ToolDelivery {
         let Some(tool) = self.tools.get(id) else {
             return crate::tool_execution::ToolDelivery {
+                direct_delivery: None,
                 system_cancelled: false,
                 diagnostics: None,
                 result: PlatformToolResult {
@@ -198,6 +205,7 @@ impl PlatformToolRegistry {
         context.tool_call_id = Some(call_id.clone());
         let mut arguments = arguments;
         crate::hook::activity::strip_activity_title(&mut arguments);
+        let mut direct_delivery = None;
         let mut system_cancelled = false;
         let (exec_result, diagnostics) = crate::tool_execution::capture_platform_tool_diagnostics(
             std::panic::AssertUnwindSafe(async {
@@ -206,6 +214,9 @@ impl PlatformToolRegistry {
                     .await?;
                 let output = delivery.output;
                 let (content, content_kind) = blocks_to_value(output.content)?;
+                if !output.is_error {
+                    direct_delivery = output.direct_delivery;
+                }
                 system_cancelled = delivery.system_cancelled;
                 Ok::<_, PlatformToolError>((
                     content,
@@ -245,6 +256,7 @@ impl PlatformToolRegistry {
         };
         crate::tool_execution::ToolDelivery {
             result,
+            direct_delivery,
             system_cancelled,
             diagnostics,
         }

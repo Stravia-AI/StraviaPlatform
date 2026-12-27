@@ -1581,6 +1581,12 @@ async fn exposed_platform_tool_is_classified_without_claiming_client_tool() {
         .begin(session_context(), &request, ContextCompleteness::Full, 0)
         .unwrap();
     run.on_request_with_provenance(&mut request).await.unwrap();
+    let request = Arc::new(request);
+    let original = serde_json::to_vec(&request.tools).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&run.model_request(&request).tools).unwrap(),
+        original
+    );
     let platform_name = request
         .tools
         .as_ref()

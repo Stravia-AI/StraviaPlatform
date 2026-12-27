@@ -151,6 +151,7 @@ impl ToolExecutionOutput {
 }
 
 pub(crate) struct ToolDelivery {
+    pub(crate) direct_delivery: Option<String>,
     pub(crate) result: stravia_runtime_contract::hook::PlatformToolResult,
     pub(crate) system_cancelled: bool,
     pub(crate) diagnostics: Option<crate::interaction_observation::PlatformToolDiagnostics>,
@@ -236,6 +237,7 @@ fn failure(message: impl Into<String>) -> PlatformToolError {
 
 fn cancelled_output() -> PlatformToolOutput {
     PlatformToolOutput {
+        direct_delivery: None,
         content: vec![ContentBlock::Unknown {
             raw: json!({"error":{"code":"cancelled","message":"Local tool execution cancelled; this does not guarantee upstream work or billing has stopped."}}),
         }],

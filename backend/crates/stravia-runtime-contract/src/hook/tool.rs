@@ -224,8 +224,11 @@ pub trait ToolProgressSink: Send + Sync {
     fn emit(&self, progress: ToolProgress);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PlatformToolOutput {
+    /// 请求以此文本结束本轮；仅限成功、单独调用且允许自由文本的模型轮次。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_delivery: Option<String>,
     pub content: Vec<ContentBlock>,
     pub is_error: bool,
     pub metadata: serde_json::Map<String, Value>,
@@ -234,6 +237,7 @@ pub struct PlatformToolOutput {
 impl PlatformToolOutput {
     pub fn ok(raw: Value) -> Self {
         Self {
+            direct_delivery: None,
             content: vec![ContentBlock::Unknown { raw }],
             is_error: false,
             metadata: serde_json::Map::new(),
@@ -242,6 +246,7 @@ impl PlatformToolOutput {
 
     pub fn error(raw: Value) -> Self {
         Self {
+            direct_delivery: None,
             content: vec![ContentBlock::Unknown { raw }],
             is_error: true,
             metadata: serde_json::Map::new(),
@@ -250,6 +255,7 @@ impl PlatformToolOutput {
 
     pub fn blocks(content: Vec<ContentBlock>) -> Self {
         Self {
+            direct_delivery: None,
             content,
             is_error: false,
             metadata: serde_json::Map::new(),
@@ -260,6 +266,20 @@ impl PlatformToolOutput {
         self.metadata.insert(key.into(), value);
         self
     }
+}
+
+#[test]
+fn direct_delivery_is_optional_on_the_wire() {
+    let mut output = PlatformToolOutput::ok(Value::Null);
+    let legacy = serde_json::to_value(&output).unwrap();
+    assert!(legacy.get("direct_delivery").is_none());
+    let decoded: PlatformToolOutput = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.direct_delivery, None);
+    output.direct_delivery = Some("ready".into());
+    assert_eq!(
+        serde_json::to_value(output).unwrap()["direct_delivery"],
+        "ready"
+    );
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -313,6 +333,10 @@ pub trait PlatformTool: Send + Sync + 'static {
     /// 组合工具只允许由模型轮次直接启动；执行期间不占用子工具的并发门。
     /// 实现必须自行限定父执行期限，不能在后台重新发起一次组合。
     fn is_composite(&self) -> bool {
+        false
+    }
+    /// 仅激活的组合入口可隐藏已获准的平台子工具，不授予额外调用权限。
+    fn composed_only(&self, _child: &ToolId) -> bool {
         false
     }
     /// When `true`, provider tool exposure preserves `external_name()` (sanitized up to 64 chars)

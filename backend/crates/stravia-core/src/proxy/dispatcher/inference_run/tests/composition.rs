@@ -53,6 +53,9 @@ impl PlatformTool for Compose {
     fn is_composite(&self) -> bool {
         true
     }
+    fn composed_only(&self, child: &ToolId) -> bool {
+        child.as_str() == "ordered-tool"
+    }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{}})
     }
@@ -112,7 +115,11 @@ impl PlatformTool for Compose {
             .skip(1)
             .map(|r| (r.id.clone(), r.is_error, r.value.to_string().len()))
             .collect::<Vec<_>>();
-        Ok(PlatformToolOutput::ok(json!({"parent_summary":visible})))
+        let mut output = PlatformToolOutput::ok(json!({"parent_summary":visible}));
+        if input["direct"] == true {
+            output.direct_delivery = Some("final answer".into());
+        }
+        Ok(output)
     }
 }
 
@@ -263,7 +270,7 @@ fn receipt(id: &str) -> Value {
 }
 
 // oneshot 在同一测试线程嵌套轮询整条协议栈，与 continuation 测试使用相同的调试栈。
-fn protocol_roundtrip(protocol: usize, stream: bool) {
+fn with_test_stack<F: std::future::Future<Output = ()>>(work: impl FnOnce() -> F + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
@@ -271,11 +278,15 @@ fn protocol_roundtrip(protocol: usize, stream: bool) {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(roundtrip(protocol, stream))
+                .block_on(work())
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+fn protocol_roundtrip(protocol: usize, stream: bool) {
+    with_test_stack(move || roundtrip(protocol, stream));
 }
 
 async fn roundtrip(protocol: usize, stream: bool) {
@@ -325,6 +336,56 @@ async fn roundtrip(protocol: usize, stream: bool) {
     let replay = fx.ok(path, &body).await;
     assert!(replay.contains("replayed"), "{replay}");
     fx.close().await;
+}
+
+#[test]
+fn composition_http_private_child_and_direct_delivery() {
+    with_test_stack(|| async {
+        for (direct, stream, structured) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut first = parent();
+            first["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] =
+                json!(json!({"direct":direct}).to_string());
+            let fx = Fixture::with_response(0, first).await;
+            let (path, mut body) = initial(0, stream);
+            if structured {
+                body["response_format"] = json!({"type":"json_object"});
+            }
+            let answer = fx.ok(path, &body).await;
+            let delivered = direct && !structured;
+            assert!(
+                answer.contains(if delivered {
+                    "final answer"
+                } else {
+                    "delivered"
+                }),
+                "{answer}"
+            );
+            if stream {
+                assert!(answer.contains("[DONE]"), "{answer}");
+            } else if delivered {
+                let reply: Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(reply["choices"][0]["message"]["content"], "final answer");
+                assert_eq!(reply["usage"]["total_tokens"], 2);
+            }
+            {
+                let requests = fx.requests.lock();
+                assert_eq!(requests.len(), if delivered { 1 } else { 2 });
+                for request in requests.iter() {
+                    let model: Value =
+                        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    let tools = model["tools"].to_string();
+                    assert!(tools.contains("compose") && tools.contains("local-two"));
+                    assert!(!tools.contains("stravia__ordered_tool"));
+                }
+            }
+            fx.close().await;
+        }
+    });
 }
 
 #[test]

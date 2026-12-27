@@ -122,6 +122,7 @@ impl DetachedPlatformExecution {
 
     fn error_result(call: PlatformToolCall, content: serde_json::Value) -> super::ToolDelivery {
         super::ToolDelivery {
+            direct_delivery: None,
             system_cancelled: false,
             diagnostics: None,
             result: PlatformToolResult {
@@ -217,7 +218,8 @@ pub(crate) struct StartedMarkerDelivery {
         tokio::sync::oneshot::Receiver<Option<stravia_runtime_contract::hook::PlatformToolResult>>,
     transformed_result:
         tokio::sync::oneshot::Sender<stravia_runtime_contract::hook::PlatformToolResult>,
-    persisted: tokio::sync::oneshot::Receiver<Result<(), history_marker::HistoryMarkerError>>,
+    persisted:
+        tokio::sync::oneshot::Receiver<Result<Option<String>, history_marker::HistoryMarkerError>>,
     abort_guard: AbortOnDrop,
 }
 
@@ -243,7 +245,7 @@ impl StartedMarkerDelivery {
     pub(crate) async fn finish(
         self,
         result: Option<stravia_runtime_contract::hook::PlatformToolResult>,
-    ) -> Result<(), history_marker::HistoryMarkerError> {
+    ) -> Result<Option<String>, history_marker::HistoryMarkerError> {
         let Self {
             marker_reference,
             transformed_result,
@@ -269,6 +271,7 @@ impl StartedMarkerDelivery {
 }
 
 struct RawMarkerDelivery {
+    direct_delivery: Option<String>,
     call: stravia_runtime_contract::protocol::ir::ToolCall,
     result: stravia_runtime_contract::hook::PlatformToolResult,
     system_cancelled: bool,
@@ -383,6 +386,7 @@ impl Gateway {
         let accepted_at = prepared.execution.accepted_at();
         let result = if remaining_ms <= 0 {
             super::ToolDelivery {
+                direct_delivery: None,
                 system_cancelled: false,
                 diagnostics: None,
                 result: stravia_runtime_contract::hook::PlatformToolResult {
@@ -413,6 +417,7 @@ impl Gateway {
             {
                 Ok(result) => result,
                 Err(_) => super::ToolDelivery {
+                    direct_delivery: None,
                     system_cancelled: false,
                     diagnostics: None,
                     result: stravia_runtime_contract::hook::PlatformToolResult {
@@ -447,6 +452,7 @@ impl Gateway {
         RawMarkerDelivery {
             call,
             result: result.result,
+            direct_delivery: result.direct_delivery,
             system_cancelled: result.system_cancelled,
         }
     }
@@ -504,7 +510,9 @@ impl Gateway {
                 let root_request = crate::rpm::current_root_request();
                 self.lifecycle
                     .spawn(crate::rpm::scope_root_request(root_request, async move {
-                        let RawMarkerDelivery { call, result, system_cancelled } = gateway.execute_marker_delivery(prepared).await;
+                        let RawMarkerDelivery { call, result, system_cancelled, direct_delivery } = gateway.execute_marker_delivery(prepared).await;
+                        // 工具结果经 Hook 改写后，不能再交付改写前生成的文本。
+                        let original = direct_delivery.as_ref().map(|_| result.clone());
                         let result = if system_cancelled {
                             // This is the module's determined cancellation, not
                             // an arbitrary domain payload. It never needs a Hook.
@@ -536,6 +544,7 @@ impl Gateway {
                                 Err(None) => unreachable!("ordinary delivery always contains a result"),
                             }
                         };
+                        let direct_delivery = direct_delivery.filter(|_| !system_cancelled && !result.is_error && original.as_ref() == Some(&result));
                         let persisted = Self::persist_history_marker_result(
                             store.as_ref(),
                             &principal,
@@ -548,7 +557,7 @@ impl Gateway {
                         if let Err(error) = &persisted {
                             tracing::error!(marker_reference = %task_marker_reference, error = %error, "failed to persist Platform delivery result");
                         }
-                        let _ = persisted_tx.send(persisted);
+                        let _ = persisted_tx.send(persisted.map(|()| direct_delivery));
                     }));
                 StartedMarkerDelivery {
                     marker_reference,

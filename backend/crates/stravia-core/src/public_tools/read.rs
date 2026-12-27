@@ -1997,6 +1997,7 @@ async fn download(
 fn document_error(error: stravia_media::MediaPreprocessError) -> PlatformToolOutput {
     let mapped = stravia_media::safe_preprocess_error(error);
     PlatformToolOutput {
+        direct_delivery: None,
         content: vec![ContentBlock::Unknown {
             raw: json!({"error":{"code":mapped.code,"message":mapped.message}}),
         }],
