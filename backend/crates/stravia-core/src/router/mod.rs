@@ -4,6 +4,7 @@ mod matcher;
 pub(crate) mod selection;
 pub mod selector;
 pub(crate) mod vendor_rejection;
+pub(crate) mod worker;
 
 pub(crate) use continuation::stamp_previous_response_id;
 pub(crate) use continuation::{

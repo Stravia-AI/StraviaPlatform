@@ -9,7 +9,7 @@ pub mod container;
 pub mod types;
 pub mod validation;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,12 +32,11 @@ use crate::interaction_observation::{
     AdmissionFacts, ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent,
     RunObserver, RunOutcome, RunStart,
 };
-use crate::model_turn::provider::{AttemptCostContext, AttemptObservation};
-use crate::pricing::WorkerCostConfig;
+use crate::model_turn::provider::AttemptObservation;
 use crate::proxy::security::{ClientCredential, Security};
-use crate::router::selection::RouteSelector;
-use crate::router::selector::{AttemptFailureDisposition, selected_target_key};
+use crate::router::worker::{WorkerAttempt, WorkerDispatch};
 use crate::rpm::RootRequest;
+use stravia_runtime_contract::model_turn::ModelTurnError;
 use stravia_worker::crypto::new_uuid_v7;
 use stravia_worker::transfers::{IssueDownloadGrantRequest, IssueUploadGrantRequest};
 use stravia_worker::types::DownloadTransferSource;
@@ -940,6 +939,57 @@ enum RouteExecutionOutcome {
     Stream(TranscriptionSseStream),
 }
 
+fn dispatch_error(err: ModelTurnError) -> AudioTranscriptionError {
+    match err.code.as_str() {
+        "cancelled" => AudioTranscriptionError::ServiceUnavailable {
+            code: "cancelled",
+            message: err.message,
+        },
+        "deadline_exceeded" => AudioTranscriptionError::GatewayTimeout {
+            code: "deadline_exceeded",
+            message: err.message,
+        },
+        "worker_slot_busy" | "worker_queue_full" => AudioTranscriptionError::ServiceUnavailable {
+            code: "worker_slot_busy",
+            message: err.message,
+        },
+        "target_rpm_exceeded" | "target_rpm_busy" => AudioTranscriptionError::RateLimited {
+            code: "target_rpm_exceeded",
+            message: err.message,
+            retry_after_secs: Some(1),
+        },
+        "internal_error" => AudioTranscriptionError::Internal(err.message),
+        _ => AudioTranscriptionError::ServiceUnavailable {
+            code: "model_unavailable",
+            message: err.message,
+        },
+    }
+}
+
+async fn worker_failed(
+    dispatch: &mut WorkerDispatch<'_, AudioTranscriptionError>,
+    worker: WorkerAttempt,
+    attempt: &AttemptObservation,
+    error: TaskError,
+) -> Result<(), AudioTranscriptionError> {
+    attempt.finish(
+        "failed",
+        None,
+        Some(error.code.as_str().to_owned()),
+        None,
+        Some(&FailureDiagnostic {
+            source: Some("worker".to_owned()),
+            code: Some(error.code.as_str().to_owned()),
+            message: Some(error.message.clone()),
+            status_code: None,
+            upstream_code: Some(error.code.as_str().to_owned()),
+        }),
+    );
+    dispatch
+        .failed(worker, &error, map_task_error(&error))
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_transcription_on_route(
     gateway: &Gateway,
@@ -954,23 +1004,22 @@ async fn execute_transcription_on_route(
     mut cleanup: Box<TranscriptionCleanupGuard>,
     finish_observer_on_stream: bool,
 ) -> Result<RouteExecutionOutcome, (AudioTranscriptionError, Box<TranscriptionCleanupGuard>)> {
-    let selector = RouteSelector::new(
-        gateway.storage.clone(),
-        gateway.cache_affinity.clone(),
-        gateway.generation_chains.continuation_lookup(),
-        gateway.route_policy_state.clone(),
-        gateway.custom_currency.clone(),
-    )
-    .with_worker_runtime_view(gateway.worker_control_plane().clone());
-
-    let (route_billing, route_display_name) = {
-        let guard = gateway.model_cache.load();
-        guard
-            .get_by_id(route_id)
-            .map(|r| (r.billing.clone(), r.display_name.clone()))
-            .unwrap_or((None, None))
+    let Some(route) = gateway
+        .model_cache
+        .load()
+        .get_by_id(route_id)
+        .cloned()
+        .filter(|r| r.purpose == Some(RoutePurpose::AudioTranscription))
+    else {
+        return Err((
+            AudioTranscriptionError::ServiceUnavailable {
+                code: "model_unavailable",
+                message: "Transcription route unavailable".to_owned(),
+            },
+            cleanup,
+        ));
     };
-    let currency = gateway.custom_currency_snapshot();
+    let route_display_name = route.display_name.clone();
     let model_turn_id = new_uuid_v7();
     struct TranscriptionTurnGuard {
         observer: Option<RunObserver>,
@@ -1016,350 +1065,288 @@ async fn execute_transcription_on_route(
         model_turn_id: model_turn_id.clone(),
         finished: false,
     };
-    let mut excluded: HashSet<String> = HashSet::new();
-    let mut last_error: Option<AudioTranscriptionError> = None;
-
-    'targets: loop {
-        if cancellation.is_cancelled() {
-            turn_guard.finish("cancelled");
-            return Err((
-                AudioTranscriptionError::ServiceUnavailable {
-                    code: "cancelled",
-                    message: "Request cancelled".to_owned(),
-                },
-                cleanup,
-            ));
-        }
-        if deadline.is_exceeded() {
-            return Err((
-                AudioTranscriptionError::GatewayTimeout {
-                    code: "deadline_exceeded",
-                    message: "Transcription deadline exceeded".to_owned(),
-                },
-                cleanup,
-            ));
-        }
-
-        let mut policy = match selector
-            .select_independent_with_worker_queue(
-                &gateway.model_cache,
-                &gateway.rpm_admission,
-                &root_request,
-                principal,
-                route_id,
-                0,
-                false,
-                observer.as_ref(),
-                &excluded,
-                &std::collections::HashSet::new(),
-                &cancellation,
-                &deadline,
-            )
+    let mut dispatch = WorkerDispatch::new(
+        gateway,
+        &route,
+        principal,
+        &root_request,
+        observer.clone(),
+        model_turn_id.clone(),
+        cancellation.clone(),
+        deadline.clone(),
+        dispatch_error,
+    );
+    loop {
+        let ready = match dispatch
+            .next(None, |model| {
+                validate_worker_model_capabilities(&fields, &model.capabilities)?;
+                Ok(Some(()))
+            })
             .await
         {
-            Ok(policy) => policy,
+            Ok(ready) => ready,
             Err(err) => {
-                if let Some(prev) = last_error {
-                    return Err((prev, cleanup));
+                if err.error_code() == "cancelled" {
+                    turn_guard.finish("cancelled");
                 }
-                let mapped = match err.code.as_str() {
-                    "deadline_exceeded" => AudioTranscriptionError::GatewayTimeout {
-                        code: "deadline_exceeded",
-                        message: err.message,
-                    },
-                    "worker_slot_busy" | "worker_queue_full" => {
-                        AudioTranscriptionError::ServiceUnavailable {
-                            code: "worker_slot_busy",
-                            message: err.message,
-                        }
-                    }
-                    _ => AudioTranscriptionError::ServiceUnavailable {
-                        code: "model_unavailable",
-                        message: err.message,
-                    },
-                };
-                return Err((mapped, cleanup));
+                return Err((err, cleanup));
             }
         };
+        let attempt = dispatch.observe(
+            &ready.attempt,
+            &ready.model,
+            ready.observation,
+            AUDIO_TRANSCRIPTIONS_PROTOCOL,
+        );
+        let worker_id = ready.model.worker_id;
+        let engine_id = ready.model.engine_id;
+        let model_id = ready.model.model_id;
+        let task_id_str = new_uuid_v7();
+        let task_id = TaskId::new(task_id_str.clone());
+        cleanup.record_task(worker_id.clone(), task_id_str.clone());
 
-        let Some(target) = policy.next_healthy() else {
-            break 'targets;
+        // Issue GET download grant for input audio
+        let (download_source, expected_sha256) = match &input {
+            AudioInputSource::Ephemeral {
+                ephemeral_key,
+                sha256,
+                ..
+            } => (
+                DownloadTransferSource::EphemeralFile {
+                    ephemeral_key: ephemeral_key.clone(),
+                },
+                Some(sha256.clone()),
+            ),
+            AudioInputSource::Artifact { artifact_id, .. } => (
+                DownloadTransferSource::Artifact {
+                    artifact_id: artifact_id.as_str().to_owned(),
+                },
+                None,
+            ),
         };
-        let target_key = selected_target_key(&target);
 
-        let Some((worker_id, engine_id, model_id)) = target.destination.as_worker() else {
-            excluded.insert(target_key);
-            continue 'targets;
-        };
-        let worker_id = worker_id.as_str().to_owned();
-        let engine_id = engine_id.as_str().to_owned();
-        let model_id = model_id.as_str().to_owned();
-
-        // Load Worker & WorkerModel records for strict capability matrix and cost resolution
-        let worker_record = match gateway.storage.workers().get_worker(&worker_id).await {
-            Ok(Some(rec)) => rec,
-            Ok(None) => {
-                excluded.insert(target_key);
-                continue 'targets;
-            }
-            Err(err) => {
-                return Err((AudioTranscriptionError::Internal(err.to_string()), cleanup));
-            }
-        };
-
-        let worker_model = match gateway
-            .storage
-            .workers()
-            .get_worker_model(&worker_id, &engine_id, &model_id)
+        let download_grant = match gateway
+            .worker_transfer_service()
+            .issue_download_grant(IssueDownloadGrantRequest {
+                worker_id: worker_id.clone(),
+                task_id: task_id_str.clone(),
+                principal: Some(principal.continuation_key()),
+                source: download_source,
+                ttl_ms: None,
+                expected_sha256,
+            })
             .await
         {
-            Ok(Some(rec)) => rec,
-            Ok(None) => {
-                excluded.insert(target_key);
-                continue 'targets;
-            }
+            Ok(issued) => issued.grant,
             Err(err) => {
+                attempt.finish(
+                    "failed",
+                    None,
+                    Some("transfer_grant_failed".to_owned()),
+                    None,
+                    Some(&FailureDiagnostic {
+                        source: Some("platform".to_owned()),
+                        code: Some("transfer_grant_failed".to_owned()),
+                        message: Some(err.to_string()),
+                        status_code: None,
+                        upstream_code: None,
+                    }),
+                );
                 return Err((AudioTranscriptionError::Internal(err.to_string()), cleanup));
             }
         };
 
-        // Strict capability validation BEFORE dispatching or consuming retry budget
-        if let Err(err) = validate_worker_model_capabilities(&fields, &worker_model.capabilities) {
-            return Err((err, cleanup));
-        }
+        let mut transfer_grants = BTreeMap::new();
+        transfer_grants.insert(INPUT_TRANSFER_KEY.to_owned(), download_grant);
 
-        // Resolve Worker cost configuration (model override > worker default > Untracked)
-        let model_cost_str = worker_model
-            .cost_config_json
-            .as_ref()
-            .map(serde_json::Value::to_string);
-        let worker_cost_str = worker_record
-            .cost_config_json
-            .as_ref()
-            .map(serde_json::Value::to_string);
-        let worker_cost =
-            WorkerCostConfig::resolve(model_cost_str.as_deref(), worker_cost_str.as_deref())
-                .unwrap_or(WorkerCostConfig::Untracked);
-
-        // Retry loop on the same worker target
-        loop {
-            if cancellation.is_cancelled() {
-                return Err((
-                    AudioTranscriptionError::ServiceUnavailable {
-                        code: "cancelled",
-                        message: "Request cancelled".to_owned(),
-                    },
-                    cleanup,
-                ));
-            }
-            if !policy.retry_current() {
-                excluded.insert(target_key.clone());
-                continue 'targets;
-            }
-
-            // Enforce Destination RPM
-            if let Err(_retry_at) = gateway
-                .rpm_admission
-                .try_record_worker_send_if_limited(&target.destination)
-            {
-                policy.release_unsent_exception();
-                excluded.insert(target_key.clone());
-                last_error = Some(AudioTranscriptionError::RateLimited {
-                    code: "target_rpm_exceeded",
-                    message: "Destination RPM limit reached".to_owned(),
-                    retry_after_secs: Some(1),
-                });
-                continue 'targets;
-            }
-
-            let cost_ctx = AttemptCostContext {
-                pricing: None,
-                worker_cost: Some(worker_cost.clone()),
-                cost_basis: worker_cost.cost_basis(),
-                billing: route_billing.clone(),
-                billable: true,
-                currency: currency.clone(),
-                route_purpose: Some(RoutePurpose::AudioTranscription),
-            };
-
-            let attempt = AttemptObservation::new_worker(
-                observer.clone(),
-                model_turn_id.clone(),
-                target_key.clone(),
-                worker_id.clone(),
-                worker_record.name.clone(),
-                engine_id.clone(),
-                model_id.clone(),
-                AUDIO_TRANSCRIPTIONS_PROTOCOL.to_owned(),
-                format!("worker://{worker_id}/{engine_id}/{model_id}"),
-                cost_ctx,
-            );
-
-            let task_id_str = new_uuid_v7();
-            let task_id = TaskId::new(task_id_str.clone());
-            cleanup.record_task(worker_id.clone(), task_id_str.clone());
-
-            // Issue GET download grant for input audio
-            let (download_source, expected_sha256) = match &input {
-                AudioInputSource::Ephemeral {
-                    ephemeral_key,
-                    sha256,
-                    ..
-                } => (
-                    DownloadTransferSource::EphemeralFile {
-                        ephemeral_key: ephemeral_key.clone(),
-                    },
-                    Some(sha256.clone()),
-                ),
-                AudioInputSource::Artifact { artifact_id, .. } => (
-                    DownloadTransferSource::Artifact {
-                        artifact_id: artifact_id.as_str().to_owned(),
-                    },
-                    None,
-                ),
-            };
-
-            let download_grant = match gateway
+        // For non-streaming requests, also issue a PUT upload grant for > 2 MiB transcript fallback
+        if !fields.stream {
+            match gateway
                 .worker_transfer_service()
-                .issue_download_grant(IssueDownloadGrantRequest {
+                .issue_upload_grant(IssueUploadGrantRequest {
                     worker_id: worker_id.clone(),
                     task_id: task_id_str.clone(),
-                    principal: Some(principal.continuation_key()),
-                    source: download_source,
+                    principal: principal.continuation_key(),
+                    max_bytes: Some(MAX_TRANSFER_OBJECT_BYTES),
+                    allowed_mime_prefixes: vec!["application/json".to_owned(), "text/".to_owned()],
                     ttl_ms: None,
-                    expected_sha256,
                 })
                 .await
             {
-                Ok(issued) => issued.grant,
-                Err(err) => {
-                    attempt.finish(
-                        "failed",
-                        None,
-                        Some("transfer_grant_failed".to_owned()),
-                        None,
-                        Some(&FailureDiagnostic {
-                            source: Some("platform".to_owned()),
-                            code: Some("transfer_grant_failed".to_owned()),
-                            message: Some(err.to_string()),
-                            status_code: None,
-                            upstream_code: None,
-                        }),
-                    );
-                    return Err((AudioTranscriptionError::Internal(err.to_string()), cleanup));
+                Ok(issued) => {
+                    transfer_grants.insert(OUTPUT_TRANSFER_KEY.to_owned(), issued.grant);
                 }
-            };
-
-            let mut transfer_grants = BTreeMap::new();
-            transfer_grants.insert(INPUT_TRANSFER_KEY.to_owned(), download_grant);
-
-            // For non-streaming requests, also issue a PUT upload grant for > 2 MiB transcript fallback
-            if !fields.stream {
-                match gateway
-                    .worker_transfer_service()
-                    .issue_upload_grant(IssueUploadGrantRequest {
-                        worker_id: worker_id.clone(),
-                        task_id: task_id_str.clone(),
-                        principal: principal.continuation_key(),
-                        max_bytes: Some(MAX_TRANSFER_OBJECT_BYTES),
-                        allowed_mime_prefixes: vec![
-                            "application/json".to_owned(),
-                            "text/".to_owned(),
-                        ],
-                        ttl_ms: None,
-                    })
-                    .await
-                {
-                    Ok(issued) => {
-                        transfer_grants.insert(OUTPUT_TRANSFER_KEY.to_owned(), issued.grant);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            worker_id = %worker_id,
-                            task_id = %task_id_str,
-                            error = %err,
-                            "unable to issue optional transcript fallback upload grant"
-                        );
-                    }
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %worker_id,
+                        task_id = %task_id_str,
+                        error = %err,
+                        "unable to issue optional transcript fallback upload grant"
+                    );
                 }
             }
+        }
 
-            let remaining_ms = u64::try_from(deadline.remaining().as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1_000);
+        let remaining_ms = u64::try_from(deadline.remaining().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1_000);
 
-            let submit = TaskSubmit {
-                task_id: task_id.clone(),
-                engine_id: WorkerEngineId::new(engine_id.clone()),
-                model_id: WorkerModelId::new(model_id.clone()),
-                timeout_ms: remaining_ms,
-                transfer_grants,
-                stream_id: None,
-                payload: TaskPayload::Stt(SttTaskPayload {
-                    input_transfer_key: INPUT_TRANSFER_KEY.to_owned(),
-                    input_mime_type: Some(input.mime_type().to_owned()),
-                    filename: input.filename().map(ToOwned::to_owned),
-                    language: fields.language.clone(),
-                    languages: fields.languages.clone(),
-                    prompt: fields.prompt.clone(),
-                    keywords: fields.keywords.clone(),
-                    response_format: fields.response_format,
-                    temperature: fields.temperature,
-                    timestamp_granularities: fields.timestamp_granularities.clone(),
-                    stream: fields.stream,
-                    include_logprobs: fields.include.iter().any(|v| v == "logprobs"),
-                    chunking_strategy: fields.chunking_strategy.clone(),
-                    known_speaker_names: fields.known_speaker_names.clone(),
-                    known_speaker_reference_keys: fields.known_speaker_references.clone(),
-                    engine_params: None,
-                }),
-            };
+        let submit = TaskSubmit {
+            task_id: task_id.clone(),
+            engine_id: WorkerEngineId::new(engine_id.clone()),
+            model_id: WorkerModelId::new(model_id.clone()),
+            timeout_ms: remaining_ms,
+            transfer_grants,
+            stream_id: None,
+            payload: TaskPayload::Stt(SttTaskPayload {
+                input_transfer_key: INPUT_TRANSFER_KEY.to_owned(),
+                input_mime_type: Some(input.mime_type().to_owned()),
+                filename: input.filename().map(ToOwned::to_owned),
+                language: fields.language.clone(),
+                languages: fields.languages.clone(),
+                prompt: fields.prompt.clone(),
+                keywords: fields.keywords.clone(),
+                response_format: fields.response_format,
+                temperature: fields.temperature,
+                timestamp_granularities: fields.timestamp_granularities.clone(),
+                stream: fields.stream,
+                include_logprobs: fields.include.iter().any(|v| v == "logprobs"),
+                chunking_strategy: fields.chunking_strategy.clone(),
+                known_speaker_names: fields.known_speaker_names.clone(),
+                known_speaker_reference_keys: fields.known_speaker_references.clone(),
+                engine_params: None,
+            }),
+        };
 
-            let handle = match gateway
-                .worker_control_plane()
-                .submit_task(&worker_id, submit)
-                .await
-            {
-                Ok(h) => h,
-                Err(dispatch_err) => {
-                    let task_err = dispatch_err.to_task_error();
-                    attempt.finish(
-                        "failed",
-                        None,
-                        Some(task_err.code.as_str().to_owned()),
-                        None,
-                        Some(&FailureDiagnostic {
-                            source: Some("worker".to_owned()),
-                            code: Some(task_err.code.as_str().to_owned()),
-                            message: Some(task_err.message.clone()),
-                            status_code: None,
-                            upstream_code: Some(task_err.code.as_str().to_owned()),
-                        }),
-                    );
-                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    let disp = policy.record_worker_failure(&target, &task_err, false, now_ms, 0.5);
-                    last_error = Some(map_task_error(&task_err));
-                    match disp {
-                        AttemptFailureDisposition::RetrySame { delay } => {
-                            tokio::time::sleep(delay).await;
-                            continue;
-                        }
-                        AttemptFailureDisposition::TryNextTarget => {
-                            excluded.insert(target_key.clone());
-                            continue 'targets;
-                        }
-                        AttemptFailureDisposition::Stop => {
-                            return Err((map_task_error(&task_err), cleanup));
-                        }
+        let handle = match ready
+            .send
+            .submit(&worker_id, submit, &cancellation, &deadline)
+            .await
+        {
+            Some(Ok(handle)) => handle,
+            None => {
+                ready.attempt.unsent();
+                attempt.finish("cancelled", None, Some("not_sent".into()), None, None);
+                continue;
+            }
+            Some(Err(error)) => {
+                if let Err(err) = worker_failed(&mut dispatch, ready.attempt, &attempt, error).await
+                {
+                    if err.error_code() == "cancelled" {
+                        turn_guard.finish("cancelled");
                     }
+                    return Err((err, cleanup));
                 }
+                continue;
+            }
+        };
+        let estimated_duration_ms = input.estimated_duration_ms();
+
+        if !fields.stream {
+            // Non-streaming path: wait for terminal TaskOutcome
+            let outcome = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => {
+                    let _ = gateway
+                        .worker_control_plane()
+                        .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
+                        .await;
+                    attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);
+                    return Err((
+                        AudioTranscriptionError::ServiceUnavailable {
+                            code: "cancelled",
+                            message: "Request cancelled".to_owned(),
+                        },
+                        cleanup,
+                    ));
+                }
+                res = handle.finished => match res {
+                    Ok(outcome) => outcome,
+                    Err(_) => TaskOutcome::Failed {
+                        error: TaskError::new(
+                            TaskErrorCode::ExecutionFailed,
+                            "worker task channel closed unexpectedly",
+                        ),
+                    },
+                },
             };
 
-            let estimated_duration_ms = input.estimated_duration_ms();
+            match outcome {
+                TaskOutcome::Succeeded { output, usage } => {
+                    let (content_type, body, text) = match resolve_task_output(
+                        gateway,
+                        principal,
+                        &worker_id,
+                        &task_id_str,
+                        fields.response_format,
+                        output,
+                    )
+                    .await
+                    {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            attempt.finish(
+                                "failed",
+                                None,
+                                Some(err.error_code().to_owned()),
+                                None,
+                                None,
+                            );
+                            return Err((err, cleanup));
+                        }
+                    };
 
-            if !fields.stream {
-                // Non-streaming path: wait for terminal TaskOutcome
-                let outcome = tokio::select! {
+                    let effective_duration_ms = usage
+                        .audio_duration_ms
+                        .and_then(|v| i64::try_from(v).ok())
+                        .or(estimated_duration_ms);
+
+                    if effective_duration_ms.is_some() {
+                        attempt.confirm_confirmed_usage(ConfirmedUsage {
+                            audio_duration_ms: effective_duration_ms,
+                            ..Default::default()
+                        });
+                    } else {
+                        attempt.record_unreported_usage();
+                    }
+                    attempt.finish("completed", Some(200), None, None, None);
+                    turn_guard.finish("completed");
+                    ready.attempt.success().await;
+
+                    return Ok(RouteExecutionOutcome::Complete {
+                        completed: CompletedTranscription {
+                            content_type,
+                            body,
+                            audio_duration_ms: effective_duration_ms,
+                        },
+                        text,
+                        worker_id,
+                        model_id,
+                        cleanup,
+                    });
+                }
+                TaskOutcome::Failed { error } => {
+                    if let Err(err) =
+                        worker_failed(&mut dispatch, ready.attempt, &attempt, error).await
+                    {
+                        if err.error_code() == "cancelled" {
+                            turn_guard.finish("cancelled");
+                        }
+                        return Err((err, cleanup));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            // Streaming path (`stream = true`): wait for FIRST transcript event or terminal outcome
+            // BEFORE committing client output (so pre-first-event failures can still failover!).
+            let mut progress_rx = handle.progress;
+            let mut finished_rx = handle.finished;
+            let mut first_event: Option<TranscriptionSseEvent> = None;
+            let mut immediate_outcome: Option<TaskOutcome> = None;
+
+            loop {
+                tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
                         let _ = gateway
@@ -1367,6 +1354,7 @@ async fn execute_transcription_on_route(
                             .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
                             .await;
                         attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);
+                        turn_guard.finish("cancelled");
                         return Err((
                             AudioTranscriptionError::ServiceUnavailable {
                                 code: "cancelled",
@@ -1375,314 +1363,121 @@ async fn execute_transcription_on_route(
                             cleanup,
                         ));
                     }
-                    res = handle.finished => match res {
-                        Ok(outcome) => outcome,
-                        Err(_) => TaskOutcome::Failed {
-                            error: TaskError::new(
-                                TaskErrorCode::ExecutionFailed,
-                                "worker task channel closed unexpectedly",
-                            ),
-                        },
-                    },
-                };
-
-                match outcome {
-                    TaskOutcome::Succeeded { output, usage } => {
-                        let (content_type, body, text) = match resolve_task_output(
-                            gateway,
-                            principal,
-                            &worker_id,
-                            &task_id_str,
-                            fields.response_format,
-                            output,
-                        )
-                        .await
-                        {
-                            Ok(resolved) => resolved,
-                            Err(err) => {
-                                attempt.finish(
-                                    "failed",
-                                    None,
-                                    Some(err.error_code().to_owned()),
-                                    None,
-                                    None,
-                                );
-                                return Err((err, cleanup));
-                            }
-                        };
-
-                        let effective_duration_ms = usage
-                            .audio_duration_ms
-                            .and_then(|v| i64::try_from(v).ok())
-                            .or(estimated_duration_ms);
-
-                        if effective_duration_ms.is_some() {
-                            attempt.confirm_confirmed_usage(ConfirmedUsage {
-                                audio_duration_ms: effective_duration_ms,
-                                ..Default::default()
-                            });
-                        } else {
-                            attempt.record_unreported_usage();
-                        }
-                        attempt.finish("completed", Some(200), None, None, None);
-                        turn_guard.finish("completed");
-                        policy
-                            .state()
-                            .record_success(policy.context(), &target_key, policy.current_epoch())
-                            .await;
-                        policy.accept_current();
-
-                        return Ok(RouteExecutionOutcome::Complete {
-                            completed: CompletedTranscription {
-                                content_type,
-                                body,
-                                audio_duration_ms: effective_duration_ms,
-                            },
-                            text,
-                            worker_id,
-                            model_id,
-                            cleanup,
-                        });
-                    }
-                    TaskOutcome::Failed { error } => {
-                        attempt.finish(
-                            "failed",
-                            None,
-                            Some(error.code.as_str().to_owned()),
-                            None,
-                            Some(&FailureDiagnostic {
-                                source: Some("worker".to_owned()),
-                                code: Some(error.code.as_str().to_owned()),
-                                message: Some(error.message.clone()),
-                                status_code: None,
-                                upstream_code: Some(error.code.as_str().to_owned()),
-                            }),
-                        );
-                        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                        let disp =
-                            policy.record_worker_failure(&target, &error, false, now_ms, 0.5);
-                        last_error = Some(map_task_error(&error));
-                        match disp {
-                            AttemptFailureDisposition::RetrySame { delay } => {
-                                if let Err(err) =
-                                    wait_retry_backoff(delay, &cancellation, &deadline).await
-                                {
-                                    if matches!(
-                                        err,
-                                        AudioTranscriptionError::ServiceUnavailable {
-                                            code: "cancelled",
-                                            ..
-                                        }
-                                    ) {
-                                        turn_guard.finish("cancelled");
-                                    }
-                                    return Err((err, cleanup));
-                                }
-                                continue;
-                            }
-                            AttemptFailureDisposition::TryNextTarget => {
-                                excluded.insert(target_key.clone());
-                                continue 'targets;
-                            }
-                            AttemptFailureDisposition::Stop => {
-                                return Err((map_task_error(&error), cleanup));
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Streaming path (`stream = true`): wait for FIRST transcript event or terminal outcome
-                // BEFORE committing client output (so pre-first-event failures can still failover!).
-                let mut progress_rx = handle.progress;
-                let mut finished_rx = handle.finished;
-                let mut first_event: Option<TranscriptionSseEvent> = None;
-                let mut immediate_outcome: Option<TaskOutcome> = None;
-
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => {
-                            let _ = gateway
-                                .worker_control_plane()
-                                .cancel_task(&worker_id, &task_id, TaskCancelReason::CallerDisconnected)
-                                .await;
-                            attempt.finish("cancelled", None, Some("caller_disconnected".to_owned()), None, None);
-                            turn_guard.finish("cancelled");
-                            return Err((
-                                AudioTranscriptionError::ServiceUnavailable {
-                                    code: "cancelled",
-                                    message: "Request cancelled".to_owned(),
-                                },
-                                cleanup,
-                            ));
-                        }
-                        maybe_prog = progress_rx.recv() => {
-                            match maybe_prog {
-                                Some(prog) => {
-                                    if let Some(ev) = prog.transcript_event {
-                                        first_event = Some(convert_transcript_stream_event(ev));
-                                        break;
-                                    }
-                                }
-                                None => {
-                                    // Progress closed; wait for finished
-                                    immediate_outcome = Some(match (&mut finished_rx).await {
-                                        Ok(o) => o,
-                                        Err(_) => TaskOutcome::Failed {
-                                            error: TaskError::new(
-                                                TaskErrorCode::ExecutionFailed,
-                                                "worker task closed before producing output",
-                                            ),
-                                        },
-                                    });
+                    maybe_prog = progress_rx.recv() => {
+                        match maybe_prog {
+                            Some(prog) => {
+                                if let Some(ev) = prog.transcript_event {
+                                    first_event = Some(convert_transcript_stream_event(ev));
                                     break;
                                 }
                             }
-                        }
-                        res = &mut finished_rx => {
-                            immediate_outcome = Some(match res {
-                                Ok(o) => o,
-                                Err(_) => TaskOutcome::Failed {
-                                    error: TaskError::new(
-                                        TaskErrorCode::ExecutionFailed,
-                                        "worker task closed unexpectedly",
-                                    ),
-                                },
-                            });
-                            break;
-                        }
-                    }
-                }
-
-                // If worker failed before emitting any SSE event -> allow failover!
-                if let Some(TaskOutcome::Failed { error }) = immediate_outcome {
-                    attempt.finish(
-                        "failed",
-                        None,
-                        Some(error.code.as_str().to_owned()),
-                        None,
-                        Some(&FailureDiagnostic {
-                            source: Some("worker".to_owned()),
-                            code: Some(error.code.as_str().to_owned()),
-                            message: Some(error.message.clone()),
-                            status_code: None,
-                            upstream_code: Some(error.code.as_str().to_owned()),
-                        }),
-                    );
-                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    let disp = policy.record_worker_failure(&target, &error, false, now_ms, 0.5);
-                    last_error = Some(map_task_error(&error));
-                    match disp {
-                        AttemptFailureDisposition::RetrySame { delay } => {
-                            tokio::time::sleep(delay).await;
-                            continue;
-                        }
-                        AttemptFailureDisposition::TryNextTarget => {
-                            excluded.insert(target_key.clone());
-                            continue 'targets;
-                        }
-                        AttemptFailureDisposition::Stop => {
-                            return Err((map_task_error(&error), cleanup));
-                        }
-                    }
-                }
-
-                // Client Output Commit! No failover allowed from this point onward.
-                policy
-                    .state()
-                    .record_success(policy.context(), &target_key, policy.current_epoch())
-                    .await;
-                policy.accept_current();
-
-                let (sse_tx, sse_rx) =
-                    mpsc::channel::<Result<TranscriptionSseEvent, AudioTranscriptionError>>(64);
-                let gw_clone = gateway.clone();
-                let principal_clone = principal.clone();
-                let worker_id_clone = worker_id.clone();
-                let task_id_clone = task_id.clone();
-                let task_id_str_clone = task_id_str.clone();
-                let format = fields.response_format;
-                let observer_for_stream = if finish_observer_on_stream {
-                    observer.clone()
-                } else {
-                    None
-                };
-
-                let model_turn_id_for_stream = model_turn_id.clone();
-                // Ownership of `ModelTurnFinished` transfers to the spawned stream pump & `ActiveStreamCancelGuard`.
-                turn_guard.disarm();
-
-                // Spawn background pump; stream drop drops `sse_rx`, which causes `sse_tx.send().await`
-                // (or `sse_tx.closed()`) to wake immediately and trigger `ActiveStreamCancelGuard`!
-                tokio::spawn(async move {
-                    let mut guard = ActiveStreamCancelGuard {
-                        gateway: gw_clone.clone(),
-                        worker_id: worker_id_clone.clone(),
-                        task_id: task_id_clone.clone(),
-                        model_turn_id: model_turn_id_for_stream,
-                        armed: true,
-                        cleanup: Some(cleanup),
-                        attempt: Some(attempt),
-                        observer: observer_for_stream,
-                    };
-                    let mut accumulated = String::new();
-
-                    if let Some(ev) = first_event {
-                        accumulate_transcript_event(&mut accumulated, &ev);
-                        if sse_tx.send(Ok(ev)).await.is_err() {
-                            return; // Guard drops -> sends TaskCancel(CallerDisconnected) & cleans up!
-                        }
-                    }
-
-                    // Drain any remaining progress events and await terminal outcome
-                    let terminal = if let Some(outcome) = immediate_outcome {
-                        // Drain any buffered progress events first
-                        while let Ok(prog) = progress_rx.try_recv() {
-                            if let Some(ev) = prog.transcript_event {
-                                let sse = convert_transcript_stream_event(ev);
-                                accumulate_transcript_event(&mut accumulated, &sse);
-                                if sse_tx.send(Ok(sse)).await.is_err() {
-                                    return;
-                                }
+                            None => {
+                                // Progress closed; wait for finished
+                                immediate_outcome = Some(match (&mut finished_rx).await {
+                                    Ok(o) => o,
+                                    Err(_) => TaskOutcome::Failed {
+                                        error: TaskError::new(
+                                            TaskErrorCode::ExecutionFailed,
+                                            "worker task closed before producing output",
+                                        ),
+                                    },
+                                });
+                                break;
                             }
                         }
-                        outcome
-                    } else {
-                        let outcome_opt;
-                        loop {
-                            tokio::select! {
-                                biased;
-                                _ = sse_tx.closed() => {
-                                    return; // Client disconnected -> guard drops & sends TaskCancel!
-                                }
-                                maybe_prog = progress_rx.recv() => {
-                                    match maybe_prog {
-                                        Some(prog) => {
-                                            if let Some(ev) = prog.transcript_event {
-                                                let sse = convert_transcript_stream_event(ev);
-                                                accumulate_transcript_event(&mut accumulated, &sse);
-                                                if sse_tx.send(Ok(sse)).await.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            outcome_opt = match (&mut finished_rx).await {
-                                                Ok(o) => o,
-                                                Err(_) => TaskOutcome::Failed {
-                                                    error: TaskError::new(
-                                                        TaskErrorCode::ExecutionFailed,
-                                                        "worker disconnected mid-stream",
-                                                    ),
-                                                },
-                                            };
-                                            break;
-                                        }
-                                    }
-                                }
-                                res = &mut finished_rx => {
-                                    // Drain any remaining buffered progress before terminal
-                                    while let Ok(prog) = progress_rx.try_recv() {
+                    }
+                    res = &mut finished_rx => {
+                        immediate_outcome = Some(match res {
+                            Ok(o) => o,
+                            Err(_) => TaskOutcome::Failed {
+                                error: TaskError::new(
+                                    TaskErrorCode::ExecutionFailed,
+                                    "worker task closed unexpectedly",
+                                ),
+                            },
+                        });
+                        break;
+                    }
+                }
+            }
+
+            // If worker failed before emitting any SSE event -> allow failover!
+            if let Some(TaskOutcome::Failed { error }) = immediate_outcome {
+                if let Err(err) = worker_failed(&mut dispatch, ready.attempt, &attempt, error).await
+                {
+                    if err.error_code() == "cancelled" {
+                        turn_guard.finish("cancelled");
+                    }
+                    return Err((err, cleanup));
+                }
+                continue;
+            }
+            // 首事件提交后不再切换目标。
+            ready.attempt.success().await;
+            let (sse_tx, sse_rx) =
+                mpsc::channel::<Result<TranscriptionSseEvent, AudioTranscriptionError>>(64);
+            let gw_clone = gateway.clone();
+            let principal_clone = principal.clone();
+            let worker_id_clone = worker_id.clone();
+            let task_id_clone = task_id.clone();
+            let task_id_str_clone = task_id_str.clone();
+            let format = fields.response_format;
+            let observer_for_stream = if finish_observer_on_stream {
+                observer.clone()
+            } else {
+                None
+            };
+
+            let model_turn_id_for_stream = model_turn_id.clone();
+            // Ownership of `ModelTurnFinished` transfers to the spawned stream pump & `ActiveStreamCancelGuard`.
+            turn_guard.disarm();
+
+            // Spawn background pump; stream drop drops `sse_rx`, which causes `sse_tx.send().await`
+            // (or `sse_tx.closed()`) to wake immediately and trigger `ActiveStreamCancelGuard`!
+            tokio::spawn(async move {
+                let mut guard = ActiveStreamCancelGuard {
+                    gateway: gw_clone.clone(),
+                    worker_id: worker_id_clone.clone(),
+                    task_id: task_id_clone.clone(),
+                    model_turn_id: model_turn_id_for_stream,
+                    armed: true,
+                    cleanup: Some(cleanup),
+                    attempt: Some(attempt),
+                    observer: observer_for_stream,
+                };
+                let mut accumulated = String::new();
+
+                if let Some(ev) = first_event {
+                    accumulate_transcript_event(&mut accumulated, &ev);
+                    if sse_tx.send(Ok(ev)).await.is_err() {
+                        return; // Guard drops -> sends TaskCancel(CallerDisconnected) & cleans up!
+                    }
+                }
+
+                // Drain any remaining progress events and await terminal outcome
+                let terminal = if let Some(outcome) = immediate_outcome {
+                    // Drain any buffered progress events first
+                    while let Ok(prog) = progress_rx.try_recv() {
+                        if let Some(ev) = prog.transcript_event {
+                            let sse = convert_transcript_stream_event(ev);
+                            accumulate_transcript_event(&mut accumulated, &sse);
+                            if sse_tx.send(Ok(sse)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    outcome
+                } else {
+                    let outcome_opt;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = sse_tx.closed() => {
+                                return; // Client disconnected -> guard drops & sends TaskCancel!
+                            }
+                            maybe_prog = progress_rx.recv() => {
+                                match maybe_prog {
+                                    Some(prog) => {
                                         if let Some(ev) = prog.transcript_event {
                                             let sse = convert_transcript_stream_event(ev);
                                             accumulate_transcript_event(&mut accumulated, &sse);
@@ -1691,162 +1486,157 @@ async fn execute_transcription_on_route(
                                             }
                                         }
                                     }
-                                    outcome_opt = match res {
-                                        Ok(o) => o,
-                                        Err(_) => TaskOutcome::Failed {
-                                            error: TaskError::new(
-                                                TaskErrorCode::ExecutionFailed,
-                                                "worker disconnected mid-stream",
-                                            ),
-                                        },
-                                    };
-                                    break;
+                                    None => {
+                                        outcome_opt = match (&mut finished_rx).await {
+                                            Ok(o) => o,
+                                            Err(_) => TaskOutcome::Failed {
+                                                error: TaskError::new(
+                                                    TaskErrorCode::ExecutionFailed,
+                                                    "worker disconnected mid-stream",
+                                                ),
+                                            },
+                                        };
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        outcome_opt
-                    };
-
-                    match terminal {
-                        TaskOutcome::Succeeded { output, usage } => {
-                            let final_text = match resolve_task_output(
-                                &gw_clone,
-                                &principal_clone,
-                                &worker_id_clone,
-                                &task_id_str_clone,
-                                format,
-                                output,
-                            )
-                            .await
-                            {
-                                Ok((_, _, text)) if !text.is_empty() => text,
-                                _ => accumulated,
-                            };
-
-                            let effective_duration_ms = usage
-                                .audio_duration_ms
-                                .and_then(|v| i64::try_from(v).ok())
-                                .or(estimated_duration_ms);
-
-                            let usage_json = effective_duration_ms.map(|ms| {
-                                json!({
-                                    "type": "duration",
-                                    "seconds": (ms as f64) / 1000.0,
-                                })
-                            });
-
-                            let _ = sse_tx
-                                .send(Ok(TranscriptionSseEvent::Done {
-                                    text: final_text,
-                                    usage: usage_json,
-                                }))
-                                .await;
-
-                            if let Some(attempt) = guard.attempt.take() {
-                                if effective_duration_ms.is_some() {
-                                    attempt.confirm_confirmed_usage(ConfirmedUsage {
-                                        audio_duration_ms: effective_duration_ms,
-                                        ..Default::default()
-                                    });
-                                } else {
-                                    attempt.record_unreported_usage();
+                            res = &mut finished_rx => {
+                                // Drain any remaining buffered progress before terminal
+                                while let Ok(prog) = progress_rx.try_recv() {
+                                    if let Some(ev) = prog.transcript_event {
+                                        let sse = convert_transcript_stream_event(ev);
+                                        accumulate_transcript_event(&mut accumulated, &sse);
+                                        if sse_tx.send(Ok(sse)).await.is_err() {
+                                            return;
+                                        }
+                                    }
                                 }
-                                attempt.finish("completed", Some(200), None, None, None);
+                                outcome_opt = match res {
+                                    Ok(o) => o,
+                                    Err(_) => TaskOutcome::Failed {
+                                        error: TaskError::new(
+                                            TaskErrorCode::ExecutionFailed,
+                                            "worker disconnected mid-stream",
+                                        ),
+                                    },
+                                };
+                                break;
                             }
-                            if let Some(obs) = guard.observer.take() {
-                                obs.record(RunEvent::ModelTurnFinished {
-                                    retention_detached: false,
-                                    model_turn_id: guard.model_turn_id.clone(),
-                                    status: "completed".to_owned(),
-                                });
-                                obs.finish(RunOutcome {
-                                    client_output_committed: true,
-                                    delivery: None,
-                                    delivery_completed_at: Some(
-                                        chrono::Utc::now().timestamp_millis(),
-                                    ),
-                                    status: "completed".to_owned(),
-                                    terminal_reason: None,
-                                    generation_node_id: None,
-                                    generation_root_id: None,
-                                });
-                            }
-                            guard.disarm();
-                            guard.finish_cleanup().await;
-                        }
-                        TaskOutcome::Failed { error } => {
-                            let mapped = map_task_error(&error);
-                            let _ = sse_tx.send(Err(mapped.clone())).await;
-                            if let Some(attempt) = guard.attempt.take() {
-                                attempt.finish(
-                                    "failed",
-                                    None,
-                                    Some(error.code.as_str().to_owned()),
-                                    None,
-                                    Some(&FailureDiagnostic {
-                                        source: Some("worker".to_owned()),
-                                        code: Some(error.code.as_str().to_owned()),
-                                        message: Some(error.message.clone()),
-                                        status_code: None,
-                                        upstream_code: Some(error.code.as_str().to_owned()),
-                                    }),
-                                );
-                            }
-                            if let Some(obs) = guard.observer.take() {
-                                obs.record(RunEvent::ModelTurnFinished {
-                                    retention_detached: false,
-                                    model_turn_id: guard.model_turn_id.clone(),
-                                    status: "failed".to_owned(),
-                                });
-                                obs.finish(RunOutcome {
-                                    client_output_committed: true,
-                                    delivery: None,
-                                    delivery_completed_at: None,
-                                    status: "failed".to_owned(),
-                                    terminal_reason: Some(error.code.as_str().to_owned()),
-                                    generation_node_id: None,
-                                    generation_root_id: None,
-                                });
-                            }
-                            guard.disarm();
-                            guard.finish_cleanup().await;
                         }
                     }
-                });
+                    outcome_opt
+                };
 
-                let stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx);
-                return Ok(RouteExecutionOutcome::Stream(TranscriptionSseStream::new(
-                    stream,
-                )));
-            }
+                match terminal {
+                    TaskOutcome::Succeeded { output, usage } => {
+                        let final_text = match resolve_task_output(
+                            &gw_clone,
+                            &principal_clone,
+                            &worker_id_clone,
+                            &task_id_str_clone,
+                            format,
+                            output,
+                        )
+                        .await
+                        {
+                            Ok((_, _, text)) if !text.is_empty() => text,
+                            _ => accumulated,
+                        };
+
+                        let effective_duration_ms = usage
+                            .audio_duration_ms
+                            .and_then(|v| i64::try_from(v).ok())
+                            .or(estimated_duration_ms);
+
+                        let usage_json = effective_duration_ms.map(|ms| {
+                            json!({
+                                "type": "duration",
+                                "seconds": (ms as f64) / 1000.0,
+                            })
+                        });
+
+                        let _ = sse_tx
+                            .send(Ok(TranscriptionSseEvent::Done {
+                                text: final_text,
+                                usage: usage_json,
+                            }))
+                            .await;
+
+                        if let Some(attempt) = guard.attempt.take() {
+                            if effective_duration_ms.is_some() {
+                                attempt.confirm_confirmed_usage(ConfirmedUsage {
+                                    audio_duration_ms: effective_duration_ms,
+                                    ..Default::default()
+                                });
+                            } else {
+                                attempt.record_unreported_usage();
+                            }
+                            attempt.finish("completed", Some(200), None, None, None);
+                        }
+                        if let Some(obs) = guard.observer.take() {
+                            obs.record(RunEvent::ModelTurnFinished {
+                                retention_detached: false,
+                                model_turn_id: guard.model_turn_id.clone(),
+                                status: "completed".to_owned(),
+                            });
+                            obs.finish(RunOutcome {
+                                client_output_committed: true,
+                                delivery: None,
+                                delivery_completed_at: Some(chrono::Utc::now().timestamp_millis()),
+                                status: "completed".to_owned(),
+                                terminal_reason: None,
+                                generation_node_id: None,
+                                generation_root_id: None,
+                            });
+                        }
+                        guard.disarm();
+                        guard.finish_cleanup().await;
+                    }
+                    TaskOutcome::Failed { error } => {
+                        let mapped = map_task_error(&error);
+                        let _ = sse_tx.send(Err(mapped.clone())).await;
+                        if let Some(attempt) = guard.attempt.take() {
+                            attempt.finish(
+                                "failed",
+                                None,
+                                Some(error.code.as_str().to_owned()),
+                                None,
+                                Some(&FailureDiagnostic {
+                                    source: Some("worker".to_owned()),
+                                    code: Some(error.code.as_str().to_owned()),
+                                    message: Some(error.message.clone()),
+                                    status_code: None,
+                                    upstream_code: Some(error.code.as_str().to_owned()),
+                                }),
+                            );
+                        }
+                        if let Some(obs) = guard.observer.take() {
+                            obs.record(RunEvent::ModelTurnFinished {
+                                retention_detached: false,
+                                model_turn_id: guard.model_turn_id.clone(),
+                                status: "failed".to_owned(),
+                            });
+                            obs.finish(RunOutcome {
+                                client_output_committed: true,
+                                delivery: None,
+                                delivery_completed_at: None,
+                                status: "failed".to_owned(),
+                                terminal_reason: Some(error.code.as_str().to_owned()),
+                                generation_node_id: None,
+                                generation_root_id: None,
+                            });
+                        }
+                        guard.disarm();
+                        guard.finish_cleanup().await;
+                    }
+                }
+            });
+
+            let stream = tokio_stream::wrappers::ReceiverStream::new(sse_rx);
+            return Ok(RouteExecutionOutcome::Stream(TranscriptionSseStream::new(
+                stream,
+            )));
         }
-    }
-
-    Err((
-        last_error.unwrap_or_else(|| AudioTranscriptionError::ServiceUnavailable {
-            code: "model_unavailable",
-            message: "No eligible Worker target available for audio transcription".to_owned(),
-        }),
-        cleanup,
-    ))
-}
-
-async fn wait_retry_backoff(
-    delay: Duration,
-    cancellation: &CancellationToken,
-    deadline: &Deadline,
-) -> Result<(), AudioTranscriptionError> {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(AudioTranscriptionError::ServiceUnavailable {
-            code: "cancelled",
-            message: "Request cancelled".to_owned(),
-        }),
-        _ = tokio::time::sleep(deadline.remaining()) => Err(AudioTranscriptionError::GatewayTimeout {
-            code: "deadline_exceeded",
-            message: "Transcription deadline exceeded".to_owned(),
-        }),
-        _ = tokio::time::sleep(delay) => Ok(()),
     }
 }
 
@@ -1956,41 +1746,6 @@ mod tests {
         assert_eq!(events.recv().await, None);
         assert!(!path.try_exists()?);
         Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_retry_backoff_exits_immediately_on_cancellation_and_deadline() {
-        let retry = Duration::from_secs(30);
-        let cancel = CancellationToken::new();
-        let deadline = Deadline::fixed_after(Duration::from_secs(60));
-        cancel.cancel();
-        let started = tokio::time::Instant::now();
-        let err = wait_retry_backoff(retry, &cancel, &deadline)
-            .await
-            .expect_err("cancelled backoff must abort immediately");
-        assert_eq!(started.elapsed(), Duration::ZERO);
-        assert!(matches!(
-            err,
-            AudioTranscriptionError::ServiceUnavailable {
-                code: "cancelled",
-                ..
-            }
-        ));
-
-        let cancel2 = CancellationToken::new();
-        let short_deadline = Deadline::fixed_after(Duration::from_millis(10));
-        let err2 = wait_retry_backoff(retry, &cancel2, &short_deadline)
-            .await
-            .expect_err("deadline-exceeded backoff must abort promptly");
-        assert_eq!(short_deadline.remaining(), Duration::ZERO);
-        assert!(started.elapsed() < retry);
-        assert!(matches!(
-            err2,
-            AudioTranscriptionError::GatewayTimeout {
-                code: "deadline_exceeded",
-                ..
-            }
-        ));
     }
 
     #[test]

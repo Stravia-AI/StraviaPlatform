@@ -176,6 +176,12 @@ impl RouteSelector {
         self
     }
 
+    pub(super) fn worker_runtime(&self, worker_id: &str) -> Option<WorkerRuntimeSnapshot> {
+        self.worker_runtime_view
+            .as_ref()?
+            .worker_runtime_state(worker_id)
+    }
+
     /// Apply live vendor image requirements (reference limit and transparent
     /// background capability) before priority, cooldown, and RPM selection.
     pub(crate) fn with_image_requirements(
@@ -3974,6 +3980,89 @@ mod tests {
             .err()
             .expect("STT worker must be rejected on Inference route");
         assert!(matches!(err, SelectionError::NoEligibleTarget));
+    }
+
+    #[tokio::test]
+    async fn worker_dispatch_retries_then_fast_switches_and_stops_on_invalid_input() {
+        use crate::router::worker::WorkerDispatch;
+        use stravia_worker_contract::{TaskError, TaskErrorCode};
+        let storage = memory();
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Box::pin(crate::Gateway::from_storage(
+            crate::config::GatewayConfig {
+                data_dir: dir.path().to_owned(),
+                ..Default::default()
+            },
+            storage.clone(),
+        ))
+        .await
+        .unwrap();
+        let registry = Arc::new(StubWorkerRuntimeView::new());
+        let mut targets = Vec::new();
+        for (name, priority) in [("primary", 10), ("backup", 0)] {
+            let id = setup_worker(
+                &storage,
+                &registry,
+                name,
+                WorkerAdminState::Active,
+                WorkerCapability::Tts,
+                "kokoro",
+                "v1",
+                ModelPurposeKind::AudioSpeech,
+                1,
+            )
+            .await;
+            targets.push(worker_target(&id, "kokoro", "v1", priority, None));
+        }
+        let route = audio_route(RoutePurpose::AudioSpeech, targets);
+        gw.model_cache
+            .store(Arc::new(crate::router::RouteCache::from_models(vec![
+                route.clone(),
+            ])));
+        let root = RootRequest::default();
+        let caller = principal();
+        tokio::time::pause();
+        let mut dispatch = WorkerDispatch::new(
+            &gw,
+            &route,
+            &caller,
+            &root,
+            None,
+            "turn".into(),
+            CancellationToken::new(),
+            Deadline::fixed_after(Duration::from_secs(60)),
+            |e| e.code,
+        )
+        .with_runtime(registry);
+        let mut ids = Vec::new();
+        for code in [
+            TaskErrorCode::EngineCrashed,
+            TaskErrorCode::SlotBusy,
+            TaskErrorCode::InvalidInput,
+        ] {
+            let ready = dispatch.next(None, |_| Ok(Some(()))).await.unwrap();
+            ids.push(ready.model.worker_id);
+            drop(ready.send);
+            let started = tokio::time::Instant::now();
+            let result = dispatch
+                .failed(
+                    ready.attempt,
+                    &TaskError::new(code, "failure"),
+                    code.as_str().to_owned(),
+                )
+                .await;
+            if code == TaskErrorCode::InvalidInput {
+                assert_eq!(result.unwrap_err(), code.as_str());
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                started.elapsed() > Duration::ZERO,
+                code == TaskErrorCode::EngineCrashed
+            );
+        }
+        assert_eq!(ids[0], ids[1]);
+        assert_ne!(ids[1], ids[2]);
     }
 
     #[tokio::test]
