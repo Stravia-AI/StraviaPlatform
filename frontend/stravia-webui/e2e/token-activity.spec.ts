@@ -712,6 +712,20 @@ for (const scenario of [
 const rem = 16
 
 async function populateResources(page: Page, total = 12) {
+  const usageMetrics = (index: number) => ({
+    deleted: false,
+    request_count: (total - index) * 100,
+    total_input_tokens: 1_234_567 + index,
+    total_output_tokens: 234_567 + index,
+    cache_read_tokens: 54_321,
+    cache_write_tokens: 4_321,
+    reasoning_tokens: null,
+    last_used_at: END - index * HOUR,
+    currency: CURRENCY,
+    cost: { amount: '0.02', known_count: 1, unknown_count: 0 },
+    billing: { ...emptyMoney },
+  })
+
   await page.route('**/api/v1/stats/providers**', async (route) => {
     await route.fulfill({
       json: {
@@ -738,17 +752,7 @@ async function populateResources(page: Page, total = 12) {
           ...emptyStats.apiKey,
           api_key_id: `key-${index + 1}`,
           api_key_name: `Client ${String(index + 1).padStart(2, '0')}`,
-          deleted: false,
-          request_count: (total - index) * 100,
-          total_input_tokens: 1_234_567 + index,
-          total_output_tokens: 234_567 + index,
-          cache_read_tokens: 54_321,
-          cache_write_tokens: 4_321,
-          reasoning_tokens: null,
-          last_used_at: END - index * HOUR,
-          currency: CURRENCY,
-          cost: { amount: '0.02', known_count: 1, unknown_count: 0 },
-          billing: emptyMoney,
+          ...usageMetrics(index),
         })),
       },
     })
@@ -760,17 +764,7 @@ async function populateResources(page: Page, total = 12) {
           ...emptyStats.project,
           project_id: `project-${index + 1}`,
           project_name: `Project ${String(index + 1).padStart(2, '0')}`,
-          deleted: false,
-          request_count: (total - index) * 100,
-          total_input_tokens: 1_234_567 + index,
-          total_output_tokens: 234_567 + index,
-          cache_read_tokens: 54_321,
-          cache_write_tokens: 4_321,
-          reasoning_tokens: null,
-          last_used_at: END - index * HOUR,
-          currency: CURRENCY,
-          cost: { amount: '0.02', known_count: 1, unknown_count: 0 },
-          billing: emptyMoney,
+          ...usageMetrics(index),
         })),
       },
     })

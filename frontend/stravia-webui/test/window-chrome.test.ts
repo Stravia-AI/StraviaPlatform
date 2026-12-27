@@ -49,65 +49,8 @@ test('createWindowChrome reflects Windows 11 mica and Windows 10 opaque host cap
   expect(web.controls).toBe('none')
 })
 
-test('observeWindowMaximized subscribes only to resize events and coalesces concurrent reads', async () => {
-  let resizeHandler: (() => void) | undefined
-  let unlistenCount = 0
-  let onMovedCalled = false
-  const pendingReads: Array<PromiseWithResolvers<boolean>> = []
-  const reported: boolean[] = []
-
-  const target = {
-    isMaximized() {
-      const deferred = Promise.withResolvers<boolean>()
-      pendingReads.push(deferred)
-      return deferred.promise
-    },
-    onResized(handler: () => void) {
-      resizeHandler = handler
-      return Promise.resolve(() => {
-        unlistenCount++
-      })
-    },
-    onMoved() {
-      onMovedCalled = true
-      return Promise.resolve(() => {})
-    },
-  }
-
-  const observerPromise = observeWindowMaximized(target, (maximized) => {
-    reported.push(maximized)
-  })
-  await Promise.resolve()
-  expect(onMovedCalled).toBe(false)
-  expect(pendingReads).toHaveLength(1)
-
-  pendingReads[0].resolve(false)
-  const dispose = await observerPromise
-  expect(reported).toEqual([false])
-
-  // 连续触发多次尺寸事件只应单飞发起查询，并在首次完成后补查一次最终状态。
-  resizeHandler?.()
-  resizeHandler?.()
-  resizeHandler?.()
-  expect(pendingReads).toHaveLength(2)
-
-  pendingReads[1].resolve(false)
-  await Promise.resolve()
-  await Promise.resolve()
-  expect(pendingReads).toHaveLength(3)
-  expect(reported).toEqual([false])
-
-  pendingReads[2].resolve(true)
-  await Promise.resolve()
-  await Promise.resolve()
-  expect(reported).toEqual([false, true])
-
-  dispose()
-  expect(unlistenCount).toBe(1)
-
-  resizeHandler?.()
-  expect(pendingReads).toHaveLength(3)
-})
+test('observeWindowMaximized subscribes only to resize events and coalesces concurrent reads', () =>
+  checkResizeObserver(observeWindowMaximized, (isMaximized) => ({ isMaximized })))
 
 test('createWindowChrome uses native controls and sidebar material on macOS desktop', async () => {
   setGlobal('navigator', { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' })
@@ -131,7 +74,16 @@ test('createWindowChrome uses native controls and sidebar material on macOS desk
   expect(reported).toEqual([])
 })
 
-test('observeWindowFullscreen subscribes only to resize events, coalesces concurrent reads, and cleans up', async () => {
+test('observeWindowFullscreen subscribes only to resize events, coalesces concurrent reads, and cleans up', () =>
+  checkResizeObserver(observeWindowFullscreen, (isFullscreen) => ({ isFullscreen })))
+
+async function checkResizeObserver<Getter>(
+  observe: (
+    target: Getter & { onResized(handler: () => void): Promise<() => void> },
+    listener: (value: boolean) => void,
+  ) => Promise<() => void>,
+  getter: (read: () => Promise<boolean>) => Getter,
+) {
   let resizeHandler: (() => void) | undefined
   let unlistenCount = 0
   let onMovedCalled = false
@@ -139,11 +91,11 @@ test('observeWindowFullscreen subscribes only to resize events, coalesces concur
   const reported: boolean[] = []
 
   const target = {
-    isFullscreen() {
+    ...getter(() => {
       const deferred = Promise.withResolvers<boolean>()
       pendingReads.push(deferred)
       return deferred.promise
-    },
+    }),
     onResized(handler: () => void) {
       resizeHandler = handler
       return Promise.resolve(() => {
@@ -156,8 +108,8 @@ test('observeWindowFullscreen subscribes only to resize events, coalesces concur
     },
   }
 
-  const observerPromise = observeWindowFullscreen(target, (fullscreen) => {
-    reported.push(fullscreen)
+  const observerPromise = observe(target, (value) => {
+    reported.push(value)
   })
   await Promise.resolve()
   expect(onMovedCalled).toBe(false)
@@ -184,7 +136,7 @@ test('observeWindowFullscreen subscribes only to resize events, coalesces concur
   await Promise.resolve()
   expect(reported).toEqual([false, true])
 
-  // 退出原生全屏后应再次上报 false。
+  // 退出最大化或原生全屏后应再次上报 false。
   resizeHandler?.()
   expect(pendingReads).toHaveLength(4)
 
@@ -198,4 +150,4 @@ test('observeWindowFullscreen subscribes only to resize events, coalesces concur
 
   resizeHandler?.()
   expect(pendingReads).toHaveLength(4)
-})
+}

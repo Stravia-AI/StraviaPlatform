@@ -583,13 +583,41 @@ test.describe('hit records', () => {
     await expect(dialog.getByRole('button', { name: /\(fixture-rule-0\)/ })).toHaveCount(0)
   })
 
-  test('highlights the masked token behind the match the user picks and scrolls it into view', async ({ page }) => {
+  function twoMatchDetail() {
     const lines = Array.from({ length: 140 }, (_, index) => `filler line ${index + 1}`)
     lines[9] = 'first: test_credential'
     lines[119] = 'second: other_secret'
     const text = lines.join('\n')
     const hitStart = text.indexOf('test_credential')
     const otherStart = text.indexOf('other_secret')
+    return availableDetail({
+      text,
+      matches: [
+        {
+          rule_id: 'fixture-rule-0',
+          start: hitStart,
+          end: hitStart + 'test_credential'.length,
+          start_line: 10,
+          start_column: 8,
+          end_line: 10,
+          end_column: 23,
+          hit: true,
+        },
+        {
+          rule_id: 'fixture-rule-1',
+          start: otherStart,
+          end: otherStart + 'other_secret'.length,
+          start_line: 120,
+          start_column: 9,
+          end_line: 120,
+          end_column: 21,
+          hit: false,
+        },
+      ],
+    })
+  }
+
+  test('highlights the masked token behind the match the user picks and scrolls it into view', async ({ page }) => {
     await mockRedaction(page, {
       discoveries: [
         discovery(0, {
@@ -597,32 +625,7 @@ test.describe('hit records', () => {
           hits: [{ rule_id: 'fixture-rule-0', source_type: 'tool_result' }],
         }),
       ],
-      detail: () =>
-        availableDetail({
-          text,
-          matches: [
-            {
-              rule_id: 'fixture-rule-0',
-              start: hitStart,
-              end: hitStart + 'test_credential'.length,
-              start_line: 10,
-              start_column: 8,
-              end_line: 10,
-              end_column: 23,
-              hit: true,
-            },
-            {
-              rule_id: 'fixture-rule-1',
-              start: otherStart,
-              end: otherStart + 'other_secret'.length,
-              start_line: 120,
-              start_column: 9,
-              end_line: 120,
-              end_column: 21,
-              hit: false,
-            },
-          ],
-        }),
+      detail: twoMatchDetail,
     })
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/reversible-redaction')
@@ -663,12 +666,6 @@ test.describe('hit records', () => {
   })
 
   test('brings the highlighted token back into view when the entry was scrolled out of the sheet', async ({ page }) => {
-    const lines = Array.from({ length: 140 }, (_, index) => `filler line ${index + 1}`)
-    lines[9] = 'first: test_credential'
-    lines[119] = 'second: other_secret'
-    const text = lines.join('\n')
-    const hitStart = text.indexOf('test_credential')
-    const otherStart = text.indexOf('other_secret')
     await mockRedaction(page, {
       discoveries: [
         discovery(0, {
@@ -676,32 +673,7 @@ test.describe('hit records', () => {
           hits: [{ rule_id: 'fixture-rule-0', source_type: 'tool_result' }],
         }),
       ],
-      detail: () =>
-        availableDetail({
-          text,
-          matches: [
-            {
-              rule_id: 'fixture-rule-0',
-              start: hitStart,
-              end: hitStart + 'test_credential'.length,
-              start_line: 10,
-              start_column: 8,
-              end_line: 10,
-              end_column: 23,
-              hit: true,
-            },
-            {
-              rule_id: 'fixture-rule-1',
-              start: otherStart,
-              end: otherStart + 'other_secret'.length,
-              start_line: 120,
-              start_column: 9,
-              end_line: 120,
-              end_column: 21,
-              hit: false,
-            },
-          ],
-        }),
+      detail: twoMatchDetail,
     })
     // 矮视口下条目框比屏幕还高：先把侧栏滚到底，再点列表里远处的匹配，
     // 高亮的那一块既要在条目框内滚到，也要被带回屏幕内。
