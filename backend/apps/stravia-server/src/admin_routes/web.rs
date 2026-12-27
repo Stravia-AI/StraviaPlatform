@@ -15,7 +15,21 @@ struct UnderstandingRequest {
     config: MediaUnderstandingConfigUpdate,
 }
 
-#[utoipa::path(get,path="/media-understanding",operation_id="media_understanding_get",summary="media understanding get",tag="media-understanding",
+const UNDERSTANDING_ERRORS: &[&str] = &[
+    "CONFIG_CONFLICT",
+    "invalid_input",
+    "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
+    "MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED",
+    "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE",
+    "MEDIA_UNDERSTANDING_MODEL_REQUIRED",
+    "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE",
+    "MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED",
+    "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE",
+];
+
+#[utoipa::path(get,path="/media-understanding",operation_id="media_understanding_get",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::UNDERSTANDING_FAILURES, &[])))),
+    summary="media understanding get",tag="media-understanding",
 responses((status=200,description="media understanding get",body=MediaData<UnderstandingView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn get_media_understanding_handler(State(gw): State<Gateway>) -> impl IntoResponse {
@@ -25,7 +39,9 @@ async fn get_media_understanding_handler(State(gw): State<Gateway>) -> impl Into
     }
 }
 
-#[utoipa::path(put,path="/media-understanding/{kind}",operation_id="media_understanding_update",summary="media understanding update",tag="media-understanding",
+#[utoipa::path(put,path="/media-understanding/{kind}",operation_id="media_understanding_update",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::UNDERSTANDING_FAILURES, UNDERSTANDING_ERRORS)))),
+    summary="media understanding update",tag="media-understanding",
 params(("kind"=UnderstandingKind,Path)),request_body=UnderstandingUpdate,responses((status=200,description="media understanding update",body=MediaData<UnderstandingView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn update_media_understanding_handler(
@@ -300,7 +316,9 @@ async fn web_provider_list(State(gw): State<Gateway>) -> Response {
     }
 }
 
-#[utoipa::path(post,path="/web-providers",operation_id="web_provider_create",summary="web provider create",tag="web",
+#[utoipa::path(post,path="/web-providers",operation_id="web_provider_create",
+    extensions(("x-stravia-domain-errors" = json!([stravia_api_contract::public_errors::web::CREATE, &["HTTP_413", "HTTP_415"]].concat()))),
+    summary="web provider create",tag="web",
 request_body=WebProviderCreate,
 responses((status=201,description="web provider create",body=WebData<WebProviderView>),
 (status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),
@@ -319,7 +337,9 @@ async fn web_provider_create(
     }
 }
 
-#[utoipa::path(get,path="/web-providers/{id}",operation_id="web_provider_get",summary="web provider get",tag="web",
+#[utoipa::path(get,path="/web-providers/{id}",operation_id="web_provider_get",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::web::GET))),
+    summary="web provider get",tag="web",
 params(("id"=String,Path)),
 responses((status=200,description="web provider get",body=WebData<WebProviderView>),
 
@@ -341,7 +361,9 @@ async fn web_provider_get(
     }
 }
 
-#[utoipa::path(put,path="/web-providers/{id}",operation_id="web_provider_update",summary="web provider update",tag="web",
+#[utoipa::path(put,path="/web-providers/{id}",operation_id="web_provider_update",
+    extensions(("x-stravia-domain-errors" = json!([stravia_api_contract::public_errors::web::UPDATE, &["HTTP_413", "HTTP_415"]].concat()))),
+    summary="web provider update",tag="web",
 params(("id"=String,Path)),request_body=WebProviderUpdate,
 responses((status=200,description="web provider update",body=WebData<WebProviderView>),
 (status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),
@@ -365,7 +387,9 @@ async fn web_provider_update(
     }
 }
 
-#[utoipa::path(delete,path="/web-providers/{id}",operation_id="web_provider_delete",summary="web provider delete",tag="web",
+#[utoipa::path(delete,path="/web-providers/{id}",operation_id="web_provider_delete",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::web::DELETE))),
+    summary="web provider delete",tag="web",
 params(("id"=String,Path)),
 responses((status=204,description="web provider delete"),
 
@@ -384,7 +408,9 @@ async fn web_provider_delete(
     }
 }
 
-#[utoipa::path(post,path="/web-providers/{id}/test",operation_id="web_provider_test",summary="web provider test",tag="web",
+#[utoipa::path(post,path="/web-providers/{id}/test",operation_id="web_provider_test",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::web::GET))),
+    summary="web provider test",tag="web",
 params(("id"=String,Path)),
 responses((status=200,description="web provider test",body=WebData<WebProviderTest>),
 
@@ -415,7 +441,9 @@ async fn web_access_get(State(gw): State<Gateway>) -> Response {
     }
 }
 
-#[utoipa::path(put,path="/web-access/settings",operation_id="web_access_update",summary="web access update",tag="web",
+#[utoipa::path(put,path="/web-access/settings",operation_id="web_access_update",
+    extensions(("x-stravia-domain-errors" = json!([stravia_api_contract::public_errors::web::ACCESS, &["HTTP_413", "HTTP_415"]].concat()))),
+    summary="web access update",tag="web",
 request_body=WebSettingsInput,
 responses((status=200,description="web access update",body=WebData<WebSettings>),
 (status=422,description="Invalid request body",body=ErrorEnvelope),
@@ -442,7 +470,9 @@ async fn web_search_get(State(gw): State<Gateway>) -> Response {
     }
 }
 
-#[utoipa::path(put,path="/web-search/config",operation_id="web_search_update",summary="web search update",tag="web",
+#[utoipa::path(put,path="/web-search/config",operation_id="web_search_update",
+    extensions(("x-stravia-domain-errors" = json!([stravia_api_contract::public_errors::web::SEARCH, &["HTTP_413", "HTTP_415"]].concat()))),
+    summary="web search update",tag="web",
 request_body=WebSearchSettings,
 responses((status=200,description="web search update",body=WebData<WebSearchSettings>),
 (status=409,description="Configuration conflict",body=ErrorEnvelope),(status=422,description="Invalid request body",body=ErrorEnvelope),

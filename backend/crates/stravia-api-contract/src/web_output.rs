@@ -24,7 +24,7 @@ fn inline_url(raw: &str) -> bool {
         })
 }
 
-pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
+pub fn text(value: &mut String, redact_url: fn(&str) -> String) {
     // 单个字段不是 Markdown。按完整 URL 处理括号和片段，不把模型 ID 的 # 当作片段。
     let raw = value.trim();
     let absolute = raw.split_once(':').is_some_and(|(scheme, rest)| {
@@ -47,7 +47,7 @@ pub(super) fn text(value: &mut String, redact_url: fn(&str) -> String) {
 }
 
 /// 仅用于单个公开地址，不把说明文本的内联链接边界套到 URL 路径上。
-pub(super) fn public_url(raw: &str) -> Option<url::Url> {
+pub fn public_url(raw: &str) -> Option<url::Url> {
     let raw = raw.trim();
     let mut url = url::Url::parse(raw).ok()?;
     if !url.has_host() || raw.contains(char::is_whitespace) {
@@ -60,7 +60,7 @@ pub(super) fn public_url(raw: &str) -> Option<url::Url> {
     (!credential_text::contains_credential(url.path())).then_some(url)
 }
 
-pub(super) fn project_url(text: &mut String) {
+pub fn project_url(text: &mut String) {
     if !text.is_empty() {
         // 裸 origin 不补斜杠，显式路径（包括根路径）原样保留。
         let bare = text.trim().split_once("://").is_some_and(|(_, rest)| {
@@ -77,7 +77,7 @@ pub(super) fn project_url(text: &mut String) {
     }
 }
 
-pub(super) fn sensitive_key(key: &str) -> bool {
+pub fn sensitive_key(key: &str) -> bool {
     // 逆向匹配归一化后缀，不为每个字段或内联赋值复制键名。
     let reversed = key
         .bytes()
@@ -117,7 +117,7 @@ fn contains_credentials(raw: &str) -> bool {
 }
 
 /// 媒体与平台生成结果保留字段身份；受控结构之外的凭据字段只遮值，不删除键。
-pub(super) fn scrub_public(value: &mut Value) {
+pub fn scrub_public(value: &mut Value) {
     match value {
         Value::Object(fields) if fields.keys().any(|name| credential_text::sensitive(name)) => {
             // 键本身夹带凭据时不能原样回传，也不能改名造成覆盖。
@@ -143,7 +143,7 @@ pub(super) fn scrub_public(value: &mut Value) {
     }
 }
 
-pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
+pub fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
     match value {
         Value::Object(fields) => fields.retain(|key, child| {
             if matches!(key.as_str(), "requires_api_key" | "has_credentials") && child.is_boolean()

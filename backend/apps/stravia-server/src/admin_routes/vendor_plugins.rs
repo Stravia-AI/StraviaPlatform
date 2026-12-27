@@ -357,7 +357,9 @@ fn write_error(error: anyhow::Error) -> Response {
     }
     write_failure("unknown")
 }
-#[utoipa::path(get,path="/plugin-sources",operation_id="plugin_source_list",summary="Source list (plugin source)",
+#[utoipa::path(get,path="/plugin-sources",operation_id="plugin_source_list",
+    extensions(("x-stravia-domain-errors" = json!(["upstream_unavailable"]))),
+    summary="Source list (plugin source)",
 responses((status=200,description="Source list (plugin source)",body=PluginData<Vec<PluginSourceSummary>>),
 (status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
 (status=503,description="Service unavailable",body=ErrorEnvelope),
@@ -473,7 +475,9 @@ async fn trust_confirm(
             .await,
     )
 }
-#[utoipa::path(get,path="/plugin-marketplace",operation_id="plugin_marketplace_get",summary="Marketplace get (plugin marketplace)",
+#[utoipa::path(get,path="/plugin-marketplace",operation_id="plugin_marketplace_get",
+    extensions(("x-stravia-domain-errors" = json!(["upstream_unavailable"]))),
+    summary="Marketplace get (plugin marketplace)",
 responses((status=200,description="Marketplace get (plugin marketplace)",body=PluginData<MarketplaceView>),
 (status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),
 (status=503,description="Service unavailable",body=ErrorEnvelope),
@@ -564,7 +568,9 @@ async fn list_vendor_plugins(State(gateway): State<Gateway>) -> Response {
     }
 }
 
-#[utoipa::path(post,path="/vendor-plugins/import",operation_id="plugin_import",summary="Preview a Wasm plugin from a .wasm or .wasm.zst file",
+#[utoipa::path(post,path="/vendor-plugins/import",operation_id="plugin_import",
+    extensions(("x-stravia-domain-errors" = json!(["HTTP_415", "HTTP_413", "VENDOR_PLUGIN_INCOMPATIBLE_ABI", "VENDOR_PLUGIN_REQUIRES_NEWER_HOST"]))),
+    summary="Preview a Wasm plugin from a .wasm or .wasm.zst file",
 request_body(content((inline(BinaryPlugin)="application/wasm"),(inline(BinaryPlugin)="application/zstd"))),
 responses((status=200,description="Preview a Wasm plugin from a .wasm or .wasm.zst file",body=PluginData<PluginPreview>),
 (status=409,description="Plugin or source changed; review again",body=ErrorEnvelope),

@@ -173,7 +173,9 @@ async fn list(access: Access, State(gw): State<Gateway>, Path(id): Path<String>)
             .map(|data| FingerprintListResponse { data }),
     )
 }
-#[utoipa::path(get,path="/providers/{provider_id}/fingerprints/detail",operation_id="provider_fingerprint_get",tag="provider",params(("provider_id"=String,Path),("model_id"=String,Query)),responses((status=200,description="Model fingerprint",body=FingerprintDetailResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/providers/{provider_id}/fingerprints/detail",operation_id="provider_fingerprint_get",
+    extensions(("x-stravia-domain-errors" = json!(["provider_model_not_found"]))),
+    tag="provider",params(("provider_id"=String,Path),("model_id"=String,Query)),responses((status=200,description="Model fingerprint",body=FingerprintDetailResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn detail(
     access: Access,
     State(gw): State<Gateway>,
@@ -189,7 +191,9 @@ async fn detail(
             .map(|data| FingerprintDetailResponse { data }),
     )
 }
-#[utoipa::path(put,path="/providers/{provider_id}/fingerprints/target",operation_id="provider_fingerprint_target_update",tag="provider",params(("provider_id"=String,Path)),request_body=FingerprintTargetUpdate,responses((status=200,description="Updated fingerprint target",body=FingerprintDetailResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(put,path="/providers/{provider_id}/fingerprints/target",operation_id="provider_fingerprint_target_update",
+    extensions(("x-stravia-domain-errors" = json!(["provider_model_not_found", "invalid_fingerprint_policy", "invalid_fingerprint_target", "fingerprint_revision_conflict"]))),
+    tag="provider",params(("provider_id"=String,Path)),request_body=FingerprintTargetUpdate,responses((status=200,description="Updated fingerprint target",body=FingerprintDetailResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn update(
     access: Access,
     State(gw): State<Gateway>,
@@ -205,7 +209,9 @@ async fn update(
             .map(|data| FingerprintDetailResponse { data }),
     )
 }
-#[utoipa::path(post,path="/providers/{provider_id}/fingerprints/actions/probe",operation_id="provider_fingerprint_probe",tag="provider",params(("provider_id"=String,Path)),request_body=FingerprintModelInput,responses((status=202,description="Fingerprint probe accepted",body=FingerprintStartResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/providers/{provider_id}/fingerprints/actions/probe",operation_id="provider_fingerprint_probe",
+    extensions(("x-stravia-domain-errors" = json!(["provider_model_not_found", "fingerprint_probe_in_progress", "fingerprint_model_ineligible"]))),
+    tag="provider",params(("provider_id"=String,Path)),request_body=FingerprintModelInput,responses((status=202,description="Fingerprint probe accepted",body=FingerprintStartResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn probe(
     access: Access,
     State(gw): State<Gateway>,
@@ -236,7 +242,9 @@ async fn bank(access: Access, State(gw): State<Gateway>) -> Response {
     })
     .into_response()
 }
-#[utoipa::path(post,path="/fingerprints/bank/actions/refresh",operation_id="fingerprint_bank_refresh",tag="provider",responses((status=200,description="Refreshed fingerprint bank",body=FingerprintBankResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/fingerprints/bank/actions/refresh",operation_id="fingerprint_bank_refresh",
+    extensions(("x-stravia-domain-errors" = json!(["fingerprint_probe_in_progress", "fingerprint_bank_unavailable", "fingerprint_bank_refresh_failed"]))),
+    tag="provider",responses((status=200,description="Refreshed fingerprint bank",body=FingerprintBankResponse),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn refresh(access: Access, State(gw): State<Gateway>) -> Response {
     if let Err(error) = authorize(&access, AdminAction::Write, None).await {
         return super::err(error);

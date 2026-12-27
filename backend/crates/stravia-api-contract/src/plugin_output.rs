@@ -3,7 +3,7 @@ use super::credential_text;
 use super::worker_redaction as links;
 use serde_json::Value;
 
-pub(super) fn valid_id(value: &str) -> bool {
+pub fn valid_id(value: &str) -> bool {
     !matches!(value, "" | "." | "..")
         && value
             .bytes()
@@ -13,7 +13,7 @@ pub(super) fn valid_id(value: &str) -> bool {
 }
 
 // 报表的 JSON 键与标签内的赋值共用同一边界，不为每个键分配小写副本。
-pub(super) fn report_secret(key: &str) -> bool {
+pub fn report_secret(key: &str) -> bool {
     let mut normalized = [0u8; 24];
     // 从右向左只读一次。每个分隔符只比较固定长度的后缀，长前缀也不会截掉敏感字段。
     let mut start = normalized.len();
@@ -127,7 +127,7 @@ fn sensitive(text: &str, report: bool) -> bool {
 }
 
 /// 统计标签不是 Markdown 链接。保留命名空间、版本片段，整段隐藏凭据和本地路径。
-pub(super) fn scrub_report(text: &mut String) {
+pub fn scrub_report(text: &mut String) {
     if text.starts_with("./")
         || text.starts_with("../")
         || sensitive(text, true)
@@ -138,7 +138,7 @@ pub(super) fn scrub_report(text: &mut String) {
     }
 }
 
-pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
+pub fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
     match value {
         Value::Array(values) => values.iter_mut().for_each(|v| scrub(v, redact_url)),
         Value::Object(fields) => {
@@ -177,7 +177,7 @@ pub(super) fn scrub(value: &mut Value, redact_url: fn(&str) -> String) {
         _ => {}
     }
 }
-pub(super) const PUBLIC_CODES: &[&str] = &[
+pub const PUBLIC_CODES: &[&str] = &[
     "artifact_corrupt",
     "artifact_unavailable",
     "host_incompatible",

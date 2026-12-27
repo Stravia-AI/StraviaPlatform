@@ -161,7 +161,9 @@ pub(super) struct CredentialTestInput {
     pub(super) text: String,
 }
 
-#[utoipa::path(get,path="/reversible-redaction/rules",operation_id="redaction_rules",tag="redaction",responses((status=200,description="Redaction rules",body=RedactionData<CredentialRuleCatalog>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/reversible-redaction/rules",operation_id="redaction_rules",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::RULES))),
+    tag="redaction",responses((status=200,description="Redaction rules",body=RedactionData<CredentialRuleCatalog>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn credential_rules(State(gateway): State<Gateway>) -> Response {
     match gateway.admin().credential_protection_rules().await {
         Ok(value) => data(value),
@@ -175,7 +177,9 @@ pub(super) struct DisabledRulesInput {
     rule_ids: Vec<String>,
 }
 
-#[utoipa::path(put,path="/reversible-redaction/disabled-rules",operation_id="redaction_disable",tag="redaction",request_body=DisabledRulesInput,responses((status=200,description="Redaction disable",body=RedactionData<DisabledRulesInput>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(put,path="/reversible-redaction/disabled-rules",operation_id="redaction_disable",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::DISABLE))),
+    tag="redaction",request_body=DisabledRulesInput,responses((status=200,description="Redaction disable",body=RedactionData<DisabledRulesInput>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn set_disabled_credential_rules(
     State(gateway): State<Gateway>,
     Json(input): Json<DisabledRulesInput>,
@@ -196,7 +200,9 @@ struct CredentialTestResult {
     matches: Vec<stravia_credential_protection::CredentialMatch>,
 }
 
-#[utoipa::path(post,path="/reversible-redaction/test",operation_id="redaction_test",tag="redaction",request_body=CredentialTestInput,responses((status=200,description="Redaction test",body=RedactionData<RedactionMatches>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/reversible-redaction/test",operation_id="redaction_test",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::TEST))),
+    tag="redaction",request_body=CredentialTestInput,responses((status=200,description="Redaction test",body=RedactionData<RedactionMatches>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn test_credentials(
     State(gateway): State<Gateway>,
     Json(input): Json<CredentialTestInput>,
@@ -207,7 +213,9 @@ async fn test_credentials(
     }
 }
 
-#[utoipa::path(get,path="/reversible-redaction/discoveries",operation_id="redaction_discovery_list",tag="redaction",params(("start_at"=Option<i64>,Query),("end_at"=Option<i64>,Query),("cursor"=Option<String>,Query),("limit"=Option<u32>,Query)),responses((status=200,description="Redaction discovery list",body=RedactionData<CredentialDiscoveryPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/reversible-redaction/discoveries",operation_id="redaction_discovery_list",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::DISCOVERY_LIST))),
+    tag="redaction",params(("start_at"=Option<i64>,Query),("end_at"=Option<i64>,Query),("cursor"=Option<String>,Query),("limit"=Option<u32>,Query)),responses((status=200,description="Redaction discovery list",body=RedactionData<CredentialDiscoveryPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn credential_discoveries(
     State(gateway): State<Gateway>,
     Query(query): Query<CredentialDiscoveryQuery>,
@@ -227,7 +235,9 @@ pub(super) struct CredentialHitQuery {
     reveal: bool,
 }
 
-#[utoipa::path(get,path="/reversible-redaction/discoveries/{id}/hits/{index}",operation_id="redaction_discovery_hit",tag="redaction",params(("id"=String,Path),("index"=String,Path),("reveal"=Option<bool>,Query,description="Only an administrator browser or desktop session can reveal plaintext. CLI OAuth receives metadata only, never text.")),responses((status=200,description="Redaction discovery hit",body=RedactionData<CredentialDiscoveryHitDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/reversible-redaction/discoveries/{id}/hits/{index}",operation_id="redaction_discovery_hit",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::DISCOVERY_HIT))),
+    tag="redaction",params(("id"=String,Path),("index"=String,Path),("reveal"=Option<bool>,Query,description="Only an administrator browser or desktop session can reveal plaintext. CLI OAuth receives metadata only, never text.")),responses((status=200,description="Redaction discovery hit",body=RedactionData<CredentialDiscoveryHitDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn credential_discovery_hit(
     State(gateway): State<Gateway>,
     Extension(user): Extension<AdminPrincipal>,
@@ -281,7 +291,9 @@ fn credential_visibility(
     }
 }
 
-#[utoipa::path(get,path="/reversible-redaction/discoveries/{id}/reuses",operation_id="redaction_discovery_reuses",tag="redaction",params(("id"=String,Path),("cursor"=Option<String>,Query),("limit"=Option<u32>,Query)),responses((status=200,description="Redaction discovery reuses",body=RedactionData<CredentialDiscoveryReuses>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/reversible-redaction/discoveries/{id}/reuses",operation_id="redaction_discovery_reuses",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::DISCOVERY_REUSES))),
+    tag="redaction",params(("id"=String,Path),("cursor"=Option<String>,Query),("limit"=Option<u32>,Query)),responses((status=200,description="Redaction discovery reuses",body=RedactionData<CredentialDiscoveryReuses>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn credential_discovery_reuses(
     State(gateway): State<Gateway>,
     Path(id): Path<String>,
@@ -295,7 +307,9 @@ async fn credential_discovery_reuses(
     )
 }
 
-#[utoipa::path(get,path="/reversible-redaction/custom-rules",operation_id="redaction_custom_list",tag="redaction",responses((status=200,description="Redaction custom list",body=RedactionData<Vec<RedactionRule>>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(get,path="/reversible-redaction/custom-rules",operation_id="redaction_custom_list",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::CUSTOM_LIST))),
+    tag="redaction",responses((status=200,description="Redaction custom list",body=RedactionData<Vec<RedactionRule>>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn list_custom_credential_rules(State(gateway): State<Gateway>) -> Response {
     custom_rule_response(
         gateway
@@ -312,7 +326,9 @@ async fn list_custom_credential_rules(State(gateway): State<Gateway>) -> Respons
 }
 
 // 不实现 Debug：规则文本即用户要保护的秘密，不得进入请求诊断。
-#[utoipa::path(post,path="/reversible-redaction/custom-rules",operation_id="redaction_custom_create",tag="redaction",request_body=RedactionCreate,responses((status=200,description="Redaction custom create",body=RedactionData<RedactionRule>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/reversible-redaction/custom-rules",operation_id="redaction_custom_create",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::CUSTOM_CREATE))),
+    tag="redaction",request_body=RedactionCreate,responses((status=200,description="Redaction custom create",body=RedactionData<RedactionRule>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn create_custom_credential_rule(
     State(gateway): State<Gateway>,
     Json(input): Json<CustomRuleInput>,
@@ -326,7 +342,9 @@ async fn create_custom_credential_rule(
     )
 }
 
-#[utoipa::path(put,path="/reversible-redaction/custom-rules/{id}",operation_id="redaction_custom_update",tag="redaction",params(("id"=String,Path)),request_body=RedactionUpdate,responses((status=200,description="Redaction custom update",body=RedactionData<RedactionRule>),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(put,path="/reversible-redaction/custom-rules/{id}",operation_id="redaction_custom_update",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::CUSTOM_UPDATE))),
+    tag="redaction",params(("id"=String,Path)),request_body=RedactionUpdate,responses((status=200,description="Redaction custom update",body=RedactionData<RedactionRule>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn update_custom_credential_rule(
     State(gateway): State<Gateway>,
     Path(id): Path<String>,
@@ -347,7 +365,9 @@ async fn update_custom_credential_rule(
     )
 }
 
-#[utoipa::path(delete,path="/reversible-redaction/custom-rules/{id}",operation_id="redaction_custom_delete",tag="redaction",params(("id"=String,Path)),responses((status=200,description="Redaction custom delete",body=RedactionDeleted),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(delete,path="/reversible-redaction/custom-rules/{id}",operation_id="redaction_custom_delete",
+    extensions(("x-stravia-domain-errors" = json!(stravia_api_contract::public_errors::redaction::CUSTOM_DELETE))),
+    tag="redaction",params(("id"=String,Path)),responses((status=200,description="Redaction custom delete",body=RedactionDeleted),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn delete_custom_credential_rule(
     State(gateway): State<Gateway>,
     Path(id): Path<String>,

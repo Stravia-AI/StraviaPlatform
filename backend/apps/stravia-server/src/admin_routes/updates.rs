@@ -142,7 +142,9 @@ pub(super) struct UpdateNotesQuery {
     version: Option<String>,
 }
 
-#[utoipa::path(get,path="/updates/notes",operation_id="updates_notes",summary="updates notes",tag="updates",params(("version"=Option<String>,Query)),
+#[utoipa::path(get,path="/updates/notes",operation_id="updates_notes",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::notes_errors()))),
+    summary="updates notes",tag="updates",params(("version"=Option<String>,Query)),
  responses((status=200,description="updates notes",body=super::media_schema::MediaData<ProductNotes>),(status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn get_update_notes(
     State(gw): State<Gateway>,

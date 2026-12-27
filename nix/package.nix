@@ -505,7 +505,7 @@ let
   };
 
   # CLI 只共享离线依赖源和 workspace 补丁，不继承服务端特性图、WebUI 或 Wasm 产物。
-  # build.rs 另以 #[path] 复用凭证保护 crate 的规则身份与 Betterleaks 快照。
+  # 只带公开的规则身份，不打包检测快照。
   cliSource = cleanSource (
     path:
     builtins.elem path [
@@ -515,15 +515,10 @@ let
       "backend"
       "backend/apps"
       "backend/crates"
-      "backend/crates/stravia-credential-protection"
-      "backend/crates/stravia-credential-protection/src"
-      "backend/crates/stravia-credential-protection/src/detection"
-      "backend/crates/stravia-credential-protection/src/detection/identity.rs"
-      "backend/crates/stravia-credential-protection/src/detection/betterleaks.toml"
     ]
     || inTree ".cargo" path
     || (inTree "backend/apps/stravia-cli" path && !(isCrateTestDir path))
-    || sharedAppInput path
+    || inTree "backend/crates/stravia-api-contract" path
   );
   cli = rustStdenv.mkDerivation (
     rustCommon
@@ -533,7 +528,7 @@ let
       unpackPhase = ''
         runHook preUnpack
         ${mkWorkspaceUnpack {
-          overlayCrates = [ "backend/apps/stravia-cli" ];
+          overlayCrates = [ "backend/apps/stravia-cli" "backend/crates/stravia-api-contract" ];
           realSources = [ cliSource ];
         }}
         runHook postUnpack

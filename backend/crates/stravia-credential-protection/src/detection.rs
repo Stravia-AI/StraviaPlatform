@@ -11,8 +11,7 @@
 mod cl100k;
 #[path = "detection/expression.rs"]
 mod expression;
-#[path = "detection/identity.rs"]
-mod identity;
+use stravia_api_contract::rule_identity as identity;
 #[path = "detection/pattern.rs"]
 mod pattern;
 #[path = "detection/user_rules.rs"]
@@ -946,6 +945,15 @@ mod tests {
                 secret
             );
         }
+    }
+
+    #[test]
+    fn public_rule_identities_match_the_complete_snapshot() {
+        let snapshot: Snapshot =
+            toml::from_str(include_str!("detection/betterleaks.toml")).unwrap();
+        let mut ids: Vec<_> = snapshot.rules.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(&ids, &*identity::IDS);
     }
 
     #[test]

@@ -1,14 +1,33 @@
 //! 静态操作契约。动态工具只登记发现入口，具体工具由运行时目录提供。
+pub mod credential_text;
+mod diagnostic_operation;
+mod observation_operation;
+pub mod observation_output;
+pub mod operation;
+pub mod plugin_output;
+pub mod public_errors;
 mod request_origin;
+pub mod rule_identity;
+pub mod web_output;
+pub mod worker_redaction;
 pub use request_origin::{AdminOriginContext, RequestOrigin};
 
+pub mod receipt;
+pub use receipt::public_setting_key;
+
+#[cfg(feature = "openapi")]
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "openapi")]
+use serde_json::json;
+#[cfg(feature = "openapi")]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "openapi")]
 use utoipa::{ToSchema, openapi::OpenApi};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Guard {
     Direct,
@@ -17,7 +36,8 @@ pub enum Guard {
     ChannelOnly,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Idempotency {
     None,
@@ -25,7 +45,8 @@ pub enum Idempotency {
     RequestKey,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Read,
@@ -34,13 +55,15 @@ pub enum Action {
     ManageSecurity,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct Permission {
     pub resource: &'static str,
     pub action: Action,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CandidateSource {
     pub parameter: &'static str,
     pub operation_id: &'static str,
@@ -74,8 +97,9 @@ pub const API_KEY_REVEAL: OperationMeta = OperationMeta {
     sources: &[],
 };
 
-#[derive(Clone, Copy, Debug, Serialize, ToSchema)]
-#[schema(as = TaskSpec)]
+#[derive(Clone, Copy, Debug, Serialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[cfg_attr(feature = "openapi", schema(as = TaskSpec))]
 pub struct ExecutableTask {
     pub command: &'static [&'static str],
     pub operations: &'static [&'static str],
@@ -105,19 +129,22 @@ impl TaskSpec {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct OffsetPage<T> {
     pub items: Vec<T>,
     pub total: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct CursorPage<T> {
     pub items: Vec<T>,
     pub next_cursor: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum CommitState {
     None,
@@ -126,7 +153,8 @@ pub enum CommitState {
     Unknown,
 }
 
-#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
 pub struct ErrorEnvelope {
     pub code: String,
     pub message: String,
@@ -161,11 +189,13 @@ impl ErrorEnvelope {
     }
 }
 
+#[cfg(feature = "openapi")]
 pub struct StraviaExtensionModifier<'a> {
     pub operations: &'a [OperationMeta],
     pub tasks: &'a [TaskSpec],
 }
 
+#[cfg(feature = "openapi")]
 impl StraviaExtensionModifier<'_> {
     pub fn apply(&self, doc: &mut OpenApi) -> Result<()> {
         let mut by_id = BTreeMap::new();
@@ -336,7 +366,7 @@ impl StraviaExtensionModifier<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "openapi"))]
 mod tests {
     use super::*;
     use utoipa::openapi::path::{HttpMethod, OperationBuilder, PathItem};

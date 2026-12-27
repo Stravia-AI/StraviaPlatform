@@ -692,6 +692,15 @@ async fn provider_value_with_plan(
     )
 }
 
+const PROVIDER_SAVE_ERRORS: &[&str] = &[
+    "PROVIDER_NAME_CONFLICT",
+    "CATALOG_MODEL_NOT_FOUND",
+    "CATALOG_CHANNEL_NOT_FOUND",
+    "CATALOG_PROVIDER_NOT_FOUND",
+    "CATALOG_FINGERPRINT_STALE",
+    "CATALOG_SCOPE_REFRESH_FAILED",
+];
+
 #[utoipa::path(get,path="/providers",operation_id="provider_list",tag="provider",
 responses((status=200,description="Provider list",body=ProvidersResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_providers(access: Access, State(gw): State<Gateway>) -> impl IntoResponse {
@@ -812,7 +821,9 @@ pub(super) async fn canonical_models_handler(
     )
 }
 
-#[utoipa::path(get,path="/catalog/providers/{vendor_id}/channels/{channel_id}/models",operation_id="catalog_channel_models",tag="catalog",
+#[utoipa::path(get,path="/catalog/providers/{vendor_id}/channels/{channel_id}/models",operation_id="catalog_channel_models",
+    extensions(("x-stravia-domain-errors" = json!(["CATALOG_PROVIDER_NOT_FOUND", "CATALOG_CHANNEL_NOT_FOUND", "CATALOG_SCOPE_REFRESH_FAILED"]))),
+    tag="catalog",
 params(("vendor_id"=String, Path),("channel_id"=String, Path)),
 responses((status=200,description="Catalog channel models",body=ChannelModelsResult),(status=304,description="Catalog unchanged"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn catalog_models_handler(
@@ -855,7 +866,9 @@ pub(super) async fn catalog_models_handler(
     }
 }
 
-#[utoipa::path(post,path="/catalog/refresh",operation_id="catalog_refresh",tag="catalog",
+#[utoipa::path(post,path="/catalog/refresh",operation_id="catalog_refresh",
+    extensions(("x-stravia-domain-errors" = json!(["CATALOG_REFRESH_FAILED"]))),
+    tag="catalog",
 responses((status=200,description="Catalog refresh",body=CatalogRefreshResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn catalog_refresh_handler(
     access: Access,
@@ -987,7 +1000,9 @@ pub(super) async fn get_provider_handler(
     }
 }
 
-#[utoipa::path(post,path="/providers",operation_id="provider_create",tag="provider",
+#[utoipa::path(post,path="/providers",operation_id="provider_create",
+    extensions(("x-stravia-domain-errors" = json!(PROVIDER_SAVE_ERRORS))),
+    tag="provider",
 request_body=NewProvider,
 responses((status=200,description="Provider create",body=ManagedProviderResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_provider_handler(
@@ -1100,7 +1115,9 @@ pub(super) async fn publish_provider_bindings_handler(
     }
 }
 
-#[utoipa::path(patch,path="/providers/{provider_id}",operation_id="provider_update",tag="provider",
+#[utoipa::path(patch,path="/providers/{provider_id}",operation_id="provider_update",
+    extensions(("x-stravia-domain-errors" = json!(PROVIDER_SAVE_ERRORS))),
+    tag="provider",
 params(("provider_id"=String, Path)),
 request_body=ProviderPatch,
 responses((status=200,description="Provider update",body=ManagedProviderResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
@@ -1518,7 +1535,9 @@ pub(super) async fn update_provider_model_selection_handler(
     }
 }
 
-#[utoipa::path(post,path="/providers/{provider_id}/model/restore-sync",operation_id="provider_model_restore_sync",tag="provider",
+#[utoipa::path(post,path="/providers/{provider_id}/model/restore-sync",operation_id="provider_model_restore_sync",
+    extensions(("x-stravia-domain-errors" = json!(["PROVIDER_MODEL_FIELD_NOT_PINNED"]))),
+    tag="provider",
 params(("provider_id"=String,Path)),request_body=RestoreProviderModelSyncRequest,
 responses((status=200,description="Provider model restore sync",body=Detail),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn restore_provider_model_sync_handler(
@@ -1717,7 +1736,9 @@ pub(super) async fn init_oauth_session_handler(
     }
 }
 
-#[utoipa::path(post,path="/oauth/sessions/refresh-token",operation_id="oauth_refresh_token",tag="oauth",
+#[utoipa::path(post,path="/oauth/sessions/refresh-token",operation_id="oauth_refresh_token",
+    extensions(("x-stravia-domain-errors" = json!(["AUTH_REFRESH_TOKEN_REQUIRED", "AUTH_REFRESH_TOKEN_NOT_SUPPORTED"]))),
+    tag="oauth",
 request_body=RefreshInput,
 responses((status=200,description="OAuth refresh token",body=OAuthReadyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn refresh_token_oauth_session_handler(
@@ -1853,7 +1874,9 @@ pub(super) async fn update_oauth_session_proxy_handler(
     }
 }
 
-#[utoipa::path(post,path="/providers/actions/create-oauth",operation_id="provider_create_oauth",tag="provider",
+#[utoipa::path(post,path="/providers/actions/create-oauth",operation_id="provider_create_oauth",
+    extensions(("x-stravia-domain-errors" = json!(PROVIDER_SAVE_ERRORS))),
+    tag="provider",
 request_body=NewOAuthProvider,
 responses((status=200,description="Consumes a ready session and creates the connection atomically. Reconcile an uncertain result via provider list; do not replay.",body=CreatedOAuthResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_oauth_provider_handler(
@@ -1961,7 +1984,9 @@ pub(super) struct UpdateOAuthProviderRequest {
     input: UpdateProvider,
 }
 
-#[utoipa::path(patch,path="/providers/{provider_id}/oauth",operation_id="provider_update_oauth",tag="provider",
+#[utoipa::path(patch,path="/providers/{provider_id}/oauth",operation_id="provider_update_oauth",
+    extensions(("x-stravia-domain-errors" = json!(PROVIDER_SAVE_ERRORS))),
+    tag="provider",
 params(("provider_id"=String, Path)),
 request_body=OAuthProviderPatch,
 responses((status=200,description="Partial means configuration saved but binding incomplete. Check provider OAuth status and session status with the returned IDs; do not repeat the patch.",body=SavedConnectionResult),(status="default",description="Request failed",body=ErrorEnvelope)))]

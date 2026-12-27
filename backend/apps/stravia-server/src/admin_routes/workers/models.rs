@@ -134,6 +134,8 @@ fn model_err(error: anyhow::Error) -> Response {
 
 // ── Read-Only Model Inventory ──
 
+const DOWNLOAD_STATE_ERRORS: &[&str] = &["download_job_not_found", "invalid_download_state"];
+
 #[utoipa::path(get, path="/workers/{worker_id}/models",operation_id="worker_model_list",summary="List installed models",
 params(("worker_id"=String,Path)),
 responses((status=200,description="List installed models",body=WorkerData<Vec<WorkerModelInventoryItem>>),
@@ -161,7 +163,9 @@ pub(super) async fn list_worker_models_handler(
 
 // ── Installed Model Operations, Local Import & Storage GC ──
 
-#[utoipa::path(put, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_update",summary="Update model settings",
+#[utoipa::path(put, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_update",
+    extensions(("x-stravia-domain-errors" = json!(["worker_model_not_found"]))),
+    summary="Update model settings",
 params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path)),
 request_body=UpdateWorkerModelRequest,
 responses((status=200,description="Update model settings",body=WorkerData<WorkerModelInventoryItem>),
@@ -194,7 +198,9 @@ pub(super) async fn update_worker_model_handler(
     }
 }
 
-#[utoipa::path(delete, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_delete",summary="Delete an installed model",
+#[utoipa::path(delete, path="/workers/{worker_id}/models/{engine_id}/{model_id}",operation_id="worker_model_delete",
+    extensions(("x-stravia-domain-errors" = json!(["worker_model_not_found", "model_delete_failed"]))),
+    summary="Delete an installed model",
 params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path),DeleteWorkerModelQuery),
 responses((status=200,description="Delete an installed model",body=WorkerData<WorkerModelDeleteResult>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -224,7 +230,9 @@ pub(super) async fn delete_worker_model_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/models/{engine_id}/{model_id}/check-update",operation_id="worker_model_check_update",summary="Check for remote model updates",
+#[utoipa::path(post, path="/workers/{worker_id}/models/{engine_id}/{model_id}/check-update",operation_id="worker_model_check_update",
+    extensions(("x-stravia-domain-errors" = json!(["worker_model_not_found", "model_variant_unavailable", "upstream_unavailable"]))),
+    summary="Check for remote model updates",
 params(("worker_id"=String,Path),("engine_id"=String,Path),("model_id"=String,Path)),
 responses((status=200,description="Check for remote model updates",body=WorkerData<ModelCheckUpdateResponse>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -253,7 +261,9 @@ pub(super) async fn check_worker_model_update_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/models/probe-local",operation_id="worker_model_probe_local",summary="Inspect local model files without importing",
+#[utoipa::path(post, path="/workers/{worker_id}/models/probe-local",operation_id="worker_model_probe_local",
+    extensions(("x-stravia-domain-errors" = json!(["model_engine_mismatch", "worker_feature_unavailable"]))),
+    summary="Inspect local model files without importing",
 params(("worker_id"=String,Path)),
 request_body=ProbeLocalModelsApiRequest,
 responses((status=200,description="Inspect local model files without importing",body=WorkerData<ModelProbeLocalResponse>),
@@ -282,7 +292,9 @@ pub(super) async fn probe_local_worker_models_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/models/import-local",operation_id="worker_model_import_local",summary="Import local model files",
+#[utoipa::path(post, path="/workers/{worker_id}/models/import-local",operation_id="worker_model_import_local",
+    extensions(("x-stravia-domain-errors" = json!(["worker_feature_unavailable"]))),
+    summary="Import local model files",
 params(("worker_id"=String,Path)),
 request_body=ImportLocalModelsApiRequest,
 responses((status=200,description="Import local model files",body=WorkerData<ModelImportLocalResponse>),
@@ -369,7 +381,9 @@ pub(super) async fn discover_worker_models_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/models/hub-resolve",operation_id="worker_model_hub_resolve",summary="Resolve hub files and variants",
+#[utoipa::path(post, path="/workers/{worker_id}/models/hub-resolve",operation_id="worker_model_hub_resolve",
+    extensions(("x-stravia-domain-errors" = json!(["upstream_unavailable"]))),
+    summary="Resolve hub files and variants",
 params(("worker_id"=String,Path)),
 request_body=HubResolveApiRequest,
 responses((status=200,description="Resolve hub files and variants",body=WorkerData<HubResolveApiResponse>),
@@ -398,7 +412,9 @@ pub(super) async fn hub_resolve_worker_models_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/models/card",operation_id="worker_model_card",summary="Read sanitized model card",
+#[utoipa::path(post, path="/workers/{worker_id}/models/card",operation_id="worker_model_card",
+    extensions(("x-stravia-domain-errors" = json!(["model_card_not_found", "upstream_unavailable"]))),
+    summary="Read sanitized model card",
 params(("worker_id"=String,Path)),
 request_body=ModelCardApiRequest,
 responses((status=200,description="Read sanitized model card",body=WorkerData<ModelCardApiResponse>),
@@ -487,7 +503,9 @@ pub(super) async fn list_worker_model_downloads_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/model-downloads",operation_id="worker_download_enqueue",summary="Create a persistent download job",
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads",operation_id="worker_download_enqueue",
+    extensions(("x-stravia-domain-errors" = json!(["license_acceptance_required", "resource_in_use", "worker_feature_unavailable"]))),
+    summary="Create a persistent download job",
 params(("worker_id"=String,Path)),
 request_body=EnqueueModelDownloadRequest,
 responses((status=201,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
@@ -521,7 +539,9 @@ pub(super) async fn enqueue_worker_model_download_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/pause",operation_id="worker_download_pause",summary="Pause a download",
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/pause",operation_id="worker_download_pause",
+    extensions(("x-stravia-domain-errors" = json!(DOWNLOAD_STATE_ERRORS))),
+    summary="Pause a download",
 params(("worker_id"=String,Path),("job_id"=String,Path)),
 responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -546,7 +566,9 @@ pub(super) async fn pause_worker_model_download_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/resume",operation_id="worker_download_resume",summary="Resume a download",
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/resume",operation_id="worker_download_resume",
+    extensions(("x-stravia-domain-errors" = json!(DOWNLOAD_STATE_ERRORS))),
+    summary="Resume a download",
 params(("worker_id"=String,Path),("job_id"=String,Path)),
 responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -571,7 +593,9 @@ pub(super) async fn resume_worker_model_download_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/retry",operation_id="worker_download_retry",summary="Retry a failed download",
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/retry",operation_id="worker_download_retry",
+    extensions(("x-stravia-domain-errors" = json!(["download_job_not_found", "invalid_download_state", "resource_in_use"]))),
+    summary="Retry a failed download",
 params(("worker_id"=String,Path),("job_id"=String,Path)),
 responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -596,7 +620,9 @@ pub(super) async fn retry_worker_model_download_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/cancel",operation_id="worker_download_cancel",summary="Cancel a download",
+#[utoipa::path(post, path="/workers/{worker_id}/model-downloads/{job_id}/cancel",operation_id="worker_download_cancel",
+    extensions(("x-stravia-domain-errors" = json!(DOWNLOAD_STATE_ERRORS))),
+    summary="Cancel a download",
 params(("worker_id"=String,Path),("job_id"=String,Path)),
 responses((status=200,description="Persisted, not necessarily completed. Track data.id via GET model-downloads or live model_download events by job_id (no replay).",body=WorkerData<WorkerModelDownloadJobRecord>),
 (status=400,description="Invalid request",body=ErrorEnvelope),

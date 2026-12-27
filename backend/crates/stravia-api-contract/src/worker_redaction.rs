@@ -15,7 +15,7 @@ fn hf_tokens(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
     })
 }
 
-pub(super) fn contains_hf_token(text: &str) -> bool {
+pub fn contains_hf_token(text: &str) -> bool {
     hf_tokens(text).next().is_some()
 }
 
@@ -449,7 +449,7 @@ fn scrub_urls(text: &str, redact_url: fn(&str) -> String) -> Option<String> {
     Some(masked)
 }
 
-pub(super) fn scrub(text: &mut String, redact_url: fn(&str) -> String) {
+pub fn scrub(text: &mut String, redact_url: fn(&str) -> String) {
     if (text.contains(['@', '?', '#', '&', '\\']) || text.contains("worker/v1/"))
         && let Some(masked) = scrub_urls(text, redact_url)
     {

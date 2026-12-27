@@ -1,23 +1,6 @@
 //! 只约束内置账号操作，不推断宿主扩展的成功回执。
 use super::*;
 pub(super) const IMAGE_LIMIT: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4 + 64 * 1024;
-pub(super) fn personal(method: &Method, route: &str) -> bool {
-    matches!(
-        (method.as_str(), route),
-        (
-            "GET" | "PUT",
-            "user-quota/rpm" | "user-quota/spend" | "account/preferences"
-        ) | ("POST", "user-quota/spend/reset")
-            | ("GET", "account/preferences/background")
-    )
-}
-pub(super) fn builtin(method: &Method, route: &str) -> bool {
-    personal(method, route)
-        || matches!(
-            (method.as_str(), route),
-            ("GET" | "PUT", "currency") | ("POST", "spend/preview")
-        )
-}
 fn only(value: &Value, keys: &[&str]) -> bool {
     value.as_object().is_some_and(|fields| {
         fields
@@ -201,8 +184,7 @@ mod tests {
             "currency",
             "spend/preview",
         ] {
-            assert!(!builtin(&Method::PATCH, route));
-            assert!(!personal(&Method::PATCH, route));
+            assert!(!Profile::resolve("PATCH", route, "host").account());
         }
         assert!(
             receipt(

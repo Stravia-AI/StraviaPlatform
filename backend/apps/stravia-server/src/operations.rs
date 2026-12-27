@@ -123,7 +123,7 @@ const NOTES_FAILURES: &[PublicFailure] = &[
         "The release notes URL is invalid.",
     ),
 ];
-const GENERATION_FAILURES: &[PublicFailure] = &[
+pub(crate) const GENERATION_FAILURES: &[PublicFailure] = &[
     (
         500,
         "media_generation_config_invalid",
@@ -135,12 +135,12 @@ const GENERATION_FAILURES: &[PublicFailure] = &[
         "Media generation is unavailable.",
     ),
 ];
-const UNDERSTANDING_FAILURES: &[PublicFailure] = &[(
+pub(crate) const UNDERSTANDING_FAILURES: &[PublicFailure] = &[(
     500,
     "MEDIA_UNDERSTANDING_CONFIG_UNAVAILABLE",
     "Media understanding configuration is unavailable.",
 )];
-const PLATFORM_FAILURES: &[PublicFailure] = &[(
+pub(crate) const PLATFORM_FAILURES: &[PublicFailure] = &[(
     502,
     "platform_llm_execution_failed",
     "The platform model request failed.",
@@ -525,7 +525,33 @@ fn set_identity(doc: &mut OpenApi, title: &str) {
 }
 
 /// 与 normalize_failure 的公开业务码一致；HTTP 认证和存储失败由所有操作共享。
-fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
+pub(crate) fn notes_errors() -> Vec<&'static str> {
+    let mut codes = vec!["UPDATE_VERSION_INVALID", "UPDATE_NOTES_UNAVAILABLE"];
+    codes.extend(NOTES_FAILURES.iter().map(|&(_, code, _)| code));
+    codes
+}
+
+pub(crate) fn media_errors(
+    failures: &[PublicFailure],
+    extra: &[&'static str],
+) -> Vec<&'static str> {
+    let mut codes: Vec<_> = failures.iter().map(|&(_, code, _)| code).collect();
+    codes.extend([
+        "forbidden",
+        "admin_entry_forbidden",
+        "unauthorized",
+        "origin_mismatch",
+        "origin_required",
+        "csrf_required",
+        "HTTP_415",
+        "HTTP_413",
+    ]);
+    codes.extend_from_slice(extra);
+    codes
+}
+
+// 保留宿主扩展也可使用的域默认值。具体操作的附加错误由处理器声明。
+fn error_codes<'a>(id: &str, non_get: bool, write: bool, domain: &'a [String]) -> Vec<&'a str> {
     let mut codes = vec![
         "admin_entry_forbidden",
         "unauthorized",
@@ -549,128 +575,15 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             "origin_mismatch",
             "csrf_required",
         ]);
-    } else if id == "account_background_get" {
-        codes.push("HTTP_409");
     }
     if id.starts_with("stats_") || id.starts_with("system_") {
         codes.extend(["HTTP_422", "admin_entry_forbidden", "unauthorized"]);
         if id.starts_with("stats_") && id != "stats_runtime_resources" {
             codes.extend(["invalid_stats_query", "stats_query_failed"]);
         }
-        if id == "system_instance_window" {
-            codes.extend(["instance_clock_anomaly", "instance_window_unavailable"]);
-        }
     }
     if write {
         codes.push("OPERATION_COMMITTED");
-    }
-    match id {
-        "redaction_rules" => codes.push("credential_rules_unavailable"),
-        "redaction_disable" => codes.extend([
-            "credential_rule_unknown",
-            "credential_disabled_rules_unavailable",
-        ]),
-        "redaction_test" => codes.push("credential_test_failed"),
-        "redaction_custom_list" => codes.push("custom_credential_rule_unavailable"),
-        "redaction_custom_create" | "redaction_custom_update" | "redaction_custom_delete" => {
-            codes.push("custom_credential_rule_unavailable");
-            if id != "redaction_custom_create" {
-                codes.push("custom_credential_rule_not_found")
-            }
-            if id != "redaction_custom_delete" {
-                codes.extend([
-                    "custom_credential_rule_invalid",
-                    "custom_credential_rule_conflict",
-                ])
-            }
-        }
-        "redaction_discovery_list" | "redaction_discovery_hit" | "redaction_discovery_reuses" => {
-            codes.push("observation_unavailable");
-            if id != "redaction_discovery_list" {
-                codes.extend([
-                    "credential_discovery_reference_invalid",
-                    "credential_discovery_not_found",
-                ])
-            }
-            if id == "redaction_discovery_hit" {
-                codes.push("credential_reveal_forbidden")
-            } else {
-                codes.push("credential_discovery_cursor_invalid")
-            }
-        }
-        _ => {}
-    }
-    // 只为内置操作声明可能到达的错误；宿主扩展不会因同名前缀继承业务契约。
-    let diagnostic: Option<&[&str]> = match id {
-        "performance_recording"
-        | "performance_recording_update"
-        | "performance_snapshot"
-        | "performance_timeline"
-        | "performance_export"
-        | "observation_debug"
-        | "observation_platform_error_list" => Some(&[]),
-        "observation_debug_clear" | "observation_history_clear" => {
-            Some(&["observation_unavailable"])
-        }
-        "observation_platform_error_detail" => Some(&["platform_error_not_found"]),
-        "observation_platform_error_bundle" => Some(&["bundle_unavailable"]),
-        "observation_interaction_bundle" | "observation_rejection_bundle" => {
-            Some(&["not_found", "bundle_unavailable"])
-        }
-        "observation_contents" => Some(&[
-            "invalid_observation_ids",
-            "invalid_observation_filter",
-            "observation_unavailable",
-        ]),
-        "observation_interaction_events" => Some(&[
-            "invalid_observation_event_page",
-            "invalid_observation_filter",
-            "not_found",
-            "observation_unavailable",
-        ]),
-        "observation_client_error_detail"
-        | "observation_upstream_error_detail"
-        | "observation_interaction_detail"
-        | "observation_rejection_detail"
-        | "observation_interaction_live" => Some(&[
-            "invalid_observation_filter",
-            "not_found",
-            "observation_unavailable",
-        ]),
-        "observation_events" => Some(&["invalid_observation_filter"]),
-        "observation_interaction_forest"
-        | "observation_interaction_changes"
-        | "observation_rejection_list"
-        | "observation_client_error_list"
-        | "observation_client_error_groups"
-        | "observation_upstream_error_list" => Some(&[
-            "invalid_observation_filter",
-            "invalid_observation_window",
-            "observation_unavailable",
-        ]),
-        _ => None,
-    };
-    if let Some(domain) = diagnostic {
-        codes.extend(["admin_entry_forbidden", "unauthorized", "forbidden"]);
-        codes.extend_from_slice(domain);
-        if non_get {
-            codes.extend(["origin_required", "origin_mismatch", "csrf_required"])
-        } else {
-            codes.push("HTTP_422");
-        }
-        if matches!(
-            id,
-            "performance_recording_update"
-                | "observation_interaction_changes"
-                | "observation_platform_error_bundle"
-                | "observation_interaction_bundle"
-                | "observation_rejection_bundle"
-        ) {
-            codes.extend(["HTTP_413", "HTTP_415"])
-        }
-    }
-    if matches!(id, "plugin_marketplace_get" | "plugin_source_list") {
-        codes.push("upstream_unavailable");
     }
     if id.starts_with("plugin_") && non_get {
         codes.extend([
@@ -694,14 +607,6 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             "policy_changed",
             "retired_channel_in_use",
         ]);
-        if id == "plugin_import" {
-            codes.extend([
-                "HTTP_415",
-                "HTTP_413",
-                "VENDOR_PLUGIN_INCOMPATIBLE_ABI",
-                "VENDOR_PLUGIN_REQUIRES_NEWER_HOST",
-            ]);
-        }
     }
     if crate::admin_routes::is_system_setting(id) {
         if !non_get {
@@ -717,93 +622,9 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             codes.push("CONFIG_CONFLICT");
         }
         codes.push("invalid_input");
-        if id == "updates_notes" {
-            codes.extend(["UPDATE_VERSION_INVALID", "UPDATE_NOTES_UNAVAILABLE"]);
-        }
-    }
-    let failures = match id {
-        "updates_notes" => NOTES_FAILURES,
-        "platform_llm_conversation_title" | "platform_llm_provider_config_group" => {
-            PLATFORM_FAILURES
-        }
-        "media_generation_get" | "media_generation_update" | "media_generation_eligible_routes" => {
-            GENERATION_FAILURES
-        }
-        "media_understanding_get" | "media_understanding_update" => UNDERSTANDING_FAILURES,
-        _ => &[],
-    };
-    codes.extend(failures.iter().map(|&(_, code, _)| code));
-    if crate::admin_routes::is_media_operation(id) {
-        codes.extend([
-            "forbidden",
-            "admin_entry_forbidden",
-            "unauthorized",
-            "origin_mismatch",
-            "origin_required",
-            "csrf_required",
-            "HTTP_415",
-            "HTTP_413",
-        ]);
-        if id.ends_with("_update") {
-            codes.push("CONFIG_CONFLICT");
-        }
-        match id {
-            "connect_clients_omp_options" => codes.push("STRAVIA_AUTH_ERROR"),
-            "media_understanding_update" => codes.extend([
-                "invalid_input",
-                "MEDIA_UNDERSTANDING_MODE_UNSUPPORTED",
-                "MEDIA_UNDERSTANDING_STT_ROUTE_REQUIRED",
-                "MEDIA_UNDERSTANDING_STT_ROUTE_UNAVAILABLE",
-                "MEDIA_UNDERSTANDING_MODEL_REQUIRED",
-                "MEDIA_UNDERSTANDING_MODEL_UNAVAILABLE",
-                "MEDIA_UNDERSTANDING_THINKING_LEVEL_REQUIRED",
-                "MEDIA_UNDERSTANDING_THINKING_LEVEL_UNAVAILABLE",
-            ]),
-            "platform_llm_update" => codes.push("platform_llm_route_invalid"),
-            "platform_llm_conversation_title" | "platform_llm_provider_config_group" => codes
-                .extend([
-                    "platform_llm_input_invalid",
-                    "platform_llm_unauthorized",
-                    "platform_llm_not_configured",
-                    "platform_llm_route_unavailable",
-                ]),
-            "connect_clients_prompts" | "connect_clients_preview" => codes.push("invalid_input"),
-            _ => {}
-        }
     }
     if id.starts_with("web_") && id != "web_provider_kind_list" {
         codes.push("upstream_unavailable");
-        match id {
-            "web_provider_get"
-            | "web_provider_update"
-            | "web_provider_delete"
-            | "web_provider_test" => codes.push("WEB_PROVIDER_NOT_FOUND"),
-            _ => {}
-        }
-        match id {
-            "web_provider_create" => codes.extend([
-                "WEB_PROVIDER_NAME_CONFLICT",
-                "WEB_PROVIDER_SINGLETON_CONFLICT",
-            ]),
-            "web_provider_update" => codes.push("WEB_PROVIDER_NAME_CONFLICT"),
-            "web_provider_delete" => codes.push("WEB_PROVIDER_DELETE_FORBIDDEN"),
-            "web_access_update" => codes.push("WEB_PROVIDER_UNAVAILABLE"),
-            "web_search_update" => codes.extend([
-                "WEB_SEARCH_CONFIG_CONFLICT",
-                "WEB_SEARCH_ROUTE_UNAVAILABLE",
-                "WEB_SEARCH_INVALID_CONFIG",
-            ]),
-            _ => {}
-        }
-        if matches!(
-            id,
-            "web_provider_create"
-                | "web_provider_update"
-                | "web_access_update"
-                | "web_search_update"
-        ) {
-            codes.extend(["HTTP_413", "HTTP_415"]);
-        }
     }
     if id.starts_with("project_") {
         codes.push("PROJECT_NOT_FOUND");
@@ -844,137 +665,21 @@ fn error_codes(id: &str, non_get: bool, write: bool) -> Vec<&'static str> {
             "PROVIDER_ALLOWANCE_LOAD_FAILED",
         ]);
     }
+    // 保留公开目录中 Web 域错误在通用删除错误之前的顺序。
+    let web = id.starts_with("web_");
+    if web {
+        codes.extend(domain.iter().map(String::as_str));
+    }
     if id.ends_with("_delete") && id != "redaction_custom_delete" {
         codes.push(stravia_core::ResourceInUseError::CODE);
     }
-    let specific: &[&str] = match id {
-        "provider_fingerprint_get" => &["provider_model_not_found"],
-        "provider_fingerprint_target_update" => &[
-            "provider_model_not_found",
-            "invalid_fingerprint_policy",
-            "invalid_fingerprint_target",
-            "fingerprint_revision_conflict",
-        ],
-        "provider_fingerprint_probe" => &[
-            "provider_model_not_found",
-            "fingerprint_probe_in_progress",
-            "fingerprint_model_ineligible",
-        ],
-        "fingerprint_bank_refresh" => &[
-            "fingerprint_probe_in_progress",
-            "fingerprint_bank_unavailable",
-            "fingerprint_bank_refresh_failed",
-        ],
-        "worker_model_card" => &["model_card_not_found", "upstream_unavailable"],
-        "worker_model_hub_resolve" => &["upstream_unavailable"],
-        "worker_model_check_update" => &[
-            "worker_model_not_found",
-            "model_variant_unavailable",
-            "upstream_unavailable",
-        ],
-        "worker_model_update" => &["worker_model_not_found"],
-        "worker_model_delete" => &["worker_model_not_found", "model_delete_failed"],
-        "worker_model_probe_local" => &["model_engine_mismatch", "worker_feature_unavailable"],
-        "worker_model_import_local" => &["worker_feature_unavailable"],
-        "worker_download_enqueue" => &[
-            "license_acceptance_required",
-            "resource_in_use",
-            "worker_feature_unavailable",
-        ],
-        "worker_download_pause" | "worker_download_resume" | "worker_download_cancel" => {
-            &["download_job_not_found", "invalid_download_state"]
-        }
-        "worker_download_retry" => &[
-            "download_job_not_found",
-            "invalid_download_state",
-            "resource_in_use",
-        ],
-        "worker_component_preflight" => &[
-            "component_not_found",
-            "worker_feature_unavailable",
-            "upstream_unavailable",
-        ],
-        "worker_component_install" => &[
-            "component_not_found",
-            "worker_feature_unavailable",
-            "upstream_unavailable",
-            "component_preflight_failed",
-        ],
-        "worker_component_uninstall" => &[
-            "component_not_found",
-            "worker_feature_unavailable",
-            stravia_core::ResourceInUseError::CODE,
-        ],
-        "worker_activate" => &["worker_quota_exceeded"],
-        "worker_enrollment_revoke" => &["enrollment_token_not_found"],
-        "worker_delete" => &["worker_delete_disconnect_failed", "worker_delete_partial"],
-        "worker_switch_remote" => &["worker_switch_stale", "worker_switch_not_ready"],
-        "api_key_reveal" => &["STEP_UP_REQUIRED", "STEP_UP_DENIED"],
-        "api_key_create" | "api_key_rebind" => &["API_KEY_NAME_CONFLICT"],
-        "api_key_update" => &["API_KEY_NAME_CONFLICT", "INVALID_KEY_PATCH"],
-        "project_create" => &["PROJECT_NAME_CONFLICT"],
-        "project_update" => &[
-            "PROJECT_NAME_CONFLICT",
-            "PROJECT_DEFAULT_PROTECTED_CONFLICT",
-        ],
-        "project_delete" => &["PROJECT_DEFAULT_PROTECTED_CONFLICT"],
-        "provider_create"
-        | "provider_update"
-        | "provider_create_oauth"
-        | "provider_update_oauth" => &[
-            "PROVIDER_NAME_CONFLICT",
-            "CATALOG_MODEL_NOT_FOUND",
-            "CATALOG_CHANNEL_NOT_FOUND",
-            "CATALOG_PROVIDER_NOT_FOUND",
-            "CATALOG_FINGERPRINT_STALE",
-            "CATALOG_SCOPE_REFRESH_FAILED",
-        ],
-        "provider_allowance_refresh" => &["PROVIDER_ALLOWANCE_REFRESH_FAILED"],
-        "provider_allowance_guards" => &[
-            "PROVIDER_ALLOWANCE_GUARDS_INVALID",
-            "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED",
-        ],
-        "provider_allowance_reset" => &[
-            "PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST",
-            "PROVIDER_ALLOWANCE_RESET_FAILED",
-        ],
-        "catalog_channel_models" => &[
-            "CATALOG_PROVIDER_NOT_FOUND",
-            "CATALOG_CHANNEL_NOT_FOUND",
-            "CATALOG_SCOPE_REFRESH_FAILED",
-        ],
-        "catalog_refresh" => &["CATALOG_REFRESH_FAILED"],
-        "route_bind_batch" => &[
-            "BATCH_BIND_INVALID_SIZE",
-            "BATCH_BIND_REFRESH_FAILED",
-            "ROUTE_BIND_FAILED",
-            "PROVIDER_MODEL_NOT_FOUND",
-            "PROVIDER_NOT_FOUND",
-        ],
-        "oauth_refresh_token" => &[
-            "AUTH_REFRESH_TOKEN_REQUIRED",
-            "AUTH_REFRESH_TOKEN_NOT_SUPPORTED",
-        ],
-        "provider_model_restore_sync" => &["PROVIDER_MODEL_FIELD_NOT_PINNED"],
-        "route_create" | "route_update" | "route_bind" => &[
-            "ROUTE_BIND_FAILED",
-            "ROUTE_PURPOSE_UNCONFIGURED",
-            "ROUTE_PURPOSE_UNREGISTERED",
-            "ROUTE_PURPOSE_MISMATCH",
-            "ROUTE_SPACE_MISMATCH",
-            "PROVIDER_MODEL_NOT_FOUND",
-            "PROVIDER_MODEL_UNAVAILABLE",
-            "WORKER_NOT_FOUND",
-            "WORKER_MODEL_NOT_FOUND",
-            "WORKER_MODEL_UNAVAILABLE",
-        ],
-        _ => &[],
-    };
-    codes.extend_from_slice(specific);
+    if !web {
+        codes.extend(domain.iter().map(String::as_str));
+    }
     codes
 }
 
-fn admin_security(doc: &mut OpenApi) {
+fn admin_security(doc: &mut OpenApi) -> Result<()> {
     let components = doc.components.get_or_insert_default();
     components.add_security_scheme(
         "adminCookie",
@@ -1029,12 +734,16 @@ fn admin_security(doc: &mut OpenApi) {
                                 !permissions.is_empty()
                                     && permissions.iter().all(|p| p["action"] == "read")
                             });
-                        let codes = error_codes(
-                            op.operation_id.as_deref().unwrap_or_default(),
-                            write,
-                            write && !read_only,
-                        );
-                        extensions.insert("x-stravia-error-codes".into(), serde_json::json!(codes));
+                        let id = op.operation_id.as_deref().unwrap_or_default();
+                        // 内部声明仅用于装配；不信任类型错误的扩展，也不改变公开字段。
+                        let domain = extensions
+                            .remove("x-stravia-domain-errors")
+                            .map(serde_json::from_value::<Vec<String>>)
+                            .transpose()?
+                            .unwrap_or_default();
+                        let codes =
+                            serde_json::json!(error_codes(id, write, write && !read_only, &domain));
+                        extensions.insert("x-stravia-error-codes".into(), codes);
                     }
                 }
                 let mut browser = SecurityRequirement::new("adminCookie", Vec::<String>::new());
@@ -1065,6 +774,7 @@ fn admin_security(doc: &mut OpenApi) {
             }
         }
     }
+    Ok(())
 }
 
 fn methods(item: &PathItem) -> [bool; 8] {
@@ -1373,7 +1083,7 @@ impl OperationRegistry {
         let control = crate::admin_routes::cli::step_up::ControlApi::openapi();
         check_merge(&doc, &control)?;
         doc.merge(control);
-        admin_security(&mut doc);
+        admin_security(&mut doc)?;
         Ok((router, doc))
     }
 }
@@ -1414,34 +1124,41 @@ mod tests {
     use utoipa::openapi::schema::{Object, Type};
 
     #[test]
-    fn diagnostic_error_codes_do_not_cross_domains() {
+    fn diagnostic_error_codes_do_not_cross_domains() -> Result<()> {
         for id in ["performance_host", "observation_host"] {
             assert_eq!(
-                error_codes(id, false, false),
-                error_codes("host", false, false)
+                error_codes(id, false, false, &[]),
+                error_codes("host", false, false, &[])
             );
         }
-        for id in [
-            "performance_export",
-            "performance_recording_update",
-            "observation_debug",
+        let [(_, admin), ..] = documents(None)?;
+        let doc = serde_json::to_value(admin)?;
+        for (path, method) in [
+            ("/performance/export", "get"),
+            ("/performance/recording", "put"),
+            ("/observations/debug", "get"),
         ] {
-            let codes = error_codes(id, id.ends_with("update"), true);
-            assert!(codes.contains(&"forbidden"));
+            let op = &doc["paths"][path][method];
+            assert!(op.get("x-stravia-domain-errors").is_none());
+            let codes = op["x-stravia-error-codes"].as_array().unwrap();
+            assert!(codes.iter().any(|code| code == "forbidden"));
             assert!(!codes.iter().any(|code| matches!(
-                *code,
-                "bundle_unavailable"
-                    | "platform_error_not_found"
-                    | "invalid_observation_ids"
-                    | "upstream_unavailable"
+                code.as_str(),
+                Some(
+                    "bundle_unavailable"
+                        | "platform_error_not_found"
+                        | "invalid_observation_ids"
+                        | "upstream_unavailable"
+                )
             )));
         }
+        Ok(())
     }
 
     #[tokio::test]
     async fn statistics_read_errors_never_expose_diagnostics_or_report_commits() -> Result<()> {
         for id in ["stats_overview", "system_status"] {
-            let codes = error_codes(id, false, false);
+            let codes = error_codes(id, false, false, &[]);
             assert!(codes.contains(&"admin_entry_forbidden") && codes.contains(&"unauthorized"));
         }
         use axum::{body::Body, middleware, routing::get};

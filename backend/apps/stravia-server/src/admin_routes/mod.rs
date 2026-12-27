@@ -42,12 +42,24 @@ mod channel_only;
 pub(crate) mod cli;
 mod cli_tools;
 mod media_schema;
-#[path = "../../../web_output.rs"]
-mod web_output;
+use stravia_api_contract::web_output;
 // utoipa-axum 不会从路径和查询参数收集引用的枚举。
 #[derive(utoipa::OpenApi)]
 #[openapi(components(schemas(media_schema::GenerationKind, media_schema::UnderstandingKind)))]
 pub(crate) struct MediaParameters;
+fn diagnostic_errors(method: axum::http::Method, extra: &[&'static str]) -> Vec<&'static str> {
+    let mut codes = vec!["admin_entry_forbidden", "unauthorized", "forbidden"];
+    codes.extend_from_slice(extra);
+    if method == axum::http::Method::GET {
+        codes.push("HTTP_422");
+    } else {
+        codes.extend(["origin_required", "origin_mismatch", "csrf_required"]);
+        if method != axum::http::Method::DELETE {
+            codes.extend(["HTTP_413", "HTTP_415"]);
+        }
+    }
+    codes
+}
 fn media_response(data: impl serde::Serialize) -> axum::response::Response {
     let mut body = serde_json::json!({"data":data});
     web_output::scrub_public(&mut body);
@@ -393,28 +405,23 @@ async fn readyz_handler(State(gw): State<Gateway>) -> impl IntoResponse {
 
 mod api_keys;
 mod credential_protection;
-#[path = "../../../credential_text.rs"]
-mod credential_text;
 mod fingerprints;
 mod media_generation;
 mod models;
-#[path = "../../../observation_output.rs"]
-mod observation_output;
+use stravia_api_contract::observation_output;
 mod observations;
 mod openapi_docs;
 mod projects;
 mod providers;
 pub(crate) use providers::complete_provider_schemas;
-#[path = "../../../plugin_output.rs"]
-mod plugin_output;
+use stravia_api_contract::plugin_output;
 mod settings;
 mod stats;
 mod status;
 mod updates;
 mod vendor_plugins;
 mod web;
-#[path = "../../../worker_redaction.rs"]
-mod worker_redaction;
+use stravia_api_contract::worker_redaction;
 mod workers;
 
 use providers::*;

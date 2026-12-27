@@ -16,10 +16,8 @@ use utoipa::{
     },
 };
 
-#[path = "../../../../diagnostic_operation.rs"]
-mod diagnostic_operation;
-#[path = "../../../../observation_operation.rs"]
-mod observation_operation;
+mod policy;
+use policy::{Candidate, Target};
 
 // Cookie、桌面回退和 CLI 在完成路由授权之后按相同对象检查。只有本模块登记的诊断操作使用此提取器。
 pub(in crate::admin_routes) struct DiagnosticAccess;
@@ -119,8 +117,9 @@ pub(super) enum PermissionTarget<'a> {
     Catalog(Option<&'a str>),
 }
 
-pub(super) struct Registered {
+pub(crate) struct Registered {
     meta: OperationMeta,
+    target: Target,
     project_scoped: bool,
     method: axum::http::Method,
     path: String,
@@ -210,50 +209,10 @@ fn collect_schemas(value: &Value, schemas: &Value, seen: &mut BTreeSet<String>) 
 }
 
 impl Registered {
-    fn discovery_target(&self) -> bool {
-        self.path
-            .starts_with("/reversible-redaction/discoveries/{id}/")
-    }
-
     fn read_only(&self) -> bool {
-        self.meta
-            .permissions
-            .iter()
-            .all(|p| matches!(p.action, Action::Read))
+        self.meta.read_only()
     }
 
-    pub(super) fn diagnostic(&self) -> bool {
-        diagnostic_operation::matches(
-            self.method.as_str(),
-            self.path.strip_prefix('/').unwrap_or_default(),
-            self.meta.operation_id,
-        )
-    }
-
-    pub(super) fn observation(&self) -> bool {
-        matches!(
-            self.meta.permissions,
-            [Permission {
-                resource: "observation",
-                action: Action::Read
-            }]
-        ) && observation_operation::matches(
-            self.method.as_str(),
-            self.path.strip_prefix('/').unwrap_or_default(),
-            self.meta.operation_id,
-        )
-    }
-
-    fn personal(&self) -> bool {
-        matches!(
-            (self.method.as_str(), self.path.as_str()),
-            (
-                "GET" | "PUT",
-                "/user-quota/rpm" | "/user-quota/spend" | "/account/preferences"
-            ) | ("POST", "/user-quota/spend/reset")
-                | ("GET", "/account/preferences/background")
-        )
-    }
     fn scoped_allowed(&self) -> bool {
         self.personal()
             && !self
@@ -292,13 +251,13 @@ impl Registered {
     ) -> Option<Option<bool>> {
         let meta = self.meta;
         if meta.guard == Guard::ChannelOnly
-            || (meta.operation_id == "system_instance_window" && !user.is_instance_admin())
+            || (self.target == Target::InstanceWindow && !user.is_instance_admin())
             || (project_id.is_none() && user.project_scopes.is_some() && !self.scoped_allowed())
             || (self.personal() && user.user_id.trim().is_empty())
         {
             return None;
         }
-        if self.discovery_target()
+        if self.target == Target::Discovery
             && let PermissionTarget::Request(Some(id)) = target
         {
             AdminService::validate_discovery_reference(id, None).ok()?;
@@ -327,7 +286,7 @@ impl Registered {
             PermissionTarget::Session => None,
         };
         // PUT 返回完整双模态快照，必须同时具备等价 GET 的路由与集合读取权。
-        if meta.operation_id == "media_understanding_update" {
+        if self.target == Target::MediaKind {
             authorizer
                 .authorize(
                     user,
@@ -340,7 +299,7 @@ impl Registered {
         let mut shared_key_allowed = None;
         for permission in meta.permissions {
             // 查询过滤条件和切换正文都由 handler 解码并对实际节点授权。
-            if matches!(meta.operation_id, "worker_switch_remote" | "worker_events")
+            if matches!(self.target, Target::RemoteSwitch | Target::WorkerFilter)
                 && permission.resource == "worker"
                 && matches!(target, PermissionTarget::Request(_))
             {
@@ -363,9 +322,8 @@ impl Registered {
                 id: if self.personal() {
                     Some(&user.user_id)
                 } else if crate::admin_routes::is_system_setting(meta.operation_id)
-                    || meta.operation_id == "worker_hub_credentials_delete"
-                    || (meta.operation_id == "media_understanding_update"
-                        && action == AdminAction::Read)
+                    || self.target == Target::HubCredentials
+                    || (self.target == Target::MediaKind && action == AdminAction::Read)
                 {
                     None
                 } else {
@@ -384,11 +342,17 @@ impl Registered {
     }
 }
 
-impl Catalog {
+// 对象授权含路由检查；报表先验路由，再逐个检查筛选项目。两者不能相互替代。
+pub(crate) enum SessionAccess<'a> {
+    Object(&'a Registered),
+    Report(&'a Registered),
+    Route(AdminAction),
+}
+
+impl SessionAccess<'_> {
     /// 会话可选择多个历史项目；每个项目都须有项目读取权和对应统计读取权。
-    pub(crate) async fn authorize_session_report(
+    async fn authorize_report(
         &self,
-        path: &str,
         uri: &axum::http::Uri,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
@@ -399,22 +363,9 @@ impl Catalog {
             project_id: Option<String>,
             project_ids: Option<String>,
         }
-        let Some(op) = path.strip_prefix("/api/v1").and_then(|path| {
-            self.commands
-                .iter()
-                .find(|c| c.method == axum::http::Method::GET && c.path == path)
-        }) else {
+        let Self::Report(op) = self else {
             return Ok(());
         };
-        if !matches!(
-            op.meta.permissions,
-            [Permission {
-                resource: "stats" | "capabilities" | "status" | "instance_window",
-                action: Action::Read
-            }]
-        ) {
-            return Ok(());
-        }
         if op.global_report() {
             let Query(selection) =
                 Query::<Selection>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -468,72 +419,33 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) async fn account_allowed(
+    async fn object_allowed(
         &self,
-        method: &axum::http::Method,
-        path: &str,
-        route: &str,
+        uri: &axum::http::Uri,
         user: &AdminPrincipal,
         authorizer: &dyn AdminAuthorizer,
-    ) -> Option<bool> {
-        let command = self.lookup(method, path)?;
-        if !command.personal()
-            && !matches!(
-                (command.method.as_str(), command.path.as_str()),
-                ("GET" | "PUT", "/currency") | ("POST", "/spend/preview")
-            )
-        {
-            return None;
-        }
-        Some(
-            command
-                .allowed(
-                    user,
-                    authorizer,
-                    route,
-                    None,
-                    PermissionTarget::Request(None),
-                )
-                .await
-                .is_some(),
-        )
-    }
-
-    // 与 OAuth 复用操作级授权。仅匹配本组静态路径，宿主扩展保留原授权策略。
-    pub(crate) async fn media_allowed(
-        &self,
-        method: &axum::http::Method,
-        template: &str,
-        path: &str,
-        user: &AdminPrincipal,
-        authorizer: &dyn AdminAuthorizer,
-    ) -> Option<bool> {
-        let method = if method == axum::http::Method::HEAD {
-            &axum::http::Method::GET
-        } else {
-            method
+    ) -> Result<Option<bool>, axum::http::StatusCode> {
+        use axum::http::StatusCode;
+        let Self::Object(op) = self else {
+            return Ok(None);
         };
-        let op = self.lookup(method, template)?;
-        if !crate::admin_routes::is_media_operation(op.meta.operation_id)
-            && !crate::admin_routes::is_system_setting(op.meta.operation_id)
-        {
-            return None;
-        }
+        let account = op.profile().account();
+        let path = uri.path();
         let id = if op.path.ends_with("/{kind}") {
             // 只允许两种枚举值；按与 axum Path 一致的百分号解码后授权。
-            let raw = path.rsplit('/').next()?;
+            let raw = path.rsplit('/').next().unwrap_or_default();
             let Some((kind, _)) = url::form_urlencoded::parse(raw.as_bytes()).next() else {
-                return Some(false);
+                return Ok(Some(false));
             };
             if raw.contains(['&', '=']) || !matches!(kind.as_ref(), "image" | "audio") {
-                return Some(false);
+                return Ok(Some(false));
             }
             Some(kind)
         } else {
             None
         };
-        Some(
-            op.allowed(
+        let allowed = op
+            .allowed(
                 user,
                 authorizer,
                 path,
@@ -541,9 +453,98 @@ impl Catalog {
                 PermissionTarget::Request(id.as_deref()),
             )
             .await
-            .is_some(),
-        )
+            .is_some();
+        if account
+            && url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                .any(|(name, _)| super::step_up::is_project_filter(&name))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Some(allowed))
     }
+    pub(crate) async fn authorize(
+        &self,
+        uri: &axum::http::Uri,
+        user: &AdminPrincipal,
+        authorizer: &dyn AdminAuthorizer,
+    ) -> Result<(), axum::response::Response> {
+        use crate::http_auth::auth_error;
+        use axum::{Json, http::StatusCode, response::IntoResponse};
+        let action = match self {
+            Self::Object(_) => {
+                return match self.object_allowed(uri, user, authorizer).await {
+                    Ok(Some(true)) => Ok(()),
+                    Ok(_) => Err(auth_error(StatusCode::FORBIDDEN, "forbidden")),
+                    Err(status) => Err(auth_error(status, "invalid_request")),
+                };
+            }
+            Self::Report(_) => AdminAction::Read,
+            Self::Route(action) => action.clone(),
+        };
+        let resource = AdminResourceRef::new("http_route", Some(uri.path()));
+        authorizer
+            .authorize(user, action, &resource)
+            .await
+            .map_err(|denied| {
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(
+                        serde_json::json!({"error":{"code":denied.code,"message":denied.message}}),
+                    ),
+                )
+                    .into_response()
+            })?;
+        self.authorize_report(uri, user, authorizer)
+            .await
+            .map_err(|status| {
+                if status == StatusCode::BAD_REQUEST {
+                    auth_error(status, "invalid_stats_query")
+                } else {
+                    status.into_response()
+                }
+            })
+    }
+}
+
+impl Catalog {
+    pub(crate) fn session(&self, method: &axum::http::Method, template: &str) -> SessionAccess<'_> {
+        use axum::http::Method;
+        let head = method == Method::HEAD;
+        let fallback = SessionAccess::Route(crate::http_auth::admin_action(method));
+        let Some(path) = template.strip_prefix("/api/v1") else {
+            return fallback;
+        };
+        let effective = if head { &Method::GET } else { method };
+        let Some(op) = self
+            .commands
+            .iter()
+            .find(|c| c.path == path && c.method == *effective)
+        else {
+            return fallback;
+        };
+        if op.cli_auth_supported
+            && ((!head && op.profile().account())
+                || crate::admin_routes::is_media_operation(op.meta.operation_id)
+                || crate::admin_routes::is_system_setting(op.meta.operation_id))
+        {
+            SessionAccess::Object(op)
+        } else if op.method == Method::GET
+            && matches!(
+                op.meta.permissions,
+                [Permission {
+                    resource: "stats" | "capabilities" | "status" | "instance_window",
+                    action: Action::Read
+                }]
+            )
+        {
+            SessionAccess::Report(op)
+        } else if op.read_only() {
+            SessionAccess::Route(AdminAction::Read)
+        } else {
+            fallback
+        }
+    }
+
     pub(crate) fn read_only(&self, method: &axum::http::Method, path: &str) -> Option<bool> {
         let path = path.strip_prefix("/api/v1")?;
         self.commands
@@ -630,6 +631,7 @@ impl Catalog {
                 collect_schemas(value, &document["components"]["schemas"], &mut schemas)?;
             }
             commands.push(Registered {
+                target: Target::bind(meta, path),
                 meta,
                 method: method.to_ascii_uppercase().parse()?,
                 path: path.clone(),
@@ -677,7 +679,7 @@ impl Catalog {
         for command in self
             .commands
             .iter()
-            .filter(|c| c.discovery_target() && c.meta.guard != Guard::ChannelOnly)
+            .filter(|c| c.target == Target::Discovery && c.meta.guard != Guard::ChannelOnly)
         {
             if command
                 .allowed(
@@ -767,7 +769,7 @@ impl Catalog {
             .filter(|c| c.observation() || (c.diagnostic() && c.project_scoped))
         {
             let id = command.meta.operation_id;
-            let report = id != "observation_client_error_groups";
+            let report = command.observation_report();
             for scope in project
                 .into_iter()
                 .map(Some)
@@ -925,9 +927,7 @@ impl Catalog {
             // 显式项目写入不能使用目录项目，也不能把创建项目的集合权限当作目标权限。
             let explicit_target =
                 command.path.contains("{project_id}") && command.explicit_project();
-            let report = (command.observation()
-                && meta.operation_id != "observation_client_error_groups")
-                || (command.diagnostic() && command.project_scoped);
+            let report = command.observation_report();
             let project_id = if report {
                 project
             } else if command.project_scoped && !explicit_target {
@@ -952,19 +952,11 @@ impl Catalog {
             {
                 continue;
             }
-            let mut allowed = if command.discovery_target() {
+            let mut allowed = if command.target == Target::Discovery {
                 discovery_grants.contains(meta.operation_id).then_some(None)
             } else if command.observation() || (command.diagnostic() && command.project_scoped) {
                 observations.contains(meta.operation_id).then_some(None)
-            } else if explicit_target
-                || route.contains("{token_id}")
-                || route.contains("{component_id}")
-                || route.contains("{hub}")
-                || meta.operation_id == "media_understanding_update"
-                || meta.operation_id == "worker_component_list"
-                || route.starts_with("/workers/{worker_id}/model")
-                || meta.operation_id == "worker_storage_gc"
-            {
+            } else if explicit_target || command.concrete_only() {
                 None
             } else {
                 command
@@ -978,7 +970,7 @@ impl Catalog {
                     .await
             };
             // 集合访问被拒绝不能推断所有具体资源都被拒绝。按需取一次目标 ID，只投影授权通过的操作，不公开 ID。
-            if allowed.is_none() && meta.operation_id == "worker_switch_remote" {
+            if allowed.is_none() && command.target == Target::RemoteSwitch {
                 let mut writable = 0;
                 for id in admin
                     .worker_ids(Some(stravia_worker_contract::DeploymentMode::Remote))
@@ -1003,7 +995,7 @@ impl Catalog {
                     }
                 }
             }
-            if meta.operation_id == "media_understanding_update" {
+            if command.target == Target::MediaKind {
                 for kind in ["image", "audio"] {
                     allowed = command
                         .allowed(
@@ -1053,88 +1045,66 @@ impl Catalog {
                     }
                 }
             } else if allowed.is_none()
-                && !command.discovery_target()
-                && let Some(slot) = (meta.operation_id == "worker_events")
-                    .then_some("{worker_id}")
-                    .or_else(|| {
-                        [
-                            "{project_id}",
-                            "{provider_id}",
-                            "{source_id}",
-                            "{vendor_id}",
-                            "{id}",
-                            "{route_id}",
-                            "{worker_id}",
-                            "{api_key_id}",
-                        ]
-                        .into_iter()
-                        .find(|slot| route.contains(slot))
-                    })
+                && let Some((slot, candidate)) = command.candidate(&route)
             {
-                // 同名 {id} 必须按资源隔离；平台错误、Web 提供商与自定义规则不能共用候选。
-                let custom_rule = route.starts_with("/reversible-redaction/custom-rules/{id}");
-                let platform = command.diagnostic()
-                    && matches!(
-                        meta.operation_id,
-                        "observation_platform_error_detail" | "observation_platform_error_bundle"
-                    );
-                let ids = match targets.entry((slot, project_id, custom_rule, platform)) {
+                let ids = match targets.entry((candidate, project_id)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => entry.insert(match slot {
-                        "{project_id}" => {
-                            // 显式项目写入已排除 project_scopes 受限主体。执行前还要求目标可读。
-                            let mut readable = Vec::new();
-                            for project in admin.list_projects().await? {
-                                let resource = AdminResourceRef {
-                                    kind: "project",
-                                    id: Some(&project.id),
-                                    project_id: Some(&project.id),
-                                };
-                                if super::allows_resource(
-                                    user,
-                                    authorizer,
-                                    AdminAction::Read,
-                                    &resource,
-                                )
-                                .await
-                                {
-                                    readable.push(project.id);
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(match candidate {
+                            Candidate::Project => {
+                                // 显式项目写入已排除 project_scopes 受限主体。执行前还要求目标可读。
+                                let mut readable = Vec::new();
+                                for project in admin.list_projects().await? {
+                                    let resource = AdminResourceRef {
+                                        kind: "project",
+                                        id: Some(&project.id),
+                                        project_id: Some(&project.id),
+                                    };
+                                    if super::allows_resource(
+                                        user,
+                                        authorizer,
+                                        AdminAction::Read,
+                                        &resource,
+                                    )
+                                    .await
+                                    {
+                                        readable.push(project.id);
+                                    }
                                 }
+                                readable
                             }
-                            readable
-                        }
-                        "{id}" if platform => admin.observation_platform_error_ids(),
-                        "{id}" if custom_rule => admin.credential_custom_rule_ids().await?,
-                        "{source_id}" => admin.plugin_source_ids().await?,
-                        "{vendor_id}" => admin.vendor_plugin_ids().await?,
-                        "{id}" => admin
-                            .list_web_providers()
-                            .await?
-                            .into_iter()
-                            .map(|p| p.id)
-                            .collect(),
-                        "{worker_id}" => admin.worker_ids(None).await?,
-                        "{provider_id}" => admin
-                            .list_providers()
-                            .await?
-                            .into_iter()
-                            .map(|p| p.id)
-                            .collect(),
-                        "{route_id}" => admin
-                            .list_models()
-                            .await?
-                            .into_iter()
-                            .map(|r| r.model_id.to_string())
-                            .collect(),
-                        "{api_key_id}" => admin
-                            .query_api_keys(project_id, None, None, 0)
-                            .await?
-                            .0
-                            .into_iter()
-                            .map(|k| k.id)
-                            .collect(),
-                        _ => unreachable!("unknown target slot"),
-                    }),
+                            Candidate::PlatformError => admin.observation_platform_error_ids(),
+                            Candidate::CustomRule => admin.credential_custom_rule_ids().await?,
+                            Candidate::Source => admin.plugin_source_ids().await?,
+                            Candidate::Vendor => admin.vendor_plugin_ids().await?,
+                            Candidate::WebProvider => admin
+                                .list_web_providers()
+                                .await?
+                                .into_iter()
+                                .map(|p| p.id)
+                                .collect(),
+                            Candidate::Worker => admin.worker_ids(None).await?,
+                            Candidate::Provider => admin
+                                .list_providers()
+                                .await?
+                                .into_iter()
+                                .map(|p| p.id)
+                                .collect(),
+                            Candidate::Route => admin
+                                .list_models()
+                                .await?
+                                .into_iter()
+                                .map(|r| r.model_id.to_string())
+                                .collect(),
+                            Candidate::ApiKey => admin
+                                .query_api_keys(project_id, None, None, 0)
+                                .await?
+                                .0
+                                .into_iter()
+                                .map(|k| k.id)
+                                .collect(),
+                        })
+                    }
                 };
                 for id in ids.iter() {
                     let path = route.replace(slot, id);
@@ -1158,7 +1128,7 @@ impl Catalog {
                         }
                         continue;
                     }
-                    let scope = if slot == "{project_id}" {
+                    let scope = if candidate == Candidate::Project {
                         Some(id.as_str())
                     } else {
                         project_id
@@ -1256,6 +1226,34 @@ mod tests {
     async fn fixture() -> Result<(tempfile::TempDir, AdminService, AdminPrincipal)> {
         let (dir, gw, user) = gateway_fixture().await?;
         Ok((dir, gw.admin(), user))
+    }
+
+    #[test]
+    fn builtin_output_profiles_match_registered_routes() -> Result<()> {
+        use stravia_api_contract::operation::{Profile, plugin_upload};
+        let registry = crate::admin_routes::operations().into_registered()?;
+        for op in &registry.1.commands {
+            let id = op.meta.operation_id;
+            let profile = op.profile();
+            assert_eq!(
+                profile.system(),
+                crate::admin_routes::is_system_setting(id),
+                "{id}"
+            );
+            if let Profile::System(expected, _) = profile {
+                assert_eq!(id, expected);
+            }
+            assert_eq!(
+                matches!(profile, Profile::Media(_)),
+                crate::admin_routes::is_media_operation(id),
+                "{id}"
+            );
+            assert_eq!(
+                plugin_upload(op.path.trim_start_matches('/')),
+                id == "plugin_import"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1455,34 +1453,28 @@ mod tests {
             assert_eq!(visible(id), operation.read_only(), "{id}");
             assert_eq!(
                 catalog
-                    .media_allowed(&operation.method, &template, &target, &user, &DenySecurity)
-                    .await,
+                    .session(&operation.method, &template)
+                    .object_allowed(&target.parse()?, &user, &DenySecurity)
+                    .await
+                    .unwrap(),
                 Some(operation.read_only()),
                 "{id}"
             );
             assert_eq!(
                 catalog
-                    .media_allowed(
-                        &axum::http::Method::PATCH,
-                        &template,
-                        &target,
-                        &user,
-                        &DenySecurity
-                    )
-                    .await,
+                    .session(&axum::http::Method::PATCH, &template)
+                    .object_allowed(&target.parse()?, &user, &DenySecurity)
+                    .await
+                    .unwrap(),
                 None
             );
             let extension = format!("{template}/host");
             assert_eq!(
                 catalog
-                    .media_allowed(
-                        &operation.method,
-                        &extension,
-                        &extension,
-                        &user,
-                        &DenySecurity
-                    )
-                    .await,
+                    .session(&operation.method, &extension)
+                    .object_allowed(&extension.parse()?, &user, &DenySecurity)
+                    .await
+                    .unwrap(),
                 None
             );
         }
@@ -1534,14 +1526,17 @@ mod tests {
         ] {
             assert_eq!(
                 catalog
-                    .media_allowed(
+                    .session(
                         &axum::http::Method::PUT,
-                        "/api/v1/media-understanding/{kind}",
-                        &format!("/api/v1/media-understanding/{kind}"),
+                        "/api/v1/media-understanding/{kind}"
+                    )
+                    .object_allowed(
+                        &format!("/api/v1/media-understanding/{kind}").parse()?,
                         &user,
                         &Policy
                     )
-                    .await,
+                    .await
+                    .unwrap(),
                 Some(allowed)
             );
         }
@@ -2016,12 +2011,8 @@ mod tests {
             assert_eq!(
                 registry
                     .1
-                    .authorize_session_report(
-                        &path,
-                        &format!("{path}{query}").parse()?,
-                        &user,
-                        &Permissive
-                    )
+                    .session(&axum::http::Method::GET, &path)
+                    .authorize_report(&format!("{path}{query}").parse()?, &user, &Permissive)
                     .await,
                 Err(axum::http::StatusCode::FORBIDDEN)
             );
@@ -2030,8 +2021,8 @@ mod tests {
         assert_eq!(
             registry
                 .1
-                .authorize_session_report(
-                    "/api/v1/stats/overview",
+                .session(&axum::http::Method::GET, "/api/v1/stats/overview")
+                .authorize_report(
                     &"/stats/overview?project_ids=team,second".parse()?,
                     &user,
                     &Permissive

@@ -231,99 +231,20 @@ pub(crate) async fn require_admin(
         _ => {}
     }
 
-    if let Some(catalog) = request
+    use crate::admin_routes::cli::catalog::{Catalog, SessionAccess};
+    let access = request
         .extensions()
-        .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
-        && let Some(template) = request.extensions().get::<axum::extract::MatchedPath>()
-        && let Some(allowed) = catalog
-            .media_allowed(
-                request.method(),
-                template.as_str(),
-                request.uri().path(),
-                &principal,
-                state.authorizer.as_ref(),
-            )
-            .await
-    {
-        if !allowed {
-            return auth_error(StatusCode::FORBIDDEN, "forbidden");
-        }
-        request.extensions_mut().insert(principal.to_session());
-        request.extensions_mut().insert(principal);
-        return next.run(request).await;
-    }
-    if let Some((catalog, path)) = request
-        .extensions()
-        .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
+        .get::<Arc<Catalog>>()
         .zip(request.extensions().get::<axum::extract::MatchedPath>())
-        && let Some(allowed) = catalog
-            .account_allowed(
-                request.method(),
-                path.as_str(),
-                request.uri().path(),
-                &principal,
-                state.authorizer.as_ref(),
-            )
-            .await
-    {
-        if url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
-            .any(|(name, _)| crate::admin_routes::cli::step_up::is_project_filter(&name))
-        {
-            return auth_error(StatusCode::BAD_REQUEST, "invalid_request");
-        }
-        if !allowed {
-            return auth_error(StatusCode::FORBIDDEN, "forbidden");
-        }
-        request.extensions_mut().insert(principal.to_session());
-        request.extensions_mut().insert(principal);
-        return next.run(request).await;
-    }
-    let operation = request
-        .extensions()
-        .get::<Arc<crate::admin_routes::cli::catalog::Catalog>>()
-        .zip(request.extensions().get::<axum::extract::MatchedPath>());
-    let read_only =
-        operation.and_then(|(catalog, path)| catalog.read_only(request.method(), path.as_str()));
-    let action = if read_only == Some(true) {
-        AdminAction::Read
-    } else {
-        admin_action(request.method())
-    };
-    let path = request.uri().path().to_owned();
-    let resource = AdminResourceRef::new("http_route", Some(path.as_str()));
-    if let Err(denied) = state
-        .authorizer
-        .authorize(&principal, action, &resource)
+        .map_or_else(
+            || SessionAccess::Route(admin_action(request.method())),
+            |(catalog, template)| catalog.session(request.method(), template.as_str()),
+        );
+    if let Err(response) = access
+        .authorize(request.uri(), &principal, state.authorizer.as_ref())
         .await
     {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": {
-                    "code": denied.code,
-                    "message": denied.message
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    if matches!(*request.method(), Method::GET | Method::HEAD)
-        && let Some((catalog, matched)) = operation
-        && let Err(status) = catalog
-            .authorize_session_report(
-                matched.as_str(),
-                request.uri(),
-                &principal,
-                state.authorizer.as_ref(),
-            )
-            .await
-    {
-        // 统计筛选在授权阶段解析时，仍沿用处理器的公开查询错误码。
-        if status == StatusCode::BAD_REQUEST {
-            return auth_error(status, "invalid_stats_query");
-        }
-        return status.into_response();
+        return response;
     }
     request.extensions_mut().insert(principal.to_session());
     request.extensions_mut().insert(principal);
