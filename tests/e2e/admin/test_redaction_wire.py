@@ -203,7 +203,10 @@ def test_raw_encoder_carriers_are_protected_without_losing_fidelity(
                     timeout=15.0,
                 )
                 assert status == 403, response
-                assert response["error"]["code"] == "web_search_unavailable"
+                error = response["error"]
+                assert error["code"] == 403
+                assert error["status"] == "PERMISSION_DENIED"
+                assert error["details"][0]["reason"] == "web_search_unavailable"
                 assert received == []
             status, response = http_request(
                 "POST", f"{admin_env['proxy']}{path}", payload=payload,

@@ -79,19 +79,16 @@ def test_rpm_migrations_preserve_individual_limits(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_destination_rpm_limits_and_restart(
     stravia_binary: Path, storage_runtime: dict[str, object], tmp_path: Path, backend: str,
 ) -> None:
     pg_url = storage_runtime["pg_url"]
-    if backend == "postgres" and not pg_url:
+    if not pg_url:
         pytest.skip("postgres backend requires DB_URL")
-    schema = None
-    database = {"backend": "sqlite"}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("stravia_rpm")
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+    schema = storage_runtime["make_isolated_schema"]("stravia_rpm")
+    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     mock_port = find_free_port()
     mock, _ = minimal_mock_provider(mock_port)
     port = find_free_port()
@@ -208,5 +205,4 @@ def test_destination_rpm_limits_and_restart(
             stop_stravia_server(process, logs)
         mock.shutdown()
         mock.server_close()
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)
+        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)

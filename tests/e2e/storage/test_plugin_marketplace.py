@@ -21,7 +21,7 @@ from tests.common.plugin_marketplace import MarketplaceFixture, REPOSITORY
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_signed_marketplace_install_update_and_removed_source_preserve_origin(
     stravia_binary: Path,
     repo_root: Path,
@@ -37,12 +37,10 @@ def test_signed_marketplace_install_update_and_removed_source_preserve_origin(
     logs: list[str] = []
     schema: str | None = None
     pg_url = storage_runtime["pg_url"]
-    database: dict[str, Any] = {"backend": "sqlite"}
     try:
-        if backend == "postgres":
-            schema = storage_runtime["make_isolated_schema"]("stravia_marketplace")
-            storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-            database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
+        schema = storage_runtime["make_isolated_schema"]("stravia_marketplace")
+        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
+        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
         port = find_free_port()
         base_url = f"http://127.0.0.1:{port}"
         process, logs = start_stravia_server(

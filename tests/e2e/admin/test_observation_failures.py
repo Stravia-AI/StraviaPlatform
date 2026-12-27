@@ -4,12 +4,11 @@ import base64
 import io
 import json
 import socket
-import sqlite3
+import psycopg
 import tempfile
 import threading
 import time
 import zipfile
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
@@ -18,6 +17,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.postgres import suspend_provider_allowance
 from tests.common.helpers import save_setting
 from tests.common.helpers import (
     create_scoped_project,
@@ -60,7 +60,7 @@ def _wait_for(description: str, probe: Callable[[], Any], timeout: float = 10.0)
 
 
 def _start_initialized(
-    stravia_binary: Path, data_dir: Path, mock_url: str
+    pg_database, stravia_binary: Path, data_dir: Path, mock_url: str
 ) -> tuple[dict[str, Any], Any, list[str]]:
     port = find_free_port()
     process, logs = start_stravia_server(
@@ -80,7 +80,7 @@ def _start_initialized(
         session = initialize_server(
             base,
             wait_for_setup_token(logs, process),
-            {"backend": "sqlite"},
+            pg_database,
         )
     except BaseException:
         stop_stravia_server(process, logs)
@@ -92,6 +92,7 @@ def _start_initialized(
             "mock": mock_url,
             "auth": session.auth_headers(),
             "data_dir": data_dir,
+            "dsn": pg_database["url"],
             "logs": logs,
             "process": process,
         },
@@ -103,7 +104,7 @@ def _start_initialized(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_trace_storage_failure_is_partial_without_changing_inference_or_continuation(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
@@ -125,7 +126,7 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
         with tempfile.TemporaryDirectory(prefix="stravia-trace-failure-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
                 route_id, api_key = _create_route(env, "observation-delay-storage-failure")
@@ -277,14 +278,14 @@ def test_trace_storage_failure_is_partial_without_changing_inference_or_continua
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_bundle_ticket_is_invalidated_by_process_restart(stravia_binary: Path) -> None:
+def test_bundle_ticket_is_invalidated_by_process_restart(pg_database, stravia_binary: Path) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
     try:
         with tempfile.TemporaryDirectory(prefix="stravia-ticket-restart-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             route_id = ""
             ticket_url = ""
@@ -358,14 +359,14 @@ def test_bundle_ticket_is_invalidated_by_process_restart(stravia_binary: Path) -
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_startup_reconciliation_completes_trace_tombstone(stravia_binary: Path) -> None:
+def test_startup_reconciliation_completes_trace_tombstone(pg_database, stravia_binary: Path) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
     try:
         with tempfile.TemporaryDirectory(prefix="stravia-tombstone-restart-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             trace_id = ""
             try:
@@ -434,7 +435,7 @@ def test_startup_reconciliation_completes_trace_tombstone(stravia_binary: Path) 
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_restart_interrupts_running_activity_and_pending_client_tools(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
@@ -465,7 +466,7 @@ def test_restart_interrupts_running_activity_and_pending_client_tools(
         with tempfile.TemporaryDirectory(prefix="stravia-running-restart-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             running_id = ""
             waiting_id = ""
@@ -633,14 +634,14 @@ def _create_resolved_waiting_interaction(env: dict[str, Any], route_id: str, api
 
 @pytest.mark.e2e
 @pytest.mark.admin
-def test_restart_reconciles_waiting_interactions(stravia_binary: Path) -> None:
+def test_restart_reconciles_waiting_interactions(pg_database, stravia_binary: Path) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
     try:
         with tempfile.TemporaryDirectory(prefix="stravia-wait-recovery-e2e-") as temporary:
             data_dir = Path(temporary).resolve()
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
                 route_id, api_key = _create_route(env, "observation-branch-recovery-completed")
@@ -754,7 +755,7 @@ def test_restart_reconciles_waiting_interactions(stravia_binary: Path) -> None:
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_expired_waiting_client_is_removed_with_events_and_trace(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
@@ -762,7 +763,7 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
         with tempfile.TemporaryDirectory(prefix="stravia-waiting-retention-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
                 route_id, api_key = _create_route(env, "observation-branch-retention")
@@ -819,15 +820,13 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                 # 先借 bundle 导出通道排空 writer 队列，避免迟到事件把 last_active_at 刷回当前时间。
                 download_observation_bundle(env, _detail(env, waiting["id"]))
                 aged_at = int(time.time() * 1000) - 40 * 24 * 60 * 60 * 1000
-                with closing(
-                    sqlite3.connect(data_dir / "db" / "gateway.db", timeout=10)
-                ) as connection:
+                with psycopg.connect(env["dsn"]) as connection:
                     connection.execute(
-                        "UPDATE inference_run_observations SET last_active_at = ? WHERE interaction_id = ?",
+                        "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE interaction_id = %s",
                         (aged_at, waiting["id"]),
                     )
                     connection.execute(
-                        "UPDATE interaction_observations SET last_active_at = ? WHERE id = ?",
+                        "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s",
                         (aged_at, waiting["id"]),
                     )
                     connection.commit()
@@ -845,17 +844,17 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
                     headers=env["auth"],
                 )
                 assert status == 404, missing
-                with closing(sqlite3.connect(data_dir / "db" / "gateway.db")) as connection:
+                with psycopg.connect(env["dsn"]) as connection:
                     assert connection.execute(
-                        "SELECT COUNT(*) FROM interaction_observations WHERE id = ?",
+                        "SELECT COUNT(*) FROM interaction_observations WHERE id = %s",
                         (waiting["id"],),
                     ).fetchone()[0] == 0
                     assert connection.execute(
-                        "SELECT COUNT(*) FROM inference_run_observations WHERE id = ?",
+                        "SELECT COUNT(*) FROM inference_run_observations WHERE id = %s",
                         (run_id,),
                     ).fetchone()[0] == 0
                     assert connection.execute(
-                        "SELECT COUNT(*) FROM observation_events WHERE interaction_id = ?",
+                        "SELECT COUNT(*) FROM observation_events WHERE interaction_id = %s",
                         (waiting["id"],),
                     ).fetchone()[0] == 0
             finally:
@@ -868,7 +867,7 @@ def test_expired_waiting_client_is_removed_with_events_and_trace(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
@@ -876,7 +875,7 @@ def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
         with tempfile.TemporaryDirectory(prefix="stravia-waiting-idle-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
                 route_id, api_key = _create_route(env, "observation-branch-idle")
@@ -919,19 +918,16 @@ def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
                 # 借 bundle 导出通道排空 writer 队列，保证没有迟到事件把
                 # last_active_at 重新刷成新值覆盖下面的陈旧化 UPDATE。
                 download_observation_bundle(env, _detail(env, waiting["id"]))
-                # 服务器仍在运行：WAL 下单次 UPDATE 不会与短事务冲突，
                 # 不能用重启制造陈旧记录，重启恢复会先把它标成 interrupted。
                 stale_at = int(time.time() * 1000) - 25 * 60 * 60 * 1000
-                with closing(
-                    sqlite3.connect(data_dir / "db" / "gateway.db", timeout=10)
-                ) as connection:
+                with psycopg.connect(env["dsn"]) as connection:
                     connection.execute(
-                        "UPDATE inference_run_observations SET last_active_at = ? "
-                        "WHERE interaction_id = ? AND status = 'waiting_client'",
+                        "UPDATE inference_run_observations SET last_active_at = to_timestamp(%s / 1000.0) "
+                        "WHERE interaction_id = %s AND status = 'waiting_client'",
                         (stale_at, waiting["id"]),
                     )
                     connection.execute(
-                        "UPDATE interaction_observations SET last_active_at = ? WHERE id = ?",
+                        "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id = %s",
                         (stale_at, waiting["id"]),
                     )
                     connection.commit()
@@ -974,7 +970,7 @@ def test_idle_waiting_client_expires_to_disconnected_on_retention_sweep(
 @pytest.mark.e2e
 @pytest.mark.admin
 def test_history_cleanup_expires_event_cursor_without_rewinding_sequence(
-    stravia_binary: Path,
+    pg_database, stravia_binary: Path,
 ) -> None:
     mock_port = find_free_port()
     mock_server, _ = minimal_mock_provider(mock_port)
@@ -982,7 +978,7 @@ def test_history_cleanup_expires_event_cursor_without_rewinding_sequence(
         with tempfile.TemporaryDirectory(prefix="stravia-clear-cursor-e2e-") as temporary:
             data_dir = Path(temporary)
             env, process, logs = _start_initialized(
-                stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
+                pg_database, stravia_binary, data_dir, f"http://127.0.0.1:{mock_port}"
             )
             try:
                 route_id, api_key = _create_route(env, "observation-clear-cursor-isolated")
@@ -1228,7 +1224,7 @@ def test_client_errors_classify_rejected_requests(admin_env: dict[str, Any]) -> 
         headers={"authorization": f"Bearer {key}"},
     )
     assert status == 400, hook
-    assert hook["error"]["code"] == "invalid_request", hook
+    assert hook["error"]["code"] == "invalid_input", hook
 
     window = _window(started_at)
 
@@ -1271,13 +1267,7 @@ def test_client_errors_classify_failed_requests(admin_env: dict[str, Any], strav
     quota_model = "observation-client-quota-suspended"
     _, quota_key = _create_route(admin_env, quota_model, retry_budget=0)
     quota_provider = _provider_id(admin_env, f"{quota_model}-provider")
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
-    with closing(sqlite3.connect(database)) as connection:
-        connection.execute(
-            "INSERT OR REPLACE INTO provider_allowance_suspensions(provider_id,suspended,triggered_keys,evidence_completed_at) VALUES(?,1,'[]',?)",
-            (quota_provider, int(time.time() * 1000)),
-        )
-        connection.commit()
+    suspend_provider_allowance(admin_env, quota_provider)
     # Direct fixture writes bypass the live suspension cache; load them before the measured requests.
     _restart_observation_server(admin_env, stravia_binary)
 
@@ -1677,12 +1667,12 @@ def test_upstream_errors_list_detail_filters_and_retention(
 
     # 明细随所属 Interaction 的保留期清理；统计桶不受影响（本测试只验证列表口径）。
     # 保留期没有到期列：把所属 Interaction 回拨到 N 天之外，再保存保留天数触发即时清扫。
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
+    database = admin_env["dsn"]
     aged_at = int(time.time() * 1000) - 40 * 24 * 60 * 60 * 1000
-    with closing(sqlite3.connect(database)) as connection:
+    with psycopg.connect(database) as connection:
         connection.execute(
-            "UPDATE interaction_observations SET last_active_at=? WHERE id=("
-            "SELECT interaction_id FROM inference_run_observations WHERE id=?)",
+            "UPDATE interaction_observations SET last_active_at = to_timestamp(%s / 1000.0) WHERE id=("
+            "SELECT interaction_id FROM inference_run_observations WHERE id=%s)",
             (aged_at, recovered_run),
         )
         connection.commit()
@@ -1718,19 +1708,19 @@ def test_upstream_errors_exclude_non_upstream_attempts(admin_env: dict[str, Any]
         "upstream error for exclusion probe",
         lambda: next(iter(_upstream_errors(admin_env, **window)["items"]), None),
     )
-    database = Path(admin_env["data_dir"]) / "db" / "gateway.db"
+    database = admin_env["dsn"]
     # 来源缺失的失败尝试保持未知，既不计上游错误也不计上游请求。
-    with closing(sqlite3.connect(database)) as connection:
+    with psycopg.connect(database) as connection:
         connection.execute(
-            "UPDATE target_attempt_observations SET error_source=NULL WHERE id=?",
+            "UPDATE target_attempt_observations SET error_source=NULL WHERE id=%s",
             (row["id"],),
         )
         connection.commit()
     assert _upstream_errors(admin_env, **window)["items"] == []
     # 本地准备失败等平台来源的尝试同样不进入上游错误。
-    with closing(sqlite3.connect(database)) as connection:
+    with psycopg.connect(database) as connection:
         connection.execute(
-            "UPDATE target_attempt_observations SET error_source='platform' WHERE id=?",
+            "UPDATE target_attempt_observations SET error_source='platform' WHERE id=%s",
             (row["id"],),
         )
         connection.commit()

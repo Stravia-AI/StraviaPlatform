@@ -4,9 +4,8 @@ import base64
 import copy
 import hashlib
 import json
-import sqlite3
+import psycopg
 import time
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -717,12 +716,12 @@ def test_candidate_cap_never_reports_the_indexed_subset_as_unique(diagnostic_pro
         # root_total proves admission, not finish. A late source finish after
         # send's pre-request watermark could otherwise be mistaken for its result.
         # Read only lifecycle/index facts, never poll for the diagnostic assertion.
-        with closing(sqlite3.connect(conversation.env["data_dir"] / "db" / "gateway.db")) as connection:
+        with psycopg.connect(conversation.env["dsn"]) as connection:
             completed = connection.execute(
                 "SELECT COUNT(*) FROM inference_run_observations r "
                 "JOIN interaction_observations i ON i.id=r.interaction_id "
                 "JOIN observation_tail_sources s ON s.run_id=r.id "
-                "WHERE r.route_id=? AND r.status='completed' AND EXISTS ("
+                "WHERE r.route_id=%s AND r.status='completed' AND EXISTS ("
                 "SELECT 1 FROM observation_events e WHERE e.run_id=r.id "
                 "AND e.kind='run_finished' AND e.sequence<=i.last_event_sequence)",
                 (conversation.route_id,),

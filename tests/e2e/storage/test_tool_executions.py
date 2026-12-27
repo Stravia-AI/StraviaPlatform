@@ -145,7 +145,7 @@ class ToolHandler(BaseHTTPRequestHandler):
 
 
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_public_tool_execution_cleanup_and_restart(
     stravia_binary: Path, repo_root: Path, tmp_path: Path,
     storage_runtime: dict[str, Any], backend: str,
@@ -204,13 +204,11 @@ def test_public_tool_execution_cleanup_and_restart(
             upstream.read_args = None
 
     try:
-        database: dict[str, Any] = {"backend": "sqlite"}
-        if backend == "postgres":
-            schema = storage_runtime["make_isolated_schema"]("stravia_tool_executions")
-            storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
-            database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](
-                storage_runtime["pg_url"], schema,
-            )}
+        schema = storage_runtime["make_isolated_schema"]("stravia_tool_executions")
+        storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
+        database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](
+            storage_runtime["pg_url"], schema,
+        )}
         start()
         assert process is not None
         session = initialize_server(origin, wait_for_setup_token(logs, process), database)

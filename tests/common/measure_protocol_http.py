@@ -14,14 +14,13 @@ import os
 import platform
 import queue
 import re
-import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import uuid
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -623,8 +622,6 @@ def run_load(args, base: str, key: str, ingress: str, upstream: Upstream, stream
 
 
 def database_config(args) -> dict:
-    if args.backend == "sqlite":
-        return {"backend": "sqlite"}
     url = urlsplit(args.database_url or "")
     if url.scheme not in ("postgres", "postgresql") or url.hostname not in ("127.0.0.1", "localhost", "::1") or not args.confirm_isolated_database:
         raise ValueError("Postgres requires loopback --database-url and --confirm-isolated-database; never supply a production database")
@@ -660,7 +657,7 @@ def main() -> int:
     parser.add_argument("--upstream", nargs="+", choices=PROTOCOLS, default=list(PROTOCOLS))
     parser.add_argument("--mode", nargs="+", choices=("open-loop", "fixed-workers"), default=["open-loop", "fixed-workers"])
     parser.add_argument("--delivery", nargs="+", choices=("unary", "stream"), default=["unary", "stream"])
-    parser.add_argument("--backend", choices=("sqlite", "postgres"), default="sqlite")
+    parser.add_argument("--backend", choices=("postgres",), default="postgres")
     parser.add_argument("--database-url")
     parser.add_argument("--confirm-isolated-database", action="store_true")
     parser.add_argument("--redis-url")
@@ -693,8 +690,6 @@ def main() -> int:
         parser.error("input token range cannot reserve the requested continuation budget")
     if args.image_size < 2:
         parser.error("--image-size must be at least 2")
-    if args.backend == "sqlite" and args.database_url:
-        parser.error("--database-url requires --backend postgres")
     if args.redis_url and urlsplit(args.redis_url).hostname not in ("127.0.0.1", "localhost", "::1"):
         parser.error("Redis must be a dedicated loopback benchmark instance")
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in args.resource_container):
@@ -887,19 +882,6 @@ def main() -> int:
             result["storage_inventory"] = inventory["row_counts"]
             result["storage_bytes"] = {key: inventory[key] for key in (
                 "history_schema", "encoded_payload_bytes", "table_bytes_with_indexes", "table_bytes_error")}
-            if args.backend == "sqlite":
-                database_path = Path(directory) / "db" / "gateway.db"
-                sqlite_files = {}
-                for name, path in (
-                    ("database", database_path),
-                    ("wal", database_path.with_name(database_path.name + "-wal")),
-                    ("shm", database_path.with_name(database_path.name + "-shm")),
-                ):
-                    try:
-                        sqlite_files[name] = path.stat().st_size
-                    except FileNotFoundError:
-                        sqlite_files[name] = 0
-                result["storage_bytes"]["sqlite_files"] = sqlite_files
             stop.set()
             sampler.join()
             stop_stravia_server(process, logs, print_tail=0)

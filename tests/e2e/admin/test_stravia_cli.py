@@ -1,7 +1,7 @@
 """Run the native client with a private home and a separate working tree."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,7 +9,7 @@ import re
 import shutil
 import signal
 import socket
-import sqlite3
+import psycopg
 import subprocess
 import sys
 import time
@@ -391,8 +391,8 @@ def authorize(cli, admin_env, project="default", *, instance=None, options=()):
 
 def advance_idle(env, device, days):
     # Move the isolated login's two deadlines instead of sleeping or changing the host clock.
-    with closing(sqlite3.connect(env["data_dir"] / "db/gateway.db")) as db, db:
-        db.execute("UPDATE cli_grants SET access_expires_at=unixepoch(), expires_at=unixepoch()+? WHERE id=?",
+    with psycopg.connect(env["dsn"]) as db:
+        db.execute("UPDATE cli_grants SET access_expires_at=now(), expires_at=now()+make_interval(secs => %s) WHERE id=%s",
                    ((30 - days) * 86400, device))
 
 

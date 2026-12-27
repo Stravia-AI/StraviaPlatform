@@ -284,6 +284,7 @@ def test_reads_plaintext_mapping_publication_and_reused_identity(credentials):
             "read_verified": True,
             "principal_sha256": hashlib.sha256(b"private-owner").hexdigest(),
             "mapping_count": 2, "new_mapping_count": new_count,
+            # 这是离线 SQLite 快照的审计结果，不是服务端设置请求。
             "published": True, "unexpired": True, "backend": "sqlite", "failures": [],
         }
     serialized = json.dumps(result)

@@ -68,7 +68,13 @@ def test_desktop_before(upstream, repo_root):
     (home / "repo").mkdir()
     (home / "repo/.git").mkdir()
     with usage_upstream() as (model, _, _, attempts):
-        env = {"backend": "sqlite", "data_dir": home / "data", "admin": instance, "proxy": instance,
+        # 仅操作桌面 E2E 根目录内的 PG 18 实例，绝不回退到环境中的外部数据库。
+        from psycopg.conninfo import make_conninfo
+
+        run = home / "data" / "pg-run"
+        assert (run / ".s.PGSQL.5432").is_socket()
+        env = {"backend": "postgres", "dsn": make_conninfo(host=str(run), port=5432, dbname="postgres"),
+               "data_dir": home / "data", "admin": instance, "proxy": instance,
                "auth": {"authorization": "Bearer " + native}, "mock": f"http://127.0.0.1:{model.server_port}",
                "upstream": model, "attempts": attempts}
         state = before_restart(client, env, home, home, upstream, repo_root)

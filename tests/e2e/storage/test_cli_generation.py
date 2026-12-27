@@ -176,7 +176,7 @@ def test_sqlite_cli_image_task_rechecks_generation_access_without_rebilling(gate
         assert generate(url, cli, "Studio", prompt="blocked")[0] == 429
         assert call(url, cli, path=path)[1] == completed
         def replace_config(value):
-            _run_sql(env, [("UPDATE settings SET value=? WHERE name='media_generation_config'", (value,))])
+            _run_sql(env, [("UPDATE settings SET value=%s WHERE name='media_generation_config'", (value,))])
             # 直接改库绕过运行时缓存；通过正常配置写入使宿主重新读取设置。
             assert save_setting(env["admin"] + "/api/v1/settings/platform_tool_display", "auto", env["auth"])[0] == 200
 

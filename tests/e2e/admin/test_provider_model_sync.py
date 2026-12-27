@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+import psycopg
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -19,10 +19,7 @@ from tests.common.helpers import (
 from tests.e2e.admin.test_admin import (
     _create_api_key, _create_model, _create_probe_provider, _model_probe_endpoint,
 )
-from tests.e2e.storage.conftest import (
-    load_pg_url, make_isolated_schema, postgres_dsn_for_schema, run_schema_action,
-    storage_server_args,
-)
+from tests.e2e.storage.conftest import storage_server_args
 
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
@@ -87,29 +84,20 @@ def _inventory():
         thread.join()
 
 
-@pytest.fixture(params=["sqlite", "postgres"], ids=["sqlite", "postgres"])
-def sync_env(request: pytest.FixtureRequest, stravia_binary: Path, tmp_path: Path):
-    backend = request.param
-    database: dict[str, Any] = {"backend": "sqlite"}
-    schema = None
-    pg_url = load_pg_url()
-    if backend == "postgres":
-        if not pg_url:
-            pytest.skip("PostgreSQL HTTP model-sync contracts require isolated DB_URL")
-        schema = make_isolated_schema("stravia_model_sync_http")
-        run_schema_action("create", pg_url=pg_url, schema=schema)
-        database = {"backend": "postgres", "url": postgres_dsn_for_schema(pg_url, schema)}
+@pytest.fixture
+def sync_env(pg_database, stravia_binary: Path, tmp_path: Path):
+    database = pg_database
     with _inventory() as (origin, upstream):
         port = find_free_port()
         base = f"http://127.0.0.1:{port}"
         args = [
             "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(tmp_path),
             "--test-catalog-base-url", f"{origin}/catalog",
-            *storage_server_args(backend),
+            *storage_server_args("postgres"),
         ]
         env: dict[str, Any] = {
             "admin": base, "proxy": base, "mock": origin, "upstream": upstream,
-            "data_dir": tmp_path,
+            "data_dir": tmp_path, "dsn": database["url"],
         }
 
         def restart() -> None:
@@ -134,8 +122,6 @@ def sync_env(request: pytest.FixtureRequest, stravia_binary: Path, tmp_path: Pat
         finally:
             if "process" in env:
                 stop_stravia_server(env["process"], env["logs"])
-            if schema:
-                run_schema_action("drop", pg_url=pg_url, schema=schema)
 
 
 def _api(env: dict[str, Any], path: str, method: str = "GET", payload: Any = None) -> Any:
@@ -290,25 +276,23 @@ def test_model_sync_failure_preserves_inventory_and_returns_saved_secret_safe_re
     assert len(_history(env, provider, type="sync_failed")["items"]) == 4
 
 
-@pytest.mark.parametrize("sync_env", ["sqlite"], indirect=True)
 def test_model_sync_postcommit_failure_reports_saved_inventory_and_record(sync_env):
     env = sync_env
     provider, path = _provider(env)
     _api(env, f"{path}/models/sync", "POST", {})
-    database = env["data_dir"] / "db" / "gateway.db"
+    database = env["dsn"]
     # 故障只落在库存提交后的插件恢复写入；断言仍经过公开管理接口。
-    with sqlite3.connect(database) as connection:
+    with psycopg.connect(database) as connection:
         connection.execute(
-            "INSERT INTO vendor_data_recovery(provider_id, data_kind) VALUES (?, 'models')",
+            "UPDATE providers SET vendor_recovery_kinds = ARRAY['models'] WHERE id = %s",
             (provider,),
         )
         connection.execute("""
-            CREATE TRIGGER fail_model_recovery
-            BEFORE DELETE ON vendor_data_recovery
-            WHEN OLD.data_kind = 'models'
-            BEGIN
-                SELECT RAISE(ABORT, 'synthetic postcommit recovery failure');
-            END
+            CREATE FUNCTION fail_model_recovery() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'synthetic postcommit recovery failure'; END $$;
+            CREATE TRIGGER fail_model_recovery BEFORE UPDATE OF vendor_recovery_kinds ON providers
+            FOR EACH ROW WHEN ('models' = ANY(OLD.vendor_recovery_kinds) AND NOT ('models' = ANY(NEW.vendor_recovery_kinds)))
+            EXECUTE FUNCTION fail_model_recovery()
         """)
     env["upstream"]["body"] = {
         "data": [{"id": "alpha"}, {"id": "beta"}, {"id": "saved-after-recovery-failure"}],
@@ -329,8 +313,8 @@ def test_model_sync_postcommit_failure_reports_saved_inventory_and_record(sync_e
     ]
     assert _api(env, f"{path}/models/sync-state")["last_check"] == summary
     assert len(_history(env, provider)["items"]) == 2
-    with sqlite3.connect(database) as connection:
-        connection.execute("DROP TRIGGER fail_model_recovery")
+    with psycopg.connect(database) as connection:
+        connection.execute("DROP TRIGGER fail_model_recovery ON providers")
     recovered = _api(env, f"{path}/models/sync", "POST", {})
     assert recovered["outcome"] == "success"
     assert recovered["record_id"] is None
@@ -511,7 +495,6 @@ def test_inflight_discovery_rejects_stale_connection_or_manual_model_edit(sync_e
     assert _api(env, f"{path}/models/sync-state")["in_progress"] is False
 
 
-@pytest.mark.parametrize("sync_env", ["sqlite"], indirect=True)
 def test_model_history_and_sync_preferences_require_management_authentication(sync_env):
     env = sync_env
     provider, path = _provider(env)

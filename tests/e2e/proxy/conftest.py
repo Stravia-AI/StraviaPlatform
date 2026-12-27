@@ -39,6 +39,7 @@ from tests.common.helpers import (
     wait_for_setup_token,
     wait_until_ready,
 )
+from tests.common.postgres import isolated_postgres
 
 # Public protocol short-names (kebab-case) — must mirror stravia-tools/protocol.rs
 PROTOCOLS: tuple[str, ...] = (
@@ -308,7 +309,7 @@ def stravia_proxy_base(
     replay_models: dict[str, list[str]],
 ) -> Iterator[dict[str, object]]:
     server_port = find_free_port()
-    with tempfile.TemporaryDirectory(prefix="stravia-proxy-e2e-") as data_dir:
+    with isolated_postgres() as pg_database, tempfile.TemporaryDirectory(prefix="stravia-proxy-e2e-") as data_dir:
         proc, logs = start_stravia_server(
             stravia_binary=stravia_binary,
             args=[
@@ -328,7 +329,7 @@ def stravia_proxy_base(
             session = initialize_server(
                 admin_base,
                 setup_token,
-                {"backend": "sqlite"},
+                pg_database,
             )
             api_key, route_ids = _configure_proxy_routes(
                 admin_base, session.auth_headers(), replay_cluster, replay_models

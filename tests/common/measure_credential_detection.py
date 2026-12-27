@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 
+from tests.common.postgres import isolated_postgres
 from tests.common.helpers import (
     http_request, initialize_server, start_stravia_server, stop_stravia_server,
     wait_for_setup_token,
@@ -159,7 +160,7 @@ def main():
         catalog = ThreadingHTTPServer(("127.0.0.1", 0), Catalog)
         catalog.arrivals = []
         threading.Thread(target=catalog.serve_forever, daemon=True).start()
-        with tempfile.TemporaryDirectory(prefix="stravia-detector-bench-") as directory:
+        with isolated_postgres() as pg_database, tempfile.TemporaryDirectory(prefix="stravia-detector-bench-") as directory:
             try:
                 environment = {"RUST_LOG": "warn,stravia_server=info"}
                 if args.cache_budget_bytes is not None:
@@ -175,7 +176,7 @@ def main():
                     token = wait_for_setup_token(logs, process, timeout=args.timeout)
                     listener = next(re.search(r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line).group(1)
                                     for line in logs if re.search(r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line))
-                    return initialize_server("http://" + listener, token, {"backend": "sqlite"})
+                    return initialize_server("http://" + listener, token, pg_database)
                 session = measurement.run("cold_startup_setup", setup, result["phases"])
                 result["launch_to_setup_wall_seconds"] = time.perf_counter() - launch
                 result["startup_cpu_before_first_sample_seconds"] = result["phases"][0]["cpu_before_seconds"]

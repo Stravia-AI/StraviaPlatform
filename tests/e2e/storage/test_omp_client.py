@@ -316,7 +316,7 @@ def client(tmp_path, upstream):
 
 @pytest.fixture
 def gateway(stravia_binary, storage_runtime, tmp_path):
-    with _usage_server("sqlite", stravia_binary, storage_runtime, tmp_path / "gateway") as env:
+    with _usage_server("postgres", stravia_binary, storage_runtime, tmp_path / "gateway") as env:
         yield env
 
 
@@ -387,7 +387,7 @@ def test_warm_catalog_tracks_project_key_instance_and_preference(client, gateway
     with client.session("--model", "stravia/Chat-A") as rpc:
         assert rpc.command("get_state")["model"]["id"] == "Chat-A"
         assert rpc.models().keys() == {"Chat-A", "Chat-B"}
-    with _usage_server("sqlite", stravia_binary, storage_runtime, tmp_path / "second") as other:
+    with _usage_server("postgres", stravia_binary, storage_runtime, tmp_path / "second") as other:
         third = _route(other, client.upstream, "Chat-C")
         same_token = _principal(other, "same-token", third, token=b["key"])
         client.install(other, same_token)

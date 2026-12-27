@@ -163,14 +163,11 @@ def auto_update_env(
     assert (fixtures / "marketplace/v3/stravia-plugin-catalog.json").is_file(), "run task build:vendor-fixtures"
     upstream = MarketplaceFixture(fixtures / "marketplace")
     upstream.start()
-    schema = None
-    database: dict[str, Any] = {"backend": "sqlite"}
+    schema = storage_runtime["make_isolated_schema"]("stravia_auto_update")
+    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
     env = _Environment(stravia_binary, tmp_path, storage_runtime, backend, database, upstream, fixtures)
     try:
-        if backend == "postgres":
-            schema = storage_runtime["make_isolated_schema"]("stravia_auto_update")
-            storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
-            database.update(backend="postgres", url=storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema))
+        storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
         env.start()
         yield env
     finally:
@@ -235,7 +232,7 @@ def _held_call(upstream: Any) -> Iterator[RequestGate]:
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_source_switch_defaults_off_validates_persists_and_scopes_to_its_source(auto_update_env: _Environment) -> None:
     env = auto_update_env
     node = env.nodes[0]
@@ -290,7 +287,7 @@ def test_source_switch_defaults_off_validates_persists_and_scopes_to_its_source(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_enabled_source_updates_same_origin_across_major_preserving_state_credentials_bindings_and_inflight_call(
     auto_update_env: _Environment, lifecycle_upstream: Any,
 ) -> None:
@@ -349,7 +346,7 @@ def test_enabled_source_updates_same_origin_across_major_preserving_state_creden
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 @pytest.mark.parametrize("has_connection", [False, True], ids=["empty-data", "saved-data"])
 def test_data_incompatible_update_requires_manual_confirmation_even_without_data(
     auto_update_env: _Environment, lifecycle_upstream: Any, has_connection: bool,
@@ -393,7 +390,7 @@ def test_data_incompatible_update_requires_manual_confirmation_even_without_data
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 @pytest.mark.parametrize("change", ["switch-off", "disable", "remove", "rotate-key"])
 def test_download_cannot_commit_after_authorization_is_revoked(
     auto_update_env: _Environment, lifecycle_upstream: Any, change: str,
@@ -455,7 +452,7 @@ def test_download_cannot_commit_after_authorization_is_revoked(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_resaving_the_switch_discards_a_held_preparation(auto_update_env: _Environment) -> None:
     env = auto_update_env
     session = env.nodes[0].session
@@ -483,7 +480,7 @@ def test_resaving_the_switch_discards_a_held_preparation(auto_update_env: _Envir
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_enabled_source_respects_its_release_channel(auto_update_env: _Environment) -> None:
     env = auto_update_env
     session = env.nodes[0].session
@@ -509,7 +506,7 @@ def test_enabled_source_respects_its_release_channel(auto_update_env: _Environme
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_local_import_is_not_adopted_and_an_enabled_source_does_not_first_install(auto_update_env: _Environment) -> None:
     env = auto_update_env
     session = env.nodes[0].session
@@ -528,7 +525,7 @@ def test_local_import_is_not_adopted_and_an_enabled_source_does_not_first_instal
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 @pytest.mark.parametrize("failure", ["network", "digest"])
 def test_failed_update_preserves_old_execution_and_can_recover(
     auto_update_env: _Environment, lifecycle_upstream: Any, failure: str,
@@ -561,7 +558,7 @@ def test_failed_update_preserves_old_execution_and_can_recover(
 
 @pytest.mark.e2e
 @pytest.mark.storage
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("backend", ["postgres"])
 def test_incompatible_highest_release_does_not_hide_a_lower_admissible_update(
     auto_update_env: _Environment, lifecycle_upstream: Any,
 ) -> None:

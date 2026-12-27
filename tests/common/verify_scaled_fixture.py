@@ -4,6 +4,7 @@
 旧读取路径），用新二进制可对升级后的同一批交互做同样的读取。SQLite 专用；在副本上操作。
 """
 
+# SQLite 仅用于旧版本离线升级源或历史二进制录制，不是新实例的首次设置默认值。
 from __future__ import annotations
 
 import argparse
