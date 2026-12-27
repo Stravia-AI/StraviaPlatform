@@ -32,16 +32,15 @@ ARG PG_SIDECAR_DIR=pg18
 RUN --mount=type=bind,source=.,target=/context,ro \
     set -eu; test ! -L /data; test ! -L /data/pg-data; test ! -L /data/pg-run; \
     install -d -o 65532 -g 65532 -m 0700 /data/pg-data /data/pg-run; \
-    if [ -n "$PG_SIDECAR_DIR" ]; then \
-        src="/context/${TARGETOS}/${TARGETARCH}/${PG_SIDECAR_DIR%/}"; test -d "$src"; test "$(realpath -e "$src")" = "$src"; \
-        invalid=$(find "$src" ! -type d ! -type f -printf x -quit); test -z "$invalid"; \
-        dest=/usr/local/lib/stravia/pg18; mkdir -p "$dest"; \
-        cp -R --no-preserve=mode,ownership "$src/." "$dest/"; \
-        for b in postgres initdb pg_ctl; do test ! -L "$dest/bin/$b"; test -f "$dest/bin/$b"; done; \
-        find "$dest" -type d -exec chmod 00755 {} +; \
-        find "$dest" -type f -exec chmod 0644 {} +; \
-        find "$dest/bin" -maxdepth 1 -type f -exec chmod 0755 {} +; \
-    fi
+    test -n "$PG_SIDECAR_DIR"; \
+    src="/context/${TARGETOS}/${TARGETARCH}/${PG_SIDECAR_DIR%/}"; test -d "$src"; test "$(realpath -e "$src")" = "$src"; \
+    invalid=$(find "$src" ! -type d ! -type f -printf x -quit); test -z "$invalid"; \
+    dest=/usr/local/lib/stravia/pg18; mkdir -p "$dest"; \
+    cp -R --no-preserve=mode,ownership "$src/." "$dest/"; \
+    for b in postgres initdb pg_ctl; do test ! -L "$dest/bin/$b"; test -f "$dest/bin/$b"; done; \
+    find "$dest" -type d -exec chmod 00755 {} +; \
+    find "$dest" -type f -exec chmod 0644 {} +; \
+    find "$dest/bin" -maxdepth 1 -type f -exec chmod 0755 {} +
 
 # For bind mounts, chown the data directory to 65532:65532 before starting.
 # Use docker run --stop-timeout 45 or more (30s HTTP drain, 8s normal PG fast stop).

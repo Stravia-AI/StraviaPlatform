@@ -1786,6 +1786,7 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --version "${version}" \
             --output-dir dist \
+            --skip-pg-sidecar \
             --skip-updater-sign
           ls -lh dist/
 

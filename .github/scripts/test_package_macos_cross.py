@@ -34,6 +34,66 @@ class PackageMacosCrossTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 packager.verify_macho_architecture(Path("fake"), "x86_64")
 
+    def make_pg(self, pg: Path) -> None:
+        (pg / "bin").mkdir(parents=True)
+        for tool in ("postgres", "initdb", "pg_ctl"):
+            (pg / "bin" / tool).write_bytes(b"fake-macho")
+            (pg / "bin" / tool).chmod(0o755)
+        (pg / "lib/postgresql").mkdir(parents=True)
+        (pg / "lib/libpq.5.dylib").write_bytes(b"libpq")
+        (pg / "lib/postgresql/plpgsql.dylib").write_bytes(b"plpgsql")
+
+    def test_sidecar_required_except_for_explicit_ci_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "desktop"
+            binary.write_bytes(b"desktop")
+            conf = root / "tauri.conf.json"
+            conf.write_text(json.dumps({"productName": "Stravia", "identifier": "cn.stravia"}))
+            args = ["--binary", str(binary), "--icon", str(binary), "--tauri-conf", str(conf),
+                    "--arch", "arm64", "--version", "1.0.0", "--output-dir", str(root),
+                    "--skip-updater-sign"]
+            with (
+                patch.object(packager, "verify_macho_architecture"),
+                patch.object(packager, "sign_and_verify_app"),
+                patch.object(packager, "create_dmg"),
+            ):
+                with self.assertRaisesRegex(SystemExit, "pg18"):
+                    packager.main(args)
+                packager.main([*args, "--skip-pg-sidecar"])
+                with tarfile.open(next(root.glob("*.app.tar.gz"))) as archive:
+                    self.assertFalse(any("/pg18" in name for name in archive.getnames()))
+                pg = root / "custom"
+                self.make_pg(pg)
+                (pg / "alias").symlink_to(pg / "lib")
+                with self.assertRaisesRegex(SystemExit, "symlink"):
+                    packager.main([*args, "--pg-sidecar-dir", str(pg)])
+
+    def test_sidecar_signed_inside_out_without_desktop_entitlements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "Stravia.app"
+            pg = app / "Contents/Resources/pg18"
+            self.make_pg(pg)
+            main_info = f"RUNTIME {packager.REQUIRED_ENTITLEMENT}"
+            with (
+                patch.object(packager.shutil, "which", return_value="rcodesign"),
+                patch.object(packager.subprocess, "run") as sign,
+                patch.object(packager.subprocess, "check_output") as info,
+            ):
+                info.side_effect = [main_info, "RUNTIME"]
+                packager.sign_and_verify_app(app, Path("entitlements"))
+                commands = [call.args[0] for call in sign.call_args_list]
+                expected = sorted((pg / "lib").rglob("*.dylib")) + sorted((pg / "bin").iterdir())
+                self.assertEqual([Path(cmd[-1]) for cmd in commands], [*expected, app])
+                for cmd in commands[:-1]:
+                    self.assertEqual(cmd[1:-1], ["sign", "--code-signature-flags", "runtime"])
+                self.assertIn("--entitlements-xml-path", commands[-1])
+                self.assertEqual(info.call_args.args[0][-1], str(pg / "bin/postgres"))
+                for invalid in ("unsigned", main_info):
+                    info.side_effect = [main_info, invalid]
+                    with self.assertRaisesRegex(SystemExit, "postgres"):
+                        packager.sign_and_verify_app(app, Path("entitlements"))
+
     def test_assemble_app_bundle_and_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -53,18 +113,18 @@ class PackageMacosCrossTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            pg_bin = root / "pg18/bin"
-            pg_bin.mkdir(parents=True)
-            for tool in ("postgres", "initdb", "pg_ctl"):
-                (pg_bin / tool).write_bytes(b"fake-macho")
-                (pg_bin / tool).chmod(0o755)
-            app_dir = packager.assemble_app_bundle(
-                binary=binary,
-                tauri_conf=conf,
-                icon_icns=icon,
-                staging_dir=root / "stage",
-                version="0.7.4",
-            )
+            self.make_pg(root / "pg18")
+            with patch.object(packager, "verify_macho_architecture") as verify:
+                app_dir = packager.assemble_app_bundle(
+                    binary=binary,
+                    tauri_conf=conf,
+                    icon_icns=icon,
+                    staging_dir=root / "stage",
+                    version="0.7.4",
+                    expected_arch="arm64",
+                )
+                checked = {(c.args[0].name, c.args[1]) for c in verify.call_args_list}
+                self.assertEqual(checked, {(f.name, "arm64") for f in (root / "pg18").rglob("*") if f.is_file()})
             self.assertEqual(app_dir.name, "Stravia.app")
             info = plistlib.loads((app_dir / "Contents/Info.plist").read_bytes())
             self.assertEqual(info["CFBundleIdentifier"], "cn.stravia.agent-infra")
@@ -80,6 +140,13 @@ class PackageMacosCrossTests(unittest.TestCase):
                 for tool in ("postgres", "initdb", "pg_ctl"):
                     member = tar.getmember(f"Stravia.app/Contents/Resources/pg18/bin/{tool}")
                     self.assertTrue(member.isfile() and member.mode & 0o111)
+            tool = app_dir / "Contents/Resources/pg18/bin/initdb"
+            tool.unlink()
+            with self.assertRaisesRegex(SystemExit, "initdb"):
+                packager.create_updater_archive(app_dir, archive)
+            tool.symlink_to("postgres")
+            with self.assertRaisesRegex(SystemExit, "initdb"):
+                packager.create_updater_archive(app_dir, archive)
 
     def test_convert_raw_image_to_udzo_dmg_roundtrip_and_checksums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -255,6 +322,7 @@ class PackageMacosCrossTests(unittest.TestCase):
             app_dir = root / "stage/Stravia.app"
             (app_dir / "Contents/MacOS").mkdir(parents=True)
             (app_dir / "Contents/MacOS/stravia-desktop").write_bytes(b"macho")
+            (app_dir / "Contents/MacOS/stravia-desktop").chmod(0o755)
             archive = root / "out/stravia.app.tar.gz"
             recorded: list[list[str]] = []
 
@@ -271,7 +339,7 @@ class PackageMacosCrossTests(unittest.TestCase):
                 patch.object(packager.shutil, "which", side_effect=fake_which),
                 patch.object(packager.subprocess, "run", side_effect=fake_run),
             ):
-                packager.create_updater_archive(app_dir, archive)
+                packager.create_updater_archive(app_dir, archive, skip_pg_sidecar=True)
 
             self.assertEqual(len(recorded), 1)
             self.assertIn("-I", recorded[0])

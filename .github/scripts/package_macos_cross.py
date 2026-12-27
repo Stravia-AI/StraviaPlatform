@@ -29,6 +29,7 @@ import zlib
 from pathlib import Path
 
 REQUIRED_ENTITLEMENT = "com.apple.security.cs.allow-unsigned-executable-memory"
+PG_TOOLS = ("postgres", "initdb", "pg_ctl")
 ARCH_FILE_MARKERS = {
     "arm64": ("Mach-O 64-bit", "arm64"),
     "x86_64": ("Mach-O 64-bit", "x86_64"),
@@ -90,6 +91,14 @@ def build_info_plist(
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
+def pg_macho_files(pg: Path) -> Iterator[Path]:
+    # 动态库和扩展先于依赖它们的工具签名。
+    for path in sorted((pg / "lib").rglob("*")):
+        if path.suffix in (".dylib", ".so") and path.is_file():
+            yield path
+    yield from sorted((pg / "bin").iterdir())
+
+
 def assemble_app_bundle(
     *,
     binary: Path,
@@ -97,6 +106,9 @@ def assemble_app_bundle(
     icon_icns: Path,
     staging_dir: Path,
     version: str,
+    expected_arch: str,
+    pg_sidecar_dir: Path | None = None,
+    skip_pg_sidecar: bool = False,
 ) -> Path:
     config = json.loads(tauri_conf.read_text(encoding="utf-8"))
     product_name = config["productName"]
@@ -118,7 +130,21 @@ def assemble_app_bundle(
     dst_bin.chmod(dst_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     shutil.copy2(icon_icns, resources_dir / "icon.icns")
-    shutil.copytree(tauri_conf.parent / "pg18", resources_dir / "pg18")
+    if not skip_pg_sidecar:
+        source = pg_sidecar_dir or tauri_conf.parent / "pg18"
+        if source.is_symlink() or not source.is_dir():
+            raise SystemExit(f"Missing pg18 directory or unexpected symlink: {source}")
+        pg = resources_dir / "pg18"
+        # 保留链接本身以便拒绝，绝不复制链接指向的外部内容。
+        shutil.copytree(source, pg, symlinks=True)
+        for path in pg.rglob("*"):
+            if path.is_symlink():
+                raise SystemExit(f"Unexpected pg18 symlink: {path}")
+        for required in [pg / "lib/libpq.5.dylib", *(pg / "bin" / tool for tool in PG_TOOLS)]:
+            if not required.is_file():
+                raise SystemExit(f"Missing pg18 file: {required}")
+        for path in pg_macho_files(pg):
+            verify_macho_architecture(path, expected_arch)
     (contents / "Info.plist").write_bytes(
         build_info_plist(
             product_name=product_name,
@@ -136,16 +162,13 @@ def sign_and_verify_app(app_dir: Path, entitlements: Path) -> None:
     if not rcodesign:
         raise SystemExit("rcodesign (apple-codesign) is required to sign macOS bundles on Linux")
 
+    pg = app_dir / "Contents/Resources/pg18"
+    sign = [rcodesign, "sign", "--code-signature-flags", "runtime"]
+    if pg.is_dir():
+        for path in pg_macho_files(pg):
+            subprocess.run([*sign, str(path)], check=True)
     subprocess.run(
-        [
-            rcodesign,
-            "sign",
-            "--code-signature-flags",
-            "runtime",
-            "--entitlements-xml-path",
-            str(entitlements),
-            str(app_dir),
-        ],
+        [*sign, "--entitlements-xml-path", str(entitlements), str(app_dir)],
         check=True,
     )
 
@@ -162,6 +185,14 @@ def sign_and_verify_app(app_dir: Path, entitlements: Path) -> None:
         raise SystemExit(
             f"Signed macOS executable missing required entitlement {REQUIRED_ENTITLEMENT}:\n{info}"
         )
+    if pg.is_dir():
+        info = subprocess.check_output(
+            [rcodesign, "print-signature-info", str(pg / "bin/postgres")], text=True
+        )
+        if "RUNTIME" not in info and "0x10000" not in info:
+            raise SystemExit("Signed postgres missing Hardened Runtime flag")
+        if REQUIRED_ENTITLEMENT in info:
+            raise SystemExit("Signed postgres inherited the desktop memory entitlement")
 
 
 def create_updater_archive(
@@ -169,6 +200,7 @@ def create_updater_archive(
     output_tar_gz: Path,
     *,
     compresslevel: int = 6,
+    skip_pg_sidecar: bool = False,
 ) -> None:
     output_tar_gz.parent.mkdir(parents=True, exist_ok=True)
     tar_bin = shutil.which("tar")
@@ -192,10 +224,16 @@ def create_updater_archive(
             archive.add(app_dir, arcname=app_dir.name)
     # Verify archive integrity immediately.
     with tarfile.open(output_tar_gz, "r:gz") as archive:
-        names = archive.getnames()
-        expected_entry = f"{app_dir.name}/Contents/MacOS/stravia-desktop"
-        if expected_entry not in names:
-            raise SystemExit(f"Updater archive missing {expected_entry}")
+        expected = [f"{app_dir.name}/Contents/MacOS/stravia-desktop"]
+        if not skip_pg_sidecar:
+            expected.extend(f"{app_dir.name}/Contents/Resources/pg18/bin/{tool}" for tool in PG_TOOLS)
+        for entry in expected:
+            try:
+                member = archive.getmember(entry)
+            except KeyError:
+                raise SystemExit(f"Updater archive missing {entry}") from None
+            if not member.isfile() or not member.mode & 0o111:
+                raise SystemExit(f"Expected regular executable in updater archive: {entry}")
 
 
 def sign_updater_archive(archive_path: Path, tauri_cli_version: str) -> Path:
@@ -448,7 +486,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Skip Tauri updater .sig generation (for CI/local dry-run validation)",
     )
-    return parser.parse_args(argv)
+    pg = parser.add_mutually_exclusive_group()
+    pg.add_argument("--pg-sidecar-dir", type=Path, help="Default: pg18 next to tauri.conf.json")
+    pg.add_argument("--skip-pg-sidecar", action="store_true", help="CI smoke only; omit PostgreSQL")
+    args = parser.parse_args(argv)
+    if args.skip_pg_sidecar and not args.skip_updater_sign:
+        parser.error("--skip-pg-sidecar requires --skip-updater-sign")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -468,11 +512,14 @@ def main(argv: list[str] | None = None) -> None:
             icon_icns=args.icon,
             staging_dir=stage,
             version=args.version,
+            expected_arch=args.arch,
+            pg_sidecar_dir=args.pg_sidecar_dir,
+            skip_pg_sidecar=args.skip_pg_sidecar,
         )
         sign_and_verify_app(app_dir, args.entitlements)
 
         archive_path = args.output_dir / f"{basename}.app.tar.gz"
-        create_updater_archive(app_dir, archive_path)
+        create_updater_archive(app_dir, archive_path, skip_pg_sidecar=args.skip_pg_sidecar)
         if not args.skip_updater_sign:
             sign_updater_archive(archive_path, args.tauri_cli_version)
 

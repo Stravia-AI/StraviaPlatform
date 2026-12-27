@@ -20,6 +20,8 @@ runs:
         DESTINATION: ${{ inputs.destination }}
       run: |
         set -euo pipefail
+        [[ $TARGET =~ ^(linux|macos|windows)-(x86_64|aarch64)$ ]]
+        [[ $DESTINATION == pg18 || $DESTINATION == backend/apps/stravia-desktop/pg18 ]]
         destination="$PWD/$DESTINATION"
         cd "$RUNNER_TEMP/pg18-release-$TARGET"
         suffix=tar.xz
@@ -30,12 +32,16 @@ runs:
         [[ ${#archives[@]} == 1 ]] || { echo "Expected one PG 18 archive for $TARGET" >&2; exit 1; }
         archive=${archives[0]}
         [[ $(sha256sum "$archive") == "$(<"$archive.sha256")" ]] || { echo "Invalid PG 18 digest for $TARGET" >&2; exit 1; }
+        rm -rf -- runtime "$destination"
+        mkdir -p "$(dirname "$destination")"
         if [[ $suffix == zip ]]; then
           python3 -m zipfile -e "$archive" .
         else
           tar -xJf "$archive" runtime
         fi
-        [[ -z $(find runtime -type l -print -quit) ]]
+        [[ -d runtime && ! -L runtime ]]
+        invalid=$(find runtime ! -type f ! -type d -print -quit)
+        [[ -z $invalid ]]
         mv -T runtime "$destination"
         for tool in postgres initdb pg_ctl; do
           file="$destination/bin/$tool$exe"

@@ -2,7 +2,7 @@ name: Build Minimal PostgreSQL 18 Sidecar
 
 on:
   workflow_dispatch:
-    inputs: &pg_inputs
+    inputs:
       pg_version:
         description: "PostgreSQL 18.x release version"
         default: "18.7"
@@ -26,7 +26,29 @@ on:
         default: false
         type: boolean
   workflow_call:
-    inputs: *pg_inputs
+    inputs:
+      pg_version:
+        description: "PostgreSQL 18.x release version"
+        default: "18.7"
+        type: string
+      pg_sha256:
+        description: "Expected 64-char SHA-256 of postgresql-<version>.tar.bz2 (leave empty only to fetch authoritative .sha256 directly from ftp.postgresql.org over HTTPS)"
+        required: false
+        default: "441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd"
+        type: string
+      lz4_version:
+        description: "Upstream LZ4 version (BSD-2-Clause, statically compiled into PG 18)"
+        default: "1.10.0"
+        type: string
+      lz4_sha256:
+        description: "Pinned SHA-256 of lz4-<version>.tar.gz"
+        default: "537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b"
+        type: string
+      minimal_encodings:
+        description: "Keep only minimal UTF-8 encoding modules instead of all utf8_and_*"
+        required: false
+        default: false
+        type: boolean
     secrets:
       REGISTRY_PACKAGE_TOKEN:
         required: false
@@ -37,7 +59,7 @@ permissions:
 
 concurrency:
   group: pg-sidecar-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
 
 jobs:
   unit-test-scripts:

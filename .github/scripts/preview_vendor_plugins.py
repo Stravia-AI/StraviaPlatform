@@ -89,10 +89,12 @@ def main():
         with tempfile.TemporaryDirectory() as work:
             directory = Path(work)
             binary = extract_host(version, directory)
+            data_dir = directory / "data"
+            data_dir.mkdir()
             # Both the client and the released server must be inside the new
             # namespace. A runner without unprivileged namespaces fails closed.
             subprocess.run(
-                ["unshare", "-rn", sys.executable, __file__, "--isolated", str(binary)],
+                ["unshare", "-rn", sys.executable, __file__, "--isolated", str(binary), str(data_dir)],
                 input=json.dumps(guests), text=True, check=True,
                 env={"PATH": os.environ["PATH"], "PYTHONPATH": str(Path.cwd()),
                      "HOME": str(directory), "NO_PROXY": "*"},
@@ -102,6 +104,6 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--isolated"]:
         host = Path(sys.argv[2])
-        preview(host, host.parent, json.load(sys.stdin))
+        preview(host, Path(sys.argv[3]), json.load(sys.stdin))
     else:
         main()
