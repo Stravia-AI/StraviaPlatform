@@ -2,6 +2,9 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "get_desktop_startup_state",
+            "get_legacy_backup_notice",
+            "delete_legacy_backup",
+            "export_migration_report",
             "restart_desktop",
             "exit_desktop",
             "open_desktop_logs",

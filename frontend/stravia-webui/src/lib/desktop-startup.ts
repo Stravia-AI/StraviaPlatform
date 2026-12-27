@@ -1,14 +1,16 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import * as m from '#lib/paraglide/messages.js'
 import type { StartupProgress } from '#lib/startup-progress.js'
 
 export type DesktopStartupStatus = 'starting' | 'ready' | 'failed'
-export type DesktopStartupStage = 'data_directory' | 'gateway' | 'session' | 'http' | 'desktop'
+export type DesktopStartupStage = 'data_directory' | 'database_upgrade' | 'gateway' | 'session' | 'http' | 'desktop'
 export type DesktopStartupWarningCode = 'autostart' | 'tray' | 'icons' | 'diagnostics'
 
 export interface DesktopStartupIssue {
   code: string
   details: string
+  reportPath?: string
 }
 
 export interface DesktopStartupWarning extends DesktopStartupIssue {
@@ -67,6 +69,53 @@ export async function connectDesktopStartup(onState: (state: DesktopStartupState
     unlisten()
     throw error
   }
+}
+
+export function upgradeGuidance(code?: string): string {
+  switch (code) {
+    case 'disk_space':
+      return m.desktop_startup_upgrade_disk_space()
+    case 'dirty_data':
+      return m.desktop_startup_upgrade_dirty_data()
+    case 'verify_failed':
+      return m.desktop_startup_upgrade_verify_failed()
+    case 'unsupported':
+      return m.desktop_startup_upgrade_unsupported()
+    case 'source_modified':
+      return m.desktop_startup_upgrade_source_modified()
+    case 'target_not_empty':
+      return m.desktop_startup_upgrade_target_not_empty()
+    case 'cancelled':
+      return m.desktop_startup_upgrade_cancelled()
+    case 'pg_sidecar':
+      return m.desktop_startup_upgrade_pg_sidecar()
+    case 'io':
+      return m.desktop_startup_upgrade_io()
+    default:
+      return m.desktop_startup_upgrade_database()
+  }
+}
+
+export function canExportMigrationReport(state: DesktopStartupState): boolean {
+  return state.status === 'failed' && state.stage === 'database_upgrade' && !!state.error?.reportPath
+}
+
+export function exportMigrationReport(): Promise<string> {
+  return invokeDesktop('export_migration_report')
+}
+
+export interface LegacyBackupNotice {
+  backupFile: string
+  sizeBytes: number
+  verifiedAt: string
+}
+
+export function getLegacyBackupNotice(): Promise<LegacyBackupNotice | null> {
+  return invokeDesktop('get_legacy_backup_notice')
+}
+
+export async function dismissLegacyBackupNotice(action: 'later' | 'confirmed-delete'): Promise<void> {
+  if (action === 'confirmed-delete') await invoke('delete_legacy_backup', { confirmed: true })
 }
 
 export function restartDesktop(): Promise<void> {

@@ -7,6 +7,7 @@ use std::{
 };
 use stravia_admin::GatewayAdminExt;
 
+use chrono::{DateTime, Utc};
 use stravia_admin::identity::{AdminAuth, AuthError, SessionTokens};
 use stravia_admin::provider_allowance::{
     ProviderAllowanceResetError, ProviderAllowanceResetRequest, ProviderAllowanceResetResult,
@@ -16,6 +17,7 @@ use stravia_core::connect_client_apply::{
     ConnectClientApplyError, ConnectClientApplyInput, ConnectClientApplyPlan,
     PlannedConnectClientFile, connect_client_targets, plan_connect_client_apply,
 };
+use stravia_v1_to_v2::orchestrator::{self, BackupNotice};
 use tauri::{Manager, State};
 
 use crate::desktop_gateway_runtime::{
@@ -113,6 +115,210 @@ fn unix_timestamp() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LegacyBackupNotice {
+    backup_file: &'static str,
+    size_bytes: u64,
+    verified_at: DateTime<Utc>,
+}
+
+fn refresh_backup(
+    root: &Path,
+    managed: &BackupNotice,
+    verified_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<LegacyBackupNotice>> {
+    let Some(current) = orchestrator::backup_retention_notice(root, verified_at, now)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        current.backup_file == managed.backup_file && current.size_bytes == managed.size_bytes,
+        "Backup changed"
+    );
+    Ok(Some(LegacyBackupNotice {
+        backup_file: current.backup_file,
+        size_bytes: current.size_bytes,
+        verified_at,
+    }))
+}
+
+// 启动时注册的 BackupNotice 不可变；用删除标记让它失效，避免 unmanage 产生悬空引用。
+struct BackupDeleted;
+
+#[tauri::command]
+pub(crate) fn get_legacy_backup_notice(
+    webview: tauri::WebviewWindow,
+    root: State<'_, PathBuf>,
+) -> Result<Option<LegacyBackupNotice>, String> {
+    if webview.label() != "main" {
+        return Err("Main window required".into());
+    }
+    let Some(managed) = webview.try_state::<BackupNotice>() else {
+        return Ok(None);
+    };
+    if webview.try_state::<BackupDeleted>().is_some() {
+        return Ok(None);
+    }
+    let verified_at = webview
+        .try_state::<Arc<crate::pg_sidecar::PgSidecarSupervisor>>()
+        .ok_or("Database unavailable")?
+        .completed_at()
+        .map_err(|_| "Cannot check upgrade date")?
+        .ok_or("Upgrade date unavailable")?;
+    refresh_backup(&root, &managed, verified_at, Utc::now())
+        .map_err(|_| "Cannot check backup".into())
+}
+
+fn delete_backup(root: &Path, notice: Option<LegacyBackupNotice>) -> Result<(), String> {
+    let notice = notice.ok_or("No eligible backup")?;
+    orchestrator::delete_backup_confirmed(root, notice.backup_file)
+        .map_err(|_| "Cannot remove backup".into())
+}
+
+#[tauri::command]
+pub(crate) fn delete_legacy_backup(
+    webview: tauri::WebviewWindow,
+    root: State<'_, PathBuf>,
+    confirmed: bool,
+) -> Result<(), String> {
+    if !confirmed {
+        return Err("Confirmation required".into());
+    }
+    let notice = get_legacy_backup_notice(webview.clone(), root.clone())?;
+    delete_backup(&root, notice)?;
+    webview.manage(BackupDeleted);
+    Ok(())
+}
+
+const REPORT_LIMIT: u64 = 256 * 1024;
+
+#[cfg(unix)]
+fn open_report(dir: &Path, name: &str) -> std::io::Result<fs::File> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::OpenOptionsExt,
+    };
+    let directory = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)?;
+    let name = std::ffi::CString::new(name)?;
+    // SAFETY: 目录句柄和单一文件名在调用期间有效；不跟随链接，也不在管道上阻塞。
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat 成功返回的新描述符仅交给 File 一次。
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(windows)]
+fn open_report(dir: &Path, name: &str) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ,
+    };
+    // 持有不可重命名的目录句柄，拒绝目录联接与文件重解析点。
+    let open = |path: &Path| {
+        let file = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        Ok(file)
+    };
+    let _directory = open(dir)?;
+    open(&dir.join(name))
+}
+
+fn read_report(root: &Path, name: &str, code: &str) -> anyhow::Result<String> {
+    use std::io::Read;
+    let failure = crate::legacy_upgrade::UpgradeFailure {
+        code: "",
+        details: String::new(),
+        report_path: Some(name.into()),
+    };
+    anyhow::ensure!(
+        failure.report_name() == Some(name) && !name.contains(['/', '\\']) && !name.contains(".."),
+        "Invalid report name"
+    );
+    anyhow::ensure!(root.symlink_metadata()?.is_dir(), "Invalid data directory");
+    let dir = stravia_core::data_paths::DataPaths::new(root).diagnostics();
+    let file = open_report(&dir, name)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file() && metadata.len() <= REPORT_LIMIT,
+        "Invalid report file"
+    );
+    let mut bytes = Vec::new();
+    file.take(REPORT_LIMIT + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= REPORT_LIMIT, "Report too large");
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+    anyhow::ensure!(
+        raw["ok"] == false && raw["error"].is_string(),
+        "Invalid report"
+    );
+    // 即使磁盘上的报告被替换，也不透传错误原文、路径或业务数据。
+    let mut report = serde_json::json!({"ok": false, "error": code});
+    if raw["phase"] == "preflight" {
+        report["phase"] = raw["phase"].clone();
+    }
+    if matches!(
+        raw["table"].as_str(),
+        Some("target_attempt_observations" | "provider_cost_plans" | "provider_model_fingerprints")
+    ) {
+        report["table"] = raw["table"].clone();
+    }
+    if raw["invalid_rows"].is_u64() {
+        report["invalid_rows"] = raw["invalid_rows"].clone();
+    }
+    for key in [
+        "backend_kind",
+        "image_count",
+        "input_characters",
+        "audio_duration_ms",
+        "backend_identity_contract",
+    ] {
+        if raw["violations"][key].is_u64() {
+            report["violations"][key] = raw["violations"][key].clone();
+        }
+    }
+    Ok(serde_json::to_string_pretty(&report)?)
+}
+
+#[tauri::command]
+pub(crate) fn export_migration_report(
+    webview: tauri::WebviewWindow,
+    root: State<'_, PathBuf>,
+    startup: State<'_, Arc<crate::startup::StartupController>>,
+) -> Result<String, String> {
+    let snapshot = startup.snapshot();
+    if webview.label() != "main"
+        || snapshot.stage != crate::startup::StartupStage::DatabaseUpgrade
+        || snapshot.status != crate::startup::StartupStatus::Failed
+    {
+        return Err("Upgrade failure required".into());
+    }
+    let error = snapshot.error.ok_or("No upgrade failure")?;
+    let path = error.report_path.ok_or("No report")?;
+    let name = Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Invalid report name")?;
+    read_report(&root, name, &error.code).map_err(|_| "Cannot export upgrade report".into())
 }
 
 #[tauri::command]
@@ -617,6 +823,106 @@ pub async fn set_desktop_locale(
         .set("ui_locale", &locale)
         .await
         .map_err(|_| "failed to persist the interface language".to_string())
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    const REPORT: &str =
+        "migration-v2-report-20261227T123456123456789Z-9ef2188c-f68e-4377-b672-5cf254c6f000.json";
+
+    #[test]
+    fn backup_requires_retention_and_confirmation() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let backup = root.join("stravia.db.v1.bak");
+        fs::write(&backup, b"original")?;
+        fs::create_dir(root.join("pg-data"))?;
+        let other = root.join("pg-data/keep");
+        fs::write(&other, b"keep")?;
+        let now = Utc::now();
+        let verified = now - TimeDelta::days(15);
+        let managed =
+            orchestrator::backup_retention_notice(root, verified, now)?.expect("eligible backup");
+        let notice = |days| refresh_backup(root, &managed, now - TimeDelta::days(days), now);
+        assert!(notice(13)?.is_none());
+        assert_eq!(
+            delete_backup(root, notice(13)?).unwrap_err(),
+            "No eligible backup"
+        );
+        let current = notice(14)?.expect("eligible at 14 days");
+        assert_eq!(current.backup_file, "stravia.db.v1.bak");
+        assert_eq!(current.size_bytes, 8);
+        assert_eq!(notice(15)?.expect("still retained").verified_at, verified);
+        assert_eq!(fs::read(&backup)?, b"original");
+        delete_backup(root, notice(15)?).expect("confirmed deletion");
+        assert!(notice(15)?.is_none());
+        assert_eq!(fs::read(other)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn report_is_bounded_and_redacted() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let dir = root.join("diagnostics");
+        fs::create_dir(&dir)?;
+        let report = dir.join(REPORT);
+        fs::write(&report, br#"{"ok":false,"error":"private","phase":"preflight","table":"target_attempt_observations","invalid_rows":3,"violations":{"backend_kind":2,"private":1},"extra":"private"}"#)?;
+        let read = |name: &str| read_report(root, name, "dirty_data");
+        let data: serde_json::Value = serde_json::from_str(&read(REPORT)?)?;
+        assert_eq!(
+            data,
+            serde_json::json!({"ok":false,"error":"dirty_data","phase":"preflight","table":"target_attempt_observations","invalid_rows":3,"violations":{"backend_kind":2}})
+        );
+        for name in [
+            format!("../{REPORT}"),
+            format!("other/{REPORT}"),
+            format!("..\\{REPORT}"),
+            format!("/{REPORT}"),
+            "migration-v2-report-..json".into(),
+            "other.json".into(),
+        ] {
+            assert_eq!(read(&name).unwrap_err().to_string(), "Invalid report name");
+        }
+        fs::File::create(report)?.set_len(REPORT_LIMIT + 1)?;
+        assert_eq!(read(REPORT).unwrap_err().to_string(), "Invalid report file");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_cannot_redirect_reports_or_deletion() -> anyhow::Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let outside = tempfile::tempdir()?;
+        let target = outside.path().join(REPORT);
+        fs::write(&target, br#"{"ok":false,"error":"io"}"#)?;
+        let dir = root.join("diagnostics");
+        symlink(outside.path(), &dir)?;
+        read_report(root, REPORT, "io").expect_err("linked directory");
+        fs::remove_file(&dir)?;
+        fs::create_dir(&dir)?;
+        symlink(&target, dir.join(REPORT))?;
+        read_report(root, REPORT, "io").expect_err("linked file");
+        let backup = root.join("stravia.db.v1.bak");
+        fs::write(&backup, b"backup")?;
+        let now = Utc::now();
+        let at = now - TimeDelta::days(15);
+        let managed = orchestrator::backup_retention_notice(root, at, now)?.expect("backup");
+        let notice = refresh_backup(root, &managed, at, now)?;
+        fs::remove_file(&backup)?;
+        symlink(&target, &backup)?;
+        assert_eq!(
+            delete_backup(root, notice).unwrap_err(),
+            "Cannot remove backup"
+        );
+        assert!(target.exists() && backup.is_symlink());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

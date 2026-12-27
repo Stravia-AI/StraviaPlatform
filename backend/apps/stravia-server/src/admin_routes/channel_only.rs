@@ -115,6 +115,9 @@ pub(super) const TASKS: &[TaskSpec] = &[
         "desktop_ipc",
         &[
             "get_desktop_startup_state",
+            "get_legacy_backup_notice",
+            "delete_legacy_backup",
+            "export_migration_report",
             "restart_desktop",
             "exit_desktop",
             "open_desktop_logs",

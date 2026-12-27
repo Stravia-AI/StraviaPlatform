@@ -243,6 +243,9 @@ mod tests {
     #[test]
     fn desktop_worker_commands_are_never_exposed_on_http_server_routes() {
         let desktop_only_commands = [
+            "get_legacy_backup_notice",
+            "delete_legacy_backup",
+            "export_migration_report",
             "get_desktop_worker_state",
             "enable_desktop_worker",
             "disable_desktop_worker",
@@ -268,6 +271,28 @@ mod tests {
             server_src.display()
         );
 
+        // 仅允许 desktop_ipc 指引中的独立条目，不能整文件豁免 HTTP 路由检查。
+        let catalog = server_src.join("admin_routes/channel_only.rs");
+        let content = fs::read_to_string(&catalog).expect("read channel-only catalog");
+        let entries: Vec<_> = content
+            .split("guide(")
+            .filter_map(|guide| {
+                let list = guide.trim_start().strip_prefix("\"desktop_ipc\",")?;
+                let list = list.trim_start().strip_prefix("&[")?;
+                Some(list.split_once(']')?.0)
+            })
+            .flat_map(str::lines)
+            .map(str::trim)
+            .collect();
+        for cmd in desktop_only_commands {
+            let entry = format!("\"{cmd}\",");
+            assert_eq!(
+                entries.iter().filter(|item| **item == entry).count(),
+                1,
+                "expected one desktop_ipc entry for {cmd}"
+            );
+        }
+
         let mut stack = vec![server_src];
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(&dir).expect("read_dir") {
@@ -277,9 +302,10 @@ mod tests {
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let content = fs::read_to_string(&path).expect("read rs file");
                     for cmd in desktop_only_commands {
-                        assert!(
-                            !content.contains(cmd),
-                            "Desktop-only command `{cmd}` must never appear in stravia-server HTTP routes ({})",
+                        assert_eq!(
+                            content.matches(cmd).count(),
+                            usize::from(path == catalog),
+                            "Unexpected occurrence of Desktop-only command `{cmd}` in {}",
                             path.display()
                         );
                     }

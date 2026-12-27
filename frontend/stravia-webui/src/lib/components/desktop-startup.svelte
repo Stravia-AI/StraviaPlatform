@@ -5,6 +5,8 @@ import CopyIcon from '@lucide/svelte/icons/copy'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
 import LogOutIcon from '@lucide/svelte/icons/log-out'
 import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
+import { listen } from '@tauri-apps/api/event'
+import { onMount } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
 
 import { copyText } from '#lib/clipboard.js'
@@ -12,9 +14,17 @@ import BrandMark from '#lib/components/brand-mark.svelte'
 import BrandWordmark from '#lib/components/brand-wordmark.svelte'
 import StartupProgress from '#lib/components/startup-progress.svelte'
 import WindowControls from '#lib/components/window-controls.svelte'
+import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
-import { exitDesktop, openDesktopLogs, restartDesktop } from '#lib/desktop-startup.js'
+import {
+  canExportMigrationReport,
+  exportMigrationReport,
+  upgradeGuidance,
+  exitDesktop,
+  openDesktopLogs,
+  restartDesktop,
+} from '#lib/desktop-startup.js'
 import type { DesktopStartupStage, DesktopStartupState } from '#lib/desktop-startup.js'
 import * as m from '#lib/paraglide/messages.js'
 import { useShellWindow } from '#lib/shell-window.svelte.js'
@@ -23,8 +33,28 @@ let { state: startup }: { state: DesktopStartupState } = $props()
 
 const host = useShellWindow()
 const { windowChrome, translucentChrome } = host
-let pendingAction = $state<'restart' | 'exit' | 'logs' | null>(null)
+let pendingAction = $state<'restart' | 'exit' | 'logs' | 'report' | null>(null)
 let feedback = $state.raw<{ message: string; error: boolean } | null>(null)
+let confirmExit = $state(false)
+let closeListenerFailed = $state(false)
+const upgrade = $derived(startup.stage === 'database_upgrade')
+const upgrading = $derived(upgrade && startup.status === 'starting')
+
+onMount(() => {
+  const stop = listen('desktop-upgrade-close-requested', () => {
+    if (upgrading) confirmExit = true
+  }).catch(() => {
+    closeListenerFailed = true
+  })
+  return () => {
+    void stop.then((unlisten) => unlisten?.()).catch(() => console.warn('Could not remove upgrade close listener'))
+  }
+})
+
+function requestExit(): void {
+  if (upgrading) confirmExit = true
+  else void runAction('exit')
+}
 
 const stage = $derived(stageLabel(startup.stage))
 const technicalDiagnostics = $derived.by(() => {
@@ -41,6 +71,8 @@ function stageLabel(value: DesktopStartupStage): string {
   switch (value) {
     case 'data_directory':
       return m.desktop_startup_stage_data_directory()
+    case 'database_upgrade':
+      return m.desktop_startup_stage_database_upgrade()
     case 'gateway':
       return m.desktop_startup_stage_gateway()
     case 'session':
@@ -56,6 +88,8 @@ function failureImpact(value: DesktopStartupStage): string {
   switch (value) {
     case 'data_directory':
       return m.desktop_startup_failure_data_directory()
+    case 'database_upgrade':
+      return upgradeGuidance(startup.error?.code)
     case 'gateway':
       return m.desktop_startup_failure_gateway()
     case 'session':
@@ -67,7 +101,21 @@ function failureImpact(value: DesktopStartupStage): string {
   }
 }
 
+const handleExportReport: MouseEventHandler<HTMLElement> = ({ currentTarget }) => void exportReport(currentTarget)
 const handleCopyDiagnostics: MouseEventHandler<HTMLElement> = ({ currentTarget }) => void copyDiagnostics(currentTarget)
+
+async function exportReport(trigger: HTMLElement): Promise<void> {
+  pendingAction = 'report'
+  feedback = null
+  try {
+    await copyText(exportMigrationReport(), trigger)
+    feedback = { message: m.desktop_startup_upgrade_exported(), error: false }
+  } catch {
+    feedback = { message: m.desktop_startup_upgrade_export_failed(), error: true }
+  } finally {
+    pendingAction = null
+  }
+}
 
 async function copyDiagnostics(trigger: HTMLElement): Promise<void> {
   try {
@@ -133,7 +181,7 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
         closeLabel={m.app_shell_close_window()}
         onMinimize={windowChrome.minimize}
         onToggleMaximize={() => windowChrome.toggleMaximize()}
-        onClose={() => void runAction('exit')} />
+        onClose={requestExit} />
     {/if}
   </header>
 
@@ -147,11 +195,14 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
               <Spinner class="size-5" />
             </div>
             <h1 id="desktop-startup-title" class="font-structural min-w-0 text-2xl font-semibold text-balance">
-              {m.desktop_startup_starting_title()}
+              {upgrade ? m.desktop_startup_upgrade_title() : m.desktop_startup_starting_title()}
             </h1>
           </div>
           <StartupProgress
             progress={startup.progress ?? { phase: startup.stage, label: stage, completed: 0, total: null }} />
+          {#if upgrading && closeListenerFailed}
+            <Button class="self-end" variant="outline" onclick={requestExit}>{m.desktop_startup_exit()}</Button>
+          {/if}
         {:else}
           <div class="flex items-start gap-4" role="alert">
             <div
@@ -165,42 +216,59 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
               </h1>
               <p class="mt-2 text-sm text-pretty">{failureImpact(startup.stage)}</p>
               <p class="mt-2 text-sm text-muted-foreground text-pretty">
-                {m.desktop_startup_failed_action()}
+                {upgrade ? m.desktop_startup_upgrade_safe() : m.desktop_startup_failed_action()}
               </p>
             </div>
           </div>
 
-          <details class="rounded-lg border bg-card px-4 py-3">
-            <summary class="cursor-pointer py-2 font-medium">
-              {m.desktop_startup_technical_summary()}
-            </summary>
-            <pre
-              class="mt-3 overflow-x-auto border-t pt-3 font-mono text-xs whitespace-pre-wrap text-muted-foreground">{technicalDiagnostics}</pre>
-            <div class="mt-3 flex flex-wrap gap-2">
-              <Button data-testid="startup-copy" variant="outline" size="sm" onclick={handleCopyDiagnostics}>
-                <CopyIcon data-icon="inline-start" />
-                {m.desktop_startup_copy_diagnostics()}
-              </Button>
-              {#if startup.logPath}
-                <Button
-                  data-testid="startup-logs"
-                  variant="outline"
-                  size="sm"
-                  disabled={pendingAction !== null}
-                  aria-busy={pendingAction === 'logs'}
-                  onclick={() => void runAction('logs')}>
-                  {#if pendingAction === 'logs'}
-                    <Spinner data-icon="inline-start" />
-                  {:else}
-                    <FileTextIcon data-icon="inline-start" />
-                  {/if}
-                  {m.desktop_startup_open_logs()}
+          {#if !upgrade}
+            <details class="rounded-lg border bg-card px-4 py-3">
+              <summary class="cursor-pointer py-2 font-medium">
+                {m.desktop_startup_technical_summary()}
+              </summary>
+              <pre
+                class="mt-3 overflow-x-auto border-t pt-3 font-mono text-xs whitespace-pre-wrap text-muted-foreground">{technicalDiagnostics}</pre>
+              <div class="mt-3 flex flex-wrap gap-2">
+                <Button data-testid="startup-copy" variant="outline" size="sm" onclick={handleCopyDiagnostics}>
+                  <CopyIcon data-icon="inline-start" />
+                  {m.desktop_startup_copy_diagnostics()}
                 </Button>
-              {/if}
-            </div>
-          </details>
+                {#if startup.logPath}
+                  <Button
+                    data-testid="startup-logs"
+                    variant="outline"
+                    size="sm"
+                    disabled={pendingAction !== null}
+                    aria-busy={pendingAction === 'logs'}
+                    onclick={() => void runAction('logs')}>
+                    {#if pendingAction === 'logs'}
+                      <Spinner data-icon="inline-start" />
+                    {:else}
+                      <FileTextIcon data-icon="inline-start" />
+                    {/if}
+                    {m.desktop_startup_open_logs()}
+                  </Button>
+                {/if}
+              </div>
+            </details>
+          {/if}
 
-          <div class="flex flex-col gap-2 sm:flex-row sm:justify-end">
+          <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
+            {#if upgrade && startup.logPath}
+              <Button variant="outline" disabled={pendingAction !== null} onclick={() => void runAction('logs')}>
+                {m.desktop_startup_open_logs()}
+              </Button>
+            {/if}
+            {#if canExportMigrationReport(startup)}
+              <Button
+                variant="outline"
+                disabled={pendingAction !== null}
+                aria-busy={pendingAction === 'report'}
+                onclick={handleExportReport}>
+                <CopyIcon data-icon="inline-start" />
+                {m.desktop_startup_upgrade_export()}
+              </Button>
+            {/if}
             <Button
               data-testid="startup-exit"
               variant="outline"
@@ -241,3 +309,20 @@ async function runAction(action: 'restart' | 'exit' | 'logs'): Promise<void> {
     </RoutePage>
   </div>
 </div>
+
+{#if upgrading}
+  <AlertDialog.Root bind:open={confirmExit}>
+    <AlertDialog.Content>
+      <AlertDialog.Header>
+        <AlertDialog.Title>{m.desktop_startup_upgrade_exit_title()}</AlertDialog.Title>
+        <AlertDialog.Description>{m.desktop_startup_upgrade_exit_description()}</AlertDialog.Description>
+      </AlertDialog.Header>
+      <AlertDialog.Footer>
+        <AlertDialog.Cancel>{m.desktop_startup_upgrade_continue()}</AlertDialog.Cancel>
+        <AlertDialog.Action variant="destructive" onclick={() => void runAction('exit')}>
+          {m.desktop_startup_exit()}
+        </AlertDialog.Action>
+      </AlertDialog.Footer>
+    </AlertDialog.Content>
+  </AlertDialog.Root>
+{/if}

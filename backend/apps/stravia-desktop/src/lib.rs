@@ -212,6 +212,18 @@ fn run_desktop(
                     tracing::warn!(%error, "failed to save desktop window geometry");
                 }
                 api.prevent_close();
+                if let Some(startup) = window.try_state::<Arc<StartupController>>() {
+                    let state = startup.snapshot();
+                    if state.stage == StartupStage::DatabaseUpgrade
+                        && state.status == startup::StartupStatus::Starting
+                        && !startup.is_shutting_down()
+                    {
+                        match window.emit("desktop-upgrade-close-requested", ()) {
+                            Ok(()) => return,
+                            Err(error) => tracing::warn!(%error, "failed to request upgrade exit confirmation"),
+                        }
+                    }
+                }
                 let should_hide = window
                     .try_state::<Arc<StartupController>>()
                     .is_some_and(|startup| startup.close_should_hide());
@@ -302,6 +314,9 @@ fn run_desktop(
         })
         .invoke_handler(tauri::generate_handler![
             startup::get_desktop_startup_state,
+            commands::get_legacy_backup_notice,
+            commands::delete_legacy_backup,
+            commands::export_migration_report,
             startup::restart_desktop,
             startup::exit_desktop,
             startup::open_desktop_logs,

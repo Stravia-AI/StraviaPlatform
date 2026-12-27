@@ -11,6 +11,22 @@ export function startupPhaseLabel(progress: StartupProgress): string {
   switch (progress.phase) {
     case 'data_directory':
       return m.desktop_startup_stage_data_directory()
+    case 'database_upgrade':
+      return m.desktop_startup_stage_database_upgrade()
+    case 'upgrade_preflight':
+      return m.startup_phase_upgrade_preflight()
+    case 'upgrade_copy_backup':
+      return m.startup_phase_upgrade_copy_backup()
+    case 'upgrade_sqlite_schema':
+      return m.startup_phase_upgrade_sqlite_schema()
+    case 'upgrade_pg_init':
+      return m.startup_phase_upgrade_pg_init()
+    case 'upgrade_import':
+      return m.startup_phase_upgrade_import()
+    case 'upgrade_verify':
+      return m.startup_phase_upgrade_verify()
+    case 'upgrade_cutover':
+      return m.startup_phase_upgrade_cutover()
     case 'gateway':
       return m.desktop_startup_stage_gateway()
     case 'session':
