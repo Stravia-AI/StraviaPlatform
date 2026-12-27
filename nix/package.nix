@@ -155,49 +155,19 @@ let
   webSource = cleanSource frontendInput;
 
   # Wasm vendor 插件集合及其顺序；从 backend/vendor-plugins.toml 单一来源读取。
-  vendorPluginsManifest = builtins.fromTOML (builtins.readFile (source + "/backend/vendor-plugins.toml"));
+  inherit (import ../scripts/build-closure.nix { inherit source; })
+    plugins vendorCrateDirs coreCrateDirs cliCrateDirs;
   packageMetadata = path: (builtins.fromTOML (builtins.readFile (source + "/${path}/Cargo.toml"))).package;
   vendorComponents = map (p: {
     id = p.vendor_id;
     pkg = p.package;
     version = if p.bundled or false then version else (packageMetadata "backend/crates/${p.package}").version;
     bundled = p.bundled or false;
-  }) vendorPluginsManifest.plugins;
+  }) plugins;
   buildVendorComponents = lib.concatMapStringsSep "\n" (c: ''
     env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
       cargo build --locked --offline --profile wasm-release --lib --target wasm32-wasip2 -p ${lib.escapeShellArg c.pkg}
   '') vendorComponents;
-
-  vendorCrateDirs = [
-    "backend/crates/stravia-protocol-contract"
-    "backend/crates/stravia-vendor-sdk"
-    "backend/crates/stravia-vendor-common"
-  ] ++ map (c: "backend/crates/${c.pkg}") vendorComponents;
-
-  coreCrateDirs = [
-    "backend/crates/stravia-core"
-    "backend/crates/stravia-admin"
-    "backend/crates/stravia-api-contract"
-    "backend/crates/stravia-worker"
-    "backend/crates/stravia-observation"
-    "backend/crates/stravia-protocol-contract"
-    "backend/crates/stravia-runtime-contract"
-    "backend/crates/stravia-worker-contract"
-    "backend/crates/stravia-protocol-codec"
-    "backend/crates/stravia-vendor-sdk"
-    "backend/crates/stravia-vendor-platform"
-    "backend/crates/stravia-vendor-runtime"
-    "backend/crates/stravia-media"
-    "backend/crates/stravia-web-search"
-    "backend/crates/stravia-credential-protection"
-    "backend/crates/stravia-web-access"
-    "backend/crates/stravia-web-access-contract"
-    "backend/crates/stravia-sql"
-    "backend/crates/stravia-db"
-    "backend/crates/stravia-host"
-    "backend/crates/stravia-v1-to-v2"
-    "backend/crates/stravia-pg-sidecar"
-  ];
 
   # 仅包含 vendor Wasm 构建所需的真实源码与跨 crate 静态资源；
   # 改动 stravia-core/src、stravia-server、前端业务代码或测试均不使 vendorPlugins 失效。
@@ -218,11 +188,8 @@ let
       "frontend/stravia-webui/src"
       "frontend/stravia-webui/src/assets"
       "frontend/stravia-webui/src/assets/icons"
-      "frontend/stravia-webui/src/assets/icons/anthropic.svg"
-      "frontend/stravia-webui/src/assets/icons/openai.svg"
-      "frontend/stravia-webui/src/assets/icons/xai.svg"
-      "frontend/stravia-webui/src/assets/icons/opencode-logo-light.svg"
     ]
+    || (inTree "frontend/stravia-webui/src/assets/icons" path && lib.hasSuffix ".svg" path)
     || inTree ".cargo" path
     || (
       inAnyTree vendorCrateDirs path
@@ -524,8 +491,7 @@ let
       "backend/crates"
     ]
     || inTree ".cargo" path
-    || (inTree "backend/apps/stravia-cli" path && !(isCrateTestDir path))
-    || inTree "backend/crates/stravia-api-contract" path
+    || (inAnyTree cliCrateDirs path && !(isCrateTestDir path) && !(isVendorFixtureDir path))
   );
   cli = rustStdenv.mkDerivation (
     rustCommon
@@ -535,7 +501,7 @@ let
       unpackPhase = ''
         runHook preUnpack
         ${mkWorkspaceUnpack {
-          overlayCrates = [ "backend/apps/stravia-cli" "backend/crates/stravia-api-contract" ];
+          overlayCrates = cliCrateDirs;
           realSources = [ cliSource ];
         }}
         runHook postUnpack
