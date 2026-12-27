@@ -6618,6 +6618,9 @@ mod tests {
         db.cleanup().await?;
         Ok(())
     }
+
+    const SQLITE_TOOL_RUN_STARTED_AT: i64 = 1;
+
     async fn admit_tool_run(
         store: &ObservationStore,
         id: &str,
@@ -6626,7 +6629,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let now = match store {
             ObservationStore::Postgres(..) => chrono::Utc::now().timestamp_millis(),
-            ObservationStore::Sqlite(..) => 1,
+            ObservationStore::Sqlite(..) => SQLITE_TOOL_RUN_STARTED_AT,
         };
         store
             .admit(Admission {
@@ -7031,7 +7034,7 @@ mod tests {
                     generation_node_id: None,
                     generation_root_id: None,
                 },
-                10,
+                SQLITE_TOOL_RUN_STARTED_AT + 10,
                 false,
             )
             .await?;

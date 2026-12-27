@@ -277,6 +277,14 @@ mod tests {
     fn pid_is_alive(pid: i32) -> bool {
         let rc = unsafe { libc::kill(pid, 0) };
         if rc == 0 {
+            // 容器 PID 1 可能迟迟不回收孤儿进程；kill(pid, 0) 对僵尸也会成功。
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, fields)) = stat.rsplit_once(") ")
+                && fields.starts_with("Z ")
+            {
+                return false;
+            }
             return true;
         }
         matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM))
@@ -319,7 +327,7 @@ mod tests {
             .await
             .expect("force kill process tree");
 
-        // Give the OS a brief moment to reap the killed grandchild.
+        // Allow time for SIGKILL to take effect; reaping is up to the new parent.
         let mut still_alive = true;
         for _ in 0..30 {
             if !pid_is_alive(grandchild_pid) {
