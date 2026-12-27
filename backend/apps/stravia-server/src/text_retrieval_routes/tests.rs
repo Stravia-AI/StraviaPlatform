@@ -723,8 +723,9 @@ async fn serialized_input_and_output_boundaries_and_root_rpm() -> anyhow::Result
         .send()
         .await?;
     assert_eq!(blocked.status(), StatusCode::CONFLICT);
+    // 超限载荷在首次派发前被拒，不占用唯一的 Root RPM；只有成功请求消耗它。
     let key = app
-        .create("/api/v1/api-keys", json!({"name":"bounded","rpm_limit":2}))
+        .create("/api/v1/api-keys", json!({"name":"bounded","rpm_limit":1}))
         .await?;
     let key = key["key"].as_str().unwrap();
     let envelope = r#"{"kind":"embedding","input":[""],"space_id":"space-a"}"#;
