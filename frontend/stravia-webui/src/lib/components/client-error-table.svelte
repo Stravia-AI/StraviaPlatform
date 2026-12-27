@@ -1,10 +1,21 @@
+<script module lang="ts">
+import './observation-error-table.css'
+import { formatLatency, formatLogTime } from '#lib/format.js'
+import type { ClientErrorSummary, UpstreamErrorSummary } from '#lib/types.js'
+
+type ErrorRow = ClientErrorSummary | UpstreamErrorSummary
+export const modelLabel = (row: ErrorRow): string => row.model_display_name ?? row.model ?? '—'
+export const errorLabel = (row: ErrorRow): string => row.error.message ?? row.error.code ?? '—'
+export const durationLabel = (row: ErrorRow): string =>
+  row.duration_ms == null ? '—' : formatLatency(Number(row.duration_ms))
+export { clippedCell, timeButton }
+</script>
+
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { renderSnippet } from '@tanstack/svelte-table'
-import { formatLatency, formatLogTime } from '#lib/format.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { clientErrorTypeLabel, clientErrorTypeTone, failureOriginLabel } from '#lib/observation-labels.js'
-import type { ClientErrorSummary } from '#lib/types.js'
 import ObservationErrorSummary from '#lib/components/observation-error-summary.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
@@ -35,12 +46,8 @@ function sourceLabel(row: ClientErrorSummary): string {
     (row.kind === 'rejection' && !row.observation_gap ? m.failed_request_unauthenticated() : '—')
   )
 }
-const modelLabel = (row: ClientErrorSummary): string => row.model_display_name ?? row.model ?? '—'
 const servicesLabel = (row: ClientErrorSummary): string => row.services.map((service) => service.name).join(', ') || '—'
 const originLabel = (row: ClientErrorSummary): string => failureOriginLabel(row.error.source) ?? '—'
-const errorLabel = (row: ClientErrorSummary): string => row.error.message ?? row.error.code ?? '—'
-const durationLabel = (row: ClientErrorSummary): string =>
-  row.duration_ms == null ? '—' : formatLatency(Number(row.duration_ms))
 
 // 时间、类型、来源与耗时保持紧凑；多出的宽度只交给错误列，模型与供应商不抢占。
 const columns = helper.columns([
@@ -116,17 +123,26 @@ const columns = helper.columns([
   <Badge variant={clientErrorTypeTone(request.type)}>{clientErrorTypeLabel(request.type)}</Badge>
 {/snippet}
 
-{#snippet requestTime(request: ClientErrorSummary)}
+{#snippet timeButton(row: ErrorRow, key: string, current: boolean, select: () => void)}
   <button
-    aria-current={selected?.id === request.id && selected.kind === request.kind ? 'true' : undefined}
-    data-observation-key={`client:${request.kind}:${request.id}`}
+    aria-current={current ? 'true' : undefined}
+    data-observation-key={key}
     class="text-start underline-offset-4 hover:underline"
     onclick={(event) => {
       event.stopPropagation()
-      onselect(request)
+      select()
     }}>
-    {formatLogTime(request.started_at)}
+    {formatLogTime(row.started_at)}
   </button>
+{/snippet}
+
+{#snippet requestTime(request: ClientErrorSummary)}
+  {@render timeButton(
+    request,
+    `client:${request.kind}:${request.id}`,
+    selected?.id === request.id && selected.kind === request.kind,
+    () => onselect(request),
+  )}
 {/snippet}
 
 {#snippet errorCell(request: ClientErrorSummary)}
@@ -136,7 +152,7 @@ const columns = helper.columns([
     status={request.error.status_code} />
 {/snippet}
 
-<div class="client-error-table">
+<div class="observation-error-table">
   <div class="desktop-table">
     <DataTable
       data={items}
@@ -184,104 +200,3 @@ const columns = helper.columns([
     {/each}
   </ul>
 </div>
-
-<style>
-.client-error-table {
-  container: failure-results / inline-size;
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-.desktop-table {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-.mobile-list {
-  display: none;
-  min-height: 0;
-  flex: 1;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  overflow-y: auto;
-  border-radius: var(--radius-lg);
-}
-.failure-row {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 0.35rem;
-  border-bottom: 1px solid var(--border);
-  padding: 0.85rem 0.75rem;
-  cursor: pointer;
-}
-.failure-row:hover,
-.failure-row:focus-within {
-  background: color-mix(in oklab, var(--muted) 45%, var(--background));
-}
-.failure-row:focus-within {
-  outline: 2px solid var(--ring);
-  outline-offset: -2px;
-}
-.failure-head {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.25rem 0.75rem;
-}
-.failure-head-meta {
-  display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.4rem;
-  margin-inline-start: auto;
-}
-.failure-head :global(button) {
-  flex: none;
-  font-family: var(--font-technical);
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted-foreground);
-}
-.failure-model {
-  min-width: 0;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-.failure-error {
-  font-size: 0.8125rem;
-  overflow-wrap: anywhere;
-}
-.failure-facts {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 0.15rem 0.75rem;
-  margin: 0;
-  font-size: 0.75rem;
-}
-.failure-facts dt {
-  color: var(--muted-foreground);
-}
-.failure-facts dd {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-/* 按所在工作区宽度切换，与 route-mobile-list 的断点一致。 */
-@container failure-results (max-width: 52rem) {
-  .desktop-table {
-    display: none;
-  }
-  .mobile-list {
-    display: block;
-  }
-}
-</style>

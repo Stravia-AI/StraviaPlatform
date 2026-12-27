@@ -1,0 +1,99 @@
+.observation-error-table {
+  container: failure-results / inline-size;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+
+  .desktop-table {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .mobile-list {
+    display: none;
+    min-height: 0;
+    flex: 1;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    overflow-y: auto;
+    border-radius: var(--radius-lg);
+  }
+  .failure-row {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    gap: 0.35rem;
+    border-bottom: 1px solid var(--border);
+    padding: 0.85rem 0.75rem;
+    cursor: pointer;
+  }
+  .failure-row:hover,
+  .failure-row:focus-within {
+    background: color-mix(in oklab, var(--muted) 45%, var(--background));
+  }
+  .failure-row:focus-within {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+  }
+  .failure-head {
+    display: flex;
+    min-width: 0;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+  }
+  .failure-head-meta {
+    display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.4rem;
+    margin-inline-start: auto;
+  }
+  .failure-head button {
+    flex: none;
+    font-family: var(--font-technical);
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted-foreground);
+  }
+  .failure-model {
+    min-width: 0;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+  .failure-error {
+    font-size: 0.8125rem;
+    overflow-wrap: anywhere;
+  }
+  .failure-facts {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 0.15rem 0.75rem;
+    margin: 0;
+    font-size: 0.75rem;
+  }
+  .failure-facts dt {
+    color: var(--muted-foreground);
+  }
+  .failure-facts dd {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  /* 按所在工作区宽度切换，与 route-mobile-list 的断点一致。 */
+  @container failure-results (max-width: 52rem) {
+    .desktop-table {
+      display: none;
+    }
+    .mobile-list {
+      display: block;
+    }
+  }
+}

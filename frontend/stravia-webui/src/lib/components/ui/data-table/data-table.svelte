@@ -41,6 +41,9 @@ import { parseDataTableState, serializeDataTableState } from './state-persistenc
 import { dataTableVirtualRange } from './virtual-rows.js'
 import { isInteractiveTarget } from './row-interaction.js'
 import {
+  activeFilterConstraints,
+  isFilterGroup,
+  isFilterValueActive,
   dataTableColumnWidthDeclarations,
   dataTableFeatures,
   defaultDataTableLabels,
@@ -735,18 +738,6 @@ function updateNumberFilter(column: Column<typeof dataTableFeatures, TData, unkn
   column.setFilterValue(next[0] === undefined && next[1] === undefined ? undefined : next)
 }
 
-function isFilterValueEmpty(value: unknown): boolean {
-  if (value == null || value === '') return true
-  return Array.isArray(value) && value.every((entry) => entry == null || entry === '')
-}
-
-function isFilterValueActive(value: unknown): boolean {
-  if (value && typeof value === 'object' && 'constraints' in value) {
-    return (value as DataTableFilterGroup).constraints.some((constraint) => !isFilterValueEmpty(constraint.value))
-  }
-  return !isFilterValueEmpty(value)
-}
-
 function textFilterMatchModes(filter: DataTableColumnFilter): readonly DataTableFilterMatchMode[] {
   if (filter.variant !== 'text') return []
   return filter.matchModes ?? ['contains', 'startsWith', 'endsWith', 'equals', 'notEquals']
@@ -759,11 +750,10 @@ function defaultFilterMatchMode(filter: DataTableColumnFilter): DataTableFilterM
 }
 
 function createFilterGroup(filter: DataTableColumnFilter, value: unknown): DataTableFilterGroup {
-  if (value && typeof value === 'object' && 'constraints' in value) {
-    const group = value as DataTableFilterGroup
+  if (isFilterGroup(value)) {
     return {
-      operator: group.operator,
-      constraints: group.constraints.map((constraint) => ({
+      operator: value.operator,
+      constraints: value.constraints.map((constraint) => ({
         matchMode: constraint.matchMode,
         value: Array.isArray(constraint.value) ? [...(constraint.value as unknown[])] : constraint.value,
       })),
@@ -839,7 +829,7 @@ function removeFilterConstraint(index: number): void {
 }
 
 function applyColumnFilter(column: Column<typeof dataTableFeatures, TData, unknown>): void {
-  const activeConstraints = filterDraft?.constraints.filter((constraint) => !isFilterValueEmpty(constraint.value)) ?? []
+  const activeConstraints = filterDraft ? activeFilterConstraints(filterDraft) : []
   column.setFilterValue(
     column.columnDef.meta?.filter?.variant === 'custom'
       ? activeConstraints[0]?.value
@@ -1076,33 +1066,26 @@ onMount(() => {
       const raw = storage().getItem(stateKey)
       if (raw) {
         const state = parseDataTableState(raw, stateKey)
-        if (Array.isArray(state.sorting)) {
+        if (state.sorting) {
           const sortable = new Set(
             table
               .getAllLeafColumns()
               .filter((column) => column.getCanSort())
               .map((column) => column.id),
           )
-          sorting = state.sorting.filter((entry) => sortable.has(entry?.id) && typeof entry.desc === 'boolean')
+          sorting = state.sorting.filter((entry) => sortable.has(entry.id))
         }
-        if (Array.isArray(state.columnFilters)) columnFilters = state.columnFilters
-        if (globalFilterEnabled && typeof state.globalFilter === 'string') globalFilter = state.globalFilter
-        if (
-          state.pagination &&
-          Number.isInteger(state.pagination.pageIndex) &&
-          Number.isInteger(state.pagination.pageSize)
-        ) {
-          pagination = state.pagination
-        }
-        if (state.rowSelection && typeof state.rowSelection === 'object') rowSelection = state.rowSelection
-        if (state.expanded === true || (state.expanded && typeof state.expanded === 'object')) expanded = state.expanded
-        if (Array.isArray(state.grouping)) grouping = state.grouping
-        if (state.columnVisibility && typeof state.columnVisibility === 'object')
-          columnVisibility = state.columnVisibility
-        if (Array.isArray(state.columnOrder)) columnOrder = state.columnOrder
-        if (state.columnPinning && typeof state.columnPinning === 'object') columnPinning = state.columnPinning
-        if (state.columnSizing && typeof state.columnSizing === 'object') columnSizing = state.columnSizing
-        if (state.rowPinning && typeof state.rowPinning === 'object') rowPinning = state.rowPinning
+        if (state.columnFilters) columnFilters = state.columnFilters
+        if (globalFilterEnabled && state.globalFilter !== undefined) globalFilter = state.globalFilter
+        if (state.pagination) pagination = state.pagination
+        if (state.rowSelection) rowSelection = state.rowSelection
+        if (state.expanded) expanded = state.expanded
+        if (state.grouping) grouping = state.grouping
+        if (state.columnVisibility) columnVisibility = state.columnVisibility
+        if (state.columnOrder) columnOrder = state.columnOrder
+        if (state.columnPinning) columnPinning = state.columnPinning
+        if (state.columnSizing) columnSizing = state.columnSizing
+        if (state.rowPinning) rowPinning = state.rowPinning
         onStateRestore?.(currentState())
         notifyStateChange()
       }

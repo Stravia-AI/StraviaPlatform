@@ -1,7 +1,8 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { renderSnippet } from '@tanstack/svelte-table'
-import { formatLatency, formatLogTime } from '#lib/format.js'
+import type { Snippet } from 'svelte'
+import * as errorCells from './client-error-table.svelte'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { failureOriginLabel, upstreamErrorOutcomeLabel, upstreamErrorOutcomeTone } from '#lib/observation-labels.js'
 import { resolveExecutionBackend } from '#lib/observation-worker.js'
@@ -27,17 +28,28 @@ let {
   loading: boolean
   onselect: (error: UpstreamErrorSummary) => void
 } = $props()
+type RowLabel = (row: UpstreamErrorSummary) => string
+const {
+  clippedCell,
+  durationLabel,
+  errorLabel,
+  modelLabel: routeModelLabel,
+  timeButton,
+}: {
+  clippedCell: Snippet<[string]>
+  durationLabel: RowLabel
+  errorLabel: RowLabel
+  modelLabel: RowLabel
+  timeButton: Snippet<[UpstreamErrorSummary, string, boolean, () => void]>
+} = errorCells
+
 const labels = $derived(getDataTableLabels())
 const helper = createDataTableColumnHelper<UpstreamErrorSummary>()
 
 const clientLabel = (row: UpstreamErrorSummary): string => row.api_key_name ?? row.client ?? '—'
 const upstreamModelLabel = (row: UpstreamErrorSummary): string => row.upstream_model ?? '—'
-const routeModelLabel = (row: UpstreamErrorSummary): string => row.model_display_name ?? row.model ?? '—'
 const statusLabel = (row: UpstreamErrorSummary): string =>
   row.error.status_code == null ? '—' : String(row.error.status_code)
-const errorLabel = (row: UpstreamErrorSummary): string => row.error.message ?? row.error.code ?? '—'
-const durationLabel = (row: UpstreamErrorSummary): string =>
-  row.duration_ms == null ? '—' : formatLatency(Number(row.duration_ms))
 
 // 时间、供应商、状态与耗时保持紧凑；多出的宽度只留给错误列，两个模型列不抢占空间。
 const columns = helper.columns([
@@ -112,10 +124,6 @@ const columns = helper.columns([
 ])
 </script>
 
-{#snippet clippedCell(value: string)}
-  <span class="block truncate" title={value}>{value}</span>
-{/snippet}
-
 {#snippet backendCell(error: UpstreamErrorSummary)}
   {@const backend = resolveExecutionBackend(error)}
   <div class="flex min-w-0 items-center gap-1.5" data-backend-kind={backend.kind}>
@@ -129,16 +137,7 @@ const columns = helper.columns([
 {/snippet}
 
 {#snippet requestTime(error: UpstreamErrorSummary)}
-  <button
-    aria-current={selected?.id === error.id ? 'true' : undefined}
-    data-observation-key={`upstream:${error.id}`}
-    class="text-start underline-offset-4 hover:underline"
-    onclick={(event) => {
-      event.stopPropagation()
-      onselect(error)
-    }}>
-    {formatLogTime(error.started_at)}
-  </button>
+  {@render timeButton(error, `upstream:${error.id}`, selected?.id === error.id, () => onselect(error))}
 {/snippet}
 
 {#snippet errorCell(error: UpstreamErrorSummary)}
@@ -157,7 +156,7 @@ const columns = helper.columns([
   </Badge>
 {/snippet}
 
-<div class="upstream-error-table">
+<div class="observation-error-table">
   <div class="desktop-table">
     <DataTable
       data={items}
@@ -212,103 +211,3 @@ const columns = helper.columns([
     {/each}
   </ul>
 </div>
-
-<style>
-.upstream-error-table {
-  container: failure-results / inline-size;
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  overflow: hidden;
-}
-.desktop-table {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-.mobile-list {
-  display: none;
-  min-height: 0;
-  flex: 1;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  overflow-y: auto;
-  border-radius: var(--radius-lg);
-}
-.failure-row {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 0.35rem;
-  border-bottom: 1px solid var(--border);
-  padding: 0.85rem 0.75rem;
-  cursor: pointer;
-}
-.failure-row:hover,
-.failure-row:focus-within {
-  background: color-mix(in oklab, var(--muted) 45%, var(--background));
-}
-.failure-row:focus-within {
-  outline: 2px solid var(--ring);
-  outline-offset: -2px;
-}
-.failure-head {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 0.25rem 0.75rem;
-}
-.failure-head-meta {
-  display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.4rem;
-  margin-inline-start: auto;
-}
-.failure-head :global(button) {
-  flex: none;
-  font-family: var(--font-technical);
-  font-size: 0.75rem;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted-foreground);
-}
-.failure-model {
-  min-width: 0;
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-.failure-error {
-  font-size: 0.8125rem;
-  overflow-wrap: anywhere;
-}
-.failure-facts {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 0.15rem 0.75rem;
-  margin: 0;
-  font-size: 0.75rem;
-}
-.failure-facts dt {
-  color: var(--muted-foreground);
-}
-.failure-facts dd {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-@container failure-results (max-width: 52rem) {
-  .desktop-table {
-    display: none;
-  }
-  .mobile-list {
-    display: block;
-  }
-}
-</style>

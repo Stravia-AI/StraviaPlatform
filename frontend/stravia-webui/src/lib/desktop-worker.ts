@@ -164,15 +164,6 @@ export function pickDesktopWorkerPath(options?: PickWorkerPathOptions): Promise<
 
 export type WorkerStoragePurgeScope = OfflinePackageKind | 'models' | 'worker_state'
 
-export const WORKER_STORAGE_PURGE_SCOPES: readonly WorkerStoragePurgeScope[] = [
-  'worker_core',
-  'engine_audio',
-  'engine_llama',
-  'iris_bundle',
-  'models',
-  'worker_state',
-] as const
-
 export function openDesktopWorkerLogs(): Promise<void> {
   return invokeDesktopWorker<void>('open_desktop_worker_logs')
 }

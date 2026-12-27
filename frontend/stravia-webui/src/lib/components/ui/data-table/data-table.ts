@@ -68,17 +68,19 @@ export type DataTableAlign = 'start' | 'center' | 'end'
 export type DataTablePaginatorPosition = 'top' | 'bottom' | 'both'
 export type DataTableEditMode = 'none' | 'cell' | 'row'
 export type DataTableFilterOperator = 'and' | 'or'
-export type DataTableFilterMatchMode =
-  | 'contains'
-  | 'startsWith'
-  | 'endsWith'
-  | 'equals'
-  | 'notEquals'
-  | 'lessThan'
-  | 'lessThanOrEqual'
-  | 'greaterThan'
-  | 'greaterThanOrEqual'
-  | 'between'
+export const filterMatchModes = [
+  'contains',
+  'startsWith',
+  'endsWith',
+  'equals',
+  'notEquals',
+  'lessThan',
+  'lessThanOrEqual',
+  'greaterThan',
+  'greaterThanOrEqual',
+  'between',
+] as const
+export type DataTableFilterMatchMode = (typeof filterMatchModes)[number]
 
 export interface DataTableFilterConstraint {
   value: unknown
@@ -171,9 +173,20 @@ function isEmptyFilterValue(value: unknown): boolean {
   return Array.isArray(value) && value.every((entry) => entry == null || entry === '')
 }
 
+export function isFilterGroup(value: unknown): value is DataTableFilterGroup {
+  return !!value && typeof value === 'object' && 'constraints' in value && Array.isArray(value.constraints)
+}
+
+export function activeFilterConstraints(group: DataTableFilterGroup): DataTableFilterConstraint[] {
+  return group.constraints.filter((constraint) => !isEmptyFilterValue(constraint.value))
+}
+
+export function isFilterValueActive(value: unknown): boolean {
+  return isFilterGroup(value) ? activeFilterConstraints(value).length > 0 : !isEmptyFilterValue(value)
+}
+
 function matchesFilterConstraint(value: unknown, constraint: DataTableFilterConstraint): boolean {
   const filterValue = constraint.value
-  if (isEmptyFilterValue(filterValue)) return true
 
   if (constraint.matchMode === 'between') {
     const [minimum, maximum] = (Array.isArray(filterValue) ? filterValue : []) as unknown[]
@@ -209,15 +222,15 @@ function matchesFilterConstraint(value: unknown, constraint: DataTableFilterCons
   return candidate.includes(query)
 }
 
-function matchesDataTableFilter(value: unknown, filterValue: unknown): boolean {
-  if (filterValue && typeof filterValue === 'object' && 'constraints' in filterValue) {
-    const group = filterValue as DataTableFilterGroup
-    const constraints = group.constraints.filter((constraint) => !isEmptyFilterValue(constraint.value))
+export function matchesDataTableFilter(value: unknown, filterValue: unknown): boolean {
+  if (isFilterGroup(filterValue)) {
+    const constraints = activeFilterConstraints(filterValue)
     if (constraints.length === 0) return true
-    return group.operator === 'or'
+    return filterValue.operator === 'or'
       ? constraints.some((constraint) => matchesFilterConstraint(value, constraint))
       : constraints.every((constraint) => matchesFilterConstraint(value, constraint))
   }
+  if (isEmptyFilterValue(filterValue)) return true
   if (Array.isArray(filterValue)) {
     return matchesFilterConstraint(value, { value: filterValue, matchMode: 'between' })
   }

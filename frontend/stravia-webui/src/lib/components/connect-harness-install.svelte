@@ -69,6 +69,49 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
 }
 </script>
 
+{#snippet preview(step: number, title: string)}
+  <div class="grid grid-cols-[1.5rem_minmax(0,1fr)] items-start gap-3">
+    <span
+      class="font-technical mt-0.5 flex size-6 items-center justify-center rounded-full border border-border bg-card text-xs font-medium text-foreground">
+      {step}
+    </span>
+    <div class="flex min-w-0 flex-col gap-2.5">
+      <div class="flex min-h-6 flex-wrap items-center justify-between gap-2">
+        <h3 class="text-sm font-semibold">{title}</h3>
+        {#if onCopy && parsed.primary}
+          <Button variant="ghost" size="sm" onclick={copyPrimary}>
+            <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
+          </Button>
+        {/if}
+      </div>
+      <pre class="route-code-plane shrink-0">{parsed.primary}</pre>
+      {#each parsed.executables as executable (executable.path)}
+        <details class="group overflow-hidden rounded-lg border border-border/75 bg-card/50 text-xs">
+          <summary
+            class="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
+            <span class="flex min-w-0 items-center gap-1.5">
+              <ChevronRightIcon class="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
+              <span class="truncate">
+                {m.connect_harness_view_source({
+                  name: parsed.executables.length === 1 ? executable.filename : executable.path,
+                })}
+              </span>
+            </span>
+            {#if parsed.executables.length === 1 && parsed.extensionDigest}
+              <span class="font-technical shrink-0 text-[11px] text-muted-foreground">
+                sha256: {parsed.extensionDigest}
+              </span>
+            {/if}
+          </summary>
+          <div class="border-t border-border/60">
+            <pre class="route-code-plane max-h-72 rounded-none border-0">{executable.content}</pre>
+          </div>
+        </details>
+      {/each}
+    </div>
+  </div>
+{/snippet}
+
 <div data-slot="connect-harness-install" class="flex min-w-0 flex-col gap-5 text-sm text-pretty">
   {#if isTauri}
     <div class="flex flex-col gap-5">
@@ -124,46 +167,7 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
         </div>
       </div>
 
-      <div class="grid grid-cols-[1.5rem_minmax(0,1fr)] items-start gap-3">
-        <span
-          class="font-technical mt-0.5 flex size-6 items-center justify-center rounded-full border border-border bg-card text-xs font-medium text-foreground">
-          2
-        </span>
-        <div class="flex min-w-0 flex-col gap-2.5">
-          <div class="flex min-h-6 flex-wrap items-center justify-between gap-2">
-            <h3 class="text-sm font-semibold">{m.connect_harness_step_preview_changes()}</h3>
-            {#if onCopy && parsed.primary}
-              <Button variant="ghost" size="sm" onclick={copyPrimary}>
-                <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
-              </Button>
-            {/if}
-          </div>
-          <pre class="route-code-plane shrink-0">{parsed.primary}</pre>
-          {#each parsed.executables as executable (executable.path)}
-            <details class="group overflow-hidden rounded-lg border border-border/75 bg-card/50 text-xs">
-              <summary
-                class="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-                <span class="flex min-w-0 items-center gap-1.5">
-                  <ChevronRightIcon class="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
-                  <span class="truncate">
-                    {m.connect_harness_view_source({
-                      name: parsed.executables.length === 1 ? executable.filename : executable.path,
-                    })}
-                  </span>
-                </span>
-                {#if parsed.executables.length === 1 && parsed.extensionDigest}
-                  <span class="font-technical shrink-0 text-[11px] text-muted-foreground">
-                    sha256: {parsed.extensionDigest}
-                  </span>
-                {/if}
-              </summary>
-              <div class="border-t border-border/60">
-                <pre class="route-code-plane max-h-72 rounded-none border-0">{executable.content}</pre>
-              </div>
-            </details>
-          {/each}
-        </div>
-      </div>
+      {@render preview(2, m.connect_harness_step_preview_changes())}
     </div>
   {:else}
     <div class="flex flex-col gap-5">
@@ -245,46 +249,7 @@ const copyPrimary: MouseEventHandler<HTMLElement> = ({ currentTarget }) => {
         </div>
       </div>
 
-      <div class="grid grid-cols-[1.5rem_minmax(0,1fr)] items-start gap-3">
-        <span
-          class="font-technical mt-0.5 flex size-6 items-center justify-center rounded-full border border-border bg-card text-xs font-medium text-foreground">
-          3
-        </span>
-        <div class="flex min-w-0 flex-col gap-2.5">
-          <div class="flex min-h-6 flex-wrap items-center justify-between gap-2">
-            <h3 class="text-sm font-semibold">{m.connect_harness_step_preview()}</h3>
-            {#if onCopy && parsed.primary}
-              <Button variant="ghost" size="sm" onclick={copyPrimary}>
-                <ClipboardCopyIcon data-icon="inline-start" />{m.common_copy()}
-              </Button>
-            {/if}
-          </div>
-          <pre class="route-code-plane shrink-0">{parsed.primary}</pre>
-          {#each parsed.executables as executable (executable.path)}
-            <details class="group overflow-hidden rounded-lg border border-border/75 bg-card/50 text-xs">
-              <summary
-                class="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2 font-medium text-muted-foreground select-none hover:text-foreground [&::-webkit-details-marker]:hidden">
-                <span class="flex min-w-0 items-center gap-1.5">
-                  <ChevronRightIcon class="size-3.5 shrink-0 transition-transform duration-150 group-open:rotate-90" />
-                  <span class="truncate">
-                    {m.connect_harness_view_source({
-                      name: parsed.executables.length === 1 ? executable.filename : executable.path,
-                    })}
-                  </span>
-                </span>
-                {#if parsed.executables.length === 1 && parsed.extensionDigest}
-                  <span class="font-technical shrink-0 text-[11px] text-muted-foreground">
-                    sha256: {parsed.extensionDigest}
-                  </span>
-                {/if}
-              </summary>
-              <div class="border-t border-border/60">
-                <pre class="route-code-plane max-h-72 rounded-none border-0">{executable.content}</pre>
-              </div>
-            </details>
-          {/each}
-        </div>
-      </div>
+      {@render preview(3, m.connect_harness_step_preview())}
     </div>
   {/if}
 </div>

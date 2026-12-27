@@ -293,16 +293,6 @@ export function maskApiKey(key: string): string {
   return key.length <= 14 ? '••••••••••••' : `${key.slice(0, 6)}••••••••${key.slice(-4)}`
 }
 
-export function protocolLabel(protocol: CodeProtocol): string {
-  if (protocol === 'openai-compatible') return 'OpenAI Compatible'
-  if (protocol === 'open-responses') return 'Open Responses'
-  if (protocol === 'anthropic-messages') return 'Anthropic Messages'
-  if (protocol === 'google-gemini') return 'Google Gemini'
-  if (protocol === 'openai-images-generations') return m.connect_protocol_openai_images_generations()
-  if (protocol === 'openai-images-edits') return m.connect_protocol_openai_images_edits()
-  return m.connect_protocol_google_gemini_image()
-}
-
 export function buildCode(params: {
   protocol: CodeProtocol
   model: string
