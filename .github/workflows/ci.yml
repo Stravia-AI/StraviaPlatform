@@ -433,6 +433,18 @@ jobs:
       credentials:
         username: ${{ vars.REGISTRY_PACKAGE_USER || github.actor }}
         password: ${{ secrets.REGISTRY_PACKAGE_TOKEN || secrets.GITHUB_TOKEN }}
+    # Pg18V2TestDb clones a private database per test. The job container runs
+    # as root, so it cannot run initdb itself even with PostgreSQL installed.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -541,6 +553,8 @@ jobs:
           key: vendor-fixtures-v2-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'patches/*+*.patch', '.cargo/config.toml', 'backend/crates/stravia-vendor-*/**', 'backend/crates/stravia-protocol-codec/**', 'backend/crates/stravia-runtime-contract/**', 'backend/crates/stravia-core/assets/providers.stravia.json', 'frontend/stravia-webui/src/assets/icons/*.svg', 'tests/common/build-plugin-marketplace-fixtures.ts') }}
 
       - name: Run locked Rust unit test suite
+        env:
+          STRAVIA_TEST_PG18_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
         run: |
           bun tests/common/run-in-tempdir.ts cargo nextest run --locked --workspace \
             --exclude stravia-desktop \
@@ -1133,6 +1147,15 @@ jobs:
                           cur.execute(f'CREATE DATABASE "{db}" OWNER stravia')
                       urls[worker] = f"postgresql://stravia:stravia@postgres:5432/{db}"
 
+          # Each test sets search_path to just its own schema. Extensions are
+          # database-wide: keep them visible to every schema and out of DROP
+          # SCHEMA CASCADE, only in these disposable CI worker databases.
+          for url in urls.values():
+              with psycopg.connect(url) as worker_conn:
+                  worker_conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA pg_catalog")
+                  worker_conn.execute("CREATE EXTENSION IF NOT EXISTS btree_gin WITH SCHEMA pg_catalog")
+                  worker_conn.execute("CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA pg_catalog")
+
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as env_file:
               env_file.write(f"STRAVIA_STORAGE_TEST_POSTGRES_URLS={json.dumps(urls)}\n")
           PY
@@ -1503,6 +1526,16 @@ jobs:
             -p stravia-server --no-default-features --features stravia-server/test-harness \
             --bin stravia-storage-test-harness \
             --target x86_64-pc-windows-msvc
+
+      - name: Stage PostgreSQL 18 beside the unbundled Windows desktop binary
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends meson bison flex tzdata
+          python3 scripts/pg-sidecar/build.py --target windows-x86_64 \
+            --xwin-dir /usr/local/xwin --zlib disabled \
+            --work-dir "${RUNNER_TEMP}/pg18-windows" \
+            --stage-dir "${RUNNER_TEMP}/pg18-stage"
+          mv -T "${RUNNER_TEMP}/pg18-stage/pg18" target/x86_64-pc-windows-msvc/debug/pg18
 
       - name: Run Windows Desktop E2E inside ephemeral KVM Windows guest
         env:
