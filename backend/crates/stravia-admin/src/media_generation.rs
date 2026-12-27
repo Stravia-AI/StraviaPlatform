@@ -15,7 +15,17 @@ impl AdminService {
         &self,
         config: MediaGenerationConfig,
     ) -> Result<MediaGenerationConfigView, GenerationError> {
+        let _guard = self.gw.route_media_mutation.lock().await;
         media_generation::config::save(&self.gw, config).await
+    }
+
+    pub async fn compare_media_generation(
+        &self,
+        config: MediaGenerationConfig,
+        revision: u64,
+    ) -> Result<MediaGenerationConfigView, GenerationError> {
+        let _guard = self.gw.route_media_mutation.lock().await;
+        media_generation::config::compare_and_save(&self.gw, config, revision).await
     }
 
     pub async fn list_eligible_media_generation_routes(

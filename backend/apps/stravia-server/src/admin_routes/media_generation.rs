@@ -45,7 +45,9 @@ async fn update_media_generation_config(
         image: input.image,
         speech: input.speech,
     };
-    match stravia_core::media_generation::config::compare_and_save(&gw, config, input.revision)
+    match gw
+        .admin()
+        .compare_media_generation(config, input.revision)
         .await
     {
         Ok(value) => media_response(value),

@@ -40,14 +40,15 @@ async fn update_platform_llm_config(
     State(gw): State<Gateway>,
     Json(input): Json<TaskModelUpdate>,
 ) -> impl IntoResponse {
-    match stravia_core::platform_llm::config::compare_and_save(
-        &gw,
-        UpdatePlatformLlmConfig {
-            route_id: input.route_id,
-        },
-        input.revision,
-    )
-    .await
+    match gw
+        .admin()
+        .compare_platform_llm(
+            UpdatePlatformLlmConfig {
+                route_id: input.route_id,
+            },
+            input.revision,
+        )
+        .await
     {
         Ok(value) => media_response(value),
         Err(error) => platform_llm_error(error),
