@@ -9,7 +9,7 @@ use stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24;
 use stravia_runtime_contract::protocol::ids::ProtocolEndpoint;
 
 use crate::transform::{
-    EncodedRequest, ProtocolAdapter, ProtocolTransform, TransformDirection, TransformError,
+    EncodedRequest, Outbound, ProtocolAdapter, ProtocolTransform, TransformError,
     WireStreamDecoder, WireStreamEncoder,
 };
 use http::header::HeaderMap;
@@ -36,40 +36,28 @@ impl OpenResponses20260424 {
     /// The request is consumed once; ordinary encoding allocates no gap map.
     pub fn encode_request_with_input_gaps(
         &self,
-        mut request: AiRequest,
+        request: AiRequest,
     ) -> Result<(EncodedRequest, Vec<usize>), TransformError> {
-        let ingress =
-            ProtocolTransform::inferred_ingress(&request).unwrap_or(OPEN_RESPONSES_2026_04_24);
-        ProtocolTransform::global().bind(ingress, OPEN_RESPONSES_2026_04_24)?;
-        let mut gaps = Vec::with_capacity(request.items.len() + 1);
-        let removed = ProtocolTransform::prune_request_for_with_removals(
-            OPEN_RESPONSES_2026_04_24,
-            &CAPS,
-            &mut request,
-        );
+        let ingress = ProtocolTransform::inferred_ingress(&request).unwrap_or(self.id());
+        let mut gaps = Vec::new();
+        let encoded = Outbound::new(ingress, self, request).encode(Some(&mut gaps))?;
+        Ok((encoded, gaps))
+    }
+
+    pub(crate) fn encode_pruned_with_gaps(
+        request: AiRequest,
+        removed: Vec<usize>,
+        gaps: &mut Vec<usize>,
+    ) -> anyhow::Result<(Value, HeaderMap)> {
+        gaps.reserve(request.items.len() + removed.len() + 1);
         let mut removed = removed.into_iter().peekable();
-        let path = self.request_path(&request.model, request.stream.enabled);
-        let (body, headers) = super::encoder::ResponsesEncoder
-            .encode_request_observing_gaps(request, |offset| {
-                while removed.peek() == Some(&gaps.len()) {
-                    gaps.push(offset);
-                    removed.next();
-                }
+        super::encoder::ResponsesEncoder.encode_request_observing_gaps(request, |offset| {
+            while removed.peek() == Some(&gaps.len()) {
                 gaps.push(offset);
-            })
-            .map_err(|source| TransformError::Wire {
-                endpoint: OPEN_RESPONSES_2026_04_24,
-                direction: TransformDirection::ClientRequest.as_str(),
-                source,
-            })?;
-        Ok((
-            EncodedRequest {
-                body,
-                headers,
-                path,
-            },
-            gaps,
-        ))
+                removed.next();
+            }
+            gaps.push(offset);
+        })
     }
 }
 

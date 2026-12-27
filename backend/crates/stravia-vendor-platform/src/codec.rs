@@ -7,13 +7,13 @@
 
 use serde_json::{Value, json};
 use stravia_protocol_codec::accumulator::StreamResponseAccumulator;
-use stravia_protocol_codec::codec::open_responses::adapter::OpenResponses20260424;
 use stravia_protocol_codec::codec::openai::compatible::chat_completions::OpenAIChatCompletionsV1;
 use stravia_protocol_codec::registry::ProtocolRegistry;
+pub use stravia_protocol_codec::transform::EncodedRequestDiagnostics;
+use stravia_protocol_codec::transform::VendorRequestError;
 use stravia_protocol_codec::transform::{ProtocolTransform, StreamDecodeStage, TransformError};
 use stravia_protocol_contract::protocol::ids::{
-    EndpointCapabilities, MidConversationSystem, OPEN_RESPONSES_2026_04_24,
-    OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, Protocol, ProtocolEndpoint,
+    EndpointCapabilities, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1, ProtocolEndpoint,
 };
 use stravia_protocol_contract::protocol::ir::{
     AiError, AiErrorKind, AiRequest, AiResponse, AiStreamDelta, NativeCompactionResponse,
@@ -22,15 +22,6 @@ use stravia_vendor_sdk::codec::{
     CodecError, DecodedDelta, EncodedRequest, NativeCodecBackend, NativeResponseAccumulator,
     NativeStreamDecoder, ProtocolEndpointInfo,
 };
-
-/// OpenAI-compatible egress vendor thinking control keys lifted from
-/// `request.meta.vendor.egress` into the encoded body.
-const OPENAI_COMPATIBLE_THINKING_EGRESS_KEYS: &[&str] = &[
-    "thinking",
-    "enable_thinking",
-    "chat_template_args",
-    "chat_template_kwargs",
-];
 
 fn map_transform_error(error: TransformError) -> CodecError {
     let code = match &error {
@@ -167,29 +158,15 @@ pub fn resolve_protocol(protocol: &str) -> Option<ProtocolEndpointInfo> {
     })
 }
 
-fn resolved_ingress(request: &AiRequest, egress: ProtocolEndpoint) -> ProtocolEndpoint {
-    ProtocolTransform::inferred_ingress(request)
-        .filter(|endpoint| ProtocolRegistry::global().contains(endpoint))
-        .unwrap_or(egress)
-}
-
 pub fn can_encode_request(egress_protocol: &str, request: &AiRequest) -> bool {
     let Some(egress) = ProtocolRegistry::global().resolve_alias(egress_protocol) else {
         return false;
     };
-    let ingress = resolved_ingress(request, egress);
+    let ingress = ProtocolTransform::resolved_ingress(request, egress);
     let Ok(pair) = ProtocolTransform::global().bind(ingress, egress) else {
         return false;
     };
     pair.can_encode_request(request)
-}
-
-/// 宿主编码请求附带的轻量诊断摘要（不改变 WASM ABI）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EncodedRequestDiagnostics {
-    /// 宿主编码路径实际降级为 `<system-reminder>` 的对话内指令条数；
-    /// 延迟在协议内部投影的路径（如 Gemini）返回 `None`。
-    pub mid_conv_system_downgraded_count: Option<u32>,
 }
 
 pub fn encode_request(
@@ -202,83 +179,35 @@ pub fn encode_request(
 
 pub fn encode_request_with_diagnostics(
     egress_protocol: &str,
-    mut request: AiRequest,
+    request: AiRequest,
     options: Option<&Value>,
 ) -> Result<(EncodedRequest, EncodedRequestDiagnostics), CodecError> {
     let egress = resolve_endpoint(egress_protocol)?;
-    request.normalize_parameters();
     let capability = options
         .and_then(|options| options.get("mid_conversation_system"))
         .map(serde::Deserialize::deserialize)
         .transpose()
         .map_err(|error| CodecError::invalid(format!("invalid mid_conversation_system: {error}")))?
         .unwrap_or_default();
-    let mid_conv_system_downgraded_count = match egress.protocol {
-        Protocol::AnthropicMessages => {
-            let count = stravia_protocol_codec::codec::anthropic::messages::encoder::apply_instruction_capability_with_downgraded_count(
-                &mut request, capability,
-            )
-            .map_err(CodecError::invalid)?;
-            Some(u32::try_from(count).unwrap_or(u32::MAX))
-        }
-        // Gemini 自行恢复重放边界后再投影，不能提前改变角色，此处不伪造 0。
-        Protocol::GoogleGemini => None,
-        _ => {
-            let count = project_instructions(&mut request, capability)?;
-            Some(u32::try_from(count).unwrap_or(u32::MAX))
-        }
-    };
-    let diagnostics = EncodedRequestDiagnostics {
-        mid_conv_system_downgraded_count,
-    };
-    if include_input_gaps(options) && egress == OPEN_RESPONSES_2026_04_24 {
-        let (encoded, gaps) = OpenResponses20260424
-            .encode_request_with_input_gaps(request)
-            .map_err(map_transform_error)?;
-        return Ok((
-            EncodedRequest {
-                path: encoded.path,
-                headers: headers_to_pairs(&encoded.headers),
-                body: encoded.body,
-                metadata: Some(json!({ "input_gaps": gaps })),
-            },
-            diagnostics,
-        ));
-    }
-    let ingress = resolved_ingress(&request, egress);
-    // 已授权目标 profile 的临时投影，不把供应商开关放回入口参数。
-    let controls: Vec<(&str, Value)> = if egress.protocol == Protocol::OpenAICompatible {
-        OPENAI_COMPATIBLE_THINKING_EGRESS_KEYS
-            .iter()
-            .filter_map(|key| {
-                request
-                    .meta
-                    .vendor
-                    .egress
-                    .remove(*key)
-                    .map(|value| (*key, value))
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut encoded = ProtocolTransform::global()
-        .bind(ingress, egress)
-        .and_then(|pair| pair.encode_request(request))
-        .map_err(map_transform_error)?;
-    if let Some(body) = encoded.body.as_object_mut() {
-        for (key, value) in controls {
-            body.insert(key.into(), value);
-        }
-    }
+    let result = ProtocolTransform::encode_vendor_request(
+        egress,
+        request,
+        capability,
+        include_input_gaps(options),
+    )
+    .map_err(|error| match error {
+        VendorRequestError::Instruction(message) => CodecError::invalid(message),
+        VendorRequestError::Transform(error) => map_transform_error(error),
+    })?;
+    let encoded = result.encoded;
     Ok((
         EncodedRequest {
             path: encoded.path,
             headers: headers_to_pairs(&encoded.headers),
             body: encoded.body,
-            metadata: None,
+            metadata: result.input_gaps.map(|gaps| json!({ "input_gaps": gaps })),
         },
-        diagnostics,
+        result.diagnostics,
     ))
 }
 
@@ -460,19 +389,6 @@ pub fn normalize_request_tool_results(request: &mut AiRequest) {
     stravia_protocol_codec::codec::tool_correlation::normalize_request_tool_results(request);
 }
 
-fn project_instructions(
-    request: &mut AiRequest,
-    capability: MidConversationSystem,
-) -> Result<usize, CodecError> {
-    let (_, downgraded) =
-        stravia_protocol_contract::protocol::ir::instructions::apply_instruction_capability_with_downgraded_count(
-            &mut request.items,
-            capability,
-        )
-        .map_err(CodecError::invalid)?;
-    Ok(downgraded)
-}
-
 pub fn prune_request(
     egress_protocol: &str,
     capabilities: &EndpointCapabilities,
@@ -494,11 +410,8 @@ pub fn prune_request_with_diagnostics(
             model_error_kind: None,
             raw_error: None,
         })?;
-    let downgraded = project_instructions(request, capabilities.mid_conversation_system)?;
-    ProtocolTransform::prune_request_for(endpoint, capabilities, request);
-    Ok(EncodedRequestDiagnostics {
-        mid_conv_system_downgraded_count: Some(u32::try_from(downgraded).unwrap_or(u32::MAX)),
-    })
+    ProtocolTransform::prune_request_with_diagnostics(endpoint, capabilities, request)
+        .map_err(CodecError::invalid)
 }
 
 pub fn normalize_response_reasoning(response: &mut AiResponse) {
@@ -597,7 +510,7 @@ mod tests {
     use std::sync::Arc;
     use stravia_protocol_contract::protocol::ids::{
         ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
-        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
     };
     use stravia_protocol_contract::protocol::ir::{AiItem, MessageContent, Role};
 
@@ -668,6 +581,65 @@ mod tests {
         )
         .expect("gemini encode");
         assert_eq!(diag_gemini.mid_conv_system_downgraded_count, None);
+    }
+
+    #[test]
+    fn input_gaps_follow_original_items_without_changing_wire_or_diagnostics() {
+        let mut request = AiRequest::new(
+            "gpt",
+            vec![
+                msg(Role::User, "first"),
+                AiItem::configuration_update(Default::default()),
+                msg(Role::System, "inline"),
+                AiItem::unknown(json!({"type":"foreign"})),
+                msg(Role::User, "last"),
+            ],
+        );
+        request.meta.source_protocol = Some(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+        let endpoint = OPEN_RESPONSES_2026_04_24.to_string();
+        let (plain, diagnostics) =
+            encode_request_with_diagnostics(&endpoint, request.clone(), None).unwrap();
+        let (observed, observed_diagnostics) = encode_request_with_diagnostics(
+            &endpoint,
+            request,
+            Some(&json!({"include_input_gaps":true})),
+        )
+        .unwrap();
+        assert_eq!(plain.metadata, None);
+        assert_eq!(observed.metadata, Some(json!({"input_gaps":[0,1,1,2,2,3]})));
+        assert_eq!(plain.body.to_string(), observed.body.to_string());
+        assert_eq!(plain.headers, observed.headers);
+        assert_eq!(plain.path, observed.path);
+        assert_eq!(diagnostics.mid_conv_system_downgraded_count, Some(1));
+        assert_eq!(diagnostics, observed_diagnostics);
+    }
+
+    #[test]
+    fn only_chat_projects_authorized_thinking_controls() {
+        let mut request = AiRequest::new("gpt", vec![msg(Role::User, "hello")]);
+        request
+            .meta
+            .vendor
+            .egress
+            .insert("enable_thinking".into(), json!(false));
+        request
+            .meta
+            .vendor
+            .egress
+            .insert("other_control".into(), json!(true));
+        let chat = encode_request(
+            &OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1.to_string(),
+            request.clone(),
+            Some(&json!({"include_input_gaps":true})),
+        )
+        .unwrap();
+        assert_eq!(chat.metadata, None);
+        assert_eq!(chat.body["enable_thinking"], false);
+        assert!(chat.body.get("other_control").is_none());
+        let responses =
+            encode_request(&OPEN_RESPONSES_2026_04_24.to_string(), request, None).unwrap();
+        assert!(responses.body.get("enable_thinking").is_none());
+        assert!(responses.body.get("other_control").is_none());
     }
 
     #[test]
