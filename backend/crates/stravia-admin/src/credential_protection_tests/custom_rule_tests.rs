@@ -178,20 +178,21 @@ async fn postgres_custom_rule_store_contract_when_configured() {
     else {
         return;
     };
-    let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_latest(
-        &url,
-        "stravia_custom_rule_test",
-        2,
-    )
-    .await
-    .expect("isolated PostgreSQL schema");
-    assert_store_contract(&SqlCustomRuleStore::postgres(isolated.pool.clone())).await;
-    sqlx::query(LEGACY).execute(&isolated.pool).await.unwrap();
-    assert_legacy_collision(SqlCustomRuleStore::postgres(isolated.pool.clone())).await;
-    isolated
-        .close()
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[])
         .await
-        .expect("drop isolated PostgreSQL schema");
+        .expect("isolated PostgreSQL 18 database");
+    let pool = sqlx::PgPool::from_native(isolated.pool().primary().clone());
+    assert_store_contract(&SqlCustomRuleStore::postgres(pool.clone())).await;
+    sqlx::query(
+        r#"INSERT INTO credential_custom_rules(id,name,description,enabled,spec,created_at,updated_at)
+           VALUES ('custom.old1','Old','',true,'{"mode":"simple","text":"same"}',now(),now()),
+                  ('custom.old2','Other','',false,'{"mode":"simple","text":"same"}',now(),now())"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_legacy_collision(SqlCustomRuleStore::postgres(pool.clone())).await;
+    isolated.cleanup().await.expect("drop isolated database");
 }
 
 #[tokio::test]
