@@ -27,6 +27,11 @@ tasks:
         unset $local_vars || exit $?
         python3 nix/devenv-cache-seed.py run-task prepare-crates -- cargo patch-crate --force
 
+  prepare:pg-sidecar:
+    desc: Stage native PostgreSQL 18 launchers for Server and Tauri debug builds (POSIX).
+    cmds:
+      - python3 scripts/pg-sidecar/prepare_dev.py
+
   generate:hakari:
     desc: Regenerate and verify host workspace feature unification.
     deps: [prepare:crates]
@@ -111,7 +116,8 @@ tasks:
       - bun run dev:web
 
   dev:server:
-    desc: Start the Vite WebUI and standalone server in debug mode.
+    desc: Start the Vite WebUI and standalone server with PostgreSQL 18 in debug mode.
+    # dev-server.js 同时覆盖直接调用 bun run dev:server 的入口。
     deps: [install:web, build:vendors:all]
     env:
       STRAVIA_DEV_VENDOR_MANIFEST: "{{.ROOT_DIR}}/target/vendor-plugins-all/manifest.json"
@@ -120,7 +126,7 @@ tasks:
 
   dev:desktop:
     desc: Start the Stravia desktop application in Tauri development mode.
-    deps: [install:web, build:vendors:all]
+    deps: [install:web, build:vendors:all, prepare:pg-sidecar]
     env:
       STRAVIA_DEV_VENDOR_MANIFEST: "{{.ROOT_DIR}}/target/vendor-plugins-all/manifest.json"
     dir: "{{.DESKTOP_DIR}}"

@@ -11,7 +11,13 @@ use stravia_core::{
 use stravia_db::test_harness::LocalPg18Cluster;
 use stravia_server::start_http_server;
 use tokio::{process::Command, time::timeout};
-use upgrade_support::{failure, host, legacy, output, redacted, startup};
+use upgrade_support::{failure, host_command, legacy, output, redacted, startup};
+
+fn host(root: &Path) -> Result<tokio::process::Child> {
+    host_command(root, Path::new(env!("CARGO_BIN_EXE_stravia-server")))
+        .spawn()
+        .map_err(Into::into)
+}
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 const LOCK: i64 = i64::from_be_bytes(0xfdee_2353_6ff6_fdfdu64.to_be_bytes());

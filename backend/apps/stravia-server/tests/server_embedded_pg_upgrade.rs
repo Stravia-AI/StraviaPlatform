@@ -8,7 +8,7 @@ use stravia_core::data_paths::{DataPaths, sqlite_sidecar};
 use stravia_server::start_http_server;
 use stravia_worker::crypto::sha256_hex;
 use tokio::{process::Command, time::timeout};
-use upgrade_support::{failure, host, host_command, legacy, output, redacted, startup};
+use upgrade_support::{failure, host_command, legacy, output, redacted, startup};
 
 // 临时前缀与 Cargo 产物同卷，硬链接避免为每个用例复制大体积服务端。
 fn install(prefix: &Path, exe: &Path, name: &str) -> Result<std::path::PathBuf> {
@@ -19,7 +19,7 @@ fn install(prefix: &Path, exe: &Path, name: &str) -> Result<std::path::PathBuf> 
     Ok(path)
 }
 
-fn package() -> Result<tempfile::TempDir> {
+fn unbundled() -> Result<tempfile::TempDir> {
     let prefix = tempfile::tempdir_in(
         std::env::current_exe()?
             .parent()
@@ -30,6 +30,11 @@ fn package() -> Result<tempfile::TempDir> {
         Path::new(env!("CARGO_BIN_EXE_stravia-server")),
         "stravia-server",
     )?;
+    Ok(prefix)
+}
+
+fn package() -> Result<tempfile::TempDir> {
+    let prefix = unbundled()?;
     let bin = prefix.path().join("lib/stravia/pg18/bin");
     fs::create_dir_all(&bin)?;
     // Nix 的 initdb 依赖原安装目录；用普通可执行文件转发，不向服务进程传测试变量。
@@ -73,10 +78,12 @@ async fn default_binary_ignores_test_override_and_rejects_incomplete_packages() 
         fs::write(&file, "#!/bin/sh\ntouch unexpected-execution\nexit 1\n")?;
         fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
     }
-    let exe = Path::new(env!("CARGO_BIN_EXE_stravia-server"));
+    // Cargo target 可能已由 prepare:pg-sidecar 准备运行时，缺包场景必须独立。
+    let prefix = unbundled()?;
+    let exe = prefix.path().join("bin/stravia-server");
     for value in [evil.as_path(), Path::new("")] {
         let text = output(
-            host_command(root, exe)
+            host_command(root, &exe)
                 .env("STRAVIA_TEST_PG_BIN", value)
                 .spawn()?,
         )
@@ -84,8 +91,6 @@ async fn default_binary_ignores_test_override_and_rejects_incomplete_packages() 
         assert!(text.contains("has no database configuration"));
         assert!(!root.join("unexpected-execution").exists());
     }
-    let prefix = tempfile::tempdir_in(exe.parent().context("executable parent")?)?;
-    install(prefix.path(), exe, "stravia-server")?;
     let tree = prefix.path().join("lib/stravia/pg18");
     fs::create_dir_all(&tree)?;
     for name in [None, Some("postgres"), Some("pg_ctl"), Some("initdb")] {
@@ -306,8 +311,9 @@ async fn sigterm_reaps_staging_then_restart_retries_once() -> Result<()> {
     )?;
     recover(root, prefix.path(), "server configuration does not exist").await?;
     failure(root, "Restore the embedded PostgreSQL").await?;
+    let missing = unbundled()?;
     assert!(
-        output(host(root)?)
+        output(packaged_host(root, missing.path()).spawn()?)
             .await?
             .contains("Restore the embedded PostgreSQL")
     );

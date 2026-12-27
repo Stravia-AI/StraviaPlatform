@@ -74,11 +74,6 @@ pub async fn failure(root: &Path, expected: &str) -> Result<()> {
     ensure!(text.contains(expected), "expected {expected}: {text}");
     Ok(())
 }
-pub fn host(root: &Path) -> Result<tokio::process::Child> {
-    host_command(root, Path::new(env!("CARGO_BIN_EXE_stravia-server")))
-        .spawn()
-        .map_err(Into::into)
-}
 pub fn host_command(root: &Path, exe: &Path) -> Command {
     let mut command = Command::new(exe);
     command
