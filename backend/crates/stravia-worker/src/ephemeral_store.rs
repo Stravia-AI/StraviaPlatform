@@ -47,6 +47,18 @@ pub struct EphemeralStagingGuard {
     armed: bool,
 }
 
+fn cleanup_result<T>(operation: &'static str, result: std::io::Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(operation, kind = ?err.kind(), "ephemeral cleanup failed");
+            }
+            None
+        }
+    }
+}
+
 impl EphemeralStagingGuard {
     pub fn new(path: PathBuf) -> Self {
         Self { path, armed: true }
@@ -62,15 +74,10 @@ impl EphemeralStagingGuard {
 
     pub async fn cleanup(&mut self) {
         self.armed = false;
-        if let Err(err) = tokio::fs::remove_file(&self.path).await
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            tracing::debug!(
-                path = %self.path.display(),
-                error = %err,
-                "failed to remove staging file"
-            );
-        }
+        cleanup_result(
+            "remove staging file",
+            tokio::fs::remove_file(&self.path).await,
+        );
     }
 }
 
@@ -82,10 +89,10 @@ impl Drop for EphemeralStagingGuard {
         let path = self.path.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = tokio::fs::remove_file(&path).await;
+                cleanup_result("remove staging file", tokio::fs::remove_file(&path).await);
             });
         } else {
-            let _ = std::fs::remove_file(&path);
+            cleanup_result("remove staging file", std::fs::remove_file(&path));
         }
     }
 }
@@ -348,18 +355,23 @@ impl EphemeralTransferStore {
         match tokio::fs::read_dir(&staging_dir).await {
             Ok(mut entries) => {
                 while let Some(entry) = entries.next_entry().await? {
-                    let meta = match entry.metadata().await {
-                        Ok(m) => m,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => return Err(e.into()),
+                    let Some(meta) =
+                        cleanup_result("read staging metadata", entry.metadata().await)
+                    else {
+                        continue;
                     };
                     if !meta.is_file() {
                         continue;
                     }
-                    let is_stale = cutoff.is_some_and(|cut| {
-                        meta.modified().ok().is_some_and(|modified| modified <= cut)
-                    });
-                    if is_stale && tokio::fs::remove_file(entry.path()).await.is_ok() {
+                    if let Some(cut) = cutoff
+                        && cleanup_result("read staging mtime", meta.modified())
+                            .is_some_and(|modified| modified <= cut)
+                        && cleanup_result(
+                            "remove stale file",
+                            tokio::fs::remove_file(entry.path()).await,
+                        )
+                        .is_some()
+                    {
                         removed += 1;
                     }
                 }
@@ -371,7 +383,8 @@ impl EphemeralTransferStore {
         let cached_keys: Vec<String> = self.meta_cache.read().keys().cloned().collect();
         for key in cached_keys {
             if let Ok(path) = self.resolve_key_path(&key)
-                && !tokio::fs::try_exists(&path).await.unwrap_or(true)
+                && cleanup_result("check cached file", tokio::fs::try_exists(&path).await)
+                    == Some(false)
             {
                 self.meta_cache.write().remove(&key);
             }
@@ -444,6 +457,18 @@ mod tests {
                 Err(EphemeralStoreError::InvalidKey(_))
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_guard_cleans_on_drop_and_counts_only_successful_removals() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("pending");
+        std::fs::write(&path, b"partial")?;
+        drop(EphemeralStagingGuard::new(path.clone()));
+        assert!(!path.try_exists()?);
+        assert!(cleanup_result("already removed", std::fs::remove_file(path)).is_none());
+        assert!(cleanup_result("not a file", std::fs::remove_file(dir.path())).is_none());
         Ok(())
     }
 

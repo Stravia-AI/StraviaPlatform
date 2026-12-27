@@ -1122,11 +1122,9 @@ async fn list_provider_allowances(
         }
     }))
     .buffer_unordered(MAX_PARALLEL_REFRESHES)
+    .flat_map(stream::iter)
     .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
+    .await;
     results.sort_by(|left, right| {
         left.provider_name
             .cmp(&right.provider_name)

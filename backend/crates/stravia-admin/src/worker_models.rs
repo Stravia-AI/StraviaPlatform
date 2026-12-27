@@ -1404,29 +1404,11 @@ impl AdminService {
                 .is_some_and(|c| now_ms.saturating_sub(c.fetched_at) > ENGINE_SPEC_CACHE_STALE_MS);
 
             if existing.is_none() || force_refresh || needs_legacy_upgrade {
-                let if_none_match = if force_refresh || needs_legacy_upgrade {
-                    None
-                } else {
-                    existing.as_ref().and_then(|c| c.etag.as_deref())
-                };
                 match upstream
-                    .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, tag, if_none_match)
+                    .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, tag, None)
                     .await
                 {
-                    Ok(Some(bundle)) => {
-                        let saved = workers_store
-                            .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
-                                engine_id: bundle.engine_id,
-                                engine_tag: bundle.engine_tag,
-                                specs_json: bundle.specs_json,
-                                licenses_json: bundle.licenses_json,
-                                etag: bundle.etag,
-                                source_kind: bundle.source_kind,
-                                fetched_at: chrono::Utc::now().timestamp_millis(),
-                            })
-                            .await?;
-                        Some(saved)
-                    }
+                    Ok(Some(bundle)) => Some(save_engine_specs(workers_store, bundle).await?),
                     Ok(None) => existing, // HTTP 304 Not Modified
                     Err(_) => {
                         tracing::warn!(
@@ -1452,22 +1434,21 @@ impl AdminService {
                     let bg_tag = tag.clone();
                     let bg_etag = existing.as_ref().and_then(|c| c.etag.clone());
                     tokio::spawn(async move {
-                        if let Ok(Some(bundle)) = bg_upstream
+                        match bg_upstream
                             .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, &bg_tag, bg_etag.as_deref())
                             .await
                         {
-                            let _ = bg_storage
-                                .workers()
-                                .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
-                                    engine_id: bundle.engine_id,
-                                    engine_tag: bundle.engine_tag,
-                                    specs_json: bundle.specs_json,
-                                    licenses_json: bundle.licenses_json,
-                                    etag: bundle.etag,
-                                    source_kind: bundle.source_kind,
-                                    fetched_at: chrono::Utc::now().timestamp_millis(),
-                                })
-                                .await;
+                            Ok(Some(bundle)) => {
+                                if save_engine_specs(bg_storage.workers(), bundle)
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::warn!("background engine spec cache write failed");
+                                }
+                            }
+                            // No conditional touch: rewriting a 304 snapshot could undo a concurrent refresh.
+                            Ok(None) => {}
+                            Err(_) => tracing::warn!("background engine specs fetch failed"),
                         }
                     });
                 }
@@ -2650,6 +2631,23 @@ impl AdminService {
     }
 }
 
+async fn save_engine_specs(
+    store: &dyn stravia_worker::WorkerStore,
+    bundle: stravia_worker::UpstreamEngineSpecsBundle,
+) -> anyhow::Result<stravia_worker::WorkerEngineSpecCacheRecord> {
+    store
+        .upsert_engine_spec_cache(UpsertWorkerEngineSpecCache {
+            engine_id: bundle.engine_id,
+            engine_tag: bundle.engine_tag,
+            specs_json: bundle.specs_json,
+            licenses_json: bundle.licenses_json,
+            etag: bundle.etag,
+            source_kind: bundle.source_kind,
+            fetched_at: chrono::Utc::now().timestamp_millis(),
+        })
+        .await
+}
+
 fn fit_rank(tier: HardwareFitTier) -> u8 {
     match tier {
         HardwareFitTier::Recommended => 0,
@@ -3540,6 +3538,51 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_write_failure_preserves_previous_snapshot() -> anyhow::Result<()> {
+        use axum::{Json, Router};
+        use stravia_worker::{GitHubAudioCppSource, WorkerEngineUpstreamSource, WorkerStore};
+
+        let app = Router::new().fallback(|| async {
+            (
+                [("etag", "\"new\"")],
+                Json(serde_json::json!({"tree":[],"truncated":false})),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let source = GitHubAudioCppSource::with_base_urls(
+            reqwest::Client::new(),
+            &base,
+            &base,
+            &base,
+            &base,
+        );
+        let bundle = source
+            .fetch_engine_specs(ENGINE_ID_AUDIO_CPP, "v1", None)
+            .await?
+            .unwrap();
+        server.abort();
+        let pool = stravia_core::test_support::migrated_sqlite_pool_unleased().await?;
+        let storage = stravia_core::storage::SqliteStorage::from_pool(pool.clone());
+        let mut previous = bundle.clone();
+        previous.etag = Some("\"old\"".into());
+        previous.specs_json = serde_json::json!([{"family":"existing"}]);
+        let saved = save_engine_specs(&storage, previous).await?;
+        sqlx::query("CREATE TRIGGER reject_refresh BEFORE UPDATE ON worker_engine_spec_caches BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+            .execute(&pool).await?;
+        assert!(save_engine_specs(&storage, bundle).await.is_err());
+        let cached = storage
+            .get_engine_spec_cache(ENGINE_ID_AUDIO_CPP, "v1")
+            .await?
+            .unwrap();
+        assert_eq!(cached.etag, saved.etag);
+        assert_eq!(cached.specs_json, saved.specs_json);
+        assert_eq!(cached.fetched_at, saved.fetched_at);
+        Ok(())
+    }
 
     fn sample_hardware(gpu_vram_gb: Option<u64>, ram_gb: u64) -> HardwareSnapshot {
         HardwareSnapshot {
