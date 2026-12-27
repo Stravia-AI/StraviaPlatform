@@ -312,14 +312,13 @@ fn conversation_affinity_cache_key(
 }
 
 fn has_follow_up(request: &AiRequest) -> bool {
-    let mut items = request.items.iter();
-    items.any(|item| {
-        item.role == Role::Assistant
-            && !item.is_compaction_trigger()
-            && !item.is_compaction()
-            && !item.is_configuration_update()
-            && item.unknown_ref().is_none()
-    }) && items.any(|item| matches!(item.role, Role::User | Role::Tool))
+    let mut items = request.items.iter().filter(|item| {
+        !stravia_protocol_codec::ir_semantics::item_kind(item)
+            .semantics()
+            .standalone
+    });
+    items.any(|item| item.role == Role::Assistant)
+        && items.any(|item| matches!(item.role, Role::User | Role::Tool))
 }
 
 fn record_estimated_bytes(record: &CacheAffinityRecord) -> usize {
@@ -384,6 +383,25 @@ mod tests {
 
     fn prefix(request: &AiRequest) -> CanonicalPrefixView {
         CanonicalPrefixView::from_request(request.clone())
+    }
+
+    #[test]
+    fn agent_message_is_neither_an_assistant_reply_nor_new_user_input() {
+        use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart};
+
+        for index in [1, 2] {
+            let mut history = request(&["question", "reply", "more"]);
+            history.items[index].content =
+                MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    AgentMessageBlock {
+                        id: None,
+                        author: None,
+                        recipient: None,
+                        content: vec![AgentMessagePart::Text("agent note".into())],
+                    },
+                ))]);
+            assert!(!has_follow_up(&history), "agent message at {index}");
+        }
     }
 
     #[tokio::test]

@@ -1289,6 +1289,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn offline_search_rejection_keeps_status_and_code_in_websocket_error() {
+        let event = error_body(422, "unsupported_feature", "external_web_access=false");
+        assert_eq!(event["type"], "error");
+        assert_eq!(event["status"], 422);
+        assert_eq!(event["error"]["type"], "invalid_request");
+        assert_eq!(event["error"]["code"], "unsupported_feature");
+    }
+
     #[tokio::test]
     async fn websocket_errors_include_the_http_style_status() {
         let (tx, mut rx) = mpsc::channel(1);

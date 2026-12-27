@@ -95,120 +95,12 @@ pub(crate) fn record_unknown_fields(
     endpoint: stravia_runtime_contract::protocol::ids::ProtocolEndpoint,
     body: &Value,
 ) {
-    use stravia_runtime_contract::protocol::ids::Protocol;
-
     let Some(map) = body.as_object() else {
         return;
     };
-    let known: &[&str] = match endpoint.protocol {
-        Protocol::OpenAICompatible => &[
-            "model",
-            "messages",
-            "stream",
-            "stream_options",
-            "temperature",
-            "top_p",
-            "max_tokens",
-            "max_completion_tokens",
-            "stop",
-            "presence_penalty",
-            "frequency_penalty",
-            "logit_bias",
-            "logprobs",
-            "top_logprobs",
-            "n",
-            "seed",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "response_format",
-            "reasoning_effort",
-            "reasoning",
-            "user",
-            "metadata",
-            "store",
-            "service_tier",
-            "modalities",
-            "audio",
-            "prediction",
-            "web_search_options",
-            "verbosity",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-        ],
-        Protocol::AnthropicMessages => &[
-            "model",
-            "messages",
-            "system",
-            "max_tokens",
-            "stream",
-            "temperature",
-            "top_p",
-            "top_k",
-            "stop_sequences",
-            "tools",
-            "tool_choice",
-            "thinking",
-            "metadata",
-            "service_tier",
-            "output_config",
-            "context_management",
-            "container",
-            "mcp_servers",
-        ],
-        Protocol::GoogleGemini => &[
-            "contents",
-            "systemInstruction",
-            "system_instruction",
-            "generationConfig",
-            "generation_config",
-            "safetySettings",
-            "safety_settings",
-            "tools",
-            "toolConfig",
-            "tool_config",
-            "cachedContent",
-            "cached_content",
-            "labels",
-        ],
-        _ => &[
-            // Open Responses
-            "model",
-            "input",
-            "instructions",
-            "previous_response_id",
-            "conversation",
-            "stream",
-            "stream_options",
-            "temperature",
-            "top_p",
-            "top_logprobs",
-            "max_output_tokens",
-            "max_tool_calls",
-            "tools",
-            "tool_choice",
-            "parallel_tool_calls",
-            "reasoning",
-            "text",
-            "truncation",
-            "store",
-            "background",
-            "metadata",
-            "include",
-            "user",
-            "service_tier",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-            "safety_identifier",
-            "context_management",
-            "client_metadata",
-            "generate",
-            "prompt",
-        ],
-    };
     let mut paths = Vec::new();
     for key in map.keys() {
-        if !known.contains(&key.as_str()) {
+        if !known_top_level_key(endpoint, key) {
             let escaped = key.replace('~', "~0").replace('/', "~1");
             paths.push(format!("/{escaped}"));
             if paths.len() >= 32 {
@@ -219,6 +111,32 @@ pub(crate) fn record_unknown_fields(
     if !paths.is_empty() {
         observer.set_unknown_field_paths(paths);
     }
+}
+
+fn known_top_level_key(endpoint: ProtocolId, key: &str) -> bool {
+    use stravia_protocol_codec::codec::{anthropic, google, open_responses, openai};
+    use stravia_runtime_contract::protocol::ids::Protocol;
+
+    let known = match endpoint.protocol {
+        Protocol::OpenAICompatible => openai::compatible::decoder::KNOWN_TOP_LEVEL_KEYS,
+        Protocol::AnthropicMessages => anthropic::messages::decoder::KNOWN_TOP_LEVEL_KEYS,
+        // 图像路由与文本解码共用入口；仅图像请求解析器还接受此别名。
+        Protocol::GoogleGemini if key == "generation_config" => return true,
+        Protocol::GoogleGemini => google::gemini::decoder::KNOWN_TOP_LEVEL_KEYS,
+        Protocol::OpenResponses => open_responses::decoder::KNOWN_TOP_LEVEL_KEYS,
+        _ => return false,
+    };
+    known.contains(&key)
+}
+
+#[test]
+fn gemini_ingress_recognizes_image_config_alias_but_not_unread_snake_case_keys() {
+    use stravia_runtime_contract::protocol::ids::GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA as GEMINI;
+
+    assert!(known_top_level_key(GEMINI, "generationConfig"));
+    assert!(known_top_level_key(GEMINI, "generation_config"));
+    assert!(!known_top_level_key(GEMINI, "system_instruction"));
+    assert!(!known_top_level_key(GEMINI, "tool_config"));
 }
 
 pub(crate) fn take_rejection_observer(response: &mut Response) -> Option<IngressObserver> {

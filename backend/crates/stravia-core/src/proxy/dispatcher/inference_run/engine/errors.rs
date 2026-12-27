@@ -323,6 +323,55 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn offline_search_hook_rejection_preserves_422_and_unsupported_feature() {
+        use stravia_runtime_contract::hook::{HookControl, HookRejection};
+        use stravia_runtime_contract::protocol::ids::{
+            ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+            OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        };
+
+        for ingress in [
+            OPEN_RESPONSES_2026_04_24,
+            OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            ANTHROPIC_MESSAGES_2023_06_01,
+            GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        ] {
+            let control = HookControl::Reject(HookRejection {
+                status: 422,
+                code: "unsupported_feature".into(),
+                message: "Offline search unavailable (external_web_access=false)".into(),
+            });
+            let response = crate::proxy::error_envelope::project(
+                render_hook_control(control, ingress, false),
+                ingress.protocol,
+            );
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let error = &body["error"];
+            if ingress.protocol == Protocol::GoogleGemini {
+                assert_eq!(error["code"], 422);
+                assert_eq!(error["status"], "INVALID_ARGUMENT");
+                assert_eq!(error["details"][0]["reason"], "unsupported_feature");
+            } else {
+                assert_eq!(error["code"], "unsupported_feature");
+                if ingress.protocol == Protocol::AnthropicMessages {
+                    assert_eq!(body["type"], "error");
+                }
+                if ingress.protocol == Protocol::OpenResponses {
+                    assert_eq!(error["type"], "invalid_request");
+                } else {
+                    assert_eq!(error["type"], "invalid_request_error");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn model_turn_rejections_keep_codes_and_retry_hints() {
         use stravia_runtime_contract::model_turn::ModelTurnError;
         for (code, status) in [

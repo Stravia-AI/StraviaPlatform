@@ -1127,10 +1127,9 @@ fn stamp_canonical_item_metadata(context: &CompletionContext, response: &mut AiR
 fn stamp_canonical_item_metadata_with_id(response_id: &str, response: &mut AiResponse) {
     let terminal_item_status = response_item_default_status(response);
     for (index, item) in response.items.iter_mut().enumerate() {
-        if item.agent_message_ref().is_some()
-            || item.is_compaction()
-            || item.is_compaction_trigger()
-            || item.is_configuration_update()
+        if stravia_protocol_codec::ir_semantics::item_kind(item)
+            .semantics()
+            .native_output
         {
             continue;
         }
