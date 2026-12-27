@@ -1,55 +1,23 @@
-use std::sync::Arc;
-
-use async_trait::async_trait;
-use tokio::sync::RwLock;
+use stravia_runtime_contract::SettingsStore;
 
 use super::{ResolvedWebSearchBackend, WebSearchBackendDraft, WebSearchConfig, WebSearchError};
 
 pub const WEB_SEARCH_CONFIG_KEY: &str = "web_search_config";
 
-#[async_trait]
-pub trait WebSearchConfigStore: Send + Sync {
-    async fn load(&self) -> Result<WebSearchConfig, WebSearchError>;
-    async fn load_for_principal(
-        &self,
-        _principal: &stravia_runtime_contract::Principal,
-    ) -> Result<WebSearchConfig, WebSearchError> {
-        self.load().await
-    }
+pub struct SettingsWebSearchConfigStore<'a> {
+    storage: &'a dyn SettingsStore,
 }
 
-#[derive(Clone)]
-pub struct MemoryWebSearchConfigStore {
-    config: Arc<RwLock<WebSearchConfig>>,
-}
-
-impl MemoryWebSearchConfigStore {
-    pub fn new(config: WebSearchConfig) -> Self {
-        Self {
-            config: Arc::new(RwLock::new(config)),
-        }
-    }
-
-    pub async fn replace(&self, config: WebSearchConfig) {
-        *self.config.write().await = config;
-    }
-}
-
-#[async_trait]
-impl WebSearchConfigStore for MemoryWebSearchConfigStore {
-    async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
-        Ok(self.config.read().await.clone())
-    }
-}
-
-#[derive(Clone)]
-pub struct SettingsWebSearchConfigStore {
-    storage: Arc<dyn crate::host::SearchSettingsHost>,
-}
-
-impl SettingsWebSearchConfigStore {
-    pub fn new(storage: Arc<dyn crate::host::SearchSettingsHost>) -> Self {
+impl<'a> SettingsWebSearchConfigStore<'a> {
+    pub fn new(storage: &'a dyn SettingsStore) -> Self {
         Self { storage }
+    }
+
+    fn save_error() -> WebSearchError {
+        WebSearchError::new(
+            "config_unavailable",
+            "Web Search configuration could not be saved",
+        )
     }
 
     fn encode(config: &WebSearchConfig) -> Result<String, WebSearchError> {
@@ -66,29 +34,25 @@ impl SettingsWebSearchConfigStore {
         config: &WebSearchConfig,
     ) -> Result<bool, WebSearchError> {
         self.storage
-            .compare_and_set(WEB_SEARCH_CONFIG_KEY, expected, &Self::encode(config)?)
+            .compare_and_set(
+                WEB_SEARCH_CONFIG_KEY,
+                expected,
+                &Self::encode(config)?,
+                None,
+            )
             .await
+            .map_err(|_| Self::save_error())
     }
     pub async fn save(&self, config: &WebSearchConfig) -> Result<(), WebSearchError> {
         self.storage
             .set(WEB_SEARCH_CONFIG_KEY, &Self::encode(config)?)
             .await
-            .map_err(|_| {
-                WebSearchError::new(
-                    "config_unavailable",
-                    "Web Search configuration could not be saved",
-                )
-            })
+            .map_err(|_| Self::save_error())
     }
-}
-
-#[async_trait]
-impl WebSearchConfigStore for SettingsWebSearchConfigStore {
-    async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
+    pub async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
         self.snapshot().await.map(|(config, _)| config)
     }
-}
-impl SettingsWebSearchConfigStore {
+
     // CAS 必须比较读到的原始文本，不能用重新序列化后的字段顺序或默认值。
     pub(crate) async fn snapshot(
         &self,

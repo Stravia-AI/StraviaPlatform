@@ -199,14 +199,12 @@ impl Storage for ControlledStorage {
 async fn feature_settings_reuse_misses_and_refresh_after_writes() -> anyhow::Result<()> {
     use crate::media::stt_bridge::{load_audio_config, save_audio_config};
     use stravia_media::{AudioUnderstandingConfig, AudioUnderstandingMode};
-    use stravia_web_search::{SettingsWebSearchConfigStore, WebSearchConfig, WebSearchConfigStore};
+    use stravia_web_search::{SettingsWebSearchConfigStore, WebSearchConfig};
 
     let (_directory, _pool, source) = super::tests::source().await?;
     let controlled = Arc::new(ControlledStorage::new(source));
     let config = RuntimeConfig::attach(controlled.clone()).await?;
-    let search = SettingsWebSearchConfigStore::new(Arc::new(
-        crate::web_search::host::SearchSettings(config.clone()),
-    ));
+    let search = SettingsWebSearchConfigStore::new(config.settings());
     let reads = || controlled.settings_reads.load(Ordering::Relaxed);
     let initial = search.load().await?;
     let before = reads();

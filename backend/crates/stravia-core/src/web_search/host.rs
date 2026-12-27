@@ -1,51 +1,11 @@
 use async_trait::async_trait;
 use std::sync::Arc;
 use stravia_runtime_contract::Principal;
-use stravia_web_search::{
-    SettingsWebSearchConfigStore, WebSearchConfig, WebSearchConfigStore, WebSearchError,
-    WebSearchRunner, host::*,
-};
+use stravia_web_search::{WebSearchConfig, WebSearchError, WebSearchRunner, host::*};
 
 pub struct SearchHost(pub crate::Gateway);
-pub(crate) struct SearchSettings(pub(crate) crate::storage::DynStorage);
 #[async_trait]
-impl SearchSettingsHost for SearchSettings {
-    async fn get(&self, key: &str) -> Result<Option<String>, WebSearchError> {
-        self.0.settings().get(key).await.map_err(|_| {
-            WebSearchError::new(
-                "config_unavailable",
-                "Web Search configuration is unavailable",
-            )
-        })
-    }
-    async fn compare_and_set(
-        &self,
-        key: &str,
-        expected: Option<&str>,
-        value: &str,
-    ) -> Result<bool, WebSearchError> {
-        self.0
-            .settings()
-            .compare_and_set(key, expected, value, None)
-            .await
-            .map_err(|_| {
-                WebSearchError::new(
-                    "config_unavailable",
-                    "Web Search configuration could not be saved",
-                )
-            })
-    }
-    async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError> {
-        self.0.settings().set(key, value).await.map_err(|_| {
-            WebSearchError::new(
-                "config_unavailable",
-                "Web Search configuration could not be saved",
-            )
-        })
-    }
-}
-#[async_trait]
-impl PublicSearchHost for SearchHost {
+impl WebSearchHost for SearchHost {
     async fn authorize(&self, principal: &Principal) -> Option<SearchAccess> {
         if principal.cli_identity().is_some() {
             self.0
@@ -67,11 +27,6 @@ impl PublicSearchHost for SearchHost {
     async fn runner_ready(&self) -> bool {
         self.0.web_search_runner_state.read().await.is_some()
     }
-    async fn config(&self) -> Result<WebSearchConfig, WebSearchError> {
-        SettingsWebSearchConfigStore::new(Arc::new(SearchSettings(self.0.storage.clone())))
-            .load()
-            .await
-    }
     async fn config_for_principal(
         &self,
         principal: &Principal,
@@ -87,30 +42,7 @@ impl PublicSearchHost for SearchHost {
             .await
             .map_err(|_| WebSearchError::new("web_search_unavailable", "Web Search is unavailable"))
     }
-}
 
-pub(crate) struct ProjectWebSearchConfigStore(pub(crate) crate::Gateway);
-
-#[async_trait]
-impl WebSearchConfigStore for ProjectWebSearchConfigStore {
-    async fn load(&self) -> Result<WebSearchConfig, WebSearchError> {
-        SettingsWebSearchConfigStore::new(Arc::new(SearchSettings(self.0.storage.clone())))
-            .load()
-            .await
-    }
-
-    async fn load_for_principal(
-        &self,
-        principal: &Principal,
-    ) -> Result<WebSearchConfig, WebSearchError> {
-        self.0
-            .effective_project_config()
-            .resolve_web_search_for_principal(principal)
-            .await
-    }
-}
-#[async_trait]
-impl ExternalSearchHost for SearchHost {
     async fn execute_external_search(
         &self,
         principal: &Principal,
@@ -214,8 +146,8 @@ fn external_error(code: &'static str, message: &'static str) -> WebSearchError {
 }
 #[async_trait]
 impl SearchAdminHost for SearchHost {
-    fn settings(&self) -> Arc<dyn SearchSettingsHost> {
-        Arc::new(SearchSettings(self.0.storage.clone()))
+    fn settings(&self) -> &dyn stravia_runtime_contract::SettingsStore {
+        self.0.storage.settings()
     }
     fn config_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.0.route_media_mutation.clone()

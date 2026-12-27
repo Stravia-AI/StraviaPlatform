@@ -241,13 +241,8 @@ pub async fn configure_gateway_extensions(
         )));
     }
     let search_runner = stravia_web_search::WebSearchRunner::new(
-        Arc::new(web_search::host::ProjectWebSearchConfigStore(
-            gateway.background_clone(),
-        )),
+        Arc::new(web_search::host::SearchHost(gateway.clone())),
         Arc::clone(&gateway.turn_chains),
-        Arc::new(stravia_web_search::ExternalSearchBackend::new(Arc::new(
-            web_search::host::SearchHost(gateway.clone()),
-        ))),
         Arc::new(GatewayWebSearchAuthorizer {
             gateway: gateway.clone(),
         }),

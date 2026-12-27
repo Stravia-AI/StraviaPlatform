@@ -9,7 +9,6 @@
 //! Project override = OFF disables the capability only for that Project.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -21,8 +20,7 @@ use stravia_runtime_contract::Principal;
 use stravia_runtime_contract::agent::{AgentDefinitionConfig, AgentDefinitionId};
 use stravia_runtime_contract::thinking::ThinkingLevel;
 use stravia_web_search::{
-    SettingsWebSearchConfigStore, WebSearchBackendDraft, WebSearchConfig, WebSearchConfigStore,
-    WebSearchError,
+    SettingsWebSearchConfigStore, WebSearchBackendDraft, WebSearchConfig, WebSearchError,
 };
 
 use crate::Gateway;
@@ -364,11 +362,9 @@ impl EffectiveProjectConfigResolver {
         &self,
         project_id: &str,
     ) -> Result<WebSearchConfig, WebSearchError> {
-        let global = SettingsWebSearchConfigStore::new(Arc::new(
-            crate::web_search::host::SearchSettings(self.gateway.storage.clone()),
-        ))
-        .load()
-        .await?;
+        let global = SettingsWebSearchConfigStore::new(self.gateway.storage.settings())
+            .load()
+            .await?;
         let overrides = self.load_overrides(project_id).await.map_err(|error| {
             tracing::warn!(
                 project_id,
@@ -391,9 +387,7 @@ impl EffectiveProjectConfigResolver {
         if !include_search && let Some(fetch) = fetch {
             return Ok((fetch.enabled, None));
         }
-        let global = SettingsWebSearchConfigStore::new(Arc::new(
-            crate::web_search::host::SearchSettings(self.gateway.storage.clone()),
-        ));
+        let global = SettingsWebSearchConfigStore::new(self.gateway.storage.settings());
         let search = match global.load().await {
             Ok(config) => merge_web_search(config, &overrides.web_search),
             Err(error) => {
@@ -584,12 +578,10 @@ impl EffectiveProjectConfigResolver {
             .context("project not found")?;
         let overrides = ProjectFeatureOverrides::from_json(&project.feature_overrides)?;
 
-        let global_web_search = SettingsWebSearchConfigStore::new(Arc::new(
-            crate::web_search::host::SearchSettings(self.gateway.storage.clone()),
-        ))
-        .load()
-        .await
-        .map_err(|e| anyhow::anyhow!(e.message))?;
+        let global_web_search = SettingsWebSearchConfigStore::new(self.gateway.storage.settings())
+            .load()
+            .await
+            .map_err(|e| anyhow::anyhow!(e.message))?;
         let global_web_search_enabled = global_web_search.enabled;
         let web_search = merge_web_search(global_web_search, &overrides.web_search);
 

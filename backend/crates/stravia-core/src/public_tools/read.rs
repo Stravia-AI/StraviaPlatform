@@ -33,7 +33,7 @@ use stravia_web_access_contract::read_path::{
     ContinuationTarget, ReadInput, ReadOptions, ReadTarget, SearchSourcePath, decode_read_input,
     decode_read_input_ref, input_schema, is_history_path, model_input_schema, parse_read_input,
 };
-use stravia_web_search::host::PublicSearchHost;
+use stravia_web_search::host::WebSearchHost;
 use tokio::io::AsyncReadExt;
 
 pub(crate) const TOOL_ID: &str = "stravia-read";

@@ -590,17 +590,15 @@ impl stravia_web_access::WebProviderAdapter for RecordingFetchAdapter {
 }
 
 pub(crate) async fn enable_web_search_gate(gateway: &crate::Gateway, enabled: bool) {
-    stravia_web_search::SettingsWebSearchConfigStore::new(Arc::new(
-        crate::web_search::host::SearchSettings(gateway.storage.clone()),
-    ))
-    .save(&stravia_web_search::WebSearchConfig {
-        revision: 1,
-        enabled,
-        backend: None,
-        updated_at: "2026-11-30T00:00:00Z".into(),
-    })
-    .await
-    .expect("save Web Search gate");
+    stravia_web_search::SettingsWebSearchConfigStore::new(gateway.storage.settings())
+        .save(&stravia_web_search::WebSearchConfig {
+            revision: 1,
+            enabled,
+            backend: None,
+            updated_at: "2026-11-30T00:00:00Z".into(),
+        })
+        .await
+        .expect("save Web Search gate");
 }
 
 async fn commit_search_turn(

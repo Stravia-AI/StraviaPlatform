@@ -61,7 +61,7 @@ pub use settings::{
     get_hub_credential_secret, get_hub_credential_summaries, load_instance_id,
     preserve_hub_credential, set_hub_credential,
 };
-pub use store::{DynWorkerStorage, SettingsStore, WorkerStorage, WorkerStore};
+pub use store::{DynWorkerStorage, WorkerStorage, WorkerStore};
 pub use streams::{
     ConsumedStreamDelivery, CoreStreamReceiver, IssuedStreamToken, OpenStreamRequest,
     OpenedCoreStream, PreparedCoreStream, StreamTokenBinding, StreamTokenError, WorkerStreamBroker,

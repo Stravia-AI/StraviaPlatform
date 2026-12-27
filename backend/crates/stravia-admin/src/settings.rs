@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::Context;
-use stravia_worker::SettingsStore;
+use stravia_runtime_contract::SettingsStore;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {

@@ -28,7 +28,7 @@ pub const PUBLIC_WEB_SEARCH_TOOL_ID: &str = "stravia-read";
 pub const PUBLIC_WEB_SEARCH_TOOL_NAME: &str = "StraviaRead";
 const MAX_PUBLIC_DEADLINE: Duration = PUBLIC_BOUNDED_TOOL_EXECUTION_LIMIT;
 
-pub fn hook(gateway: Arc<dyn crate::host::PublicSearchHost>) -> Arc<dyn Hook> {
+pub fn hook(gateway: Arc<dyn crate::host::WebSearchHost>) -> Arc<dyn Hook> {
     Arc::new(WebSearchHook { gateway })
 }
 
@@ -39,15 +39,12 @@ pub struct PublicSearchRequest {
     pub allowed_domains: Option<Vec<String>>,
 }
 
-pub async fn is_available(
-    gateway: &dyn crate::host::PublicSearchHost,
-    principal: &Principal,
-) -> bool {
+pub async fn is_available(gateway: &dyn crate::host::WebSearchHost, principal: &Principal) -> bool {
     authorized_search_access(gateway, principal).await.is_some()
 }
 
 async fn authorized_search_access(
-    gateway: &dyn crate::host::PublicSearchHost,
+    gateway: &dyn crate::host::WebSearchHost,
     principal: &Principal,
 ) -> Option<crate::host::SearchAccess> {
     let access = gateway.authorize(principal).await?;
@@ -59,7 +56,7 @@ async fn authorized_search_access(
 }
 
 pub async fn execute_request(
-    gateway: &dyn crate::host::PublicSearchHost,
+    gateway: &dyn crate::host::WebSearchHost,
     request: PublicSearchRequest,
     principal: Principal,
     cancellation: stravia_runtime_contract::CancellationToken,
@@ -126,7 +123,7 @@ fn unavailable_error() -> WebSearchError {
 }
 
 struct WebSearchHook {
-    gateway: Arc<dyn crate::host::PublicSearchHost>,
+    gateway: Arc<dyn crate::host::WebSearchHost>,
 }
 
 impl Hook for WebSearchHook {
@@ -153,7 +150,7 @@ impl Hook for WebSearchHook {
 }
 
 struct WebSearchHookSession {
-    gateway: Arc<dyn crate::host::PublicSearchHost>,
+    gateway: Arc<dyn crate::host::WebSearchHost>,
     principal: Principal,
     resolved: bool,
     supports_index: bool,
@@ -676,7 +673,7 @@ mod tests {
     struct ReadySearchHost(bool);
 
     #[async_trait]
-    impl crate::host::PublicSearchHost for ReadySearchHost {
+    impl crate::host::WebSearchHost for ReadySearchHost {
         async fn authorize(&self, _principal: &Principal) -> Option<crate::host::SearchAccess> {
             self.0.then_some(crate::host::SearchAccess {
                 transparent_injection_enabled: false,
@@ -687,11 +684,25 @@ mod tests {
             true
         }
 
-        async fn config(&self) -> Result<crate::WebSearchConfig, crate::WebSearchError> {
+        async fn config_for_principal(
+            &self,
+            _: &Principal,
+        ) -> Result<crate::WebSearchConfig, crate::WebSearchError> {
             Ok(crate::WebSearchConfig {
                 enabled: true,
                 ..Default::default()
             })
+        }
+
+        async fn execute_external_search(
+            &self,
+            _: &Principal,
+            _: &str,
+            _: stravia_vendor_sdk::SearchRequest,
+            _: stravia_runtime_contract::CancellationToken,
+            _: std::time::Instant,
+        ) -> Result<crate::host::ExternalSearchExecution, crate::WebSearchError> {
+            unreachable!("入口预检不执行搜索")
         }
 
         async fn runner(&self) -> Result<WebSearchRunner, crate::WebSearchError> {

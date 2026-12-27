@@ -224,19 +224,17 @@ async fn media_only_injection_rejects_guessed_search_before_research_execution()
         )
         .await
         .expect("enable Media Understanding");
-    stravia_web_search::SettingsWebSearchConfigStore::new(std::sync::Arc::new(
-        crate::web_search::host::SearchSettings(gateway.storage.clone()),
-    ))
-    .save(&stravia_web_search::WebSearchConfig {
-        revision: 1,
-        enabled: true,
-        backend: Some(stravia_web_search::WebSearchBackendDraft::External {
-            route_id: Some("read-scope-search".into()),
-        }),
-        updated_at: "2026-08-17T00:00:00Z".into(),
-    })
-    .await
-    .expect("enable Networking globally");
+    stravia_web_search::SettingsWebSearchConfigStore::new(gateway.storage.settings())
+        .save(&stravia_web_search::WebSearchConfig {
+            revision: 1,
+            enabled: true,
+            backend: Some(stravia_web_search::WebSearchBackendDraft::External {
+                route_id: Some("read-scope-search".into()),
+            }),
+            updated_at: "2026-08-17T00:00:00Z".into(),
+        })
+        .await
+        .expect("enable Networking globally");
     admin
         .update_project_web_search_override(
             crate::db::models::DEFAULT_PROJECT_ID,

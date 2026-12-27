@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::host::SearchAdminHost;
 use crate::{
     ResolvedWebSearchBackend, SettingsWebSearchConfigStore, WebSearchBackendDraft, WebSearchConfig,
-    WebSearchConfigStore, resolve_enabled_config,
+    resolve_enabled_config,
 };
 
 pub struct SearchAdmin {
@@ -201,9 +201,10 @@ impl SearchAdmin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SearchRoute, SearchSettingsHost};
-    use crate::{WebSearchBackendDraft, WebSearchError};
+    use crate::WebSearchBackendDraft;
+    use crate::host::SearchRoute;
     use std::collections::HashMap;
+    use stravia_runtime_contract::{SettingsResult, SettingsStore};
     use tokio::sync::{Mutex, RwLock};
 
     #[derive(Default)]
@@ -212,8 +213,8 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl SearchSettingsHost for TestSettings {
-        async fn get(&self, key: &str) -> Result<Option<String>, WebSearchError> {
+    impl SettingsStore for TestSettings {
+        async fn get(&self, key: &str) -> SettingsResult<Option<String>> {
             Ok(self.values.read().await.get(key).cloned())
         }
 
@@ -222,7 +223,9 @@ mod tests {
             key: &str,
             expected: Option<&str>,
             value: &str,
-        ) -> Result<bool, WebSearchError> {
+            companion: Option<(&str, Option<&str>)>,
+        ) -> SettingsResult<bool> {
+            assert!(companion.is_none());
             let mut values = self.values.write().await;
             if values.get(key).map(String::as_str) != expected {
                 return Ok(false);
@@ -230,13 +233,55 @@ mod tests {
             values.insert(key.into(), value.into());
             Ok(true)
         }
-        async fn set(&self, key: &str, value: &str) -> Result<(), WebSearchError> {
+        async fn publish_revision(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: &[(&str, &str)],
+        ) -> SettingsResult<bool> {
+            unreachable!("搜索配置仅用单键 CAS 发布")
+        }
+        async fn get_or_insert(&self, _: &str, _: &str) -> SettingsResult<String> {
+            unreachable!("读取搜索配置不会写入默认值")
+        }
+        async fn set(&self, key: &str, value: &str) -> SettingsResult<()> {
             self.values
                 .write()
                 .await
                 .insert(key.to_string(), value.to_string());
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_cas_preserves_raw_text_and_rejects_stale_writes() {
+        let settings = TestSettings::default();
+        let store = SettingsWebSearchConfigStore::new(&settings);
+        let raw = format!(
+            "  {}",
+            serde_json::to_string(&WebSearchConfig::default()).unwrap()
+        );
+        settings
+            .set(crate::WEB_SEARCH_CONFIG_KEY, &raw)
+            .await
+            .unwrap();
+        let (mut config, expected) = store.snapshot().await.unwrap();
+        assert_eq!(expected.as_deref(), Some(raw.as_str()));
+        config.revision += 1;
+        assert!(
+            store
+                .save_if_current(expected.as_deref(), &config)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .save_if_current(expected.as_deref(), &WebSearchConfig::default())
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.load().await.unwrap().revision, config.revision);
     }
 
     struct TestAdminHost {
@@ -257,8 +302,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SearchAdminHost for TestAdminHost {
-        fn settings(&self) -> Arc<dyn SearchSettingsHost> {
-            self.settings.clone()
+        fn settings(&self) -> &dyn SettingsStore {
+            self.settings.as_ref()
         }
 
         fn config_lock(&self) -> Arc<Mutex<()>> {
@@ -322,7 +367,7 @@ mod tests {
         config.backend = Some(WebSearchBackendDraft::External {
             route_id: Some("missing".into()),
         });
-        SettingsWebSearchConfigStore::new(settings)
+        SettingsWebSearchConfigStore::new(settings.as_ref())
             .save(&config)
             .await
             .unwrap();

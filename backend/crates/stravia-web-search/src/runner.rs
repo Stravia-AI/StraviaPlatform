@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use super::config::{WebSearchConfigStore, resolve_enabled_config};
+use super::config::resolve_enabled_config;
+use super::host::WebSearchHost;
 use super::{
     ResolvedWebSearchBackend, SearchCompletion, SearchReport, SearchSource, SearchTurnId,
     WebSearchBackendKind, WebSearchError, WebSearchEvent, WebSearchInput, WebSearchPhase,
@@ -24,41 +25,6 @@ use stravia_runtime_contract::turn_chain::{
 
 const SEARCH_PAYLOAD_VERSION: u32 = 1;
 const MAX_QUERY_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone)]
-pub struct SearchBackendInput {
-    pub turn_id: SearchTurnId,
-    pub principal: Principal,
-    pub query: String,
-    pub policy: WebSearchRunPolicy,
-    pub binding: ResolvedWebSearchBackend,
-    pub cancellation: CancellationToken,
-    pub deadline: Instant,
-}
-
-pub struct BackendOutput {
-    pub completion: SearchCompletion,
-    pub report: SearchReport,
-    pub usage: Option<Usage>,
-    pub publication: Option<crate::host::SearchPublicationGuard>,
-    pub provider_id: Option<String>,
-    pub upstream_model: Option<String>,
-    pub target_id: Option<String>,
-}
-
-impl std::fmt::Debug for BackendOutput {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("BackendOutput")
-            .field("completion", &self.completion)
-            .field("report", &self.report)
-            .field("usage", &self.usage)
-            .field("provider_id", &self.provider_id)
-            .field("upstream_model", &self.upstream_model)
-            .field("target_id", &self.target_id)
-            .finish_non_exhaustive()
-    }
-}
 
 struct SearchAudit {
     started_at: Instant,
@@ -131,13 +97,6 @@ impl SearchAudit {
     }
 }
 
-#[async_trait]
-pub trait SearchBackend: Send + Sync {
-    fn kind(&self) -> WebSearchBackendKind;
-
-    async fn run(&self, input: SearchBackendInput) -> Result<BackendOutput, WebSearchError>;
-}
-
 pub struct WebSearchEventStream {
     inner: Pin<Box<dyn Stream<Item = WebSearchEvent> + Send>>,
     cancellation: CancellationToken,
@@ -197,23 +156,20 @@ impl Drop for WebSearchEventStream {
 /// the request-bound run.
 #[derive(Clone)]
 pub struct WebSearchRunner {
-    config: Arc<dyn WebSearchConfigStore>,
+    host: Arc<dyn WebSearchHost>,
     turns: Arc<dyn TurnChainStore>,
-    backend: Arc<dyn SearchBackend>,
     authorizer: Arc<dyn SearchRunAuthorizer>,
 }
 
 impl WebSearchRunner {
     pub fn new(
-        config: Arc<dyn WebSearchConfigStore>,
+        host: Arc<dyn WebSearchHost>,
         turns: Arc<dyn TurnChainStore>,
-        backend: Arc<dyn SearchBackend>,
         authorizer: Arc<dyn SearchRunAuthorizer>,
     ) -> Self {
         Self {
-            config,
+            host,
             turns,
-            backend,
             authorizer,
         }
     }
@@ -356,7 +312,7 @@ impl WebSearchRunner {
             ));
         }
 
-        let current_config = self.config.load_for_principal(&input.principal).await?;
+        let current_config = self.host.config_for_principal(&input.principal).await?;
         let current_binding = resolve_enabled_config(&current_config)?;
         let snapshot = SearchSnapshot {
             backend: current_binding,
@@ -387,12 +343,6 @@ impl WebSearchRunner {
 
         let started_at = Instant::now();
         let deadline = input.deadline;
-        if self.backend.kind() != snapshot.backend.kind() {
-            return Err(WebSearchError::new(
-                "backend_unavailable",
-                "Configured Search Backend is unavailable",
-            ));
-        }
         send_event(
             events,
             WebSearchEvent::Progress {
@@ -402,25 +352,17 @@ impl WebSearchRunner {
             },
         )
         .await?;
-        let backend_input = SearchBackendInput {
-            turn_id: turn_id.clone(),
-            principal: input.principal.clone(),
-            query: input.query.clone(),
-            policy: policy.clone(),
-            binding: snapshot.backend.clone(),
-            cancellation: input.cancellation.clone(),
-            deadline,
-        };
-        let output = self
+        let ResolvedWebSearchBackend::External { route_id } = &snapshot.backend;
+        let (report, execution) = self
             .await_stage(
                 &input,
                 &snapshot.backend,
                 deadline,
                 events,
-                self.backend.run(backend_input),
+                super::external::run(self.host.as_ref(), &input, &policy, &turn_id, route_id),
                 |mut error| {
                     if error.backend.is_none() {
-                        error.backend = Some(self.backend.kind());
+                        error.backend = Some(snapshot.backend.kind());
                     }
                     error
                 },
@@ -436,21 +378,14 @@ impl WebSearchRunner {
         )
         .await?;
 
-        let BackendOutput {
-            completion,
-            report,
-            usage,
-            publication: _publication_guard,
-            provider_id,
-            upstream_model,
-            target_id: _,
-        } = output;
-        audit.provider_id = provider_id;
-        audit.model_id = upstream_model;
+        let publication = execution.publication;
+        let usage = execution.response.usage;
+        audit.provider_id = Some(execution.provider_id);
+        audit.model_id = Some(execution.upstream_model);
 
         let result = WebSearchResult {
             turn_id: turn_id.clone(),
-            completion,
+            completion: SearchCompletion::Complete,
             report,
         };
         audit.usage = usage.clone();
@@ -482,7 +417,7 @@ impl WebSearchRunner {
             WebSearchError::new("storage_failed", "Search Turn could not be committed")
         })
         .await?;
-        drop(_publication_guard);
+        drop(publication);
 
         send_event(
             events,

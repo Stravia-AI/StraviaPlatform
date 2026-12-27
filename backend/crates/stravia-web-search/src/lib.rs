@@ -7,7 +7,6 @@ mod runner;
 mod types;
 
 pub use config::*;
-pub use external::*;
 pub use platform::{
     PublicSearchRequest, execute_request as execute_public_search, hook as web_search_hook,
     native_web_search_requested,
