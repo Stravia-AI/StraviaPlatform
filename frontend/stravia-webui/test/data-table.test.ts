@@ -1,6 +1,59 @@
 import { describe, expect, test } from 'bun:test'
 
-import { dataTableCellText, dataTableColumnWidthDeclarations } from '../src/lib/components/ui/data-table/data-table'
+import {
+  dataTableCellText,
+  dataTableColumnWidthDeclarations,
+  isFilterValueActive,
+  matchesDataTableFilter,
+} from '../src/lib/components/ui/data-table/data-table'
+
+import { parseDataTableState } from '../src/lib/components/ui/data-table/state-persistence'
+
+describe('data table state recovery', () => {
+  test('active and matching constraints agree for empty ranges and zero', () => {
+    const group = { operator: 'or', constraints: [{ value: [null, ''], matchMode: 'between' }] }
+    expect(isFilterValueActive(group)).toBe(false)
+    expect(matchesDataTableFilter(2, group)).toBe(true)
+    const active = { ...group, constraints: [...group.constraints, { value: 0, matchMode: 'equals' }] }
+    expect(isFilterValueActive(active)).toBe(true)
+    expect(matchesDataTableFilter(2, active)).toBe(false)
+    expect(matchesDataTableFilter(0, active)).toBe(true)
+  })
+
+  test('drops broken entries and malformed groups without losing custom values', () => {
+    const valid = [
+      { id: 'spec', value: { context: 4096, inputModalities: ['text'] } },
+      { id: 'range', value: [0, null] },
+      { id: 'status', value: { operator: 'or', constraints: [{ matchMode: 'equals', value: false }] } },
+    ]
+    const state = {
+      columnFilters: [
+        null,
+        {},
+        { id: 1, value: 'x' },
+        { id: 'x' },
+        { id: 'x', value: { constraints: null } },
+        { id: 'x', value: { operator: 'and', constraints: [null] } },
+        { id: 'x', value: { operator: 'or', constraints: [{ matchMode: 'unknown', value: 1 }] } },
+        { id: 'x', value: { operator: 'bad', constraints: [{ matchMode: 'equals', value: 1 }] } },
+        ...valid,
+      ],
+      sorting: [null, { id: 'x', desc: 'true' }, { id: 'status', desc: false }],
+      columnPinning: { start: ['spec', 3], end: null },
+      rowSelection: { a: true, b: false, c: 'true' },
+      rowPinning: { top: 'broken', bottom: [null, 'a'] },
+      pagination: { pageIndex: -1, pageSize: 0 },
+    }
+    const restored = parseDataTableState(JSON.stringify({ version: 1, state }), 'test')
+    expect(restored.columnFilters).toEqual(valid)
+    expect(restored.sorting).toEqual([{ id: 'status', desc: false }])
+    expect(restored.rowPinning?.bottom).toEqual(['a'])
+    expect(restored.rowPinning?.top).toEqual([])
+    expect(restored.columnPinning).toEqual({ start: ['spec'], end: [] })
+    expect(restored.rowSelection).toEqual({ a: true })
+    expect(restored.pagination).toBeUndefined()
+  })
+})
 
 describe('data table column width semantics', () => {
   test('fill columns absorb leftover width and keep their size as a floor', () => {

@@ -204,10 +204,6 @@ export function priceFormFromCost(cost: ProviderModelCost | null | undefined): P
   }
 }
 
-export function priceFormFingerprint(form: PriceForm): string {
-  return JSON.stringify(form)
-}
-
 /** DeepSeek-style weekday peak defaults, matching the Core editor contract. */
 export function peakFormPrefill(): PeakForm {
   return {

@@ -33,16 +33,8 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ProviderModelEditing } from '#lib/provider-model-editing.svelte.js'
 import type { ProviderModelEditingOperation } from '#lib/provider-model-editing.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
-import {
-  isPlainObject,
-  parseColumnFiltersState,
-  parseEnum,
-  parseFiniteNumber,
-  parseSortingState,
-  parseString,
-  readViewState,
-  writeViewState,
-} from '#lib/view-state-storage.js'
+import { readViewState, writeViewState } from '#lib/view-state-storage.js'
+import { restoreCatalogViewState, type ProviderModelCatalogViewState } from './provider-model-catalog/view-state.js'
 import { formatLogTime } from '#lib/format.js'
 import { formatSpecificationTokens } from '#lib/model-specification.js'
 import ModalityIcons from '#lib/components/modality-icons.svelte'
@@ -116,177 +108,36 @@ type SourceFilter = 'all' | 'discovered' | 'manual'
 type ReferenceFilter = 'all' | 'referenced' | 'unreferenced'
 
 const CATALOG_VIEW_STATE_KEY = 'stravia:provider-model-catalog:view-v1'
-const CATALOG_FILTER_COLUMN_IDS = ['availability', 'source_kind', 'usage', 'specification'] as const
-const CATALOG_SORTING_COLUMN_IDS = [
-  'model',
-  'specification',
-  'output',
-  'modalities',
-  'efforts',
-  'availability',
-  'rpm',
-  'source_kind',
-  'usage',
-] as const
-const CATALOG_FILTER_OPTIONS = {
-  availability: ['available', 'unavailable'],
-  source_kind: ['discovered', 'manual'],
-  usage: ['referenced', 'unreferenced'],
-} as const
-const FILTER_OPERATORS = ['and', 'or'] as const
-
-interface ProviderModelCatalogSnapshot {
-  providerId: string
-  search: string
-  columnFilters: ColumnFiltersState
-  sorting?: SortingState
-}
-
-interface ProviderModelCatalogViewState {
-  providerId?: string
-  search: string
-  columnFilters?: ColumnFiltersState
-  sorting?: SortingState
-}
-
-function defaultCatalogColumnFilters(): ColumnFiltersState {
-  return [
-    {
-      id: 'availability',
-      value: {
-        operator: 'and',
-        constraints: [{ value: 'available', matchMode: 'equals' }],
-      } satisfies DataTableFilterGroup,
-    },
-  ]
-}
-
-function cloneColumnFilters(filters: ColumnFiltersState): ColumnFiltersState {
-  return JSON.parse(JSON.stringify($state.snapshot(filters))) as ColumnFiltersState
-}
-
-function cloneSorting(next: SortingState): SortingState {
-  return $state.snapshot(next).map((entry) => ({ id: entry.id, desc: entry.desc }))
-}
-
-function parseStringList(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined
-  const list: string[] = []
-  for (const item of value) {
-    if (typeof item !== 'string') return undefined
-    list.push(item)
-  }
-  return list
-}
-
-function parseSpecificationFilter(value: unknown): SpecificationFilter | undefined {
-  if (!isPlainObject(value)) return undefined
-  const context = value.context == null ? undefined : parseFiniteNumber(value.context)
-  if (value.context != null && context === undefined) return undefined
-  const inputModalities = parseStringList(value.inputModalities)
-  const outputModalities = parseStringList(value.outputModalities)
-  const reasoningEfforts = parseStringList(value.reasoningEfforts)
-  if (!inputModalities || !outputModalities || !reasoningEfforts) return undefined
-  const filter: SpecificationFilter = {
-    ...(context !== undefined ? { context } : {}),
-    inputModalities,
-    outputModalities,
-    reasoningEfforts,
-  }
-  return specificationFilterCount(filter) > 0 ? filter : undefined
-}
-
-function parseSelectColumnFilterValue<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-): DataTableFilterGroup | undefined {
-  const direct = parseEnum(value, allowed)
-  if (direct) {
-    return { operator: 'and', constraints: [{ value: direct, matchMode: 'equals' }] }
-  }
-  if (!isPlainObject(value) || !Array.isArray(value.constraints)) return undefined
-  const operator = parseEnum(value.operator, FILTER_OPERATORS) ?? 'and'
-  const constraints: DataTableFilterGroup['constraints'] = []
-  for (const entry of value.constraints) {
-    if (!isPlainObject(entry)) continue
-    const option = parseEnum(entry.value, allowed)
-    if (!option) continue
-    constraints.push({ value: option, matchMode: 'equals' })
-  }
-  return constraints.length > 0 ? { operator, constraints } : undefined
-}
-
-function parseCatalogColumnFilters(value: unknown): ColumnFiltersState | undefined {
-  const entries = parseColumnFiltersState(value, CATALOG_FILTER_COLUMN_IDS)
-  if (!entries) return undefined
-  const result: ColumnFiltersState = []
-  for (const entry of entries) {
-    if (entry.id === 'specification') {
-      const spec = parseSpecificationFilter(entry.value)
-      if (spec) result.push({ id: 'specification', value: spec })
-    } else if (entry.id === 'availability' || entry.id === 'source_kind' || entry.id === 'usage') {
-      const group = parseSelectColumnFilterValue(entry.value, CATALOG_FILTER_OPTIONS[entry.id])
-      if (group) result.push({ id: entry.id, value: group })
-    }
-  }
-  return result
-}
-
-function parseCatalogViewState(value: unknown): ProviderModelCatalogViewState | undefined {
-  if (!isPlainObject(value)) return undefined
-  const savedProviderId = parseString(value.providerId)
-  const savedSearch = parseString(value.search)
-  const savedColumnFilters = parseCatalogColumnFilters(value.columnFilters)
-  const savedSorting = parseSortingState(value.sorting, CATALOG_SORTING_COLUMN_IDS)
-  if (
-    savedProviderId === undefined &&
-    savedSearch === undefined &&
-    savedColumnFilters === undefined &&
-    savedSorting === undefined
-  ) {
-    return undefined
-  }
-  return {
-    providerId: savedProviderId,
-    search: savedSearch ?? '',
-    columnFilters: savedColumnFilters,
-    sorting: savedSorting,
-  }
-}
-
 let { provider, providers, routes, routeReferencesReady, onSync, syncing }: Props = $props()
 const providerId = $derived(provider.id)
 const initialProviderId = untrack(() => providerId)
-const savedViewState = readViewState(CATALOG_VIEW_STATE_KEY, parseCatalogViewState)
-const queryClient = useQueryClient()
-let search = $state(savedViewState?.providerId === initialProviderId ? savedViewState.search : '')
-let columnFilters = $state<ColumnFiltersState>(
-  savedViewState?.columnFilters !== undefined ? savedViewState.columnFilters : defaultCatalogColumnFilters(),
+const savedViewState = restoreCatalogViewState(
+  readViewState(CATALOG_VIEW_STATE_KEY, (state) => state),
+  initialProviderId,
+  'storage',
 )
-let sorting = $state<SortingState>(savedViewState?.sorting ?? [])
+const queryClient = useQueryClient()
+let search = $state(savedViewState.search)
+let columnFilters = $state<ColumnFiltersState>(savedViewState.columnFilters)
+let sorting = $state<SortingState>(savedViewState.sorting)
+
+function captureViewState(): ProviderModelCatalogViewState {
+  return $state.snapshot({ providerId, search, columnFilters, sorting })
+}
 
 $effect(() => {
-  writeViewState<ProviderModelCatalogViewState>(CATALOG_VIEW_STATE_KEY, {
-    providerId,
-    search,
-    columnFilters: $state.snapshot(columnFilters),
-    sorting: $state.snapshot(sorting),
-  })
+  writeViewState(CATALOG_VIEW_STATE_KEY, captureViewState())
 })
 
-snapshot<ProviderModelCatalogSnapshot>({
+snapshot<ProviderModelCatalogViewState>({
   id: 'provider-model-catalog',
-  capture: () => ({
-    providerId,
-    search,
-    columnFilters: cloneColumnFilters(columnFilters),
-    sorting: cloneSorting(sorting),
-  }),
+  capture: captureViewState,
   restore: (value) => {
-    if (!value || value.providerId !== providerId) return
-    search = typeof value.search === 'string' ? value.search : ''
-    columnFilters = Array.isArray(value.columnFilters) ? cloneColumnFilters(value.columnFilters) : []
-    sorting = Array.isArray(value.sorting) ? cloneSorting(value.sorting) : []
+    const restored = restoreCatalogViewState(value, providerId, 'navigation')
+    if (!restored) return
+    search = restored.search
+    columnFilters = restored.columnFilters
+    sorting = restored.sorting
   },
 })
 let filtersOpen = $state(false)

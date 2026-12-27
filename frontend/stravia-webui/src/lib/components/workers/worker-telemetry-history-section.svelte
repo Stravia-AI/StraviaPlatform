@@ -34,8 +34,7 @@ type TelemetryChartContext = ChartState<WorkerTelemetryChartPoint>
 type HardwareSeriesKey = 'vram' | 'gpuUtil' | 'ram' | 'gpuTemp' | 'cpu'
 type WorkloadSeriesKey = 'slots' | 'activeTasks'
 
-interface HardwareSeriesConfig {
-  key: HardwareSeriesKey
+interface SeriesConfig {
   label: string
   color: string
   strokeWidth: number
@@ -46,15 +45,13 @@ interface HardwareSeriesConfig {
   showPeakBand: boolean
 }
 
-interface WorkloadSeriesConfig {
+interface HardwareSeriesConfig extends SeriesConfig {
+  key: HardwareSeriesKey
+}
+
+interface WorkloadSeriesConfig extends SeriesConfig {
   key: WorkloadSeriesKey
-  label: string
-  color: string
-  strokeWidth: number
-  dashArray?: string
-  getAvg: (point: WorkerTelemetryChartPoint) => number | null
-  getMax: (point: WorkerTelemetryChartPoint) => number | null
-  showPeakBand: boolean
+  axis: 'y'
 }
 
 interface PeakReadoutItem {
@@ -253,6 +250,7 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
   return [
     {
       key: 'slots',
+      axis: 'y',
       label: m.workers_telemetry_series_slots(),
       color: 'var(--chart-1)',
       strokeWidth: 2,
@@ -262,6 +260,7 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
     },
     {
       key: 'activeTasks',
+      axis: 'y',
       label: m.workers_telemetry_series_active_tasks(),
       color: 'var(--chart-2)',
       strokeWidth: 1.75,
@@ -272,6 +271,9 @@ const workloadSeries = $derived.by((): WorkloadSeriesConfig[] => {
     },
   ]
 })
+
+const visibleHardwareSeries = $derived(hardwareSeries.filter((series) => isHardwareVisible(series.key)))
+const visibleWorkloadSeries = $derived(workloadSeries.filter((series) => isWorkloadVisible(series.key)))
 
 function isHardwareVisible(key: HardwareSeriesKey): boolean {
   return !hiddenHardwareSeries[key]
@@ -710,6 +712,113 @@ function handlePaneTouchClick(
 const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_seen_at))
 </script>
 
+{#snippet plotSeries(
+  chart: TelemetryChartContext,
+  clipId: string,
+  visible: (HardwareSeriesConfig | WorkloadSeriesConfig)[],
+  peakThreshold?: number,
+)}
+  {@const guideX = resolveGuideX(chart, activePoint)}
+  <!-- Clipped data bands & curves -->
+  <g clip-path={`url(#${clipId})`}>
+    {#each visible as series (series.key)}
+      {#if series.showPeakBand}
+        {@const band = gapAwareBandPath(chart, points, series.getAvg, series.getMax, series.axis)}
+        {#if band}
+          <Path pathData={band} aria-hidden="true" fill={series.color} fillOpacity={0.14} stroke="none" motion="none" />
+        {/if}
+      {/if}
+      {@const line = gapAwareLinePath(chart, points, series.getAvg, series.axis)}
+      {#if line}
+        <Path
+          pathData={line}
+          aria-label={series.label}
+          fill="none"
+          stroke={series.color}
+          strokeWidth={series.strokeWidth}
+          stroke-dasharray={series.dashArray}
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          motion="none" />
+      {/if}
+    {/each}
+  </g>
+
+  <!-- Isolated & single-point markers (never blank SVG for 1-point or post-gap samples) -->
+  {#each visible as series (series.key)}
+    {#each isolatedSeriesPoints(points, series.getAvg) as isoPoint (isoPoint.timestampMs)}
+      {@const coord = resolveCoord(chart, isoPoint, series.getAvg(isoPoint), series.axis)}
+      {@const maxCoord =
+        series.showPeakBand && hasPeakDelta(series.getAvg(isoPoint), series.getMax(isoPoint), peakThreshold)
+          ? resolveCoord(chart, isoPoint, series.getMax(isoPoint), series.axis)
+          : null}
+      {#if coord}
+        {#if maxCoord}
+          <line
+            x1={coord.x}
+            y1={coord.y}
+            x2={maxCoord.x}
+            y2={maxCoord.y}
+            stroke={series.color}
+            stroke-width="1.5"
+            stroke-opacity="0.55"
+            aria-hidden="true" />
+          <Circle
+            cx={maxCoord.x}
+            cy={maxCoord.y}
+            r={2.5}
+            fill="var(--background)"
+            stroke={series.color}
+            strokeWidth={1.5}
+            aria-hidden="true"
+            {motion} />
+        {/if}
+        <Circle
+          cx={coord.x}
+          cy={coord.y}
+          r={3.5}
+          fill={series.color}
+          stroke="var(--background)"
+          strokeWidth={1.5}
+          aria-hidden="true"
+          {motion} />
+      {/if}
+    {/each}
+  {/each}
+
+  <!-- Synchronized crosshair & active point markers -->
+  {#if guideX != null && activePoint}
+    <line
+      x1={guideX}
+      y1={0}
+      x2={guideX}
+      y2={chart.height}
+      stroke="var(--muted-foreground)"
+      stroke-width="1"
+      stroke-opacity="0.4"
+      stroke-dasharray={activePoint.isGap ? '3 3' : undefined}
+      pointer-events="none"
+      aria-hidden="true" />
+    {#if !activePoint.isGap}
+      {#each visible as series (series.key)}
+        {@const coord = resolveCoord(chart, activePoint, series.getAvg(activePoint), series.axis)}
+        {#if coord}
+          <Circle
+            cx={coord.x}
+            cy={coord.y}
+            r={3.5}
+            fill={series.color}
+            stroke="var(--background)"
+            strokeWidth={1.5}
+            pointer-events="none"
+            aria-hidden="true"
+            motion="none" />
+        {/if}
+      {/each}
+    {/if}
+  {/if}
+{/snippet}
+
 {#snippet seriesSwatch(color: string, dashArray?: string)}
   <svg width="14" height="6" viewBox="0 0 14 6" class="shrink-0" aria-hidden="true">
     <line
@@ -1131,7 +1240,6 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
               tooltipContext={{ mode: 'bisect-x' }}
               bind:context={hardwareContext}>
               {#snippet children({ context: chart }: { context: TelemetryChartContext })}
-                {@const guideX = resolveGuideX(chart, activePoint)}
                 <Svg>
                   <defs>
                     <clipPath id={hardwareClipId}>
@@ -1183,116 +1291,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
                       stroke-width="1" />
                   {/if}
 
-                  <!-- Clipped data bands & curves -->
-                  <g clip-path={`url(#${hardwareClipId})`}>
-                    {#each hardwareSeries as series (series.key)}
-                      {#if isHardwareVisible(series.key)}
-                        {#if series.showPeakBand}
-                          {@const band = gapAwareBandPath(chart, points, series.getAvg, series.getMax, series.axis)}
-                          {#if band}
-                            <Path
-                              pathData={band}
-                              aria-hidden="true"
-                              fill={series.color}
-                              fillOpacity={0.14}
-                              stroke="none"
-                              motion="none" />
-                          {/if}
-                        {/if}
-                        {@const line = gapAwareLinePath(chart, points, series.getAvg, series.axis)}
-                        {#if line}
-                          <Path
-                            pathData={line}
-                            aria-label={series.label}
-                            fill="none"
-                            stroke={series.color}
-                            strokeWidth={series.strokeWidth}
-                            stroke-dasharray={series.dashArray}
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            motion="none" />
-                        {/if}
-                      {/if}
-                    {/each}
-                  </g>
-
-                  <!-- Isolated & single-point markers (never blank SVG for 1-point or post-gap samples) -->
-                  {#each hardwareSeries as series (series.key)}
-                    {#if isHardwareVisible(series.key)}
-                      {#each isolatedSeriesPoints(points, series.getAvg) as isoPoint (isoPoint.timestampMs)}
-                        {@const coord = resolveCoord(chart, isoPoint, series.getAvg(isoPoint), series.axis)}
-                        {@const maxCoord =
-                          series.showPeakBand && hasPeakDelta(series.getAvg(isoPoint), series.getMax(isoPoint))
-                            ? resolveCoord(chart, isoPoint, series.getMax(isoPoint), series.axis)
-                            : null}
-                        {#if coord}
-                          {#if maxCoord}
-                            <line
-                              x1={coord.x}
-                              y1={coord.y}
-                              x2={maxCoord.x}
-                              y2={maxCoord.y}
-                              stroke={series.color}
-                              stroke-width="1.5"
-                              stroke-opacity="0.55"
-                              aria-hidden="true" />
-                            <Circle
-                              cx={maxCoord.x}
-                              cy={maxCoord.y}
-                              r={2.5}
-                              fill="var(--background)"
-                              stroke={series.color}
-                              strokeWidth={1.5}
-                              aria-hidden="true"
-                              {motion} />
-                          {/if}
-                          <Circle
-                            cx={coord.x}
-                            cy={coord.y}
-                            r={3.5}
-                            fill={series.color}
-                            stroke="var(--background)"
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                            {motion} />
-                        {/if}
-                      {/each}
-                    {/if}
-                  {/each}
-
-                  <!-- Synchronized crosshair & active point markers -->
-                  {#if guideX != null && activePoint}
-                    <line
-                      x1={guideX}
-                      y1={0}
-                      x2={guideX}
-                      y2={chart.height}
-                      stroke="var(--muted-foreground)"
-                      stroke-width="1"
-                      stroke-opacity="0.4"
-                      stroke-dasharray={activePoint.isGap ? '3 3' : undefined}
-                      pointer-events="none"
-                      aria-hidden="true" />
-                    {#if !activePoint.isGap}
-                      {#each hardwareSeries as series (series.key)}
-                        {#if isHardwareVisible(series.key)}
-                          {@const coord = resolveCoord(chart, activePoint, series.getAvg(activePoint), series.axis)}
-                          {#if coord}
-                            <Circle
-                              cx={coord.x}
-                              cy={coord.y}
-                              r={3.5}
-                              fill={series.color}
-                              stroke="var(--background)"
-                              strokeWidth={1.5}
-                              pointer-events="none"
-                              aria-hidden="true"
-                              motion="none" />
-                          {/if}
-                        {/if}
-                      {/each}
-                    {/if}
-                  {/if}
+                  {@render plotSeries(chart, hardwareClipId, visibleHardwareSeries)}
                 </Svg>
 
                 <Tooltip.Root
@@ -1387,7 +1386,6 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
               tooltipContext={{ mode: 'bisect-x' }}
               bind:context={workloadContext}>
               {#snippet children({ context: chart }: { context: TelemetryChartContext })}
-                {@const guideX = resolveGuideX(chart, activePoint)}
                 {@const capY =
                   summary.maxSlotsTotal > 0 && chart.yScale ? Number(chart.yScale(summary.maxSlotsTotal)) : null}
                 <Svg>
@@ -1430,116 +1428,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
                       aria-hidden="true" />
                   {/if}
 
-                  <!-- Clipped workload bands & curves -->
-                  <g clip-path={`url(#${workloadClipId})`}>
-                    {#each workloadSeries as series (series.key)}
-                      {#if isWorkloadVisible(series.key)}
-                        {#if series.showPeakBand}
-                          {@const band = gapAwareBandPath(chart, points, series.getAvg, series.getMax, 'y')}
-                          {#if band}
-                            <Path
-                              pathData={band}
-                              aria-hidden="true"
-                              fill={series.color}
-                              fillOpacity={0.14}
-                              stroke="none"
-                              motion="none" />
-                          {/if}
-                        {/if}
-                        {@const line = gapAwareLinePath(chart, points, series.getAvg, 'y')}
-                        {#if line}
-                          <Path
-                            pathData={line}
-                            aria-label={series.label}
-                            fill="none"
-                            stroke={series.color}
-                            strokeWidth={series.strokeWidth}
-                            stroke-dasharray={series.dashArray}
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                            motion="none" />
-                        {/if}
-                      {/if}
-                    {/each}
-                  </g>
-
-                  <!-- Isolated & single-point workload markers -->
-                  {#each workloadSeries as series (series.key)}
-                    {#if isWorkloadVisible(series.key)}
-                      {#each isolatedSeriesPoints(points, series.getAvg) as isoPoint (isoPoint.timestampMs)}
-                        {@const coord = resolveCoord(chart, isoPoint, series.getAvg(isoPoint), 'y')}
-                        {@const maxCoord =
-                          series.showPeakBand && hasPeakDelta(series.getAvg(isoPoint), series.getMax(isoPoint), 0.05)
-                            ? resolveCoord(chart, isoPoint, series.getMax(isoPoint), 'y')
-                            : null}
-                        {#if coord}
-                          {#if maxCoord}
-                            <line
-                              x1={coord.x}
-                              y1={coord.y}
-                              x2={maxCoord.x}
-                              y2={maxCoord.y}
-                              stroke={series.color}
-                              stroke-width="1.5"
-                              stroke-opacity="0.55"
-                              aria-hidden="true" />
-                            <Circle
-                              cx={maxCoord.x}
-                              cy={maxCoord.y}
-                              r={2.5}
-                              fill="var(--background)"
-                              stroke={series.color}
-                              strokeWidth={1.5}
-                              aria-hidden="true"
-                              {motion} />
-                          {/if}
-                          <Circle
-                            cx={coord.x}
-                            cy={coord.y}
-                            r={3.5}
-                            fill={series.color}
-                            stroke="var(--background)"
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                            {motion} />
-                        {/if}
-                      {/each}
-                    {/if}
-                  {/each}
-
-                  <!-- Synchronized crosshair & active point markers -->
-                  {#if guideX != null && activePoint}
-                    <line
-                      x1={guideX}
-                      y1={0}
-                      x2={guideX}
-                      y2={chart.height}
-                      stroke="var(--muted-foreground)"
-                      stroke-width="1"
-                      stroke-opacity="0.4"
-                      stroke-dasharray={activePoint.isGap ? '3 3' : undefined}
-                      pointer-events="none"
-                      aria-hidden="true" />
-                    {#if !activePoint.isGap}
-                      {#each workloadSeries as series (series.key)}
-                        {#if isWorkloadVisible(series.key)}
-                          {@const coord = resolveCoord(chart, activePoint, series.getAvg(activePoint), 'y')}
-                          {#if coord}
-                            <Circle
-                              cx={coord.x}
-                              cy={coord.y}
-                              r={3.5}
-                              fill={series.color}
-                              stroke="var(--background)"
-                              strokeWidth={1.5}
-                              pointer-events="none"
-                              aria-hidden="true"
-                              motion="none" />
-                          {/if}
-                        {/if}
-                      {/each}
-                    {/if}
-                  {/if}
+                  {@render plotSeries(chart, workloadClipId, visibleWorkloadSeries, 0.05)}
                 </Svg>
 
                 <Tooltip.Root
