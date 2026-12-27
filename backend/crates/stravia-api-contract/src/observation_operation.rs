@@ -1,5 +1,5 @@
 //! 只识别精确匹配的内置观测操作，宿主扩展不得继承内置策略。
-pub(super) fn matches(method: &str, route: &str, id: &str) -> bool {
+pub fn matches(method: &str, route: &str, id: &str) -> bool {
     matches!(
         (method, route, id),
         (

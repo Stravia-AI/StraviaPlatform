@@ -53,18 +53,7 @@ fn revision_key(key: &str) -> String {
     format!("setting_revision:{domain}")
 }
 
-pub fn public_key(key: &str) -> bool {
-    matches!(
-        key,
-        "outbound_proxy"
-            | "artifact_settings"
-            | "rpm_admission"
-            | "update_proxy_mode"
-            | "platform_tool_display"
-            | "log_retention_days"
-            | "reversible_redaction_enabled"
-    )
-}
+pub use stravia_api_contract::public_setting_key as public_key;
 
 fn reject_removed_proxy_setting(key: &str) -> anyhow::Result<()> {
     anyhow::ensure!(

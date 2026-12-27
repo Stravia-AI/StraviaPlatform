@@ -41,8 +41,6 @@ pub struct GatewayExtensions {
     pub policy_resolver: Option<Arc<dyn crate::policy::PolicyResolver>>,
     /// 在每次窗口事务内固定策略，未安装时沿用路由策略。
     pub window_policy_provider: Option<Arc<dyn crate::instance_window::WindowPolicyProvider>>,
-    /// 在观测写事务内接收已结算尝试的累计用量；未安装时不额外读取或写入。
-    pub attempt_usage_sink: Option<Arc<dyn interaction_observation::AttemptUsageSink>>,
     pub project_lifecycle_hooks: Vec<Arc<dyn crate::project::ProjectLifecycleHook>>,
     pub resource_lifecycle_hooks: Vec<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>>,
     pub worker_delete_guards: Vec<Arc<dyn stravia_worker::WorkerDeleteGuard>>,

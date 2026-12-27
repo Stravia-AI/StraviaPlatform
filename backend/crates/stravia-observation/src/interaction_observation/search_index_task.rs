@@ -206,6 +206,7 @@ fn reconcile_sql(pg: bool) -> String {
 
 /// 异步合并已提交事件并补齐历史索引；启动对账不阻塞 Gateway 就绪。
 /// 通知丢失后重新对账；取消时结束在途索引与对账任务，未提交的进度由下次启动恢复。
+#[cfg(feature = "test-support")]
 pub async fn run(
     db: ObservationStore,
     updates: broadcast::Receiver<ObservationUpdate>,
@@ -427,7 +428,8 @@ async fn index_until_current(
 }
 
 /// 键集分页保证单个失败不阻断后续 Interaction；下一次对账重试失败目标。
-/// PostgreSQL 的索引事务先锁 Interaction 再锁进度，多实例重复选择不会重复建段。
+/// PostgreSQL 按提交事务水位推进，多实例通过旧水位比较避免重复建段。
+#[cfg(any(test, feature = "test-support"))]
 pub async fn reconcile(
     db: &ObservationStore,
     cancellation: &CancellationToken,

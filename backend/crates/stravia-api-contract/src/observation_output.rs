@@ -185,7 +185,7 @@ fn strict_masked_value(
     false
 }
 
-pub(super) fn sensitive(text: &str) -> bool {
+pub fn sensitive(text: &str) -> bool {
     sensitive_inner(text, false)
 }
 
@@ -317,7 +317,7 @@ fn sensitive_inner(text: &str, allow_masked_placeholder: bool) -> bool {
     false
 }
 
-pub(super) fn scrub(value: &mut Value) {
+pub fn scrub(value: &mut Value) {
     match value {
         Value::Object(fields) => {
             fields.retain(|key, v| {

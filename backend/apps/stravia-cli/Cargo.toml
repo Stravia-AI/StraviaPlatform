@@ -31,10 +31,8 @@ tokio = { workspace = true, features = ["macros", "net", "process", "rt", "signa
 tokio-util = { workspace = true, features = ["io-util"] }
 toml.workspace = true
 url.workspace = true
+stravia-api-contract = { path = "../../crates/stravia-api-contract", default-features = false }
 stravia-workspace-hack = { version = "0.1", path = "../../crates/stravia-workspace-hack" }
-
-[build-dependencies]
-toml.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs", "process", "termios"] }

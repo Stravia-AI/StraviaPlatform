@@ -233,7 +233,9 @@ async fn preferences(
     )
 }
 
-#[utoipa::path(get,path="/account/preferences/background",operation_id="account_background_get",tag="account",
+#[utoipa::path(get,path="/account/preferences/background",operation_id="account_background_get",
+    extensions(("x-stravia-domain-errors" = json!(["HTTP_409"]))),
+    tag="account",
 responses((status=200,description="account background",body=BackgroundResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn background(
     State(gw): State<Gateway>,

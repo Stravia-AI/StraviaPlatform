@@ -292,7 +292,9 @@ pub(super) async fn get_api_key_handler(
     }
 }
 
-#[utoipa::path(post,path="/api-keys",operation_id="api_key_create",tag="api-key",params(("project_id"=Option<String>,Query)),request_body=NewApiKey,responses((status=200,description="Create API key (shared keys also require ManageSecurity)",body=IssuedKeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/api-keys",operation_id="api_key_create",
+    extensions(("x-stravia-domain-errors" = json!(["API_KEY_NAME_CONFLICT"]))),
+    tag="api-key",params(("project_id"=Option<String>,Query)),request_body=NewApiKey,responses((status=200,description="Create API key (shared keys also require ManageSecurity)",body=IssuedKeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
@@ -350,7 +352,9 @@ async fn apply_api_key_update(
     }
 }
 
-#[utoipa::path(patch,path="/api-keys/{api_key_id}",operation_id="api_key_update",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),request_body=KeyPatch,responses((status=200,description="Update API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(patch,path="/api-keys/{api_key_id}",operation_id="api_key_update",
+    extensions(("x-stravia-domain-errors" = json!(["API_KEY_NAME_CONFLICT", "INVALID_KEY_PATCH"]))),
+    tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query)),request_body=KeyPatch,responses((status=200,description="Update API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn update_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
@@ -406,7 +410,9 @@ pub(super) async fn update_api_key_handler(
     .into_response()
 }
 
-#[utoipa::path(post,path="/api-keys/{api_key_id}/rebind",operation_id="api_key_rebind",tag="api-key",params(("api_key_id"=String,Path)),request_body=RebindKey,responses((status=200,description="Rebind API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/api-keys/{api_key_id}/rebind",operation_id="api_key_rebind",
+    extensions(("x-stravia-domain-errors" = json!(["API_KEY_NAME_CONFLICT"]))),
+    tag="api-key",params(("api_key_id"=String,Path)),request_body=RebindKey,responses((status=200,description="Rebind API key (shared keys also require ManageSecurity)",body=KeyResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn rebind_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,
@@ -470,7 +476,9 @@ fn secret_response(data: serde_json::Value) -> axum::response::Response {
         .into_response()
 }
 
-#[utoipa::path(post,path="/api-keys/{api_key_id}/reveal",operation_id="api_key_reveal",tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query),("x-stravia-approval"=Option<String>,Header,description="Required for CLI OAuth only. Single use.")),responses((status=200,description="Reveal API key",body=SecretResult),(status=403,description="Access denied or one-time approval required",body=ErrorEnvelope),(status=503,description="Storage or authentication unavailable",body=ErrorEnvelope),(status="default",description="Request failed",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/api-keys/{api_key_id}/reveal",operation_id="api_key_reveal",
+    extensions(("x-stravia-domain-errors" = json!(["STEP_UP_REQUIRED", "STEP_UP_DENIED"]))),
+    tag="api-key",params(("api_key_id"=String,Path),("project_id"=Option<String>,Query),("x-stravia-approval"=Option<String>,Header,description="Required for CLI OAuth only. Single use.")),responses((status=200,description="Reveal API key",body=SecretResult),(status=403,description="Access denied or one-time approval required",body=ErrorEnvelope),(status=503,description="Storage or authentication unavailable",body=ErrorEnvelope),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn reveal_api_key_handler(
     State(gw): State<Gateway>,
     Extension(principal): Extension<AdminPrincipal>,

@@ -26,7 +26,9 @@ pub(super) struct PromptRequest {
 }
 
 /// 管理端确认复制时签发；只允许当前入口，桌面端使用本机服务地址。
-#[utoipa::path(post,path="/connect-clients/prompts",operation_id="connect_clients_prompts",summary="connect clients prompts",tag="connect-clients",
+#[utoipa::path(post,path="/connect-clients/prompts",operation_id="connect_clients_prompts",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(&[], &["invalid_input"])))),
+    summary="connect clients prompts",tag="connect-clients",
 request_body=ClientPrompt,responses((status=200,description="connect clients prompts",body=MediaData<ClientLink>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn issue_prompt(
@@ -155,7 +157,9 @@ pub(super) struct OmpOptionsRequest {
 }
 
 /// 只读查询所选 Key 的候选，不使用管理员本人的模型范围。
-#[utoipa::path(post,path="/connect-clients/omp-options",operation_id="connect_clients_omp_options",summary="connect clients omp options",tag="connect-clients",
+#[utoipa::path(post,path="/connect-clients/omp-options",operation_id="connect_clients_omp_options",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(&[], &["STRAVIA_AUTH_ERROR"])))),
+    summary="connect clients omp options",tag="connect-clients",
 request_body=ClientKey,responses((status=200,description="connect clients omp options",body=MediaData<ClientOptions>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn omp_options_handler(
@@ -180,7 +184,9 @@ async fn omp_options_handler(
     }
 }
 
-#[utoipa::path(post,path="/connect-clients/preview",operation_id="connect_clients_preview",summary="connect clients preview",tag="connect-clients",
+#[utoipa::path(post,path="/connect-clients/preview",operation_id="connect_clients_preview",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(&[], &["invalid_input"])))),
+    summary="connect clients preview",tag="connect-clients",
 request_body=ClientInput,responses((status=200,description="connect clients preview",body=MediaData<ClientPlan>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn preview_connect_client_handler(

@@ -40,6 +40,7 @@ pub(super) async fn authorize_switch(
 }
 
 #[utoipa::path(post, path = "/workers/actions/switch-remote", operation_id = "worker_switch_remote",
+    extensions(("x-stravia-domain-errors" = json!(["worker_switch_stale", "worker_switch_not_ready"]))),
     summary = "Switch the online slot between remote workers",
     description = "Atomically disable the current remote worker and activate an enrolled remote worker with a valid credential and an eligible admin state. This does not probe connectivity or guarantee reconnection. Local sidecar switching is ChannelOnly: use Desktop IPC.",
     request_body = SwitchRemoteWorker,
@@ -232,7 +233,9 @@ pub(super) async fn update_worker_handler(
     }
 }
 
-#[utoipa::path(delete, path="/workers/{worker_id}", operation_id="worker_delete",summary="Disconnect and delete an unreferenced worker",
+#[utoipa::path(delete, path="/workers/{worker_id}", operation_id="worker_delete",
+    extensions(("x-stravia-domain-errors" = json!(["worker_delete_disconnect_failed", "worker_delete_partial"]))),
+    summary="Disconnect and delete an unreferenced worker",
 params(("worker_id"=String,Path)),
 responses((status=204,description="Disconnect and delete an unreferenced worker"),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -288,7 +291,9 @@ pub(super) async fn drain_worker_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/activate", operation_id="worker_activate",summary="Activate a worker",
+#[utoipa::path(post, path="/workers/{worker_id}/activate", operation_id="worker_activate",
+    extensions(("x-stravia-domain-errors" = json!(["worker_quota_exceeded"]))),
+    summary="Activate a worker",
 params(("worker_id"=String,Path)),
 responses((status=200,description="Activate a worker", body = WorkerData<WorkerDetailView>),
 (status=400,description="Invalid request",body=ErrorEnvelope),
@@ -429,7 +434,9 @@ pub(super) async fn issue_enrollment_token_handler(
     }
 }
 
-#[utoipa::path(delete, path="/workers/{worker_id}/enrollment-tokens/{token_id}", operation_id="worker_enrollment_revoke",summary="Revoke an enrollment token",
+#[utoipa::path(delete, path="/workers/{worker_id}/enrollment-tokens/{token_id}", operation_id="worker_enrollment_revoke",
+    extensions(("x-stravia-domain-errors" = json!(["enrollment_token_not_found"]))),
+    summary="Revoke an enrollment token",
 params(("worker_id"=String,Path),("token_id"=String,Path)),
 responses((status=204,description="Revoke an enrollment token"),
 (status=400,description="Invalid request",body=ErrorEnvelope),

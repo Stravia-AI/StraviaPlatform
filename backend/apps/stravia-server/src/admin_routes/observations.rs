@@ -393,7 +393,20 @@ fn revalidated_headers(response: &mut Response, etag: &str) {
     );
 }
 
-#[utoipa::path(get,path="/observations/contents",operation_id="observation_contents",tag="observation",
+const WINDOW_ERRORS: &[&str] = &[
+    "invalid_observation_filter",
+    "invalid_observation_window",
+    "observation_unavailable",
+];
+const DETAIL_ERRORS: &[&str] = &[
+    "invalid_observation_filter",
+    "not_found",
+    "observation_unavailable",
+];
+
+#[utoipa::path(get,path="/observations/contents",operation_id="observation_contents",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &["invalid_observation_ids", "invalid_observation_filter", "observation_unavailable"])))),
+    tag="observation",
 params(("ids"=String,Query), ("project_id"=Option<String>,Query), ("If-None-Match"=Option<String>,Header)),
 responses((status=200,description="Contents",body=schema::ObservationResult<schema::ContentPage>, headers(("ETag"=String,description="Quoted representation validator"),("Cache-Control"=String,description="private, no-cache"))),(status=304,description="Not modified", headers(("ETag"=String,description="Quoted representation validator"),("Cache-Control"=String,description="private, no-cache"))),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn observation_contents(
@@ -460,7 +473,9 @@ async fn observation_contents(
     }
 }
 
-#[utoipa::path(get,path="/observations/interactions",operation_id="observation_interaction_forest",tag="observation",
+#[utoipa::path(get,path="/observations/interactions",operation_id="observation_interaction_forest",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, WINDOW_ERRORS)))),
+    tag="observation",
 params(("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("live_window"=Option<bool>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("cursor"=Option<String>,Query), ("limit"=Option<u32>,Query), ("provider"=Option<String>,Query), ("worker"=Option<String>,Query), ("model"=Option<String>,Query), ("api_key"=Option<String>,Query), ("project_id"=Option<String>,Query), ("status"=Option<String>,Query), ("min_runs"=Option<i64>,Query)),
 responses((status=200,description="Interactions",body=schema::ObservationResult<schema::ForestPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn interaction_forest(
@@ -474,7 +489,9 @@ async fn interaction_forest(
     }
 }
 
-#[utoipa::path(post,path="/observations/interactions/changes",operation_id="observation_interaction_changes",tag="observation",
+#[utoipa::path(post,path="/observations/interactions/changes",operation_id="observation_interaction_changes",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::POST, WINDOW_ERRORS)))),
+    tag="observation",
 request_body=schema::RootChangesQuery,
 responses((status=200,description="Changes",body=schema::ObservationResult<schema::RootChangesPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn interaction_changes(
@@ -495,7 +512,9 @@ async fn interaction_changes(
     }
 }
 
-#[utoipa::path(get,path="/observations/interactions/{id}",operation_id="observation_interaction_detail",tag="observation",
+#[utoipa::path(get,path="/observations/interactions/{id}",operation_id="observation_interaction_detail",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, DETAIL_ERRORS)))),
+    tag="observation",
 params(("id"=String,Path), ("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("live_window"=Option<bool>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("cursor"=Option<String>,Query), ("limit"=Option<u32>,Query), ("provider"=Option<String>,Query), ("worker"=Option<String>,Query), ("model"=Option<String>,Query), ("api_key"=Option<String>,Query), ("project_id"=Option<String>,Query), ("status"=Option<String>,Query), ("min_runs"=Option<i64>,Query)),
 responses((status=200,description="Interaction",body=schema::ObservationResult<schema::InteractionDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn interaction_detail(
@@ -511,7 +530,9 @@ async fn interaction_detail(
     }
 }
 
-#[utoipa::path(get,path="/observations/interactions/{id}/events",operation_id="observation_interaction_events",tag="observation",
+#[utoipa::path(get,path="/observations/interactions/{id}/events",operation_id="observation_interaction_events",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &["invalid_observation_event_page", "invalid_observation_filter", "not_found", "observation_unavailable"])))),
+    tag="observation",
 params(("id"=String,Path), ("after_sequence"=Option<i64>,Query), ("before_sequence"=Option<i64>,Query), ("through_sequence"=Option<i64>,Query), ("limit"=Option<u32>,Query), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Events",body=schema::ObservationResult<schema::InteractionEventsPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn interaction_events(
@@ -532,7 +553,9 @@ async fn interaction_events(
     }
 }
 
-#[utoipa::path(get,path="/observations/rejections",operation_id="observation_rejection_list",tag="observation",
+#[utoipa::path(get,path="/observations/rejections",operation_id="observation_rejection_list",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, WINDOW_ERRORS)))),
+    tag="observation",
 params(("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("cursor"=Option<String>,Query), ("limit"=Option<u32>,Query), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Rejections",body=schema::ObservationResult<schema::RejectionPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn rejection_list(
@@ -546,7 +569,9 @@ async fn rejection_list(
     }
 }
 
-#[utoipa::path(get,path="/observations/client-errors",operation_id="observation_client_error_list",tag="observation",
+#[utoipa::path(get,path="/observations/client-errors",operation_id="observation_client_error_list",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, WINDOW_ERRORS)))),
+    tag="observation",
 params(("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("live_window"=Option<bool>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("cursor"=Option<String>,Query), ("limit"=Option<u32>,Query), ("provider"=Option<String>,Query), ("worker"=Option<String>,Query), ("model"=Option<String>,Query), ("api_key"=Option<String>,Query), ("project_id"=Option<String>,Query), ("type"=Option<String>,Query)),
 responses((status=200,description="Client errors",body=schema::ObservationResult<schema::ClientErrorPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn client_error_list(
@@ -560,7 +585,9 @@ async fn client_error_list(
     }
 }
 
-#[utoipa::path(get,path="/observations/client-error-groups",operation_id="observation_client_error_groups",tag="observation",
+#[utoipa::path(get,path="/observations/client-error-groups",operation_id="observation_client_error_groups",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, WINDOW_ERRORS)))),
+    tag="observation",
 params(("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("live_window"=Option<bool>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("limit"=Option<u32>,Query), ("provider"=Option<String>,Query), ("worker"=Option<String>,Query), ("model"=Option<String>,Query), ("api_key"=Option<String>,Query), ("project_id"=String,Query), ("type"=Option<String>,Query)),
 responses((status=200,description="Client error groups",body=schema::ObservationResult<schema::ClientErrorGroupPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn client_error_groups(
@@ -574,7 +601,9 @@ async fn client_error_groups(
     }
 }
 
-#[utoipa::path(get,path="/observations/client-errors/{kind}/{id}",operation_id="observation_client_error_detail",tag="observation",
+#[utoipa::path(get,path="/observations/client-errors/{kind}/{id}",operation_id="observation_client_error_detail",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, DETAIL_ERRORS)))),
+    tag="observation",
 params(("kind"=String,Path), ("id"=String,Path), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Client error",body=schema::ObservationResult<schema::ClientErrorDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn client_error_detail(
@@ -594,7 +623,9 @@ async fn client_error_detail(
     }
 }
 
-#[utoipa::path(get,path="/observations/upstream-errors",operation_id="observation_upstream_error_list",tag="observation",
+#[utoipa::path(get,path="/observations/upstream-errors",operation_id="observation_upstream_error_list",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, WINDOW_ERRORS)))),
+    tag="observation",
 params(("start_at"=Option<i64>,Query), ("end_at"=Option<i64>,Query), ("live_window"=Option<bool>,Query), ("anchor_at"=Option<i64>,Query), ("window_index"=Option<u32>,Query), ("cursor"=Option<String>,Query), ("limit"=Option<u32>,Query), ("provider"=Option<String>,Query), ("worker"=Option<String>,Query), ("model"=Option<String>,Query), ("api_key"=Option<String>,Query), ("project_id"=Option<String>,Query), ("outcome"=Option<String>,Query)),
 responses((status=200,description="Upstream errors",body=schema::ObservationResult<schema::UpstreamErrorPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn upstream_error_list(
@@ -608,7 +639,9 @@ async fn upstream_error_list(
     }
 }
 
-#[utoipa::path(get,path="/observations/upstream-errors/{id}",operation_id="observation_upstream_error_detail",tag="observation",
+#[utoipa::path(get,path="/observations/upstream-errors/{id}",operation_id="observation_upstream_error_detail",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, DETAIL_ERRORS)))),
+    tag="observation",
 params(("id"=String,Path), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Upstream error",body=schema::ObservationResult<schema::UpstreamErrorDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn upstream_error_detail(
@@ -628,7 +661,9 @@ async fn upstream_error_detail(
     }
 }
 
-#[utoipa::path(get,path="/observations/rejections/{id}",operation_id="observation_rejection_detail",tag="observation",
+#[utoipa::path(get,path="/observations/rejections/{id}",operation_id="observation_rejection_detail",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, DETAIL_ERRORS)))),
+    tag="observation",
 params(("id"=String,Path), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Rejection",body=schema::ObservationResult<schema::RejectionDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn rejection_detail(
@@ -648,7 +683,9 @@ async fn rejection_detail(
     }
 }
 
-#[utoipa::path(get,path="/observations/events",operation_id="observation_events",tag="observation",
+#[utoipa::path(get,path="/observations/events",operation_id="observation_events",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &["invalid_observation_filter"])))),
+    tag="observation",
 params(("after"=Option<i64>,Query), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Watch",body=schema::ObservationFrame,content_type="text/event-stream"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn observation_events(
@@ -692,7 +729,9 @@ async fn observation_events(
         .into_response()
 }
 
-#[utoipa::path(get,path="/observations/interactions/{id}/live",operation_id="observation_interaction_live",tag="observation",
+#[utoipa::path(get,path="/observations/interactions/{id}/live",operation_id="observation_interaction_live",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, DETAIL_ERRORS)))),
+    tag="observation",
 params(("id"=String,Path), ("project_id"=Option<String>,Query)),
 responses((status=200,description="Live",body=schema::LiveFrame,content_type="text/event-stream"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn interaction_live(
@@ -739,13 +778,17 @@ async fn interaction_live(
         .into_response()
 }
 
-#[utoipa::path(get,path="/observations/debug",operation_id="observation_debug",tag="observation",
+#[utoipa::path(get,path="/observations/debug",operation_id="observation_debug",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="observation",
 responses((status=200,description="debug",body=schema::ObservationResult<schema::DebugState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn observation_debug(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     Json(serde_json::json!({ "data": gateway.admin().observation_debug() })).into_response()
 }
 
-#[utoipa::path(delete,path="/observations/debug",operation_id="observation_debug_clear",tag="observation",
+#[utoipa::path(delete,path="/observations/debug",operation_id="observation_debug_clear",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::DELETE, &["observation_unavailable"])))),
+    tag="observation",
 responses((status=200,description="clear-debug",body=schema::ObservationResult<schema::DebugState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn clear_observation_debug(
     _access: DiagnosticAccess,
@@ -757,7 +800,9 @@ async fn clear_observation_debug(
     }
 }
 
-#[utoipa::path(get,path="/observations/platform-errors",operation_id="observation_platform_error_list",tag="observation",
+#[utoipa::path(get,path="/observations/platform-errors",operation_id="observation_platform_error_list",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="observation",
 params(("domain"=Option<String>,Query),("subject_id"=Option<String>,Query),("start_at"=Option<i64>,Query),("end_at"=Option<i64>,Query),("limit"=Option<u32>,Query),("cursor"=Option<String>,Query)),
 responses((status=200,description="platform-errors",body=schema::ObservationResult<schema::PlatformErrorPage>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn platform_error_list(
@@ -768,7 +813,9 @@ async fn platform_error_list(
     platform_error_json(gateway.admin().observation_platform_errors(query))
 }
 
-#[utoipa::path(get,path="/observations/platform-errors/{id}",operation_id="observation_platform_error_detail",tag="observation",
+#[utoipa::path(get,path="/observations/platform-errors/{id}",operation_id="observation_platform_error_detail",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &["platform_error_not_found"])))),
+    tag="observation",
 params(("id"=String,Path)),
 responses((status=200,description="platform-error",body=schema::ObservationResult<schema::PlatformErrorDetail>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn platform_error_detail(
@@ -789,7 +836,9 @@ async fn platform_error_detail(
     }
 }
 
-#[utoipa::path(post,path="/observations/platform-errors/{id}/debug-bundle-tickets",operation_id="observation_platform_error_bundle",tag="observation",
+#[utoipa::path(post,path="/observations/platform-errors/{id}/debug-bundle-tickets",operation_id="observation_platform_error_bundle",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::POST, &["bundle_unavailable"])))),
+    tag="observation",
 params(("id"=String,Path)),
 request_body=BundleTicketInput,
 responses((status=200,description="platform-error-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]
@@ -809,7 +858,9 @@ async fn issue_platform_error_bundle_ticket(
     .await
 }
 
-#[utoipa::path(delete,path="/observations/history",operation_id="observation_history_clear",tag="observation",
+#[utoipa::path(delete,path="/observations/history",operation_id="observation_history_clear",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::DELETE, &["observation_unavailable"])))),
+    tag="observation",
 responses((status=200,description="clear-history",body=schema::ObservationResult<schema::ClearHistoryResult>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn clear_observation_history(
     _access: DiagnosticAccess,
@@ -821,7 +872,9 @@ async fn clear_observation_history(
     }
 }
 
-#[utoipa::path(post,path="/observations/interactions/{id}/debug-bundle-tickets",operation_id="observation_interaction_bundle",tag="observation",
+#[utoipa::path(post,path="/observations/interactions/{id}/debug-bundle-tickets",operation_id="observation_interaction_bundle",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::POST, &["not_found", "bundle_unavailable"])))),
+    tag="observation",
 params(("id"=String,Path),("project_id"=Option<String>,Query)),
 request_body=BundleTicketInput,
 responses((status=200,description="interaction-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]
@@ -842,7 +895,9 @@ async fn issue_interaction_bundle_ticket(
     .await
 }
 
-#[utoipa::path(post,path="/observations/rejections/{id}/debug-bundle-tickets",operation_id="observation_rejection_bundle",tag="observation",
+#[utoipa::path(post,path="/observations/rejections/{id}/debug-bundle-tickets",operation_id="observation_rejection_bundle",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::POST, &["not_found", "bundle_unavailable"])))),
+    tag="observation",
 params(("id"=String,Path),("project_id"=Option<String>,Query)),
 request_body=BundleTicketInput,
 responses((status=200,description="rejection-bundle",body=schema::ObservationResult<schema::DownloadTicket>),(status="default",description="Request failed",body=ErrorEnvelope)))]

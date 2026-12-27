@@ -38,7 +38,7 @@ impl CompiledCustomRules {
         self.0.iter().map(|rule| rule.id.as_str())
     }
 
-    pub(crate) fn compile<'a>(
+    pub fn compile<'a>(
         rules: impl IntoIterator<Item = (&'a str, &'a CustomRuleSpec)>,
     ) -> Result<Self, CustomRuleError> {
         rules

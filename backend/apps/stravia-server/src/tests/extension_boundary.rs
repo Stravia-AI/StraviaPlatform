@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use crate::extensions::AdminRouteScope;
 use axum::{
     Extension, Json, Router,
     body::{Body, to_bytes},
@@ -9,11 +10,153 @@ use axum::{
     routing::{any, get, post},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
+use stravia_admin::identity::{
+    AdminAction, AdminAuthorizer, AdminPrincipal, AdminResourceRef, AuthError, AuthorizationDenied,
+    CredentialChangeResult, SessionTokens,
+};
 use stravia_api_contract::{AdminOriginContext, CommitState, ErrorEnvelope, RequestOrigin};
 use tower::ServiceExt;
 
 use super::{desktop_gateway_and_token, gateway_and_token};
 use crate::{AdminEntryPolicy, AdminMode, MountedHttpRoutes};
+
+struct ProjectAdmin;
+
+#[async_trait::async_trait]
+impl stravia_admin::identity::AdminAuthProvider for ProjectAdmin {
+    async fn authenticate(&self, _: &str) -> Result<AdminPrincipal, AuthError> {
+        Ok(AdminPrincipal {
+            user_id: "user".into(),
+            session_id: "session".into(),
+            username: None,
+            roles: vec!["admin".into()],
+            project_scopes: Some(vec!["proj_a".into()]),
+        })
+    }
+
+    async fn login(&self, _: &str, _: &str) -> Result<SessionTokens, AuthError> {
+        unreachable!()
+    }
+
+    async fn refresh(&self, _: &str) -> Result<SessionTokens, AuthError> {
+        unreachable!()
+    }
+
+    async fn logout(&self, _: &str) -> Result<(), AuthError> {
+        unreachable!()
+    }
+
+    async fn change_credentials(
+        &self,
+        _: &AdminPrincipal,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<CredentialChangeResult, AuthError> {
+        unreachable!()
+    }
+}
+
+struct ResourcePolicy;
+
+#[async_trait::async_trait]
+impl AdminAuthorizer for ResourcePolicy {
+    async fn authorize(
+        &self,
+        _: &AdminPrincipal,
+        action: AdminAction,
+        target: &AdminResourceRef<'_>,
+    ) -> Result<(), AuthorizationDenied> {
+        assert_eq!(action, AdminAction::Write);
+        match target.kind {
+            "http_route" => assert_eq!(target.id, Some("/global")),
+            "settings" => assert_eq!(target.project_id, None),
+            "widget" => {
+                assert!(matches!(target.project_id, Some("proj_a" | "proj_b")));
+                if target.id == Some("locked") {
+                    return Err(AuthorizationDenied::forbidden("locked", "Access denied."));
+                }
+                assert_eq!(target.id, Some("item"));
+            }
+            kind => panic!("unexpected resource: {kind}"),
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn admin_extensions_enforce_instance_project_and_resource_permissions() {
+    let ok = post(|| async { StatusCode::OK });
+    let routes = MountedHttpRoutes::default()
+        .with_admin_authorizer(Arc::new(ResourcePolicy))
+        .with_extra_admin_routes(Router::new().route("/global", ok.clone()))
+        .with_scoped_admin_routes(
+            AdminRouteScope::Resource {
+                kind: "settings",
+                id_param: None,
+                project_param: None,
+            },
+            Router::new().route("/settings-ext", ok.clone()),
+        )
+        .with_scoped_admin_routes(
+            AdminRouteScope::Resource {
+                kind: "widget",
+                id_param: Some("id"),
+                project_param: Some("project"),
+            },
+            Router::new()
+                .route("/widgets/{project}/{id}", ok.clone())
+                .route("/missing-project/{id}", ok.clone())
+                .route("/missing-id/{project}", ok),
+        );
+    for scoped in [true, false] {
+        let routes = if scoped {
+            routes
+                .clone()
+                .with_admin_auth_provider(Arc::new(ProjectAdmin))
+        } else {
+            routes.clone()
+        };
+        let (app, token, _dir) = desktop_gateway_and_token(routes).await;
+        for (path, allowed) in [
+            ("global", !scoped),
+            ("settings-ext", !scoped),
+            ("widgets/proj_%61/item", true),
+            ("widgets/proj_b/item?project=proj_a", !scoped),
+            ("widgets/proj_a/locked", false),
+            ("missing-project/item", false),
+            ("missing-id/proj_a", false),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/{path}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            if allowed {
+                assert_eq!(response.status(), StatusCode::OK, "{path} scoped={scoped}");
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{path} scoped={scoped}"
+                );
+                let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+                let error: ErrorEnvelope = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    error.code,
+                    if path.ends_with("locked") {
+                        "locked"
+                    } else {
+                        "forbidden"
+                    }
+                );
+            }
+        }
+    }
+}
 
 #[tokio::test]
 async fn server_origin_tracks_only_trusted_transport_metadata() {

@@ -165,7 +165,9 @@ async fn capabilities(
     })
 }
 
-#[utoipa::path(get, path="/instance-window", operation_id="system_instance_window", summary="Show rolling instance request quota (administrator only)",
+#[utoipa::path(get, path="/instance-window", operation_id="system_instance_window",
+    extensions(("x-stravia-domain-errors" = json!(["instance_clock_anomaly", "instance_window_unavailable"]))),
+    summary="Show rolling instance request quota (administrator only)",
     responses((status=200, description="Current snapshot", body=schema::WindowStatus), (status=503, description="Quota unavailable", body=ErrorEnvelope), (status="default", description="Request failed", body=ErrorEnvelope)))]
 async fn instance_window(
     State(gateway): State<Gateway>,

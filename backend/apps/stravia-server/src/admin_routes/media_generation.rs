@@ -20,7 +20,9 @@ fn default_media_generation_kind() -> MediaGenerationKind {
     MediaGenerationKind::Image
 }
 
-#[utoipa::path(get,path="/media-generation/config",operation_id="media_generation_get",summary="media generation get",tag="media-generation",
+#[utoipa::path(get,path="/media-generation/config",operation_id="media_generation_get",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::GENERATION_FAILURES, &[])))),
+    summary="media generation get",tag="media-generation",
 responses((status=200,description="media generation get",body=MediaData<GenerationView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn get_media_generation_config(State(gw): State<Gateway>) -> impl IntoResponse {
@@ -30,7 +32,9 @@ async fn get_media_generation_config(State(gw): State<Gateway>) -> impl IntoResp
     }
 }
 
-#[utoipa::path(put,path="/media-generation/config",operation_id="media_generation_update",summary="media generation update",tag="media-generation",
+#[utoipa::path(put,path="/media-generation/config",operation_id="media_generation_update",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::GENERATION_FAILURES, &["CONFIG_CONFLICT"])))),
+    summary="media generation update",tag="media-generation",
 request_body=GenerationUpdate,responses((status=200,description="media generation update",body=MediaData<GenerationView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn update_media_generation_config(
@@ -49,7 +53,9 @@ async fn update_media_generation_config(
     }
 }
 
-#[utoipa::path(get,path="/media-generation/eligible-routes",operation_id="media_generation_eligible_routes",summary="media generation eligible routes",tag="media-generation",
+#[utoipa::path(get,path="/media-generation/eligible-routes",operation_id="media_generation_eligible_routes",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::GENERATION_FAILURES, &[])))),
+    summary="media generation eligible routes",tag="media-generation",
 params(("kind"=Option<GenerationKind>,Query)),responses((status=200,description="media generation eligible routes",body=MediaData<Vec<GenerationRoute>>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn eligible_media_generation_routes(

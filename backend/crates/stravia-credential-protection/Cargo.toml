@@ -9,6 +9,11 @@ description = "Compile-time credential detection, reversible protection and mapp
 [lints]
 workspace = true
 
+[features]
+# Core 与管理端仍直接构造两种存储；仅使用检测和还原的调用方可关闭默认特性。
+default = ["sql-store"]
+sql-store = ["dep:sqlx"]
+
 [dependencies]
 stravia-runtime-contract = { workspace = true }
 aho-corasick = { workspace = true }
@@ -21,10 +26,11 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
-sqlx = { workspace = true }
+sqlx = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 toml = { workspace = true }
 zstd = { workspace = true }
+stravia-api-contract = { path = "../stravia-api-contract", default-features = false }
 stravia-workspace-hack = { version = "0.1", path = "../stravia-workspace-hack" }
 
 [build-dependencies]

@@ -1,5 +1,5 @@
 //! 只有登记的内置方法、路径与操作 ID 三者同时匹配才使用诊断契约。
-pub(super) fn matches(method: &str, route: &str, id: &str) -> bool {
+pub fn matches(method: &str, route: &str, id: &str) -> bool {
     matches!(
         (method, route, id),
         ("GET", "observations/debug", "observation_debug")

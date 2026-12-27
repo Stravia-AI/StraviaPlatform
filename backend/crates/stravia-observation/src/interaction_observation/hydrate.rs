@@ -227,133 +227,95 @@ async fn read_bodies(
     Ok(BodySet(contents))
 }
 
-macro_rules! index_events {
-    ($name:ident, $connection:ty, $map:path, $hydrate:ident) => {
-        pub async fn $name(
-            connection: &mut $connection,
-            id: &str,
-            after: i64,
-            limit: i64,
-        ) -> anyhow::Result<Vec<ObservationEvent>> {
-            let rows = sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3")
-                .bind(id).bind(after).bind(limit).fetch_all(&mut *connection).await?;
-            let mut events = $map(rows)?;
-            if !events.is_empty() {
-                let principal: String = sqlx::query_scalar("SELECT principal FROM interaction_observations WHERE id=$1")
-                    .bind(id).fetch_one(&mut *connection).await?;
-                $hydrate(connection, &mut events, &principal).await?;
-            }
-            Ok(events)
-        }
-    };
+pub(crate) async fn index_events_sqlite(
+    connection: &mut sqlx::SqliteConnection<'_>,
+    id: &str,
+    after: i64,
+    limit: i64,
+) -> anyhow::Result<Vec<ObservationEvent>> {
+    let rows = sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE interaction_id=$1 AND sequence>$2 ORDER BY sequence LIMIT $3")
+        .bind(id).bind(after).bind(limit).fetch_all(&mut *connection).await?;
+    let mut events = super::query::map_sqlite_events(rows)?;
+    if !events.is_empty() {
+        let principal: String =
+            sqlx::query_scalar("SELECT principal FROM interaction_observations WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *connection)
+                .await?;
+        hydrate_sqlite_transaction(connection, &mut events, &principal).await?;
+    }
+    Ok(events)
 }
-
-index_events!(
-    index_events_sqlite,
-    sqlx::SqliteConnection<'_>,
-    super::query::map_sqlite_events,
-    hydrate_sqlite_transaction
-);
-index_events!(
-    index_events_postgres,
-    sqlx::PgConnection<'_>,
-    super::query::map_postgres_events,
-    hydrate_postgres_transaction
-);
 
 /// 仅供终态整页重建。调用方在同一读快照内核过主体、事件数与字节预算；
 /// 每组只用一个内容作用域，不能把不同 Principal 的引用合并回填。
-macro_rules! terminal_events {
-    ($name:ident, $connection:ty, $db:ty, $map:path, $hydrate:ident) => {
-        pub(crate) async fn $name(
-            conn: &mut $connection,
-            principal: &str,
-            sequences: &[i64],
-        ) -> anyhow::Result<HashMap<String, Vec<ObservationEvent>>> {
-            let mut results = HashMap::<String, Vec<ObservationEvent>>::new();
-            for chunk in sequences.chunks(SEQUENCE_BATCH) {
-                let mut query=sqlx::QueryBuilder::<$db>::new(
-                    "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE sequence IN (",
-                );
-                let mut bindings=query.separated(",");
-                for sequence in chunk {bindings.push_bind(*sequence);}
-                bindings.push_unseparated(") ORDER BY sequence");
-                let mut events=$map(query.build().fetch_all(&mut *conn).await?)?;
-                $hydrate(conn,&mut events,principal).await?;
-                for event in events {
-                    let id=event.interaction_id.as_deref().context("index event without interaction")?;
-                    if let Some(group) = results.get_mut(id) {
-                        group.push(event);
-                    } else {
-                        results.insert(id.to_owned(), vec![event]);
-                    }
-                }
-            }
-            Ok(results)
+pub(crate) async fn terminal_events_sqlite(
+    conn: &mut sqlx::SqliteConnection<'_>,
+    principal: &str,
+    sequences: &[i64],
+) -> anyhow::Result<HashMap<String, Vec<ObservationEvent>>> {
+    let mut results = HashMap::<String, Vec<ObservationEvent>>::new();
+    for chunk in sequences.chunks(SEQUENCE_BATCH) {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE sequence IN (",
+        );
+        let mut bindings = query.separated(",");
+        for sequence in chunk {
+            bindings.push_bind(*sequence);
         }
-    };
+        bindings.push_unseparated(") ORDER BY sequence");
+        let mut events =
+            super::query::map_sqlite_events(query.build().fetch_all(&mut *conn).await?)?;
+        hydrate_sqlite_transaction(conn, &mut events, principal).await?;
+        for event in events {
+            let id = event
+                .interaction_id
+                .as_deref()
+                .context("index event without interaction")?;
+            if let Some(group) = results.get_mut(id) {
+                group.push(event);
+            } else {
+                results.insert(id.to_owned(), vec![event]);
+            }
+        }
+    }
+    Ok(results)
 }
-terminal_events!(
-    terminal_events_sqlite,
-    sqlx::SqliteConnection<'_>,
-    sqlx::Sqlite,
-    super::query::map_sqlite_events,
-    hydrate_sqlite_transaction
-);
 
 /// 在建索引事务内回填可检索事件的载荷；行与池读取共用同一份查询。
-macro_rules! transaction_hydrator {
-    ($name:ident, $connection:ty, $load:ident, $store:ident) => {
-        pub(super) async fn $name(
-            connection: &mut $connection,
-            events: &mut [ObservationEvent],
-            principal: &str,
-        ) -> anyhow::Result<()> {
-            let sequences: Vec<i64> = events
-                .iter()
-                .filter(|event| {
-                    matches!(
-                        event.kind.as_str(),
-                        "client_visible_content" | "user_input_recorded"
-                    )
-                })
-                .map(|event| event.sequence)
-                .collect();
-            let rows = $load(connection, &sequences).await?;
-            let ids: Vec<i64> = rows.refs.values().flatten().copied().collect();
-            let contents = if ids.is_empty() {
-                BodySet(Vec::new())
-            } else {
-                let scope = crate::content_store::$store::scope_id(
-                    connection,
-                    &super::content_refs::scope_key(principal),
-                )
-                .await?;
-                let bodies = match scope {
-                    Some(scope) => {
-                        crate::content_store::$store::read(connection, scope, &ids).await?
-                    }
-                    None => Vec::new(),
-                };
-                BodySet(vec![crate::content_store::Bodies::from_rows(bodies)])
-            };
-            apply_body_payloads(events, &rows, &contents, &sequences)
-        }
+async fn hydrate_sqlite_transaction(
+    connection: &mut sqlx::SqliteConnection<'_>,
+    events: &mut [ObservationEvent],
+    principal: &str,
+) -> anyhow::Result<()> {
+    let sequences: Vec<i64> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind.as_str(),
+                "client_visible_content" | "user_input_recorded"
+            )
+        })
+        .map(|event| event.sequence)
+        .collect();
+    let rows = load_rows_sqlite(connection, &sequences).await?;
+    let ids: Vec<i64> = rows.refs.values().flatten().copied().collect();
+    let contents = if ids.is_empty() {
+        BodySet(Vec::new())
+    } else {
+        let scope = crate::content_store::sqlite::scope_id(
+            connection,
+            &super::content_refs::scope_key(principal),
+        )
+        .await?;
+        let bodies = match scope {
+            Some(scope) => crate::content_store::sqlite::read(connection, scope, &ids).await?,
+            None => Vec::new(),
+        };
+        BodySet(vec![crate::content_store::Bodies::from_rows(bodies)])
     };
+    apply_body_payloads(events, &rows, &contents, &sequences)
 }
-
-transaction_hydrator!(
-    hydrate_sqlite_transaction,
-    sqlx::SqliteConnection<'_>,
-    load_rows_sqlite,
-    sqlite
-);
-transaction_hydrator!(
-    hydrate_postgres_transaction,
-    sqlx::PgConnection<'_>,
-    load_rows_postgres,
-    postgres
-);
 
 #[derive(Debug)]
 struct ToolResultRow {

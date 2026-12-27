@@ -398,7 +398,9 @@ pub(super) async fn get_project_handler(
     }
 }
 
-#[utoipa::path(post, path="/projects", operation_id="project_create", tag="project",
+#[utoipa::path(post, path="/projects", operation_id="project_create",
+    extensions(("x-stravia-domain-errors" = json!(["PROJECT_NAME_CONFLICT"]))),
+    tag="project",
     request_body=NewProject,
     responses((status=200, description="Created project", body=ProjectResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn create_project_handler(
@@ -414,7 +416,9 @@ pub(super) async fn create_project_handler(
     }
 }
 
-#[utoipa::path(patch, path="/projects/{project_id}", operation_id="project_update", tag="project",
+#[utoipa::path(patch, path="/projects/{project_id}", operation_id="project_update",
+    extensions(("x-stravia-domain-errors" = json!(["PROJECT_NAME_CONFLICT", "PROJECT_DEFAULT_PROTECTED_CONFLICT"]))),
+    tag="project",
     params(("project_id" = String, Path)),
     request_body=ProjectPatch,
     responses((status=200, description="Updated project", body=ProjectResult), (status="default", description="Request failed", body=ErrorEnvelope)))]
@@ -432,7 +436,9 @@ pub(super) async fn update_project_handler(
     }
 }
 
-#[utoipa::path(delete, path="/projects/{project_id}", operation_id="project_delete", tag="project",
+#[utoipa::path(delete, path="/projects/{project_id}", operation_id="project_delete",
+    extensions(("x-stravia-domain-errors" = json!(["PROJECT_DEFAULT_PROTECTED_CONFLICT"]))),
+    tag="project",
     params(("project_id" = String, Path)),
     responses((status=200, description="Project deleted", body=ProjectDeleted), (status="default", description="Request failed", body=ErrorEnvelope)))]
 pub(super) async fn delete_project_handler(

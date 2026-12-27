@@ -90,7 +90,9 @@ struct PerformanceRecordingUpdate {
 }
 
 /// 查询按需性能录制状态（独立于常驻飞行记录器）。
-#[utoipa::path(get,path="/performance/recording",operation_id="performance_recording",tag="performance",
+#[utoipa::path(get,path="/performance/recording",operation_id="performance_recording",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="performance",
 responses((status=200,description="recording",body=schema::ObservationResult<schema::PerformanceRecordingState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn recording_state(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     Json(serde_json::json!({ "data": gateway.admin().performance_recording_state() }))
@@ -98,7 +100,9 @@ async fn recording_state(_access: DiagnosticAccess, State(gateway): State<Gatewa
 }
 
 /// 开启或停止按需性能录制，最长 15 分钟自动停止。
-#[utoipa::path(put,path="/performance/recording",operation_id="performance_recording_update",tag="performance",
+#[utoipa::path(put,path="/performance/recording",operation_id="performance_recording_update",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::PUT, &[])))),
+    tag="performance",
 request_body=PerformanceRecordingUpdate,
 responses((status=200,description="set-recording",body=schema::ObservationResult<schema::PerformanceRecordingState>),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn update_recording_state(
@@ -113,7 +117,9 @@ async fn update_recording_state(
 }
 
 /// Authenticated admin export: Prometheus text exposition format version 0.0.4.
-#[utoipa::path(get,path="/performance/snapshot",operation_id="performance_snapshot",tag="performance",
+#[utoipa::path(get,path="/performance/snapshot",operation_id="performance_snapshot",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="performance",
 responses((status=200,description="snapshot",body=String,content_type="text/plain"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn metrics(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let mut response = match gateway.admin().performance_metrics() {
@@ -134,7 +140,9 @@ async fn metrics(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> R
 }
 
 /// 管理员导出本轮 Chrome Trace；磁盘历史读取不占用异步执行线程。
-#[utoipa::path(get,path="/performance/timeline",operation_id="performance_timeline",tag="performance",
+#[utoipa::path(get,path="/performance/timeline",operation_id="performance_timeline",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="performance",
 responses((status=200,description="timeline",body=schema::PerformanceTimeline),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn timeline(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let snapshot =
@@ -154,7 +162,9 @@ async fn timeline(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> 
 }
 
 /// 管理员一次下载指标与时间线的 zip；读取磁盘历史、序列化与压缩均在阻塞线程完成。
-#[utoipa::path(get,path="/performance/export",operation_id="performance_export",tag="performance",
+#[utoipa::path(get,path="/performance/export",operation_id="performance_export",
+    extensions(("x-stravia-domain-errors" = json!(super::diagnostic_errors(axum::http::Method::GET, &[])))),
+    tag="performance",
 responses((status=200,description="export",body=inline(schema::DiagnosticArchive),content_type="application/zip"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 async fn export(_access: DiagnosticAccess, State(gateway): State<Gateway>) -> Response {
     let archive = tokio::task::spawn_blocking(move || gateway.admin().performance_archive()).await;

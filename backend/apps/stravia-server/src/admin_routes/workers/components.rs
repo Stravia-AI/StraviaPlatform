@@ -39,7 +39,9 @@ pub(super) async fn list_worker_components_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/preflight", operation_id="worker_component_preflight", summary="Check component compatibility without installing",
+#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/preflight", operation_id="worker_component_preflight",
+    extensions(("x-stravia-domain-errors" = json!(["component_not_found", "worker_feature_unavailable", "upstream_unavailable"]))),
+    summary="Check component compatibility without installing",
 params(("worker_id"=String,Path),("component_id"=String,Path)),
 request_body=ComponentPreflightApiRequest,
 responses((status=200, description="Check component compatibility without installing", body=WorkerData<ComponentPreflightResult>),
@@ -73,7 +75,9 @@ pub(super) async fn preflight_worker_component_handler(
     }
 }
 
-#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/install", operation_id="worker_component_install", summary="Queue component installation",
+#[utoipa::path(post, path="/workers/{worker_id}/components/{component_id}/install", operation_id="worker_component_install",
+    extensions(("x-stravia-domain-errors" = json!(["component_not_found", "worker_feature_unavailable", "upstream_unavailable", "component_preflight_failed"]))),
+    summary="Queue component installation",
 params(("worker_id"=String,Path),("component_id"=String,Path)),
 request_body=ComponentInstallApiRequest,
 responses((status=202, description="Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.", body=WorkerData<ComponentJobAccepted>),
@@ -112,7 +116,9 @@ pub(super) async fn install_worker_component_handler(
     }
 }
 
-#[utoipa::path(delete, path="/workers/{worker_id}/components/{component_id}", operation_id="worker_component_uninstall", summary="Queue component removal",
+#[utoipa::path(delete, path="/workers/{worker_id}/components/{component_id}", operation_id="worker_component_uninstall",
+    extensions(("x-stravia-domain-errors" = json!(["component_not_found", "worker_feature_unavailable", stravia_core::ResourceInUseError::CODE]))),
+    summary="Queue component removal",
 params(("worker_id"=String,Path),("component_id"=String,Path),("force"=Option<bool>,Query),("drain_mode"=Option<ComponentDrainMode>,Query)),
 responses((status=202, description="Accepted, not completed. Monitor live component_job events by job_id or list components for active_job_id. No durable job lookup or replay.", body=WorkerData<ComponentJobAccepted>),
 (status=400,description="Invalid request",body=ErrorEnvelope),

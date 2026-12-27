@@ -9,7 +9,7 @@ use axum::{Extension, Json, Router};
 
 #[cfg(test)]
 use crate::extensions::CeCapabilityProvider;
-use crate::extensions::{CapabilitiesResponse, CapabilityProvider};
+use crate::extensions::{AdminRouteScope, CapabilitiesResponse, CapabilityProvider};
 use crate::http_auth::{AdminHttpState, auth_router, require_admin};
 use serde::Deserialize;
 use stravia_admin::{
@@ -42,12 +42,24 @@ mod channel_only;
 pub(crate) mod cli;
 mod cli_tools;
 mod media_schema;
-#[path = "../../../web_output.rs"]
-mod web_output;
+use stravia_api_contract::web_output;
 // utoipa-axum 不会从路径和查询参数收集引用的枚举。
 #[derive(utoipa::OpenApi)]
 #[openapi(components(schemas(media_schema::GenerationKind, media_schema::UnderstandingKind)))]
 pub(crate) struct MediaParameters;
+fn diagnostic_errors(method: axum::http::Method, extra: &[&'static str]) -> Vec<&'static str> {
+    let mut codes = vec!["admin_entry_forbidden", "unauthorized", "forbidden"];
+    codes.extend_from_slice(extra);
+    if method == axum::http::Method::GET {
+        codes.push("HTTP_422");
+    } else {
+        codes.extend(["origin_required", "origin_mismatch", "csrf_required"]);
+        if method != axum::http::Method::DELETE {
+            codes.extend(["HTTP_413", "HTTP_415"]);
+        }
+    }
+    codes
+}
 fn media_response(data: impl serde::Serialize) -> axum::response::Response {
     let mut body = serde_json::json!({"data":data});
     web_output::scrub_public(&mut body);
@@ -181,12 +193,17 @@ pub(crate) fn operations() -> crate::operations::OperationRegistry {
     registry
 }
 
+type AdminExtensions = (
+    Option<Router<Gateway>>,
+    Vec<(AdminRouteScope, Router<Gateway>)>,
+);
+
 pub(crate) fn create_router(
     gateway: Gateway,
     auth: AdminHttpState,
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
-    extra_admin_routes: Option<Router<Gateway>>,
+    extra_admin_routes: Option<AdminExtensions>,
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     create_router_inner(
@@ -239,7 +256,7 @@ fn create_router_inner(
     auth: Option<AdminHttpState>,
     capability_provider: Arc<dyn CapabilityProvider>,
     registry: Option<crate::operations::RegisteredOperations>,
-    extra_admin_routes: Option<Router<Gateway>>,
+    extra_admin_routes: Option<AdminExtensions>,
     extra_public_routes: Option<Router<Gateway>>,
 ) -> Router {
     let oauth_callbacks = OAuthCallbackManager::new(gateway.clone());
@@ -253,10 +270,7 @@ fn create_router_inner(
         .layer(Extension(oauth_callbacks))
         .with_state(gateway.clone());
     let normalize_extension = middleware::from_fn(crate::operations::normalize_extension_failure);
-    let mut api = extra_admin_routes
-        .unwrap_or_default()
-        .layer(normalize_extension.clone())
-        .with_state(gateway.clone());
+    let mut api = Router::new();
     let auth_mode = auth
         .as_ref()
         .map(|state| state.auth_provider.auth_mode())
@@ -308,8 +322,19 @@ fn create_router_inner(
             .layer(middleware::from_fn_with_state(state.clone(), require_admin)),
         None => routes,
     };
+    let mut api = protect(api);
+    if let Some((legacy, scoped)) = extra_admin_routes {
+        let legacy = legacy.map(|routes| (AdminRouteScope::Instance, routes));
+        for (scope, routes) in scoped.into_iter().chain(legacy) {
+            let routes = routes
+                .layer(normalize_extension.clone())
+                .with_state(gateway.clone());
+            // 声明必须在 require_admin 之前可见，且只作用于当前路由组。
+            api = api.merge(protect(routes).layer(Extension(scope)));
+        }
+    }
     let docs_routes = openapi_docs::router(admin_openapi_json, docs_auth);
-    let api = protect(api).merge(docs_routes).merge(
+    let api = api.merge(docs_routes).merge(
         static_routes
             .layer(middleware::from_fn(crate::operations::normalize_failure))
             .layer(Extension(catalog)),
@@ -380,28 +405,23 @@ async fn readyz_handler(State(gw): State<Gateway>) -> impl IntoResponse {
 
 mod api_keys;
 mod credential_protection;
-#[path = "../../../credential_text.rs"]
-mod credential_text;
 mod fingerprints;
 mod media_generation;
 mod models;
-#[path = "../../../observation_output.rs"]
-mod observation_output;
+use stravia_api_contract::observation_output;
 mod observations;
 mod openapi_docs;
 mod projects;
 mod providers;
 pub(crate) use providers::complete_provider_schemas;
-#[path = "../../../plugin_output.rs"]
-mod plugin_output;
+use stravia_api_contract::plugin_output;
 mod settings;
 mod stats;
 mod status;
 mod updates;
 mod vendor_plugins;
 mod web;
-#[path = "../../../worker_redaction.rs"]
-mod worker_redaction;
+use stravia_api_contract::worker_redaction;
 mod workers;
 
 use providers::*;

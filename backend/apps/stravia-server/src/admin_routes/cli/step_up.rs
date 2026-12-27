@@ -414,13 +414,7 @@ pub(in crate::admin_routes) async fn authorize(
         if request.headers().contains_key(HEADER) {
             return failure(CliError::InvalidRequest);
         }
-        // 观测按解码后的项目和对象授权，尤其不能在这里根据 URL 猜测 changes 的正文范围。
-        if operation.observation() || operation.diagnostic() {
-            let action = if operation.observation() {
-                AdminAction::Read
-            } else {
-                crate::http_auth::admin_action(request.method())
-            };
+        if let Some(action) = operation.deferred_action() {
             let route = AdminResourceRef::new("http_route", Some(request.uri().path()));
             if flow
                 .state

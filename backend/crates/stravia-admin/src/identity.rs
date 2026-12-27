@@ -316,7 +316,7 @@ impl AdminAuthorizer for SingleAdminAuthorizer {
         _action: AdminAction,
         _resource: &AdminResourceRef<'_>,
     ) -> Result<(), AuthorizationDenied> {
-        if principal.has_role(ROLE_ADMIN) {
+        if principal.is_instance_admin() {
             Ok(())
         } else {
             Err(AuthorizationDenied::forbidden(
@@ -948,6 +948,16 @@ mod tests {
                 .await
                 .is_ok()
         );
+
+        for scopes in [vec![], vec!["proj_a".to_owned()]] {
+            scoped.project_scopes = Some(scopes);
+            assert!(
+                authorizer
+                    .authorize(&scoped, AdminAction::Write, &resource)
+                    .await
+                    .is_err()
+            );
+        }
 
         let non_admin = AdminPrincipal {
             user_id: "viewer-1".to_string(),

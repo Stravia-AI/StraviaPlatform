@@ -1,22 +1,5 @@
 //! 将 v2 元数据归一成单个同源请求。确认和审批后只能发送这个请求。
 mod account;
-#[path = "../../credential_text.rs"]
-mod credential_text;
-#[path = "../../diagnostic_operation.rs"]
-mod diagnostic_operation;
-#[cfg(test)]
-#[path = "../../../crates/stravia-credential-protection/src/detection/identity.rs"]
-mod identity;
-#[path = "../../observation_operation.rs"]
-mod observation_operation;
-#[path = "../../observation_output.rs"]
-mod observation_output;
-#[path = "../../plugin_output.rs"]
-mod plugin_output;
-#[path = "../../web_output.rs"]
-mod web_output;
-#[path = "../../worker_redaction.rs"]
-mod worker_redaction;
 use crate::{
     Error, Result,
     api::Api,
@@ -34,16 +17,14 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use stravia_api_contract::receipt::{MediaReceipt, SystemReceipt};
+use stravia_api_contract::{
+    credential_text, observation_output,
+    operation::{Profile, Scope, plugin_upload},
+    plugin_output, rule_identity, web_output, worker_redaction,
+};
 use tokio_util::io::{StreamReader, SyncIoBridge};
 
-#[derive(PartialEq, Eq)]
-enum Scope {
-    Global,
-    Project,
-    Report,
-    GlobalReport,
-    CurrentUser,
-}
 #[derive(PartialEq, Eq)]
 enum Guard {
     Direct,
@@ -87,9 +68,7 @@ struct Param<'a> {
 pub(super) struct Operation {
     method: Method,
     route: String,
-    observation: bool,
-    diagnostic: bool,
-    system: bool,
+    profile: Profile,
     scope: Scope,
     guard: Guard,
     secret: bool,
@@ -123,20 +102,15 @@ impl Operation {
         if matches!(route.split('/').next(), Some("cli" | "auth")) {
             return Err(INVALID);
         }
-        let scope = if account::personal(&method, &route) {
-            Scope::CurrentUser
-        } else {
-            Scope::Global
-        };
+        let profile = Profile::resolve(method.as_str(), &route, meta.operation_id);
         let guard = match meta.guard {
             "direct" => Guard::Direct,
             "confirm" => Guard::Confirm,
             "step_up_approval" => Guard::Approval,
             _ => return Err(INVALID),
         };
-        let diagnostic = diagnostic_operation::matches(method.as_str(), &route, meta.operation_id);
         // 精确匹配的内置签发操作即使目录降级也不得将票据打印到终端。
-        let ticket = diagnostic && method == Method::POST;
+        let ticket = profile == Profile::Diagnostic && method == Method::POST;
         let secret = meta.secret_output || ticket;
         let permissions = &meta.permissions;
         if permissions.is_empty() {
@@ -149,26 +123,13 @@ impl Operation {
                 method,
                 Method::GET | Method::HEAD | Method::OPTIONS | Method::POST
             );
-        let built_in = match (method.as_str(), route.as_str()) {
-            ("GET", "settings/{key}") => Some("settings_get"),
-            ("PUT", "settings/{key}") => Some("settings_update"),
-            ("GET", "settings/outbound-proxy/system") => Some("settings_system_proxy"),
-            ("POST", "settings/outbound-proxy/probe") => Some("settings_probe"),
-            ("GET", "updates") => Some("updates_get"),
-            ("GET", "updates/notes") => Some("updates_notes"),
-            ("POST", "updates/check") => Some("updates_check"),
-            ("PUT", "updates/channel") => Some("updates_channel"),
-            ("PUT", "updates/skipped-version") => Some("updates_skipped_version"),
-            ("GET", "system/extensions") => Some("system_extensions"),
-            (_, "catalog/providers/{provider_id}/logo") => return Err(INVALID),
-            _ => None,
-        };
-        if let Some(id) = built_in
-            && meta.operation_id != id
-        {
+        if route == "catalog/providers/{provider_id}/logo" {
             return Err(INVALID);
         }
-        if built_in.is_some() {
+        if let Profile::System(id, _) = profile {
+            if meta.operation_id != id {
+                return Err(INVALID);
+            }
             let writes = method == Method::PUT || route == "updates/check";
             if write != writes
                 || secret
@@ -185,32 +146,34 @@ impl Operation {
         if (route.ends_with("/reveal") || guard == Guard::Approval) && !secret {
             return Err(INVALID);
         }
-        let mut op = Self {
-            diagnostic,
-            system: built_in.is_some(),
-            observation: observation_operation::matches(method.as_str(), &route, meta.operation_id),
+        let explicit_project = permissions
+            .iter()
+            .any(|p| p.resource == Some("project") && p.action != "read");
+        let implicit_project =
+            !explicit_project && meta.params.iter().any(|p| p.name == "project_id");
+        let op = Self {
+            profile,
+            scope: profile.scope(&route, implicit_project),
             method,
             route,
-            scope,
             guard,
             secret,
             write,
         };
-        let explicit_project = permissions
-            .iter()
-            .any(|p| p.resource == Some("project") && p.action != "read");
         let mut args = Vec::new();
         for p in &meta.params {
             let field = p.name;
             let kind = match p.location {
                 "path" => Kind::Positional,
                 "query"
-                    if op.observation && field == "ids" && op.route == "observations/contents" =>
+                    if op.profile == Profile::Observation
+                        && field == "ids"
+                        && op.route == "observations/contents" =>
                 {
                     Kind::Positional
                 }
                 "header"
-                    if op.observation
+                    if op.profile == Profile::Observation
                         && field.eq_ignore_ascii_case("if-none-match")
                         && op.route == "observations/contents" =>
                 {
@@ -221,11 +184,6 @@ impl Operation {
                 _ => return Err(INVALID),
             };
             if field == "project_id" && !explicit_project {
-                op.scope = if op.route.starts_with("stats/") || op.diagnostic {
-                    Scope::Report
-                } else {
-                    Scope::Project
-                };
                 continue;
             }
             let mut param =
@@ -233,12 +191,12 @@ impl Operation {
             if let Some(description) = p.description.filter(|s| !s.trim().is_empty()) {
                 param.help = description.into();
             }
-            if op.system && op.route == "updates/notes" && field == "version" {
+            if matches!(profile, Profile::System(_, SystemReceipt::Notes)) && field == "version" {
                 param.name = "target-version".into();
             }
             args.push(param);
         }
-        if op.route.starts_with("stats/") {
+        if profile.stats() {
             let option = |name: &str| {
                 args.iter()
                     .position(|p| p.kind == Kind::Option && p.name == name)
@@ -248,12 +206,6 @@ impl Operation {
                 args[end].requires = Some("start-at".into());
             }
         }
-        if matches!(
-            op.route.as_str(),
-            "stats/projects" | "stats/workers" | "stats/providers"
-        ) {
-            op.scope = Scope::GlobalReport;
-        }
         if meta.request_schema.is_some() {
             args.push(Parameter::management(
                 "input",
@@ -261,10 +213,7 @@ impl Operation {
                 meta.request_body_required,
             ));
         }
-        if op.observation && op.route != "observations/client-error-groups" {
-            op.scope = Scope::Report;
-        }
-        if op.route == "vendor-plugins/import" {
+        if plugin_upload(&op.route) {
             let input = args
                 .iter_mut()
                 .find(|arg| arg.kind == Kind::Input)
@@ -287,7 +236,7 @@ impl Operation {
             .all(|a| matches!(a.kind, Kind::Positional | Kind::Option | Kind::Input))
     }
     pub(super) fn supports_global(&self) -> bool {
-        self.system || self.report()
+        self.profile.system() || self.report()
     }
     pub(super) fn report(&self) -> bool {
         matches!(self.scope, Scope::Report | Scope::GlobalReport)
@@ -348,13 +297,9 @@ impl Operation {
             return Err(Error::Usage("This view requires --global."));
         }
         // 扩展统计读取沿用脱敏和错误边界；仅内置路径约束业务数据形状。
-        let report = !self.write
-            && (self.route.starts_with("stats/")
-                || matches!(
-                    self.route.as_str(),
-                    "status" | "capabilities" | "instance-window"
-                ));
-        let observation = self.observation;
+        let report = !self.write && (self.profile.stats() || self.profile == Profile::Status);
+        let observation = self.profile == Profile::Observation;
+        let diagnostic = self.profile == Profile::Diagnostic;
         let changes = observation && self.route == "observations/interactions/changes";
         let mut path = Vec::new();
         let mut target = None;
@@ -398,35 +343,23 @@ impl Operation {
                 query.push((field, value.as_str()));
             }
         }
-        let redaction = self.route.starts_with("reversible-redaction/");
-        let plugin = matches!(
-            self.route.split('/').next(),
-            Some("vendor-plugins" | "plugin-sources" | "plugin-marketplace")
-        );
+        let redaction = self.profile == Profile::Redaction;
+        let plugin = self.profile == Profile::Plugin;
         if plugin && path.iter().any(|v| !plugin_output::valid_id(v)) {
             return Err(Error::Usage(
                 "Use plugin identifiers, not URLs or credentials.",
             ));
         }
-        let system_key = if self.system && self.route == "settings/{key}" {
+        let system_key = if self.profile.system() && self.route == "settings/{key}" {
             let key = path.last().copied().ok_or(INVALID)?;
-            if !matches!(
-                key,
-                "outbound_proxy"
-                    | "artifact_settings"
-                    | "update_proxy_mode"
-                    | "platform_tool_display"
-                    | "rpm_admission"
-                    | "log_retention_days"
-                    | "reversible_redaction_enabled"
-            ) {
+            if !stravia_api_contract::public_setting_key(key) {
                 return Err(INVALID);
             }
             Some(key)
         } else {
             None
         };
-        let media = media_operation(&self.method, &self.route);
+        let media = matches!(self.profile, Profile::Media(_));
         if media
             && (path.iter().skip(1).any(|part| !segment(part))
                 || (self.route == "media-understanding/{kind}"
@@ -435,7 +368,7 @@ impl Operation {
         {
             return Err(INVALID);
         }
-        let web = self.route.starts_with("web-");
+        let web = self.profile == Profile::Web;
         if web
             && path.iter().any(|v| {
                 unsafe_worker_target(v) || url::Url::parse(v).is_ok() || v.contains(['/', '\\'])
@@ -445,7 +378,7 @@ impl Operation {
                 "Use a web provider identifier, not a URL or credential.",
             ));
         }
-        if (observation || self.diagnostic)
+        if (observation || diagnostic)
             && (ctx.project.is_some_and(observation_output::sensitive)
                 || path.iter().any(|v| observation_output::sensitive(v))
                 || query.iter().any(|(_, v)| observation_output::sensitive(v)))
@@ -476,7 +409,7 @@ impl Operation {
         let mut may_write = self.write;
         let mut body = None;
         let input = matches.try_get_one::<PathBuf>("input").ok().flatten();
-        if self.route == "vendor-plugins/import" {
+        if plugin_upload(&self.route) {
             let bytes = Input {
                 input: input.ok_or(INVALID)?,
                 yes: true,
@@ -524,7 +457,7 @@ impl Operation {
                 may_write = false;
             }
             request = request.json(&value);
-            if account::builtin(&self.method, &self.route) {
+            if self.profile.account() {
                 account::preview(&self.route, &mut value);
             } else if plugin {
                 // 正文未经服务端校验，只打印布尔开关，保留数据丢弃等确认语义。
@@ -538,12 +471,12 @@ impl Operation {
                 } else {
                     value = json!("[redacted]");
                 }
-            } else if self.system
+            } else if self.profile.system()
                 || web
                 || redaction
                 || observation
                 || media
-                || self.diagnostic
+                || diagnostic
                 || hub_credentials
                 || worker_model
                 || self.route.starts_with("oauth/")
@@ -566,7 +499,7 @@ impl Operation {
             "global"
         });
         // 脱敏操作的自由路径和游标也可能是误粘贴的秘密；请求已经构造，预览仅显示模板。
-        let template = redaction || self.diagnostic || self.system;
+        let template = redaction || diagnostic || self.profile.system();
         if template && (dry || self.guard == Guard::Confirm) {
             query.clear();
         }
@@ -595,7 +528,7 @@ impl Operation {
                 yes,
             )?;
         }
-        if self.diagnostic && self.secret && output.is_none() {
+        if diagnostic && self.secret && output.is_none() {
             return Err(Error::Usage(
                 "Save the one-time ticket with --to-file PATH.",
             ));
@@ -650,13 +583,13 @@ impl Operation {
                 attempt.bearer_auth(&ctx.credentials.access_token)
             };
             let response = attempt.send().await.map_err(|_| unknown(may_write))?;
-            if self.diagnostic {
+            if diagnostic {
                 break diagnostic_response(response, &self.route, may_write, wait.is_some())
                     .await?;
             }
             let status = response.status();
             if status.is_success() {
-                if self.system {
+                if let Profile::System(_, receipt) = self.profile {
                     if event_stream(&response) {
                         return receipt_stream(
                             response,
@@ -671,9 +604,9 @@ impl Operation {
                     let payload = Api::decode(response)
                         .await
                         .map_err(|_| system_error(&Value::Null, may_write, 1))?;
-                    break system_receipt(payload, may_write, &self.route, system_key)?;
+                    break system_receipt(payload, may_write, receipt, system_key)?;
                 }
-                if media {
+                if let Profile::Media(receipt) = self.profile {
                     // 静态媒体操作只交付 JSON，事件流不是可提交的结果。
                     if event_stream(&response) {
                         return receipt_stream(
@@ -689,9 +622,9 @@ impl Operation {
                     let mut value = Api::decode::<Value>(response)
                         .await
                         .map_err(|_| unknown(may_write))?;
-                    break media_result(&mut value, may_write, &self.route)?;
+                    break media_result(&mut value, may_write, receipt)?;
                 }
-                if account::builtin(&self.method, &self.route) {
+                if self.profile.account() {
                     let max = if self.route == "account/preferences/background" {
                         account::IMAGE_LIMIT
                     } else {
@@ -780,7 +713,7 @@ impl Operation {
             if plugin {
                 sanitize_plugin_failure(&mut error);
             }
-            if self.system {
+            if self.profile.system() {
                 return Err(system_error(&error, may_write, rejection_exit(status)));
             }
             if media {
@@ -800,26 +733,9 @@ impl Operation {
                     }),
                 );
                 if let Some(code) = fields.get_mut("code")
-                    && !code.as_str().is_some_and(|s| {
-                        matches!(
-                            s,
-                            "WEB_PROVIDER_NAME_CONFLICT"
-                                | "WEB_PROVIDER_SINGLETON_CONFLICT"
-                                | "WEB_PROVIDER_UNAVAILABLE"
-                                | "WEB_PROVIDER_NOT_FOUND"
-                                | "WEB_PROVIDER_DELETE_FORBIDDEN"
-                                | "WEB_SEARCH_CONFIG_CONFLICT"
-                                | "WEB_SEARCH_INVALID_CONFIG"
-                                | "WEB_SEARCH_ROUTE_UNAVAILABLE"
-                                | "OPERATION_COMMITTED"
-                                | "INTERNAL_ERROR"
-                                | "STORAGE_ERROR"
-                                | "auth_unavailable"
-                                | "upstream_unavailable"
-                        ) || s
-                            .strip_prefix("HTTP_")
-                            .is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
-                    })
+                    && !code
+                        .as_str()
+                        .is_some_and(stravia_api_contract::public_errors::web::public)
                 {
                     *code = json!("WEB_OPERATION_FAILED")
                 }
@@ -827,36 +743,11 @@ impl Operation {
             if redaction {
                 let code = error["code"]
                     .as_str()
-                    .filter(|code| {
-                        matches!(
-                            *code,
-                            "credential_reveal_forbidden"
-                                | "credential_rule_unknown"
-                                | "custom_credential_rule_invalid"
-                                | "custom_credential_rule_conflict"
-                                | "custom_credential_rule_not_found"
-                                | "custom_credential_rule_unavailable"
-                                | "credential_discovery_cursor_invalid"
-                                | "credential_discovery_reference_invalid"
-                                | "credential_discovery_not_found"
-                                | "credential_rules_unavailable"
-                                | "credential_test_failed"
-                                | "credential_disabled_rules_unavailable"
-                                | "observation_unavailable"
-                                | "OPERATION_COMMITTED"
-                                | "HTTP_422"
-                                | "HTTP_400"
-                                | "HTTP_403"
-                                | "HTTP_409"
-                                | "auth_unavailable"
-                                | "INTERNAL_ERROR"
-                                | "STORAGE_ERROR"
-                        )
-                    })
+                    .filter(|code| stravia_api_contract::public_errors::redaction::public(code))
                     .unwrap_or("REDACTION_FAILED");
                 error = json!({"code":code,"message":"Redaction operation failed.","commit_state":if may_write{error["commit_state"].as_str().unwrap_or("unknown")}else{"none"},"retryable":error["retryable"].as_bool().unwrap_or(false)});
             }
-            if account::builtin(&self.method, &self.route)
+            if self.profile.account()
                 && let Some(fields) = error.as_object_mut()
             {
                 fields.retain(|key, _| matches!(key.as_str(), "retryable" | "commit_state"));
@@ -920,14 +811,11 @@ impl Operation {
             check_worker_result(&mut data, may_write)?;
         }
         // 规则回执已按字段白名单净化；通用敏感词过滤会再次抹掉内置规则身份。
-        if !self.secret && !report && !redaction && !self.system {
+        if !self.secret && !report && !redaction && !self.profile.system() {
             if observation {
                 check_observation_result(&self.route, &mut data)?;
             } else if !(plugin || web || media || worker_response) {
-                redact_result(
-                    &mut data,
-                    self.route == "workers" || self.route.starts_with("workers/"),
-                );
+                redact_result(&mut data, self.profile == Profile::Worker);
             }
         }
         #[derive(serde::Serialize)]
@@ -1462,7 +1350,7 @@ fn excessive_text(data: &Value) -> bool {
 fn system_receipt(
     mut payload: Value,
     write: bool,
-    route: &str,
+    receipt: SystemReceipt,
     key: Option<&str>,
 ) -> Result<Value> {
     // 更新检查的上一次失败是持久化状态，不是本次操作的 TaskError。
@@ -1470,7 +1358,9 @@ fn system_receipt(
         return Err(system_error(&payload, write, 1));
     }
     let data = &mut payload["data"];
-    if route.starts_with("updates") && data["last_failure"].is_object() {
+    if matches!(receipt, SystemReceipt::Update | SystemReceipt::Notes)
+        && data["last_failure"].is_object()
+    {
         let last = &mut data["last_failure"];
         if last["attempted_at"].is_string()
             && last["code"].is_string()
@@ -1490,117 +1380,10 @@ fn system_receipt(
         return Err(system_error(&payload, write, 1));
     }
     let mut data = payload["data"].take();
-    let strings = |v: &Value| {
-        v.as_array()
-            .is_some_and(|items| items.iter().all(Value::is_string))
-    };
-    let nullable = |v: &Value, k: &str| v.get(k).is_some_and(|v| v.is_null() || v.is_string());
-    let rev = data["revision"].is_u64();
-    let valid = match route {
-        "settings/{key}" => {
-            let setting = &data["setting"];
-            let value = &setting["value"];
-            rev && setting["key"].as_str() == key
-                && match key {
-                    Some("outbound_proxy") => value["proxies"].as_array().is_some_and(|a| {
-                        a.iter().all(|p| {
-                            p["id"].is_string()
-                                && p["name"].is_string()
-                                && p["url"].is_string()
-                                && p["has_credentials"].is_boolean()
-                        })
-                    }),
-                    Some("artifact_settings") => {
-                        value["client_base_url"].is_string()
-                            && value["external_signed_downloads"].is_boolean()
-                            && value["worker_s3_presigned_downloads"].is_boolean()
-                            && value["image_compression"]["enabled"].is_boolean()
-                            && nullable(value, "file_public_base_url")
-                            && value
-                                .get("s3")
-                                .is_some_and(|b| b.is_null() || b["bucket"].is_string())
-                    }
-                    Some("rpm_admission") => {
-                        ["preferred_wait_ms", "total_wait_ms", "queue_capacity"]
-                            .iter()
-                            .all(|k| value[*k].is_u64())
-                            && value["destinations"].as_array().is_some_and(|items| {
-                                items.iter().all(|d| {
-                                    d["provider_id"].is_string()
-                                        && d["model"].is_string()
-                                        && d.get("rpm_limit").is_some_and(|n| {
-                                            n.is_null()
-                                                || n.as_i64()
-                                                    .is_some_and(|v| i32::try_from(v).is_ok())
-                                        })
-                                        && ["worker_id", "worker_engine_id"].iter().all(|k| {
-                                            d.get(k).is_none_or(|v| v.is_null() || v.is_string())
-                                        })
-                                })
-                            })
-                    }
-                    Some("reversible_redaction_enabled") => value.is_boolean(),
-                    Some("log_retention_days") => value.is_u64(),
-                    Some("update_proxy_mode") => value.is_string(),
-                    Some("platform_tool_display") => matches!(value.as_str(), Some("auto" | "off")),
-                    _ => false,
-                }
-        }
-        "settings/outbound-proxy/system" => {
-            data["source"].is_string() && nullable(&data, "detected_url")
-        }
-        "settings/outbound-proxy/probe" => {
-            data["groups"].as_array().is_some_and(|a| {
-                a.iter().all(|g| {
-                    g["ip"].is_string() && nullable(g, "country_code") && strings(&g["services"])
-                })
-            }) && strings(&data["failed_services"])
-                && data["total_services"].is_u64()
-                && data["probed_at"].is_string()
-        }
-        "system/extensions" => data.as_array().is_some_and(|a| {
-            a.iter().all(|e| {
-                e["id"].is_string()
-                    && match e["capability"].as_str() {
-                        Some("protocol_endpoint") => true,
-                        Some("vendor_plugin") => ["version", "source", "status"]
-                            .iter()
-                            .all(|k| e[k].is_string()),
-                        _ => false,
-                    }
-            })
-        }),
-        "updates/notes" => {
-            data["current_version"].is_string()
-                && nullable(&data, "target_version")
-                && data["channel"].is_string()
-                && data["entries"].as_array().is_some_and(|a| {
-                    a.iter()
-                        .all(|v| v["version"].is_string() && v["locales"].is_object())
-                })
-        }
-        _ => {
-            rev && data["current_version"].is_string()
-                && matches!(data["channel"].as_str(), Some("release" | "beta"))
-                && matches!(
-                    data["check_status"].as_str(),
-                    Some("idle" | "available" | "error" | "up-to-date")
-                )
-                && nullable(&data, "last_success_at")
-                && data
-                    .get("last_failure")
-                    .is_some_and(|v| v.is_null() || v["attempted_at"].is_string())
-                && data
-                    .get("available_update")
-                    .is_some_and(|v| v.is_null() || v["version"].is_string())
-                && data["skipped"].is_boolean()
-                && data["download_supported"].is_boolean()
-        }
-    };
-    if !valid || excessive_text(&data) {
+    if !receipt.accepts(&data, key) || excessive_text(&data) {
         return Err(system_error(&payload, write, 1));
     }
-    let setting_key = if route == "settings/{key}" {
+    let setting_key = if receipt == SystemReceipt::Setting {
         Some(data["setting"]["key"].take())
     } else {
         None
@@ -1793,18 +1576,17 @@ fn redaction_result(mut result: Value, write: bool, delete: bool) -> Result<Valu
         })
     }
     mod builtin {
-        include!(concat!(env!("OUT_DIR"), "/builtin_rule_identities.rs"));
+        use super::rule_identity;
 
         // 仅对规则回执中的完整身份豁免。不能以包含某个 ID 或同对象的其他字段为依据。
         pub(super) fn matches(parent: &str, key: &str, text: &str) -> bool {
-            let values = match (parent, key) {
-                ("" | "rules", "name" | "target") => NAMES,
+            match (parent, key) {
+                ("" | "rules", "name" | "target") => rule_identity::is_name(text),
                 ("" | "rules" | "components", "id")
                 | ("" | "hits" | "matches", "rule_id")
-                | ("" | "items", "rule_ids") => IDS,
-                _ => return false,
-            };
-            values.binary_search(&text).is_ok()
+                | ("" | "items", "rule_ids") => rule_identity::IDS.binary_search(&text).is_ok(),
+                _ => false,
+            }
         }
     }
     fn sensitive_text(text: &str, key: &str) -> bool {
@@ -1971,25 +1753,6 @@ fn redaction_result(mut result: Value, write: bool, delete: bool) -> Result<Valu
     Ok(data)
 }
 
-fn media_operation(method: &Method, route: &str) -> bool {
-    matches!(
-        (method.as_str(), route),
-        ("GET" | "PUT", "media-generation/config" | "platform-llm")
-            | (
-                "GET",
-                "media-generation/eligible-routes" | "media-understanding"
-            )
-            | ("PUT", "media-understanding/{kind}")
-            | (
-                "POST",
-                "platform-llm/conversation-title"
-                    | "platform-llm/provider-config-group"
-                    | "connect-clients/preview"
-                    | "connect-clients/omp-options"
-                    | "connect-clients/prompts"
-            )
-    )
-}
 fn media_http_failure(status: StatusCode, error: &Value, write: bool) -> Error {
     failure(
         status,
@@ -2007,7 +1770,7 @@ fn media_failure(state: &Value, write: bool) -> Error {
         _ => unknown(write),
     }
 }
-fn media_result(payload: &mut Value, write: bool, route: &str) -> Result<Value> {
+fn media_result(payload: &mut Value, write: bool, receipt: MediaReceipt) -> Result<Value> {
     fn failed(v: &Value) -> bool {
         match v {
             Value::Array(items) => items.iter().any(failed),
@@ -2031,102 +1794,7 @@ fn media_result(payload: &mut Value, write: bool, route: &str) -> Result<Value> 
             write,
         ));
     }
-    let revision = |v: &Value| v["revision"].is_u64();
-    let nullable_id = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| !s.trim().is_empty());
-    let route_summary = |v: &Value| {
-        v["id"].is_string() && v["model_id"].is_string() && v["display_name"].is_string()
-    };
-    let level = |v: &Value| {
-        matches!(
-            v.as_str(),
-            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
-        )
-    };
-    let models = |v: &Value| {
-        v.as_array().is_some_and(|rows| {
-            rows.iter().all(|row| {
-                route_summary(row)
-                    && row["supported_thinking_levels"]
-                        .as_array()
-                        .is_some_and(|levels| levels.iter().all(level))
-            })
-        })
-    };
-    let valid = match route {
-        "media-generation/config" => {
-            revision(data)
-                && ["image", "speech"].iter().all(|k| {
-                    data["config"][*k]["enabled"].is_boolean()
-                        && data["validation"][*k]["valid"].is_boolean()
-                })
-        }
-        "media-generation/eligible-routes" => data.as_array().is_some_and(|rows| {
-            rows.iter().all(|row| {
-                row["id"].is_string()
-                    && row
-                        .get("name")
-                        .is_some_and(|v| v.is_null() || v.is_string())
-            })
-        }),
-        "media-understanding" | "media-understanding/{kind}" => {
-            ["image", "audio"].iter().all(|k| {
-                let v = &data[*k];
-                revision(v)
-                    && v["enabled"].is_boolean()
-                    && matches!(
-                        v["state"].as_str(),
-                        Some("disabled" | "available" | "unavailable")
-                    )
-                    && v.get("model_id").is_some_and(nullable_id)
-                    && v.get("thinking_level")
-                        .is_some_and(|v| v.is_null() || level(v))
-                    && models(&v["eligible_models"])
-            }) && matches!(
-                data["audio"]["mode"].as_str(),
-                Some("native_inference" | "stt_bridge")
-            ) && data["audio"]["eligible_stt_routes"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().all(route_summary))
-                && models(&data["audio"]["eligible_text_models"])
-                && ["stt_route_id", "default_language", "default_prompt"]
-                    .iter()
-                    .all(|key| data["audio"][*key].is_null() || data["audio"][*key].is_string())
-                && (data["audio"]["max_audio_duration_sec"].is_null()
-                    || data["audio"]["max_audio_duration_sec"]
-                        .as_u64()
-                        .is_some_and(|n| u32::try_from(n).is_ok()))
-        }
-        "platform-llm" => {
-            revision(data)
-                && data.get("route_id").is_some_and(nullable_id)
-                && data
-                    .get("route")
-                    .is_some_and(|v| v.is_null() || route_summary(v))
-                && data["eligible_routes"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().all(route_summary))
-                && matches!(
-                    data["status"].as_str(),
-                    Some("available" | "unset" | "unavailable")
-                )
-        }
-        "platform-llm/conversation-title" => data
-            .get("title")
-            .is_some_and(|v| v.is_string() || v.is_null()),
-        "platform-llm/provider-config-group" => {
-            data["values"].as_object().is_some_and(|v| !v.is_empty())
-        }
-        "connect-clients/preview" => data["paths"].is_array() && data["preview"].is_string(),
-        "connect-clients/omp-options" => {
-            data["models"].is_array()
-                && data["imageGeneration"].is_string()
-                && data["imageModelCount"].is_u64()
-                && data["webSearch"].is_string()
-        }
-        "connect-clients/prompts" => data["url"].as_str().is_some_and(|s| !s.is_empty()),
-        _ => false,
-    };
-    if !valid {
+    if !receipt.accepts(data) {
         return Err(unknown(write));
     }
     Ok(payload["data"].take())
@@ -3187,9 +2855,7 @@ mod tests {
             let op = Operation {
                 method: Method::GET,
                 route: route.into(),
-                observation: false,
-                diagnostic: false,
-                system: false,
+                profile: Profile::resolve("GET", route, "host"),
                 scope: Scope::Global,
                 guard: Guard::Direct,
                 secret: false,
@@ -3282,20 +2948,20 @@ mod tests {
         let public = "https://example.test//pool";
         let notes =
             "## Basic token details and key error handling\nhttps://docs.example.test/notes";
-        let artifact=system_receipt(json!({"data":{"revision":1,"setting":{"key":"artifact_settings","value":{"client_base_url":url,"file_public_base_url":url,"external_signed_downloads":true,"worker_s3_presigned_downloads":false,"image_compression":{"enabled":true},"s3":{"bucket":"fixture","endpoint":url,"secret_access_key":"placeholder"}}}}}), false, "settings/{key}",Some("artifact_settings")).unwrap();
+        let artifact=system_receipt(json!({"data":{"revision":1,"setting":{"key":"artifact_settings","value":{"client_base_url":url,"file_public_base_url":url,"external_signed_downloads":true,"worker_s3_presigned_downloads":false,"image_compression":{"enabled":true},"s3":{"bucket":"fixture","endpoint":url,"secret_access_key":"placeholder"}}}}}), false, SystemReceipt::Setting,Some("artifact_settings")).unwrap();
         let config = &artifact["setting"]["value"];
         assert_eq!(config["client_base_url"], public);
         assert_eq!(config["file_public_base_url"], public);
         assert_eq!(config["s3"]["endpoint"], public);
         assert!(!config.to_string().contains("placeholder"));
-        let release=system_receipt(json!({"data":{"current_version":"1","target_version":"2","channel":"release","entries":[{"version":"2","release_url":url,"locales":{"en-US":notes,"zh-CN":"sk-test-placeholder"}}]}}),false,"updates/notes",None).unwrap();
+        let release=system_receipt(json!({"data":{"current_version":"1","target_version":"2","channel":"release","entries":[{"version":"2","release_url":url,"locales":{"en-US":notes,"zh-CN":"sk-test-placeholder"}}]}}),false,SystemReceipt::Notes,None).unwrap();
         assert_eq!(release["entries"][0]["release_url"], public);
         assert_eq!(release["entries"][0]["locales"]["en-US"], notes);
         assert_eq!(release["entries"][0]["locales"]["zh-CN"], "[redacted]");
         let data = system_receipt(
             json!({"data":{"source":"system","detected_url":url}}),
             false,
-            "settings/outbound-proxy/system",
+            SystemReceipt::Proxy,
             None,
         )
         .unwrap();
@@ -3306,14 +2972,14 @@ mod tests {
             let receipt = system_receipt(
                 json!({"data":{"source":"system","detected_url":origin}}),
                 false,
-                "settings/outbound-proxy/system",
+                SystemReceipt::Proxy,
                 None,
             )
             .unwrap();
             assert_eq!(receipt["detected_url"], origin);
         }
         assert_eq!(data["detected_url"], public);
-        let data = system_receipt(json!({"data":{"revision":1,"current_version":"1","channel":"release","check_status":"available","last_success_at":null,"last_failure":null,"skipped":false,"download_supported":false,"available_update":{"version":"2","release_url":url,"manifest_url":url,"notes":notes,"download_error":"Download unavailable."}}}),false,"updates",None).unwrap();
+        let data = system_receipt(json!({"data":{"revision":1,"current_version":"1","channel":"release","check_status":"available","last_success_at":null,"last_failure":null,"skipped":false,"download_supported":false,"available_update":{"version":"2","release_url":url,"manifest_url":url,"notes":notes,"download_error":"Download unavailable."}}}),false,SystemReceipt::Update,None).unwrap();
         let offer = &data["available_update"];
         assert_eq!(offer["notes"], notes);
         assert_eq!(offer["download_error"], "Download unavailable.");
@@ -3526,8 +3192,13 @@ mod tests {
             ("media-understanding", false),
             ("media-understanding/{kind}", true),
         ] {
+            let Profile::Media(receipt) =
+                Profile::resolve(if write { "PUT" } else { "GET" }, path, "")
+            else {
+                panic!("missing media profile")
+            };
             assert_eq!(
-                media_result(&mut payload.clone(), write, path).unwrap(),
+                media_result(&mut payload.clone(), write, receipt).unwrap(),
                 payload["data"]
             );
             for (kind, key) in [
@@ -3539,15 +3210,15 @@ mod tests {
             ] {
                 let mut bad = payload.clone();
                 bad["data"][kind].as_object_mut().unwrap().remove(key);
-                assert!(media_result(&mut bad, write, path).is_err());
+                assert!(media_result(&mut bad, write, receipt).is_err());
                 bad["data"][kind][key] = json!(true);
-                assert!(media_result(&mut bad, write, path).is_err());
+                assert!(media_result(&mut bad, write, receipt).is_err());
             }
         }
         for field in ["route", "route_id", "eligible_routes"] {
             let mut bad = json!({"data":{"revision":1,"status":"unset","route":null,"route_id":null,"eligible_routes":[]}});
             bad["data"][field] = json!(false);
-            assert!(media_result(&mut bad, true, "platform-llm").is_err());
+            assert!(media_result(&mut bad, true, MediaReceipt::Platform).is_err());
         }
     }
     #[test]
@@ -3560,25 +3231,21 @@ mod tests {
             json!({"data":[{"code":"failure","message":"private"}]}),
             json!({"data":{"commit_state":"none"}}),
         ] {
-            assert!(media_result(&mut payload, false, "media-generation/eligible-routes").is_err());
+            assert!(media_result(&mut payload, false, MediaReceipt::EligibleRoutes).is_err());
         }
-        assert!(!media_operation(&Method::PATCH, "platform-llm"));
-        assert!(!media_operation(
-            &Method::POST,
-            "connect-clients/prompts/extension"
-        ));
+        assert_eq!(
+            Profile::resolve("PATCH", "platform-llm", "host"),
+            Profile::Generic
+        );
+        assert_eq!(
+            Profile::resolve("POST", "connect-clients/prompts/extension", "host"),
+            Profile::Generic
+        );
         for bad in [
             json!({"arbitrary":true}),
             json!({"title":"ok","blocks":[{"code":"failed","message":"private"}]}),
         ] {
-            assert!(
-                media_result(
-                    &mut json!({"data":bad}),
-                    true,
-                    "platform-llm/conversation-title"
-                )
-                .is_err()
-            );
+            assert!(media_result(&mut json!({"data":bad}), true, MediaReceipt::Title).is_err());
         }
         let err = failure(
             StatusCode::BAD_GATEWAY,
@@ -3721,7 +3388,8 @@ mod tests {
             json!({"error":"upstream","data":{"revision":0}}),
             json!({"data":[{"task_error":{"commit_state":"unknown"}}]}),
         ] {
-            let Err(Error::Management(code, text)) = system_receipt(input, false, "updates", None)
+            let Err(Error::Management(code, text)) =
+                system_receipt(input, false, SystemReceipt::Update, None)
             else {
                 panic!("expected read error")
             };
@@ -3731,11 +3399,11 @@ mod tests {
         for states in [["none", "committed"], ["committed", "none"]] {
             let input = json!({"data":[{"TaskError":{"commit_state":states[0]}},{"error":{"commit_state":states[1]}}]});
             assert!(matches!(
-                system_receipt(input, true, "updates/check", None),
+                system_receipt(input, true, SystemReceipt::Update, None),
                 Err(Error::Management(5, _))
             ));
         }
-        let data=system_receipt(json!({"data":{"revision":1,"setting":{"key":"outbound_proxy","value":{"proxies":[{"name":"accesskey MARK","id":"id","url":"http://MARK:MARK@localhost","has_credentials":true,"proxy_user":"MARK","user.name":"MARK","secret_access_key":"MARK"}]}}}}),false,"settings/{key}",Some("outbound_proxy")).unwrap();
+        let data=system_receipt(json!({"data":{"revision":1,"setting":{"key":"outbound_proxy","value":{"proxies":[{"name":"accesskey MARK","id":"id","url":"http://MARK:MARK@localhost","has_credentials":true,"proxy_user":"MARK","user.name":"MARK","secret_access_key":"MARK"}]}}}}),false,SystemReceipt::Setting,Some("outbound_proxy")).unwrap();
         assert!(!data.to_string().contains("MARK"));
         assert_eq!(data["setting"]["key"], "outbound_proxy");
         assert_eq!(
@@ -3755,7 +3423,7 @@ mod tests {
                 system_receipt(
                     json!({"data":data}),
                     false,
-                    "settings/{key}",
+                    SystemReceipt::Setting,
                     Some("rpm_admission")
                 )
                 .is_err()
@@ -3766,11 +3434,23 @@ mod tests {
             let mut bad = entry.clone();
             bad[k] = Value::Null;
             assert!(
-                system_receipt(json!({"data":[bad]}), false, "system/extensions", None).is_err()
+                system_receipt(
+                    json!({"data":[bad]}),
+                    false,
+                    SystemReceipt::Extensions,
+                    None
+                )
+                .is_err()
             );
         }
         assert_eq!(
-            system_receipt(json!({"data":[entry]}), false, "system/extensions", None).unwrap()[0],
+            system_receipt(
+                json!({"data":[entry]}),
+                false,
+                SystemReceipt::Extensions,
+                None
+            )
+            .unwrap()[0],
             entry
         );
     }
@@ -3984,11 +3664,14 @@ mod tests {
             ),
             Err(Error::Management(6, _))
         ));
-        assert!(!diagnostic_operation::matches(
-            "PATCH",
-            "performance/recording",
-            "performance_recording_update"
-        ));
+        assert_ne!(
+            Profile::resolve(
+                "PATCH",
+                "performance/recording",
+                "performance_recording_update"
+            ),
+            Profile::Diagnostic
+        );
     }
 
     #[test]
@@ -4005,7 +3688,7 @@ mod tests {
             let meta = json!({"command_path":["list"],"cli_auth_supported":true,"operation_id":id,"method":"GET","path_template":route,"params":[],"guard":"direct","secret_output":false,"permissions":[{"action":"read"}]});
             let (op, _) = Operation::parse(&CommandMeta::deserialize(&meta).unwrap()).unwrap();
             assert_eq!(op.report(), expected);
-            assert_eq!(op.observation, expected);
+            assert_eq!(op.profile == Profile::Observation, expected);
         }
     }
 
@@ -4452,15 +4135,9 @@ data: {"code":"artifact_corrupt","message":"private"}
 
     #[test]
     fn redaction_preserves_every_bundled_rule_identity() {
-        let source = include_str!(
-            "../../../crates/stravia-credential-protection/src/detection/betterleaks.toml"
-        );
-        let catalog: toml::Table = toml::from_str(source).unwrap();
-        let rules = catalog["rules"].as_array().unwrap();
-        assert!(!rules.is_empty());
-        for rule in rules {
-            let id = rule["id"].as_str().unwrap();
-            let name = identity::display_name(id);
+        assert!(!rule_identity::IDS.is_empty());
+        for &id in rule_identity::IDS.iter() {
+            let name = rule_identity::display_name(id);
             let data = json!({
                 "rules":[{"id":id,"name":name,"target":name,"components":[{"id":id}]}],
                 "items":[{"hits":[{"rule_id":id}],"rule_ids":[id]}],

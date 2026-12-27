@@ -283,6 +283,26 @@ pub(super) struct BindRoutesInput {
     items: Vec<BindRouteInput>,
 }
 
+const ROUTE_BINDING_ERRORS: &[&str] = &[
+    "ROUTE_BIND_FAILED",
+    "ROUTE_PURPOSE_UNCONFIGURED",
+    "ROUTE_PURPOSE_UNREGISTERED",
+    "ROUTE_PURPOSE_MISMATCH",
+    "ROUTE_SPACE_MISMATCH",
+    "PROVIDER_MODEL_NOT_FOUND",
+    "PROVIDER_MODEL_UNAVAILABLE",
+    "WORKER_NOT_FOUND",
+    "WORKER_MODEL_NOT_FOUND",
+    "WORKER_MODEL_UNAVAILABLE",
+];
+const ROUTE_BIND_BATCH_ERRORS: &[&str] = &[
+    "BATCH_BIND_INVALID_SIZE",
+    "BATCH_BIND_REFRESH_FAILED",
+    "ROUTE_BIND_FAILED",
+    "PROVIDER_MODEL_NOT_FOUND",
+    "PROVIDER_NOT_FOUND",
+];
+
 #[utoipa::path(get,path="/models",operation_id="route_list",tag="route",
 responses((status=200,description="List routes",body=RoutesResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn list_models_handler(access: Access, State(gw): State<Gateway>) -> Response {
@@ -292,7 +312,9 @@ pub(super) async fn list_models_handler(access: Access, State(gw): State<Gateway
     page(gw.admin().list_models().await)
 }
 
-#[utoipa::path(post,path="/models",operation_id="route_create",tag="route",
+#[utoipa::path(post,path="/models",operation_id="route_create",
+    extensions(("x-stravia-domain-errors" = json!(ROUTE_BINDING_ERRORS))),
+    tag="route",
 request_body=NewRoute,
 responses((status=200,description="Create route",body=RouteResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn create_model_handler(
@@ -356,7 +378,9 @@ pub(super) async fn get_model_target_statuses_handler(
     page(gw.admin().get_model_target_statuses(&route_id).await)
 }
 
-#[utoipa::path(post,path="/models/actions/bind",operation_id="route_bind",tag="route",
+#[utoipa::path(post,path="/models/actions/bind",operation_id="route_bind",
+    extensions(("x-stravia-domain-errors" = json!(ROUTE_BINDING_ERRORS))),
+    tag="route",
 request_body=RouteBindInput,
 responses((status=200,description="Bind route",body=RouteResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn bind_route_handler(
@@ -370,7 +394,9 @@ pub(super) async fn bind_route_handler(
     written(gw.admin().bind_route(input).await)
 }
 
-#[utoipa::path(post,path="/models/actions/bind-batch",operation_id="route_bind_batch",tag="route",
+#[utoipa::path(post,path="/models/actions/bind-batch",operation_id="route_bind_batch",
+    extensions(("x-stravia-domain-errors" = json!(ROUTE_BIND_BATCH_ERRORS))),
+    tag="route",
 request_body=RouteBindings,
 responses((status=204,description="Bind batch route"),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn bind_routes_handler(
@@ -404,7 +430,9 @@ pub(super) async fn unbind_route_handler(
     written(gw.admin().unbind_route(input).await)
 }
 
-#[utoipa::path(patch,path="/models/{route_id}",operation_id="route_update",tag="route",
+#[utoipa::path(patch,path="/models/{route_id}",operation_id="route_update",
+    extensions(("x-stravia-domain-errors" = json!(ROUTE_BINDING_ERRORS))),
+    tag="route",
 params(("route_id"=String,Path,description="Case-sensitive public model_id sent by clients, not the internal model_record_id.")),
 request_body=RoutePatch,
 responses((status=200,description="Update route",body=RouteResult),(status="default",description="Request failed",body=ErrorEnvelope)))]

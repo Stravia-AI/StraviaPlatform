@@ -20,7 +20,9 @@ pub(super) struct ReplaceProviderAllowanceGuards {
     keys: Vec<String>,
 }
 
-#[utoipa::path(put,path="/provider-allowances/{provider_id}/guards",operation_id="provider_allowance_guards",tag="provider",
+#[utoipa::path(put,path="/provider-allowances/{provider_id}/guards",operation_id="provider_allowance_guards",
+    extensions(("x-stravia-domain-errors" = json!(["PROVIDER_ALLOWANCE_GUARDS_INVALID", "PROVIDER_ALLOWANCE_GUARDS_SAVE_FAILED"]))),
+    tag="provider",
 params(("provider_id"=String,Path)),request_body=ReplaceProviderAllowanceGuards,
 responses((status=200,description="Provider allowance guards",body=GuardResult),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn replace_provider_allowance_guards(
@@ -138,7 +140,9 @@ pub(super) async fn get_provider_allowance(
     }
 }
 
-#[utoipa::path(post,path="/provider-allowances/{provider_id}/refresh",operation_id="provider_allowance_refresh",tag="provider",
+#[utoipa::path(post,path="/provider-allowances/{provider_id}/refresh",operation_id="provider_allowance_refresh",
+    extensions(("x-stravia-domain-errors" = json!(["PROVIDER_ALLOWANCE_REFRESH_FAILED"]))),
+    tag="provider",
 params(("provider_id"=String,Path)),
 responses((status=200,description="Provider allowance refresh",body=AllowanceRefresh),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn refresh_provider_allowance(
@@ -178,7 +182,9 @@ pub(super) async fn refresh_provider_allowance(
     }
 }
 
-#[utoipa::path(post,path="/provider-allowances/{provider_id}/reset",operation_id="provider_allowance_reset",tag="provider",
+#[utoipa::path(post,path="/provider-allowances/{provider_id}/reset",operation_id="provider_allowance_reset",
+    extensions(("x-stravia-domain-errors" = json!(["PROVIDER_ALLOWANCE_RESET_UNKNOWN_REQUEST", "PROVIDER_ALLOWANCE_RESET_FAILED"]))),
+    tag="provider",
 params(("provider_id"=String,Path)),request_body=AllowanceReset,
 responses((status=200,description="Provider allowance reset",body=AllowanceResetResult),(status=409,description="Previous reset outcome unknown",body=ErrorEnvelope),(status="default",description="Request failed",body=ErrorEnvelope)))]
 pub(super) async fn reset_provider_allowance(

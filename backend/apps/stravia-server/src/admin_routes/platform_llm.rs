@@ -12,7 +12,16 @@ use stravia_core::platform_llm::{
     UpdatePlatformLlmConfig,
 };
 
-#[utoipa::path(get,path="/platform-llm",operation_id="platform_llm_get",summary="platform llm get",tag="platform-llm",
+const EXECUTION_ERRORS: &[&str] = &[
+    "platform_llm_input_invalid",
+    "platform_llm_unauthorized",
+    "platform_llm_not_configured",
+    "platform_llm_route_unavailable",
+];
+
+#[utoipa::path(get,path="/platform-llm",operation_id="platform_llm_get",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(&[], &[])))),
+    summary="platform llm get",tag="platform-llm",
 responses((status=200,description="platform llm get",body=MediaData<TaskModelView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn get_platform_llm_config(State(gw): State<Gateway>) -> impl IntoResponse {
@@ -22,7 +31,9 @@ async fn get_platform_llm_config(State(gw): State<Gateway>) -> impl IntoResponse
     }
 }
 
-#[utoipa::path(put,path="/platform-llm",operation_id="platform_llm_update",summary="platform llm update",tag="platform-llm",
+#[utoipa::path(put,path="/platform-llm",operation_id="platform_llm_update",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(&[], &["CONFIG_CONFLICT", "platform_llm_route_invalid"])))),
+    summary="platform llm update",tag="platform-llm",
 request_body=TaskModelUpdate,responses((status=200,description="platform llm update",body=MediaData<TaskModelView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn update_platform_llm_config(
@@ -43,7 +54,9 @@ async fn update_platform_llm_config(
     }
 }
 
-#[utoipa::path(post,path="/platform-llm/conversation-title",operation_id="platform_llm_conversation_title",summary="Execute a potentially billable model task: platform llm conversation title",tag="platform-llm",
+#[utoipa::path(post,path="/platform-llm/conversation-title",operation_id="platform_llm_conversation_title",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::PLATFORM_FAILURES, EXECUTION_ERRORS)))),
+    summary="Execute a potentially billable model task: platform llm conversation title",tag="platform-llm",
 request_body=TitleInput,responses((status=200,description="Execute a potentially billable model task: platform llm conversation title",body=MediaData<TitleView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn generate_conversation_title(
@@ -69,7 +82,9 @@ async fn generate_conversation_title(
     }
 }
 
-#[utoipa::path(post,path="/platform-llm/provider-config-group",operation_id="platform_llm_provider_config_group",summary="Execute a potentially billable model task: platform llm provider config group",tag="platform-llm",
+#[utoipa::path(post,path="/platform-llm/provider-config-group",operation_id="platform_llm_provider_config_group",
+    extensions(("x-stravia-domain-errors" = json!(crate::operations::media_errors(crate::operations::PLATFORM_FAILURES, EXECUTION_ERRORS)))),
+    summary="Execute a potentially billable model task: platform llm provider config group",tag="platform-llm",
 request_body=GroupInput,responses((status=200,description="Execute a potentially billable model task: platform llm provider config group",body=MediaData<GroupView>),
 (status="default",description="Request failed",body=stravia_api_contract::ErrorEnvelope)))]
 async fn generate_provider_config_group(

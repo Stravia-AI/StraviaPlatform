@@ -7,10 +7,13 @@ mod stream;
 pub mod strength;
 mod text;
 
+#[cfg(feature = "sql-store")]
+pub use custom::SqlCustomRuleStore;
 pub use custom::{
-    CustomRule, CustomRuleError, CustomRuleInput, CustomRuleSpec,
-    ID_PREFIX as CUSTOM_RULE_ID_PREFIX, SqlCustomRuleStore,
+    CustomRule, CustomRuleError, CustomRuleInput, CustomRuleSpec, CustomRuleStore,
+    ID_PREFIX as CUSTOM_RULE_ID_PREFIX,
 };
+pub use detection::CompiledCustomRules;
 pub use detection::{
     CredentialMatch, CredentialRule, CredentialRuleCatalog, CredentialRuleComponent,
     CredentialTextMatch, advance_position,
@@ -258,14 +261,14 @@ impl RuleScopeSource for ReversibleRedaction {
 pub struct ReversibleRedaction {
     host: Arc<dyn RedactionHost>,
     mappings: Arc<dyn MappingStore>,
-    custom_rules: Arc<SqlCustomRuleStore>,
+    custom_rules: Arc<dyn CustomRuleStore>,
 }
 
 impl ReversibleRedaction {
     pub fn new(
         host: Arc<dyn RedactionHost>,
         mappings: Arc<dyn MappingStore>,
-        custom_rules: Arc<SqlCustomRuleStore>,
+        custom_rules: Arc<dyn CustomRuleStore>,
     ) -> Self {
         Self {
             host,
@@ -670,21 +673,24 @@ mod tests {
         }
     }
 
-    async fn protect_redaction() -> ReversibleRedaction {
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::query(
-            "CREATE TABLE credential_custom_rules (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, enabled INTEGER NOT NULL, spec TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, project_id TEXT)",
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
+    #[async_trait::async_trait]
+    impl CustomRuleStore for EmptyProtectStore {
+        async fn compiled_for_policy(
+            &self,
+            _: &RedactionPolicy,
+        ) -> Result<Arc<CompiledCustomRules>, RedactionError> {
+            Ok(Arc::default())
+        }
+        async fn compiled_all_enabled(&self) -> Result<Arc<CompiledCustomRules>, RedactionError> {
+            Ok(Arc::default())
+        }
+    }
+
+    fn protect_redaction() -> ReversibleRedaction {
         ReversibleRedaction::new(
             Arc::new(ProtectHost),
             Arc::new(EmptyProtectStore),
-            Arc::new(SqlCustomRuleStore::sqlite(pool)),
+            Arc::new(EmptyProtectStore),
         )
     }
 
@@ -717,7 +723,7 @@ mod tests {
 
     #[tokio::test]
     async fn protect_agent_message_routing_is_fail_closed_and_sealed_is_consistent() {
-        let redaction = protect_redaction().await;
+        let redaction = protect_redaction();
         let principal = Principal::new("key-1");
         let secret = "ghp_9Er8nQ3wM0tY5bS7uL4oG6xI2kC1dZaVfJpH";
         for (author, recipient) in [(secret, "/root"), ("/root", secret)] {

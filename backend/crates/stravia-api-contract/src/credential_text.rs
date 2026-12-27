@@ -125,7 +125,7 @@ fn basic_credentials(input: &[u8]) -> bool {
 }
 
 /// 结构化凭据名和显式赋值共用归一化后缀；不把孤立的普通单词当作凭据。
-pub(super) fn secret_name(name: &str) -> bool {
+pub fn secret_name(name: &str) -> bool {
     let reversed = name
         .bytes()
         .rev()
@@ -178,7 +178,7 @@ pub(super) fn relative_url(segment: &str) -> bool {
     false
 }
 
-pub(super) fn protected_field(name: &str) -> bool {
+pub fn protected_field(name: &str) -> bool {
     secret_name(name)
         || matches!(
             name.to_ascii_lowercase().as_str(),
@@ -282,7 +282,7 @@ fn assignment_key(key: &str) -> bool {
 }
 
 /// 自由文本保留链接、邮箱和普通术语，只检查凭据格式、赋值和链接中的敏感部分。
-pub(super) fn sensitive(text: &str) -> bool {
+pub fn sensitive(text: &str) -> bool {
     sensitive_inner(text, false)
 }
 
@@ -416,7 +416,7 @@ fn sensitive_inner(text: &str, public: bool) -> bool {
     })
 }
 
-pub(super) fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> bool {
+pub fn credential_at(bytes: &[u8], i: usize, check_assignment: bool) -> bool {
     let b = bytes[i];
     let rest = &bytes[i..];
     if b == b'g' && github_token(rest) {

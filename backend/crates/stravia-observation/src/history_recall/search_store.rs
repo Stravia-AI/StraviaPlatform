@@ -847,6 +847,11 @@ async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> 
     let (_cluster, db) = crate::test_db::pg18().await?;
     let pool = PgPool::from_native(db.pool().primary().clone());
     let now = chrono::Utc::now();
+    // 先分配一个更早的事务号，复现已提交事件仍被全库 xmin 挡住的窗口。
+    let mut blocker = pool.begin().await?;
+    sqlx::query("SELECT pg_current_xact_id()")
+        .execute(&mut *blocker)
+        .await?;
     let mut tx = ObservationTx::begin(db.pool()).await?;
     let interaction = tx
         .interaction("i", "principal", "i", "run", "route", now)
@@ -870,9 +875,31 @@ async fn pg18_search_filters_project_and_reads_segments() -> anyhow::Result<()> 
     sqlx::query("UPDATE interaction_observations SET project_id='project' WHERE id='i'")
         .execute(&pool)
         .await?;
-    super::index::index_postgres(&pool, "i").await?;
     let query = parse_query("alpha beta").map_err(anyhow::Error::msg)?;
     let since = now.timestamp_millis() - 1;
+    super::index::index_postgres(&pool, "i").await?;
+    assert!(
+        postgres_term_hits(&pool, "project", since, SearchScope::Root, &query.terms[0])
+            .await?
+            .is_empty()
+    );
+    blocker.rollback().await?;
+
+    // 与 PG18 消费端相同的安全水位；等待前置条件，不重试索引或查询断言。
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT commit_xid < pg_snapshot_xmin(pg_current_snapshot()) FROM observation_events WHERE partition_day=$1 AND sequence=$2",
+        )
+        .bind(now.date_naive())
+        .bind(seq)
+        .fetch_one(&pool)
+        .await?
+        {
+            tokio::task::yield_now().await;
+        }
+        Ok::<_, sqlx::Error>(())
+    }).await??;
+    super::index::index_postgres(&pool, "i").await?;
     let hits =
         postgres_term_hits(&pool, "project", since, SearchScope::Root, &query.terms[0]).await?;
     assert_eq!(hits.len(), 1);
