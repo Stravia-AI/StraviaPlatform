@@ -629,7 +629,7 @@ impl wit_open_responses::Host for StoreState {
     }
 }
 
-// ── stravia:platform/helpers@1.0.0 ───────────────────────────────────────────
+// ── stravia:platform/helpers@2.0.0 ───────────────────────────────────────────
 
 impl wit_platform::Host for StoreState {
     async fn classify_upstream_error(

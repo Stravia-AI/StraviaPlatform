@@ -1,5 +1,5 @@
 //! Signed plugin catalog and bounded component distribution format.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 
 use anyhow::{Context, ensure};
@@ -48,6 +48,12 @@ pub struct CatalogRelease {
 pub struct Compatibility {
     pub host_version_req: String,
     pub wit_version: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wit_packages"
+    )]
+    pub wit_packages: Option<BTreeMap<String, String>>,
     pub canonical_format_version: u32,
 }
 
@@ -84,11 +90,59 @@ fn valid_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Parse a bounded v2 catalog. Serde rejects duplicate fields and unknown keys at every level.
+// 缺字段与显式 null 不等价；普通 BTreeMap 反序列化还会静默覆盖重复包名。
+fn deserialize_wit_packages<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    struct Packages;
+    impl<'de> serde::de::Visitor<'de> for Packages {
+        type Value = BTreeMap<String, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of distinct WIT package names to versions")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut packages = BTreeMap::new();
+            while let Some((name, version)) = map.next_entry()? {
+                if packages.insert(name, version).is_some() {
+                    return Err(serde::de::Error::custom("duplicate WIT package"));
+                }
+            }
+            Ok(packages)
+        }
+    }
+    deserializer.deserialize_map(Packages).map(Some)
+}
+
+/// 发布时要求清单显式保证宿主下界；仅有上界或通配符不能证明兼容性。
+pub fn host_requirement_guarantees(requirement: &str, minimum: &str) -> anyhow::Result<bool> {
+    use semver::{Op, Version, VersionReq};
+    let req = VersionReq::parse(requirement).context("invalid host version requirement")?;
+    let minimum = Version::parse(minimum).context("invalid minimum host version")?;
+    Ok(req
+        .comparators
+        .iter()
+        .filter(|c| !matches!(c.op, Op::Less | Op::LessEq))
+        .map(|c| {
+            let mut floor = Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+            floor.pre = c.pre.clone();
+            floor
+        })
+        .any(|floor| floor >= minimum))
+}
+
+/// Parse a bounded v2 or v3 catalog. Reject duplicate fields and unknown keys at every level.
 pub fn parse_catalog(bytes: &[u8]) -> anyhow::Result<Catalog> {
     ensure!(bytes.len() <= MAX_CATALOG_BYTES, "catalog exceeds 256 KiB");
     let catalog: Catalog = serde_json::from_slice(bytes).context("invalid catalog JSON")?;
-    ensure!(catalog.schema_version == 2, "unsupported catalog schema");
+    ensure!(
+        matches!(catalog.schema_version, 2 | 3),
+        "unsupported catalog schema"
+    );
     ensure!(catalog.repository_id != 0, "invalid repository ID");
     ensure!(
         !catalog.release_tag.trim().is_empty()
@@ -129,6 +183,29 @@ pub fn parse_catalog(bytes: &[u8]) -> anyhow::Result<Catalog> {
             .context("invalid host version requirement")?;
         semver::Version::parse(&release.compatibility.wit_version)
             .context("invalid WIT version")?;
+        if let Some(packages) = &release.compatibility.wit_packages {
+            ensure!(
+                catalog.schema_version == 3,
+                "wit_packages requires catalog v3"
+            );
+            for (name, version) in packages {
+                ensure!(
+                    name.strip_prefix("stravia:")
+                        .is_some_and(|package| !package.is_empty()
+                            && package.bytes().all(|c| c.is_ascii_lowercase()
+                                || c.is_ascii_digit()
+                                || c == b'-')),
+                    "invalid WIT package name"
+                );
+                semver::Version::parse(version).context("invalid WIT package version")?;
+            }
+            if let Some(vendor) = packages.get("stravia:vendor") {
+                ensure!(
+                    vendor == &release.compatibility.wit_version,
+                    "inconsistent vendor WIT version"
+                );
+            }
+        }
         ensure!(
             release.compatibility.canonical_format_version > 0,
             "invalid canonical format version"

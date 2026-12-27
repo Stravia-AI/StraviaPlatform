@@ -88,7 +88,7 @@ Responses reasoning content 使用 rolling `response.reasoning_text.delta` / `.d
 
 - `POST /v1/responses` 接受唯一、非空的 `Authorization: Bearer <token>`；scheme 不区分大小写，不以 `x-api-key` 等请求头替代。
 - 接受 `application/json` 及合法 media type 参数；不支持的媒体类型返回 `415 unsupported_media_type`。
-- 请求解压后上限为 100 MiB。支持 gzip / deflate / br / zstd；不支持的编码返回 415，损坏压缩数据返回 400，超限返回 413。
+- HTTP 请求解压后上限为 140 MiB。支持 gzip / deflate / br / zstd；不支持的编码返回 415，损坏压缩数据返回 400，超限返回 413。
 - 响应按 `Accept-Encoding` 选择压缩，等权重优先 zstd；SSE、图片、音视频和短响应不使用该 HTTP 压缩。
 - 格式或语义错误在模型发送前拒绝。普通根请求需有 `model` 与 `input`；续接可省略 `input` 并继承父模型，`generate:false` 见[本地预热](#本地预热与不支持的能力)。
 

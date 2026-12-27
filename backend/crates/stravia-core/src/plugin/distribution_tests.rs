@@ -13,6 +13,43 @@ const CATALOG: &str = r#"{
 }"#;
 
 #[test]
+fn v2_and_v3_catalogs_round_trip_without_extending_v2() {
+    let v3 = CATALOG.replace("\"schema_version\":2", "\"schema_version\":3");
+    let packages = r#""wit_packages":{"stravia:vendor":"1.0.0","stravia:platform":"2.0.0"},"#;
+    let with_packages =
+        |json: &str| json.replace("\"wit_version\"", &format!("{packages}\"wit_version\""));
+    let complete = with_packages(&v3);
+    for source in [CATALOG, &v3, &complete] {
+        let parsed = parse_catalog(source.as_bytes()).unwrap();
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(
+            encoded.contains("wit_packages"),
+            source.contains("wit_packages")
+        );
+        let restored = parse_catalog(encoded.as_bytes()).unwrap();
+        assert_eq!(parsed.schema_version, restored.schema_version);
+        assert_eq!(
+            parsed.releases[0].compatibility.wit_packages,
+            restored.releases[0].compatibility.wit_packages
+        );
+    }
+    for bad in [
+        with_packages(CATALOG),
+        with_packages(CATALOG).replace(packages, r#""wit_packages":null,"#),
+        complete.replace("stravia:platform", "stravia:vendor"),
+        complete.replace("2.0.0", "not-semver"),
+        complete.replace("wit_packages", "unknown"),
+        complete.replace(
+            "\"stravia:vendor\":\"1.0.0\"",
+            "\"stravia:vendor\":\"1.1.0\"",
+        ),
+        v3.replace("\"schema_version\":3", "\"schema_version\":4"),
+    ] {
+        assert!(parse_catalog(bad.as_bytes()).is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
 fn catalog_rejects_duplicates_unknown_keys_and_invalid_values() {
     assert!(parse_catalog(CATALOG.as_bytes()).is_ok());
     let mut duplicate: serde_json::Value = serde_json::from_str(CATALOG).unwrap();

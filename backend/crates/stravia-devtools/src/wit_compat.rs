@@ -77,6 +77,7 @@ fn check(root: &Path) -> Result<()> {
     let (vendor_id, _) = current_vendor
         .push_dir(&wit)
         .context("parsing current vendor WIT")?;
+    let mut checked = HashSet::new();
     for snapshot in snapshots {
         let path = released.join(&snapshot);
         let mut old = Resolve {
@@ -129,6 +130,7 @@ fn check(root: &Path) -> Result<()> {
         if new_version.major != old_version.major {
             continue;
         }
+        checked.insert(current_id);
         let mut cmp = Compare {
             old: &old,
             new: &current_vendor,
@@ -188,6 +190,15 @@ fn check(root: &Path) -> Result<()> {
                     }
                 }
             }
+        }
+    }
+    for (id, package) in &current_vendor.packages {
+        if package.name.namespace == "stravia" {
+            ensure!(
+                checked.contains(&id),
+                "no released snapshot for active WIT major: {}",
+                package.name
+            );
         }
     }
     Ok(())

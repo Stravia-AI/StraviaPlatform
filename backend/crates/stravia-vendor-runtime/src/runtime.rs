@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -46,9 +46,61 @@ use compilation_cache::CompilationCache;
 pub use residency::{ComponentBytes, ComponentSource, SourceError};
 use residency::{IDLE_UNLOAD, Residency, Resident};
 
+// 首次提供该 ABI 的宿主（取包含对应提交的首个发布标签）。
+// 215f5b90a / 69387c39f：vendor、net、state；e1b5f5dff：codec；62473cd7f：platform v2。
+// 当前 net、state 的 1.0 和 1.1 均随 v0.6.5 首发。
+struct HostWitPackage {
+    name: &'static str,
+    version: &'static str,
+    min_host_version: &'static str,
+}
+
+const HOST_WIT_PACKAGES: &[HostWitPackage] = &[
+    HostWitPackage {
+        name: "stravia:vendor",
+        version: "1.0.0",
+        min_host_version: "0.6.5",
+    },
+    HostWitPackage {
+        name: "stravia:net",
+        version: "1.1.0",
+        min_host_version: "0.6.5",
+    },
+    HostWitPackage {
+        name: "stravia:state",
+        version: "1.1.0",
+        min_host_version: "0.6.5",
+    },
+    HostWitPackage {
+        name: "stravia:codec",
+        version: "1.0.0",
+        min_host_version: "0.7.10-beta.1",
+    },
+    HostWitPackage {
+        name: "stravia:platform",
+        version: "2.0.0",
+        min_host_version: "0.7.15",
+    },
+];
+
+// Wasmtime 在编译组件时已校验 SemVer。准入只接受稳定版本，比较时忽略构建元数据。
+fn stable_wit_version(version: &str) -> Option<(u64, u64, u64)> {
+    let release = version
+        .split_once('+')
+        .map_or(version, |(release, _)| release);
+    let mut parts = release.split('.');
+    let numbers = (
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    );
+    parts.next().is_none().then_some(numbers)
+}
+
 #[derive(Clone)]
 pub struct LoadedPlugin {
     inner: Arc<LoadedVersion>,
+    imports: Arc<BTreeMap<String, String>>,
 }
 
 struct LoadedVersion {
@@ -67,12 +119,27 @@ impl LoadedPlugin {
         identity: String,
     ) -> Self {
         Self {
+            imports: Arc::default(),
             inner: Arc::new(LoadedVersion {
                 residency,
                 descriptor,
                 identity,
             }),
         }
+    }
+
+    /// `VendorRuntime::load` 当场校验到的导入；同一包取最高版本。
+    /// 仅凭准入记录恢复或转为按需加载的句柄不携带导入信息，返回空表。
+    pub fn imported_stravia_packages(&self) -> BTreeMap<String, String> {
+        (*self.imports).clone()
+    }
+
+    /// 查询该宿主支持的 WIT 包版本首次可用的宿主版本。
+    pub fn minimum_host_for_wit(package: &str, version: &str) -> Option<&'static str> {
+        let host = HOST_WIT_PACKAGES.iter().find(|p| p.name == package)?;
+        let (major, minor, _) = stable_wit_version(version)?;
+        let (available_major, available_minor, _) = stable_wit_version(host.version)?;
+        (major == available_major && minor <= available_minor).then_some(host.min_host_version)
     }
 
     pub fn descriptor(&self) -> &VendorDescriptor {
@@ -90,11 +157,13 @@ impl LoadedPlugin {
     /// produced by `sync-catalog` without recompiling or repinning the
     /// component itself.
     pub fn with_descriptor(&self, descriptor: VendorDescriptor) -> LoadedPlugin {
-        Self::from_parts(
+        let mut plugin = Self::from_parts(
             Arc::clone(&self.inner.residency),
             descriptor,
             self.inner.identity.clone(),
-        )
+        );
+        plugin.imports.clone_from(&self.imports);
+        plugin
     }
 }
 
@@ -518,10 +587,10 @@ impl VendorRuntime {
         let component = self
             .compiled_component(&digest, || async { self.compile_component(bytes, &digest) })
             .await?;
-        self.validate_imports(&component)?;
+        let imports = self.validate_imports(&component)?;
         let prepared = Self::prepare(&component)?;
         let descriptor = self.admit_descriptor(&prepared).await?;
-        Ok(LoadedPlugin::from_parts(
+        let mut plugin = LoadedPlugin::from_parts(
             Residency::pinned(
                 self.clone(),
                 digest,
@@ -530,7 +599,9 @@ impl VendorRuntime {
             ),
             descriptor,
             stravia_runtime_contract::identifier::encode_digest(&digest),
-        ))
+        );
+        plugin.imports = Arc::new(imports);
+        Ok(plugin)
     }
 
     /// 组件当场报告的 descriptor，须通过结构与 canonical 格式版本校验。
@@ -850,7 +921,11 @@ impl VendorRuntime {
         Ok(payload.body)
     }
 
-    fn validate_imports(&self, component: &Component) -> Result<(), LoadError> {
+    fn validate_imports(
+        &self,
+        component: &Component,
+    ) -> Result<BTreeMap<String, String>, LoadError> {
+        let mut imports = BTreeMap::<String, String>::new();
         for (name, _) in component.component_type().imports(&self.engine) {
             if let Some((interface, version)) = name.rsplit_once('@') {
                 if matches!(
@@ -867,47 +942,33 @@ impl VendorRuntime {
                         | "stravia:codec/open-responses"
                         | "stravia:platform/helpers"
                         | "stravia:platform/anthropic-thinking"
-                ) {
-                    let (available_major, available_minor, available_abi) =
-                        if interface.starts_with("stravia:platform/") {
-                            (2, 0, "2.0.0")
-                        } else if interface.starts_with("stravia:vendor/")
-                            || interface.starts_with("stravia:codec/")
-                        {
-                            (1, 0, "1.0.0")
-                        } else {
-                            (1, 1, "1.1.0")
-                        };
-                    // Compilation validates SemVer; only stable releases are
-                    // eligible. Build metadata does not affect compatibility.
-                    let release = version
-                        .split_once('+')
-                        .map_or(version, |(release, _)| release);
-                    let mut parts = release.split('.');
-                    if let (Some(major), Some(minor), Some(patch), None) =
-                        (parts.next(), parts.next(), parts.next(), parts.next())
-                        && let (Ok(major), Ok(minor), Ok(_)) = (
-                            major.parse::<u64>(),
-                            minor.parse::<u64>(),
-                            patch.parse::<u64>(),
-                        )
-                    {
-                        if major != available_major {
-                            return Err(LoadError::IncompatibleAbi {
-                                interface: interface.to_owned(),
-                                required: version.to_owned(),
-                                available: available_abi,
-                            });
-                        }
-                        if minor > available_minor {
-                            return Err(LoadError::RequiresNewerHost {
-                                interface: interface.to_owned(),
-                                required: version.to_owned(),
-                                available: available_abi,
-                            });
-                        }
-                        continue;
+                ) && let Some((package, _)) = interface.split_once('/')
+                    && let Some(host) = HOST_WIT_PACKAGES.iter().find(|p| p.name == package)
+                    && let Some(required) = stable_wit_version(version)
+                {
+                    let available =
+                        stable_wit_version(host.version).expect("valid host WIT version");
+                    if required.0 != available.0 {
+                        return Err(LoadError::IncompatibleAbi {
+                            interface: interface.to_owned(),
+                            required: version.to_owned(),
+                            available: host.version,
+                        });
                     }
+                    if required.1 > available.1 {
+                        return Err(LoadError::RequiresNewerHost {
+                            interface: interface.to_owned(),
+                            required: version.to_owned(),
+                            available: host.version,
+                        });
+                    }
+                    if imports
+                        .get(package)
+                        .is_none_or(|old| stable_wit_version(old) < Some(required))
+                    {
+                        imports.insert(package.to_owned(), version.to_owned());
+                    }
+                    continue;
                 }
                 // A stable, versioned first-party interface that this host does
                 // not recognize is a missing capability, not an invalid guest.
@@ -965,7 +1026,7 @@ impl VendorRuntime {
                 return Err(LoadError::ForbiddenImport(name.to_owned()));
             }
         }
-        Ok(())
+        Ok(imports)
     }
 
     /// Resolve imports and required exports once against the component's own
@@ -2398,6 +2459,28 @@ mod profile_admission_tests {
     use stravia_vendor_sdk::{
         ChannelDescriptor, DataCompatibility, NetworkDeclaration, ProviderDescriptor, VendorKind,
     };
+
+    #[test]
+    fn import_versions_come_from_the_component_not_the_host() {
+        let runtime = VendorRuntime::new().unwrap();
+        let bytes = wat::parse_str(
+            r#"(component
+            (import "stravia:vendor/host@1.0.3" (instance))
+            (import "stravia:net/http@1.0.0" (instance))
+            (import "stravia:platform/helpers@2.0.0" (instance))
+            (import "wasi:io/poll@0.2.0" (instance)))"#,
+        )
+        .unwrap();
+        let component = Component::new(&runtime.engine, &bytes).unwrap();
+        assert_eq!(
+            runtime.validate_imports(&component).unwrap(),
+            BTreeMap::from([
+                ("stravia:vendor".into(), "1.0.3".into()),
+                ("stravia:net".into(), "1.0.0".into()),
+                ("stravia:platform".into(), "2.0.0".into()),
+            ])
+        );
+    }
 
     fn profile(
         provider_id: &str,

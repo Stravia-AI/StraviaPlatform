@@ -4,6 +4,8 @@ status: accepted
 
 # 由宿主原生提供标准协议 Codec 与共享平台能力
 
+> **现行接口**：下文记录最初的 `stravia:platform@1.0.0` 决策。当前 [平台契约](../../backend/crates/stravia-vendor-sdk/wit/deps/stravia-platform/platform.wit) 为 `stravia:platform@2.0.0`，通用接口仍为 `helpers`，Anthropic 思考处理使用 `anthropic-thinking`，不再提供 `vendor-compat`。
+
 取代 [ADR-0069](0069-bundle-pinned-codecs-in-vendor-plugins.md)。
 
 Stravia 将标准协议编解码与跨插件共享平台能力作为宿主原生能力提供，通过独立 WIT 包 `stravia:codec@1.0.0`（核心协议无关接口 `transform` + 可选协议专属接口 `open-responses`）和 `stravia:platform@1.0.0`（通用长期原语 `helpers` + 可选供应商/代际兼容接口 `vendor-compat`）暴露给 Wasm Vendor Component。插件产物不再静态链接 `stravia-protocol-codec`、`stravia-runtime-contract` 或宿主侧公共实现，只保留该 Vendor 自身的描述符、认证、端点编排、私有协议适配与最小 DTO 粘合层。

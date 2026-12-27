@@ -41,6 +41,18 @@ fn old_guests_do_not_gain_required_export_functions() {
 }
 
 #[test]
+fn active_major_requires_its_own_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path(), "package stravia:vendor@3.0.0; world plugin {} ");
+    let error = super::check(dir.path()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no released snapshot for active WIT major: stravia:vendor@3.0.0")
+    );
+}
+
+#[test]
 fn independent_state_snapshot_is_checked() {
     let dir = tempfile::tempdir().unwrap();
     let vendor = "package stravia:vendor@1.0.0; interface api { ping: func(); } world plugin { import api; }";
