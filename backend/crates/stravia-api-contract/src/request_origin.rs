@@ -52,6 +52,38 @@ impl RequestOrigin {
     }
 }
 
+/// 仅由宿主根据直接 TCP 对端及转发头判定，不代表身份或权限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestSource {
+    Direct,
+    /// 非受信或未知对端带有转发声明，全部忽略；不能视为无代理直连。
+    UntrustedForwarding,
+    TrustedProxy {
+        /// 是否采用了受信代理提供的协议与主机对，而非回源 HTTP Host。
+        forwarded_origin: bool,
+        /// 仅接受代理重写的单个 IP；缺失、无效或多跳时未知。
+        client_ip: Option<std::net::IpAddr>,
+    },
+}
+
+/// Server 管理入口恢复的请求事实。Desktop 只注入 `AdminOriginContext`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestProvenance {
+    pub origin: RequestOrigin,
+    pub peer_ip: Option<std::net::IpAddr>,
+    pub source: RequestSource,
+}
+
+impl RequestProvenance {
+    /// 不以代理自身地址替代未知客户端，也不从非受信声明推断客户端。
+    pub fn client_ip(&self) -> Option<std::net::IpAddr> {
+        match self.source {
+            RequestSource::TrustedProxy { client_ip, .. } => client_ip,
+            RequestSource::Direct | RequestSource::UntrustedForwarding => self.peer_ip,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AdminOriginContext {
     Server(RequestOrigin),

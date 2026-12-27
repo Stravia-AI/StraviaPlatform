@@ -10,7 +10,7 @@ use axum::response::Response;
 
 use axum::{Json, response::IntoResponse};
 pub(crate) use stravia_api_contract::RequestOrigin;
-use stravia_api_contract::{AdminOriginContext, ErrorEnvelope};
+use stravia_api_contract::{AdminOriginContext, ErrorEnvelope, RequestProvenance, RequestSource};
 
 /// Immutable, validated deployment policy for the entire Server management surface.
 #[derive(Clone, Default)]
@@ -47,35 +47,58 @@ impl AdminEntryPolicy {
         app.layer(middleware::from_fn_with_state(self.clone(), require_entry))
     }
 
-    fn recover(&self, request: &Request) -> anyhow::Result<RequestOrigin> {
-        let trusted = request
+    fn recover(&self, request: &Request) -> anyhow::Result<RequestProvenance> {
+        let peer_ip = request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|peer| {
-                self.0
-                    .proxies
-                    .iter()
-                    .any(|network| network.contains(peer.0.ip()))
-            });
+            .map(|peer| peer.0.ip().to_canonical());
+        let trusted = peer_ip.is_some_and(|ip| self.0.proxies.iter().any(|net| net.contains(ip)));
         let headers = request.headers();
-        let (scheme, authority) = if trusted {
+        let direct = || -> anyhow::Result<_> {
+            Ok((
+                "http",
+                single_header(headers, "host")?.context("Host required")?,
+            ))
+        };
+        let ((scheme, authority), source) = if trusted {
             if headers.contains_key("forwarded") {
                 bail!("Forwarded is not supported");
             }
             let proto = single_header(headers, "x-forwarded-proto")?;
             let host = single_header(headers, "x-forwarded-host")?;
-            match (proto, host) {
+            let pair = match (proto, host) {
                 (Some(proto @ ("http" | "https")), Some(host)) => (proto, host),
-                (None, None) => (
-                    "http",
-                    single_header(headers, "host")?.context("Host required")?,
-                ),
+                (None, None) => direct()?,
                 _ => bail!("forwarding metadata must contain one protocol and authority pair"),
-            }
-        } else {
+            };
+            // Ambiguous XFF cannot identify a client, but must not downgrade a valid HTTPS origin.
+            let client_ip = match single_header(headers, "x-forwarded-for") {
+                Ok(Some(ip)) => ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()),
+                Ok(None) | Err(_) => None,
+            };
             (
-                "http",
-                single_header(headers, "host")?.context("Host required")?,
+                pair,
+                RequestSource::TrustedProxy {
+                    forwarded_origin: proto.is_some(),
+                    client_ip,
+                },
+            )
+        } else {
+            let ignored = [
+                "forwarded",
+                "x-forwarded-proto",
+                "x-forwarded-host",
+                "x-forwarded-for",
+            ]
+            .iter()
+            .any(|name| headers.contains_key(*name));
+            (
+                direct()?,
+                if ignored {
+                    RequestSource::UntrustedForwarding
+                } else {
+                    RequestSource::Direct
+                },
             )
         };
         if authority.contains(['/', '?', '#', '@']) {
@@ -96,7 +119,11 @@ impl AdminEntryPolicy {
         if !self.0.origins.is_empty() && !self.0.origins.contains(&origin) {
             bail!("management entry is not allowed");
         }
-        Ok(origin)
+        Ok(RequestProvenance {
+            origin,
+            peer_ip,
+            source,
+        })
     }
 }
 
@@ -114,11 +141,11 @@ async fn require_entry(
         return next.run(request).await;
     }
     match policy.recover(&request) {
-        Ok(origin) => {
-            request
-                .extensions_mut()
-                .insert(AdminOriginContext::Server(origin.clone()));
-            request.extensions_mut().insert(origin);
+        Ok(provenance) => {
+            let extensions = request.extensions_mut();
+            extensions.insert(AdminOriginContext::Server(provenance.origin.clone()));
+            extensions.insert(provenance.origin.clone());
+            extensions.insert(provenance);
             next.run(request).await
         }
         Err(_) => (
@@ -188,10 +215,6 @@ impl IpNetwork {
     }
 
     fn contains(&self, peer: IpAddr) -> bool {
-        let peer = match peer {
-            IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
-            _ => peer,
-        };
         match (self.address, peer) {
             (IpAddr::V4(network), IpAddr::V4(peer)) => {
                 let mask = u32::MAX
@@ -207,5 +230,114 @@ impl IpNetwork {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Extension, body::Body, routing::get};
+    use tower::ServiceExt;
+
+    fn request(peer: &str) -> Request {
+        Request::builder()
+            .header("host", "backend.test:8080")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn untrusted_claims_never_establish_loopback_or_https() {
+        let policy = AdminEntryPolicy::new(&[], &["10.0.0.0/8".into()]).unwrap();
+        let mut req = request("192.0.2.1:3000");
+        assert_eq!(policy.recover(&req).unwrap().source, RequestSource::Direct);
+        for (key, value) in [
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "localhost"),
+            ("forwarded", "for=127.0.0.1;proto=https;host=localhost"),
+        ] {
+            req.headers_mut().insert(key, value.parse().unwrap());
+            let facts = policy.recover(&req).unwrap();
+            assert_eq!(facts.source, RequestSource::UntrustedForwarding);
+            assert_eq!(facts.client_ip(), Some("192.0.2.1".parse().unwrap()));
+            assert_eq!(facts.origin.as_str(), "http://backend.test:8080");
+            req.headers_mut().remove(key);
+        }
+        req.extensions_mut().clear();
+        req.headers_mut()
+            .insert("x-forwarded-for", "::1".parse().unwrap());
+        let facts = policy.recover(&req).unwrap();
+        assert_eq!(facts.source, RequestSource::UntrustedForwarding);
+        assert_eq!(facts.client_ip(), None);
+    }
+
+    #[tokio::test]
+    async fn trusted_proxy_delivers_consistent_extensions() {
+        let policy = AdminEntryPolicy::new(
+            &["https://admin.test".into()],
+            &["::ffff:10.0.0.0/104".into()],
+        )
+        .unwrap();
+        let app = policy.protect(Router::new().route(
+            "/",
+            get(
+                |Extension(facts): Extension<RequestProvenance>,
+                 Extension(origin): Extension<RequestOrigin>,
+                 Extension(context): Extension<AdminOriginContext>| async move {
+                    assert_eq!(facts.origin, origin);
+                    assert!(context.allows_origin_header(Some("https://admin.test")));
+                    assert_eq!(origin.as_str(), "https://admin.test");
+                    assert_eq!(facts.peer_ip, Some("10.0.0.1".parse().unwrap()));
+                    assert!(matches!(
+                        facts.source,
+                        RequestSource::TrustedProxy {
+                            forwarded_origin: true,
+                            ..
+                        }
+                    ));
+                    assert_eq!(facts.client_ip(), Some("192.0.2.1".parse().unwrap()));
+                },
+            ),
+        ));
+        for (peer, expected) in [
+            ("[::ffff:10.0.0.1]:3000", StatusCode::OK),
+            ("192.0.2.2:3000", StatusCode::FORBIDDEN),
+        ] {
+            let mut req = request(peer);
+            for (key, value) in [
+                ("x-forwarded-host", "ADMIN.test:443"),
+                ("x-forwarded-proto", "https"),
+                ("x-forwarded-for", "::ffff:192.0.2.1"),
+            ] {
+                req.headers_mut().insert(key, value.parse().unwrap());
+            }
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+        }
+    }
+
+    #[test]
+    fn ambiguous_client_is_unknown_and_ambiguous_origin_rejected() {
+        let policy = AdminEntryPolicy::new(&[], &["127.0.0.1".into()]).unwrap();
+        let mut req = request("127.0.0.1:3000");
+        assert_eq!(policy.recover(&req).unwrap().client_ip(), None);
+        let xff = "x-forwarded-for";
+        for value in ["invalid", "127.0.0.1, 192.0.2.2"] {
+            req.headers_mut().insert(xff, value.parse().unwrap());
+            assert_eq!(policy.recover(&req).unwrap().client_ip(), None);
+        }
+        req.headers_mut().insert(xff, "127.0.0.1".parse().unwrap());
+        req.headers_mut().append(xff, "192.0.2.2".parse().unwrap());
+        assert_eq!(policy.recover(&req).unwrap().client_ip(), None);
+        req.headers_mut()
+            .insert("x-forwarded-proto", "https".parse().unwrap());
+        assert!(policy.recover(&req).is_err());
+        req.headers_mut()
+            .insert("x-forwarded-host", "admin.test".parse().unwrap());
+        assert!(policy.recover(&req).unwrap().origin.is_secure());
+        req.headers_mut()
+            .insert("forwarded", "proto=http".parse().unwrap());
+        assert!(policy.recover(&req).is_err());
     }
 }
