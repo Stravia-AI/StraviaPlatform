@@ -79,6 +79,9 @@ impl PersistenceRuntime {
                 };
                 (kind, backend.0)
             }
+            #[cfg(not(any(test, feature = "test-support")))]
+            None => anyhow::bail!("storage bootstrap did not provide a persistence backend"),
+            #[cfg(any(test, feature = "test-support"))]
             None => {
                 // 内存后端只为历史、原子状态等提供临时 SQL，不启用持久制品。
                 let pool = memory_history().await?;
@@ -188,8 +191,8 @@ impl PersistenceRuntime {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn memory_history() -> anyhow::Result<SqlitePool> {
-    #[cfg(any(test, feature = "test-support"))]
     if crate::test_support::is_shared_test_cache_active() {
         return Box::pin(crate::test_support::migrated_sqlite_pool()).await;
     }

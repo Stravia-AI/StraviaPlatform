@@ -40,6 +40,7 @@ pub(super) fn page(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn matches(
     record: &ModelChangeRecord,
     query: &ModelChangeQuery,

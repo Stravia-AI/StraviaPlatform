@@ -48,6 +48,7 @@ impl PluginStore {
                 .collect_plugin_state(256, std::time::Duration::from_secs(3_155_760_000))
                 .await?
                 .deleted),
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let mut data = store.data.write().await;

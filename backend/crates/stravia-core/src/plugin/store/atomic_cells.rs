@@ -2,8 +2,10 @@ use stravia_vendor_sdk::state::MAX_PAYLOAD_BYTES;
 
 use super::{
     AtomicStateKey, AtomicStateSnapshot, PluginStorageError, PluginStore, PluginStoreBackend,
-    resolve_installed_plugin, storage_error, validate_memory_atomic_mirror,
+    storage_error,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::{resolve_installed_plugin, validate_memory_atomic_mirror};
 
 type AtomicLoadRow = (i64, Option<i64>, Option<Vec<u8>>, Option<String>);
 
@@ -113,6 +115,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let owner = providers
@@ -174,6 +177,7 @@ impl PluginStore {
     ) -> Result<(), PluginStorageError> {
         const SQL: &str = "SELECT v.data_epoch FROM providers p JOIN vendor_plugins v ON v.vendor_id=COALESCE((SELECT vendor_id FROM vendor_plugins WHERE vendor_id=p.vendor),(SELECT fb.vendor_id FROM vendor_plugins fb WHERE fb.descriptor->>'kind'='fallback' LIMIT 1)) JOIN vendor_atomic_provider_fences f ON f.provider_id=p.id WHERE p.id=$1 AND p.vendor=$2 AND f.generation=$3";
         let valid = match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let data = store.data.read().await;
@@ -221,6 +225,7 @@ impl PluginStore {
         lease: &str,
     ) -> Result<Vec<crate::generation_chain::HistoryBoundaryCandidate>, PluginStorageError> {
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let data = store.data.read().await;
@@ -299,6 +304,7 @@ impl PluginStore {
     ) -> Result<bool, PluginStorageError> {
         const SQL: &str = "SELECT EXISTS(SELECT CAST(1 AS BIGINT) FROM vendor_atomic_cells WHERE vendor_id=$1 AND provider_id=$2 UNION ALL SELECT CAST(1 AS BIGINT) FROM vendor_atomic_checkpoint_cells WHERE vendor_id=$1 AND provider_id=$2)";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let data = store.data.read().await;
                 Ok(data
@@ -405,6 +411,7 @@ impl PluginStore {
         };
         if update.is_none() {
             match &self.backend {
+                #[cfg(any(test, feature = "test-support"))]
                 PluginStoreBackend::Memory(store) => {
                     let providers = store.providers.read().await;
                     let data = store.data.read().await;
@@ -532,6 +539,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let mut data = store.data.write().await;

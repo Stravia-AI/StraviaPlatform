@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
+#[cfg(any(test, feature = "test-support"))]
+use super::MemoryPluginStore;
 use super::{
-    InstalledPlugin, MemoryPluginStore, PluginStorageError, PluginStore, PluginStoreBackend,
-    parse_install_origin,
+    InstalledPlugin, PluginStorageError, PluginStore, PluginStoreBackend, parse_install_origin,
 };
 use crate::plugin::marketplace::PluginSourceSummary;
 use crate::plugin::types::PluginSource;
@@ -61,6 +62,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut settings = store.settings.write().await;
                 let mut stale = BTreeSet::new();
@@ -113,6 +115,7 @@ impl PluginStore {
             };
         }
         Ok(match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let data = store.data.read().await;
                 let settings = store.settings.read().await;
@@ -142,6 +145,7 @@ impl PluginStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl MemoryPluginStore {
     // 调用方持有安装写锁。与 SQL 一样，手动安装或卸载同时撤销旧批次写入资格。
     pub(super) async fn clear_evaluation(&self, vendor: &str) {

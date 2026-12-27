@@ -2,6 +2,7 @@ use crate::storage::pg18::{
     Pg18DomainStore,
     plugins::{PluginError, PrivateState},
 };
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeSet;
 
 const PG18_INSTALLED: &str =
@@ -17,13 +18,16 @@ fn package_error(error: PluginError) -> PluginStorageError {
     }
 }
 
-use crate::provider_models::{ProviderModelMetadata, ProviderModelPresence, ProviderModelRecord};
+use crate::provider_models::ProviderModelMetadata;
+#[cfg(any(test, feature = "test-support"))]
+use crate::provider_models::{ProviderModelPresence, ProviderModelRecord};
 
 use super::{
-    AutomaticInstall, InstalledPlugin, MemoryPluginStore, MemoryPrivateState, PluginStorageError,
-    PluginStore, PluginStoreBackend, ProviderReset, automatic, batch_key, parse_install_origin,
-    resolve_installed_plugin, status_key, storage_error,
+    AutomaticInstall, InstalledPlugin, PluginStorageError, PluginStore, PluginStoreBackend,
+    ProviderReset, automatic, batch_key, parse_install_origin, status_key, storage_error,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::{MemoryPluginStore, MemoryPrivateState, resolve_installed_plugin};
 
 /// 仅这些字段由供应商插件发现流程拥有；规范、价格与人工选择均归 Core/用户所有。
 pub(crate) fn has_plugin_model_metadata(metadata: &ProviderModelMetadata) -> bool {
@@ -44,6 +48,7 @@ fn clear_plugin_model_metadata(metadata: &mut ProviderModelMetadata) -> bool {
     true
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn reset_memory_model(model: &mut ProviderModelRecord) -> bool {
     if !clear_plugin_model_metadata(&mut model.metadata) {
         return false;
@@ -55,6 +60,7 @@ pub(super) fn reset_memory_model(model: &mut ProviderModelRecord) -> bool {
     true
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn install_memory(
     store: &MemoryPluginStore,
     next: &InstalledPlugin,
@@ -225,6 +231,7 @@ impl PluginStore {
     pub(in crate::plugin) async fn installed_ids(&self) -> Result<Vec<String>, PluginStorageError> {
         const SQL: &str = "SELECT vendor_id FROM vendor_plugins";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 Ok(store.data.read().await.installed.keys().cloned().collect())
             }
@@ -249,6 +256,7 @@ impl PluginStore {
         }
         const SQL: &str = "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins ORDER BY vendor_id";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(store
                 .data
                 .read()
@@ -281,6 +289,7 @@ impl PluginStore {
         }
         const SQL: &str = "SELECT vendor_id, version, source, descriptor, digest, revision, data_epoch, installed_at, origin FROM vendor_plugins WHERE vendor_id = $1";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 Ok(store.data.read().await.installed.get(vendor_id).cloned())
             }
@@ -333,6 +342,7 @@ impl PluginStore {
                 .map_err(package_error);
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let mut data = store.data.write().await;
                 if !data
@@ -681,6 +691,7 @@ impl PluginStore {
     }};
             }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 install_memory(store, next, expected_revision, resets, automatic).await
             }
@@ -717,6 +728,7 @@ impl PluginStore {
             };
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 if providers
@@ -799,6 +811,7 @@ impl PluginStore {
             }};
         }
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let mut data = store.data.write().await;
@@ -846,6 +859,7 @@ impl PluginStore {
         const SQL: &str =
             "SELECT data_kind FROM vendor_data_recovery WHERE provider_id=$1 ORDER BY data_kind";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => Ok(store
                 .data
                 .read()
@@ -878,6 +892,7 @@ impl PluginStore {
         }
         const SQL: &str = "DELETE FROM vendor_data_recovery WHERE provider_id=$1 AND data_kind=$2";
         match &self.backend {
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 store
                     .data

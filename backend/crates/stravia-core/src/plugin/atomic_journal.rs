@@ -15,6 +15,7 @@ pub(crate) struct JournalScope {
     pub(crate) candidate: Option<crate::generation_chain::HistoryBoundaryCandidate>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) struct MemoryBoundaryFact {
     pub(super) principal: String,
     pub(super) vendor_id: String,
@@ -25,6 +26,7 @@ pub(super) struct MemoryBoundaryFact {
     pub(super) previous: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(super) struct MemoryJournalNode {
     pub(super) principal: String,
     pub(super) vendor_id: String,
@@ -50,6 +52,7 @@ enum JournalResult {
 
 /// Collect nodes unreachable from current cells, checkpoints, or live operation pins.
 /// Caller holds the provider read lock and the memory data write lock.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn sweep_memory_atomic_journal(
     data: &mut MemoryPluginData,
     providers: &[Provider],
@@ -112,6 +115,7 @@ pub(super) fn sweep_memory_atomic_journal(
 }
 
 /// Collect at most one bounded batch of facts not reachable from a lineage or checkpoint.
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn sweep_memory_boundary_facts(data: &mut MemoryPluginData) -> u64 {
     let mut pending: Vec<String> = data
         .atomic_lineage_boundary_heads
@@ -378,6 +382,7 @@ impl PluginStore {
                 postgres,
                 true
             ),
+            #[cfg(any(test, feature = "test-support"))]
             PluginStoreBackend::Memory(store) => {
                 let providers = store.providers.read().await;
                 let mut data = store.data.write().await;
