@@ -735,6 +735,18 @@ fn input_item_type(item: &Value) -> &str {
         })
 }
 
+pub(super) fn reasoning_texts(item: &Value) -> [Vec<String>; 2] {
+    ["summary", "content"].map(|field| {
+        item.get(field)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
 /// Decode a borrowed wire item without resolving references or consuming its fields.
 pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
     let item_type = input_item_type(item);
@@ -855,22 +867,7 @@ pub fn decode_input_item(item: &Value) -> Result<Option<AiItem>> {
             }))
         }
         "reasoning" => {
-            let summary = item
-                .get("summary")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect();
-            let content = item
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .map(str::to_owned)
-                .collect();
+            let [summary, content] = reasoning_texts(item);
             let signature = item
                 .get("encrypted_content")
                 .and_then(Value::as_str)

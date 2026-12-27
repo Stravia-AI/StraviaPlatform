@@ -20,6 +20,41 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
     }))
     .await;
     let data_dir = tempfile::tempdir().expect("temporary data directory");
+    let (gateway, key_id, [_, fallback_id]) =
+        failover_fixture(&data_dir, "failover-model", failed_url, fallback_url, 0).await;
+    let turn = gateway
+        .model_turn
+        .execute(TurnInput::new(
+            Principal::new(key_id),
+            AiRequest::new("failover-model", Vec::new()),
+        ))
+        .await
+        .expect("fallback Model Turn");
+    let locked_provider = turn.route.provider_id.clone();
+    let events = turn.output.collect::<Vec<_>>().await;
+
+    assert_eq!(locked_provider, fallback_id);
+    assert_eq!(failed_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        events
+            .iter()
+            .any(|event| { matches!(event, Ok(CanonicalEvent::Delta(_))) })
+    );
+    assert!(matches!(
+        events.last(),
+        Some(Ok(CanonicalEvent::Completed(response)))
+            if response.output_text() == "fallback"
+    ));
+}
+
+async fn failover_fixture(
+    data_dir: &tempfile::TempDir,
+    model: &str,
+    primary_url: String,
+    fallback_url: String,
+    retry_budget: i32,
+) -> (Gateway, String, [String; 2]) {
     let gateway = Gateway::new(GatewayConfig {
         data_dir: data_dir.path().to_path_buf(),
         ..Default::default()
@@ -28,7 +63,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
     .expect("Gateway");
     let admin = gateway.admin();
     let mut providers = Vec::new();
-    for (name, base_url) in [("primary", failed_url), ("fallback", fallback_url)] {
+    for (name, base_url) in [("primary", primary_url), ("fallback", fallback_url)] {
         let provider = admin
             .create_provider(CreateProvider {
                 name: Some(name.into()),
@@ -56,7 +91,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
     admin
         .create_model(CreateRoute {
             purpose: crate::db::models::RoutePurpose::Inference,
-            model_id: "failover-model".into(),
+            model_id: model.into(),
             display_name: None,
             balance: Some("traffic_equalization".into()),
             targets: providers
@@ -70,7 +105,7 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
                     model: "upstream-model".into(),
                     priority: Some((providers.len() - index) as i32),
                     first_token_timeout_ms: None,
-                    target_retry_budget: Some(0),
+                    target_retry_budget: Some(retry_budget),
                     target_cooldown_ms: None,
                     max_queue_wait_ms: None,
                     config_mode: None,
@@ -97,30 +132,11 @@ async fn execute_fails_over_before_canonical_output_and_returns_the_locked_targe
         .await
         .expect("API key");
 
-    let turn = gateway
-        .model_turn
-        .execute(TurnInput::new(
-            Principal::new(key.id),
-            AiRequest::new("failover-model", Vec::new()),
-        ))
-        .await
-        .expect("fallback Model Turn");
-    let locked_provider = turn.route.provider_id.clone();
-    let events = turn.output.collect::<Vec<_>>().await;
-
-    assert_eq!(locked_provider, providers[1].id);
-    assert_eq!(failed_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
-    assert!(
-        events
-            .iter()
-            .any(|event| { matches!(event, Ok(CanonicalEvent::Delta(_))) })
-    );
-    assert!(matches!(
-        events.last(),
-        Some(Ok(CanonicalEvent::Completed(response)))
-            if response.output_text() == "fallback"
-    ));
+    (
+        gateway,
+        key.id,
+        [providers[0].id.clone(), providers[1].id.clone()],
+    )
 }
 
 #[tokio::test]
@@ -246,83 +262,8 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
     }))
     .await;
     let data_dir = tempfile::tempdir().expect("temporary data directory");
-    let gateway = Gateway::new(GatewayConfig {
-        data_dir: data_dir.path().to_path_buf(),
-        ..Default::default()
-    })
-    .await
-    .expect("Gateway");
-    let admin = gateway.admin();
-    let mut providers = Vec::new();
-    for (name, base_url) in [("partial", partial_url), ("fallback", fallback_url)] {
-        providers.push(
-            admin
-                .create_provider(CreateProvider {
-                    name: Some(name.into()),
-                    source: ProviderSourceInput::Custom {
-                        vendor: "custom".into(),
-                        channel: "default".into(),
-                        protocol: Some("openai-compatible".into()),
-                        base_url,
-                        models_source: None,
-                        static_models: None,
-                    },
-                    credential: ProviderCredentialInput::ApiKey {
-                        value: "test-provider-key".into(),
-                    },
-                    vendor_options: Default::default(),
-                    proxy_mode: "none".into(),
-                })
-                .await
-                .expect("Provider"),
-        );
-    }
-    for provider in &providers {
-        add_test_provider_model(&gateway, &provider.id).await;
-    }
-    admin
-        .create_model(CreateRoute {
-            purpose: crate::db::models::RoutePurpose::Inference,
-            model_id: "stream-lock-model".into(),
-            display_name: None,
-            balance: Some("traffic_equalization".into()),
-            targets: providers
-                .iter()
-                .enumerate()
-                .map(|(index, provider)| CreateTarget {
-                    enabled: true,
-                    provider_id: provider.id.clone(),
-                    worker_id: None,
-                    worker_engine_id: None,
-                    model: "upstream-model".into(),
-                    priority: Some((providers.len() - index) as i32),
-                    first_token_timeout_ms: None,
-                    target_retry_budget: Some(5),
-                    target_cooldown_ms: None,
-                    max_queue_wait_ms: None,
-                    config_mode: None,
-                    thinking_level_map: Vec::new(),
-                })
-                .collect(),
-            default_thinking_level: None,
-            billing: None,
-        })
-        .await
-        .expect("Model");
-    let key = admin
-        .create_api_key(crate::db::models::CreateApiKey {
-            project_id: None,
-            key: None,
-            name: "Stream lock key".into(),
-            rpm_limit: None,
-            expires_at: None,
-            history_recall_enabled: false,
-            transparent_injection_enabled: false,
-            spend_reset_policy: None,
-            spend_limit: None,
-        })
-        .await
-        .expect("API key");
+    let (gateway, key_id, [primary_id, fallback_id]) =
+        failover_fixture(&data_dir, "stream-lock-model", partial_url, fallback_url, 5).await;
     let mut request = AiRequest::new("stream-lock-model", Vec::new());
     request.stream.enabled = true;
 
@@ -330,12 +271,12 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
         let turn = gateway
             .model_turn
             .execute(TurnInput::new(
-                Principal::new(key.id.clone()),
+                Principal::new(key_id.clone()),
                 request.clone(),
             ))
             .await
             .expect("streaming Model Turn locks the first Target");
-        assert_eq!(turn.route.provider_id, providers[0].id);
+        assert_eq!(turn.route.provider_id, primary_id);
         let mut output = turn.output;
         let events = output.by_ref().collect::<Vec<_>>().await;
 
@@ -360,12 +301,12 @@ async fn execute_does_not_fail_over_after_the_first_canonical_delta() {
     let recovered = gateway
         .model_turn
         .execute(TurnInput::new(
-            Principal::new(key.id),
+            Principal::new(key_id),
             AiRequest::new("stream-lock-model", Vec::new()),
         ))
         .await
         .expect("sixth failure makes the next request choose fallback");
-    assert_eq!(recovered.route.provider_id, providers[1].id);
+    assert_eq!(recovered.route.provider_id, fallback_id);
     let events = recovered.output.collect::<Vec<_>>().await;
     assert!(matches!(
         events.last(),

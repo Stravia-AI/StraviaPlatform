@@ -580,22 +580,7 @@ impl ResponsesResponseParser {
                         items.push(with_wire_metadata(AiItem::unknown(item.clone()), item));
                     }
                     "reasoning" => {
-                        let summary = item
-                            .get("summary")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .map(str::to_owned)
-                            .collect();
-                        let content = item
-                            .get("content")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .map(str::to_owned)
-                            .collect();
+                        let [summary, content] = super::decoder::reasoning_texts(item);
                         let signature = item
                             .get("encrypted_content")
                             .and_then(Value::as_str)

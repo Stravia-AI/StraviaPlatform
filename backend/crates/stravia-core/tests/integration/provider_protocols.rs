@@ -57,21 +57,20 @@ fn parses_legacy_protocol_keys() {
 }
 
 #[test]
-fn parses_canonical_protocol_id() {
-    let provider = provider_with_protocol("openai/chat/v1", "https://a.example/v1");
-    let pp = ProviderProtocols::from_provider(&provider).expect("registered host protocol");
+fn parses_canonical_protocol_id_and_short_name_aliases() {
+    for protocol in ["openai/chat/v1", "openai-chat"] {
+        let provider = provider_with_protocol(protocol, "https://a.example/v1");
+        let pp = ProviderProtocols::from_provider(&provider).expect(protocol);
 
-    assert!(pp.supports(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1));
-    assert_eq!(pp.default, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
-}
-
-#[test]
-fn parses_short_name_aliases() {
-    let provider = provider_with_protocol("openai-chat", "https://a.example/v1");
-    let pp = ProviderProtocols::from_provider(&provider).expect("registered host protocol");
-
-    assert!(pp.supports(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1));
-    assert_eq!(pp.default, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1);
+        assert!(
+            pp.supports(OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1),
+            "{protocol}"
+        );
+        assert_eq!(
+            pp.default, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+            "{protocol}"
+        );
+    }
 }
 
 #[test]

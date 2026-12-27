@@ -528,6 +528,22 @@ fn rejects_invalid_known_function_tool_fields() {
 }
 
 #[test]
+fn reasoning_input_ignores_only_empty_or_missing_encrypted_content() {
+    for (wire, expected) in [
+        (None, None),
+        (Some(""), None),
+        (Some("opaque"), Some("opaque")),
+    ] {
+        let mut item = serde_json::json!({"type":"reasoning", "summary":[]});
+        if let Some(value) = wire {
+            item["encrypted_content"] = value.into();
+        }
+        let decoded = super::decode_input_item(&item).unwrap().unwrap();
+        assert_eq!(decoded.reasoning_ref().unwrap().2, expected, "{wire:?}");
+    }
+}
+
+#[test]
 fn preserves_reasoning_as_an_ordered_graph_item() {
     let request = ResponsesDecoder
         .decode_request(serde_json::json!({
