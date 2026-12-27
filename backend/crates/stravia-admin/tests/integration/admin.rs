@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::{Duration, timeout};
 
-#[path = "../../../../tests/vendor-acceptance/admin.rs"]
+#[path = "admin/vendor_acceptance/mod.rs"]
 mod vendor_acceptance;
 
 const OPENAI_SCOPE: &[u8] = br#"{

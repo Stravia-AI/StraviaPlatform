@@ -139,7 +139,7 @@ Egress Shape 是宿主校验执行的连接层数据：TLS ClientHello、ALPN、
 形态声明不是另一个客户端头列表或自动默认 header 集。
 组件可以同时声明不同的 HTTP 和 WS shape，但只有宿主真正支持并执行的传输原语有效。
 
-厂商的抓包样本归各插件 `tests/fixtures/`，独立 Wasm 契约由插件自身测试。需要 Gateway 的验收用例放在同插件 `tests/gateway/`，由[共享测试入口](../../backend/tests/vendor-acceptance/)接入宿主测试，复用回环网络与私有状态断言，不向生产 API 暴露测试能力。
+厂商的抓包样本归各插件 `tests/fixtures/`，独立 Wasm 契约由插件自身测试，通过 [共享宿主夹具](../../backend/tests/vendor-acceptance/) 注入上游行为与状态。需要 Gateway 的验收用例归使用它们的宿主测试模块（如 [Core 的 Codex 抓包](../../backend/crates/stravia-core/src/gateway/codex_shape_tests/) 和 [Admin 的回环验收](../../backend/crates/stravia-admin/src/vendor_auxiliary_tests/)），不跨 crate 引入测试源码，也不向生产 API 暴露测试能力。
 
 ### 调度、写回与发布
 

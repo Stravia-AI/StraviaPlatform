@@ -268,7 +268,7 @@ tools 检查对象的细化（同日实测，模型 big-pickle）：单工具 `b
 
 ### 7.4 证据适用范围
 
-公开目录只证明采样时有相应记录，不保证模型此刻接受推理请求。官方客户端、第三方代理和 Stravia 插件的验证结果不能互换。插件的[离线契约](../../backend/crates/stravia-vendor-opencode-free/tests/contract.rs)和[宿主验收](../../backend/crates/stravia-vendor-opencode-free/tests/gateway/shape.rs)只覆盖本地可复现的请求与响应行为。接入限制见[插件设计](../design/vendor-plugins.md#opencode-free--opencode-free)。
+公开目录只证明采样时有相应记录，不保证模型此刻接受推理请求。官方客户端、第三方代理和 Stravia 插件的验证结果不能互换。插件的[离线契约](../../backend/crates/stravia-vendor-opencode-free/tests/contract.rs)和[宿主验收](../../backend/crates/stravia-admin/src/vendor_auxiliary_tests/cli_shape_acceptance_tests/opencode_shape_acceptance_tests.rs)只覆盖本地可复现的请求与响应行为。接入限制见[插件设计](../design/vendor-plugins.md#opencode-free--opencode-free)。
 
 ## 附：主要来源
 

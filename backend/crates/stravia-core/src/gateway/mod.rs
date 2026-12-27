@@ -5,10 +5,8 @@ use crate::{
 
 mod builder;
 #[cfg(test)]
-#[path = "../../../../crates/stravia-vendor-codex/tests/gateway/image_provider.rs"]
 mod codex_image_provider;
 #[cfg(test)]
-#[path = "../../../../tests/vendor-acceptance/codex_shape.rs"]
 mod codex_shape_tests;
 mod extensions;
 mod icon;

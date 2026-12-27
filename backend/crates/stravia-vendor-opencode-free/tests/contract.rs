@@ -16,11 +16,11 @@ use stravia_runtime_contract::protocol::ir::request::{ToolChoice, ToolSpec};
 use stravia_runtime_contract::protocol::ir::{AiItem, AiRequest, MessageContent, Role};
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LoadedPlugin, LogLevel,
-    OperationScope, RuntimeError, RuntimeEvent, VendorRuntime,
+    HostFailure, HostHttpResponse, LoadedPlugin, OperationScope, RuntimeError, VendorRuntime,
 };
-use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request as HttpRequest};
+use stravia_vendor_sdk::net::{self, Field, Options, Request as HttpRequest};
 use stravia_vendor_sdk::{ErrorKind, OperationInput, OperationOutput, ProviderSnapshot};
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 const UPSTREAM: &str = "https://opencode.ai/inference/openai/v1";
 
@@ -82,8 +82,9 @@ struct MockServices {
     recorded: Arc<Recorded>,
 }
 
-#[async_trait]
-impl HostServices for MockServices {
+impl Scenario for MockServices {
+    const WS_FAILURE: (ErrorKind, &'static str) = (ErrorKind::Trapped, "no websocket upstream");
+
     fn http_start(
         &self,
         request: HttpRequest,
@@ -118,38 +119,8 @@ impl HostServices for MockServices {
         }))
     }
 
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
-
-    async fn ws_connect(
-        &self,
-        _request: ConnectRequest,
-        _options: Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(
-            ErrorKind::Trapped,
-            "no websocket upstream",
-        ))
-    }
-
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.recorded.private_state.lock().clone())
-    }
-
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.recorded.private_state.lock() = Some(bytes);
-        Ok(())
-    }
-
-    async fn emit_event(&self, _event: RuntimeEvent) -> Result<(), HostFailure> {
-        Ok(())
-    }
-
-    fn log(&self, _level: LogLevel, _message: &str) {}
-
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.recorded.private_state)
     }
 }
 
@@ -247,7 +218,7 @@ async fn infer_once(
         recorded: Arc::clone(recorded),
     });
     let scope = OperationScope::new(
-        services,
+        host(services),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,
@@ -589,7 +560,7 @@ async fn discovery_lists_only_free_models() {
         recorded: Arc::clone(&recorded),
     });
     let scope = OperationScope::new(
-        services,
+        host(services),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,
@@ -681,8 +652,9 @@ impl HostHttpResponse for RealResponse {
     }
 }
 
-#[async_trait]
-impl HostServices for RealServices {
+impl Scenario for RealServices {
+    const WS_FAILURE: (ErrorKind, &'static str) = (ErrorKind::Trapped, "no websocket upstream");
+
     fn http_start(
         &self,
         request: HttpRequest,
@@ -720,38 +692,8 @@ impl HostServices for RealServices {
         }))
     }
 
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
-
-    async fn ws_connect(
-        &self,
-        _request: ConnectRequest,
-        _options: Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(
-            ErrorKind::Trapped,
-            "no websocket upstream",
-        ))
-    }
-
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.private_state.lock().clone())
-    }
-
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.private_state.lock() = Some(bytes);
-        Ok(())
-    }
-
-    async fn emit_event(&self, _event: RuntimeEvent) -> Result<(), HostFailure> {
-        Ok(())
-    }
-
-    fn log(&self, _level: LogLevel, _message: &str) {}
-
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.private_state)
     }
 }
 
@@ -761,7 +703,7 @@ impl HostServices for RealServices {
 #[ignore = "live upstream call; requires network and task build:vendors:all"]
 async fn live_free_model_infer_against_real_zen() {
     let (runtime, plugin) = load_plugin().await;
-    let services: Arc<dyn HostServices> = Arc::new(RealServices::default());
+    let services = Arc::new(RealServices::default());
     let base_url = plugin
         .descriptor()
         .provider("opencode-free")
@@ -773,7 +715,7 @@ async fn live_free_model_infer_against_real_zen() {
         .expect("native default endpoint")
         .to_owned();
     let scope = OperationScope::new(
-        services,
+        host(services),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(120)),
         0,

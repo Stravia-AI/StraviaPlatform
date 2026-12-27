@@ -12,8 +12,7 @@ use std::{
 use async_trait::async_trait;
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LogLevel, OperationScope,
-    RuntimeError, RuntimeEvent, VendorRuntime,
+    HostFailure, HostHttpResponse, HostWebSocket, OperationScope, RuntimeError, VendorRuntime,
     host::{
         HostJournalEntry, HostStateCell, JournalEntryData, JournalSnapshot, StateError, StateScope,
         StateSnapshot,
@@ -23,6 +22,7 @@ use stravia_vendor_sdk::{
     AiRequest, ErrorKind, OperationInput, OperationOutput, ProviderSnapshot,
     net::{ConnectRequest, Options, Request},
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -219,12 +219,16 @@ impl HostWebSocket for Socket {
 }
 
 struct Services(Arc<State>);
-#[async_trait]
-impl HostServices for Services {
+impl Scenario for Services {
+    const GENERATION: Option<u64> = Some(0);
+
+    const ALLOW_PLUGIN_SHAPES: bool = false;
+
     fn http_start(&self, _: Request, _: Options) -> Result<Arc<dyn HostHttpResponse>, HostFailure> {
         Err(HostFailure::new(ErrorKind::Unsupported, "unexpected HTTP"))
     }
-    async fn ws_connect(
+
+    fn ws_connect(
         &self,
         request: ConnectRequest,
         _: Options,
@@ -236,16 +240,15 @@ impl HostServices for Services {
         };
         Ok(Arc::new(Socket { fresh }))
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(None)
-    }
-    async fn write_private_state(&self, _: Vec<u8>) -> Result<(), HostFailure> {
-        Err(HostFailure::new(
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::ReadOnly(HostFailure::new(
             ErrorKind::Unsupported,
             "unexpected private state",
         ))
     }
-    async fn open_state(
+
+    fn open_state(
         &self,
         scope: StateScope,
         key: String,
@@ -265,7 +268,8 @@ impl HostServices for Services {
             ),
         }))
     }
-    async fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
+
+    fn open_volatile_state(&self, key: String) -> Result<Arc<dyn HostStateCell>, StateError> {
         if key == "open-error" {
             return Err(StateError::new("open-failed", "safe failure"));
         }
@@ -274,13 +278,6 @@ impl HostServices for Services {
             state: self.0.clone(),
             key: (2, key),
         }))
-    }
-    async fn emit_event(&self, _: RuntimeEvent) -> Result<(), HostFailure> {
-        Ok(())
-    }
-    fn log(&self, _: LogLevel, _: &str) {}
-    fn generation_is_current(&self, generation: u64) -> bool {
-        generation == 0
     }
 }
 
@@ -355,7 +352,7 @@ async fn sdk_state_roundtrip_failures_and_resource_cleanup() {
     ] {
         let (operation, input) = input(mode).encode_for_host().unwrap();
         let scope = OperationScope::new(
-            Arc::new(Services(state.clone())),
+            host(Arc::new(Services(state.clone()))),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(30)),
             0,
@@ -388,7 +385,7 @@ async fn sdk_state_roundtrip_failures_and_resource_cleanup() {
     ] {
         let (operation, input) = input(mode).encode_for_host().unwrap();
         let scope = OperationScope::new(
-            Arc::new(Services(state.clone())),
+            host(Arc::new(Services(state.clone()))),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(30)),
             0,
@@ -424,7 +421,7 @@ async fn sdk_state_roundtrip_failures_and_resource_cleanup() {
     for mode in ["cancel", "volatile-cancel"] {
         let cancellation = CancellationToken::new();
         let scope = OperationScope::new(
-            Arc::new(Services(state.clone())),
+            host(Arc::new(Services(state.clone()))),
             cancellation.clone(),
             Deadline::from_now(Duration::from_secs(30)),
             0,

@@ -30,6 +30,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+stravia-vendor-test-support.workspace = true
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
 stravia-protocol-codec = { workspace = true }

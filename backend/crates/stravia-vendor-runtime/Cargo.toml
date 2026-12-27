@@ -32,6 +32,7 @@ wasmtime-wasi = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+stravia-vendor-test-support.workspace = true
 reqwest = { workspace = true }
 rustls = { workspace = true }
 semver = { workspace = true }

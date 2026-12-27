@@ -7596,6 +7596,7 @@ dependencies = [
  "stravia-sql",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "stravia-web-access",
  "stravia-web-access-contract",
  "stravia-web-search",
@@ -8248,6 +8249,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "url",
  "uuid",
@@ -8306,6 +8308,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "uuid",
 ]
@@ -8332,6 +8335,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "url",
  "uuid",
@@ -8412,6 +8416,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "url",
  "urlencoding",
@@ -8434,6 +8439,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "uuid",
 ]
@@ -8491,6 +8497,7 @@ dependencies = [
  "stravia-vendor-common",
  "stravia-vendor-runtime",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tokio",
  "uuid",
 ]
@@ -8528,6 +8535,7 @@ dependencies = [
  "stravia-runtime-contract",
  "stravia-vendor-platform",
  "stravia-vendor-sdk",
+ "stravia-vendor-test-support",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8557,6 +8565,17 @@ name = "stravia-vendor-state-contract-fixture"
 version = "0.8.4"
 dependencies = [
  "serde_json",
+ "stravia-vendor-sdk",
+]
+
+[[package]]
+name = "stravia-vendor-test-support"
+version = "0.8.4"
+dependencies = [
+ "async-trait",
+ "parking_lot 0.13.0",
+ "stravia-runtime-contract",
+ "stravia-vendor-runtime",
  "stravia-vendor-sdk",
 ]
 

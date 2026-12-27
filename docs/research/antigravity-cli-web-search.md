@@ -109,7 +109,7 @@ objdump -d --start-address=0x94ee5a0 --stop-address=0x94ef740 antigravity
 
 CLI 1.5.19 / 1.5.20 的搜索样本使用非流式 `generateContent`，外层包含 `project`、`request`、`model`、`userAgent: "antigravity"` 和 `requestType: "web_search"`，没有 `requestId`。这些样本与 1.5.8 的静态分析分开，采集范围见[协议调研](antigravity-oauth.md#6-本地及真实账号验证与限制)。
 
-[真实 Wasm 与回环 HTTP](../../backend/crates/stravia-vendor-antigravity/tests/contract.rs)验证了目录身份、两种搜索工具、中文引用边界、去重、域名提示、未知用量及错误响应。[Gateway 验收](../../backend/crates/stravia-vendor-antigravity/tests/gateway/search.rs)从模型发现和 Route 绑定走到 `StraviaRead`，核对所选模型未被目录首项或推理模型替换，且返回本次调用可用的来源和引用。上述检查均未调用 Google。
+[真实 Wasm 与回环 HTTP](../../backend/crates/stravia-vendor-antigravity/tests/contract.rs)验证了目录身份、两种搜索工具、中文引用边界、去重、域名提示、未知用量及错误响应。[Gateway 验收](../../backend/crates/stravia-admin/src/vendor_auxiliary_tests/antigravity_search_tests.rs)从模型发现和 Route 绑定走到 `StraviaRead`，核对所选模型未被目录首项或推理模型替换，且返回本次调用可用的来源和引用。上述检查均未调用 Google。
 
 ### 真实账号验证
 

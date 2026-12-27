@@ -258,7 +258,7 @@ async fn handshake_preserves_guest_fields_and_immediately_buffered_websocket_fra
     );
 }
 
-#[path = "../../../../../tests/vendor-acceptance/websocket.rs"]
+#[path = "websocket_tests/vendor_acceptance/mod.rs"]
 mod vendor_acceptance;
 
 // Bun 1.3.14 loopback capture bun-ws-1.3.14-final1.json.

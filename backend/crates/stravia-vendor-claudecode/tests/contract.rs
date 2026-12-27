@@ -18,14 +18,15 @@ use stravia_runtime_contract::protocol::ir::{
 };
 use stravia_runtime_contract::{CancellationToken, Deadline};
 use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LoadedPlugin, LogLevel,
-    OperationScope, RuntimeError, RuntimeEvent, VendorRuntime,
+    HostFailure, HostHttpResponse, LoadedPlugin, OperationScope, RuntimeError, RuntimeEvent,
+    VendorRuntime,
 };
-use stravia_vendor_sdk::net::{ConnectRequest, Field, Options, Request as HttpRequest};
+use stravia_vendor_sdk::net::{Field, Options, Request as HttpRequest};
 use stravia_vendor_sdk::{
     AllowanceRequest, AllowanceResetOutcome, AllowanceResetRequest, AuthRequest, AuthResponse,
     AuthStep, DiscoverRequest, ErrorKind, OperationInput, OperationOutput, ProviderSnapshot,
 };
+use stravia_vendor_test_support::{PrivateState, Scenario, host};
 
 const UPSTREAM: &str = "https://api.anthropic.com";
 const CHANNEL: &str = "oauth";
@@ -175,15 +176,8 @@ struct MockServices {
     wire_log: Mutex<Vec<&'static str>>,
 }
 
-#[async_trait]
-impl HostServices for MockServices {
-    fn validate_net_option(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<(), stravia_vendor_sdk::net::OptionError> {
-        stravia_vendor_sdk::net::validate_host_option(key, value)
-    }
+impl Scenario for MockServices {
+    const WS_FAILURE: (ErrorKind, &'static str) = (ErrorKind::Trapped, "no websocket upstream");
 
     fn http_start(
         &self,
@@ -242,27 +236,11 @@ impl HostServices for MockServices {
         }))
     }
 
-    async fn ws_connect(
-        &self,
-        _request: ConnectRequest,
-        _options: Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(
-            ErrorKind::Trapped,
-            "no websocket upstream",
-        ))
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.private_state)
     }
 
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.private_state.lock().clone())
-    }
-
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.private_state.lock() = Some(bytes);
-        Ok(())
-    }
-
-    async fn open_state(
+    fn open_state(
         &self,
         scope: StateScope,
         key: String,
@@ -280,7 +258,7 @@ impl HostServices for MockServices {
         }))
     }
 
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
+    fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
         match event {
             RuntimeEvent::UpstreamStarted => self.wire_log.lock().push("start"),
             RuntimeEvent::Failed { .. } => self.wire_log.lock().push("failed"),
@@ -288,12 +266,6 @@ impl HostServices for MockServices {
             RuntimeEvent::Completed | RuntimeEvent::Compacted => {}
         }
         Ok(())
-    }
-
-    fn log(&self, _level: LogLevel, _message: &str) {}
-
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
     }
 }
 
@@ -451,7 +423,7 @@ async fn run(
     input: OperationInput,
 ) -> Result<OperationOutput, RuntimeError> {
     let scope = OperationScope::new(
-        Arc::clone(services) as Arc<dyn HostServices>,
+        host(Arc::clone(services)),
         CancellationToken::new(),
         Deadline::from_now(Duration::from_secs(60)),
         0,

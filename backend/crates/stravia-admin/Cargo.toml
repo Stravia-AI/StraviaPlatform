@@ -57,6 +57,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+stravia-vendor-test-support.workspace = true
 stravia-core-test-support = { workspace = true }
 stravia-core = { workspace = true, features = ["test-support"] }
 async-compression = { workspace = true }

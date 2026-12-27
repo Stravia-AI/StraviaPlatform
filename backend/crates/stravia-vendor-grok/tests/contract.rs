@@ -15,15 +15,13 @@ use stravia_runtime_contract::protocol::ir::{
 };
 use stravia_runtime_contract::thinking::TargetThinkingControl;
 use stravia_runtime_contract::{CancellationToken, Deadline};
-use stravia_vendor_runtime::{
-    HostFailure, HostHttpResponse, HostServices, HostWebSocket, LogLevel, OperationScope,
-    RuntimeEvent, VendorRuntime,
-};
-use stravia_vendor_sdk::net::{self, ConnectRequest, Field, Options, Request};
+use stravia_vendor_runtime::{HostFailure, HostHttpResponse, OperationScope, VendorRuntime};
+use stravia_vendor_sdk::net::{Field, Options, Request};
 use stravia_vendor_sdk::{
-    AuthRequest, AuthResponse, AuthStep, ErrorKind, ModelMetadata, OperationInput, OperationOutput,
+    AuthRequest, AuthResponse, AuthStep, ModelMetadata, OperationInput, OperationOutput,
     ProviderSnapshot,
 };
+use stravia_vendor_test_support::{PrivateState, Scenario};
 
 fn artifact() -> anyhow::Result<std::path::PathBuf> {
     let dir =
@@ -118,12 +116,7 @@ struct GrokMock {
     answer: Mutex<String>,
 }
 
-#[async_trait]
-impl HostServices for GrokMock {
-    fn validate_net_option(&self, key: &str, value: &str) -> Result<(), net::OptionError> {
-        net::validate_host_option(key, value)
-    }
-
+impl Scenario for GrokMock {
     fn http_start(
         &self,
         request: Request,
@@ -211,29 +204,13 @@ impl HostServices for GrokMock {
         };
         Ok(Arc::new(reply))
     }
-    async fn ws_connect(
-        &self,
-        _request: ConnectRequest,
-        _options: Options,
-    ) -> Result<Arc<dyn HostWebSocket>, HostFailure> {
-        Err(HostFailure::new(ErrorKind::Trapped, "unexpected websocket"))
+
+    fn private_state(&self) -> PrivateState<'_> {
+        PrivateState::Stored(&self.private)
     }
-    async fn read_private_state(&self) -> Result<Option<Vec<u8>>, HostFailure> {
-        Ok(self.private.lock().clone())
-    }
-    async fn write_private_state(&self, bytes: Vec<u8>) -> Result<(), HostFailure> {
-        *self.private.lock() = Some(bytes);
-        Ok(())
-    }
-    async fn emit_event(&self, event: RuntimeEvent) -> Result<(), HostFailure> {
-        if let RuntimeEvent::Delta(delta) = event {
-            self.deltas.lock().push(delta);
-        }
-        Ok(())
-    }
-    fn log(&self, _level: LogLevel, _message: &str) {}
-    fn generation_is_current(&self, _generation: u64) -> bool {
-        true
+
+    fn deltas(&self) -> Option<&Mutex<Vec<AiStreamDelta>>> {
+        Some(&self.deltas)
     }
 }
 
@@ -289,7 +266,7 @@ async fn grok_unified_login_reasoning_resume_and_fork_isolate_history() -> anyho
     let execute = async |input: OperationInput| {
         let (operation, input) = input.encode_for_host().unwrap();
         let scope = OperationScope::new(
-            host.clone(),
+            stravia_vendor_test_support::host(host.clone()),
             CancellationToken::new(),
             Deadline::from_now(Duration::from_secs(10)),
             0,
