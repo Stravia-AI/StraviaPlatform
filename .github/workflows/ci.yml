@@ -441,7 +441,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: ${{ github.run_id }}
         options: >-
-          --health-cmd "pg_isready -U postgres"
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -1018,6 +1018,8 @@ jobs:
 
       - name: Prepare development-origin server profile & run dev:server origin E2E
         env:
+          # 此测试使用外部 postgres:18 服务，无需准备本地 sidecar。
+          STRAVIA_SKIP_PG_SIDECAR_PREPARE: "1"
           STRAVIA_TEST_POSTGRES_URL: postgresql://postgres:${{ github.run_id }}@postgres:5432/postgres
           CARGO_CACHE_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
         run: |
