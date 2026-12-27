@@ -1,4 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test'
+import { SQL } from 'bun'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
@@ -45,7 +46,32 @@ export async function stopProxy(server: Server): Promise<void> {
 
 type ServerOptions = { proxy?: { url: string; origins: string[] }; catalog?: string }
 
-async function launch(directory: string, { proxy, catalog }: ServerOptions) {
+function postgresUrl(): URL {
+  let value: unknown = process.env.STRAVIA_TEST_POSTGRES_URL
+  if (!value) {
+    const mapping = process.env.STRAVIA_STORAGE_TEST_POSTGRES_URLS
+    try {
+      value =
+        mapping === undefined ? process.env.DB_URL : JSON.parse(mapping)?.[process.env.PYTEST_XDIST_WORKER ?? 'master']
+    } catch {
+      throw new Error('STRAVIA_STORAGE_TEST_POSTGRES_URLS must be a JSON object')
+    }
+  }
+  if (typeof value !== 'string' || !URL.canParse(value))
+    throw new Error('Set STRAVIA_TEST_POSTGRES_URL to an isolated PostgreSQL 18 with CREATEDB')
+  const url = new URL(value)
+  if (!url.hostname && url.searchParams.get('host')?.startsWith('/')) url.hostname = 'localhost'
+  if (
+    !['postgres:', 'postgresql:'].includes(url.protocol) ||
+    !url.hostname ||
+    url.searchParams.has('dbname') ||
+    url.searchParams.has('database')
+  )
+    throw new Error('Expected a PostgreSQL test URL with an explicit host and database in the path')
+  return url
+}
+
+async function launch(directory: string, { proxy, catalog }: ServerOptions, databaseUrl: string) {
   const args = ['--host', '127.0.0.1', '--port', '0', '--log-level', 'info', '--data-dir', directory]
   const env = productServerEnv()
   if (proxy) {
@@ -99,7 +125,12 @@ async function launch(directory: string, { proxy, catalog }: ServerOptions) {
       await post('/setup/claim', { token }, 204)
       await post(
         '/setup/complete',
-        { database: { backend: 'sqlite' }, username: 'admin', password, client_base_url: clientOrigin },
+        {
+          database: { backend: 'postgres', url: databaseUrl },
+          username: 'admin',
+          password,
+          client_base_url: clientOrigin,
+        },
         200,
       )
       return async (page: Page) => {
@@ -124,6 +155,7 @@ export type Instance = {
 }
 
 type Fixtures = {
+  databaseUrl: string
   startServer: (options: ServerOptions) => Promise<Backend>
   startProduct: (catalog?: string) => Promise<Instance>
   instance: Instance
@@ -131,14 +163,33 @@ type Fixtures = {
 }
 
 export const test = base.extend<Fixtures>({
-  startServer: async ({ browserName }, use, testInfo) => {
+  // startServer 依赖此夹具，确保服务退出、连接释放后再删库。
+  databaseUrl: async ({ browserName }, use) => {
+    const url = postgresUrl()
+    const admin = new SQL(url.href)
+    const name = `stravia_webui_${browserName}_${randomUUID().replaceAll('-', '')}`
+    try {
+      const [version] = await admin`SHOW server_version_num`
+      if (Math.floor(Number(version.server_version_num) / 10000) !== 18) throw new Error('E2E requires PostgreSQL 18')
+      await admin`CREATE DATABASE ${admin(name)}`
+      try {
+        url.pathname = `/${name}`
+        await use(url.href)
+      } finally {
+        await admin`DROP DATABASE ${admin(name)}`
+      }
+    } finally {
+      await admin.close()
+    }
+  },
+  startServer: async ({ browserName, databaseUrl }, use, testInfo) => {
     testInfo.setTimeout(120_000)
     const directory = await mkdtemp(join(tmpdir(), `stravia-${browserName}-`))
     let backend: Backend | undefined
     try {
       await use(async (options) => {
         if (backend) throw new Error('Server already running')
-        backend = await launch(directory, options)
+        backend = await launch(directory, options, databaseUrl)
         return backend
       })
     } finally {
