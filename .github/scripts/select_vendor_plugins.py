@@ -264,7 +264,7 @@ def unique_fields(pairs):
 
 def catalog_identities(data, tag):
     catalog = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
-    if (catalog["schema_version"] != 2 or catalog["repository_id"] != REPOSITORY_ID
+    if (catalog["schema_version"] not in (2, 3) or catalog["repository_id"] != REPOSITORY_ID
             or catalog["release_tag"] != tag):
         raise ValueError(f"Invalid catalog identity for {tag}")
     items = catalog["releases"]

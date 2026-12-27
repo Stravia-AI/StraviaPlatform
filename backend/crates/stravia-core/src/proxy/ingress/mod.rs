@@ -68,8 +68,50 @@ fn json_rejection(rejection: JsonRejection) -> ProtocolErrorEnvelope {
     }
 }
 
-fn omitted(reason: &str, byte_len: usize) -> Value {
-    json!({"omitted":true,"reason":reason,"byte_len":byte_len})
+fn omitted(reason: &str, byte_len: Option<usize>) -> Value {
+    let mut value =
+        json!({"original_wire_bytes":false,"content_capture":"omitted","reason":reason});
+    if let Some(len) = byte_len {
+        value["byte_len"] = len.into();
+    }
+    value
+}
+
+pub(super) fn body_chunk(
+    protocol: stravia_runtime_contract::protocol::ids::ProtocolId,
+    payload: WirePayload,
+) -> RunEvent {
+    RunEvent::Wire {
+        direction: "client_to_platform".into(),
+        transport: "http".into(),
+        protocol: protocol.to_string(),
+        message_type: "body_chunk".into(),
+        model_turn_id: None,
+        attempt_id: None,
+        status_code: None,
+        url: None,
+        headers: crate::flight_recorder::WireHeaders::Empty,
+        payload,
+    }
+}
+
+fn decode_error_response(
+    protocol: Protocol,
+    public: &str,
+    error: impl std::fmt::Display,
+) -> Response {
+    let mut response =
+        ProtocolErrorEnvelope::new(StatusCode::BAD_REQUEST, Code::InvalidRequest, public)
+            .response(protocol);
+    if let Some(diagnostic) = response
+        .extensions_mut()
+        .get_mut::<crate::interaction_observation::FailureDiagnostic>()
+    {
+        diagnostic.message = Some(crate::interaction_observation::redact_text(
+            &error.to_string(),
+        ));
+    }
+    response
 }
 
 impl ProtocolJson<Value> {
@@ -80,24 +122,24 @@ impl ProtocolJson<Value> {
     ) -> Result<(Value, IngressObserver), Box<Response>> {
         let protocol = ctx.ingress_protocol;
         if let Some(raw) = ctx.extensions.take::<JsonCapture>() {
-            observer.record_debug(|| RunEvent::Wire {
-                direction: "client_to_platform".into(),
-                transport: "http".into(),
-                protocol: protocol.to_string(),
-                message_type: "body_chunk".into(),
-                model_turn_id: None,
-                attempt_id: None,
-                status_code: None,
-                url: None,
-                headers: crate::flight_recorder::WireHeaders::Empty,
-                payload: match &self.0 {
-                    Err(error) => omitted(error.code.as_str(), raw.byte_len).into(),
-                    Ok(body) if protocol.protocol == Protocol::OpenResponses => {
-                        open_responses::responses::observed_input(Some(body), raw.bytes)
-                    }
-                    Ok(_) => WirePayload::Bytes(raw.bytes),
-                },
+            observer.record_debug(|| {
+                body_chunk(
+                    protocol,
+                    match &self.0 {
+                        Err(error) => omitted(error.code.as_str(), Some(raw.byte_len)).into(),
+                        Ok(body) => {
+                            open_responses::responses::observed_input(Some(body), raw.bytes)
+                        }
+                    },
+                )
             });
+        } else if let Err(error) = &self.0
+            && (protocol.protocol == Protocol::OpenResponses
+                || matches!(error.status.as_u16(), 413 | 415))
+        {
+            // 提取器可能未读至 EOF，不能将已读前缀长度当作完整长度。
+            observer
+                .record_debug(|| body_chunk(protocol, omitted(error.code.as_str(), None).into()));
         }
         match self.0 {
             Ok(body) => Ok((body, observer)),
@@ -128,6 +170,23 @@ mod tests {
         http::Request,
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn decode_detail_is_only_available_in_the_diagnostic() {
+        for protocol in [
+            Protocol::OpenAICompatible,
+            Protocol::AnthropicMessages,
+            Protocol::GoogleGemini,
+        ] {
+            let response = decode_error_response(protocol, "Invalid request.", "missing messages");
+            let diagnostic = response.extensions().get::<FailureDiagnostic>().unwrap();
+            assert_eq!(diagnostic.message.as_deref(), Some("missing messages"));
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["message"], "Invalid request.");
+            assert!(!body.to_string().contains("missing messages"));
+        }
+    }
 
     #[tokio::test]
     async fn json_data_rejection_is_not_a_syntax_error() {

@@ -22,7 +22,7 @@ pub(in crate::proxy::ingress) fn observed_input(
     raw: bytes::Bytes,
 ) -> crate::interaction_observation::WirePayload {
     let Some(body) = body else {
-        return crate::proxy::ingress::omitted("invalid_json", raw.len()).into();
+        return crate::proxy::ingress::omitted("invalid_json", Some(raw.len())).into();
     };
     if body
         .get("input")
@@ -39,7 +39,8 @@ pub(in crate::proxy::ingress) fn observed_input(
             })
         })
     {
-        return serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"sealed_agent_message_unsupported"}).into();
+        return crate::proxy::ingress::omitted("sealed_agent_message_unsupported", Some(raw.len()))
+            .into();
     }
     crate::interaction_observation::WirePayload::Bytes(raw)
 }
@@ -283,7 +284,7 @@ mod tests {
         };
         assert_eq!(
             invalid,
-            serde_json::json!({"omitted":true,"reason":"invalid_json","byte_len":raw.len()})
+            serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"invalid_json","byte_len":raw.len()})
         );
         assert!(
             matches!(observed_input(Some(&serde_json::json!({"input":"gAAAAABsynthetic"})), raw.clone()), crate::interaction_observation::WirePayload::Bytes(bytes) if bytes == raw)

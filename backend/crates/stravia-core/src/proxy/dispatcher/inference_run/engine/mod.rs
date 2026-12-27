@@ -100,28 +100,15 @@ pub(super) fn live_response(response: Response) -> RoundOutcome {
     }
 }
 
-fn reject_sealed_agent_message(observer: IngressObserver) -> OrchestrationPreparation {
-    const CODE: &str = "sealed_agent_message_unsupported";
-    OrchestrationPreparation::Finished(reject_before_admission(
-        &mut Some(observer),
-        "protocol",
-        CODE,
-        coded_error_response(
-            StatusCode::BAD_REQUEST,
-            CODE,
-            "This request contains a sealed sub-agent message bound to its original upstream. Tool argument encryption is disabled and the gateway cannot decrypt or replay this message. Start a new conversation to continue.",
-        ),
-    ))
-}
-
-fn reject_before_admission(
+fn project_admission_rejection(
+    ingress: ProtocolId,
     observer: &mut Option<IngressObserver>,
     stage: &str,
     code: &str,
-    mut response: Response,
+    response: Response,
 ) -> Response {
-    // Rejection rows carry the stable reason code. The already-rendered wire
-    // body is replaced later by the protocol rewrite, which accepts this code.
+    // 先投影，再包装真实交付流；拒绝记录仍保留稳定原因码。
+    let mut response = crate::proxy::error_envelope::project(response, ingress.protocol);
     if matches!(code, "spend_limit" | "user_spend_limit")
         && let Some(mut diagnostic) = response
             .extensions()
@@ -588,6 +575,23 @@ fn prepare_orchestration<'a>(
             .take::<IngressObserver>()
             .expect("Inference Run ingress observer");
         ingress_observer.set_model(&request.model);
+        let reject_before_admission =
+            |observer: &mut Option<IngressObserver>, stage: &str, code: &str, response| {
+                project_admission_rejection(ingress, observer, stage, code, response)
+            };
+        let reject_sealed_agent_message = |observer| {
+            const CODE: &str = "sealed_agent_message_unsupported";
+            OrchestrationPreparation::Finished(reject_before_admission(
+                &mut Some(observer),
+                "protocol",
+                CODE,
+                coded_error_response(
+                    StatusCode::BAD_REQUEST,
+                    CODE,
+                    "This request contains a sealed sub-agent message bound to its original upstream. Tool argument encryption is disabled and the gateway cannot decrypt or replay this message. Start a new conversation to continue.",
+                ),
+            ))
+        };
         let mut allowed = match crate::proxy::skip_injection::parse(&headers) {
             Ok(allowed) => allowed,
             Err(message) => {

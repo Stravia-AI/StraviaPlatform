@@ -2460,6 +2460,32 @@ mod profile_admission_tests {
         ChannelDescriptor, DataCompatibility, NetworkDeclaration, ProviderDescriptor, VendorKind,
     };
 
+    #[tokio::test]
+    async fn idle_unload_source_preserves_component_imports() {
+        struct Source;
+        #[async_trait]
+        impl ComponentSource for Source {
+            async fn read(&self) -> Result<ComponentBytes, SourceError> {
+                unreachable!("changing the source must not reload the component")
+            }
+        }
+        let mut runtime = VendorRuntime::new().unwrap();
+        runtime.idle_unload = Some(IDLE_UNLOAD);
+        let residency =
+            Residency::deferred(runtime, [0; 32], descriptor(), Arc::new(Source)).unwrap();
+        let mut plugin = LoadedPlugin::from_parts(residency, descriptor(), "test".into());
+        plugin.imports = Arc::new(BTreeMap::from([(
+            "stravia:platform".into(),
+            "2.0.0".into(),
+        )]));
+        assert_eq!(
+            plugin
+                .with_source(Arc::new(Source))
+                .imported_stravia_packages(),
+            plugin.imported_stravia_packages()
+        );
+    }
+
     #[test]
     fn import_versions_come_from_the_component_not_the_host() {
         let runtime = VendorRuntime::new().unwrap();

@@ -262,8 +262,12 @@ impl ProtocolErrorEnvelope {
                 let status = match self.status.as_u16() {
                     401 => "UNAUTHENTICATED",
                     403 => "PERMISSION_DENIED",
+                    404 => "NOT_FOUND",
+                    409 => "ABORTED",
                     429 => "RESOURCE_EXHAUSTED",
-                    502..=504 => "UNAVAILABLE",
+                    499 => "CANCELLED",
+                    502 | 503 => "UNAVAILABLE",
+                    504 => "DEADLINE_EXCEEDED",
                     500.. => "INTERNAL",
                     _ => "INVALID_ARGUMENT",
                 };
@@ -339,16 +343,24 @@ impl From<WindowError> for ProtocolErrorEnvelope {
     }
 }
 
+/// 已净化的原生上游正文；仅有上游状态码的合成响应仍须投影。
+#[derive(Clone)]
+pub(crate) struct RawUpstreamBody;
+
+#[derive(Clone)]
+struct Projected(Protocol);
+
 // 仅从类型化错误投影；诊断可能含有内部细节，不可反向构造公开消息。
 pub(crate) fn project(mut response: Response, protocol: Protocol) -> Response {
-    if response.status().as_u16() < 400 {
+    if response.status().as_u16() < 400
+        || response
+            .extensions()
+            .get::<Projected>()
+            .is_some_and(|p| p.0 == protocol)
+    {
         return response;
     }
-    let upstream = response
-        .extensions()
-        .get::<crate::model_turn::UpstreamErrorResponse>()
-        .is_some();
-    if upstream
+    if response.extensions().get::<RawUpstreamBody>().is_some()
         && matches!(
             protocol,
             Protocol::OpenResponses | Protocol::OpenAICompatible
@@ -376,6 +388,8 @@ pub(crate) fn project(mut response: Response, protocol: Protocol) -> Response {
     projected
         .extensions_mut()
         .extend(std::mem::take(response.extensions_mut()));
+    projected.extensions_mut().remove::<RawUpstreamBody>();
+    projected.extensions_mut().insert(Projected(protocol));
     projected
 }
 
@@ -441,9 +455,13 @@ mod tests {
             (400, "INVALID_ARGUMENT"),
             (401, "UNAUTHENTICATED"),
             (403, "PERMISSION_DENIED"),
+            (404, "NOT_FOUND"),
+            (409, "ABORTED"),
             (429, "RESOURCE_EXHAUSTED"),
+            (499, "CANCELLED"),
             (500, "INTERNAL"),
             (503, "UNAVAILABLE"),
+            (504, "DEADLINE_EXCEEDED"),
         ] {
             let mut error = ProtocolErrorEnvelope::new(
                 StatusCode::from_u16(number).unwrap(),
@@ -463,6 +481,29 @@ mod tests {
             );
             error.upstream_code = Some("private stack trace\nline".into());
             assert!(error.to_failure_diagnostic().upstream_code.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_projection_preserves_observed_body_stream() {
+        for response in [
+            ProtocolErrorEnvelope::new(StatusCode::BAD_REQUEST, Code::InvalidRequest, "failed")
+                .response(Protocol::OpenAICompatible),
+            WindowError::Exhausted {
+                at_ms: 1,
+                retry_after: 7,
+            }
+            .response(Protocol::OpenResponses.into()),
+        ] {
+            let mut response = project(response, Protocol::OpenResponses);
+            *response.body_mut() = axum::body::Body::from("observed");
+            let response = project(response, Protocol::OpenResponses);
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+                "observed"
+            );
         }
     }
 

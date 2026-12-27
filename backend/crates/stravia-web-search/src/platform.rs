@@ -172,6 +172,7 @@ impl HookSession for WebSearchHookSession {
                 };
                 // 接管时会移除全部声明，不能让后置声明的限制被首项覆盖。
                 let mut offline = false;
+                let mut filters = DomainFilters::default();
                 for tool in std::iter::once(first).chain(tools) {
                     if !tool.blocked_domains.is_empty() {
                         return Ok(reject(
@@ -179,6 +180,9 @@ impl HookSession for WebSearchHookSession {
                             "invalid_input",
                             "blocked_domains is not supported",
                         ));
+                    }
+                    if let Err(message) = filters.restrict(tool) {
+                        return Ok(reject(400, "invalid_input", &message));
                     }
                     offline |= tool.external_web_access == Some(false);
                 }
@@ -193,10 +197,6 @@ impl HookSession for WebSearchHookSession {
                         )
                     });
                 }
-                let filters = match DomainFilters::from_native_tool(first) {
-                    Ok(filters) => filters,
-                    Err(message) => return Ok(reject(400, "invalid_input", &message)),
-                };
                 if authorized_search_access(self.gateway.as_ref(), &self.principal)
                     .await
                     .is_none()
@@ -385,6 +385,20 @@ where
 }
 
 impl DomainFilters {
+    fn restrict(&mut self, tool: &WebSearchTool) -> Result<(), String> {
+        let Some(domains) = Self::from_native_tool(tool)?.allowed_domains else {
+            return Ok(());
+        };
+        if let Some(current) = &mut self.allowed_domains {
+            current.retain(|domain| domains.contains(domain));
+            if current.is_empty() {
+                return Err("Conflicting allowed_domains across web search tools".into());
+            }
+        } else {
+            self.allowed_domains = Some(domains);
+        }
+        Ok(())
+    }
     fn from_native_tool(tool: &WebSearchTool) -> Result<Self, String> {
         if tool.allowed_domains.is_empty() {
             return Ok(Self::default());
@@ -745,6 +759,33 @@ mod tests {
             .await
             .unwrap()
             .actions
+    }
+
+    #[tokio::test]
+    async fn later_native_search_filters_cannot_be_ignored() {
+        let restricted = |domain: &str| WebSearchTool {
+            allowed_domains: vec![domain.into()],
+            ..Default::default()
+        };
+        let mut filters = DomainFilters::default();
+        filters.restrict(&WebSearchTool::default()).unwrap();
+        filters
+            .restrict(&WebSearchTool {
+                allowed_domains: vec!["one.org".into(), "two.org".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        filters.restrict(&restricted("Two.org")).unwrap();
+        assert_eq!(filters.allowed_domains.unwrap(), ["two.org"]);
+        for tools in [
+            vec![WebSearchTool::default(), restricted("bad/path")],
+            vec![restricted("example.com"), restricted("other.org")],
+        ] {
+            let actions = search_actions(tools, true, false).await;
+            assert!(
+                matches!(actions.as_slice(), [HookAction::Reject(r)] if r.status == 400 && r.code == "invalid_input")
+            );
+        }
     }
 
     #[tokio::test]

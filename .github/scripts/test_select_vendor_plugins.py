@@ -270,6 +270,17 @@ class SelectionTests(unittest.TestCase):
             self.select(old, new)
         self.assertEqual(self.select(old, new, prerelease=True), ["kiro"])
 
+    def test_v3_catalog_reserves_published_identity(self):
+        tag = "plugins-20261221.1"
+        client, catalogs, _ = catalog_client(release(2, tag))
+        data = json.loads(catalog(tag, ("kiro", "1.0.1")))
+        data["schema_version"] = 3
+        data["releases"][0]["compatibility"]["wit_packages"] = {"stravia:platform": "2.0.0"}
+        catalogs[2] = json.dumps(data).encode()
+        with patch.object(selector.subprocess, "run"):
+            _, published = selector.publication_history(client)
+        self.assertEqual(published["kiro", "1.0.1"], tag)
+
     def test_other_channel_catalog_reserves_identity_even_without_package_asset(self):
         old, new = tree(), tree()
         self.bump(new, "stravia-vendor-kiro")

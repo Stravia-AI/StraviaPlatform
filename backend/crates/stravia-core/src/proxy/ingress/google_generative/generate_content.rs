@@ -129,17 +129,16 @@ pub async fn handler(
 
     let request = match GoogleDecoder.decode_with_model(body, &model, is_stream) {
         Ok(r) => r,
-        Err(_) => {
+        Err(error) => {
             return observation::reject(
                 observer,
                 "decode",
                 "invalid_request",
-                ProtocolErrorEnvelope::new(
-                    StatusCode::BAD_REQUEST,
-                    Code::InvalidRequest,
+                crate::proxy::ingress::decode_error_response(
+                    ctx.ingress_protocol.protocol,
                     "Invalid Gemini request.",
-                )
-                .response(ctx.ingress_protocol.protocol),
+                    error,
+                ),
             );
         }
     };

@@ -1152,7 +1152,7 @@ fn binary_observation(byte_len: usize) -> crate::interaction_observation::RunEve
     ws_wire(
         "client_to_platform",
         "binary",
-        crate::proxy::ingress::omitted("binary_frame_unsupported", byte_len),
+        crate::proxy::ingress::omitted("binary_frame_unsupported", Some(byte_len)),
     )
 }
 
@@ -1281,7 +1281,7 @@ mod tests {
         };
         assert_eq!(
             value,
-            serde_json::json!({"omitted":true,"reason":"binary_frame_unsupported","byte_len":4096})
+            serde_json::json!({"original_wire_bytes":false,"content_capture":"omitted","reason":"binary_frame_unsupported","byte_len":4096})
         );
         assert_eq!(
             error_body(500, "server_error", "failed")["error"]["type"],

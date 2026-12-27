@@ -379,11 +379,15 @@ impl LoadedPlugin {
     /// 否则返回常驻的等价句柄。需要在 Tokio 运行时内调用。
     pub fn with_source(&self, source: Arc<dyn ComponentSource>) -> LoadedPlugin {
         match self.inner.residency.with_source(source) {
-            Some(residency) => LoadedPlugin::from_parts(
-                residency,
-                self.inner.descriptor.clone(),
-                self.inner.identity.clone(),
-            ),
+            Some(residency) => {
+                let mut plugin = LoadedPlugin::from_parts(
+                    residency,
+                    self.inner.descriptor.clone(),
+                    self.inner.identity.clone(),
+                );
+                plugin.imports.clone_from(&self.imports);
+                plugin
+            }
             None => self.clone(),
         }
     }

@@ -1299,16 +1299,6 @@ async fn execute_observed(
     }
 }
 
-pub(crate) fn decode_error_response(error: impl std::fmt::Display) -> Response {
-    use crate::proxy::error_envelope::{CanonicalErrorCode, ProtocolErrorEnvelope};
-    ProtocolErrorEnvelope::new(
-        axum::http::StatusCode::BAD_REQUEST,
-        CanonicalErrorCode::InvalidRequest,
-        &error.to_string(),
-    )
-    .response(stravia_runtime_contract::protocol::ids::Protocol::OpenAICompatible)
-}
-
 #[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]

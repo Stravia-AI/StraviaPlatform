@@ -47,14 +47,15 @@ pub async fn handler(
         .expect("registered ingress adapter");
     let request = match pair.decode_request(body) {
         Ok(request) => request,
-        Err(_) => {
+        Err(error) => {
             return observation::reject(
                 observer,
                 "decode",
                 "invalid_request",
-                crate::proxy::error_envelope::project(
-                    crate::proxy::dispatcher::decode_error_response("Invalid Messages request."),
+                crate::proxy::ingress::decode_error_response(
                     ctx.ingress_protocol.protocol,
+                    "Invalid Messages request.",
+                    error,
                 ),
             );
         }

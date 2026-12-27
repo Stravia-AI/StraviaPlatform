@@ -152,8 +152,9 @@ async fn observe_inference_ingress(
         });
         if let Some(capture) = observer.capture() {
             let body = std::mem::replace(request.body_mut(), Body::empty());
-            // 所有 JSON 入口都延迟到解析成功后再记录原文；密封项可能横跨任意分片。
-            let stream = CapturedBodyStream::new(body, capture, context.extensions.clone());
+            // 仅 Responses 可能包含跨分片的密封项，其他协议即使断连也要保留已收前缀。
+            let stream =
+                CapturedBodyStream::new(body, capture, protocol, context.extensions.clone());
             *request.body_mut() = Body::from_stream(stream);
         }
         context.extensions.insert(observer);
@@ -167,8 +168,8 @@ pub(super) struct JsonCapture {
 }
 
 struct CapturedBodyStream {
-    extensions: super::context::ContextBag,
-    buffer: bytes::BytesMut,
+    protocol: stravia_runtime_contract::protocol::ids::ProtocolId,
+    deferred: Option<(super::context::ContextBag, bytes::BytesMut)>,
     inner: Pin<Box<dyn Stream<Item = Result<bytes::Bytes, axum::Error>> + Send>>,
     capture: IngressCapture,
     byte_len: usize,
@@ -177,12 +178,19 @@ struct CapturedBodyStream {
 }
 
 impl CapturedBodyStream {
-    fn new(body: Body, capture: IngressCapture, extensions: super::context::ContextBag) -> Self {
+    fn new(
+        body: Body,
+        capture: IngressCapture,
+        protocol: stravia_runtime_contract::protocol::ids::ProtocolId,
+        extensions: super::context::ContextBag,
+    ) -> Self {
         Self {
             inner: Box::pin(body.into_data_stream()),
             capture,
-            extensions,
-            buffer: bytes::BytesMut::new(),
+            protocol,
+            deferred: (protocol
+                == stravia_runtime_contract::protocol::ids::OPEN_RESPONSES_2026_04_24)
+                .then(|| (extensions, bytes::BytesMut::new())),
             byte_len: 0,
             overflowed: false,
             finalized: false,
@@ -190,14 +198,23 @@ impl CapturedBodyStream {
     }
 
     fn capture_chunk(&mut self, chunk: &bytes::Bytes) {
+        let limit = PROXY_JSON_BODY_LIMIT_BYTES.min(IngressCapture::MAX_BODY_BYTES);
+        let remaining = limit.saturating_sub(self.byte_len);
         self.byte_len = self.byte_len.saturating_add(chunk.len());
         if self.overflowed {
             return;
         }
-        let limit = PROXY_JSON_BODY_LIMIT_BYTES.min(IngressCapture::MAX_BODY_BYTES);
-        let remaining = limit.saturating_sub(self.buffer.len());
-        self.buffer
-            .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        let captured = chunk.slice(..chunk.len().min(remaining));
+        if !captured.is_empty() {
+            if let Some((_, buffer)) = &mut self.deferred {
+                buffer.extend_from_slice(&captured);
+            } else {
+                self.capture.record(ingress::body_chunk(
+                    self.protocol,
+                    crate::interaction_observation::WirePayload::Bytes(captured),
+                ));
+            }
+        }
         if chunk.len() > remaining {
             self.overflowed = true;
             self.capture.mark_partial("run_size_limit");
@@ -205,10 +222,12 @@ impl CapturedBodyStream {
     }
 
     fn finish_complete(&mut self) {
-        self.extensions.insert(JsonCapture {
-            bytes: self.buffer.split().freeze(),
-            byte_len: self.byte_len,
-        });
+        if let Some((extensions, buffer)) = self.deferred.take() {
+            extensions.insert(JsonCapture {
+                bytes: buffer.freeze(),
+                byte_len: self.byte_len,
+            });
+        }
         self.finalized = true;
     }
 
@@ -246,6 +265,62 @@ impl Drop for CapturedBodyStream {
     fn drop(&mut self) {
         self.finish_partial("request_body_incomplete");
     }
+}
+
+#[tokio::test]
+async fn only_responses_defers_wire_bytes_to_the_json_extractor() {
+    use stravia_runtime_contract::protocol::ids::{
+        ANTHROPIC_MESSAGES_2023_06_01, GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+        OPEN_RESPONSES_2026_04_24, OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    for protocol in [
+        OPEN_RESPONSES_2026_04_24,
+        OPENAI_COMPATIBLE_CHAT_COMPLETIONS_V1,
+        ANTHROPIC_MESSAGES_2023_06_01,
+        GOOGLE_GEMINI_GENERATE_CONTENT_V1BETA,
+    ] {
+        let observer =
+            gateway
+                .observation
+                .observe_ingress(crate::interaction_observation::IngressStart {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    method: "POST".into(),
+                    path: "/".into(),
+                    protocol: protocol.to_string(),
+                });
+        let extensions = super::context::ContextBag::new();
+        let chunks = [b"{".as_slice(), b"\xff".as_slice()];
+        let body = Body::from_stream(futures::stream::iter(
+            chunks.map(Ok::<_, std::convert::Infallible>),
+        ));
+        let stream = CapturedBodyStream::new(
+            body,
+            observer.capture().unwrap(),
+            protocol,
+            extensions.clone(),
+        );
+        let delivered = axum::body::to_bytes(Body::from_stream(stream), 64)
+            .await
+            .unwrap();
+        assert_eq!(delivered.as_ref(), b"{\xff");
+        let deferred = extensions.take::<JsonCapture>();
+        if protocol == OPEN_RESPONSES_2026_04_24 {
+            assert_eq!(deferred.unwrap().bytes, delivered);
+        } else {
+            assert!(
+                deferred.is_none(),
+                "{protocol} must not record the body twice"
+            );
+        }
+    }
+    gateway.shutdown().await;
 }
 
 async fn protocol_not_found() -> Response {

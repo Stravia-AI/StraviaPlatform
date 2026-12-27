@@ -145,12 +145,13 @@ pub(crate) fn error_response(status: u16, message: &str) -> Response {
 }
 
 pub(crate) fn hook_failure_response(error: impl std::fmt::Display) -> Response {
-    tracing::error!("inference hook failed");
+    let error = crate::interaction_observation::redact_text(&error.to_string());
+    tracing::error!(error = %error, "inference hook failed");
     coded_error_response_with_diagnostic(
         StatusCode::INTERNAL_SERVER_ERROR,
         "hook_failed",
         "Internal server error.",
-        &error.to_string(),
+        &error,
     )
 }
 
@@ -256,11 +257,18 @@ pub(super) fn model_turn_error_response(
     error: stravia_runtime_contract::model_turn::ModelTurnError,
 ) -> Response {
     let status = model_turn_error_status(&error);
-    let mut envelope = ProtocolErrorEnvelope::new(
-        status,
-        error.code.as_str(),
-        model_turn_public_message(&error, status),
-    );
+    // 上游同名错误不具备本地脱敏失败的不可重试语义。
+    let mut code = Code::from(error.code.as_str());
+    let upstream_redaction = matches!(code, Code::Redaction(_))
+        && (error.upstream_body.is_some()
+            || error.upstream_status.is_some()
+            || error.upstream_error_kind.is_some()
+            || error.retry_after_secs.is_some());
+    if upstream_redaction {
+        code = Code::Upstream;
+    }
+    let mut envelope =
+        ProtocolErrorEnvelope::new(status, code, model_turn_public_message(&error, status));
     envelope.retry_after_secs = error.retry_after_secs;
     if matches!(
         envelope.code,
@@ -268,7 +276,6 @@ pub(super) fn model_turn_error_response(
             | Code::TargetRpmQueueFull
             | Code::TargetRpmBusy
             | Code::Redaction(_)
-            | Code::AttachmentIngestFailed
     ) {
         return envelope.response(Protocol::OpenAICompatible);
     }
@@ -284,10 +291,21 @@ pub(super) fn model_turn_error_response(
         response.extensions_mut().insert(envelope);
         response
             .extensions_mut()
+            .insert(crate::proxy::error_envelope::RawUpstreamBody);
+        response
+            .extensions_mut()
             .insert(crate::model_turn::UpstreamErrorResponse);
         return response;
     }
-    if error.upstream_status.is_some() {
+    if matches!(envelope.code, Code::AttachmentIngestFailed) && status.is_server_error() {
+        return coded_error_response_with_diagnostic(
+            status,
+            &error.code,
+            &envelope.message,
+            &error.message,
+        );
+    }
+    if error.upstream_status.is_some() || upstream_redaction {
         envelope.source = ErrorSource::Upstream;
         let mut response = envelope.response(Protocol::OpenAICompatible);
         response
@@ -417,6 +435,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstream_metadata_prevents_platform_redaction_classification() {
+        use stravia_runtime_contract::model_turn::ModelTurnError;
+        for field in ["kind", "retry", "status"] {
+            let mut error = ModelTurnError::new("redaction_storage_unavailable", "failed");
+            match field {
+                "kind" => {
+                    error.upstream_error_kind = Some(
+                        stravia_runtime_contract::protocol::ir::AiErrorKind::ServiceUnavailable,
+                    )
+                }
+                "retry" => error.retry_after_secs = Some(7),
+                _ => error.upstream_status = Some(503),
+            }
+            let response = model_turn_error_response(error);
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::model_turn::UpstreamErrorResponse>()
+                    .is_some()
+            );
+            if field == "retry" {
+                assert_eq!(response.headers()["retry-after"], "7");
+            }
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(body["error"].get("retryable").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_body_is_preserved_but_synthesized_errors_are_projected() {
+        use crate::proxy::error_envelope::project;
+        use stravia_runtime_contract::model_turn::ModelTurnError;
+        let mut error = ModelTurnError::new("STRAVIA_UPSTREAM_ERROR", "failed");
+        error.upstream_status = Some(502);
+        let response = project(model_turn_error_response(error), Protocol::OpenResponses);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], "invalid_upstream_response");
+
+        let mut error = ModelTurnError::new("redaction_storage_unavailable", "failed");
+        error.upstream_status = Some(503);
+        error.upstream_body = Some(Box::new(serde_json::json!({"error":{"code":"remote"}})));
+        let response = project(model_turn_error_response(error), Protocol::OpenResponses);
+        assert!(
+            response
+                .extensions()
+                .get::<crate::model_turn::UpstreamErrorResponse>()
+                .is_some()
+        );
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["error"]["code"], "remote");
+    }
+
+    #[tokio::test]
     async fn attachment_model_turn_storage_error_is_platform_500_without_internal_detail() {
         let secret = "attachment-model-turn-secret";
         let mut error = stravia_runtime_contract::model_turn::ModelTurnError::new(
@@ -438,6 +524,13 @@ mod tests {
             .get::<crate::interaction_observation::FailureDiagnostic>()
             .expect("platform diagnostic");
         assert_eq!(diagnostic.source.as_deref(), Some("platform"));
+        assert!(
+            diagnostic
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Artifact storage failed:")
+        );
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("attachment error body");

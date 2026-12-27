@@ -56,7 +56,3 @@ pub(crate) fn take_websocket_delivery(
 ) -> Option<inference_run::WebSocketRunDelivery> {
     context.extensions.take()
 }
-
-pub(crate) fn decode_error_response(error: impl std::fmt::Display) -> Response {
-    inference_run::decode_error_response(error)
-}

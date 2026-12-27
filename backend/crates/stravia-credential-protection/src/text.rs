@@ -1340,6 +1340,8 @@ pub(super) fn request(request: & $($qualifier)* AiRequest, reject_ambiguous: boo
     for (key, value) in & $($qualifier)* request.meta.vendor.ingress {
         match key.as_str() {
             "__anthropic_raw_system" | "__google_raw_system_instruction" => wire_text(value, location.with_source("system_or_history"), visit)?,
+            // context_management 整体透传，不能只按 wire_text 的已知正文键扫描。
+            "__anthropic_context_edits" => json_values(value, None, location, visit)?,
             "__anthropic_raw_messages"
             | "__google_generation_config"
             | "prediction" | "response_format" => wire_text(value, location, visit)?,
@@ -2503,6 +2505,29 @@ mod tests {
         let mut expected = message;
         expected.content[0] = AgentMessagePart::Text(mapping.reference.clone());
         assert_eq!(request.items[0].agent_message_ref(), Some(&expected));
+    }
+
+    #[test]
+    fn anthropic_context_management_scans_and_redacts_nested_values() {
+        let mapping = mapping_of("sensitive-context-label", 'c');
+        let mut request = AiRequest::new("model", vec![]);
+        let key = "__anthropic_context_edits";
+        request.meta.vendor.ingress.insert(
+            key.into(),
+            serde_json::json!({
+                "edits": [{"exclude_tools": [mapping.secret], "future": {"nested": mapping.secret}}]
+            }),
+        );
+        assert!(
+            request_texts(&request, true)
+                .unwrap()
+                .iter()
+                .any(|text| text.contains(&mapping.secret))
+        );
+        redact_all(&mut request, std::slice::from_ref(&mapping)).unwrap();
+        let edit = &request.meta.vendor.ingress[key]["edits"][0];
+        assert_eq!(edit["exclude_tools"][0], mapping.reference);
+        assert_eq!(edit["future"]["nested"], mapping.reference);
     }
 
     #[test]

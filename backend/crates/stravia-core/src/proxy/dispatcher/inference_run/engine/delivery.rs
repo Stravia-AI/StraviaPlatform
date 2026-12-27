@@ -505,13 +505,11 @@ fn failure_events(
 ) -> Vec<SseEvent> {
     let failure = transform_failure(error);
     if protocol == Protocol::OpenResponses {
-        // 使用原编码器的序号、响应 ID 和已交付快照，不额外发送裸 error。
-        let mut events = encoder.fail(stravia_runtime_contract::protocol::ir::AiError::new(
+        // 裸 error 是否仍可发送由持有流状态的编码器决定。
+        return encoder.fail(stravia_runtime_contract::protocol::ir::AiError::new(
             stravia_runtime_contract::protocol::ir::AiErrorKind::StreamMidError,
             failure.message,
         ));
-        events.retain(|event| event.event.as_deref() != Some("error"));
-        return events;
     }
     let name = (protocol == Protocol::AnthropicMessages).then_some("error");
     let mut events = vec![SseEvent::new(name, failure.body(protocol).to_string())];
@@ -554,11 +552,7 @@ fn encode_events(
         events.push(SseEvent::new(None, failure.body(protocol).to_string()));
         return Ok(events);
     }
-    let mut events = encoder.encode_deltas(deltas)?;
-    if protocol == Protocol::OpenResponses {
-        events.retain(|event| event.event.as_deref() != Some("error"));
-    }
-    Ok(events)
+    encoder.encode_deltas(deltas)
 }
 
 const STREAM_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -1277,7 +1271,7 @@ mod tests {
                     assert!(
                         events
                             .iter()
-                            .all(|event| event.event.as_deref() != Some("error"))
+                            .any(|event| event.event.as_deref() == Some("error"))
                     );
                     assert!(
                         events
