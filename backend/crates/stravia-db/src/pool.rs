@@ -89,6 +89,12 @@ impl DbPool {
         &self.config
     }
 
+    /// 在直连池上只读核对完整 CE 迁移账本，调用方先确认账本存在。
+    pub async fn check_ce_migrations_applied(&self) -> Result<bool, DbError> {
+        let mut conn = self.direct().acquire().await.map_err(map_sqlx_error)?;
+        crate::baseline::check_ce_migrations_applied(&mut conn).await
+    }
+
     /// 在直连池上只读探测 PG 18 能力与 5 项官方 contrib 可用性。
     pub async fn capabilities(&self) -> Result<DbCapabilities, DbError> {
         probe_capabilities(self.direct(), self.config.profile.is_embedded_sidecar()).await

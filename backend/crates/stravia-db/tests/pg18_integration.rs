@@ -11,7 +11,7 @@ use serde_json::json;
 use sqlx_pg as sqlx;
 use stravia_db::partition_maintainer::{
     CE_DAILY_DETACH_ORDER, CE_DAILY_PARTITION_SPECS, CE_DAILY_PARTITION_TABLES,
-    CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES, PartitionMaintainer,
+    CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES,
 };
 use stravia_db::{
     DbPool, ListenStatus, PgNotifyHub, PgNotifySignal, PgPoolConfig, apply_ce_baseline,
@@ -143,14 +143,11 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
     );
     assert_eq!(first_apply.sha256, second_apply.sha256);
 
-    let mut conn = pool.direct().acquire().await.expect("CE ledger connection");
     assert!(
-        stravia_db::baseline::check_ce_migrations_applied(&mut conn)
+        pool.check_ce_migrations_applied()
             .await
             .expect("validate CE migration checksums")
     );
-    drop(conn);
-
     let not_valid_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM pg_constraint WHERE NOT convalidated")
             .fetch_one(pool.direct())
@@ -330,7 +327,7 @@ async fn pg18_end_to_end_baseline_capabilities_spi_and_domain_views() {
         assert_eq!(total_not_valid, 0);
 
         // 校验自定义 PartitionSpec::with_skewed_columns 可直接作用于 EE 扩展表 ee_wallet_ledger。
-        let maintainer = PartitionMaintainer::new(pool.direct().clone());
+        let maintainer = pool.partition_maintainer();
         let ee_wallet_spec = PartitionSpec::monthly(
             "ee_wallet_ledger",
             "occurred_at",
@@ -1108,7 +1105,7 @@ async fn verify_domain_views(pool: &DbPool) {
 }
 
 async fn verify_partition_maintainer(pool: &DbPool) {
-    let maintainer = PartitionMaintainer::new(pool.direct().clone());
+    let maintainer = pool.partition_maintainer();
 
     // 8a. 验证全部 18 张社区版分区表均无 DEFAULT 分区且无残留 pending detach。
     for daily in CE_DAILY_PARTITION_TABLES {

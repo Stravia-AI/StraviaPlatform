@@ -8,7 +8,7 @@ use stravia_core::{
     storage::traits::StorageBootstrap,
 };
 use stravia_core_test_support::Pg18V2TestDb;
-use stravia_db::{CE_MONTHLY_PARTITION_TABLES, DbPool, PartitionMaintainer, map_sqlx_error};
+use stravia_db::{CE_MONTHLY_PARTITION_TABLES, DbPool, map_sqlx_error};
 use stravia_runtime_contract::db::DbError;
 
 async fn setup() -> Result<(Pg18V2TestDb, Pg18DomainStore)> {
@@ -224,7 +224,7 @@ async fn monthly_partition_prebuild_and_concurrent_detach() -> Result<()> {
         store.record_allowance_sample(&s, interval).await,
         Err(DbError::CheckViolation { .. })
     ));
-    let maintainer = PartitionMaintainer::new(db.pool().direct().clone());
+    let maintainer = db.pool().partition_maintainer();
     let table = "provider_allowance_samples_v2";
     let spec = CE_MONTHLY_PARTITION_TABLES
         .iter()

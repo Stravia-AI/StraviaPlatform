@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use sqlx::{PgExecutor, Row};
 use stravia_db::{
-    DbPool, PartitionMaintainer,
+    DbPool,
     test_harness::{LocalPg18Cluster, TemplateDb},
 };
 use stravia_observation::{
@@ -533,7 +533,7 @@ async fn gin_plans(
         SELECT partition_day,interaction_id,'heavy','root',now(),sequence,0,1,0,length(operation_id),to_tsvector('simple',operation_id) FROM events").execute(&mut *tx).await?;
     assert_eq!(inserted.rows_affected(), 100000);
     tx.commit().await?;
-    let m = PartitionMaintainer::new(pool.direct().clone());
+    let m = pool.partition_maintainer();
     sqlx::raw_sql("CREATE SCHEMA stravia_memory; CREATE TABLE stravia_memory.history_search_segments(day date,tokens tsvector) PARTITION BY RANGE(day);
         CREATE TABLE stravia_memory.shadow PARTITION OF stravia_memory.history_search_segments FOR VALUES FROM ('2020-01-01') TO ('2020-01-02');
         CREATE INDEX ON stravia_memory.shadow USING gin(tokens)").execute(pool.primary()).await?;
@@ -712,7 +712,7 @@ async fn interrupt_detach(pool: &DbPool, parent: &str, day: NaiveDate) -> Result
         Ok::<_, anyhow::Error>(())
     };
     let cancel = async {
-        let m = PartitionMaintainer::new(pool.direct().clone());
+        let m = pool.partition_maintainer();
         while !m
             .list_pending_detach_partitions(parent)
             .await?
@@ -757,7 +757,7 @@ async fn missing_and_prune(
             .to_string()
             .contains("source")
     );
-    let m = PartitionMaintainer::new(pool.direct().clone());
+    let m = pool.partition_maintainer();
     let suffix = key.day.format("%Y%m%d");
     m.detach_and_drop_partition_concurrently(
         "history_search_segments",

@@ -50,10 +50,11 @@ impl StorageBootstrap for Pg18DomainStore {
         .fetch_one(&mut *conn)
         .await
         .map_err(map_sqlx_error)?;
+        // 未配置独立直连池时两条通道共享容量，先归还业务连接。
+        drop(conn);
         status.writable = writable;
         if compatible {
-            status.schema_compatible =
-                stravia_db::baseline::check_ce_migrations_applied(&mut conn).await?;
+            status.schema_compatible = self.pool.check_ce_migrations_applied().await?;
         }
         Ok(status)
     }

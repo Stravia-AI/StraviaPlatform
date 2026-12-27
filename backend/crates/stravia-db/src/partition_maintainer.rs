@@ -28,6 +28,7 @@ use tokio::sync::watch;
 
 use crate::baseline::validate_sql_identifier;
 use crate::extension_tx::map_sqlx_error;
+use crate::pool::DbPool;
 
 /// 分区维护器交接窗口防脑裂的非阻塞咨询锁键（ASCII `"STRAVPAR"`）。
 pub const PARTITION_MAINTAINER_ADVISORY_LOCK_KEY: i64 = 0x5354_5241_5650_4152;
@@ -429,11 +430,16 @@ pub struct PartitionMaintainer {
     pool: PgPool,
 }
 
-impl PartitionMaintainer {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+impl DbPool {
+    /// 会话级咨询锁与分区 DDL 必须通过直连通道执行。
+    pub fn partition_maintainer(&self) -> PartitionMaintainer {
+        PartitionMaintainer {
+            pool: self.direct().clone(),
+        }
     }
+}
 
+impl PartitionMaintainer {
     /// 列出指定分区父表当前已挂载的所有叶子子表名（按字典序升序）。
     pub async fn list_child_partitions(&self, parent_table: &str) -> Result<Vec<String>, DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
