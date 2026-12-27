@@ -1,10 +1,11 @@
+import { needsRebase } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { QueryClient } from '@tanstack/svelte-query'
 import type { ComponentProps } from 'svelte'
 import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage, localizeMarketplaceError } from '#lib/backend-error.js'
-import { pluginNeedsReload, type pluginSync } from '#lib/plugin-sync.js'
+import { type pluginSync } from '#lib/plugin-sync.js'
 import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
 import type {
   MarketplaceProgress,
@@ -450,7 +451,7 @@ export function createPluginWorkflow({
       closeDetail()
       toast.success(m.vendor_plugins_uninstalled())
     } catch (error) {
-      if (pluginNeedsReload(error)) {
+      if (needsRebase(error)) {
         uninstallOpen = false
         uninstallTarget = undefined
         closeDetail()
@@ -508,7 +509,7 @@ export function createPluginWorkflow({
       }
     } catch (error) {
       if (!destroyed && generation === previewGeneration) {
-        if (pluginNeedsReload(error)) {
+        if (needsRebase(error)) {
           previewOpen = false
           preview = undefined
           retryPreview = undefined

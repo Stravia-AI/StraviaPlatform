@@ -1,5 +1,6 @@
 <script lang="ts">
-import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { refreshSnapshots, snapshotStale, writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -14,8 +15,7 @@ import ProviderAllowanceView from '#lib/components/provider-allowance-view.svelt
 import { toast } from 'svelte-sonner'
 import { getModelChanges, syncToast, syncErrorToast, modelChangeReason } from '#lib/model-changes.js'
 
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, pendingProviderWrites, refreshProviderConnection, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin, refreshProviderConnection } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical-model.js'
 import { countLinkedModels } from '#lib/provider-list.js'
@@ -71,11 +71,11 @@ class SyncSession {
 }
 const syncSession = $derived(new SyncSession(providerId))
 let accountHoldExpanded = $state(true)
-const pendingVerification = pendingProviderWrites(queryClient)
+const pendingVerification = verifyingWrites(queryClient, 'providers')
 const staleProviders = $derived(pendingVerification.has(providerId))
 const routeReferencesReady = $derived.by(() => {
   const ready = routesQuery.isSuccess
-  const stale = projectSnapshotStale(queryClient, ['models'], routesQuery)
+  const stale = snapshotStale(queryClient, ['models'], routesQuery)
   return ready && !stale
 })
 const provider = $derived(providersQuery.data?.find((item) => item.id === providerId))
@@ -173,13 +173,13 @@ async function verifyProviderWrite(id: string, saved?: Provider, partial = false
       items?.map((item) => (item.id === id ? saved : item)),
     )
   // partial 已有可信的配置快照，需要保留当前草稿的授权失败提示和会话。
-  if (!partial) pendingVerification.add(id)
+  if (!partial) return verifySnapshot(queryClient, 'providers', id, [['provider-models', id]])
   const result = await refreshProviderConnection(queryClient, id)
-  if (partial && result === 'stale') pendingVerification.add(id)
+  if (result === 'stale') return verifySnapshot(queryClient, 'providers', id)
   return result
 }
 
-const pendingSync = pendingProviderWrites(queryClient, 'provider-model-sync-state')
+const pendingSync = verifyingWrites(queryClient, 'provider-model-sync-state')
 async function syncModels(id = providerId, session = syncSession): Promise<ProviderModelSyncSummary | undefined> {
   if (pendingSync.has(id) || session.id !== id || session.status === 'syncing') return undefined
   // 通知跨页面保留；重试原连接时只更新发起操作的会话，不修改后来打开的页面。
@@ -196,10 +196,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
     const syncActive = Boolean(queryClient.getQueryCache().find({ queryKey: syncKey, exact: true })?.isActive())
     const refreshKeys = [syncKey, ['provider-models', id], ['providers']]
     const refreshed = syncActive
-      ? await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
-          ['provider-models', id],
-          ['providers'],
-        ])
+      ? await verifySnapshot(queryClient, 'provider-model-sync-state', id, [['provider-models', id], ['providers']])
       : (await Promise.all(refreshKeys.map((queryKey) => queryClient.cancelQueries({ queryKey }))),
         await refreshSnapshots(queryClient, refreshKeys))
     if (refreshed === 'stale') {
@@ -211,10 +208,10 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
     syncToast(summary, changesSheet.reveal, retry)
     return session === syncSession ? summary : undefined
   } catch (error) {
-    const outcome = providerWriteOutcome(error)
+    const outcome = writeOutcome(error)
     if (outcome !== 'none') {
       session.status = 'idle'
-      const result = await verifyProviderSnapshot(queryClient, 'provider-model-sync-state', id, [
+      const result = await verifySnapshot(queryClient, 'provider-model-sync-state', id, [
         ['provider-models', id],
         ['providers'],
       ])

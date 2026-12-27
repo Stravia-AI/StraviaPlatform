@@ -1,3 +1,4 @@
+import { checkGenerationValidation, checkUnderstanding } from './media-snapshot.js'
 import type { WebAccessSettings, WebSearchConfig, ExternalSearchRoute, EffectiveProjectConfigView } from './types.js'
 
 function check(condition: boolean) {
@@ -97,56 +98,8 @@ export function projectWebSnapshot(value: EffectiveProjectConfigView, projectId:
     )
     check(enabled === search.effective.enabled && backend?.route_id === search.effective.backend?.route_id)
   }
-  const nullable = (value: unknown) => value === null || typeof value === 'string'
-  const level = (value: string) => ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(value)
-  const audio = understanding.audio.effective
-  check(
-    (audio.mode === 'native_inference' || audio.mode === 'stt_bridge') &&
-      Array.isArray(audio.eligible_text_models) &&
-      Array.isArray(audio.eligible_stt_routes) &&
-      [audio.default_prompt, audio.stt_route_id, audio.default_language].every(
-        (text) => text === undefined || nullable(text),
-      ) &&
-      (audio.max_audio_duration_sec == null ||
-        (Number.isSafeInteger(audio.max_audio_duration_sec) &&
-          audio.max_audio_duration_sec >= 0 &&
-          audio.max_audio_duration_sec <= 4294967295)),
-  )
-  function validModels(models: typeof understanding.audio.effective.eligible_models) {
-    if (!Array.isArray(models) || !ids(models.map((row) => row?.id)) || !ids(models.map((row) => row?.model_id)))
-      return false
-    return models.every(
-      (model) =>
-        !!model &&
-        id(model.id) &&
-        id(model.model_id) &&
-        typeof model.display_name === 'string' &&
-        Array.isArray(model.supported_thinking_levels) &&
-        ids(model.supported_thinking_levels) &&
-        model.supported_thinking_levels.every(level),
-    )
-  }
-  for (const { effective } of [understanding.image, understanding.audio]) {
-    check(
-      nullable(effective.model_id) &&
-        (effective.thinking_level === null || (!!effective.thinking_level && level(effective.thinking_level))) &&
-        ['available', 'unavailable', 'disabled'].includes(effective.state) &&
-        validModels(effective.eligible_models) &&
-        (effective.eligible_stt_routes === undefined ||
-          (Array.isArray(effective.eligible_stt_routes) &&
-            ids(effective.eligible_stt_routes.map((row) => row?.id)) &&
-            ids(effective.eligible_stt_routes.map((row) => row?.model_id)) &&
-            effective.eligible_stt_routes.every((row) => typeof row.display_name === 'string'))) &&
-        (effective.eligible_text_models === undefined || validModels(effective.eligible_text_models)),
-    )
-  }
-  for (const { validation } of [generation.image, generation.speech])
-    check(
-      !!validation &&
-        typeof validation.valid === 'boolean' &&
-        nullable(validation.message) &&
-        nullable(validation.code),
-    )
+  checkUnderstanding(understanding.image.effective, understanding.audio.effective)
+  for (const { validation } of [generation.image, generation.speech]) checkGenerationValidation(validation)
   const rules = protection.effective.global_custom_rule_overrides
   check(
     ids(protection.effective.disabled_builtin_rules) &&

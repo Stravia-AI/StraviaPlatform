@@ -1,6 +1,6 @@
 <script lang="ts">
-import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
-import { createSnapshotWriter } from '#lib/snapshot-writer.js'
+import { isCommitted, refreshSnapshots, snapshotStale } from '#lib/resource-writes.js'
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -9,7 +9,7 @@ import { toast } from 'svelte-sonner'
 import { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
 import { requireVisibleAudio } from '#lib/media-understanding.js'
-import { admin, webWriter } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
@@ -44,9 +44,8 @@ interface Props {
 let { project, capabilities, feature }: Props = $props()
 
 const queryClient = useQueryClient()
-const web = webWriter(queryClient, 'project-effective-config')
+const web = snapshotWriter(queryClient, 'project-effective-config')
 const webBusy = $derived(web.locked(project.id))
-const publish = createSnapshotWriter<EffectiveProjectConfigView>(() => ['project-effective-config', project.id])
 
 const effectiveQuery = createQuery(() => ({
   queryKey: ['project-effective-config', project.id],
@@ -259,7 +258,7 @@ const selectedAudioModel = $derived(audioUnderstandingModels.find((item) => item
 const audioThinkingLevels = $derived(selectedAudioModel?.supported_thinking_levels ?? [])
 const eligibleSttRoutes = $derived(effective?.media_understanding.audio.effective.eligible_stt_routes ?? [])
 
-const stale = $derived(projectSnapshotStale(queryClient, ['project-effective-config', project.id], effectiveQuery))
+const stale = $derived(snapshotStale(queryClient, ['project-effective-config', project.id], effectiveQuery))
 
 // 成功响应本身就是完整快照；写后失败时仅回读，不重放覆写。
 async function commit(
@@ -271,7 +270,7 @@ async function commit(
   const id = project.id
   let committed = false
   try {
-    const updated = await publish(write)
+    const updated = await web.save(id, write)
     if (project.id === id) sync(updated)
   } catch (error) {
     if (!isCommitted(error)) throw error
@@ -279,16 +278,8 @@ async function commit(
     // 清除已提交卡片的草稿；回读完成前不允许从旧快照再次写入。
     if (project.id === id && effective) sync(effective)
   }
-  const result = await refreshSnapshots(
-    queryClient,
-    committed
-      ? [
-          ['project-effective-config', id],
-          ['project', id],
-        ]
-      : [['project', id]],
-  )
-  if (result === 'stale') toast.warning(m.operation_refresh_failed())
+  const result = await refreshSnapshots(queryClient, [['project', id]])
+  if (result === 'stale' || web.verifying.has(id)) toast.warning(m.operation_refresh_failed())
   else if (committed) toast.warning(m.operation_committed())
   else toast.success(success)
 }

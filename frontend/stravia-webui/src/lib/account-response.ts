@@ -8,6 +8,7 @@ import type {
   ApiKeyStats,
   MoneyAmount,
 } from '#lib/types.js'
+import { validReceipt } from './response-checks.js'
 import type { OffsetPageKeyPreview } from '#lib/generated/admin/types.gen.js'
 
 // SDK 的静态类型不能证明 HTTP 200 已完整送达。拒绝同时携带错误和成功数据的回执。
@@ -15,14 +16,7 @@ export function requireAccountResult(valid: unknown): asserts valid {
   if (!valid) throw new Error('Invalid account response')
 }
 export function accountReceipt<T extends object>(value: T): T {
-  requireAccountResult(
-    value &&
-      typeof value === 'object' &&
-      !Array.isArray(value) &&
-      !['error', 'code', 'commit_state', 'task_error', 'TaskError', 'taskError'].some(
-        (key) => Reflect.get(value, key) != null,
-      ),
-  )
+  requireAccountResult(validReceipt(value))
   return value
 }
 export function accountData<T>(response: { data: T }): T {

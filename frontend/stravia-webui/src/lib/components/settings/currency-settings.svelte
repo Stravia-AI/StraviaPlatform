@@ -1,18 +1,11 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { createSettingWrite } from './setting-write.js'
 
 import { validRate } from '#lib/account-response.js'
-import {
-  admin,
-  currencyQueryKey,
-  currencyQueryOptions,
-  pendingProviderWrites,
-  verifyProviderSnapshot,
-  accountNeedsVerification,
-} from '#lib/admin-client.js'
+import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { formatAmountNumber } from '#lib/money.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
@@ -25,18 +18,15 @@ import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const queryClient = useQueryClient()
 const currencyQuery = createQuery(() => currencyQueryOptions())
-const saveCurrency = createSettingWrite(currencyQueryKey, admin.currency.save)
 const currency = $derived(currencyQuery.data ?? null)
 
 let editorOpen = $state(false)
 let symbolDraft = $state('')
 let rateDraft = $state('')
-const writing = pendingProviderWrites(queryClient, 'currency-writing')
-const verifying = pendingProviderWrites(queryClient, 'currency')
-const saving = $derived(writing.has('custom'))
-const blocked = $derived(verifying.has('custom'))
-const verify = () =>
-  verifyProviderSnapshot(queryClient, 'currency', 'custom', [
+const writer = snapshotWriter(queryClient, 'currency', {
+  detached: 'failure',
+  always: true,
+  others: [
     ['api-keys'],
     ['user-spend'],
     ['stats-overview'],
@@ -44,7 +34,11 @@ const verify = () =>
     ['stats-providers'],
     ['stats-models'],
     ['stats-api-keys'],
-  ])
+  ],
+})
+const saving = $derived(writer.writing.has('custom'))
+const blocked = $derived(writer.verifying.has('custom'))
+const verify = () => writer.verify('custom')
 let error = $state('')
 let confirmOpen = $state(false)
 
@@ -76,19 +70,16 @@ function requestSave(): void {
 
 async function save(): Promise<void> {
   if (saving || blocked || !canSave) return
-  writing.add('custom')
   error = ''
   try {
-    await saveCurrency({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() })
-  } catch (cause) {
+    await writer.save('custom', () => admin.currency.save({ symbol: symbolDraft.trim(), usd_rate: rateDraft.trim() }))
+  } catch {
     error = m.account_request_failed()
-    if (accountNeedsVerification(cause)) void verify()
     return
   } finally {
     confirmOpen = false
-    writing.delete('custom')
   }
-  if ((await verify()) === 'stale') {
+  if (blocked) {
     if (editorOpen) error = m.account_request_failed()
     return
   }

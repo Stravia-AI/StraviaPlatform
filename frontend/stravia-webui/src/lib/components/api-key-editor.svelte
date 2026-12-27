@@ -1,5 +1,5 @@
 <script lang="ts">
-import { isCommitted, refreshSnapshots } from '#lib/project-commit.js'
+import { isCommitted, refreshSnapshots, verifyUncertain, writeOutcome } from '#lib/resource-writes.js'
 import DateTimePicker from '#lib/components/date-time-picker.svelte'
 import { localDateTime } from '#lib/local-date-time.js'
 import SpendFields from '#lib/components/spend-fields.svelte'
@@ -163,7 +163,10 @@ async function resetSpent(): Promise<void> {
     if ((await refreshSnapshots(queryClient, [['api-keys']])) === 'stale') toast.warning(m.operation_refresh_failed())
     else toast.success(m.spend_reset_done())
   } catch (error) {
-    if (!isCommitted(error)) return void toast.error(localizeBackendErrorMessage(error))
+    if (!isCommitted(error)) {
+      await verifyUncertain(queryClient, error, [['api-keys']])
+      return void toast.error(localizeBackendErrorMessage(error))
+    }
     resetConfirmOpen = false
     const result = await refreshSnapshots(queryClient, [['api-keys']])
     toast.warning(result === 'stale' ? m.operation_refresh_failed() : m.operation_committed())
@@ -202,7 +205,8 @@ async function saveKey(moveConfirmed = false): Promise<void> {
   let savedExisting = false
   let partial = false
   let committed = false
-  const refresh = () => refreshSnapshots(queryClient, [['api-keys'], ['projects'], ['project']])
+  const keys = [['api-keys'], ['projects'], ['project']]
+  const refresh = () => refreshSnapshots(queryClient, keys)
   try {
     const input = {
       key: initial || form.customKey ? form.key.trim() || undefined : undefined,
@@ -261,8 +265,9 @@ async function saveKey(moveConfirmed = false): Promise<void> {
       if (partial) {
         moveConfirmOpen = false
         saveError = m.operation_partial() + ' ' + saveError
-        if ((await refresh()) === 'stale') toast.warning(m.operation_refresh_failed())
       }
+      if (writeOutcome(error) === 'unknown') await verifyUncertain(queryClient, error, keys)
+      else if (partial && (await refresh()) === 'stale') toast.warning(m.operation_refresh_failed())
       return
     }
   } finally {

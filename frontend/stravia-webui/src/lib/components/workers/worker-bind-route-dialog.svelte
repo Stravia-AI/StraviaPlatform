@@ -1,5 +1,5 @@
 <script lang="ts">
-import { projectSnapshotStale } from '#lib/project-commit.js'
+import { snapshotStale } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -38,7 +38,7 @@ let { open = $bindable(false), worker, preselectedModel = null, lockModel = fals
 const queryClient = useQueryClient()
 
 const routesQuery = createQuery(() => ({ queryKey: ['models'], queryFn: admin.models.list, enabled: open }))
-const stale = $derived(!routesQuery.isSuccess || projectSnapshotStale(queryClient, ['models'], routesQuery))
+const stale = $derived(!routesQuery.isSuccess || snapshotStale(queryClient, ['models'], routesQuery))
 
 const workerModelsQuery = createQuery(() => ({
   queryKey: ['worker-models', worker.id],

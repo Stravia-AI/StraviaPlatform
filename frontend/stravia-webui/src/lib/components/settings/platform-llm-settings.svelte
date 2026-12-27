@@ -1,10 +1,11 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 
-import { admin, webWriter, platformLlmQueryOptions } from '#lib/admin-client.js'
+import { admin, platformLlmQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import {
   effectiveModelDisplayName,
@@ -24,7 +25,7 @@ import { buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-const writer = webWriter(useQueryClient(), 'platform-llm-config')
+const writer = snapshotWriter(useQueryClient(), 'platform-llm-config', { detached: true })
 const configQuery = createQuery(() => platformLlmQueryOptions())
 const config = $derived(configQuery.data ?? null)
 

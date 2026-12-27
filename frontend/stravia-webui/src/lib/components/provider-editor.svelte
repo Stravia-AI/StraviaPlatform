@@ -1,6 +1,5 @@
 <script lang="ts">
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { refreshSnapshots, snapshotStale, writeOutcome } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw'
@@ -78,7 +77,7 @@ const providerDescriptorsQuery = createQuery(() => ({
   queryFn: admin.providers.choices,
 }))
 const staleDescriptors = $derived.by(() =>
-  projectSnapshotStale(queryClient, ['provider-descriptors', 'selectable'], providerDescriptorsQuery),
+  snapshotStale(queryClient, ['provider-descriptors', 'selectable'], providerDescriptorsQuery),
 )
 const options = $derived(buildProviderOptions(providerDescriptorsQuery.data ?? []))
 const lastOption = $derived(copyDraft?.option ?? options.find((option) => option.key === lastOptionKey))
@@ -120,7 +119,7 @@ async function writeProvider(submission: ProviderConnectionSubmission): Promise<
       )
       return result.provider
     } catch (error) {
-      const outcome = providerWriteOutcome(error)
+      const outcome = writeOutcome(error)
       if (!disposed && outcome !== 'none') {
         recovery = { kind: outcome, name: submission.name, requestId }
       }

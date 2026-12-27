@@ -1,5 +1,6 @@
 <script lang="ts">
-import { projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { refreshSnapshots, snapshotStale, writeOutcome } from '#lib/resource-writes.js'
+import { verifyingWrites } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
@@ -19,7 +20,6 @@ import { tick, untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 import {
   admin,
-  pendingProviderWrites,
   currencyQueryOptions,
   commitRoute,
   isResourceConflictError,
@@ -31,7 +31,7 @@ import { getModelChanges } from '#lib/model-changes.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { accountHoldReasonLabel } from '#lib/provider-account-hold.js'
 import { providerOAuthStatusLabel } from '#lib/provider-oauth.js'
-import { providerWriteOutcome, savedProviderOptions } from '#lib/provider-connection-draft.js'
+import { savedProviderOptions } from '#lib/provider-connection-draft.js'
 import { buildProviderOptions, providerCopyDraft, type ProviderCopyDraft } from '#lib/provider-options.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
 import { formatLogTime } from '#lib/format.js'
@@ -80,7 +80,7 @@ import * as Field from '#lib/components/ui/field/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const queryClient = useQueryClient()
-const verifying = pendingProviderWrites(queryClient)
+const verifying = verifyingWrites(queryClient, 'providers')
 // 成本列固定展示近 30 天；详情页的成本页签提供 24 小时 / 7 天 / 30 天切换。
 const COST_WINDOW_MS = 30 * 86_400_000
 const providersQuery = createQuery(() => ({
@@ -174,7 +174,7 @@ const visibleRows = $derived(
     .map((row) => row.original) ?? search.rows,
 )
 const models = $derived(modelsQuery.data ?? [])
-const staleProviders = $derived.by(() => projectSnapshotStale(queryClient, ['providers'], providersQuery))
+const staleProviders = $derived.by(() => snapshotStale(queryClient, ['providers'], providersQuery))
 const providerDependenciesUnavailable = $derived.by(() => {
   const { isPending, isError, isPaused } = modelsQuery
   const stale = staleProviders
@@ -467,7 +467,7 @@ async function bindAuthorization(): Promise<void> {
     try {
       await admin.providers.bindOAuth(provider.id, sessionId)
     } catch (error) {
-      const outcome = providerWriteOutcome(error)
+      const outcome = writeOutcome(error)
       if (outcome === 'none') throw error
       warning =
         outcome === 'committed' ? m.providers_reauthorization_committed() : m.providers_reauthorization_unknown()
@@ -507,7 +507,7 @@ async function toggleProvider(provider: Provider): Promise<void> {
     try {
       await admin.providers.update(provider.id, { is_enabled: !provider.is_enabled })
     } catch (error) {
-      const state = providerWriteOutcome(error)
+      const state = writeOutcome(error)
       if (state === 'none') throw error
       outcome = state
     }
@@ -548,7 +548,7 @@ async function deleteProvider(): Promise<void> {
       try {
         await admin.providers.delete(providerId)
       } catch (error) {
-        if (isResourceConflictError(error) || providerWriteOutcome(error) !== 'unknown') throw error
+        if (isResourceConflictError(error) || writeOutcome(error) !== 'unknown') throw error
         // 响应丢失不能证明删除失败；刷新所有可能变化的依赖并关闭旧确认框。
         unknown = true
       }

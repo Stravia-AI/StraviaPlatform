@@ -1,11 +1,12 @@
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifyingWrites } from '#lib/snapshot-policy.js'
 import { toast } from 'svelte-sonner'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useIsMutating, useQueryClient } from '@tanstack/svelte-query'
 import { SvelteMap } from 'svelte/reactivity'
 import { createSnapshotWriter } from '#lib/snapshot-writer.js'
 import type { ProviderModelSyncState } from '#lib/types/provider.js'
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { resumeModelAllowances } from '#lib/model-allowance-suspension.js'
 import { createRpmQuery } from '#lib/rpm.js'
@@ -65,7 +66,7 @@ export function createInventory(providerId: string, syncing: () => boolean) {
     return () => clearTimeout(timer)
   })
 
-  const pending = pendingProviderWrites(client, 'provider-model-sync-state')
+  const pending = verifyingWrites(client, 'provider-model-sync-state')
   const blocked = $derived.by(() => {
     const paused = syncStateQuery.isPaused
     const verifying = pending.has(providerId)
@@ -77,9 +78,9 @@ export function createInventory(providerId: string, syncing: () => boolean) {
     try {
       await writeSyncState(() => admin.providers.updateSyncState(providerId, { automatic_sync: enabled }))
     } catch (error) {
-      const outcome = providerWriteOutcome(error)
+      const outcome = writeOutcome(error)
       if (outcome !== 'none') {
-        const result = await verifyProviderSnapshot(client, 'provider-model-sync-state', providerId)
+        const result = pending.has(providerId) ? 'stale' : 'refreshed'
         toast.warning(
           outcome === 'unknown'
             ? m.providers_write_unknown()

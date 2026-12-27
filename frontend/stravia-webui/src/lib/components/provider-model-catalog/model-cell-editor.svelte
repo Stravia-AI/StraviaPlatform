@@ -1,12 +1,13 @@
 <script lang="ts">
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import type { Snippet } from 'svelte'
 import { untrack } from 'svelte'
 import { useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
 import PencilIcon from '@lucide/svelte/icons/pencil'
 import * as m from '#lib/paraglide/messages.js'
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { localeState } from '#lib/localization.svelte.js'
 import ModalitySelect from '#lib/components/modality-select.svelte'
@@ -48,7 +49,7 @@ let output = $state<string[]>([])
 let efforts = $state<string[]>([])
 let policy = $state<ProviderModelSelectionPolicy>('auto')
 let generation = 0
-const pending = pendingProviderWrites(queryClient, 'provider-models')
+const pending = verifyingWrites(queryClient, 'provider-models')
 const locked = $derived.by(() => {
   const verifying = pending.has(providerId)
   return paused || verifying
@@ -165,14 +166,14 @@ async function save(selection?: ProviderModelSelectionPolicy): Promise<void> {
       }
       await admin.providers.updateModel(id, snapshot.id, changes, snapshot.revision)
     }
-    const result = await verifyProviderSnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
+    const result = await verifySnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
     if (result === 'stale') toast.warning(m.operation_refresh_failed())
     else toast.success(m.provider_model_catalog_model_details_saved())
     if (isCurrent(request, id, modelId, currentField)) open = false
   } catch (cause) {
-    const outcome = providerWriteOutcome(cause)
+    const outcome = writeOutcome(cause)
     if (outcome !== 'none') {
-      const result = await verifyProviderSnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
+      const result = await verifySnapshot(queryClient, 'provider-models', id, [['models'], ['providers']])
       toast.warning(
         outcome === 'unknown'
           ? m.providers_write_unknown()

@@ -1,5 +1,7 @@
 import type {
   MediaGenerationConfigView,
+  MediaUnderstandingKindConfig,
+  MediaGenerationValidation,
   MediaUnderstandingConfigView,
   PlatformLlmConfigView,
   EligibleMediaGenerationRoute,
@@ -7,6 +9,7 @@ import type {
   ConversationTitleResult,
   GenerateProviderConfigGroupResult,
 } from './types.js'
+import { nullableText as nullable, row, validEnvelope, validReceipt } from './response-checks.js'
 import type { ConnectClientApplyPlan } from './connect-client-apply.js'
 import type { OmpOptions } from './connect.js'
 
@@ -14,24 +17,9 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw new SyntaxError('Invalid management snapshot')
 }
 const id = (value: unknown): value is string => typeof value === 'string' && !!value && value.trim() === value
-const nullable = (value: unknown) => value === null || typeof value === 'string'
 const level = (value: string) => ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(value)
 export function unwrap<T>(value: { data: T }): T {
-  check(
-    value &&
-      typeof value === 'object' &&
-      !Array.isArray(value) &&
-      !('commit_state' in value) &&
-      !('TaskError' in value) &&
-      !('task_error' in value) &&
-      (!('error' in value) || value.error === null) &&
-      value.data != null &&
-      (typeof value.data !== 'object' ||
-        ((!('error' in value.data) || value.data.error === null) &&
-          !('TaskError' in value.data) &&
-          !('task_error' in value.data) &&
-          !('commit_state' in value.data))),
-  )
+  check(validEnvelope(value) && value.data != null && (!row(value.data) || validReceipt(value.data)))
   return value.data
 }
 function unique<T>(rows: T[], key: (row: T) => string) {
@@ -54,30 +42,27 @@ export function generationRoutes(rows: EligibleMediaGenerationRoute[]) {
   check(rows.every((row) => nullable(row.name)))
   return rows
 }
+export function checkGenerationValidation(result: MediaGenerationValidation) {
+  check(typeof result?.valid === 'boolean' && nullable(result.code) && nullable(result.message))
+}
 export function generation(value: MediaGenerationConfigView) {
   check(Number.isSafeInteger(value.revision) && value.revision >= 0)
   for (const kind of ['image', 'speech'] as const) {
-    const result = value.validation?.[kind]
-    check(
-      typeof value.config?.[kind]?.enabled === 'boolean' &&
-        typeof result?.valid === 'boolean' &&
-        nullable(result.code) &&
-        nullable(result.message),
-    )
+    check(typeof value.config?.[kind]?.enabled === 'boolean')
+    checkGenerationValidation(value.validation?.[kind])
   }
   return value
 }
 export function understanding(value: MediaUnderstandingConfigView) {
-  check(
-    value.audio?.mode &&
-      Array.isArray(value.audio.eligible_stt_routes) &&
-      Array.isArray(value.audio.eligible_text_models),
-  )
-  for (const card of [value.image, value.audio]) {
+  for (const card of [value.image, value.audio]) check(Number.isSafeInteger(card?.revision) && card.revision >= 0)
+  checkUnderstanding(value.image, value.audio)
+  return value
+}
+export function checkUnderstanding(image: MediaUnderstandingKindConfig, audio: MediaUnderstandingKindConfig) {
+  check(audio?.mode && Array.isArray(audio.eligible_stt_routes) && Array.isArray(audio.eligible_text_models))
+  for (const card of [image, audio]) {
     check(
-      Number.isSafeInteger(card?.revision) &&
-        card.revision >= 0 &&
-        typeof card?.enabled === 'boolean' &&
+      typeof card?.enabled === 'boolean' &&
         ['available', 'disabled', 'unavailable'].includes(card.state) &&
         (card.model_id === null || id(card.model_id)) &&
         (card.thinking_level === null || (card.thinking_level && level(card.thinking_level))),
@@ -97,9 +82,12 @@ export function understanding(value: MediaUnderstandingConfigView) {
     for (const text of [card.default_language, card.default_prompt, card.stt_route_id])
       check(text === undefined || nullable(text))
     if (card.max_audio_duration_sec != null)
-      check(Number.isSafeInteger(card.max_audio_duration_sec) && card.max_audio_duration_sec > 0)
+      check(
+        Number.isSafeInteger(card.max_audio_duration_sec) &&
+          card.max_audio_duration_sec > 0 &&
+          card.max_audio_duration_sec <= 4294967295,
+      )
   }
-  return value
 }
 export function taskModel(value: PlatformLlmConfigView) {
   check(Number.isSafeInteger(value.revision) && value.revision >= 0)

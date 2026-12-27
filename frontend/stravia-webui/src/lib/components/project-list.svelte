@@ -1,4 +1,5 @@
 <script lang="ts">
+import { snapshotStale } from '#lib/resource-writes.js'
 import SpendFields from '#lib/components/spend-fields.svelte'
 import { spendRefresh, spendChanges, spendDraft } from '#lib/spend.js'
 import { createSpendEditor } from '#lib/spend-editor.svelte.js'
@@ -19,7 +20,7 @@ import { toast } from 'svelte-sonner'
 import { adminPath } from '#lib/admin-workspace.js'
 import { selectedProjectPath } from '#lib/workspace-bookmarks.js'
 import { projectNavigation } from '#lib/project-navigation.js'
-import { projectSnapshotStale, recoverCommittedProject, refreshProject } from '#lib/project-commit.js'
+import { recoverCommittedProject, refreshProject } from '#lib/project-commit.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import { admin, capabilitiesQueryOptions, isResourceConflictError } from '#lib/admin-client.js'
 import type { ResourceConflictError } from '#lib/auth.js'
@@ -48,7 +49,7 @@ const projectsQuery = createQuery(() => ({
   staleTime: 0,
   ...spendRefresh,
 }))
-const stale = $derived(projectSnapshotStale(queryClient, ['projects'], projectsQuery))
+const stale = $derived(snapshotStale(queryClient, ['projects'], projectsQuery))
 const projects = $derived.by(() => {
   const items = projectsQuery.data ?? []
   if (governance || !recent.length) return items

@@ -1,13 +1,8 @@
+import { needsVerification } from '#lib/resource-writes.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy } from 'svelte'
 import { toast } from 'svelte-sonner'
-import {
-  admin,
-  isLicenseAcceptanceRequiredError,
-  workerWriteGuard,
-  workerNeedsVerification,
-  runWorkerWrite,
-} from '#lib/admin-client.js'
+import { admin, isLicenseAcceptanceRequiredError, workerWriteGuard, runWorkerWrite } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { EnqueueModelDownloadRequest, HardwareFitEstimate, HubKind } from '#lib/types/worker.js'
 import type { LicenseGateContext, LiveDownloadJob } from '#lib/worker-models-workspace.js'
@@ -84,7 +79,7 @@ export function createDownloadFlow(workerId: string, onCreated: (job: LiveDownlo
             gatedTokenConfigured: cause.gatedTokenConfigured,
           },
         }
-      } else if (workerNeedsVerification(cause)) {
+      } else if (needsVerification(cause)) {
         gate = undefined
         toast.error(localizeBackendErrorMessage(cause))
       } else if (gate) {

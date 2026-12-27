@@ -4,9 +4,7 @@ import type {
   CredentialRuleCatalog,
   RedactionRule,
 } from './generated/admin/types.gen.js'
-
-const text = (value: unknown) => typeof value === 'string'
-const nullable = (value: unknown) => value === null || text(value)
+import { nullableText as nullable, row, text, validReceipt } from './response-checks.js'
 function complete<T extends { id: string; name: string; enabled: boolean; description: string }>(
   rows: T[],
   valid: (row: T) => boolean,
@@ -79,14 +77,11 @@ function rejectErrors(value: unknown): void {
     for (const item of value) rejectErrors(item)
     return
   }
-  for (const [key, item] of Object.entries(value)) {
-    if (item != null && ['error', 'task_error', 'TaskError', 'commit_state'].includes(key))
-      throw new Error('Invalid receipt')
-    rejectErrors(item)
-  }
+  if (!validReceipt(value)) throw new Error('Invalid receipt')
+  for (const item of Object.values(value)) rejectErrors(item)
 }
 export function receipt<T extends object>(value: T): T {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid receipt')
+  if (!row(value)) throw new Error('Invalid receipt')
   rejectErrors(value)
   return value
 }

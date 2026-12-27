@@ -1,4 +1,5 @@
 <script lang="ts">
+import { needsVerification } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -25,7 +26,6 @@ import {
   isResourceConflictError,
   runWorkerWrite,
   workerWriteGuard,
-  workerNeedsVerification,
   workerSwitchPending,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
@@ -268,7 +268,7 @@ async function triggerInstall(item: WorkerComponentItem): Promise<void> {
     if (disposed || worker.id !== targetId) return
     // 安装时的二次预检失败，旧的通过报告不再有效；只通过显式预检读取完整诊断。
     if (
-      workerNeedsVerification(error) ||
+      needsVerification(error) ||
       (error && typeof error === 'object' && 'code' in error && error.code === 'component_preflight_failed')
     )
       dismissPreflight(item.component_id)
@@ -353,7 +353,7 @@ async function executeUninstall(
     await queryClient.invalidateQueries({ queryKey: ['worker', targetId] })
   } catch (error) {
     if (disposed || worker.id !== targetId) return
-    if (workerNeedsVerification(error)) {
+    if (needsVerification(error)) {
       clearUninstallIntent()
       dismissPreflight(item.component_id)
       toast.error(localizeBackendErrorMessage(error))

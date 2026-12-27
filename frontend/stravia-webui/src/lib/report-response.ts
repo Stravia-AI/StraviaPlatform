@@ -1,10 +1,18 @@
 import type * as Api from '#lib/generated/admin/types.gen.js'
 import * as m from '#lib/paraglide/messages.js'
-import { type Check, arrayOf as list, flag as boolean, nullable, optional, row, text } from './response-checks.js'
+import {
+  type Check,
+  arrayOf as list,
+  flag as boolean,
+  nullable,
+  optional,
+  validReceipt,
+  text,
+} from './response-checks.js'
 
-// 生成客户端只做 JSON 解析，空 200 也会变成 {}。逐字段校验，SDK 新增必填字段时由类型检查提示。
+// 传输层校验信封，报表还需逐字段校验；SDK 新增必填字段时由类型检查提示。
 export function validReportObject(value: unknown): value is Record<string, unknown> {
-  return row(value) && !('error' in value) && !('TaskError' in value) && !('task_error' in value)
+  return validReceipt(value) && !('error' in value)
 }
 function shape<T>(fields: Record<keyof T, Check>): Check {
   const entries = Object.entries<Check>(fields)

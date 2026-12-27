@@ -1,4 +1,5 @@
 <script lang="ts">
+import { needsVerification } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import PlusIcon from '@lucide/svelte/icons/plus'
@@ -6,7 +7,7 @@ import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { untrack } from 'svelte'
 import { toast } from 'svelte-sonner'
 
-import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline } from '#lib/draft-guard.svelte.js'
 import { TEXT_ENGINE } from '#lib/worker-text.js'
@@ -184,7 +185,7 @@ async function handleSave(): Promise<void> {
     })
   } catch (error) {
     saveError = localizeBackendErrorMessage(error)
-    if (workerNeedsVerification(error)) needsBaseline = true
+    if (needsVerification(error)) needsBaseline = true
   } finally {
     saving = false
   }

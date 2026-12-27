@@ -7,6 +7,24 @@ export function row(value: unknown): value is Row {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+// error/code 也可以是领域数据（如上游错误和连接测试），只在回执层统一拒绝。
+export function hasFailureState(value: Row): boolean {
+  return 'commit_state' in value || 'task_error' in value || 'TaskError' in value || 'taskError' in value
+}
+
+export function validReceipt(value: unknown): value is Row {
+  return row(value) && !hasFailureState(value) && !('code' in value) && value.error == null
+}
+
+export function validEnvelope(value: unknown): value is Row & { data: unknown } {
+  return (
+    validReceipt(value) &&
+    Object.hasOwn(value, 'data') &&
+    value.data !== undefined &&
+    (!row(value.data) || !hasFailureState(value.data))
+  )
+}
+
 export const text = (value: unknown) => typeof value === 'string'
 export const flag = (value: unknown) => typeof value === 'boolean'
 

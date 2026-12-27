@@ -1,7 +1,8 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { admin, webWriter } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeMediaGenerationError } from '#lib/media-generation.js'
 import type { MediaGenerationConfig, MediaGenerationConfigView } from '#lib/types.js'
 import MediaGenerationSection from '#lib/components/media-generation-section.svelte'
@@ -17,7 +18,7 @@ const configQuery = createQuery(() => ({
   queryFn: admin.mediaGeneration.config.get,
 }))
 
-const writer = webWriter(queryClient, 'media-generation-config')
+const writer = snapshotWriter(queryClient, 'media-generation-config', { detached: true })
 let queue: Promise<void> = Promise.resolve()
 
 function commitConfig(

@@ -1,10 +1,11 @@
 <script lang="ts">
+import { needsVerification } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import Trash2Icon from '@lucide/svelte/icons/trash-2'
 import { toast } from 'svelte-sonner'
 
-import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { DraftBaseline } from '#lib/draft-guard.svelte.js'
 import { formatLogTime } from '#lib/format.js'
@@ -159,7 +160,7 @@ async function saveDownloadSettings(): Promise<void> {
     if (verification === 'refreshed') toast.success(m.workers_download_settings_saved())
   } catch (error) {
     if (current.signal.aborted) return
-    if (workerNeedsVerification(error)) hydrated = false
+    if (needsVerification(error)) hydrated = false
     settingsError = localizeBackendErrorMessage(error)
   } finally {
     if (!current.signal.aborted) savingSettings = false
@@ -181,7 +182,7 @@ async function saveHubToken(hub: 'huggingface' | 'modelscope'): Promise<void> {
     toast.success(m.workers_hub_credential_saved({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
     if (current.signal.aborted) return
-    if (workerNeedsVerification(error)) {
+    if (needsVerification(error)) {
       if (hub === 'huggingface') hfTokenInput = ''
       else msTokenInput = ''
     }
@@ -205,7 +206,7 @@ async function confirmDeleteHubToken(): Promise<void> {
     toast.success(m.workers_hub_credential_deleted({ hub: hub === 'huggingface' ? 'Hugging Face' : 'ModelScope' }))
   } catch (error) {
     if (current.signal.aborted) return
-    if (workerNeedsVerification(error)) deleteConfirmHub = null
+    if (needsVerification(error)) deleteConfirmHub = null
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     if (!current.signal.aborted) deletingHub = null

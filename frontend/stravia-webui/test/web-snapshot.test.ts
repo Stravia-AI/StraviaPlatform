@@ -51,6 +51,8 @@ test('malformed audio cannot release project verification', () => {
     { eligible_stt_routes: undefined },
     { eligible_text_models: undefined },
     { thinking_level: 'unknown' },
+    { max_audio_duration_sec: 0 },
+    { max_audio_duration_sec: 4294967296 },
     { max_audio_duration_sec: -1 },
     { max_audio_duration_sec: 0.5 },
     { default_prompt: 1 },

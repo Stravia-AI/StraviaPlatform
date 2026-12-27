@@ -1,7 +1,8 @@
+import { writeOutcome } from '#lib/resource-writes.js'
+import { verifySnapshot, verifyingWrites } from '#lib/snapshot-policy.js'
 import type { QueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { providerWriteOutcome } from '#lib/provider-connection-draft.js'
-import { admin, pendingProviderWrites, verifyProviderSnapshot } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { Provider, ProviderModelList } from '#lib/types.js'
@@ -16,14 +17,14 @@ export async function resumeModelAllowances(
   modelId: string | null,
 ): Promise<void> {
   const scope = modelId === null ? 'providers' : 'provider-models'
-  const pending = pendingProviderWrites(client, scope)
+  const pending = verifyingWrites(client, scope)
   if (pending.has(providerId)) return
-  let outcome: ReturnType<typeof providerWriteOutcome> = 'none'
+  let outcome: ReturnType<typeof writeOutcome> = 'none'
   try {
     if (modelId === null) await admin.providers.unpauseAllModels(providerId)
     else await admin.providers.clearModelAllowanceSuspensions(providerId, modelId)
   } catch (error) {
-    outcome = providerWriteOutcome(error)
+    outcome = writeOutcome(error)
     if (outcome === 'none') {
       toast.error(localizeBackendErrorMessage(error))
       return
@@ -31,7 +32,7 @@ export async function resumeModelAllowances(
   }
   const modelListKey = ['provider-models', providerId]
   const providersKey = ['providers']
-  const result = await verifyProviderSnapshot(client, scope, providerId, [
+  const result = await verifySnapshot(client, scope, providerId, [
     modelId === null ? modelListKey : providersKey,
     ['model-target-statuses'],
   ])

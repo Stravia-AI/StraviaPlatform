@@ -1,4 +1,4 @@
-import { providerWriteOutcome } from './provider-connection-draft'
+import { writeOutcome } from '#lib/resource-writes.js'
 import { modelIdFromCatalogId } from './catalog-model-id'
 import type { ProviderModelSubmission } from './components/price-form'
 import type {
@@ -385,7 +385,7 @@ export class ProviderModelEditingController {
       try {
         saved = await write(providerId, detail)
       } catch (error) {
-        const outcome = providerWriteOutcome(error)
+        const outcome = writeOutcome(error)
         if (outcome !== 'none') {
           if (this.#current(epoch)) {
             if (operation === 'delete') this.#clear(providerId)

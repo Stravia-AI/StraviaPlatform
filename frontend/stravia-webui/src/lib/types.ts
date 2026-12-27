@@ -1,3 +1,10 @@
+import type { CredentialMatch } from '#lib/generated/admin/types.gen.js'
+export type {
+  CredentialRule,
+  CredentialRuleCatalog,
+  CredentialMatch,
+  CredentialDiscoveryPage,
+} from '#lib/generated/admin/types.gen.js'
 export * from './types/provider'
 export * from './types/route'
 export * from './types/project'
@@ -13,23 +20,6 @@ export * from './types/money'
 export * from './types/capabilities'
 export * from './types/platform-llm'
 export * from './types/worker'
-
-export interface CredentialRule {
-  id: string
-  enabled: boolean
-  name: string
-  target: string
-  description: string
-  regex: string | null
-  path: string | null
-  secret_group: number
-  keywords: string[]
-  filter: string
-  components: { id: string; within: string; optional: boolean }[]
-  skip_report: boolean
-  specificity: number
-  confidence: string
-}
 
 export type CustomCredentialRuleSpec =
   | { mode: 'simple'; text: string }
@@ -51,22 +41,6 @@ export interface CustomCredentialRuleInput {
   description: string
   enabled: boolean
   spec: CustomCredentialRuleSpec
-}
-
-export interface CredentialRuleCatalog {
-  rules: CredentialRule[]
-  prefilter: string
-  filter: string
-}
-
-export interface CredentialMatch {
-  rule_id: string
-  start: number
-  end: number
-  start_line: number
-  start_column: number
-  end_line: number
-  end_column: number
 }
 
 export type CredentialRuleSet = 'builtin' | 'custom'
@@ -100,11 +74,6 @@ export interface CredentialDiscoveryRecord {
   hits: CredentialHit[]
   omitted_hits: number
   linkable: boolean
-}
-
-export interface CredentialDiscoveryPage {
-  items: CredentialDiscoveryRecord[]
-  next_cursor: string | null
 }
 
 export interface CredentialHitField {

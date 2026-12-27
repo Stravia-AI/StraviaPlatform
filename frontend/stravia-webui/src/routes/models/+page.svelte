@@ -1,5 +1,6 @@
 <script lang="ts">
-import { projectSnapshotStale } from '#lib/project-commit.js'
+import { snapshotStale } from '#lib/resource-writes.js'
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import { createMutation, createQuery, useQueryClient } from '@tanstack/svelte-query'
@@ -12,7 +13,7 @@ import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import { createResourceSearch, enabledFilter, type ResourceFilter } from '#lib/resource-search.svelte.js'
 import { toast } from 'svelte-sonner'
-import { admin, commitRoute, discardRouteSnapshot, routeListWriteKey, webWriter } from '#lib/admin-client.js'
+import { admin, commitRoute, discardRouteSnapshot, routeListWriteKey } from '#lib/admin-client.js'
 import { isResourceConflictError } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { getDataTableLabels } from '#lib/data-table-labels.js'
@@ -74,7 +75,7 @@ const statusWidth = 92
 const comparisonWidth = $derived(tableWidth - (columnVisibility.is_enabled ? statusWidth : 0))
 let deleteTarget = $state<Route>()
 let deleteOpen = $state(false)
-const stale = $derived(projectSnapshotStale(queryClient, ['models'], modelsQuery))
+const stale = $derived(snapshotStale(queryClient, ['models'], modelsQuery))
 let actingModelId = $state<string>()
 let conflictOpen = $state(false)
 let conflictRoute = $state<Route>()
@@ -363,7 +364,7 @@ function getModelRowId({ model }: ModelRow): string {
   return model.id
 }
 
-const mediaWrites = webWriter(queryClient, 'media-understanding-config')
+const mediaWrites = snapshotWriter(queryClient, 'media-understanding-config', { detached: true })
 const routeDependenciesUnavailable = $derived(
   mediaWrites.locked() ||
     apiKeysQuery.isPending ||

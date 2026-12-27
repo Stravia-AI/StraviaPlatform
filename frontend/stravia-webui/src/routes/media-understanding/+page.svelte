@@ -1,8 +1,9 @@
 <script lang="ts">
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
-import { admin, webWriter } from '#lib/admin-client.js'
+import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import AudioUnderstandingSection from '#lib/components/audio-understanding-section.svelte'
 import MediaUnderstandingSection from '#lib/components/media-understanding-section.svelte'
@@ -10,7 +11,7 @@ import PageHeader from '#lib/components/page-header.svelte'
 import RoutePage from '#lib/components/route-page.svelte'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
-const writer = webWriter(useQueryClient(), 'media-understanding-config')
+const writer = snapshotWriter(useQueryClient(), 'media-understanding-config', { detached: true })
 const configQuery = createQuery(() => ({
   queryKey: ['media-understanding-config'],
   queryFn: admin.mediaUnderstanding.get,

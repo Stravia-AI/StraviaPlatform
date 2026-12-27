@@ -1,7 +1,10 @@
+import type * as Admin from '#lib/generated/admin/types.gen.js'
 import type { ProviderCostPlan } from './money'
 import type { ProviderOAuthStatus } from './oauth'
 import type { AllowanceSuspension, ProviderAccountHold } from './provider-allowance'
 import type { RoutePurpose, ThinkingLevelMapping } from './route'
+
+export type { ProviderModelLimit } from '#lib/generated/admin/types.gen.js'
 
 export interface Provider {
   id: string
@@ -132,13 +135,8 @@ export interface ProviderModelModalities {
   output: string[]
 }
 
-export interface ProviderModelLimit {
-  output?: number | null
-  context?: number | null
-}
-
 export interface ModelSpecification {
-  limit?: ProviderModelLimit | null
+  limit?: Admin.ProviderModelLimit | null
   modalities?: ProviderModelModalities | null
   reasoning_efforts?: string[] | null
 }
@@ -197,16 +195,14 @@ export interface ProviderModelMetadata extends ModelSpecification {
   [key: string]: unknown
 }
 
-export interface ProviderModelSummary {
-  id: string
+export interface ProviderModelSummary extends Omit<
+  Admin.ProviderModelSummary,
+  'route_purposes' | 'source_kind' | 'snapshot_state' | 'specification'
+> {
   route_purposes: RoutePurpose[]
-  name: string
-  available: boolean
   source_kind: ProviderModelSourceKind
   snapshot_state: SnapshotState
-  selection_policy: ProviderModelSelectionPolicy
   specification: ModelSpecification
-  revision: number
 }
 
 export interface ProviderModelList extends Pick<
@@ -218,21 +214,16 @@ export interface ProviderModelList extends Pick<
   allowance_suspensions?: Record<string, number>
 }
 
-export interface ProviderModelDetail {
-  id: string
+export interface ProviderModelDetail extends Omit<
+  Admin.ProviderModelDetail,
+  'route_purposes' | 'source_kind' | 'snapshot_state' | 'metadata' | 'thinking_level_map' | 'extensions'
+> {
   route_purposes: RoutePurpose[]
-  available: boolean
   source_kind: ProviderModelSourceKind
   snapshot_state: SnapshotState
-  pinned_fields: string[]
-  restorable_fields: string[]
-  selection_policy: ProviderModelSelectionPolicy
   metadata: ProviderModelMetadata
   thinking_level_map?: ThinkingLevelMapping[]
   extensions: Record<string, unknown>
-  revision: number
-  created_at: string
-  updated_at: string
 }
 
 export interface PreparedProviderModel {
@@ -242,22 +233,15 @@ export interface PreparedProviderModel {
   extensions: Record<string, unknown>
 }
 
-export interface ProviderModelSyncSummary {
-  checked_at: string
-  source: ModelChangeSource
+export interface ProviderModelSyncSummary extends Omit<Admin.ProviderModelSyncSummary, 'record_id' | 'error'> {
   record_id: string | null
-  added: number
-  missing: number
-  restored: number
-  deprecated: number
-  deprecation_cleared: number
-  specification_updated: number
-  outcome: ModelChangeOutcome
   error: string | null
 }
 
 export type ModelChangeSource = 'automatic_sync' | 'manual_sync' | 'manual_change'
+
 export type ModelChangeOutcome = 'success' | 'partial_success' | 'failure'
+
 export type ModelChangeType =
   | 'added'
   | 'missing'
@@ -268,11 +252,13 @@ export type ModelChangeType =
   | 'manual_added'
   | 'selection_policy_changed'
   | 'sync_failed'
+
 export interface ModelSpecificationDiff {
   field: string
   before: unknown
   after: unknown
 }
+
 export interface ModelChangeItem {
   model_id: string
   name: string
@@ -285,6 +271,7 @@ export interface ModelChangeItem {
   before_policy: ProviderModelSelectionPolicy | null
   after_policy: ProviderModelSelectionPolicy | null
 }
+
 export interface ModelChangeRecord {
   id: string
   provider_id: string
@@ -297,6 +284,7 @@ export interface ModelChangeRecord {
   changes: ModelChangeItem[]
   error: string | null
 }
+
 export interface ModelChangeQuery {
   provider_id?: string
   type?: ModelChangeType
@@ -305,17 +293,17 @@ export interface ModelChangeQuery {
   cursor?: string
   limit?: number
 }
+
 export interface ModelChangePage {
   records: ModelChangeRecord[]
   next_cursor: string | null
 }
-export interface ProviderModelSyncState {
-  automatic_sync: boolean
-  in_progress: boolean
+
+export interface ProviderModelSyncState extends Omit<Admin.ProviderModelSyncState, 'pause_reason' | 'last_check'> {
   pause_reason: string | null
   last_check: ProviderModelSyncSummary | null
-  has_successful_sync: boolean
 }
+
 export interface UpdateProviderModelSyncState {
   automatic_sync: boolean
 }

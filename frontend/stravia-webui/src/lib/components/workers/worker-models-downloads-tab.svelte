@@ -1,4 +1,5 @@
 <script lang="ts">
+import { needsVerification } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import { onDestroy } from 'svelte'
@@ -10,7 +11,7 @@ import Settings2Icon from '@lucide/svelte/icons/settings-2'
 import XIcon from '@lucide/svelte/icons/x'
 import { toast } from 'svelte-sonner'
 
-import { admin, runWorkerWrite, workerWriteGuard, workerNeedsVerification } from '#lib/admin-client.js'
+import { admin, runWorkerWrite, workerWriteGuard } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { formatBytes } from '#lib/format.js'
 import { TEXT_ENGINE, textErrorHint, workerBindingBlocker } from '#lib/worker-text.js'
@@ -151,7 +152,7 @@ async function runJobControl(job: LiveDownloadJob, action: 'pause' | 'resume' | 
     })
   } catch (error) {
     if (disposed || activeJob !== id) return
-    if (workerNeedsVerification(error)) closeCancel()
+    if (needsVerification(error)) closeCancel()
     toast.error(localizeBackendErrorMessage(error))
   } finally {
     activeJob = null

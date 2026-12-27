@@ -1,5 +1,5 @@
 <script lang="ts">
-import { isCommitted, projectSnapshotStale, refreshSnapshots } from '#lib/project-commit.js'
+import { isCommitted, refreshSnapshots, snapshotStale, verifyUncertain } from '#lib/resource-writes.js'
 import * as m from '#lib/paraglide/messages.js'
 import { createQuery, useQueryClient } from '@tanstack/svelte-query'
 import { untrack } from 'svelte'
@@ -179,7 +179,7 @@ const guard = new DraftGuard({
 })
 
 const rulesStale = $derived(
-  projectSnapshotStale(queryClient, ['project-redaction-custom-rules', projectId], projectCustomRulesQuery),
+  snapshotStale(queryClient, ['project-redaction-custom-rules', projectId], projectCustomRulesQuery),
 )
 async function writeRule(write: () => Promise<unknown>): Promise<void | 'warned'> {
   if (rulesStale) throw new Error(m.operation_snapshot_stale())
@@ -188,7 +188,10 @@ async function writeRule(write: () => Promise<unknown>): Promise<void | 'warned'
   try {
     await write()
   } catch (error) {
-    if (!isCommitted(error)) throw error
+    if (!isCommitted(error)) {
+      await verifyUncertain(queryClient, error, [['project-redaction-custom-rules', scope]])
+      throw error
+    }
     committed = true
   }
   const result = await refreshSnapshots(queryClient, [['project-redaction-custom-rules', scope]])

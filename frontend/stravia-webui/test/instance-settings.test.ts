@@ -1,8 +1,8 @@
+import { snapshotWriter } from '#lib/snapshot-policy.js'
 import { rejects } from 'node:assert/strict'
 import { afterEach, expect, test } from 'bun:test'
-import { admin, pendingProviderWrites } from '../src/lib/admin-client'
+import { admin } from '../src/lib/admin-client'
 import { QueryClient, QueryObserver } from '@tanstack/svelte-query'
-import { commitSetting } from '../src/lib/components/settings/setting-write'
 import { ProductUpdateController } from '../src/lib/product-update'
 const original = globalThis.fetch
 afterEach(() => {
@@ -122,7 +122,8 @@ for (const failure of [
   test(`RPM ${failure.status} verification never holds a queued save open`, async () => {
     const client = new QueryClient()
     const key = 'rpm_admission'
-    const pending = pendingProviderWrites(client, 'setting')
+    const writer = snapshotWriter(client, 'setting', { detached: true })
+    const pending = writer.verifying
     const gate = Promise.withResolvers<number>()
     const started = Promise.withResolvers<void>()
     const readback = () => {
@@ -137,19 +138,17 @@ for (const failure of [
     })
     const stop = observer.subscribe(() => {})
     try {
-      await rejects(
-        commitSetting(client, 'setting', key, () => Promise.reject(Object.assign(new Error('write failed'), failure))),
-      )
+      await rejects(writer.save(key, () => Promise.reject(Object.assign(new Error('write failed'), failure))))
       await started.promise
       let writes = 0
       const save = () => Promise.resolve(++writes)
-      await rejects(commitSetting(client, 'setting', key, save))
+      await rejects(writer.save(key, save))
       expect(writes).toBe(0)
-      expect(await commitSetting(client, 'setting', 'log_retention_days', save)).toBe(1)
+      expect(await writer.save('log_retention_days', save)).toBe(1)
       gate.resolve(2)
       await client.getQueryCache().find({ queryKey: ['setting', key] })?.promise
       expect(pending.has(key)).toBe(false)
-      expect(await commitSetting(client, 'setting', key, save)).toBe(2)
+      expect(await writer.save(key, save)).toBe(2)
     } finally {
       stop()
       client.clear()

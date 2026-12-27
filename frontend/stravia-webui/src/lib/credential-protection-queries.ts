@@ -1,4 +1,4 @@
-import { SvelteMap } from 'svelte/reactivity'
+import { resourceWrites } from '#lib/resource-writes.js'
 import { infiniteQueryOptions, type QueryClient, type QueryFunctionContext } from '@tanstack/svelte-query'
 
 import { admin } from '#lib/admin-client.js'
@@ -8,72 +8,35 @@ export const CUSTOM_CREDENTIAL_RULES_KEY = ['credential-protection-custom-rules'
 export const CREDENTIAL_RULES_KEY = ['credential-protection-rules']
 
 // 每个管理缓存独立；创建、单规则与内置全集的锁均跨页面挂载保留。
-class RuleWrites {
-  readonly pending = new SvelteMap<string, 'writing' | 'refresh'>()
-  constructor(private readonly client: QueryClient) {}
-  async write(id: string, action: () => Promise<unknown>, verified?: (ok: boolean) => void) {
-    if (this.pending.has(id)) throw new Error('Rule change pending')
-    this.pending.set(id, 'writing')
-    try {
-      await action()
-    } catch (error) {
-      if (
-        error &&
-        typeof error === 'object' &&
-        ('commit_state' in error
-          ? error.commit_state === 'none'
-          : 'status' in error && typeof error.status === 'number' && error.status >= 400 && error.status < 500)
-      )
-        this.pending.delete(id)
-      if (this.pending.has(id)) void this.refresh(id)
-      throw error
-    }
-    // 保存请求已结束；核实不得一直占住表单和页面离开守卫。
-    void this.refresh(id).then((ok) => verified?.(ok))
-  }
-  private async refresh(id: string) {
-    this.pending.set(id, 'refresh')
-    const queryKey = id === 'builtin' ? CREDENTIAL_RULES_KEY : CUSTOM_CREDENTIAL_RULES_KEY
-    try {
-      await this.client.cancelQueries({ queryKey })
-      await this.client.invalidateQueries({ queryKey, refetchType: 'all' }, { throwOnError: true })
-      return !this.pending.has(id)
-    } catch {
-      return false
-    }
-  }
-}
-const sessions = new WeakMap<QueryClient, RuleWrites>()
 export function ruleWrites(client: QueryClient) {
-  let session = sessions.get(client)
-  if (!session) {
-    session = new RuleWrites(client)
-    sessions.set(client, session)
-  }
-  return session
-}
-function snapshot<T>(builtin: boolean, read: (signal: AbortSignal) => Promise<T>) {
-  return async ({ client, signal }: QueryFunctionContext) => {
-    const locks = sessions.get(client)?.pending
-    const ready = locks ? [...locks].filter(([id, phase]) => phase === 'refresh' && (id === 'builtin') === builtin) : []
-    const result = await read(signal)
-    signal.throwIfAborted()
-    for (const [id] of ready) locks?.delete(id)
-    return result
+  const group = resourceWrites(client, 'credential-rules')
+  return {
+    pending: group.pending,
+    write(id: string, action: () => Promise<unknown>, verified?: (ok: boolean) => void) {
+      const key = id === 'builtin' ? CREDENTIAL_RULES_KEY : CUSTOM_CREDENTIAL_RULES_KEY
+      return group.write(id, action, {
+        always: true,
+        detached: true,
+        refresh: async (saved) => {
+          const result = await group.verify(id, { key, inactive: true })
+          if (saved) verified?.(result === 'refreshed')
+        },
+      })
+    },
   }
 }
 
 /** 凭据保护页与请求记录里的命中高亮共用同一份缓存。 */
 export const credentialRulesQuery = (enabled = true) => ({
   queryKey: CREDENTIAL_RULES_KEY,
-  queryFn: snapshot(true, admin.credentialProtection.rules),
+  queryFn: ({ signal }: QueryFunctionContext) => admin.credentialProtection.rules(signal),
   retry: false,
   enabled,
 })
 
 export const customCredentialRulesQuery = (enabled = true) => ({
   queryKey: CUSTOM_CREDENTIAL_RULES_KEY,
-  queryFn: snapshot(false, admin.credentialProtection.customRules.list),
+  queryFn: ({ signal }: QueryFunctionContext) => admin.credentialProtection.customRules.list(signal),
   retry: false,
   enabled,
 })

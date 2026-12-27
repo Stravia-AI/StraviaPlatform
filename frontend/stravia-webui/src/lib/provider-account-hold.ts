@@ -1,4 +1,4 @@
-import { verifyProviderSnapshot } from './admin-client'
+import { verifySnapshot } from '#lib/snapshot-policy.js'
 import type { QueryClient } from '@tanstack/svelte-query'
 import * as m from '#lib/paraglide/messages.js'
 import type {
@@ -153,7 +153,7 @@ export async function syncAccountHoldResolution(
     )
   }
 
-  return verifyProviderSnapshot(queryClient, 'providers', providerId, [
+  return verifySnapshot(queryClient, 'providers', providerId, [
     ['provider', providerId],
     ['provider-allowances'],
     ['provider-allowance', providerId],
