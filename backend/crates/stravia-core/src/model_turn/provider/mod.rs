@@ -225,7 +225,7 @@ impl AttemptObservation {
         Self::build(observer, id, model_turn_id, first_token_timed_out, cost)
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_worker(
         observer: Option<RunObserver>,
         model_turn_id: String,
