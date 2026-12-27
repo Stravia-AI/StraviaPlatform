@@ -1,4 +1,39 @@
 use super::*;
+use crate::seams::WorkerExtensionContext;
+
+impl WorkerSlotState {
+    pub(super) fn is_draining(&self) -> bool {
+        self.admin_state == WorkerAdminState::Draining || self.lease.drain_generation.is_some()
+    }
+
+    pub(super) fn check_runtime_drain(&self) -> Result<(), WorkerDispatchError> {
+        if self.lease.drain_generation.is_some() {
+            return Err(WorkerDispatchError::WorkerDraining {
+                worker_id: self.worker_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn busy(&self) -> bool {
+        !self.in_flight_tasks.is_empty()
+            || !self.active_component_jobs.is_empty()
+            || !self.active_download_jobs.is_empty()
+            || !self.pending_ext_requests.is_empty()
+    }
+
+    fn enqueue_drain(
+        &self,
+        draining: bool,
+        reason: Option<String>,
+    ) -> Result<(), WorkerDispatchError> {
+        let frame = encode_dispatch(&PlatformToWorkerMessage::DrainNotice(DrainNotice {
+            draining,
+            reason,
+        }))?;
+        self.enqueue(frame, false)
+    }
+}
 
 impl WorkerControlPlane {
     pub fn notify_worker_state_updated(&self, worker: &WorkerRecord) {
@@ -157,20 +192,97 @@ impl WorkerControlPlane {
 
         self.notify_worker_state_updated(&updated);
 
-        let is_online = self
-            .state
+        let state = self.state.read();
+        if let Some(slot) = state.workers.get(worker_id)
+            && slot.connection_state.is_online()
+        {
+            slot.enqueue_drain(slot.is_draining(), reason)
+                .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
+        }
+        Ok(())
+    }
+
+    /// 只改变当前运行时的派发围栏，不写管理员状态。epoch 必须精确匹配（无租约时传 None）。
+    /// 通知与派发同锁排序；入队失败时不提交切换。宽限期内由同运行时重连握手同步。
+    pub fn set_runtime_drain(
+        &self,
+        worker_id: &str,
+        epoch: Option<u64>,
+        draining: bool,
+        reason: Option<String>,
+    ) -> Result<(), WorkerDispatchError> {
+        let mut state = self.state.write();
+        let slot = state
+            .workers
+            .get_mut(worker_id)
+            .filter(|s| {
+                s.connection_state != WorkerRuntimeConnectionState::Offline
+                    && s.lease.epoch() == epoch
+            })
+            .ok_or_else(|| WorkerDispatchError::Disconnected {
+                worker_id: worker_id.to_owned(),
+            })?;
+        if slot.lease.drain_generation.is_some() == draining {
+            return Ok(());
+        }
+        if slot.connection_state.is_online() && slot.admin_state != WorkerAdminState::Draining {
+            slot.enqueue_drain(draining, reason)?;
+        }
+        slot.lease.drain_generation = draining.then(|| self.alloc_id());
+        Ok(())
+    }
+
+    /// 扩展登记新会话后、派发前复核；已在途会话仍可继续和清理。
+    pub fn is_runtime_draining(&self, worker_id: &str) -> bool {
+        self.state
             .read()
             .workers
             .get(worker_id)
-            .is_some_and(|s| s.connection_state.is_online());
-        if is_online {
-            self.send_to_online_worker(
-                worker_id,
-                &PlatformToWorkerMessage::DrainNotice(DrainNotice { draining, reason }),
+            .is_some_and(|slot| slot.lease.drain_generation.is_some())
+    }
+
+    /// 仅在排空代次仍有效且核心与扩展均空闲时断开。忙碌、解除或换代返回 false。
+    pub async fn disconnect_if_drained(
+        &self,
+        worker_id: &str,
+        epoch: Option<u64>,
+        reason: Option<String>,
+    ) -> Result<bool, WorkerDispatchError> {
+        let (generation, ctx) = {
+            let state = self.state.read();
+            let Some(slot) = state.workers.get(worker_id) else {
+                return Ok(false);
+            };
+            let (Some(generation), Some(runtime_id)) =
+                (slot.lease.drain_generation, slot.last_runtime_id.clone())
+            else {
+                return Ok(false);
+            };
+            if slot.lease.epoch() != epoch || slot.busy() {
+                return Ok(false);
+            }
+            (
+                generation,
+                WorkerExtensionContext {
+                    worker_id: worker_id.to_owned(),
+                    runtime_id,
+                },
             )
-            .map_err(|_| WorkerDispatchError::NotificationAfterCommit)?;
+        };
+        let registry = self.seams.extension_registry.read().clone();
+        if registry
+            .worker_busy(&ctx)
+            .await
+            .map_err(|e| WorkerDispatchError::Internal(e.to_string()))?
+        {
+            return Ok(false);
         }
-        Ok(())
+        self.disconnect_inner(worker_id, reason, |slot| {
+            slot.lease.drain_generation == Some(generation)
+                && !slot.busy()
+                && registry.same_handlers(&self.seams.extension_registry.read())
+        })
+        .await
     }
 
     pub async fn disconnect_worker(
@@ -178,12 +290,26 @@ impl WorkerControlPlane {
         worker_id: &str,
         reason: Option<String>,
     ) -> Result<(), WorkerDispatchError> {
+        self.disconnect_inner(worker_id, reason, |_| true)
+            .await
+            .map(|_| ())
+    }
+
+    async fn disconnect_inner(
+        &self,
+        worker_id: &str,
+        reason: Option<String>,
+        can_disconnect: impl FnOnce(&WorkerSlotState) -> bool,
+    ) -> Result<bool, WorkerDispatchError> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let extracted = {
             let mut guard = self.state.write();
             let Some(slot) = guard.workers.get_mut(worker_id) else {
-                return Ok(());
+                return Ok(false);
             };
+            if !can_disconnect(slot) {
+                return Ok(false);
+            }
             let old_conn = slot.active_conn.take();
             let mut old_grace = slot.grace_state.take();
             if let Some(g) = &mut old_grace
@@ -262,6 +388,7 @@ impl WorkerControlPlane {
             }
         }
         cleanup
+            .map(|()| true)
             .map_err(|_| WorkerDispatchError::Internal("worker disconnect cleanup failed".into()))
     }
 

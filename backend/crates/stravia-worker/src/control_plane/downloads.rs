@@ -171,6 +171,7 @@ impl WorkerControlPlane {
                 .ok_or_else(|| WorkerDispatchError::WorkerOffline {
                     worker_id: worker_id.to_owned(),
                 })?;
+        slot.check_runtime_drain()?;
         slot.enqueue(encoded, text)?;
         slot.active_download_jobs.insert(job_id);
         Ok(())
@@ -202,13 +203,22 @@ impl WorkerControlPlane {
             .map_err(|err| WorkerDispatchError::Internal(err.to_string()))?
             .filter(|job| job.worker_id == worker_id)
             .ok_or_else(|| WorkerDispatchError::InvalidInput("unknown download job".to_owned()))?;
-        self.enqueue_message(
-            worker_id,
-            &PlatformToWorkerMessage::ModelDownloadResume(
-                stravia_worker_contract::ModelDownloadResume {
-                    job_id: job_id.clone(),
-                },
-            ),
+        let frame = encode_dispatch(&PlatformToWorkerMessage::ModelDownloadResume(
+            stravia_worker_contract::ModelDownloadResume {
+                job_id: job_id.clone(),
+            },
+        ))?;
+        let state = self.state.read();
+        let slot =
+            state
+                .workers
+                .get(worker_id)
+                .ok_or_else(|| WorkerDispatchError::WorkerOffline {
+                    worker_id: worker_id.to_owned(),
+                })?;
+        slot.check_runtime_drain()?;
+        slot.enqueue(
+            frame,
             job.engine_id == stravia_worker_contract::ENGINE_ID_LLAMA_CPP,
         )
     }

@@ -34,7 +34,7 @@ impl WorkerControlPlane {
                     worker_id: worker_id.to_owned(),
                 });
             };
-            if slot.admin_state == WorkerAdminState::Draining {
+            if slot.is_draining() {
                 return Err(WorkerDispatchError::WorkerDraining {
                     worker_id: worker_id.to_owned(),
                 });
@@ -198,6 +198,7 @@ impl WorkerControlPlane {
             if slot.connection_state != WorkerRuntimeConnectionState::Online {
                 return Err(err_for_state(worker_id, slot.connection_state));
             }
+            slot.check_runtime_drain()?;
             if component_id.as_str() == stravia_worker_contract::COMPONENT_ID_ENGINE_LLAMA {
                 slot.require_text_retrieval(TaskErrorCode::CapabilityDisabled)?;
             }

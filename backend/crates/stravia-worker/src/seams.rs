@@ -379,6 +379,13 @@ impl WorkerStreamSource for ChannelStreamSource {
 pub trait WorkerExtensionHandler: Send + Sync {
     fn namespace(&self) -> &str;
 
+    /// Report live work, including reservations, before the host retires a drained worker.
+    /// Errors defer retirement. Extensions must fence new sessions at admission;
+    /// the control channel stays open for existing sessions and cleanup.
+    async fn worker_busy(&self, _ctx: &WorkerExtensionContext) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn handle_event(
         &self,
         ctx: &WorkerExtensionContext,
@@ -530,6 +537,19 @@ impl WorkerExtensionRegistry {
             }
         }
         Ok(combined)
+    }
+
+    pub(crate) fn same_handlers(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handlers, &other.handlers)
+    }
+
+    pub async fn worker_busy(&self, ctx: &WorkerExtensionContext) -> anyhow::Result<bool> {
+        for handler in self.handlers.values() {
+            if handler.worker_busy(ctx).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub async fn on_worker_disconnected(

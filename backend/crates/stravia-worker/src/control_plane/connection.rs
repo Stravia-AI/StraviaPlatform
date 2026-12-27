@@ -27,19 +27,23 @@ impl Reservation {
 }
 
 #[derive(Default)]
-pub(super) struct ConnectionLease(Option<Reservation>);
+pub(super) struct ConnectionLease {
+    reservation: Option<Reservation>,
+    // 与租约同生命周期。解除后再排空须分配新代次，使旧的异步空闲检查失效。
+    pub(super) drain_generation: Option<u64>,
+}
 
 impl ConnectionLease {
     pub(super) fn epoch(&self) -> Option<u64> {
-        self.0.as_ref().map(|r| r.connection_epoch)
+        self.reservation.as_ref().map(|r| r.connection_epoch)
     }
     pub(super) async fn try_release(mut self) -> anyhow::Result<()> {
-        let Some(reservation) = &self.0 else {
+        let Some(reservation) = &self.reservation else {
             return Ok(());
         };
         let result = reservation.release().await;
         // 已完成的失败由宿主对账；只有 future 被取消时才让 Drop 补做清理。
-        self.0 = None;
+        self.reservation = None;
         result
     }
 
@@ -52,7 +56,7 @@ impl ConnectionLease {
 impl Drop for ConnectionLease {
     fn drop(&mut self) {
         // 握手或清理 future 被取消时仍须通知原策略。正常路径显式等待清理。
-        if let Some(reservation) = self.0.take() {
+        if let Some(reservation) = self.reservation.take() {
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
                     runtime.spawn(async move { reservation.release().await });
@@ -584,12 +588,15 @@ impl WorkerControlPlane {
             }
 
             let mut lease = match admission_policy.reserve(&adm_req).await {
-                Ok(epoch) => ConnectionLease(epoch.map(|connection_epoch| Reservation {
-                    policy: admission_policy,
-                    request: adm_req,
-                    connection_epoch,
-                    acknowledged: false,
-                })),
+                Ok(epoch) => ConnectionLease {
+                    reservation: epoch.map(|connection_epoch| Reservation {
+                        policy: admission_policy,
+                        request: adm_req,
+                        connection_epoch,
+                        acknowledged: false,
+                    }),
+                    drain_generation: None,
+                },
                 Err(rej) => {
                     drop(_adm_guard);
                     self.send_hello_rejection(&mut *sink, rej.code, rej.message, rej.retryable)
@@ -644,7 +651,7 @@ impl WorkerControlPlane {
                     return Err(error);
                 }
             };
-            let pause = if lease.0.is_some() {
+            let pause = if lease.reservation.is_some() {
                 let mut guard = self.state.write();
                 guard
                     .workers
@@ -661,7 +668,7 @@ impl WorkerControlPlane {
             } else {
                 None
             };
-            if let Some(reservation) = &mut lease.0
+            if let Some(reservation) = &mut lease.reservation
                 && let Err(rej) = reservation
                     .policy
                     .commit(&reservation.request, reservation.connection_epoch)
@@ -772,14 +779,21 @@ impl WorkerControlPlane {
                     .cloned()
                     .collect();
 
-                if fresh_worker.admin_state == WorkerAdminState::Draining {
+                if same_runtime && old_lease.drain_generation.is_some() {
+                    slot.lease.drain_generation = Some(self.alloc_id());
+                }
+                slot.admin_state = fresh_worker.admin_state;
+                if slot.is_draining() {
                     post_hello_messages.push(PlatformToWorkerMessage::DrainNotice(DrainNotice {
                         draining: true,
-                        reason: Some("worker is in persistent draining state".to_owned()),
+                        reason: Some(if fresh_worker.admin_state == WorkerAdminState::Draining {
+                            "worker is in persistent draining state".to_owned()
+                        } else {
+                            "worker is draining".to_owned()
+                        }),
                     }));
                 }
 
-                slot.admin_state = fresh_worker.admin_state;
                 slot.connection_state = WorkerRuntimeConnectionState::Online;
                 slot.active_conn = Some(ActiveConnectionHandle {
                     conn_id,
@@ -994,7 +1008,7 @@ impl WorkerControlPlane {
             if slot.active_conn.as_ref().map(|c| c.conn_id) != Some(conn_id) {
                 return Ok(());
             }
-            if let Some(reservation) = &mut slot.lease.0 {
+            if let Some(reservation) = &mut slot.lease.reservation {
                 reservation.acknowledged = true;
             }
         }

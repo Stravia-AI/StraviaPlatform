@@ -31,7 +31,26 @@ fn online() -> (WorkerControlPlane, mpsc::Receiver<OutboundCommand>) {
         },
         Default::default(),
     );
-    let mut slot = WorkerSlotState::new(&WorkerRecord {
+    let mut slot = WorkerSlotState::new(&worker_record());
+    slot.last_runtime_id = Some(RuntimeId::new("rt"));
+    let (outbound_tx, rx) = mpsc::channel(16);
+    slot.connection_state = WorkerRuntimeConnectionState::Online;
+    slot.active_conn = Some(ActiveConnectionHandle {
+        conn_id: 1,
+        paused: false,
+        runtime_id: RuntimeId::new("rt"),
+        outbound_tx,
+        close_signal_tx: watch::channel(None).0,
+    });
+    plane.state.write().workers.insert("worker".into(), slot);
+    (plane, rx)
+}
+
+#[path = "drain_tests.rs"]
+mod drain;
+
+fn worker_record() -> WorkerRecord {
+    WorkerRecord {
         id: "worker".into(),
         deployment_mode: DeploymentMode::Remote,
         name: String::new(),
@@ -45,18 +64,7 @@ fn online() -> (WorkerControlPlane, mpsc::Receiver<OutboundCommand>) {
         last_seen_at: None,
         created_at: 0,
         updated_at: 0,
-    });
-    let (outbound_tx, rx) = mpsc::channel(16);
-    slot.connection_state = WorkerRuntimeConnectionState::Online;
-    slot.active_conn = Some(ActiveConnectionHandle {
-        conn_id: 1,
-        paused: false,
-        runtime_id: RuntimeId::new("rt"),
-        outbound_tx,
-        close_signal_tx: watch::channel(None).0,
-    });
-    plane.state.write().workers.insert("worker".into(), slot);
-    (plane, rx)
+    }
 }
 
 fn gc() -> StorageGcRequest {
