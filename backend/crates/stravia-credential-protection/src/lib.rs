@@ -331,20 +331,26 @@ impl ReversibleRedaction {
                 custom,
                 disabled: policy.disabled_rules,
             };
-            // 目的地址可能到 guest 内部才确定。预检可能追加到正文的路由头，
-            // 不改写原生身份，也不把头部命中登记为可恢复的用户输入。
-            let header_start = texts.len();
-            texts.extend(
-                request
-                    .items
-                    .iter()
-                    .filter_map(|item| item.agent_message_ref()?.projection_header()),
-            );
+            // 原生 AgentMessage 编码器原样发送 author/recipient；不能依赖 projection_header，
+            // 因为它可能因正文前缀返回 None，且会改写空白与 '='。
+            let routing_start = texts.len();
+            for item in &request.items {
+                if let Some(message) = item.agent_message_ref()
+                    && !message.is_sealed()
+                {
+                    if let Some(author) = &message.author {
+                        texts.push(author.clone());
+                    }
+                    if let Some(recipient) = &message.recipient {
+                        texts.push(recipient.clone());
+                    }
+                }
+            }
             let found = detection::detect(texts, rules).await?;
             if found
                 .iter()
                 .flat_map(|credential| &credential.findings)
-                .any(|finding| finding.source_index >= header_start)
+                .any(|finding| finding.source_index >= routing_start)
             {
                 return Err(RedactionError::InvalidText);
             }
@@ -603,6 +609,7 @@ impl ReversibleRedaction {
 mod tests {
     use super::*;
     use store::RuleIds;
+    use stravia_runtime_contract::protocol::ir::{AiItem, ContentBlock, MessageContent};
 
     fn mapping(rule_ids: &[&str]) -> Mapping {
         Mapping {
@@ -621,6 +628,129 @@ mod tests {
             ),
             last_detected_at: 0,
         }
+    }
+
+    struct ProtectHost;
+
+    #[async_trait::async_trait]
+    impl RedactionHost for ProtectHost {
+        async fn policy(&self) -> Result<RedactionPolicy, RedactionError> {
+            Ok(RedactionPolicy {
+                enabled: true,
+                disabled_rules: Arc::default(),
+                retention: std::time::Duration::from_secs(3600),
+                project_id: None,
+                global_custom_rule_overrides: Arc::default(),
+            })
+        }
+    }
+
+    struct EmptyProtectStore;
+
+    #[async_trait::async_trait]
+    impl MappingStore for EmptyProtectStore {
+        async fn active(&self, _: &Principal) -> Result<MappingSnapshot, RedactionError> {
+            Ok(Arc::new(Vec::new()))
+        }
+        async fn intern(
+            &self,
+            _: &Principal,
+            _: &[DetectedSecret],
+        ) -> Result<store::InternedMappings, RedactionError> {
+            panic!("credential routing test must reject before intern")
+        }
+        async fn publish(&self, _: &Principal, _: &[String]) -> Result<(), RedactionError> {
+            Ok(())
+        }
+        async fn sweep(&self, _: i64, _: std::time::Duration) -> Result<u64, RedactionError> {
+            Ok(0)
+        }
+        async fn plaintext(&self, _: &str) -> Result<Option<String>, RedactionError> {
+            Ok(None)
+        }
+    }
+
+    async fn protect_redaction() -> ReversibleRedaction {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE credential_custom_rules (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, enabled INTEGER NOT NULL, spec TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, project_id TEXT)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        ReversibleRedaction::new(
+            Arc::new(ProtectHost),
+            Arc::new(EmptyProtectStore),
+            Arc::new(SqlCustomRuleStore::sqlite(pool)),
+        )
+    }
+
+    fn agent_request(author: &str, recipient: &str, sealed: bool) -> AiRequest {
+        use stravia_runtime_contract::protocol::ir::{AgentMessageBlock, AgentMessagePart, Role};
+        AiRequest::new(
+            "model",
+            vec![AiItem {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::AgentMessage(Box::new(
+                    AgentMessageBlock {
+                        id: None,
+                        author: Some(author.into()),
+                        recipient: Some(recipient.into()),
+                        content: if sealed {
+                            vec![AgentMessagePart::EncryptedContent(
+                                "sk-proj-credential-in-sealed-content".into(),
+                            )]
+                        } else {
+                            vec![AgentMessagePart::Text("From: ordinary body prefix".into())]
+                        },
+                    },
+                ))]),
+                tool_calls: None,
+                tool_call_id: None,
+                meta: None,
+            }],
+        )
+    }
+
+    #[tokio::test]
+    async fn protect_agent_message_routing_is_fail_closed_and_sealed_is_consistent() {
+        let redaction = protect_redaction().await;
+        let principal = Principal::new("key-1");
+        let secret = "ghp_9Er8nQ3wM0tY5bS7uL4oG6xI2kC1dZaVfJpH";
+        for (author, recipient) in [(secret, "/root"), ("/root", secret)] {
+            let mut request = Arc::new(agent_request(author, recipient, false));
+            let result = redaction.protect(&principal, &mut request, None).await;
+            let error = match result {
+                Ok(_) => panic!("credential routing must be rejected"),
+                Err(error) => error,
+            };
+            assert!(matches!(error, RedactionError::InvalidText));
+            assert!(!format!("{error:?}").contains(secret));
+        }
+        for (author, recipient) in [("/root", "/root"), ("/root", "/root/landscape")] {
+            let mut request = Arc::new(agent_request(author, recipient, false));
+            redaction
+                .protect(&principal, &mut request, None)
+                .await
+                .unwrap();
+        }
+
+        let mut sealed = agent_request(secret, secret, true);
+        let mut sealed_for_protect = Arc::new(sealed.clone());
+        redaction
+            .protect(&principal, &mut sealed_for_protect, None)
+            .await
+            .unwrap();
+        assert!(
+            sealed_for_protect.items[0]
+                .agent_message_ref()
+                .unwrap()
+                .is_sealed()
+        );
+        assert!(text::redact_request(&mut sealed, &[], |_| true).is_ok());
     }
 
     #[test]
