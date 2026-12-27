@@ -577,7 +577,7 @@ fn captured_http(raw: &[u8]) -> (String, serde_json::Value) {
     (head.to_owned(), body)
 }
 
-async fn gateway_with_captured_model(
+pub(super) async fn gateway_with_captured_model(
     model_name: &str,
     bind_key: bool,
 ) -> (

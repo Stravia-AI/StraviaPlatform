@@ -73,8 +73,6 @@ pub struct AttemptFailureSignal {
     pub kind: AiErrorKind,
     pub client_output_committed: bool,
     pub retry_after: Option<Duration>,
-    pub now_ms: u64,
-    pub jitter_sample: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -1503,12 +1501,20 @@ impl RouteAttemptPolicy {
         target: &SelectedTarget,
         failure: AttemptFailureSignal,
     ) -> AttemptFailureDisposition {
+        self.record_failure_at(target, failure, self.state.now_ms(), rand::random())
+    }
+
+    fn record_failure_at(
+        &mut self,
+        target: &SelectedTarget,
+        failure: AttemptFailureSignal,
+        now_ms: u64,
+        jitter_sample: f64,
+    ) -> AttemptFailureDisposition {
         let AttemptFailureSignal {
             kind,
             client_output_committed,
             retry_after,
-            now_ms,
-            jitter_sample,
         } = failure;
         if matches!(
             kind,
@@ -1568,8 +1574,6 @@ impl RouteAttemptPolicy {
         target: &SelectedTarget,
         error: &TaskError,
         client_output_committed: bool,
-        now_ms: u64,
-        jitter_sample: f64,
     ) -> AttemptFailureDisposition {
         match error.effective_category() {
             TaskErrorCategory::CapacityOrState => {
@@ -1586,8 +1590,6 @@ impl RouteAttemptPolicy {
                     kind: AiErrorKind::ServerError,
                     client_output_committed,
                     retry_after: error.retry_after_ms.map(Duration::from_millis),
-                    now_ms,
-                    jitter_sample,
                 },
             ),
         }
@@ -2630,30 +2632,30 @@ mod tests {
         let flaky = policy.next_healthy().expect("first Target");
         assert_eq!(flaky.provider_id().unwrap().as_str(), "flaky");
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &flaky,
                 AttemptFailureSignal {
                     kind: AiErrorKind::Timeout,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 10,
-                    jitter_sample: 1.0,
                 },
+                10,
+                1.0,
             ),
             AttemptFailureDisposition::RetrySame {
                 delay: Duration::from_millis(3_150)
             }
         );
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &flaky,
                 AttemptFailureSignal {
                     kind: AiErrorKind::Timeout,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 1_000,
-                    jitter_sample: 1.0,
                 },
+                1_000,
+                1.0,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
@@ -2695,15 +2697,15 @@ mod tests {
         let first = policy.next_healthy().expect("primary Target");
         assert_eq!(first.provider_id().unwrap().as_str(), "primary");
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &first,
                 AttemptFailureSignal {
                     kind: AiErrorKind::Unknown,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 10,
-                    jitter_sample: 0.5,
                 },
+                10,
+                0.5,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
@@ -2734,15 +2736,15 @@ mod tests {
         let flaky = policy.next_healthy().expect("first Target");
         for delay_ms in [3_150, 6_300, 12_600, 25_200, 50_400] {
             assert_eq!(
-                policy.record_failure(
+                policy.record_failure_at(
                     &flaky,
                     AttemptFailureSignal {
                         kind: AiErrorKind::ServerError,
                         client_output_committed: false,
                         retry_after: None,
-                        now_ms: 0,
-                        jitter_sample: 1.0,
                     },
+                    0,
+                    1.0,
                 ),
                 AttemptFailureDisposition::RetrySame {
                     delay: Duration::from_millis(delay_ms),
@@ -2750,15 +2752,15 @@ mod tests {
             );
         }
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &flaky,
                 AttemptFailureSignal {
                     kind: AiErrorKind::ServerError,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 0,
-                    jitter_sample: 1.0,
                 },
+                0,
+                1.0,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
@@ -2781,13 +2783,7 @@ mod tests {
             let flaky = policy.next_healthy().expect("first Target");
             for delay_ms in expected_ms {
                 assert_eq!(
-                    policy.record_failure(
-                        &flaky,
-                        AttemptFailureSignal {
-                            jitter_sample: sample,
-                            ..failure_at(AiErrorKind::ServerError, 0)
-                        },
-                    ),
+                    policy.record_failure_at(&flaky, failure(AiErrorKind::ServerError), 0, sample,),
                     AttemptFailureDisposition::RetrySame {
                         delay: Duration::from_millis(delay_ms),
                     },
@@ -2810,30 +2806,30 @@ mod tests {
         );
         let first = policy.next_healthy().expect("first Target");
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &first,
                 AttemptFailureSignal {
                     kind: AiErrorKind::RateLimitError,
                     client_output_committed: false,
                     retry_after: Some(Duration::from_secs(9)),
-                    now_ms: 0,
-                    jitter_sample: 0.0,
                 },
+                0,
+                0.0,
             ),
             AttemptFailureDisposition::RetrySame {
                 delay: Duration::from_secs(9)
             }
         );
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &first,
                 AttemptFailureSignal {
                     kind: AiErrorKind::QuotaExceeded,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 0,
-                    jitter_sample: 0.0,
                 },
+                0,
+                0.0,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
@@ -2923,12 +2919,14 @@ mod tests {
                     );
                 } else {
                     assert_eq!(
-                        policy.record_failure(
+                        policy.record_failure_at(
                             &limited,
                             AttemptFailureSignal {
                                 retry_after: Some(retry_after),
-                                ..failure_at(kind, 0)
+                                ..failure(kind)
                             },
+                            0,
+                            0.0,
                         ),
                         if cooling {
                             AttemptFailureDisposition::TryNextTarget
@@ -2982,15 +2980,15 @@ mod tests {
         );
         let first = policy.next_healthy().expect("first Target");
         assert_eq!(
-            policy.record_failure(
+            policy.record_failure_at(
                 &first,
                 AttemptFailureSignal {
                     kind: AiErrorKind::ServerError,
                     client_output_committed: true,
                     retry_after: None,
-                    now_ms: 0,
-                    jitter_sample: 0.0,
                 },
+                0,
+                0.0,
             ),
             AttemptFailureDisposition::Stop
         );
@@ -2999,15 +2997,15 @@ mod tests {
             AiErrorKind::ContentFiltered,
         ] {
             assert_eq!(
-                policy.record_failure(
+                policy.record_failure_at(
                     &first,
                     AttemptFailureSignal {
                         kind,
                         client_output_committed: false,
                         retry_after: None,
-                        now_ms: 0,
-                        jitter_sample: 0.0,
                     },
+                    0,
+                    0.0,
                 ),
                 AttemptFailureDisposition::Stop
             );
@@ -3028,15 +3026,15 @@ mod tests {
             let mut policy = policy_at(&state, &targets, 0);
             let first = policy.next_healthy().expect("first Target");
             assert_eq!(
-                policy.record_failure(
+                policy.record_failure_at(
                     &first,
                     AttemptFailureSignal {
                         kind: kind.clone(),
                         client_output_committed: false,
                         retry_after: None,
-                        now_ms: 0,
-                        jitter_sample: 0.0,
                     },
+                    0,
+                    0.0,
                 ),
                 AttemptFailureDisposition::TryNextTarget,
                 "{kind}"
@@ -3072,15 +3070,15 @@ mod tests {
                     "{kind} #{attempt}"
                 );
                 assert_eq!(
-                    policy.record_failure(
+                    policy.record_failure_at(
                         &denied,
                         AttemptFailureSignal {
                             kind: kind.clone(),
                             client_output_committed: false,
                             retry_after: None,
-                            now_ms: attempt * 1_000,
-                            jitter_sample: 0.0,
                         },
+                        attempt * 1_000,
+                        0.0,
                     ),
                     AttemptFailureDisposition::TryNextTarget,
                     "{kind} #{attempt}"
@@ -3115,13 +3113,11 @@ mod tests {
         )
     }
 
-    fn failure_at(kind: AiErrorKind, now_ms: u64) -> AttemptFailureSignal {
+    fn failure(kind: AiErrorKind) -> AttemptFailureSignal {
         AttemptFailureSignal {
             kind,
             client_output_committed: false,
             retry_after: None,
-            now_ms,
-            jitter_sample: 0.0,
         }
     }
 
@@ -3144,12 +3140,12 @@ mod tests {
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         for _ in 0..2 {
             assert!(matches!(
-                request.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+                request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
                 AttemptFailureDisposition::RetrySame { .. }
             ));
         }
         assert_eq!(
-            request.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3167,7 +3163,7 @@ mod tests {
         let mut first = policy_at(&state, &targets, 0);
         let selected = first.next_healthy().expect("target");
         assert!(matches!(
-            first.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            first.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::RetrySame { .. }
         ));
         drop(first);
@@ -3190,7 +3186,7 @@ mod tests {
         let selected = request.next_healthy().expect("target after success");
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         assert!(matches!(
-            request.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::RetrySame { .. }
         ));
         drop(request);
@@ -3201,7 +3197,7 @@ mod tests {
         let mut last = policy_at(&state, &targets, 0);
         let selected = last.next_healthy().expect("last available attempt");
         assert_eq!(
-            last.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            last.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3247,7 +3243,7 @@ mod tests {
         let mut request = policy_at(&state, &targets, 0);
         assert_eq!(next_provider(&mut request).as_deref(), Some("recovering"));
         assert!(matches!(
-            request.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::RetrySame { .. }
         ));
         assert!(!state.try_record_recovery_failure("recovering:model", 0, 2, 120_000));
@@ -3256,7 +3252,7 @@ mod tests {
             TargetRuntimeState::Available
         );
         assert_eq!(
-            request.record_failure(&selected, failure_at(AiErrorKind::Timeout, 0)),
+            request.record_failure_at(&selected, failure(AiErrorKind::Timeout), 0, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3274,7 +3270,7 @@ mod tests {
         let mut opener = policy_at(&state, &targets, 10_000);
         let selected = opener.next_healthy().expect("initial target");
         assert_eq!(
-            opener.record_failure(&selected, failure_at(AiErrorKind::QuotaExceeded, 10_000)),
+            opener.record_failure_at(&selected, failure(AiErrorKind::QuotaExceeded), 10_000, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         (state, targets)
@@ -3291,7 +3287,7 @@ mod tests {
         let selected = probe.next_healthy().expect("probe");
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         assert_eq!(
-            probe.record_failure(&selected, failure_at(AiErrorKind::Timeout, 11_000)),
+            probe.record_failure_at(&selected, failure(AiErrorKind::Timeout), 11_000, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3309,7 +3305,12 @@ mod tests {
         let selected = second_probe.next_healthy().expect("next probe");
         assert_eq!(selected.provider_id().unwrap().as_str(), "recovering");
         assert_eq!(
-            second_probe.record_failure(&selected, failure_at(AiErrorKind::InvalidRequest, 12_000)),
+            second_probe.record_failure_at(
+                &selected,
+                failure(AiErrorKind::InvalidRequest),
+                12_000,
+                0.0
+            ),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3434,11 +3435,11 @@ mod tests {
         let original_epoch = old.current_epoch();
         let selected = opener.next_healthy().expect("concurrent request");
         assert!(matches!(
-            old.record_failure(&old_target, failure_at(AiErrorKind::Timeout, 10_000)),
+            old.record_failure_at(&old_target, failure(AiErrorKind::Timeout), 10_000, 0.0),
             AttemptFailureDisposition::RetrySame { .. }
         ));
         assert_eq!(
-            opener.record_failure(&selected, failure_at(AiErrorKind::QuotaExceeded, 10_000)),
+            opener.record_failure_at(&selected, failure(AiErrorKind::QuotaExceeded), 10_000, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert!(old.retry_current());
@@ -3451,7 +3452,7 @@ mod tests {
         );
         let exception_epoch = old.current_epoch();
         assert_eq!(
-            old.record_failure(&old_target, failure_at(AiErrorKind::Timeout, 10_001)),
+            old.record_failure_at(&old_target, failure(AiErrorKind::Timeout), 10_001, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         state
@@ -3474,7 +3475,7 @@ mod tests {
         let mut opener = policy_at(&state, &targets, 10_000);
         let selected = opener.next_healthy().expect("target");
         assert_eq!(
-            opener.record_failure(&selected, failure_at(AiErrorKind::Timeout, 10_000)),
+            opener.record_failure_at(&selected, failure(AiErrorKind::Timeout), 10_000, 0.0),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
@@ -3535,15 +3536,15 @@ mod tests {
         let recovering = opener.next_healthy().expect("first Target");
         assert_eq!(recovering.provider_id().unwrap().as_str(), "recovering");
         assert_eq!(
-            opener.record_failure(
+            opener.record_failure_at(
                 &recovering,
                 AttemptFailureSignal {
                     kind: AiErrorKind::ServiceUnavailable,
                     client_output_committed: false,
                     retry_after: None,
-                    now_ms: 0,
-                    jitter_sample: 0.0,
                 },
+                0,
+                0.0,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
@@ -3963,6 +3964,49 @@ mod tests {
     }
 
     #[test]
+    fn audio_worker_cooldown_expires_after_configured_seconds() {
+        use stravia_worker_contract::{TaskError, TaskErrorCode};
+        for purpose in [RoutePurpose::AudioSpeech, RoutePurpose::AudioTranscription] {
+            let mut target = worker_target("audio", "engine", "model", 1);
+            target.target_retry_budget = 0;
+            target.target_cooldown_ms = 30_000;
+            let key = persisted_target_key(&target);
+            let snapshot = RouteSchedulingSnapshot {
+                worker_targets: HashMap::from([(
+                    key.clone(),
+                    worker_sched_state(true, 1, false, 1),
+                )]),
+                ..Default::default()
+            };
+            let state = RoutePolicyState::default();
+            let mut policy = RouteAttemptPolicy::new(
+                "traffic_equalization",
+                &[target],
+                context_for_purpose(purpose, 10_000),
+                &snapshot,
+                state.clone(),
+            );
+            let selected = policy.next_healthy().expect("audio");
+            assert_eq!(
+                policy.record_worker_failure(
+                    &selected,
+                    &TaskError::new(TaskErrorCode::ExecutionFailed, "failed"),
+                    false
+                ),
+                AttemptFailureDisposition::TryNextTarget
+            );
+            assert_eq!(
+                state.target_status_at(&key, 39_999).cooldown_remaining_ms,
+                Some(1)
+            );
+            assert_eq!(
+                state.target_status_at(&key, 40_000).state,
+                TargetRuntimeState::HalfOpen
+            );
+        }
+    }
+
+    #[test]
     fn record_worker_failure_four_category_isolation() {
         use stravia_worker_contract::{TaskError, TaskErrorCode};
 
@@ -4003,8 +4047,6 @@ mod tests {
                     &selected,
                     &TaskError::new(code, "busy/draining"),
                     false,
-                    1_000,
-                    0.0,
                 ),
                 AttemptFailureDisposition::TryNextTarget
             );
@@ -4039,8 +4081,6 @@ mod tests {
                     &selected,
                     &TaskError::new(code, "non-hardware stop"),
                     false,
-                    2_000,
-                    0.0,
                 ),
                 AttemptFailureDisposition::Stop
             );
@@ -4064,8 +4104,6 @@ mod tests {
                 &selected,
                 &TaskError::new(TaskErrorCode::EngineCrashed, "segfault"),
                 false,
-                3_000,
-                0.0,
             ),
             AttemptFailureDisposition::RetrySame { .. }
         ));
@@ -4078,13 +4116,11 @@ mod tests {
                 &selected,
                 &TaskError::new(TaskErrorCode::Oom, "cuda oom"),
                 false,
-                3_100,
-                0.0,
             ),
             AttemptFailureDisposition::TryNextTarget
         );
         assert_eq!(
-            state.target_status_at(&k_primary, 3_100),
+            state.target_status_at(&k_primary, 3_000),
             TargetRuntimeStatus {
                 state: TargetRuntimeState::CoolingDown,
                 cooldown_remaining_ms: Some(30_000),
@@ -4106,8 +4142,6 @@ mod tests {
                 &selected,
                 &TaskError::new(TaskErrorCode::ExecutionFailed, "stream abort"),
                 true,
-                4_000,
-                0.0,
             ),
             AttemptFailureDisposition::Stop
         );

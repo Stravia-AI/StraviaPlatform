@@ -6,7 +6,7 @@
 //! - `StraviaGenerate(type: "speech")` (non-streaming execution into `ArtifactStore`
 //!   via `PUT /worker/v1/transfers/{token}` with `ADR-0082` cancellation hooks).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -34,18 +34,15 @@ use crate::interaction_observation::{
     ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent, RunObserver,
     RunOutcome,
 };
-use crate::model_turn::provider::{AttemptCostContext, AttemptObservation};
-use crate::pricing::WorkerCostConfig;
+use crate::model_turn::provider::AttemptObservation;
 use crate::proxy::ingress::admission::{Admission, QuotaError, RouteError};
 use crate::proxy::security::ClientCredential;
-use crate::router::RouteSelector;
-use crate::router::selector::{
-    AttemptFailureDisposition, RouteAttemptPolicy, SelectedTarget, selected_target_key,
-};
+use crate::router::worker::{WorkerAttempt, WorkerDispatch, WorkerSend};
 use crate::rpm::RootRequest;
+use stravia_worker::types::WorkerModelRecord;
 use stravia_worker::{
     IssueUploadGrantRequest, OpenStreamRequest, OpenedCoreStream, WorkerControlPlane,
-    WorkerRuntimeView, WorkerStreamFrame, WorkerStreamOpenError,
+    WorkerStreamFrame, WorkerStreamOpenError,
 };
 
 pub const MAX_SPEECH_INPUT_CHARS: usize = 4096;
@@ -269,6 +266,8 @@ impl AudioSpeechError {
 
     pub fn from_model_turn_error(error: ModelTurnError) -> Self {
         match error.code.as_str() {
+            "internal_error" => Self::internal(error.message),
+            "unsupported_parameter" => Self::unsupported_parameter("model", error.message),
             "worker_slot_busy" => Self::service_unavailable("worker_slot_busy", error.message),
             "worker_queue_full" => Self::rate_limited("worker_queue_full", error.message),
             "model_unavailable" | "no_eligible_target" => {
@@ -821,14 +820,16 @@ impl Drop for OwnedRunFinalizer {
     }
 }
 
-struct WorkerTargetContext {
+enum SpeechOutput {
+    Stream(Box<StartedStreamingAttempt>),
+    Buffered(NonStreamingOutcome),
+}
+struct ReadySpeech {
+    output: SpeechOutput,
+    worker: WorkerAttempt,
     worker_id: String,
-    worker_name: String,
-    engine_id: String,
-    model_id: String,
-    capabilities: ModelCapabilityMetadata,
-    defaults: WorkerTtsVoiceDefaults,
-    worker_cost: WorkerCostConfig,
+    voice: String,
+    attempt: AttemptObservation,
 }
 
 /// Core reusable TTS gateway and artifact execution service.
@@ -1053,197 +1054,77 @@ impl AudioSpeechService {
         };
 
         let mut turn_obs = SpeechTurnObservation::new(observer.clone(), &route);
-        let selector = self.build_selector();
-        let mut excluded = HashSet::new();
-        let mut saw_non_worker_target = false;
-
-        'targets: loop {
-            let mut policy = match selector
-                .select_independent_with_worker_queue(
-                    &self.gateway.model_cache,
-                    &self.gateway.rpm_admission,
-                    root,
-                    principal,
-                    &route.id,
-                    0,
-                    false,
-                    observer.as_ref(),
-                    &excluded,
-                    &HashSet::new(),
-                    &cancellation,
-                    &deadline,
-                )
-                .await
-            {
-                Ok(policy) => policy,
-                Err(_) if saw_non_worker_target => {
-                    return Err(AudioSpeechError::unsupported_parameter(
-                        "model",
-                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
-                    ));
-                }
-                Err(err) => return Err(AudioSpeechError::from_model_turn_error(err)),
-            };
-
-            let Some(selected) = policy.next_healthy() else {
-                if saw_non_worker_target {
-                    return Err(AudioSpeechError::unsupported_parameter(
-                        "model",
-                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
-                    ));
-                }
-                return Err(AudioSpeechError::service_unavailable(
-                    "no_eligible_target",
-                    "No eligible target available for audio_speech route",
-                ));
-            };
-            let target_key = selected_target_key(&selected);
-            if selected.destination.as_worker().is_none() {
-                saw_non_worker_target = true;
-                policy.skip_current();
-                excluded.insert(target_key);
-                continue 'targets;
-            }
-
-            let target_ctx = self.load_worker_target_context(&selected).await?;
-            let resolved_voice = validate_worker_target_capabilities(
+        let mut dispatch = WorkerDispatch::new(
+            &self.gateway,
+            &route,
+            principal,
+            root,
+            observer,
+            turn_obs.model_turn_id.clone(),
+            cancellation.clone(),
+            deadline.clone(),
+            AudioSpeechError::from_model_turn_error,
+        );
+        let ReadySpeech {
+            output,
+            worker,
+            voice: resolved_voice,
+            attempt,
+            ..
+        } = self
+            .start_speech(
+                &mut dispatch,
+                principal,
                 &validated,
-                &target_ctx.capabilities,
-                &target_ctx.defaults,
-            )?;
-
-            loop {
-                if self
-                    .gateway
-                    .rpm_admission
-                    .try_record_worker_send_if_limited(&selected.destination)
-                    .is_err()
-                {
-                    policy.skip_current();
-                    excluded.insert(target_key);
-                    continue 'targets;
+                true,
+                &cancellation,
+                &deadline,
+                None,
+            )
+            .await?;
+        let SpeechOutput::Buffered(NonStreamingOutcome::Uploaded {
+            artifact_id,
+            mime_type,
+            size_bytes,
+            usage,
+        }) = output
+        else {
+            unreachable!("artifact task requires upload receipt")
+        };
+        let audio_duration_ms = match usage.audio_duration_ms {
+            Some(ms) => Some(ms),
+            None => match self.read_artifact_bytes(principal, &artifact_id).await {
+                Ok(bytes) => crate::audio_transcription::container::sniff_audio_duration_ms(
+                    &bytes, size_bytes,
+                )
+                .and_then(|ms| u64::try_from(ms).ok()),
+                Err(err) => {
+                    tracing::debug!(
+                        artifact_id = %artifact_id.as_str(),
+                        error = %err.message,
+                        "failed to read speech artifact bytes for duration sniffing"
+                    );
+                    None
                 }
-
-                let attempt = self.start_worker_attempt(
-                    observer.clone(),
-                    &turn_obs.model_turn_id,
-                    &selected,
-                    &target_ctx,
-                    &route,
-                    "worker_tts_artifact",
-                );
-
-                match self
-                    .run_non_streaming_worker_task(
-                        principal,
-                        &target_ctx,
-                        &validated,
-                        &resolved_voice,
-                        &cancellation,
-                        &deadline,
-                    )
-                    .await
-                {
-                    Ok(NonStreamingOutcome::Uploaded {
-                        artifact_id,
-                        mime_type,
-                        size_bytes,
-                        usage,
-                    }) => {
-                        let audio_duration_ms = match usage.audio_duration_ms {
-                            Some(ms) => Some(ms),
-                            None => match self.read_artifact_bytes(principal, &artifact_id).await {
-                                Ok(bytes) => {
-                                    crate::audio_transcription::container::sniff_audio_duration_ms(
-                                        &bytes, size_bytes,
-                                    )
-                                    .and_then(|ms| u64::try_from(ms).ok())
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        artifact_id = %artifact_id.as_str(),
-                                        error = %err.message,
-                                        "failed to read speech artifact bytes for duration sniffing"
-                                    );
-                                    None
-                                }
-                            },
-                        };
-                        let confirmed = ConfirmedUsage {
-                            input_characters: Some(validated.input_characters),
-                            audio_duration_ms: audio_duration_ms
-                                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-                            ..Default::default()
-                        };
-                        attempt.confirm_confirmed_usage(confirmed);
-                        attempt.finish("completed", Some(200), None, None, None);
-                        record_worker_success(&mut policy, &selected).await;
-                        turn_obs.finish("completed");
-                        return Ok(SpeechArtifactResult {
-                            artifact_id,
-                            mime_type,
-                            size_bytes,
-                            audio_duration_ms,
-                            input_characters: validated.input_characters,
-                            voice_used: resolved_voice,
-                        });
-                    }
-                    Ok(NonStreamingOutcome::Inline { .. }) => {
-                        let err = TaskError::new(
-                            TaskErrorCode::TransferFailed,
-                            "Worker returned inline payload instead of upload_receipt for artifact speech task",
-                        );
-                        attempt.finish(
-                            "failed",
-                            Some(502),
-                            Some(err.code.as_str().to_owned()),
-                            None,
-                            None,
-                        );
-                        match record_worker_fail(&mut policy, &selected, &err, false) {
-                            AttemptFailureDisposition::RetrySame { delay } => {
-                                wait_retry_delay(delay, &cancellation, &deadline).await?;
-                                continue;
-                            }
-                            AttemptFailureDisposition::TryNextTarget => {
-                                excluded.insert(target_key);
-                                continue 'targets;
-                            }
-                            AttemptFailureDisposition::Stop => {
-                                return Err(AudioSpeechError::from_task_error(&err));
-                            }
-                        }
-                    }
-                    Err(task_err) => {
-                        let status = AudioSpeechError::from_task_error(&task_err).status_code;
-                        attempt.finish(
-                            if task_err.code == TaskErrorCode::Cancelled {
-                                "cancelled"
-                            } else {
-                                "failed"
-                            },
-                            Some(status),
-                            Some(task_err.code.as_str().to_owned()),
-                            None,
-                            None,
-                        );
-                        match record_worker_fail(&mut policy, &selected, &task_err, false) {
-                            AttemptFailureDisposition::RetrySame { delay } => {
-                                wait_retry_delay(delay, &cancellation, &deadline).await?;
-                                continue;
-                            }
-                            AttemptFailureDisposition::TryNextTarget => {
-                                excluded.insert(target_key);
-                                continue 'targets;
-                            }
-                            AttemptFailureDisposition::Stop => {
-                                return Err(AudioSpeechError::from_task_error(&task_err));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+            },
+        };
+        let confirmed = ConfirmedUsage {
+            input_characters: Some(validated.input_characters),
+            audio_duration_ms: audio_duration_ms.map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+            ..Default::default()
+        };
+        attempt.confirm_confirmed_usage(confirmed);
+        attempt.finish("completed", Some(200), None, None, None);
+        worker.success().await;
+        turn_obs.finish("completed");
+        Ok(SpeechArtifactResult {
+            artifact_id,
+            mime_type,
+            size_bytes,
+            audio_duration_ms,
+            input_characters: validated.input_characters,
+            voice_used: resolved_voice,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1259,431 +1140,236 @@ impl AudioSpeechService {
         deadline: Deadline,
     ) -> Result<SpeechDelivery, AudioSpeechError> {
         let mut turn_obs = SpeechTurnObservation::new(observer.clone(), route);
-        let selector = self.build_selector();
-        let mut excluded = HashSet::new();
-        let mut saw_non_worker_target = false;
+        let mut dispatch = WorkerDispatch::new(
+            &self.gateway,
+            route,
+            principal,
+            root,
+            observer.clone(),
+            turn_obs.model_turn_id.clone(),
+            cancellation.clone(),
+            deadline.clone(),
+            AudioSpeechError::from_model_turn_error,
+        );
+        let ReadySpeech {
+            output,
+            worker,
+            worker_id,
+            attempt,
+            ..
+        } = self
+            .start_speech(
+                &mut dispatch,
+                principal,
+                &validated,
+                false,
+                &cancellation,
+                &deadline,
+                run_finalizer.as_mut(),
+            )
+            .await?;
+        match output {
+            SpeechOutput::Stream(started) => {
+                let StartedStreamingAttempt {
+                    task_id,
+                    first_chunk,
+                    eof_audio_duration_ms,
+                    stream_already_eof,
+                    opened_stream,
+                    task_handle,
+                } = *started;
+                // First audio chunk received -> Client Output Commit boundary!
+                let first_chunk_ms = Some(attempt.elapsed_ms());
+                attempt.record_first_token();
+                if let Some(obs) = &observer {
+                    obs.record(RunEvent::ClientOutputCommitted);
+                }
 
-        'targets: loop {
-            let mut policy = match selector
-                .select_independent_with_worker_queue(
-                    &self.gateway.model_cache,
-                    &self.gateway.rpm_admission,
-                    root,
-                    principal,
-                    &route.id,
-                    0,
-                    false,
-                    observer.as_ref(),
-                    &excluded,
-                    &HashSet::new(),
-                    &cancellation,
-                    &deadline,
+                let content_type = match validated.stream_format {
+                    SpeechStreamFormat::Audio => validated.response_format.mime_type(),
+                    SpeechStreamFormat::Sse => "text/event-stream",
+                };
+
+                let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+                let registry = self.gateway.worker_control_plane.clone();
+                let stream_format = validated.stream_format;
+                let input_characters = validated.input_characters;
+                let finalizer = run_finalizer.take();
+
+                tokio::spawn(async move {
+                    drive_committed_tts_stream(
+                        tx,
+                        registry,
+                        worker_id,
+                        task_id,
+                        stream_format,
+                        input_characters,
+                        first_chunk,
+                        eof_audio_duration_ms,
+                        stream_already_eof,
+                        opened_stream,
+                        task_handle,
+                        cancellation,
+                        worker,
+                        attempt,
+                        turn_obs,
+                        finalizer,
+                        first_chunk_ms,
+                    )
+                    .await;
+                });
+
+                Ok(SpeechDelivery::Stream {
+                    content_type,
+                    stream: SpeechByteStream { rx },
+                })
+            }
+            SpeechOutput::Buffered(outcome) => {
+                let (bytes, usage) = match outcome {
+                    NonStreamingOutcome::Uploaded {
+                        artifact_id, usage, ..
+                    } => {
+                        let bytes = self.read_artifact_bytes(principal, &artifact_id).await?;
+                        (bytes, usage)
+                    }
+                    NonStreamingOutcome::Inline { bytes, usage } => (bytes, usage),
+                };
+
+                let first_byte_ms = Some(attempt.elapsed_ms());
+                attempt.record_first_token();
+                if let Some(obs) = &observer {
+                    obs.record(RunEvent::ClientOutputCommitted);
+                }
+                let confirmed = ConfirmedUsage {
+                    input_characters: Some(validated.input_characters),
+                    audio_duration_ms: usage
+                        .audio_duration_ms
+                        .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+                    ..Default::default()
+                };
+                attempt.confirm_confirmed_usage(confirmed);
+                attempt.finish("completed", Some(200), None, first_byte_ms, None);
+                worker.success().await;
+                turn_obs.finish("completed");
+                if let Some(mut fin) = run_finalizer.take() {
+                    fin.finish("completed", true, None);
+                }
+
+                Ok(SpeechDelivery::Buffered {
+                    content_type: validated.response_format.mime_type(),
+                    bytes,
+                })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_speech(
+        &self,
+        dispatch: &mut WorkerDispatch<'_, AudioSpeechError>,
+        principal: &Principal,
+        validated: &ValidatedSpeechRequest,
+        artifact: bool,
+        cancellation: &CancellationToken,
+        deadline: &Deadline,
+        mut finalizer: Option<&mut OwnedRunFinalizer>,
+    ) -> Result<ReadySpeech, AudioSpeechError> {
+        loop {
+            let ready = dispatch
+                .next(None, |model| {
+                    validate_worker_target_capabilities(
+                        validated,
+                        &model.capabilities,
+                        &WorkerTtsVoiceDefaults::from_defaults_json(&model.defaults_json),
+                    )
+                    .map(Some)
+                })
+                .await?;
+            let streaming = !artifact && ready.model.capabilities.supports_streaming;
+            let protocol = if artifact {
+                "worker_tts_artifact"
+            } else if validated.stream_format == SpeechStreamFormat::Sse {
+                "worker_tts_sse"
+            } else if streaming {
+                "worker_tts_stream"
+            } else {
+                "worker_tts_transfer"
+            };
+            let attempt =
+                dispatch.observe(&ready.attempt, &ready.model, ready.observation, protocol);
+            let voice = ready.validated;
+            let result = if streaming {
+                self.try_start_streaming_attempt(
+                    &ready.model,
+                    ready.send,
+                    validated,
+                    &voice,
+                    cancellation,
+                    deadline,
                 )
                 .await
-            {
-                Ok(policy) => policy,
-                Err(_) if saw_non_worker_target => {
-                    return Err(AudioSpeechError::unsupported_parameter(
-                        "model",
-                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
-                    ));
-                }
-                Err(err) => return Err(AudioSpeechError::from_model_turn_error(err)),
+                .map(|started| started.map(|s| SpeechOutput::Stream(Box::new(s))))
+            } else {
+                self.run_non_streaming_worker_task(
+                    principal, &ready.model, ready.send, validated, &voice, cancellation, deadline,
+                )
+                .await
+                .and_then(|outcome| match outcome {
+                    Some(NonStreamingOutcome::Inline { .. }) if artifact => Err(TaskError::new(
+                        TaskErrorCode::TransferFailed,
+                        "Worker returned inline payload instead of upload_receipt for artifact speech task",
+                    )),
+                    other => Ok(other.map(SpeechOutput::Buffered)),
+                })
             };
-
-            let Some(selected) = policy.next_healthy() else {
-                if saw_non_worker_target {
-                    return Err(AudioSpeechError::unsupported_parameter(
-                        "model",
-                        "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
-                    ));
+            match result {
+                Ok(Some(output)) => {
+                    return Ok(ReadySpeech {
+                        output,
+                        worker: ready.attempt,
+                        worker_id: ready.model.worker_id,
+                        voice,
+                        attempt,
+                    });
                 }
-                return Err(AudioSpeechError::service_unavailable(
-                    "no_eligible_target",
-                    "No eligible target available for audio_speech route",
-                ));
-            };
-            let target_key = selected_target_key(&selected);
-            if selected.destination.as_worker().is_none() {
-                saw_non_worker_target = true;
-                policy.skip_current();
-                excluded.insert(target_key);
-                continue 'targets;
-            }
-
-            let target_ctx = self.load_worker_target_context(&selected).await?;
-            let resolved_voice = validate_worker_target_capabilities(
-                &validated,
-                &target_ctx.capabilities,
-                &target_ctx.defaults,
-            )?;
-
-            loop {
-                if self
-                    .gateway
-                    .rpm_admission
-                    .try_record_worker_send_if_limited(&selected.destination)
-                    .is_err()
-                {
-                    policy.skip_current();
-                    excluded.insert(target_key);
-                    continue 'targets;
+                Ok(None) => {
+                    ready.attempt.unsent();
+                    attempt.finish("cancelled", None, Some("not_sent".into()), None, None);
                 }
-
-                let attempt = self.start_worker_attempt(
-                    observer.clone(),
-                    &turn_obs.model_turn_id,
-                    &selected,
-                    &target_ctx,
-                    route,
-                    if validated.stream_format == SpeechStreamFormat::Sse {
-                        "worker_tts_sse"
-                    } else if target_ctx.capabilities.supports_streaming {
-                        "worker_tts_stream"
+                Err(error) => {
+                    let mapped = AudioSpeechError::from_task_error(&error);
+                    let status = if error.code == TaskErrorCode::Cancelled {
+                        "cancelled"
                     } else {
-                        "worker_tts_transfer"
-                    },
-                );
-
-                if target_ctx.capabilities.supports_streaming {
-                    match self
-                        .try_start_streaming_attempt(
-                            &target_ctx,
-                            &validated,
-                            &resolved_voice,
-                            &cancellation,
-                            &deadline,
-                        )
-                        .await
-                    {
-                        Ok(StartedStreamingAttempt {
-                            task_id,
-                            first_chunk,
-                            eof_audio_duration_ms,
-                            stream_already_eof,
-                            opened_stream,
-                            task_handle,
-                        }) => {
-                            // First audio chunk received -> Client Output Commit boundary!
-                            let first_chunk_ms = Some(attempt.elapsed_ms());
-                            attempt.record_first_token();
-                            if let Some(obs) = &observer {
-                                obs.record(RunEvent::ClientOutputCommitted);
-                            }
-
-                            let content_type = match validated.stream_format {
-                                SpeechStreamFormat::Audio => validated.response_format.mime_type(),
-                                SpeechStreamFormat::Sse => "text/event-stream",
-                            };
-
-                            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
-                            let registry = self.gateway.worker_control_plane.clone();
-                            let worker_id = target_ctx.worker_id.clone();
-                            let stream_format = validated.stream_format;
-                            let input_characters = validated.input_characters;
-                            let finalizer = run_finalizer.take();
-
-                            tokio::spawn(async move {
-                                drive_committed_tts_stream(
-                                    tx,
-                                    registry,
-                                    worker_id,
-                                    task_id,
-                                    stream_format,
-                                    input_characters,
-                                    first_chunk,
-                                    eof_audio_duration_ms,
-                                    stream_already_eof,
-                                    opened_stream,
-                                    task_handle,
-                                    cancellation,
-                                    policy,
-                                    selected,
-                                    attempt,
-                                    turn_obs,
-                                    finalizer,
-                                    first_chunk_ms,
-                                )
-                                .await;
-                            });
-
-                            return Ok(SpeechDelivery::Stream {
-                                content_type,
-                                stream: SpeechByteStream { rx },
-                            });
+                        "failed"
+                    };
+                    attempt.finish(
+                        status,
+                        Some(mapped.status_code),
+                        Some(error.code.as_str().to_owned()),
+                        None,
+                        None,
+                    );
+                    if let Err(err) = dispatch.failed(ready.attempt, &error, mapped).await {
+                        if let Some(fin) = finalizer.as_mut() {
+                            fin.finish(status, false, Some(error.code.as_str().to_owned()));
                         }
-                        Err(task_err) => {
-                            // Failed BEFORE first byte committed to client -> eligible for retry/failover!
-                            let status = AudioSpeechError::from_task_error(&task_err).status_code;
-                            attempt.finish(
-                                if task_err.code == TaskErrorCode::Cancelled {
-                                    "cancelled"
-                                } else {
-                                    "failed"
-                                },
-                                Some(status),
-                                Some(task_err.code.as_str().to_owned()),
-                                None,
-                                None,
-                            );
-                            match record_worker_fail(&mut policy, &selected, &task_err, false) {
-                                AttemptFailureDisposition::RetrySame { delay } => {
-                                    wait_retry_delay(delay, &cancellation, &deadline).await?;
-                                    continue;
-                                }
-                                AttemptFailureDisposition::TryNextTarget => {
-                                    excluded.insert(target_key);
-                                    continue 'targets;
-                                }
-                                AttemptFailureDisposition::Stop => {
-                                    if let Some(mut fin) = run_finalizer.take() {
-                                        fin.finish(
-                                            if task_err.code == TaskErrorCode::Cancelled {
-                                                "cancelled"
-                                            } else {
-                                                "failed"
-                                            },
-                                            false,
-                                            Some(task_err.code.as_str().to_owned()),
-                                        );
-                                    }
-                                    return Err(AudioSpeechError::from_task_error(&task_err));
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // Non-streaming Worker model (`stream_format == "audio"` guaranteed by validation).
-                    match self
-                        .run_non_streaming_worker_task(
-                            principal,
-                            &target_ctx,
-                            &validated,
-                            &resolved_voice,
-                            &cancellation,
-                            &deadline,
-                        )
-                        .await
-                    {
-                        Ok(outcome) => {
-                            let (bytes, usage) = match outcome {
-                                NonStreamingOutcome::Uploaded {
-                                    artifact_id, usage, ..
-                                } => {
-                                    let bytes =
-                                        self.read_artifact_bytes(principal, &artifact_id).await?;
-                                    (bytes, usage)
-                                }
-                                NonStreamingOutcome::Inline { bytes, usage } => (bytes, usage),
-                            };
-
-                            let first_byte_ms = Some(attempt.elapsed_ms());
-                            attempt.record_first_token();
-                            if let Some(obs) = &observer {
-                                obs.record(RunEvent::ClientOutputCommitted);
-                            }
-                            let confirmed = ConfirmedUsage {
-                                input_characters: Some(validated.input_characters),
-                                audio_duration_ms: usage
-                                    .audio_duration_ms
-                                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
-                                ..Default::default()
-                            };
-                            attempt.confirm_confirmed_usage(confirmed);
-                            attempt.finish("completed", Some(200), None, first_byte_ms, None);
-                            record_worker_success(&mut policy, &selected).await;
-                            turn_obs.finish("completed");
-                            if let Some(mut fin) = run_finalizer.take() {
-                                fin.finish("completed", true, None);
-                            }
-
-                            return Ok(SpeechDelivery::Buffered {
-                                content_type: validated.response_format.mime_type(),
-                                bytes,
-                            });
-                        }
-                        Err(task_err) => {
-                            let status = AudioSpeechError::from_task_error(&task_err).status_code;
-                            attempt.finish(
-                                if task_err.code == TaskErrorCode::Cancelled {
-                                    "cancelled"
-                                } else {
-                                    "failed"
-                                },
-                                Some(status),
-                                Some(task_err.code.as_str().to_owned()),
-                                None,
-                                None,
-                            );
-                            match record_worker_fail(&mut policy, &selected, &task_err, false) {
-                                AttemptFailureDisposition::RetrySame { delay } => {
-                                    wait_retry_delay(delay, &cancellation, &deadline).await?;
-                                    continue;
-                                }
-                                AttemptFailureDisposition::TryNextTarget => {
-                                    excluded.insert(target_key);
-                                    continue 'targets;
-                                }
-                                AttemptFailureDisposition::Stop => {
-                                    if let Some(mut fin) = run_finalizer.take() {
-                                        fin.finish(
-                                            if task_err.code == TaskErrorCode::Cancelled {
-                                                "cancelled"
-                                            } else {
-                                                "failed"
-                                            },
-                                            false,
-                                            Some(task_err.code.as_str().to_owned()),
-                                        );
-                                    }
-                                    return Err(AudioSpeechError::from_task_error(&task_err));
-                                }
-                            }
-                        }
+                        return Err(err);
                     }
                 }
             }
         }
     }
 
-    fn build_selector(&self) -> RouteSelector {
-        RouteSelector::new(
-            self.gateway.storage.clone(),
-            self.gateway.cache_affinity.clone(),
-            self.gateway.generation_chains.continuation_lookup(),
-            self.gateway.route_policy_state.clone(),
-            self.gateway.custom_currency.clone(),
-        )
-        .with_worker_runtime_view(self.gateway.worker_control_plane.clone())
-    }
-
-    async fn load_worker_target_context(
-        &self,
-        selected: &SelectedTarget,
-    ) -> Result<WorkerTargetContext, AudioSpeechError> {
-        let Some((worker_id, engine_id, model_id)) = selected.destination.as_worker() else {
-            return Err(AudioSpeechError::unsupported_parameter(
-                "model",
-                "Non-worker audio_speech targets are not yet supported by this gateway endpoint",
-            ));
-        };
-
-        let worker = self
-            .gateway
-            .storage
-            .workers()
-            .get_worker(worker_id.as_str())
-            .await
-            .map_err(|e| AudioSpeechError::internal(format!("failed to load worker: {e}")))?
-            .ok_or_else(|| {
-                AudioSpeechError::service_unavailable(
-                    "model_unavailable",
-                    format!("Worker '{}' not found", worker_id.as_str()),
-                )
-            })?;
-
-        let persisted_model = self
-            .gateway
-            .storage
-            .workers()
-            .get_worker_model(worker_id.as_str(), engine_id.as_str(), model_id.as_str())
-            .await
-            .map_err(|e| AudioSpeechError::internal(format!("failed to load worker model: {e}")))?;
-
-        let runtime_snapshot = self
-            .gateway
-            .worker_control_plane
-            .worker_runtime_state(worker_id.as_str());
-
-        let live_caps = runtime_snapshot.as_ref().and_then(|snap| {
-            snap.models
-                .iter()
-                .find(|m| {
-                    m.engine_id.as_str() == engine_id.as_str()
-                        && m.model_id.as_str() == model_id.as_str()
-                })
-                .map(|m| m.capabilities.clone())
-        });
-
-        let capabilities = live_caps
-            .or_else(|| persisted_model.as_ref().map(|m| m.capabilities.clone()))
-            .ok_or_else(|| {
-                AudioSpeechError::service_unavailable(
-                    "model_unavailable",
-                    format!(
-                        "Worker model '{}/{}' metadata unavailable",
-                        engine_id.as_str(),
-                        model_id.as_str()
-                    ),
-                )
-            })?;
-
-        let defaults = persisted_model
-            .as_ref()
-            .map(|m| WorkerTtsVoiceDefaults::from_defaults_json(&m.defaults_json))
-            .unwrap_or_default();
-
-        let model_cost_str = persisted_model
-            .as_ref()
-            .and_then(|m| m.cost_config_json.as_ref())
-            .map(|v| v.to_string());
-        let worker_cost_str = worker.cost_config_json.as_ref().map(|v| v.to_string());
-        let worker_cost =
-            WorkerCostConfig::resolve(model_cost_str.as_deref(), worker_cost_str.as_deref())
-                .unwrap_or(WorkerCostConfig::Untracked);
-
-        Ok(WorkerTargetContext {
-            worker_id: worker_id.as_str().to_owned(),
-            worker_name: worker.name,
-            engine_id: engine_id.as_str().to_owned(),
-            model_id: model_id.as_str().to_owned(),
-            capabilities,
-            defaults,
-            worker_cost,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_worker_attempt(
-        &self,
-        observer: Option<RunObserver>,
-        model_turn_id: &str,
-        selected: &SelectedTarget,
-        target_ctx: &WorkerTargetContext,
-        route: &RouteConfig,
-        protocol: &str,
-    ) -> AttemptObservation {
-        let cost_basis = target_ctx.worker_cost.cost_basis();
-        AttemptObservation::new_worker(
-            observer,
-            model_turn_id.to_owned(),
-            selected_target_key(selected),
-            target_ctx.worker_id.clone(),
-            target_ctx.worker_name.clone(),
-            target_ctx.engine_id.clone(),
-            target_ctx.model_id.clone(),
-            protocol.to_owned(),
-            format!("worker://{}", target_ctx.worker_id),
-            AttemptCostContext {
-                pricing: None,
-                worker_cost: Some(target_ctx.worker_cost.clone()),
-                cost_basis,
-                billing: route.billing.clone(),
-                billable: true,
-                currency: self.gateway.custom_currency_snapshot(),
-                route_purpose: route.purpose,
-            },
-        )
-    }
-
     async fn try_start_streaming_attempt(
         &self,
-        target_ctx: &WorkerTargetContext,
+        target_ctx: &WorkerModelRecord,
+        send: WorkerSend<'_>,
         validated: &ValidatedSpeechRequest,
         resolved_voice: &str,
         cancellation: &CancellationToken,
         deadline: &Deadline,
-    ) -> Result<StartedStreamingAttempt, TaskError> {
+    ) -> Result<Option<StartedStreamingAttempt>, TaskError> {
         if cancellation.is_cancelled() {
             return Err(TaskError::new(
                 TaskErrorCode::Cancelled,
@@ -1738,19 +1424,18 @@ impl AudioSpeechService {
             }),
         };
 
-        let mut task_handle = match self
-            .gateway
-            .worker_control_plane
-            .submit_task(&target_ctx.worker_id, submit)
+        let mut task_handle = match send
+            .submit(&target_ctx.worker_id, submit, cancellation, deadline)
             .await
         {
-            Ok(h) => h,
-            Err(err) => {
-                let _ = opened_stream.stream.sink.close().await;
-                return Err(err.to_task_error());
+            Some(Ok(handle)) => handle,
+            other => {
+                if let Err(err) = opened_stream.stream.sink.close().await {
+                    tracing::debug!(error=%err,"failed to close unsent speech stream");
+                }
+                return other.transpose().map(|_| None);
             }
         };
-
         // Wait for the first binary audio chunk BEFORE committing to the client.
         // Any failure before the first byte leaves `client_output_committed == false`
         // so the router can fail over cleanly to another Worker target.
@@ -1797,14 +1482,14 @@ impl AudioSpeechService {
                 frame = opened_stream.stream.source.recv() => {
                     match frame {
                         Ok(Some(WorkerStreamFrame::Binary(chunk))) if !chunk.is_empty() => {
-                            return Ok(StartedStreamingAttempt {
+                            return Ok(Some(StartedStreamingAttempt {
                                 task_id,
                                 first_chunk: Some(chunk),
                                 eof_audio_duration_ms,
                                 stream_already_eof: false,
                                 opened_stream,
                                 task_handle,
-                            });
+                            }));
                         }
                         Ok(Some(WorkerStreamFrame::Binary(_))) => {
                             // Ignore empty binary keepalive frames.
@@ -1819,14 +1504,14 @@ impl AudioSpeechService {
                                     }
                                     StreamControlMessage::StreamEof(eof) => {
                                         eof_audio_duration_ms = eof.audio_duration_ms;
-                                        return Ok(StartedStreamingAttempt {
+                                        return Ok(Some(StartedStreamingAttempt {
                                             task_id,
                                             first_chunk: None,
                                             eof_audio_duration_ms,
                                             stream_already_eof: true,
                                             opened_stream,
                                             task_handle,
-                                        });
+                                        }));
                                     }
                                 }
                             }
@@ -1857,15 +1542,17 @@ impl AudioSpeechService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_non_streaming_worker_task(
         &self,
         principal: &Principal,
-        target_ctx: &WorkerTargetContext,
+        target_ctx: &WorkerModelRecord,
+        send: WorkerSend<'_>,
         validated: &ValidatedSpeechRequest,
         resolved_voice: &str,
         cancellation: &CancellationToken,
         deadline: &Deadline,
-    ) -> Result<NonStreamingOutcome, TaskError> {
+    ) -> Result<Option<NonStreamingOutcome>, TaskError> {
         if cancellation.is_cancelled() {
             return Err(TaskError::new(
                 TaskErrorCode::Cancelled,
@@ -1923,13 +1610,13 @@ impl AudioSpeechService {
             }),
         };
 
-        let task_handle = self
-            .gateway
-            .worker_control_plane
-            .submit_task(&target_ctx.worker_id, submit)
+        let Some(task_handle) = send
+            .submit(&target_ctx.worker_id, submit, cancellation, deadline)
             .await
-            .map_err(|e| e.to_task_error())?;
-
+            .transpose()?
+        else {
+            return Ok(None);
+        };
         let outcome = tokio::select! {
             biased;
             _ = cancellation.cancelled() => {
@@ -2017,12 +1704,12 @@ impl AudioSpeechService {
                         )
                     };
 
-                    Ok(NonStreamingOutcome::Uploaded {
+                    Ok(Some(NonStreamingOutcome::Uploaded {
                         artifact_id,
                         mime_type: resolved_mime,
                         size_bytes: resolved_size,
                         usage,
-                    })
+                    }))
                 }
                 TaskResultOutput::Inline { payload, .. } => {
                     let b64 = payload
@@ -2041,10 +1728,10 @@ impl AudioSpeechService {
                             format!("Invalid base64 in inline TTS payload: {e}"),
                         )
                     })?;
-                    Ok(NonStreamingOutcome::Inline {
+                    Ok(Some(NonStreamingOutcome::Inline {
                         bytes: Bytes::from(decoded),
                         usage,
-                    })
+                    }))
                 }
                 TaskResultOutput::Streamed { .. } => Err(TaskError::new(
                     TaskErrorCode::ExecutionFailed,
@@ -2139,8 +1826,7 @@ async fn drive_committed_tts_stream(
     mut opened_stream: OpenedCoreStream,
     mut task_handle: stravia_worker::WorkerTaskHandle,
     cancellation: CancellationToken,
-    mut policy: RouteAttemptPolicy,
-    selected: SelectedTarget,
+    worker: WorkerAttempt,
     attempt: AttemptObservation,
     mut turn_obs: SpeechTurnObservation,
     mut run_finalizer: Option<OwnedRunFinalizer>,
@@ -2264,7 +1950,7 @@ async fn drive_committed_tts_stream(
             None,
         );
         // Client output was already committed: record failure for cooldown tracking, never failover.
-        let _ = record_worker_fail(&mut policy, &selected, &err, true);
+        worker.committed_failure(&err);
         turn_obs.finish("failed");
         if let Some(mut fin) = run_finalizer.take() {
             fin.finish("failed", true, Some(err.code.as_str().to_owned()));
@@ -2293,7 +1979,7 @@ async fn drive_committed_tts_stream(
                     first_chunk_ms,
                     None,
                 );
-                let _ = record_worker_fail(&mut policy, &selected, &error, true);
+                worker.committed_failure(&error);
                 turn_obs.finish("failed");
                 if let Some(mut fin) = run_finalizer.take() {
                     fin.finish("failed", true, Some(error.code.as_str().to_owned()));
@@ -2311,7 +1997,7 @@ async fn drive_committed_tts_stream(
     };
     attempt.confirm_confirmed_usage(confirmed);
     attempt.finish("completed", Some(200), None, first_chunk_ms, None);
-    record_worker_success(&mut policy, &selected).await;
+    worker.success().await;
     turn_obs.finish("completed");
     if let Some(mut fin) = run_finalizer.take() {
         fin.finish("completed", true, None);
@@ -2346,60 +2032,6 @@ async fn cancel_committed_stream(
     if let Some(mut fin) = run_finalizer.take() {
         fin.finish("cancelled", true, Some("caller_disconnected".to_owned()));
     }
-}
-
-async fn wait_retry_delay(
-    delay: Duration,
-    cancellation: &CancellationToken,
-    deadline: &Deadline,
-) -> Result<(), AudioSpeechError> {
-    if delay.is_zero() {
-        return Ok(());
-    }
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(AudioSpeechError {
-            status_code: 499,
-            error_type: "invalid_request_error",
-            code: "cancelled",
-            param: None,
-            message: "Request cancelled".to_owned(),
-        }),
-        () = deadline.wait() => Err(AudioSpeechError {
-            status_code: 504,
-            error_type: "server_error",
-            code: "deadline_exceeded",
-            param: None,
-            message: "Request deadline exceeded".to_owned(),
-        }),
-        () = tokio::time::sleep(delay) => Ok(()),
-    }
-}
-
-async fn record_worker_success(policy: &mut RouteAttemptPolicy, selected: &SelectedTarget) {
-    let target_key = selected_target_key(selected);
-    policy
-        .state()
-        .record_success(policy.context(), &target_key, policy.current_epoch())
-        .await;
-    policy.accept_current();
-}
-
-fn record_worker_fail(
-    policy: &mut RouteAttemptPolicy,
-    selected: &SelectedTarget,
-    error: &TaskError,
-    client_output_committed: bool,
-) -> AttemptFailureDisposition {
-    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-    let jitter_sample: f64 = rand::random();
-    policy.record_worker_failure(
-        selected,
-        error,
-        client_output_committed,
-        now_ms,
-        jitter_sample,
-    )
 }
 
 fn remaining_timeout_ms(deadline: &Deadline) -> u64 {

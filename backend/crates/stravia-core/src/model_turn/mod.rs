@@ -9,6 +9,7 @@ mod capability;
 mod live;
 pub(crate) mod preparer;
 pub(crate) mod provider;
+mod provider_route;
 pub(crate) mod support;
 
 /// 同目标可重试的瞬时 HTTP 状态码集合，主模型循环与独立能力路径共享。
