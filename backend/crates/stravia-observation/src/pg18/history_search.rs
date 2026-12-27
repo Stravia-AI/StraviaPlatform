@@ -11,7 +11,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Row};
-use stravia_db::{CE_GIN_PARTITION_TABLES, DbPool, PartitionMaintainer};
+use stravia_db::{CE_GIN_PARTITION_TABLES, DbPool};
 use stravia_runtime_contract::protocol::ir::{AiItem, content::item_content_units};
 
 use crate::{
@@ -274,10 +274,6 @@ impl PgTsvectorSearchBackend {
         Self { pool }
     }
 
-    fn maintainer(&self) -> PartitionMaintainer {
-        PartitionMaintainer::new(self.pool.direct().clone())
-    }
-
     pub(crate) async fn consume(pool: &PgPool, key: InteractionKey<'_>) -> Result<usize> {
         // 竞争者可能只看到了当前批次的前缀。必须从胜者留下的水位重读，不能误报已追平。
         for _ in 0..3 {
@@ -494,7 +490,7 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
             (1..=9999).contains(&day.year()) && day < Utc::now().date_naive(),
             "invalid history prune date"
         );
-        let maintainer = self.maintainer();
+        let maintainer = self.pool.partition_maintainer();
         let suffix = day.format("%Y%m%d");
         let source = format!("observation_events_p{suffix}");
         ensure!(
@@ -535,7 +531,8 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
 
     async fn clean_active_pending_lists(&self) -> Result<usize> {
         Ok(self
-            .maintainer()
+            .pool
+            .partition_maintainer()
             .clean_gin_pending_lists(CE_GIN_PARTITION_TABLES)
             .await?
             .cleaned_indexes

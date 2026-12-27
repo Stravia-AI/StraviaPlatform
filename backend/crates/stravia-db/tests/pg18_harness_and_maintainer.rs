@@ -12,7 +12,7 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use sqlx_pg as sqlx;
 use stravia_db::partition_maintainer::{
     CE_GIN_PARTITION_TABLES, CE_MONTHLY_DETACH_ORDER, CE_MONTHLY_PARTITION_TABLES,
-    LeaderRunOutcome, PartitionMaintainer, PartitionMaintainerConfig, PartitionMaintenancePlan,
+    LeaderRunOutcome, PartitionMaintainerConfig, PartitionMaintenancePlan,
 };
 use stravia_db::test_harness::{LocalPg18Cluster, TemplateDb};
 use stravia_db::{ListenStatus, PgNotifyHub, PgNotifySignal};
@@ -53,6 +53,22 @@ impl TestClusterGuard {
     fn admin_url(&self) -> &str {
         &self.admin_url
     }
+}
+
+#[tokio::test]
+#[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
+async fn partition_maintenance_survives_closed_primary() {
+    let cluster = TestClusterGuard::acquire();
+    let url = cluster.admin_url();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let config = stravia_db::PgPoolConfig::server(url)
+        .with_direct_url(format!("{url}{sep}connect_timeout=5"));
+    let pool = stravia_db::DbPool::connect(config).await.unwrap();
+    assert!(pool.has_dedicated_direct_pool());
+    pool.primary().close().await;
+    let maintainer = pool.partition_maintainer();
+    maintainer.list_child_partitions("pg_class").await.unwrap();
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -228,7 +244,7 @@ async fn pg18_partition_maintainer_gin_stats_monthly_and_leader_exclusivity() {
         .expect("create TemplateDb");
     let iso = tpl.clone_isolated().await.expect("clone isolated db");
     let pool = iso.pool();
-    let maintainer = PartitionMaintainer::new(pool.direct().clone());
+    let maintainer = pool.partition_maintainer();
 
     // 1. 验证 PG 18.7 对分区父表虚拟 GIN 索引直接调 gin_clean_pending_list 必然报错，
     //    而 PartitionMaintainer::clean_gin_pending_lists 经 pg_inherits 定位叶子索引全部成功！

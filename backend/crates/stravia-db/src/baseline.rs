@@ -80,7 +80,8 @@ pub fn ce_baseline_sha256() -> String {
     sha256_hex(CE_BASELINE_V2_SQL)
 }
 
-/// 只读核对完整 CE 迁移账本。调用方先检查账本存在性，避免在空库上触发迁移。
+/// 仅供 `legacy_upgrade` 在已持锁的独立会话中核对；该调用迁移后收回可见性。
+/// 其他调用方使用 [`DbPool::check_ce_migrations_applied`]。
 pub async fn check_ce_migrations_applied(conn: &mut PgConnection) -> Result<bool, DbError> {
     static EXPECTED: std::sync::LazyLock<Vec<(i64, String)>> = std::sync::LazyLock::new(|| {
         CE_MIGRATIONS

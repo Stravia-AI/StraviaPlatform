@@ -14,7 +14,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
-use stravia_db::{DbPool, PartitionMaintainer, PartitionMaintenancePlan, PgPoolConfig};
+use stravia_db::{DbPool, PartitionMaintenancePlan, PgPoolConfig};
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 pub enum MigrationSource<'a> {
@@ -272,7 +272,7 @@ async fn execute(
         .await
         .map_err(|_| MigrationError::database("Cannot connect to PostgreSQL 18 target"))?;
     let mut db = pool
-        .primary()
+        .direct()
         .acquire()
         .await
         .context("Cannot acquire target connection")?;
@@ -300,7 +300,7 @@ async fn execute(
             .map_err(|_| MigrationError::database("failed to apply CE baseline"))?;
     }
     ensure!(
-        stravia_db::baseline::check_ce_migrations_applied(&mut db)
+        pool.check_ce_migrations_applied()
             .await
             .map_err(|_| MigrationError::database("target CE migration ledger unavailable"))?,
         "target CE migration mismatch"
@@ -418,7 +418,7 @@ async fn execute(
 }
 async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> Result<()> {
     progress.check()?;
-    let maintainer = PartitionMaintainer::new(pool.primary().clone());
+    let maintainer = pool.partition_maintainer();
     let plan = PartitionMaintenancePlan::ce_default();
     // 同一交互后续可能产生新的事件和检索片段。保留其共分区组，不填充历史空窗。
     let days: Vec<NaiveDate> = sqlx::query_scalar(

@@ -20,7 +20,7 @@ async fn shared_worker_storage_contract() -> anyhow::Result<()> {
 
     let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let pool = db.pool().primary();
-    let partitions = stravia_db::PartitionMaintainer::new(pool.clone());
+    let partitions = db.pool().partition_maintainer();
     for spec in stravia_db::CE_MONTHLY_PARTITION_TABLES {
         if spec.parent_table.starts_with("worker_telemetry_") {
             partitions
