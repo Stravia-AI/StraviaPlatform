@@ -23,6 +23,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const STOP_TIMEOUT: Duration = Duration::from_secs(8);
+// 暂存集群首次停机要同步新建表和分区的大量文件，不能复用 UI 退出预算。
+const MIGRATION_FAST_STOP_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct PgSidecarSupervisor {
     root: PathBuf,
     bin: PathBuf,
@@ -415,14 +419,14 @@ impl PgSidecarSupervisor {
         #[cfg(unix)]
         {
             ensure!(
-                self.stop(data, pid, "fast").await?,
+                self.stop(data, pid, "fast", STOP_TIMEOUT).await?,
                 "residual PostgreSQL did not stop"
             );
             Ok(())
         }
     }
 
-    async fn stop(&self, data: &Path, pid: u32, mode: &str) -> Result<bool> {
+    async fn stop(&self, data: &Path, pid: u32, mode: &str, budget: Duration) -> Result<bool> {
         ensure!(
             postmaster_pid(data)? == pid,
             "PostgreSQL PID changed; refusing to signal"
@@ -432,7 +436,8 @@ impl PgSidecarSupervisor {
                 .arg("stop")
                 .arg("-D")
                 .arg(data)
-                .args(["-m", mode, "-t", "8"]),
+                .args(["-m", mode, "-t"])
+                .arg(budget.as_secs().to_string()),
             "pg_ctl stop",
         )
         .await?;
@@ -452,9 +457,14 @@ impl PgSidecarSupervisor {
         if let Some(status) = tree.wait().now_or_never() {
             bail!("PostgreSQL already exited: {}", status?);
         }
-        for mode in ["fast", "immediate"] {
-            let stop = self.stop(&pg.layout.data, pg.state.last_pid, mode);
-            match timeout(Duration::from_secs(9), stop).await {
+        let fast = if pg.layout.migrating {
+            MIGRATION_FAST_STOP_TIMEOUT
+        } else {
+            STOP_TIMEOUT
+        };
+        for (mode, budget) in [("fast", fast), ("immediate", STOP_TIMEOUT)] {
+            let stop = self.stop(&pg.layout.data, pg.state.last_pid, mode, budget);
+            match timeout(budget + Duration::from_secs(1), stop).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => tracing::warn!(mode, "pg_ctl stop failed"),
                 Ok(Err(error)) => tracing::warn!(mode,%error,"cannot run pg_ctl stop"),

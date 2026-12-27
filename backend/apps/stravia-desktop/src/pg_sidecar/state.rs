@@ -73,8 +73,20 @@ pub(super) struct Layout {
     pub data: PathBuf,
     pub run: PathBuf,
     state: PathBuf,
-    migrating: bool,
-    _lock: File,
+    pub(super) migrating: bool,
+    _lock: SupervisorLock,
+}
+
+// Unix 的 O_CLOEXEC 只在 exec 时生效。显式解锁，不让并发 fork 继承的
+// 文件描述符在 Layout 销毁后继续占有 flock，阻碍发布时重新取得锁。
+struct SupervisorLock(File);
+
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "could not unlock PostgreSQL supervisor lock");
+        }
+    }
 }
 
 impl Layout {
@@ -124,10 +136,11 @@ impl Layout {
             .open(lock_path)?;
         lock.try_lock()
             .context("PostgreSQL sidecar already supervised")?;
+        let lock = SupervisorLock(lock);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+            lock.0.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
         if let Some(meta) = metadata(&data)? {
             ensure!(meta.is_dir(), "invalid sidecar directory");
@@ -329,6 +342,23 @@ impl Layout {
         File::open(self.data.parent().context("missing pg-data")?)?.sync_all()?;
         Ok(())
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn supervisor_unlocks_even_with_an_inherited_file_description() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let layout = Layout::prepare(root.path())?;
+    // dup 和 fork 一样引用同一 open file description，确定性模拟尚未 exec 的子进程。
+    let inherited = layout._lock.0.try_clone()?;
+    assert!(
+        matches!(Layout::prepare(root.path()), Err(error) if error.to_string().contains("already supervised"))
+    );
+    drop(layout);
+    let replacement = Layout::prepare(root.path())?;
+    drop(inherited);
+    drop(replacement);
+    Ok(())
 }
 
 #[cfg(test)]

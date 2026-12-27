@@ -35,6 +35,17 @@ impl UpgradeFailure {
             report_path: None,
         }
     }
+    // 诊断目录可能含第三方文件，只记录符合编排器命名约定的文件名，不记录用户路径。
+    pub(crate) fn report_name(&self) -> Option<&str> {
+        let name = self.report_path.as_deref()?.file_name()?.to_str()?;
+        let (timestamp, id) = name
+            .strip_prefix("migration-v2-report-")?
+            .strip_suffix(".json")?
+            .split_once('-')?;
+        chrono::NaiveDateTime::parse_from_str(timestamp, REPORT_TIMESTAMP).ok()?;
+        (Uuid::parse_str(id).ok()?.to_string() == id).then_some(name)
+    }
+
     pub(crate) fn unsupported_gateway() -> Self {
         Self::new(
             "unsupported",
@@ -127,6 +138,8 @@ fn reports(dir: &Path) -> io::Result<BTreeSet<PathBuf>> {
     Ok(paths)
 }
 
+const REPORT_TIMESTAMP: &str = "%Y%m%dT%H%M%S%fZ";
+
 fn failure_report(dir: &Path, before: &BTreeSet<PathBuf>, code: &str) -> io::Result<PathBuf> {
     if let Some(path) = reports(dir)?.difference(before).next() {
         return Ok(path.clone());
@@ -135,7 +148,7 @@ fn failure_report(dir: &Path, before: &BTreeSet<PathBuf>, code: &str) -> io::Res
     fs::create_dir_all(dir)?;
     let path = dir.join(format!(
         "migration-v2-report-{}-{}.json",
-        Utc::now().format("%Y%m%dT%H%M%S%fZ"),
+        Utc::now().format(REPORT_TIMESTAMP),
         Uuid::new_v4()
     ));
     let mut options = fs::File::options();
@@ -236,23 +249,13 @@ async fn upgrade_with_space(
         },
     )
     .await;
-    let stopped = pg.shutdown().await.map_err(UpgradeFailure::sidecar)?;
-    if init_failed {
-        return Err(UpgradeFailure::new(
-            "pg_sidecar",
-            "The temporary PostgreSQL 18 database could not start.",
-        ));
-    }
-    if stopped == ShutdownOutcome::Immediate {
-        return Err(UpgradeFailure::new(
-            "pg_sidecar",
-            "The temporary PostgreSQL 18 database did not stop cleanly. It was not published.",
-        ));
-    }
-    let outcome = result?;
-    if cancelled.load(Ordering::Acquire) {
-        return Err(Error::Cancelled.into());
-    }
+    let stopped = pg.shutdown().await;
+    let outcome = finish_staging(
+        result,
+        stopped,
+        init_failed,
+        cancelled.load(Ordering::Acquire),
+    )?;
     if let Err(error) = pg.publish_migration(id, &outcome).await {
         pg.shutdown().await.map_err(UpgradeFailure::sidecar)?;
         return Err(UpgradeFailure::sidecar(error));
@@ -260,9 +263,74 @@ async fn upgrade_with_space(
     Ok(())
 }
 
+fn finish_staging<T>(
+    result: Result<T, Error>,
+    stopped: anyhow::Result<ShutdownOutcome>,
+    init_failed: bool,
+    cancelled: bool,
+) -> Result<T, UpgradeFailure> {
+    // 清理失败不能掩盖迁移主错误，也不能把用户取消变成故障报告。
+    if let Err(_) | Ok(ShutdownOutcome::Immediate) = &stopped {
+        tracing::warn!("Temporary PostgreSQL shutdown was not clean");
+    }
+    if init_failed {
+        return Err(UpgradeFailure::new(
+            "pg_sidecar",
+            "The temporary PostgreSQL 18 database could not start.",
+        ));
+    }
+    let outcome = result?;
+    if cancelled {
+        return Err(Error::Cancelled.into());
+    }
+    if stopped.map_err(UpgradeFailure::sidecar)? != ShutdownOutcome::Clean {
+        return Err(UpgradeFailure::new(
+            "pg_sidecar",
+            "The temporary PostgreSQL 18 database did not stop cleanly. It was not published.",
+        ));
+    }
+    Ok(outcome)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_cleanup_preserves_primary_error_and_requires_clean_cutover() {
+        for stopped in [
+            Ok(ShutdownOutcome::Immediate),
+            Err(anyhow::anyhow!("stop failed")),
+        ] {
+            let error = finish_staging::<()>(Err(Error::Cancelled), stopped, false, true)
+                .expect_err("cancelled");
+            assert_eq!(error.code, "cancelled");
+        }
+        let failed = Error::VerifyFailed {
+            table: "test".into(),
+            message: "mismatch".into(),
+        };
+        assert_eq!(
+            finish_staging::<()>(Err(failed), Ok(ShutdownOutcome::Immediate), false, false)
+                .expect_err("verify")
+                .code,
+            "verify_failed"
+        );
+        assert_eq!(
+            finish_staging(Ok(()), Ok(ShutdownOutcome::Immediate), false, true)
+                .expect_err("late cancellation")
+                .code,
+            "cancelled"
+        );
+        for outcome in [ShutdownOutcome::Immediate, ShutdownOutcome::AlreadyStopped] {
+            assert_eq!(
+                finish_staging(Ok(()), Ok(outcome), false, false)
+                    .expect_err("unsafe cutover")
+                    .code,
+                "pg_sidecar"
+            );
+        }
+    }
 
     struct Full;
     impl DiskSpace for Full {
@@ -284,6 +352,7 @@ mod tests {
         };
         assert_eq!(failure.code, "pg_sidecar");
         assert!(failure.details.contains("PostgreSQL 18"));
+        assert!(failure.report_name().is_some());
         let path = failure.report_path.expect("report");
         #[cfg(unix)]
         {

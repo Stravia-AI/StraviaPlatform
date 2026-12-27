@@ -90,6 +90,7 @@ async fn interrupted_wal_upgrade_retries_publishes_and_skips_completed() -> Resu
         panic!("unexpected cutover")
     };
     assert_eq!(error.code, "cancelled", "{error:?}");
+    assert!(error.report_path.is_none());
     assert_eq!(source(root)?, before);
     let data = root.join("pg-data");
     let stale = fs::read_dir(&data)?.next().context("staging")??.path();

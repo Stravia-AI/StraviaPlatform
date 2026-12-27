@@ -255,7 +255,12 @@ impl StartupController {
                 .map(|path| path.to_string_lossy().into_owned()),
         });
         drop(lifecycle);
-        self.diagnostics().record("ERROR", code, details);
+        if let Some(name) = upgrade.and_then(|error| error.report_name()) {
+            self.diagnostics()
+                .record("ERROR", code, &format!("{details} Report: {name}"));
+        } else {
+            self.diagnostics().record("ERROR", code, details);
+        }
         Some(self.snapshot())
     }
 
@@ -798,15 +803,14 @@ mod tests {
                 message: "postgres://private-marker".into(),
             },
         );
+        let report = "migration-v2-report-20261227T123456123456789Z-9ef2188c-f68e-4377-b672-5cf254c6f000.json";
         #[cfg(unix)]
         let path = {
             use std::os::unix::ffi::OsStrExt;
-            PathBuf::from(std::ffi::OsStr::from_bytes(
-                b"invalid-\xff/diagnostics/migration-v2-report-test.json",
-            ))
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"private-dir-\xff/diagnostics")).join(report)
         };
         #[cfg(not(unix))]
-        let path = PathBuf::from("diagnostics/migration-v2-report-test.json");
+        let path = PathBuf::from("private-dir/diagnostics").join(report);
         error.report_path = Some(path.clone());
         let failed = controller
             .transition_failure(StartupStage::DatabaseUpgrade, "fallback", Some(&error))
@@ -816,7 +820,8 @@ mod tests {
         assert_eq!(json["error"]["code"], "database");
         assert_eq!(json["error"]["reportPath"], path.to_string_lossy().as_ref());
         let log = fs::read_to_string(controller.diagnostics().path().expect("startup log"))?;
-        assert!(log.contains("database") && !log.contains("private-marker"));
+        assert!(log.contains("database") && log.contains(report));
+        assert!(!log.contains("private-marker") && !log.contains("private-dir"));
         assert!(!json.to_string().contains("private-marker"));
         assert!(controller.transition_progress(event).is_none());
         controller.request_shutdown();
