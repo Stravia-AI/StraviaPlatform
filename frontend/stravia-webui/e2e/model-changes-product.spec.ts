@@ -1,20 +1,13 @@
-import { test, expect } from '@playwright/test'
-import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { expect } from '@playwright/test'
+import { test, stopProxy } from './management-fixture'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import type { Provider } from '../src/lib/types'
-import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
 test('real backend records discovery, manual policy, failure and retained deleted-service history', async ({
-  context,
+  startProduct,
   page,
 }) => {
-  test.setTimeout(120_000)
-  const directory = await mkdtemp(join(tmpdir(), 'stravia-model-history-browser-'))
   let inventory = ['first-synthetic']
   let fail = false
   const upstream = createServer((request, response) => {
@@ -40,79 +33,8 @@ test('real backend records discovery, manual policy, failure and retained delete
   const address = upstream.address()
   if (!address || typeof address === 'string') throw new Error('Loopback upstream has no TCP address')
   const upstreamOrigin = `http://127.0.0.1:${address.port}`
-  const binary =
-    process.env.STRAVIA_BINARY ??
-    resolve(
-      import.meta.dirname,
-      '../../../target/test-artifacts/services',
-      process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server',
-    )
-  const server = spawn(
-    binary,
-    [
-      '--host',
-      '127.0.0.1',
-      '--port',
-      '0',
-      '--data-dir',
-      directory,
-      '--test-catalog-base-url',
-      `${upstreamOrigin}/catalog`,
-    ],
-    { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], env: productServerEnv() },
-  )
-  const closed = new Promise<void>((done) => server.once('close', () => done()))
-  const ready = new Promise<{ origin: string; token: string }>((done, reject) => {
-    let logs = ''
-    const timeout = setTimeout(() => reject(new Error('Isolated server did not become ready')), 45_000)
-    const receive = (chunk: Buffer) => {
-      logs += stripVTControlCharacters(chunk.toString())
-      const token = /Stravia setup token:\s*(\S+)/.exec(logs)?.[1]
-      const port = /(?:Stravia Server listening|startup listener opened)[^\n]*127\.0\.0\.1:(\d+)/.exec(logs)?.[1]
-      if (token && port) {
-        clearTimeout(timeout)
-        done({ origin: `http://127.0.0.1:${port}`, token })
-      }
-    }
-    server.stdout?.on('data', receive)
-    server.stderr?.on('data', receive)
-    server.once('error', (error) => {
-      clearTimeout(timeout)
-      reject(error)
-    })
-    server.once('exit', (code) => {
-      clearTimeout(timeout)
-      reject(new Error(`Server exited before readiness: ${code}`))
-    })
-  })
   try {
-    const { origin, token } = await ready
-    const api = async <T>(path: string, method = 'GET', body?: unknown): Promise<T> => {
-      const response = await context.request.fetch(`${origin}/api/v1${path}`, {
-        method,
-        headers: { 'content-type': 'application/json', 'x-stravia-csrf': '1', origin },
-        data: body,
-      })
-      if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()} ${await response.text()}`)
-      return response.status() === 204 ? (undefined as T) : (await response.json()).data
-    }
-    await api('/setup/claim', 'POST', { token })
-    await api('/setup/complete', 'POST', {
-      database: { backend: 'sqlite' },
-      username: 'admin',
-      password: 'isolated model history password',
-      client_base_url: origin,
-    })
-    await context.addInitScript(() => {
-      if (location.protocol === 'http:' || location.protocol === 'https:')
-        localStorage.setItem('stravia-locale', 'en-US')
-    })
-    await isolateUpdateCheck(context)
-    await page.goto(`${origin}/login`)
-    await page.locator('#admin-username').fill('admin')
-    await page.locator('input[autocomplete="current-password"]').fill('isolated model history password')
-    await page.locator('button[type="submit"]').click()
-    await expect(page).toHaveURL(`${origin}/projects/default`)
+    const { origin, api } = await startProduct(`${upstreamOrigin}/catalog`)
     const provider = await api<Provider>('/providers', 'POST', {
       name: 'Browser history service',
       source: {
@@ -174,19 +96,6 @@ test('real backend records discovery, manual policy, failure and retained delete
     await expect(page.getByRole('dialog')).toContainText('Browser history service')
     await expect(page.getByRole('dialog')).toContainText('Provider deleted')
   } finally {
-    // Playwright owns the context and closes it in fixture teardown, outside the
-    // test's expired timeout budget. Closing it here can replace the real error.
-    try {
-      upstream.closeAllConnections()
-      if (upstream.listening)
-        await new Promise<void>((done, reject) => upstream.close((error) => (error ? reject(error) : done())))
-    } finally {
-      if (server.exitCode === null) server.kill()
-      try {
-        await closed
-      } finally {
-        await rm(directory, { recursive: true, force: true })
-      }
-    }
+    await stopProxy(upstream)
   }
 })

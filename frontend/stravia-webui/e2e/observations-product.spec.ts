@@ -1,31 +1,15 @@
-import { test, expect } from '@playwright/test'
-import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { expect } from '@playwright/test'
+import { test, stopProxy } from './management-fixture'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { isolateUpdateCheck, productServerEnv } from './prepare-app'
+import type { ClientErrorPage, ForestPage, RootChangesPage } from '../src/lib/generated/admin/types.gen'
 
 // Uses the production setup/session APIs; even a delayed detail comes from the real server.
-test('real Chromium selects, switches and closes native HTTP observation scopes', async ({ browser }) => {
-  test.setTimeout(120_000)
-  const directory = await mkdtemp(join(tmpdir(), 'stravia-observation-browser-'))
-  const binary =
-    process.env.STRAVIA_BINARY ??
-    resolve(
-      import.meta.dirname,
-      '../../../target/release',
-      process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server',
-    )
-  const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
-    cwd: directory,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: productServerEnv(),
-  })
-  const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
-  const context = await browser.newContext()
+test('real Chromium selects, switches and closes native HTTP observation scopes', async ({
+  page,
+  context,
+  instance: ready,
+}) => {
   const provider = createServer((request, response) => {
     if (request.method === 'GET' && request.url?.endsWith('/models')) {
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -81,62 +65,10 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
   provider.listen(0, '127.0.0.1')
   await once(provider, 'listening')
   try {
-    const ready = await new Promise<{ origin: string; token: string }>((resolve, reject) => {
-      let logs = ''
-      const timeout = setTimeout(() => reject(new Error('Isolated production server did not become ready')), 45_000)
-      const receive = (chunk: Buffer) => {
-        logs += stripVTControlCharacters(chunk.toString())
-        const token = /Stravia setup token:\s*(\S+)/.exec(logs)?.[1]
-        const port = /(?:Stravia Server listening|startup listener opened)[^\n]*127\.0\.0\.1:(\d+)/.exec(logs)?.[1]
-        if (token && port) {
-          clearTimeout(timeout)
-          resolve({ origin: `http://127.0.0.1:${port}`, token })
-        }
-      }
-      server.stdout?.on('data', receive)
-      server.stderr?.on('data', receive)
-      server.once('error', (error) => {
-        clearTimeout(timeout)
-        reject(error)
-      })
-      server.once('exit', (code) => {
-        clearTimeout(timeout)
-        reject(new Error(`Server exited before readiness: ${code}`))
-      })
-    })
-    await isolateUpdateCheck(context)
-    await context.addInitScript(() => {
-      localStorage.setItem('stravia-locale', 'en-US')
-      localStorage.setItem('stravia-sidebar-state', 'expanded')
-    })
-    const page = await context.newPage()
-    await page.goto(`${ready.origin}/setup`)
-    const api = async (path: string, method = 'GET', body?: unknown) => {
-      // Setup can navigate the document while completing; the shared cookie
-      // context keeps fixture preparation independent of that document lifetime.
-      const response = await context.request.fetch(`${ready.origin}/api/v1${path}`, {
-        method,
-        headers: { 'content-type': 'application/json', 'x-stravia-csrf': '1', origin: ready.origin },
-        data: body,
-      })
-      if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()}`)
-      return response.status() === 204 ? undefined : (await response.json()).data
-    }
-    await api('/setup/claim', 'POST', { token: ready.token })
-    await api('/setup/complete', 'POST', {
-      database: { backend: 'sqlite' },
-      username: 'admin',
-      password: 'isolated observation password',
-      client_base_url: ready.origin,
-    })
-    await page.goto(`${ready.origin}/login`)
-    await page.locator('#admin-username').fill('admin')
-    await page.locator('input[autocomplete="current-password"]').fill('isolated observation password')
-    await page.locator('button[type="submit"]').click()
-    await expect(page).not.toHaveURL(`${ready.origin}/login`)
+    const { api } = ready
     const address = provider.address()
     if (!address || typeof address === 'string') throw new Error('Local provider has no TCP address')
-    const service = await api('/providers', 'POST', {
+    const service = await api<{ id: string }>('/providers', 'POST', {
       name: 'isolated synthetic provider',
       source: {
         type: 'custom',
@@ -152,18 +84,21 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       model_id: 'synthetic',
       metadata: { name: 'Browser synthetic model', modalities: { input: ['text'], output: ['text'] } },
     })
-    const model = await api('/models', 'POST', {
+    const model = await api<{ id: string }>('/models', 'POST', {
       model_id: 'browser-synthetic',
       purpose: 'inference',
       display_name: 'Browser synthetic',
       targets: [{ backend_kind: 'provider', provider_id: service.id, model: 'synthetic' }],
     })
-    const project = await api('/projects', 'POST', {
+    const project = await api<{ id: string }>('/projects', 'POST', {
       name: 'Browser inference',
       allow_all_models: false,
       model_ids: [model.id],
     })
-    const clientKey = await api('/api-keys', 'POST', { name: 'isolated inference key', project_id: project.id })
+    const clientKey = await api<{ id: string; key: string }>('/api-keys', 'POST', {
+      name: 'isolated inference key',
+      project_id: project.id,
+    })
     const expected = ['Selected A 中文 e\u0301 👩🏽‍💻', 'Selected B safe **Markdown**']
     const interactions: Array<{ id: string; text: string }> = []
     for (const text of expected) {
@@ -175,7 +110,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       let id: string | undefined
       await expect
         .poll(async () => {
-          const forest = await api(
+          const forest = await api<ForestPage>(
             `/observations/interactions?start_at=${Date.now() - 60_000}&end_at=${Date.now() + 60_000}&limit=30&model=${model.id}`,
           )
           const members = forest.roots.flatMap(
@@ -215,7 +150,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     ).toBe(true)
     await page.evaluate(() => localStorage.setItem('stravia-locale', 'en-US'))
     await page.setViewportSize({ width: 1280, height: 800 })
-    const beta = await api('/projects', 'POST', { name: 'Beta archive', allow_all_models: true })
+    const beta = await api<{ id: string }>('/projects', 'POST', { name: 'Beta archive', allow_all_models: true })
     const selected = interactions[0]
     const start = Date.now() - 300_000
     const end = Date.now() + 300_000
@@ -228,14 +163,14 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       .toBe(true)
     await api(`/api-keys/${clientKey.id}/rebind`, 'POST', { project_id: beta.id })
     const list = `/observations/interactions?${windowQuery}&api_key=${clientKey.id}&limit=1`
-    const first = await api(`${list}&project_id=${project.id}`)
+    const first = await api<ForestPage>(`${list}&project_id=${project.id}`)
     expect(first.root_total).toBe(2)
     expect(first.next_cursor).toBeTruthy()
-    const next = await api(`${list}&project_id=${project.id}&cursor=${first.next_cursor}`)
+    const next = await api<ForestPage>(`${list}&project_id=${project.id}&cursor=${first.next_cursor}`)
     expect(next.roots[0].id).not.toBe(first.roots[0].id)
-    expect((await api(`${list}&project_id=${beta.id}`)).root_total).toBe(0)
+    expect((await api<ForestPage>(`${list}&project_id=${beta.id}`)).root_total).toBe(0)
     const resource = `/observations/interactions/${selected.id}`
-    const changes = await api('/observations/interactions/changes', 'POST', {
+    const changes = await api<RootChangesPage>('/observations/interactions/changes', 'POST', {
       filters: { project_id: beta.id },
       roots: [{ root_id: first.roots[0].id, after_sequence: 0, known_interactions: [] }],
     })
@@ -278,12 +213,12 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
       })
       expect(response.ok()).toBe(false)
     }
-    const other = await api('/api-keys', 'POST', { name: 'old scope', project_id: project.id })
+    const other = await api<{ key: string }>('/api-keys', 'POST', { name: 'old scope', project_id: project.id })
     await fail(other.key, 'excluded-alpha-error')
     await fail(clientKey.key, 'included-beta-error')
     await expect(page.getByRole('table')).toContainText('included-beta-error')
     await expect(page.getByRole('table')).not.toContainText('excluded-alpha-error')
-    const errors = await api(`/observations/client-errors?${windowQuery}&project_id=${beta.id}`)
+    const errors = await api<ClientErrorPage>(`/observations/client-errors?${windowQuery}&project_id=${beta.id}`)
     expect(errors.total).toBe(1)
     const failedRequest = errors.items[0]
     expect(failedRequest.model).toBe('included-beta-error')
@@ -323,7 +258,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await expect(page.getByRole('log')).toHaveCount(0)
     // Two genuine rejected client requests create separate persisted diagnostic records.
     // No provider is needed: unknown routes are real zero-output failures, not injected observations.
-    const key = await api('/api-keys', 'POST', { name: 'isolated browser observation key' })
+    const key = await api<{ key: string }>('/api-keys', 'POST', { name: 'isolated browser observation key' })
     for (const model of ['browser-rejected-a', 'browser-rejected-b']) {
       const response = await context.request.post(`${ready.origin}/v1/responses`, {
         headers: { Authorization: `Bearer ${key.key}` },
@@ -333,7 +268,7 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     }
     await expect
       .poll(async () => {
-        const failed = await api(
+        const failed = await api<ClientErrorPage>(
           `/observations/client-errors?start_at=${Date.now() - 60_000}&end_at=${Date.now() + 60_000}&limit=30`,
         )
         return failed.items.map((item: { model: string | null }) => item.model)
@@ -361,12 +296,6 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     expect(observationRequests.some((url) => url.includes('/summary'))).toBe(false)
     expect(observationRequests.some((url) => /\/interactions\/[^/]+\/live/.test(url))).toBe(false)
   } finally {
-    await context.close()
-    provider.closeAllConnections()
-    if (provider.listening)
-      await new Promise<void>((resolve, reject) => provider.close((error) => (error ? reject(error) : resolve())))
-    if (server.exitCode === null) server.kill()
-    await closed
-    await rm(directory, { recursive: true, force: true })
+    await stopProxy(provider)
   }
 })

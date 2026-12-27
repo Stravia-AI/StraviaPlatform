@@ -1,98 +1,13 @@
-import { test as base, expect, type APIRequestContext, type BrowserContext } from '@playwright/test'
+import { expect, type APIRequestContext, type BrowserContext } from '@playwright/test'
 import { createServer } from 'node:http'
 import { createHash, randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { spawn } from 'node:child_process'
 import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { onboardCli } from './cli-onboarding'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { stripVTControlCharacters } from 'node:util'
+import { join } from 'node:path'
 import type { ApiKey, Project } from '../src/lib/types'
-import { isolateUpdateCheck, productServerEnv } from './prepare-app'
-
-const test = base.extend<{ instance: Instance }>({
-  instance: async ({ context, page }, use) => {
-    base.setTimeout(120_000)
-    const directory = await mkdtemp(join(tmpdir(), 'stravia-project-keys-'))
-    const binary =
-      process.env.STRAVIA_BINARY ??
-      resolve(
-        import.meta.dirname,
-        '../../../target/test-artifacts/services',
-        process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server',
-      )
-    const server = spawn(binary, ['--host', '127.0.0.1', '--port', '0', '--data-dir', directory], {
-      cwd: directory,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: productServerEnv(),
-    })
-    const closed = new Promise<void>((resolve) => server.once('close', () => resolve()))
-    try {
-      const ready = await new Promise<{ origin: string; token: string }>((resolve, reject) => {
-        let logs = ''
-        const timeout = setTimeout(() => reject(new Error('Isolated production server did not become ready')), 45_000)
-        const receive = (chunk: Buffer) => {
-          logs += stripVTControlCharacters(chunk.toString())
-          const token = /Stravia setup token:\s*(\S+)/.exec(logs)?.[1]
-          const port = /(?:Stravia Server listening|startup listener opened)[^\n]*127\.0\.0\.1:(\d+)/.exec(logs)?.[1]
-          if (token && port) {
-            clearTimeout(timeout)
-            resolve({ origin: `http://127.0.0.1:${port}`, token })
-          }
-        }
-        server.stdout?.on('data', receive)
-        server.stderr?.on('data', receive)
-        server.once('error', (error) => {
-          clearTimeout(timeout)
-          reject(error)
-        })
-        server.once('exit', (code) => {
-          clearTimeout(timeout)
-          reject(new Error(`Server exited before readiness: ${code}`))
-        })
-      })
-      await isolateUpdateCheck(context)
-      await context.addInitScript(() => {
-        if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
-        localStorage.setItem('stravia-sidebar-state', 'expanded')
-      })
-
-      await page.goto(`${ready.origin}/setup`)
-      const api = async (path: string, method = 'GET', body?: unknown) => {
-        // Setup can navigate the document while completing; the shared cookie
-        // context keeps fixture preparation independent of that document lifetime.
-        const response = await context.request.fetch(`${ready.origin}/api/v1${path}`, {
-          method,
-          headers: { 'content-type': 'application/json', 'x-stravia-csrf': '1', origin: ready.origin },
-          data: body,
-        })
-        if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()}`)
-        return response.status() === 204 ? undefined : (await response.json()).data
-      }
-      await api('/setup/claim', 'POST', { token: ready.token })
-      await api('/setup/complete', 'POST', {
-        database: { backend: 'sqlite' },
-        username: 'admin',
-        password: 'isolated project password',
-        client_base_url: ready.origin,
-      })
-      await page.goto(`${ready.origin}/login`)
-      await page.locator('#admin-username').fill('admin')
-      await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
-      await page.locator('button[type="submit"]').click()
-      await expect(page.locator('#admin-username')).toBeHidden()
-      const cli =
-        process.env.STRAVIA_CLI_BINARY ??
-        join(dirname(binary), process.platform === 'win32' ? 'stravia.exe' : 'stravia')
-      await use({ origin: ready.origin, api, cli })
-    } finally {
-      if (server.exitCode === null) server.kill()
-      await closed
-      await rm(directory, { recursive: true, force: true })
-    }
-  },
-})
+import { test, type Instance } from './management-fixture'
 
 async function issueCli(context: BrowserContext, request: APIRequestContext, origin: string) {
   const redirect_uri = 'http://127.0.0.1:8001/callback'
@@ -141,7 +56,11 @@ test('CLI step-up requires an independent decision for each reveal', async ({
     expect(
       (await request.post(`${root}/${id}`, { headers: { ...headers, origin, 'x-stravia-csrf': '1' }, data })).status(),
     ).toBe(401)
-    for (const invalid of [{ origin }, { origin: 'https://invalid.example', 'x-stravia-csrf': '1' }]) {
+    const invalidHeaders: Record<string, string>[] = [
+      { origin },
+      { origin: 'https://invalid.example', 'x-stravia-csrf': '1' },
+    ]
+    for (const invalid of invalidHeaders) {
       expect((await context.request.post(`${root}/${id}`, { headers: invalid, data })).status()).toBe(403)
     }
     await page.goto(origin + verification_uri)
@@ -251,7 +170,7 @@ for (const locale of ['en-US', 'zh-CN']) {
 
   test(`CLI device authorization from another browser (${locale})`, async ({
     page,
-    instance: { origin, api },
+    instance: { origin, api, login },
     request,
   }) => {
     const english = locale === 'en-US'
@@ -262,9 +181,7 @@ for (const locale of ['en-US', 'zh-CN']) {
     const device = await start.json()
     await page.setViewportSize({ width: 320, height: 640 })
     await page.goto(device.verification_uri)
-    await page.locator('#admin-username').fill('admin')
-    await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
-    await page.locator('button[type="submit"]').click()
+    await login(page)
     await expect(page.getByRole('heading', { name: 'Authorize Stravia CLI' })).toBeVisible()
     if (!english) {
       await page.getByRole('combobox', { name: 'Language' }).click()
@@ -316,7 +233,7 @@ for (const locale of ['en-US', 'zh-CN']) {
 
   test(`CLI authorization after real login selects a project without sharing browser cookies (${locale})`, async ({
     page,
-    instance: { origin, api },
+    instance: { origin, api, login },
     request,
   }) => {
     const project = await api<Project>('/projects', 'POST', { name: 'CLI project' })
@@ -343,9 +260,7 @@ for (const locale of ['en-US', 'zh-CN']) {
         code_challenge_method: 'S256',
       })
       await page.goto(`${origin}/cli/authorize?${params}`)
-      await page.locator('#admin-username').fill('admin')
-      await page.locator('input[autocomplete="current-password"]').fill('isolated project password')
-      await page.locator('button[type="submit"]').click()
+      await login(page)
       const english = locale === 'en-US'
       await expect(page.getByRole('heading', { name: 'Authorize Stravia CLI' })).toBeVisible()
       if (!english) {
@@ -531,12 +446,6 @@ test('project keys stay in their workspace; editing and failed saves preserve pe
   await page.getByRole('button', { name: 'Shared client', exact: true }).click()
   await expect(editor.getByText('个人密钥', { exact: true })).toBeVisible()
 })
-
-type Instance = {
-  origin: string
-  cli: string
-  api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T>
-}
 
 async function withBilledProjects(api: Instance['api'], run: (source: Project, target: Project) => Promise<void>) {
   const provider = createServer((request, response) => {

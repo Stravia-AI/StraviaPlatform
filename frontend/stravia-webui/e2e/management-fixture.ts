@@ -1,20 +1,22 @@
 import { expect, test as base, type Page } from '@playwright/test'
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
+import { isolateUpdateCheck, productServerEnv } from './prepare-app'
 
-import { isolateUpdateCheck } from './prepare-app'
-
-const root = resolve(import.meta.dirname, '../../..')
 const binary = resolve(
   process.env.STRAVIA_BINARY ??
-    join(root, 'target/release', process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server'),
+    join(
+      import.meta.dirname,
+      '../../../target/test-artifacts/services',
+      process.platform === 'win32' ? 'stravia-server.exe' : 'stravia-server',
+    ),
 )
-const password = 'correct horse battery staple'
 
 export async function api<T>(page: Page, path: string, method = 'GET', body?: unknown): Promise<T> {
   const result = await page.evaluate(
@@ -29,28 +31,160 @@ export async function api<T>(page: Page, path: string, method = 'GET', body?: un
     },
     { path, method, body },
   )
-  expect(result.status, `${method} ${path}: ${result.text}`).toBeGreaterThanOrEqual(200)
-  expect(result.status, `${method} ${path}: ${result.text}`).toBeLessThan(300)
+  expect(result.status, `${method} ${path}`).toBeGreaterThanOrEqual(200)
+  expect(result.status, `${method} ${path}`).toBeLessThan(300)
   return result.text ? (JSON.parse(result.text).data as T) : (undefined as T)
 }
 
-async function stopProxy(server: Server): Promise<void> {
+export async function stopProxy(server: Server): Promise<void> {
   if (!server.listening) return
   const closed = new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
   server.closeAllConnections()
   await closed
 }
 
-export const test = base.extend<{ management: { origin: string } }>({
+type ServerOptions = { proxy?: { url: string; origins: string[] }; catalog?: string }
+
+async function launch(directory: string, { proxy, catalog }: ServerOptions) {
+  const args = ['--host', '127.0.0.1', '--port', '0', '--log-level', 'info', '--data-dir', directory]
+  const env = productServerEnv()
+  if (proxy) {
+    args.push('--trusted-proxy', '127.0.0.1')
+    for (const origin of proxy.origins) args.push('--admin-origin', origin)
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[key] = env[key.toLowerCase()] = proxy.url
+    env.NO_PROXY = env.no_proxy = '127.0.0.1,localhost,::1'
+  }
+  if (catalog) args.push('--test-catalog-base-url', catalog)
+  const server = spawn(binary, args, { cwd: directory, stdio: ['ignore', 'pipe', 'pipe'], env })
+  const closed = new Promise<void>((done) => server.once('close', () => done()))
+  const stop = async () => {
+    if (server.pid && server.exitCode === null && server.signalCode === null && !server.kill())
+      throw new Error(`Failed to stop server ${server.pid}`)
+    await closed
+  }
+  try {
+    const { port, token } = await new Promise<{ port: number; token: string }>((done, reject) => {
+      let text = ''
+      const deadline = setTimeout(() => reject(new Error('Server readiness timed out')), 45_000)
+      const receive = (chunk: Buffer) => {
+        text += stripVTControlCharacters(chunk.toString())
+        const token = /Stravia setup token:\s*(\S+)\s/.exec(text)?.[1]
+        const port = /Stravia Server listening[^\n]*127\.0\.0\.1:(\d+)(?=\s)/.exec(text)?.[1]
+        if (token && port) {
+          clearTimeout(deadline)
+          server.stdout.off('data', receive)
+          server.stderr.off('data', receive)
+          server.stdout.resume()
+          server.stderr.resume()
+          text = ''
+          done({ port: Number(port), token })
+        }
+      }
+      server.stdout.on('data', receive)
+      server.stderr.on('data', receive)
+      server.once('error', (error) => {
+        clearTimeout(deadline)
+        reject(error)
+      })
+      server.once('close', (code) => {
+        clearTimeout(deadline)
+        reject(new Error(`Server exited before readiness (${code})`))
+      })
+    })
+    const setup = async (
+      clientOrigin: string,
+      post: (path: string, body: unknown, status: number) => Promise<unknown>,
+    ) => {
+      const password = randomUUID()
+      await post('/setup/claim', { token }, 204)
+      await post(
+        '/setup/complete',
+        { database: { backend: 'sqlite' }, username: 'admin', password, client_base_url: clientOrigin },
+        200,
+      )
+      return async (page: Page) => {
+        await page.locator('#admin-username').fill('admin')
+        await page.locator('input[autocomplete="current-password"]').fill(password)
+        await page.locator('button[type="submit"]').click()
+      }
+    }
+    return { port, setup, stop }
+  } catch (error) {
+    await stop()
+    throw error
+  }
+}
+
+type Backend = Awaited<ReturnType<typeof launch>>
+export type Instance = {
+  origin: string
+  cli: string
+  login: (page: Page) => Promise<void>
+  api: <T = unknown>(path: string, method?: string, body?: unknown) => Promise<T>
+}
+
+type Fixtures = {
+  startServer: (options: ServerOptions) => Promise<Backend>
+  startProduct: (catalog?: string) => Promise<Instance>
+  instance: Instance
+  management: { origin: string }
+}
+
+export const test = base.extend<Fixtures>({
+  startServer: async ({ browserName }, use, testInfo) => {
+    testInfo.setTimeout(120_000)
+    const directory = await mkdtemp(join(tmpdir(), `stravia-${browserName}-`))
+    let backend: Backend | undefined
+    try {
+      await use(async (options) => {
+        if (backend) throw new Error('Server already running')
+        backend = await launch(directory, options)
+        return backend
+      })
+    } finally {
+      try {
+        await backend?.stop()
+      } finally {
+        await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
+      }
+    }
+  },
+  startProduct: async ({ startServer, context, page }, use) => {
+    await isolateUpdateCheck(context)
+    await context.addInitScript(() => {
+      if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
+      localStorage.setItem('stravia-sidebar-state', 'expanded')
+    })
+    await use(async (catalog) => {
+      const backend = await startServer({ catalog })
+      const origin = `http://127.0.0.1:${backend.port}`
+      // 页面跳转会销毁文档；使用共享浏览器会话的请求上下文准备数据。
+      const api = async <T>(path: string, method = 'GET', body?: unknown): Promise<T> => {
+        const response = await context.request.fetch(`${origin}/api/v1${path}`, {
+          method,
+          headers: { 'content-type': 'application/json', 'x-stravia-csrf': '1', origin },
+          data: body,
+        })
+        if (!response.ok()) throw new Error(`${method} ${path}: ${response.status()}`)
+        return response.status() === 204 ? (undefined as T) : (await response.json()).data
+      }
+      const login = await backend.setup(origin, (path, body) => api(path, 'POST', body))
+      await page.goto(`${origin}/login`)
+      await login(page)
+      await expect(page).toHaveURL(`${origin}/projects/default`)
+      const cli =
+        process.env.STRAVIA_CLI_BINARY ??
+        join(dirname(binary), process.platform === 'win32' ? 'stravia.exe' : 'stravia')
+      return { origin, api, login, cli }
+    })
+  },
+  instance: async ({ startProduct }, use) => use(await startProduct()),
   management: [
-    async ({ baseURL, page, context }, use, testInfo) => {
+    async ({ baseURL, page, context, startServer }, use) => {
       if (!baseURL || new URL(baseURL).hostname !== '127.0.0.1')
         throw new Error('A local Playwright preview baseURL is required')
       const preview = new URL(baseURL)
-      const directory = await mkdtemp(join(tmpdir(), 'stravia-management-browser-'))
       let backendPort = 0
-      let backend: ChildProcess | undefined
-      let backendClosed: Promise<void> | undefined
       // Debug binaries have no embedded UI. Only management APIs go to the real
       // backend; static assets and SPA navigation use Playwright's existing preview.
       const proxy = createServer((incoming, outgoing) => {
@@ -66,7 +200,7 @@ export const test = base.extend<{ management: { origin: string } }>({
         }
         const backendRequest = /^\/(api|v1|v1beta)(\/|\?|$)/.test(incoming.url)
         const port = backendRequest ? backendPort : Number(preview.port)
-        const headers = { ...incoming.headers, host: `127.0.0.1:${port}` }
+        const headers: typeof incoming.headers = { ...incoming.headers, host: `127.0.0.1:${port}` }
         delete headers.forwarded
         delete headers['x-forwarded-for']
         headers['x-forwarded-host'] = incoming.headers.host
@@ -87,84 +221,14 @@ export const test = base.extend<{ management: { origin: string } }>({
       })
       // Backend background catalog/update traffic must never reach production.
       proxy.on('connect', (_request, socket) => socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'))
-      let failure: unknown
-      let failed = false
-      const cleanupErrors: unknown[] = []
       try {
         proxy.listen(0, '127.0.0.1')
         await once(proxy, 'listening')
         const address = proxy.address()
         if (!address || typeof address === 'string') throw new Error('Expected TCP listener')
         const origin = `http://127.0.0.1:${address.port}`
-        backend = spawn(
-          binary,
-          [
-            '--host',
-            '127.0.0.1',
-            '--port',
-            '0',
-            '--log-level',
-            'info',
-            '--data-dir',
-            directory,
-            '--trusted-proxy',
-            '127.0.0.1',
-            '--admin-origin',
-            origin,
-          ],
-          {
-            cwd: directory,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            env: {
-              ...process.env,
-              NO_COLOR: '1',
-              HTTP_PROXY: origin,
-              HTTPS_PROXY: origin,
-              http_proxy: origin,
-              https_proxy: origin,
-              ALL_PROXY: origin,
-              all_proxy: origin,
-              NO_PROXY: '127.0.0.1,localhost,::1',
-              no_proxy: '127.0.0.1,localhost,::1',
-            },
-          },
-        )
-        const serverProcess = backend
-        backendClosed = new Promise<void>((resolve) => serverProcess.once('close', () => resolve()))
-        const setupToken = await new Promise<string>((resolve, reject) => {
-          let text = ''
-          const safeLog = () =>
-            text
-              .replace(/(Stravia setup token:\s*)\S+/g, '$1[redacted]')
-              .replace(/((?:setup_)?token=)[^&\s]+/g, '$1[redacted]')
-          const deadline = setTimeout(() => finish(new Error(`Server readiness timed out: ${safeLog()}`)), 45_000)
-          const finish = (error?: Error, token?: string) => {
-            clearTimeout(deadline)
-            serverProcess.stdout?.off('data', onData)
-            serverProcess.stderr?.off('data', onData)
-            serverProcess.off('error', onError)
-            serverProcess.off('exit', onExit)
-            if (error) reject(error)
-            else resolve(token!)
-          }
-          const onData = (chunk: Buffer) => {
-            text += stripVTControlCharacters(chunk.toString())
-            const token = /Stravia setup token:\s*(\S+)/.exec(text)?.[1]
-            const port = /Stravia Server listening[^\n]*127\.0\.0\.1:(\d+)/.exec(text)?.[1]
-            if (token && port) {
-              backendPort = Number(port)
-              finish(undefined, token)
-            }
-          }
-          const onError = (error: Error) => finish(error)
-          const onExit = (code: number | null) =>
-            finish(new Error(`Server exited before readiness (${code}): ${safeLog()}`))
-          serverProcess.stdout?.on('data', onData)
-          serverProcess.stderr?.on('data', onData)
-          serverProcess.once('error', onError)
-          serverProcess.once('exit', onExit)
-        })
-        testInfo.setTimeout(120_000)
+        const backend = await startServer({ proxy: { url: origin, origins: [origin] } })
+        backendPort = backend.port
         await context.addInitScript(() => {
           if (!localStorage.getItem('stravia-locale')) localStorage.setItem('stravia-locale', 'en-US')
         })
@@ -172,49 +236,14 @@ export const test = base.extend<{ management: { origin: string } }>({
         const goto = (path: string) => page.goto(`${origin}${path}`)
         await goto('/setup')
         await expect(page.locator('#setup-token')).toBeVisible()
-        await api(page, '/setup/claim', 'POST', { token: setupToken })
-        await api(page, '/setup/complete', 'POST', {
-          database: { backend: 'sqlite' },
-          username: 'admin',
-          password,
-          client_base_url: origin,
-        })
+        const login = await backend.setup(origin, (path, body) => api(page, path, 'POST', body))
         await goto('/login')
-        await page.locator('#admin-username').fill('admin')
-        await page.locator('input[autocomplete="current-password"]').fill(password)
-        await page.locator('button[type="submit"]').click()
+        await login(page)
         await expect(page.getByRole('main').getByRole('heading', { name: 'Default', exact: true })).toBeVisible()
         await use({ origin })
-      } catch (error) {
-        failed = true
-        failure = error
       } finally {
-        try {
-          if (backend?.pid && backend.exitCode === null && backend.signalCode === null && !backend.kill()) {
-            cleanupErrors.push(new Error(`Failed to stop server ${backend.pid}`))
-          } else {
-            await backendClosed
-          }
-        } catch (error) {
-          cleanupErrors.push(error)
-        }
-        try {
-          await stopProxy(proxy)
-        } catch (error) {
-          cleanupErrors.push(error)
-        }
-        try {
-          await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 250 })
-        } catch (error) {
-          cleanupErrors.push(error)
-        }
+        await stopProxy(proxy)
       }
-      if (failed && cleanupErrors.length)
-        throw new AggregateError([failure, ...cleanupErrors], 'Management scenario and cleanup failed', {
-          cause: failure,
-        })
-      if (failed) throw failure
-      if (cleanupErrors.length) throw new AggregateError(cleanupErrors, 'Management scenario cleanup failed')
     },
     { timeout: 120_000 },
   ],
