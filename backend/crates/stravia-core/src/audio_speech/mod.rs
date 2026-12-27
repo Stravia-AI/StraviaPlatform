@@ -19,7 +19,6 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use stravia_runtime_contract::artifact::{ArtifactId, ArtifactSource};
 use stravia_runtime_contract::model_turn::ModelTurnError;
-use stravia_runtime_contract::protocol::ir::AiRequest;
 use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
 use stravia_worker_contract::{
     AudioFormat, ModelCapabilityMetadata, STREAM_NAMESPACE_CORE_TTS, StreamControlMessage,
@@ -32,13 +31,13 @@ use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
 use crate::error::{GatewayError, project_media_gateway_error};
 use crate::interaction_observation::{
-    AdmissionFacts, ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent,
-    RunObserver, RunOutcome, RunStart,
+    ConfirmedUsage, FailureDiagnostic, IngressStart, RejectedOutcome, RunEvent, RunObserver,
+    RunOutcome,
 };
 use crate::model_turn::provider::{AttemptCostContext, AttemptObservation};
-use crate::policy::PolicyRequestContext;
 use crate::pricing::WorkerCostConfig;
-use crate::proxy::security::{ClientCredential, Security};
+use crate::proxy::ingress::admission::{Admission, QuotaError, RouteError};
+use crate::proxy::security::ClientCredential;
 use crate::router::RouteSelector;
 use crate::router::selector::{
     AttemptFailureDisposition, RouteAttemptPolicy, SelectedTarget, selected_target_key,
@@ -879,208 +878,88 @@ impl AudioSpeechService {
         };
         ingress_observer.set_model(&validated.model);
 
-        // 1. Authenticate Principal via Security.
         let credential = ClientCredential::from_secret(raw_api_key.map(str::to_owned));
-        let security = Security::new(self.gateway.storage.auth());
-        let authenticated = match security.authenticated_principal(&credential).await {
-            Ok(auth) => auth,
-            Err(err) => {
-                let speech_err = AudioSpeechError::from_gateway_error(err);
-                ingress_observer.reject_pending(RejectedOutcome {
-                    stage: "auth".to_owned(),
-                    code: speech_err.code.to_owned(),
-                    status_code: speech_err.status_code,
-                    failure: Some(FailureDiagnostic::platform(
-                        speech_err.code,
-                        &speech_err.message,
-                        speech_err.status_code,
-                    )),
-                });
-                return Err(speech_err);
-            }
-        };
-        let principal = authenticated.principal.clone();
-        let key_id = principal.api_key_id().expect("authenticated API key");
-        ingress_observer.set_authenticated_source(key_id, &authenticated.api_key_name);
-        ingress_observer
-            .set_authenticated_project(&authenticated.project_id, &authenticated.project_name);
-
-        // 2. Execution policy check (`PolicyResolver`).
-        let policy_ctx =
-            PolicyRequestContext::inference(key_id, &authenticated.project_id, &validated.model);
-        let execution_policy = match self.gateway.policy_resolver.resolve(&policy_ctx).await {
-            Ok(policy) => {
-                if !policy.allows_route(&validated.model) {
-                    let err = AudioSpeechError::forbidden(
-                        "policy_route_denied",
-                        "Requested route is denied by execution policy",
-                    );
-                    ingress_observer.reject_pending(RejectedOutcome {
-                        stage: "policy".to_owned(),
-                        code: err.code.to_owned(),
-                        status_code: err.status_code,
-                        failure: None,
-                    });
-                    return Err(err);
-                }
-                policy
-            }
-            Err(denial) => {
-                let err = AudioSpeechError {
-                    status_code: denial.status_code().as_u16(),
-                    error_type: "permission_error",
-                    code: "policy_denied",
-                    param: None,
-                    message: denial.message,
+        let (admission, route) = match Admission::route(
+            &self.gateway,
+            &mut ingress_observer,
+            &credential,
+            &validated.model,
+            RoutePurpose::AudioSpeech,
+        )
+        .await
+        {
+            Ok(authorized) => authorized,
+            Err(error) => {
+                let stage = error.stage();
+                let err = match error {
+                    RouteError::Access(err) => AudioSpeechError::from_gateway_error(err),
+                    RouteError::Policy { denial, code } => AudioSpeechError {
+                        status_code: denial.status_code().as_u16(),
+                        error_type: "permission_error",
+                        code,
+                        param: None,
+                        message: denial.message,
+                    },
+                    RouteError::Missing => AudioSpeechError::not_found(
+                        "model_not_found",
+                        format!("Model '{}' not found", validated.model),
+                    ),
+                    RouteError::Purpose(route) => {
+                        let actual = route.purpose.map(|p| p.as_str()).unwrap_or("unspecified");
+                        AudioSpeechError::invalid_request(
+                            Some("model"),
+                            format!(
+                                "Route '{}' has purpose '{actual}', expected 'audio_speech'",
+                                route.id
+                            ),
+                        )
+                    }
                 };
                 ingress_observer.reject_pending(RejectedOutcome {
-                    stage: "policy".to_owned(),
-                    code: denial.code,
+                    stage: stage.to_owned(),
+                    code: err.code.to_owned(),
                     status_code: err.status_code,
-                    failure: None,
+                    failure: Some(FailureDiagnostic::platform(
+                        err.code,
+                        &err.message,
+                        err.status_code,
+                    )),
                 });
                 return Err(err);
             }
         };
-
-        // 3. SpendLimit pre-check & Dual-Layer Root RPM admission.
-        let rpm_limit = execution_policy.tighten_rpm_limit(authenticated.rpm_limit);
-        let spend_limit_nanos =
-            execution_policy.tighten_spend_limit(authenticated.spend_limit_nanos);
-
-        if let Err(err) = self
-            .gateway
-            .check_spend_limits(
-                authenticated.owner_user_id.as_deref(),
-                &authenticated.project_id,
-                authenticated.project_spend_limit_nanos,
-                key_id,
-                spend_limit_nanos,
-            )
-            .await
-        {
-            let code = match &err {
-                GatewayError::ProjectSpendLimitReached => "project_spend_limit",
-                GatewayError::UserSpendLimitReached => "user_spend_limit",
-                _ => "spend_limit",
+        if let Err(error) = admission.admit_http(&self.gateway).await {
+            let err = match error {
+                QuotaError::Access(err) => AudioSpeechError::from_gateway_error(err),
+                QuotaError::Window(error) if error.status() == 429 => {
+                    AudioSpeechError::rate_limited(error.code(), error.to_string())
+                }
+                QuotaError::Window(error) => {
+                    AudioSpeechError::service_unavailable(error.code(), error.to_string())
+                }
             };
-            let speech_err = AudioSpeechError::from_gateway_error(err);
             ingress_observer.reject_pending(RejectedOutcome {
                 stage: "admission".to_owned(),
-                code: code.to_owned(),
-                status_code: speech_err.status_code,
-                failure: None,
-            });
-            return Err(speech_err);
-        }
-        if let Err(err) = self.gateway.acquire_root_rpm(
-            authenticated.owner_user_id.as_deref(),
-            authenticated.user_rpm_limit,
-            &authenticated.project_id,
-            authenticated.project_rpm_limit,
-            &principal,
-            rpm_limit,
-        ) {
-            let code = match &err {
-                GatewayError::ProjectRpmExceeded { .. } => "project_rpm_limit",
-                GatewayError::UserRpmExceeded { .. } => "user_rpm_limit",
-                _ => "rpm_limit",
-            };
-            let speech_err = AudioSpeechError::from_gateway_error(err);
-            ingress_observer.reject_pending(RejectedOutcome {
-                stage: "admission".to_owned(),
-                code: code.to_owned(),
-                status_code: speech_err.status_code,
-                failure: None,
-            });
-            return Err(speech_err);
-        }
-
-        // 4. Route lookup, authorization & strict RoutePurpose::AudioSpeech check.
-        let route = {
-            let guard = self.gateway.model_cache.load();
-            guard
-                .models()
-                .iter()
-                .find(|r| r.model_id == validated.model && r.is_enabled)
-                .cloned()
-        };
-        let Some(route) = route else {
-            let err = AudioSpeechError::not_found(
-                "model_not_found",
-                format!("Model '{}' not found", validated.model),
-            );
-            ingress_observer.reject_pending(RejectedOutcome {
-                stage: "routing".to_owned(),
                 code: err.code.to_owned(),
                 status_code: err.status_code,
-                failure: None,
-            });
-            return Err(err);
-        };
-        if let Err(err) = security.authorize_principal_model(&principal, &route).await {
-            let speech_err = AudioSpeechError::from_gateway_error(err);
-            ingress_observer.reject_pending(RejectedOutcome {
-                stage: "auth".to_owned(),
-                code: speech_err.code.to_owned(),
-                status_code: speech_err.status_code,
-                failure: None,
-            });
-            return Err(speech_err);
-        }
-        if route.purpose != Some(RoutePurpose::AudioSpeech) {
-            let actual = route.purpose.map(|p| p.as_str()).unwrap_or("unspecified");
-            let err = AudioSpeechError::invalid_request(
-                Some("model"),
-                format!(
-                    "Route '{}' has purpose '{actual}', expected 'audio_speech'",
-                    route.id
-                ),
-            );
-            ingress_observer.reject_pending(RejectedOutcome {
-                stage: "validation".to_owned(),
-                code: err.code.to_owned(),
-                status_code: err.status_code,
-                failure: None,
+                failure: Some(FailureDiagnostic::platform(
+                    err.code,
+                    &err.message,
+                    err.status_code,
+                )),
             });
             return Err(err);
         }
-
-        if let Err(error) = self.gateway.instance_window.admit_http().await {
-            ingress_observer.reject_pending(RejectedOutcome {
-                stage: "admission".into(),
-                code: error.code().into(),
-                status_code: error.status(),
-                failure: None,
-            });
-            return Err(if error.status() == 429 {
-                AudioSpeechError::rate_limited(error.code(), error.to_string())
-            } else {
-                AudioSpeechError::service_unavailable(error.code(), error.to_string())
-            });
-        }
-
-        // 5. Admit lightweight single-shot RunObserver (no GenerationChain / InferenceRun).
-        let run_observer = ingress_observer.admit(
-            RunStart {
-                id: request_id,
-                principal: key_id.to_owned(),
-                api_key_id: Some(key_id.to_owned()),
-                api_key_name: Some(authenticated.api_key_name),
-                route_id: route.id.to_string(),
-                model_display_name: route.display_name.clone(),
-                ingress_protocol: "openai_audio_speech_v1".to_owned(),
-            },
-            AdmissionFacts {
-                client_request: Arc::new(AiRequest::new(route.id.to_string(), Vec::new())),
-                has_new_user: false,
-                has_matching_pending_tool_result: false,
-                generation_root_id: None,
-                generation_parent_id: None,
-            },
+        let run_observer = admission.start(
+            ingress_observer,
+            request_id,
+            &route,
+            "openai_audio_speech_v1",
+            false,
         );
         let run_finalizer = OwnedRunFinalizer::new(Some(run_observer.clone()));
-        let root_request = RootRequest::default();
+        let principal = admission.auth.principal;
+        let root_request = admission.root;
         let deadline = Deadline::from_now(Duration::from_millis(DEFAULT_TASK_TIMEOUT_MS));
 
         self.execute_validated_http(

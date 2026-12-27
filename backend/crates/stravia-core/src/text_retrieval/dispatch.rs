@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use stravia_runtime_contract::Deadline;
 use stravia_runtime_contract::identifier::{new_type_id, prefix};
-use stravia_runtime_contract::{Deadline, Principal};
 use stravia_worker::{WorkerControlPlane, WorkerRuntimeView, WorkerTaskHandle};
 use stravia_worker_contract::{
     TaskCancelReason, TaskError, TaskErrorCode, TaskId, TaskOutcome, TaskSubmit, TextModelMetadata,
@@ -13,11 +13,11 @@ use crate::db::models::RouteConfig;
 use crate::interaction_observation::ConfirmedUsage;
 use crate::model_turn::provider::{AttemptCostContext, AttemptObservation};
 use crate::pricing::WorkerCostConfig;
+use crate::proxy::ingress::admission::{Admission, QuotaError};
 use crate::router::{
     AttemptFailureDisposition, RouteAttemptPolicy, RouteSelector, SelectedTarget,
     selected_target_key, worker_model_ready,
 };
-use crate::rpm::RootRequest;
 
 use super::{Request, Run, TextResponse, TextRetrievalError as Error, TextRetrievalService};
 
@@ -111,7 +111,7 @@ impl TextRetrievalService<'_> {
 
     pub(super) async fn dispatch(
         &self,
-        principal: &Principal,
+        admission: &Admission,
         route: &RouteConfig,
         request: &mut Request,
         run: &Run,
@@ -126,7 +126,7 @@ impl TextRetrievalService<'_> {
             gw.custom_currency.clone(),
         )
         .with_worker_runtime_view(gw.worker_control_plane.clone());
-        let root = RootRequest::default();
+        let principal = &admission.auth.principal;
         let next = async |request: &mut Request, attempts: &mut Attempts, first: bool| {
             loop {
                 let (mut policy, selected) = if let Some(retry) = attempts.retry.take() {
@@ -136,7 +136,7 @@ impl TextRetrievalService<'_> {
                         .select_independent_with_worker_queue(
                             &gw.model_cache,
                             &gw.rpm_admission,
-                            &root,
+                            &admission.root,
                             principal,
                             route.id.as_str(),
                             0,
@@ -200,9 +200,8 @@ impl TextRetrievalService<'_> {
                             .await;
                         // 首派在事务提交前先竞争一次，输家回滚后重选；受理后不再扣实例。
                         if !first
-                            || gw
-                                .instance_window
-                                .admit_if(|| {
+                            || admission
+                                .admit_first_dispatch(gw, || {
                                     !deadline.is_exceeded()
                                         && !run.cancellation.is_cancelled()
                                         && reservation.confirm()
@@ -210,7 +209,10 @@ impl TextRetrievalService<'_> {
                                 .await
                                 .map_err(|error| {
                                     run.observer.mark_rejected_before_target();
-                                    Error::window(error)
+                                    match error {
+                                        QuotaError::Access(error) => Error::from(error),
+                                        QuotaError::Window(error) => Error::window(error),
+                                    }
                                 })?
                         {
                             return Ok((policy, selected, target_key, target, reservation));

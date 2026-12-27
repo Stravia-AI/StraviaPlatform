@@ -111,24 +111,51 @@ impl From<sqlx::Error> for WindowError {
 /// 同一个推理根跨模型轮次共享一次正式准入。保留原始拒绝以便入口按协议投影，
 /// 不让 ModelTurnError 兼任窗口回执，也不从上游错误码推测本地拒绝。
 pub(crate) struct InferenceAdmission {
+    rpm: parking_lot::Mutex<Option<crate::admission::RootReservation>>,
     window: Arc<Window>,
     result: tokio::sync::OnceCell<Result<(), WindowError>>,
 }
 
 impl InferenceAdmission {
-    pub(crate) fn new(window: Arc<Window>) -> Arc<Self> {
+    pub(crate) fn new(window: Arc<Window>, rpm: crate::admission::RootReservation) -> Arc<Self> {
         Arc::new(Self {
+            rpm: parking_lot::Mutex::new(Some(rpm)),
             window,
             result: tokio::sync::OnceCell::new(),
         })
     }
 
     pub(crate) async fn admit(&self) -> Result<(), WindowError> {
-        *self.result.get_or_init(|| self.window.admit()).await
+        *self
+            .result
+            .get_or_init(|| async {
+                let result = self.window.admit().await;
+                if let Some(rpm) = self.rpm.lock().take()
+                    && result.is_ok()
+                {
+                    rpm.commit();
+                }
+                result
+            })
+            .await
+    }
+
+    /// 最终模型在正式受理前被拒绝。已受理的后续轮次没有可退款的预留。
+    pub(crate) fn reject_before_dispatch(&self) {
+        drop(self.rpm.lock().take());
     }
 
     pub(crate) fn rejection(&self) -> Option<WindowError> {
         self.result.get().copied().and_then(Result::err)
+    }
+}
+
+// 进入 Hook 后取消或被 Hook 拒绝仍按既有入口 RPM 语义计次。
+impl Drop for InferenceAdmission {
+    fn drop(&mut self) {
+        if let Some(rpm) = self.rpm.get_mut().take() {
+            rpm.commit();
+        }
     }
 }
 

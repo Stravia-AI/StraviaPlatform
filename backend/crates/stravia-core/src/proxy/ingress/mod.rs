@@ -1,3 +1,6 @@
+pub(crate) mod admission;
+#[cfg(test)]
+mod admission_tests;
 pub(crate) mod anthropic_messages;
 pub mod google_generative;
 pub(crate) mod observation;

@@ -1,4 +1,8 @@
 use std::collections::{HashMap, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -23,7 +27,25 @@ pub(crate) struct UserRpm<'a> {
 
 struct PrincipalWindow {
     limit: Option<i32>,
-    starts: VecDeque<Instant>,
+    starts: VecDeque<(Instant, u64)>,
+}
+
+/// 同一预留跨三层使用同一序号。同一时刻的并发请求和重建后的窗口不能相互退款。
+#[must_use]
+pub(crate) struct RootReservation(Option<Box<dyn FnOnce() + Send + Sync>>);
+
+impl RootReservation {
+    pub(crate) fn commit(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RootReservation {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            release();
+        }
+    }
 }
 
 /// 单实例 Project RPM：与 PrincipalAdmission 对称，按 `project_id` 限制聚合入口流量。
@@ -125,11 +147,53 @@ impl PrincipalAdmission {
         window
             .check(rpm_limit, now)
             .map_err(|retry_after_secs| GatewayError::PrincipalRpmExceeded { retry_after_secs })?;
-        window.starts.push_back(now);
+        window.starts.push_back((now, 0));
         Ok(())
     }
 
-    /// 所有适用层均通过后才记录同一个根请求。共享 Key 没有个人窗口。
+    pub(crate) fn reserve_with_project(
+        self: &Arc<Self>,
+        projects: &Arc<ProjectAdmission>,
+        project_id: &str,
+        project_limit: Option<i32>,
+        principal: &Principal,
+        key_limit: Option<i32>,
+        user: Option<UserRpm<'_>>,
+    ) -> Result<RootReservation, GatewayError> {
+        let owner = user.as_ref().map(|u| u.id.to_owned());
+        let Some(seq) = self.record(
+            projects,
+            project_id,
+            project_limit,
+            principal,
+            key_limit,
+            user,
+        )?
+        else {
+            return Ok(RootReservation(None));
+        };
+        let projects = Arc::clone(projects);
+        let keys = Arc::clone(self);
+        let project = project_id.to_owned();
+        let key = principal.api_key_id().map(str::to_owned);
+        Ok(RootReservation(Some(Box::new(move || {
+            // 与预留顺序一致，不跨 await 持锁。
+            let mut projects = projects.state.lock();
+            let mut principals = keys.state.lock();
+            let mut users = keys.users.lock();
+            for window in [
+                projects.get_mut(&project),
+                key.and_then(|id| principals.get_mut(&id)),
+                owner.and_then(|id| users.get_mut(&id)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                window.starts.retain(|entry| entry.1 != seq);
+            }
+        }))))
+    }
+
     pub(crate) fn acquire_with_project(
         &self,
         project_admission: &ProjectAdmission,
@@ -139,8 +203,29 @@ impl PrincipalAdmission {
         principal_rpm_limit: Option<i32>,
         user: Option<UserRpm<'_>>,
     ) -> Result<(), GatewayError> {
+        self.record(
+            project_admission,
+            project_id,
+            project_rpm_limit,
+            principal,
+            principal_rpm_limit,
+            user,
+        )
+        .map(|_| ())
+    }
+
+    /// 所有适用层均通过后才记录同一个根请求。共享 Key 没有个人窗口。
+    fn record(
+        &self,
+        project_admission: &ProjectAdmission,
+        project_id: &str,
+        project_rpm_limit: Option<i32>,
+        principal: &Principal,
+        principal_rpm_limit: Option<i32>,
+        user: Option<UserRpm<'_>>,
+    ) -> Result<Option<u64>, GatewayError> {
         if project_rpm_limit.is_none() && principal_rpm_limit.is_none() && user.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         // 固定加锁顺序，在锁内采时保证并发请求按时间入队。
         let mut projects = project_admission.state.lock();
@@ -165,10 +250,12 @@ impl PrincipalAdmission {
             }
             None => None,
         };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
         for window in [project, key, owner].into_iter().flatten() {
-            window.starts.push_back(now);
+            window.starts.push_back((now, seq));
         }
-        Ok(())
+        Ok(Some(seq))
     }
 }
 
@@ -209,13 +296,13 @@ impl PrincipalWindow {
         while self
             .starts
             .front()
-            .is_some_and(|start| now.duration_since(*start) >= WINDOW)
+            .is_some_and(|start| now.duration_since(start.0) >= WINDOW)
         {
             self.starts.pop_front();
         }
         if self.starts.len() >= limit {
             // 降低限额后可能需要多个旧记录离窗，不能只提示最老记录的时间。
-            let expires = self.starts[self.starts.len() - limit] + WINDOW;
+            let expires = self.starts[self.starts.len() - limit].0 + WINDOW;
             let remaining = expires.duration_since(now);
             let retry_after_secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
             return Err(retry_after_secs);
@@ -287,6 +374,57 @@ mod tests {
             Err(GatewayError::UserRpmExceeded {
                 retry_after_secs: 20
             })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rollback_only_releases_the_reserved_root_across_all_layers() {
+        let keys = Arc::new(PrincipalAdmission::new());
+        let projects = Arc::new(ProjectAdmission::new());
+        let key = Principal::new("key");
+        let reserve = || {
+            keys.reserve_with_project(
+                &projects,
+                "project",
+                Some(2),
+                &key,
+                Some(2),
+                Some(UserRpm {
+                    id: "owner",
+                    limit: 2,
+                }),
+            )
+        };
+        let pending = reserve().unwrap();
+        reserve().unwrap().commit();
+        assert!(matches!(
+            reserve(),
+            Err(GatewayError::ProjectRpmExceeded { .. })
+        ));
+        drop(pending);
+        let slot = reserve().unwrap();
+        drop(slot);
+        assert!(matches!(
+            keys.acquire(&key, Some(1)),
+            Err(GatewayError::PrincipalRpmExceeded { .. })
+        ));
+        assert!(matches!(
+            keys.acquire_with_project(&projects, "project", Some(1), &key, None, None),
+            Err(GatewayError::ProjectRpmExceeded { .. })
+        ));
+        assert!(matches!(
+            keys.acquire_with_project(
+                &projects,
+                "other",
+                None,
+                &key,
+                None,
+                Some(UserRpm {
+                    id: "owner",
+                    limit: 1
+                })
+            ),
+            Err(GatewayError::UserRpmExceeded { .. })
         ));
     }
 

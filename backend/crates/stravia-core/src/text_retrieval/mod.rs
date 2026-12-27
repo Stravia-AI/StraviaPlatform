@@ -5,21 +5,18 @@ mod error;
 mod request;
 mod response;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use stravia_runtime_contract::identifier::{new_type_id, prefix};
-use stravia_runtime_contract::protocol::ir::AiRequest;
-use stravia_runtime_contract::{CancellationToken, Deadline, Principal};
+use stravia_runtime_contract::{CancellationToken, Deadline};
 
 use crate::Gateway;
 use crate::db::models::{RouteConfig, RoutePurpose};
 use crate::interaction_observation::{
-    AdmissionFacts, IngressObserver, IngressStart, RejectedOutcome, RunEvent, RunObserver,
-    RunOutcome, RunStart,
+    IngressObserver, IngressStart, RejectedOutcome, RunEvent, RunObserver, RunOutcome,
 };
-use crate::policy::PolicyRequestContext;
-use crate::proxy::security::{ClientCredential, Security};
+use crate::proxy::ingress::admission::{Admission, RouteError};
+use crate::proxy::security::ClientCredential;
 
 pub use error::TextRetrievalError;
 use request::Request;
@@ -107,130 +104,60 @@ impl<'a> TextRetrievalService<'a> {
         let mut request = Request::parse(endpoint, body)
             .inspect_err(|err| reject(&mut ingress, "validation", err))?;
         ingress.set_model(&request.model);
-        let (route, principal, api_key_name) = self
-            .authorize(&mut ingress, endpoint, key, &request.model)
-            .await?;
-        let key_id = principal.api_key_id().expect("authenticated API key");
-        let observer = ingress.admit(
-            RunStart {
-                id,
-                principal: key_id.to_owned(),
-                api_key_id: Some(key_id.to_owned()),
-                api_key_name: Some(api_key_name),
-                route_id: route.id.to_string(),
-                model_display_name: route.display_name.clone(),
-                ingress_protocol: endpoint.protocol().into(),
-            },
-            AdmissionFacts {
-                // 不把原文、向量或授权材料放进 Wire 或交互历史。
-                client_request: Arc::new(AiRequest::new(route.id.to_string(), Vec::new())),
-                has_new_user: false,
-                has_matching_pending_tool_result: false,
-                generation_root_id: None,
-                generation_parent_id: None,
-            },
-        );
+        let credential = ClientCredential::from_secret(key.map(str::to_owned));
+        let (admission, route) = Admission::route(
+            self.gateway,
+            &mut ingress,
+            &credential,
+            &request.model,
+            endpoint.purpose(),
+        )
+        .await
+        .map_err(|error| {
+            let stage = error.stage();
+            let err = match error {
+                RouteError::Access(err) => TextRetrievalError::from(err),
+                RouteError::Policy { denial, code } => TextRetrievalError::new(
+                    denial.status_code().as_u16(),
+                    code,
+                    if code == "policy_route_denied" {
+                        "Route denied by execution policy."
+                    } else {
+                        "Request denied by execution policy."
+                    },
+                ),
+                RouteError::Missing => {
+                    TextRetrievalError::new(404, "model_not_found", "Model not found.")
+                }
+                RouteError::Purpose(_) => TextRetrievalError::invalid(
+                    "model",
+                    format!(
+                        "This endpoint requires a {} route.",
+                        endpoint.purpose().as_str()
+                    ),
+                ),
+            };
+            reject(&mut ingress, stage, &err);
+            err
+        })?;
+        admission
+            .check_spend(self.gateway)
+            .await
+            .map_err(TextRetrievalError::from)
+            .inspect_err(|err| reject(&mut ingress, "admission", err))?;
+        let observer = admission.start(ingress, id, &route, endpoint.protocol(), false);
         let mut run = Run::new(observer, &route);
         let deadline = Deadline::from_now(Duration::from_secs(120));
         let result = tokio::select! {
             biased;
             () = deadline.wait() => Err(TextRetrievalError::timeout()),
-            result = self.dispatch(&principal, &route, &mut request, &run, &deadline) => result,
+            result = self.dispatch(&admission, &route, &mut request, &run, &deadline) => result,
         };
         match &result {
             Ok(_) => run.finish("completed", None),
             Err(err) => run.finish(err.status(), Some(err.code)),
         }
         result
-    }
-
-    async fn authorize(
-        &self,
-        ingress: &mut IngressObserver,
-        endpoint: TextEndpoint,
-        key: Option<&str>,
-        model: &str,
-    ) -> Result<(RouteConfig, Principal, String), TextRetrievalError> {
-        let gw = self.gateway;
-        let security = Security::new(gw.storage.auth());
-        let credential = ClientCredential::from_secret(key.map(str::to_owned));
-        let auth = security
-            .authenticated_principal(&credential)
-            .await
-            .map_err(TextRetrievalError::from)
-            .inspect_err(|err| reject(ingress, "auth", err))?;
-        let key_id = auth.principal.api_key_id().expect("authenticated API key");
-        ingress.set_authenticated_source(key_id, &auth.api_key_name);
-        ingress.set_authenticated_project(&auth.project_id, &auth.project_name);
-        let ctx = PolicyRequestContext::inference(key_id, &auth.project_id, model);
-        let policy = gw
-            .policy_resolver
-            .resolve(&ctx)
-            .await
-            .map_err(|denial| {
-                TextRetrievalError::new(
-                    denial.status_code().as_u16(),
-                    "policy_denied",
-                    "Request denied by execution policy.",
-                )
-            })
-            .and_then(|policy| {
-                if !policy.allows_route(model) {
-                    return Err(TextRetrievalError::new(
-                        403,
-                        "policy_route_denied",
-                        "Route denied by execution policy.",
-                    ));
-                }
-                Ok(policy)
-            })
-            .inspect_err(|err| reject(ingress, "policy", err))?;
-        let route = gw
-            .model_cache
-            .load()
-            .models()
-            .iter()
-            .find(|route| route.model_id == model && route.is_enabled)
-            .cloned()
-            .ok_or_else(|| TextRetrievalError::new(404, "model_not_found", "Model not found."))
-            .inspect_err(|err| reject(ingress, "routing", err))?;
-        security
-            .authorize_principal_model(&auth.principal, &route)
-            .await
-            .map_err(TextRetrievalError::from)
-            .inspect_err(|err| reject(ingress, "auth", err))?;
-        if route.purpose != Some(endpoint.purpose()) {
-            let err = TextRetrievalError::invalid(
-                "model",
-                format!(
-                    "This endpoint requires a {} route.",
-                    endpoint.purpose().as_str()
-                ),
-            );
-            reject(ingress, "validation", &err);
-            return Err(err);
-        }
-        gw.check_spend_limits(
-            auth.owner_user_id.as_deref(),
-            &auth.project_id,
-            auth.project_spend_limit_nanos,
-            key_id,
-            policy.tighten_spend_limit(auth.spend_limit_nanos),
-        )
-        .await
-        .map_err(TextRetrievalError::from)
-        .inspect_err(|err| reject(ingress, "admission", err))?;
-        gw.acquire_root_rpm(
-            auth.owner_user_id.as_deref(),
-            auth.user_rpm_limit,
-            &auth.project_id,
-            auth.project_rpm_limit,
-            &auth.principal,
-            policy.tighten_rpm_limit(auth.rpm_limit),
-        )
-        .map_err(TextRetrievalError::from)
-        .inspect_err(|err| reject(ingress, "admission", err))?;
-        Ok((route, auth.principal, auth.api_key_name))
     }
 }
 
