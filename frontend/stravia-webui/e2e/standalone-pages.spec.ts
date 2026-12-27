@@ -216,6 +216,19 @@ test.describe('Setup', () => {
     expect(claims).toEqual(['one-time-token', 'one-time-token'])
   })
 
+  test('uses the upgrade target without asking for another address', async ({ page }) => {
+    await mockServer(page, { ...authorized, database_configured: true })
+    await page.route('**/api/v1/setup/test', (route) => {
+      expect(route.request().postDataJSON()).toEqual({ database: null })
+      return route.fulfill({ status: 204 })
+    })
+    await page.goto('/setup')
+    await expect(page.getByText(/database selected during the upgrade/)).toBeVisible()
+    await expect(page.locator('#postgres-url')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Test connection', exact: true }).click()
+    await expect(page.getByText('Database connection succeeded. You can complete setup.')).toBeVisible()
+  })
+
   test('a delayed connection test cannot approve a different configuration', async ({ page }) => {
     await mockServer(page, authorized)
     const release = Promise.withResolvers<void>()
@@ -226,8 +239,6 @@ test.describe('Setup', () => {
       await route.fulfill({ status: 204 })
     })
     await page.goto('/setup')
-    await page.locator('#database-backend').click()
-    await page.getByRole('option', { name: 'PostgreSQL' }).click()
     const url = page.locator('#postgres-url')
     await url.fill('postgresql://db/first')
     const check = page.getByRole('button', { name: 'Test connection', exact: true })
@@ -262,7 +273,7 @@ test.describe('Setup', () => {
     await expect(page.getByRole('heading', { level: 2, name: 'Database' })).toBeVisible()
 
     // 数据库与管理员是相隔 32px 的命名区段；卡片外框不再出现。
-    const database = await box(page, 'section[aria-labelledby]:has(#database-backend)')
+    const database = await box(page, 'section[aria-labelledby]:has(#postgres-url)')
     const administrator = await box(page, 'section[aria-labelledby]:has(#setup-username)')
     expect(Math.round(administrator.y - (database.y + database.height))).toBe(32)
     await expect(page.locator('[data-slot="card"]')).toHaveCount(0)
@@ -274,11 +285,9 @@ test.describe('Setup', () => {
     await expect(complete).toBeDisabled()
     await expect(reason).toBeVisible()
 
-    // SQLite 没有连接池；PostgreSQL 的 URL 与测试动作常驻，连接池收进 Advanced。
-    await expect(page.locator('#postgres-url')).toHaveCount(0)
-    await page.locator('#database-backend').click()
-    await page.getByRole('option', { name: 'PostgreSQL' }).click()
-    await expect(page.locator('#postgres-url')).toBeVisible()
+    await expect(page.locator('#database-backend')).toHaveCount(0)
+    await expect(page.getByLabel('PostgreSQL 18 connection URL')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Test connection', exact: true })).toBeDisabled()
     const advanced = page.getByRole('button', { name: 'Advanced', exact: true })
     await expect(advanced).toHaveAttribute('aria-expanded', 'false')
     await expect(page.locator('#max-connections')).not.toBeVisible()
@@ -320,12 +329,12 @@ test.describe('Setup', () => {
     await page.getByRole('button', { name: 'Test connection', exact: true }).click()
     await expect(complete).toBeEnabled()
 
-    // 数据库类型变更同样使测试失效；回到 PostgreSQL 后保留的值需重新测试。
-    await page.locator('#database-backend').click()
-    await page.getByRole('option', { name: 'SQLite' }).click()
+    // 改回已通过的连接地址也必须重新测试。
+    const address = page.locator('#postgres-url')
+    const original = await address.inputValue()
+    await address.clear()
     await expect(complete).toBeDisabled()
-    await page.locator('#database-backend').click()
-    await page.getByRole('option', { name: 'PostgreSQL' }).click()
+    await address.fill(original)
     await expect(complete).toBeDisabled()
     await page.getByRole('button', { name: 'Test connection', exact: true }).click()
     await expect(complete).toBeEnabled()
@@ -359,6 +368,7 @@ test.describe('Setup', () => {
     await page.goto('/setup')
 
     await expect(page.getByText(/Enter the complete URL, including protocol, port and path prefix/)).toBeVisible()
+    await page.locator('#postgres-url').fill('unreachable')
     await page.getByRole('button', { name: 'Test connection', exact: true }).click()
     await expect(
       page.getByText('The database connection failed. Check the address, credentials and database availability.'),
@@ -367,7 +377,7 @@ test.describe('Setup', () => {
     // 数据库说明属于可选解释，收进问号提示。
     const help = page.getByRole('button', { name: 'More about this field' }).first()
     await help.focus()
-    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Use the built-in local SQLite database')
+    await expect(page.locator('[data-slot="tooltip-content"]')).toContainText('Connect to an external PostgreSQL 18')
   })
 })
 

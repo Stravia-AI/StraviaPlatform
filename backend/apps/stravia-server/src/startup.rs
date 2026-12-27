@@ -309,9 +309,13 @@ mod tests {
     -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         DataPaths::new(root.path()).prepare()?;
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         std::fs::write(
             root.path().join("server.toml"),
-            "[database]\nbackend = \"sqlite\"\n",
+            format!(
+                "[database]\nbackend = \"postgres\"\nurl = {:?}\n",
+                db.database_url()
+            ),
         )?;
         let policy = AdminEntryPolicy::new(&["http://allowed.test".to_owned()], &[])?;
         let mut startup = StartupHttpApp::new(configured_sqlite(root.path(), policy));
@@ -462,7 +466,7 @@ mod tests {
         );
         server.shutdown().await?;
         startup.shutdown().await;
-        Ok(())
+        db.cleanup().await
     }
 
     #[tokio::test]

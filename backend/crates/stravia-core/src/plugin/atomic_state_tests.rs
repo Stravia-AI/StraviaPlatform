@@ -2465,12 +2465,12 @@ async fn sqlite_atomic_state_isolation_and_lifecycle() -> anyhow::Result<()> {
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "atomic_test", 4).await?;
-    let pool = isolated.pool.clone();
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
+    let pool = sqlx::PgPool::from_native(isolated.pool().primary().clone());
     let result: anyhow::Result<()> = async {
-        let storage: DynStorage =
-            Arc::new(crate::storage::PostgresStorage::from_pool(pool.clone()));
+        let storage: DynStorage = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+            isolated.pool().clone(),
+        ));
         model_turn_cursor_scenario(&storage).await?;
         same_epoch_reset_invalidates_absent_cell_fence(&storage).await?;
         same_admission_checkpoint_scenario(&storage).await?;
@@ -2524,10 +2524,14 @@ async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> 
             store.open_atomic_provider_fence("test-vendor", &b.id, 1),
         );
         let (fence_a, fence_b) = (fence_a?, fence_b?);
-        assert_ne!(
-            fence_a, fence_b,
-            "concurrent fence creation must allocate distinct revisions"
-        );
+        // v2 的代次由 provider 独立分配。推进 A 后，B 的既有代次必须仍然有效。
+        let advanced = store
+            .pg18_store()?
+            .advance_plugin_fence("test-vendor", &a.id, 1)
+            .await?;
+        assert_eq!(advanced.previous, Some(fence_a));
+        assert!(advanced.current > fence_a);
+        let fence_a = advanced.current;
         let mut transaction = pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('provider:' || $1),hashtext($2))")
             .bind("test-vendor")
@@ -2581,8 +2585,7 @@ async fn postgres_atomic_operations_do_not_serialize_on_unrelated_provider() -> 
         Ok(())
     }
     .await;
-    pool.close().await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }
 

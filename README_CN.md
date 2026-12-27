@@ -56,7 +56,7 @@ Stravia 是本地运行、可自托管的 **Agent 基础设施（Agent infra）*
 - **替你运行的平台工具** —— 内置统一读取（`StraviaRead`）、联网搜索、多模态理解与媒体生成在 Stravia 内部执行并把经校验的结果交回模型，支持普通请求透明注入或独立 CLI 调用，客户端无需装插件。
 - **本地离线凭据保护** —— 内置 461 条离线规则自动检测并替换发往模型的密钥，并在回答与工具参数中原样还原，秘密全程不出本机。
 - **密钥、用量与请求全景** —— 按 Key 配置模型权限、RPM 与消费上限，展示上游真实上报用量，提供可缩放实时请求画布与可导出的四方向线级调试包。
-- **单一 Rust 核心，零云端绑定** —— 桌面应用或无头服务端/容器任选；默认 SQLite，团队可用 PostgreSQL + Redis；文件支持本地或 S3 存储。
+- **单一 Rust 核心，零云端绑定** —— 桌面应用或无头服务端/容器任选；桌面版内置 PostgreSQL 18，新装服务端连接外部 PostgreSQL 18；文件支持本地或 S3 存储。
 
 ---
 
@@ -86,7 +86,7 @@ docker run --rm \
 
 ### 首次启动（四步上手）
 
-1. **初始化实例** —— 打开 <http://127.0.0.1:23471/setup>，粘贴控制台输出的一次性设置令牌，选择 SQLite 或 PostgreSQL 并创建管理员。*（选择 PostgreSQL 须先配置 Redis，见[缓存与 Server 配置](docs/design/data-layout-performance.md#统一派生缓存与-server-配置)。）*
+1. **初始化实例** —— 打开 <http://127.0.0.1:23471/setup>，粘贴控制台输出的一次性设置令牌，连接外部 PostgreSQL 18 数据库并创建管理员。Redis 为可选项。
 2. **添加供应商连接（Provider）** —— 配置 API Key 或 OAuth 通道（Codex、Claude Code、Grok、Devin 等），Stravia 会自动同步可用模型清单。
 3. **创建模型路由（Route）** —— 选择路由用途（对话推理、图片生成或联网搜索）并绑定匹配的上游目标；**Model ID** 即客户端调用名称。
 4. **创建 API Key 并接入客户端** —— 打开**接入客户端**，为 Claude Code、Codex CLI、Gemini CLI 或 OpenCode 生成配置补丁（桌面端支持直接写入）。
@@ -200,7 +200,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | --- | --- | --- |
 | **形态** | Tauri 桌面应用，自带集成管理界面 | 单一无头二进制或容器镜像 |
 | **适用场景** | 个人开发者；可直接改写本机编程客户端配置 | 自托管与团队共享部署 |
-| **数据库** | 本地 SQLite | SQLite 或 PostgreSQL *（需配合 Redis）* |
+| **数据库** | 内置 PostgreSQL 18 | 新装时连接外部 PostgreSQL 18 |
 | **文件存储** | 本地目录 | 本地目录或 S3 对象存储 |
 | **获取方式** | Windows NSIS · Linux AppImage · macOS DMG | 发布压缩包 · `ghcr.io` 镜像 · Nix flake |
 

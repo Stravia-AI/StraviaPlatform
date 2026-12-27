@@ -56,7 +56,7 @@ Stravia is local, self-hostable **agent infrastructure** for developers using AI
 - **Tools that run for you** — Built-in reading (`StraviaRead`), web search, media understanding, and media generation run inside Stravia and hand verified results back to the model — via ordinary requests or the standalone CLI, with no client plugins required.
 - **Local credential protection** — Detects and replaces secrets in outbound model text using 461 bundled offline rules, then restores real values in answers and tool calls — without sending your secrets to any third-party service.
 - **Full visibility & control** — Per-key model bindings, RPM & spend limits, confirmed upstream token usage, live request graphs, and downloadable wire Debug Bundles.
-- **One Rust core, zero cloud lock-in** — Ship as a Tauri desktop app or a headless server binary/container; SQLite by default, PostgreSQL + Redis for teams; local or S3 file storage.
+- **One Rust core, zero cloud lock-in** — Ship as a Tauri desktop app or a headless server binary/container; embedded PostgreSQL 18 on desktop, external PostgreSQL 18 for new server installations; local or S3 file storage.
 
 ---
 
@@ -86,7 +86,7 @@ docker run --rm \
 
 ### First Run
 
-1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, choose SQLite or PostgreSQL, and create the admin account. *(PostgreSQL requires Redis configured before setup; see [cache & Server config](docs/design/data-layout-performance.md#统一派生缓存与-server-配置).)*
+1. **Initialize** — Open <http://127.0.0.1:23471/setup>, paste the one-time setup token from the console, connect to an external PostgreSQL 18 database, and create the admin account. Redis is optional.
 2. **Add a Provider** — Configure an API key or OAuth channel (e.g., Codex, Claude Code, Grok, Devin). Stravia syncs its model catalog automatically.
 3. **Create a Model Route** — Choose the route purpose (chat, image generation, or web search) and bind matching upstream targets; the **Model ID** is the route clients call.
 4. **Create an API Key & Connect** — Open **Connect clients** to generate a ready-to-apply config patch for Claude Code, Codex CLI, Gemini CLI, or OpenCode (Desktop can apply it directly).
@@ -200,7 +200,7 @@ Both editions share the exact same Rust core and embedded Svelte 5 WebUI on a si
 | --- | --- | --- |
 | **Form factor** | Tauri desktop app with integrated UI | Headless single binary or container image |
 | **Best for** | Individual developers; auto-writes local client configs | Self-hosted and shared team deployments |
-| **Database** | Local SQLite | SQLite or PostgreSQL *(+ Redis)* |
+| **Database** | Embedded PostgreSQL 18 | External PostgreSQL 18 for new installations |
 | **File storage** | Local directory | Local directory or S3 |
 | **Distribution** | Windows NSIS · Linux AppImage · macOS DMG | Release archives · `ghcr.io` image · Nix flake |
 

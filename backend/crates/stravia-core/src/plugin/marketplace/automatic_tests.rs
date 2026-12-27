@@ -89,7 +89,7 @@ async fn test_gateway(
         test_plugin_marketplace_url: url,
         ..Default::default()
     };
-    if storage.vendor_plugins().postgres_pool().is_some() {
+    if storage.vendor_plugins().pg18_pool().is_some() {
         config.cache.redis_url =
             Some(std::env::var("STRAVIA_TEST_REDIS_URL").expect("isolated Redis URL"));
     }
@@ -1034,16 +1034,17 @@ async fn sqlite_shared_queue_and_reinstall() {
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL DB_URL and STRAVIA_TEST_REDIS_URL"]
 async fn postgres_reservation_distinguishes_statement_and_commit_failure() -> anyhow::Result<()> {
-    let isolated = crate::test_support::IsolatedPostgresSchema::connect_latest(
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(
         &std::env::var("DB_URL")?,
-        "plugin_commit",
-        6,
+        &[],
     )
     .await?;
-    let pool = &isolated.pool;
+    let pool = &sqlx::PgPool::from_native(isolated.pool().primary().clone());
     let h = Harness::with_storage(
         "v1",
-        Arc::new(crate::storage::PostgresStorage::from_pool(pool.clone())),
+        Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+            isolated.pool().clone(),
+        )),
     )
     .await;
     h.set_auto_update(true).await;
@@ -1066,17 +1067,14 @@ async fn postgres_reservation_distinguishes_statement_and_commit_failure() -> an
         .execute(pool).await?;
     assert_eq!(refresh().await.unwrap_err().code, "unknown");
     drop(h);
-    isolated.close().await
+    isolated.cleanup().await
 }
 
 #[tokio::test]
 #[ignore = "requires isolated PostgreSQL DB_URL and STRAVIA_TEST_REDIS_URL"]
-async fn postgres_shared_queue_and_reinstall() {
-    let url = std::env::var("DB_URL").expect("isolated PostgreSQL DB_URL");
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "plugin_batches", 6)
-            .await
-            .unwrap();
+async fn postgres_shared_queue_and_reinstall() -> anyhow::Result<()> {
+    let url = std::env::var("DB_URL")?;
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
     // 逐行观察真实卸载事务。删除状态时批次键必须已经消失，不能依赖索引扫描顺序。
     sqlx::raw_sql("CREATE FUNCTION check_batch_first() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
@@ -1086,14 +1084,14 @@ async fn postgres_shared_queue_and_reinstall() {
             RETURN OLD;
         END $$;
         CREATE TRIGGER check_batch_first BEFORE DELETE ON settings FOR EACH ROW EXECUTE FUNCTION check_batch_first();")
-        .execute(&isolated.pool).await.unwrap();
+        .execute(isolated.pool().primary()).await?;
     let node = || {
-        Arc::new(crate::storage::PostgresStorage::from_pool(
-            isolated.pool.clone(),
+        Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+            isolated.pool().clone(),
         )) as DynStorage
     };
     Box::pin(shared_queue_and_reinstall(node(), node())).await;
-    isolated.close().await.unwrap();
+    isolated.cleanup().await
 }
 
 #[tokio::test]

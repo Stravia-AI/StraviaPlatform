@@ -11,8 +11,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use stravia_admin::identity::{AdminAuth, AuthError};
 use stravia_core::Gateway;
 use stravia_core::config::{
@@ -134,12 +132,12 @@ struct ClaimInput {
 
 #[derive(Deserialize)]
 struct TestInput {
-    database: DatabaseConfig,
+    database: Option<DatabaseConfig>,
 }
 
 #[derive(Deserialize)]
 struct CompleteInput {
-    database: DatabaseConfig,
+    database: Option<DatabaseConfig>,
     username: String,
     password: String,
     client_base_url: String,
@@ -150,6 +148,8 @@ struct SetupStateResponse {
     mode: &'static str,
     authenticated: bool,
     setup_authorized: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    database_configured: bool,
     username: Option<String>,
 }
 
@@ -461,9 +461,7 @@ pub fn gateway_config(
     validate_database_config(database)?;
     let mut config = base.clone();
     match database {
-        DatabaseConfig::Sqlite {} => {
-            config.storage = GatewayStorageConfig::default();
-        }
+        DatabaseConfig::Sqlite {} => bail!("Server setup requires PostgreSQL 18"),
         DatabaseConfig::Postgres {
             url,
             direct_url,
@@ -602,6 +600,7 @@ async fn unavailable_state() -> impl IntoResponse {
         mode: "unavailable",
         authenticated: false,
         setup_authorized: false,
+        database_configured: false,
         username: None,
     })
 }
@@ -618,6 +617,7 @@ async fn setup_state(
         mode: "setup",
         authenticated: false,
         setup_authorized: authorized,
+        database_configured: runtime.upgraded_database.is_some(),
         username: None,
     })
 }
@@ -658,10 +658,13 @@ async fn test_database(
     if let Err(response) = authorize_setup(&runtime, &origin, &headers, true).await {
         return *response;
     }
-    let database = runtime
+    let Some(database) = runtime
         .upgraded_database
         .as_ref()
-        .unwrap_or(&input.database);
+        .or(input.database.as_ref())
+    else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config");
+    };
     let config = match gateway_config(&runtime.startup.gateway, database) {
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
@@ -669,7 +672,7 @@ async fn test_database(
     if Gateway::check_runtime_cache(&config).await.is_err() {
         return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
     }
-    match preflight_database(&runtime.startup.gateway.data_dir, database).await {
+    match Gateway::check_postgres_storage(&config.storage.postgres).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(_) => auth_error(StatusCode::BAD_REQUEST, "database_unavailable"),
     }
@@ -703,10 +706,13 @@ async fn complete_setup(
         )
             .into_response();
     }
-    let database = runtime
+    let Some(database) = runtime
         .upgraded_database
         .as_ref()
-        .unwrap_or(&input.database);
+        .or(input.database.as_ref())
+    else {
+        return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config");
+    };
     let gateway_config = match gateway_config(&runtime.startup.gateway, database) {
         Ok(config) => config,
         Err(_) => return auth_error(StatusCode::BAD_REQUEST, "invalid_database_config"),
@@ -716,8 +722,10 @@ async fn complete_setup(
         tracing::warn!(error = %error, "runtime cache preflight failed");
         return auth_error(StatusCode::BAD_REQUEST, "cache_unavailable");
     }
-    if let Err(error) = preflight_database(&runtime.startup.gateway.data_dir, database).await {
-        tracing::warn!(error = %redacted_database_error(&error), "database preflight failed");
+    if Gateway::check_postgres_storage(&gateway_config.storage.postgres)
+        .await
+        .is_err()
+    {
         return auth_error(StatusCode::BAD_REQUEST, "database_unavailable");
     }
 
@@ -856,48 +864,6 @@ async fn authorize_setup(
     }
 }
 
-async fn preflight_database(data_dir: &Path, database: &DatabaseConfig) -> anyhow::Result<()> {
-    validate_database_config(database)?;
-    match database {
-        DatabaseConfig::Sqlite {} => {
-            let paths = DataPaths::new(data_dir);
-            let parent = paths.database_dir();
-            std::fs::create_dir_all(&parent).context("create SQLite directory")?;
-            tempfile::NamedTempFile::new_in(&parent).context("SQLite directory is not writable")?;
-            // 连接探测不应创建目标文件，也不能在旧库验证前触发 WAL 检查点。
-            if !paths.database().try_exists()? {
-                return Ok(());
-            }
-            let options = SqliteConnectOptions::new()
-                .filename(paths.database())
-                .read_only(true);
-            let pool = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(options)
-                .await
-                .context("connect SQLite database")?;
-            pool.close().await;
-        }
-        DatabaseConfig::Postgres {
-            url,
-            max_connections,
-            min_connections,
-            idle_timeout_seconds,
-            ..
-        } => {
-            let pool = PgPoolOptions::new()
-                .max_connections(*max_connections)
-                .min_connections(*min_connections)
-                .idle_timeout(idle_timeout_seconds.map(Duration::from_secs))
-                .connect(url)
-                .await
-                .map_err(|_| anyhow::anyhow!("connect PostgreSQL database failed"))?;
-            pool.close().await;
-        }
-    }
-    Ok(())
-}
-
 fn stage_database_config(
     path: &Path,
     database: &DatabaseConfig,
@@ -1031,6 +997,11 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use serde_json::{Value, json};
     use stravia_admin::GatewayAdminExt;
+    use stravia_core_test_support::Pg18V2TestDb;
+
+    fn pg_target(db: &Pg18V2TestDb) -> Value {
+        json!({"backend":"postgres", "url":db.database_url()})
+    }
 
     fn startup(directory: &Path) -> ServerStartupConfig {
         stravia_core::test_support::enable_shared_test_cache();
@@ -1045,6 +1016,35 @@ mod tests {
             serve_embedded_webui: false,
             extensions: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn first_setup_rejects_sqlite_and_missing_targets_without_writing() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let config = startup(dir.path());
+        let prepared = prepare_server_app(config.clone()).await?;
+        let session = claim(&prepared).await?;
+        for database in [json!({"backend":"sqlite"}), Value::Null] {
+            for path in ["/api/v1/setup/test", "/api/v1/setup/complete"] {
+                let response = prepared
+                    .app
+                    .clone()
+                    .oneshot(post(path, completion(database.clone()), &session)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    response_json(response).await?["code"],
+                    "invalid_database_config"
+                );
+            }
+        }
+        prepared.shutdown().await;
+        assert!(!config.config_path.exists());
+        std::fs::write(&config.config_path, "[database]\nbackend='sqlite'\n")?;
+        assert!(prepare_server_app(config.clone()).await.is_err());
+        assert!(!DataPaths::new(&config.gateway.data_dir).database().exists());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1320,6 +1320,7 @@ mod tests {
     #[tokio::test]
     async fn setup_stays_unavailable_after_mount_failure_or_host_conflict() -> anyhow::Result<()> {
         for duplicate in [false, true] {
+            let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
             let dir = tempfile::tempdir()?;
             let mut config = startup(dir.path());
             config.extensions = config.extensions.with_host_extension(Arc::new(FailingHost));
@@ -1333,7 +1334,7 @@ mod tests {
                 .clone()
                 .oneshot(post(
                     "/api/v1/setup/complete",
-                    completion(json!({ "backend": "sqlite" })),
+                    completion(pg_target(&db)),
                     &session,
                 )?)
                 .await?;
@@ -1353,6 +1354,7 @@ mod tests {
             assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(response_json(ready).await?["status"], "unavailable");
             prepared.shutdown().await;
+            db.cleanup().await?;
         }
         Ok(())
     }
@@ -1428,12 +1430,13 @@ mod tests {
         config.extensions = config.extensions.with_host_extension(Arc::new(Host));
         let first = prepare_server_app(config.clone()).await?;
         let session = claim(&first).await?;
+        let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let response = first
             .app
             .clone()
             .oneshot(post(
                 "/api/v1/setup/complete",
-                completion(json!({ "backend": "sqlite" })),
+                completion(pg_target(&db)),
                 &session,
             )?)
             .await?;
@@ -1460,7 +1463,7 @@ mod tests {
                 .expect("duplicate slot must prevent startup");
             assert_eq!(error.downcast::<SlotConflict>()?.0, "policy_resolver");
         }
-        Ok(())
+        db.cleanup().await
     }
 
     #[tokio::test]
@@ -1470,12 +1473,13 @@ mod tests {
         let config = startup(directory.path());
         let prepared = prepare_server_app(config.clone()).await?;
         let session = claim(&prepared).await?;
+        let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let response = prepared
             .app
             .clone()
             .oneshot(post(
                 "/api/v1/setup/complete",
-                completion(json!({ "backend": "sqlite" })),
+                completion(pg_target(&db)),
                 &session,
             )?)
             .await?;
@@ -1529,11 +1533,13 @@ mod tests {
             gateway.admin().observation_flush().await.is_err(),
             "configured startup must await the same real writer cleanup"
         );
-        Ok(())
+        drop(gateway);
+        db.cleanup().await
     }
 
     #[tokio::test]
     async fn cache_only_config_enters_setup_and_completion_preserves_cache() -> anyhow::Result<()> {
+        let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let directory = tempfile::tempdir()?;
         let startup = startup(directory.path());
         let config_path = startup.config_path.clone();
@@ -1543,6 +1549,15 @@ mod tests {
             format!("[cache]\ncapacity_mb = 7\nredis_url = \"{redis_url}\"\n"),
         )?;
         assert!(read_database_config(&config_path)?.is_none());
+        // 先检查保留外部缓存地址的暂存结果；真实完成流程不连接虚构的缓存服务。
+        let target = serde_json::from_value(pg_target(&db))?;
+        let staged = stage_database_config(&config_path, &target)?;
+        let staged_config: toml::Value = toml::from_str(&std::fs::read_to_string(staged.path())?)?;
+        assert_eq!(
+            staged_config["cache"]["redis_url"].as_str(),
+            Some(redis_url)
+        );
+        std::fs::write(&config_path, "[cache]\ncapacity_mb = 7\n")?;
 
         let prepared = prepare_server_app(startup).await?;
         assert_eq!(
@@ -1558,7 +1573,7 @@ mod tests {
             .clone()
             .oneshot(post(
                 "/api/v1/setup/complete",
-                completion(json!({ "backend": "sqlite" })),
+                completion(pg_target(&db)),
                 &session,
             )?)
             .await?;
@@ -1571,12 +1586,11 @@ mod tests {
         assert_eq!(response_json(response).await?, json!({ "mode": "server" }));
 
         let saved: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
-        assert_eq!(saved["database"]["backend"].as_str(), Some("sqlite"));
+        assert_eq!(saved["database"]["backend"].as_str(), Some("postgres"));
         assert_eq!(saved["cache"]["capacity_mb"].as_integer(), Some(7));
-        assert_eq!(saved["cache"]["redis_url"].as_str(), Some(redis_url));
         assert!(matches!(
             read_database_config(&config_path)?,
-            Some(DatabaseConfig::Sqlite {})
+            Some(DatabaseConfig::Postgres { url, .. }) if url == db.database_url()
         ));
         assert_eq!(
             state(&prepared.app, &session).await?,
@@ -1586,7 +1600,7 @@ mod tests {
             })
         );
         prepared.shutdown().await;
-        Ok(())
+        db.cleanup().await
     }
 
     #[tokio::test]
@@ -1650,12 +1664,18 @@ mod tests {
             );
         }
 
+        if expected == "cache_unavailable" {
+            // 无效缓存配置必须由操作者更正，不能切回 SQLite 绕开检查。
+            prepared.shutdown().await;
+            return Ok(());
+        }
+        let db = Pg18V2TestDb::open_from_env_or_local(&[]).await?;
         let response = prepared
             .app
             .clone()
             .oneshot(post(
                 "/api/v1/setup/complete",
-                completion(json!({ "backend": "sqlite" })),
+                completion(pg_target(&db)),
                 &session,
             )?)
             .await?;
@@ -1676,6 +1696,6 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response_json(response).await?["username"], "setup-admin");
         prepared.shutdown().await;
-        Ok(())
+        db.cleanup().await
     }
 }

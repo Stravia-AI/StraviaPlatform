@@ -17,7 +17,7 @@ Server 的日常写接口为 `/api/v1/auth/login`、`/api/v1/auth/refresh`、`/a
 
 ### Desktop
 
-首次启动使用本地 SQLite 并自动创建唯一管理员，后续复用身份。原生通道在内存中交付 access JWT，管理 HTTP 使用 Bearer；refresh token 留在原生进程内存。
+首次启动使用内置 PostgreSQL 18 并自动创建唯一管理员，后续复用身份。原生通道在内存中交付 access JWT，管理 HTTP 使用 Bearer；refresh token 留在原生进程内存。
 会话到达总期限后可由原生通道重新建立。普通浏览器或本机进程不因回环地址获得管理权限。
 Desktop 不设默认密码，也不开放密码登录。将数据库交给 Server 时，使用本地恢复命令设置凭据。
 实际退出应用结束当前原生会话；关闭窗口到托盘不算退出，下次启动自动登录。
@@ -40,8 +40,8 @@ Server 完成参数、入口策略和数据目录检查后先监听，再准备�
 
 ### 准入与 Setup Token
 
-数据库中是否已有管理员是唯一完成依据。没有数据库配置且未发现本地 SQLite 数据时允许选择数据库；已配置且可读但无管理员时允许设置；已有管理员时仅正常登录。
-如果缺少数据库配置，但发现 `db/gateway.db` 或其 `-wal`、`-journal` 文件，Server 会拒绝首次设置。请恢复原配置或配置已迁移数据所在的外部 PostgreSQL 18 实例，再重启服务。
+数据库中是否已有管理员是唯一完成依据。没有数据库配置且未发现本地数据时，首次设置要求提供外部 PostgreSQL 18 连接地址；已配置且可读但无管理员时允许设置；已有管理员时仅正常登录。
+如果发现旧 SQLite 数据，只有明确配置外部 PostgreSQL 18 目标或发行包提供可用的内置 PostgreSQL 18 时才能升级；缺失配置且仅有 `-wal`、`-journal` 等残留文件时仍拒绝首次设置。升级后如尚无管理员，`/api/v1/auth/state` 的 `database_configured: true` 表示已锁定升级目标，连接测试和提交使用 `database: null`，不会向客户端下发或持久化临时连接地址。
 配置损坏、连接失败或 schema 不兼容明确报错，不当作全新安装，也不创建替代库。设置完成前不提供推理或 CLI 工具调用。
 
 - 启动时向控制台输出一次性 Setup Token。`POST /api/v1/setup/claim` 首次成功即消费，最多一个请求领取。
@@ -53,7 +53,7 @@ Server 完成参数、入口策略和数据目录检查后先监听，再准备�
 ### 配置、提交与恢复
 
 数据库选项只取 `server.toml`，默认位于 `<data-dir>/server.toml`，可用 `--config` 指定。`--data-dir` 独立确定托管路径，不选择后端。
-`[database]` 的 `backend = "sqlite"` 使用固定 `<data-dir>/db/gateway.db`；`backend = "postgres"` 连接操作者已创建的库，运行 Stravia schema 迁移，不需要 `CREATEDB`。PostgreSQL `url` 为秘密，须保护文件权限。见 [ADR-0041](../adr/0041-own-database-connection-in-config-file.md)。
+`[database]` 的 `backend = "sqlite"` 只用于识别旧配置，不再创建新库；`backend = "postgres"` 连接操作者已创建的库，运行 Stravia schema 迁移，不需要 `CREATEDB`。PostgreSQL `url` 为秘密，须保护文件权限。见 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)。
 
 1. 验证缓存和数据库连接，读取已有配置并检查可写性。保留缓存设置，将新配置写入同目录受限临时文件并同步；这一步失败不开始迁移。
 2. 校验迁移历史并升级数据库。成功后才以临时文件原子替换正式配置；迁移失败不发布新配置，替换失败不创建管理员。已提交的迁移不会因配置发布失败而回滚。

@@ -1,7 +1,12 @@
 //! 客户端有损回传上一轮输出时，严格历史只能匹配到更早的节点。只有确认回传的就是某个已提交
 //! 节点的回答，会话身份与原子状态才从那个节点继承；拿不准一律沿用严格父节点。
 use super::*;
-use crate::storage::{MemoryStorage, PostgresStorage, PromptAdmission, SqliteStorage, Storage};
+use crate::storage::{
+    MemoryStorage, PromptAdmission, SqliteStorage, Storage, pg18::Pg18DomainStore,
+};
+
+// 清空所有已创建的准入记录，同时保持截止时间可转换为 PostgreSQL TIMESTAMPTZ。
+const PRUNE_ALL_MS: i64 = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
 
 struct Lab {
     chain: GenerationChain,
@@ -992,7 +997,7 @@ async fn sweep_while_waiting_never_fails_the_request(lab: &Lab) {
             &second,
         )
         .await;
-    lab.admissions.prune_before(i64::MAX).await.unwrap();
+    lab.admissions.prune_before(PRUNE_ALL_MS).await.unwrap();
     drop(second);
     let mut third = waiting.await.unwrap();
     third.admit_user_prompt().await.unwrap();
@@ -1061,7 +1066,7 @@ async fn state_swept_before_admission_falls_back_to_strict_parent(lab: &Lab) {
 async fn swept_admission_is_reanchored_by_its_node(lab: &Lab) {
     let client = lab.client("swept-admission");
     let (first, second, second_input) = client.two_turns().await;
-    lab.admissions.prune_before(i64::MAX).await.unwrap();
+    lab.admissions.prune_before(PRUNE_ALL_MS).await.unwrap();
     let next = client
         .deliver(replay(&second_input, &lossy(&second.output), "two"), 3)
         .await;
@@ -1359,18 +1364,17 @@ scenarios!(
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_follows_the_same_nearest_admission_rules() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "nearest_admission", 4)
-            .await?;
-    let storage = PostgresStorage::from_pool(isolated.pool.clone());
-    let lab = lab(&storage, Sql::Postgres(isolated.pool.clone()));
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
+    let storage = Pg18DomainStore::new(isolated.pool().clone());
+    let sql = Sql::Postgres(sqlx::PgPool::from_native(isolated.pool().primary().clone()));
+    let lab = lab(&storage, sql.clone());
     every_scenario(&lab).await;
     drop(lab);
-    let (lab, admissions) = interrupted(&storage, Sql::Postgres(isolated.pool.clone()));
+    let (lab, admissions) = interrupted(&storage, sql);
     sweep_during_admission(&lab, &admissions).await;
     drop((lab, admissions));
     drop(storage);
-    isolated.close().await
+    isolated.cleanup().await
 }
 
 /// 在准入读取父记录的瞬间插入一次历史清理，之后恢复正常。
@@ -1402,7 +1406,7 @@ impl crate::storage::PromptAdmissionStore for InterruptedAdmissions {
         let next = self.next.lock().take();
         match next {
             Some(Interruption::Sweep) => {
-                self.inner.prune_before(i64::MAX).await?;
+                self.inner.prune_before(PRUNE_ALL_MS).await?;
             }
             Some(Interruption::Clear) => {
                 self.inner.clear().await?;
@@ -1564,7 +1568,7 @@ async fn memory_sweep_waits_for_running_admissions() {
         .unwrap()
         .read_owned()
         .await;
-    let mut sweep = Box::pin(lab.admissions.prune_before(i64::MAX));
+    let mut sweep = Box::pin(lab.admissions.prune_before(PRUNE_ALL_MS));
     assert!(futures::poll!(&mut sweep).is_pending());
     drop(running);
     assert_eq!(sweep.await.unwrap(), 2);

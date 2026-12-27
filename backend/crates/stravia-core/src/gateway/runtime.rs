@@ -94,12 +94,8 @@ async fn open_storage_runtime(
                 host.is_none(),
                 "v1 host migrations cannot run on PostgreSQL v2"
             );
-            let db = stravia_db::DbPool::connect(pg_config(&config.storage.postgres)?).await?;
+            let db = connect_pg_target(&config.storage.postgres).await?;
             let pool = sqlx::PgPool::from_native(db.primary().clone());
-            check_pg_target(&pool).await?;
-            if db.has_dedicated_direct_pool() {
-                check_pg_target(&sqlx::PgPool::from_native(db.direct().clone())).await?;
-            }
             let postgres_storage = Pg18DomainStore::new(db);
             postgres_storage.bootstrap().await?;
             (
@@ -200,6 +196,12 @@ impl Gateway {
                 tracing::warn!(%error, "routing availability shutdown failed");
             }
         });
+        Ok(())
+    }
+
+    /// 使用与启动相同的版本和旧库检查探测主连接与直连，不执行迁移。
+    pub async fn check_postgres_storage(config: &SqlStorageConfig) -> anyhow::Result<()> {
+        connect_pg_target(config).await?.close().await;
         Ok(())
     }
 
@@ -336,8 +338,13 @@ impl Gateway {
         let window_mode = config.instance_window_mode()?;
         // 注入持久存储时沿用同一连接池，避免历史与插件状态落入两个数据库。
         let sqlite_pool = sqlite_pool.or_else(|| storage.vendor_plugins().sqlite_pool().cloned());
-        let postgres_pool =
-            postgres_pool.or_else(|| storage.vendor_plugins().postgres_pool().cloned());
+        let postgres_pool = postgres_pool.or_else(|| {
+            let plugins = storage.vendor_plugins();
+            plugins
+                .pg18_pool()
+                .map(|db| sqlx::PgPool::from_native(db.primary().clone()))
+                .or_else(|| plugins.postgres_pool().cloned())
+        });
         let storage_kind = if postgres_pool.is_some() {
             RuntimeStorageKind::Postgres
         } else if sqlite_pool.is_some() {
@@ -1632,6 +1639,15 @@ fn pg_config(config: &SqlStorageConfig) -> anyhow::Result<stravia_db::PgPoolConf
         pg.idle_timeout_secs = timeout.as_secs();
     }
     Ok(pg)
+}
+
+async fn connect_pg_target(config: &SqlStorageConfig) -> anyhow::Result<stravia_db::DbPool> {
+    let db = stravia_db::DbPool::connect(pg_config(config)?).await?;
+    check_pg_target(&sqlx::PgPool::from_native(db.primary().clone())).await?;
+    if db.has_dedicated_direct_pool() {
+        check_pg_target(&sqlx::PgPool::from_native(db.direct().clone())).await?;
+    }
+    Ok(db)
 }
 
 async fn check_pg_target(pool: &Pool<Postgres>) -> anyhow::Result<()> {

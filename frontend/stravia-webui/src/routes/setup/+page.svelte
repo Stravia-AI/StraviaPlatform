@@ -13,14 +13,13 @@ import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
-import * as Select from '#lib/components/ui/select/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { onMount } from 'svelte'
 
 let loading = $state(true)
 let authorized = $state(false)
 let token = $state('')
-let backend = $state<'sqlite' | 'postgres'>('sqlite')
+let databaseConfigured = $state(false)
 let postgresUrl = $state('')
 let maxConnections = $state('')
 let minConnections = $state('')
@@ -45,8 +44,8 @@ function invalidPoolValue(value: string): boolean {
 const maxInvalid = $derived(invalidPoolValue(maxConnections))
 const minInvalid = $derived(invalidPoolValue(minConnections))
 const idleInvalid = $derived(invalidPoolValue(idleTimeoutSeconds))
-const poolInvalid = $derived(backend === 'postgres' && (maxInvalid || minInvalid || idleInvalid))
-const databaseReady = $derived(backend === 'sqlite' || (postgresUrl.trim().length > 0 && !poolInvalid))
+const poolInvalid = $derived(maxInvalid || minInvalid || idleInvalid)
+const databaseReady = $derived(databaseConfigured || (postgresUrl.trim().length > 0 && !poolInvalid))
 
 onMount(() => {
   clientBaseUrl = `${window.location.origin}${window.location.pathname.replace(/\/setup\/?$/, '').replace(/\/$/, '')}`
@@ -56,6 +55,7 @@ onMount(() => {
         window.location.replace(state.mode === 'server' ? '/login' : '/')
         return
       }
+      databaseConfigured = state.database_configured === true
       authorized = state.setup_authorized
     })
     .catch((cause) => (error = errorMessage(cause)))
@@ -72,10 +72,10 @@ function optionalPositiveInteger(value: string): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
-function databaseConfig(): DatabaseConfig {
-  if (backend === 'sqlite') return { backend }
+function databaseConfig(): DatabaseConfig | null {
+  if (databaseConfigured) return null
   return {
-    backend,
+    backend: 'postgres',
     url: postgresUrl.trim(),
     ...(optionalPositiveInteger(maxConnections) ? { max_connections: optionalPositiveInteger(maxConnections) } : {}),
     ...(optionalPositiveInteger(minConnections) ? { min_connections: optionalPositiveInteger(minConnections) } : {}),
@@ -85,7 +85,7 @@ function databaseConfig(): DatabaseConfig {
   }
 }
 
-// 数据库类型、URL 或连接池任一变化，都必须重新通过真实连接测试。
+// URL 或连接池任一变化，都必须重新通过真实连接测试。
 function invalidateDatabaseTest(): void {
   databaseRevision++
   databaseTested = false
@@ -208,33 +208,12 @@ async function complete(): Promise<void> {
             <h2 id="setup-database-title" class="font-structural text-base font-semibold">
               {m.setup_database_title()}
             </h2>
-            <Field.FieldHelp hint={m.setup_database_description()} />
+            {#if !databaseConfigured}<Field.FieldHelp hint={m.setup_database_description()} />{/if}
           </div>
           <Field.FieldGroup>
-            <Field.Field orientation="vertical" size="setting">
-              <Field.FieldLabel for="database-backend">{m.setup_database_type()}</Field.FieldLabel>
-              <Select.Root
-                type="single"
-                value={backend}
-                disabled={completing}
-                onValueChange={(value: string) => {
-                  if (value === 'sqlite' || value === 'postgres') {
-                    backend = value
-                    invalidateDatabaseTest()
-                  }
-                }}>
-                <Select.Trigger id="database-backend" class="w-full">
-                  {backend === 'sqlite' ? 'SQLite' : 'PostgreSQL'}
-                </Select.Trigger>
-                <Select.Content>
-                  <Select.Group>
-                    <Select.Item value="sqlite" label="SQLite">SQLite</Select.Item>
-                    <Select.Item value="postgres" label="PostgreSQL">PostgreSQL</Select.Item>
-                  </Select.Group>
-                </Select.Content>
-              </Select.Root>
-            </Field.Field>
-            {#if backend === 'postgres'}
+            {#if databaseConfigured}
+              <p class="text-sm text-muted-foreground">{m.setup_database_configured()}</p>
+            {:else}
               <Field.Field orientation="vertical" data-invalid={!postgresUrl.trim() || undefined}>
                 <Field.FieldLabel for="postgres-url">{m.setup_postgres_url()}</Field.FieldLabel>
                 <Input

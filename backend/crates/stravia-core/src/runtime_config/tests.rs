@@ -46,13 +46,12 @@ async fn fingerprint_storage_revision_latest_and_cascade() -> anyhow::Result<()>
 async fn fingerprint_postgres_storage() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
     let redis = std::env::var("STRAVIA_TEST_REDIS_URL")?;
-    let schema =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "fingerprint", 5).await?;
-    let pg = Arc::new(crate::storage::PostgresStorage::from_pool(
-        schema.pool.clone(),
+    let db = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
+    let pg = Arc::new(crate::storage::pg18::Pg18DomainStore::new(
+        db.pool().clone(),
     ));
     let result = fingerprint_storage_contract(pg, Some(redis)).await;
-    schema.close().await?;
+    db.cleanup().await?;
     result
 }
 

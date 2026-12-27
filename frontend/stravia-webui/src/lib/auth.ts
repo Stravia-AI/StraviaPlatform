@@ -145,6 +145,7 @@ export interface AuthState {
   mode: AuthMode
   authenticated: boolean
   setup_authorized: boolean
+  database_configured?: boolean
   username: string | null
 }
 
@@ -154,15 +155,13 @@ export interface SessionSummary {
   session_expires_at: number
 }
 
-export type DatabaseConfig =
-  | { backend: 'sqlite' }
-  | {
-      backend: 'postgres'
-      url: string
-      max_connections?: number
-      min_connections?: number
-      idle_timeout_seconds?: number
-    }
+export interface DatabaseConfig {
+  backend: 'postgres'
+  url: string
+  max_connections?: number
+  min_connections?: number
+  idle_timeout_seconds?: number
+}
 
 interface NativeSession {
   access_token: string
@@ -557,7 +556,7 @@ export async function claimSetup(token: string): Promise<void> {
   await decodeAdmin<void>(response)
 }
 
-export async function testDatabase(database: DatabaseConfig): Promise<void> {
+export async function testDatabase(database: DatabaseConfig | null): Promise<void> {
   const response = await rawFetch(
     '/setup/test',
     { method: 'POST', headers: unsafeHeaders(true), body: JSON.stringify({ database }) },
@@ -567,7 +566,7 @@ export async function testDatabase(database: DatabaseConfig): Promise<void> {
 }
 
 export async function completeSetup(
-  database: DatabaseConfig,
+  database: DatabaseConfig | null,
   username: string,
   password: string,
   client_base_url: string,

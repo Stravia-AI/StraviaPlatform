@@ -1,6 +1,6 @@
 use super::atomic_test_fixtures::{install, provider};
 use super::*;
-use crate::storage::{DynStorage, PostgresStorage, SqliteStorage};
+use crate::storage::{DynStorage, SqliteStorage, pg18::Pg18DomainStore};
 
 const VENDOR: &str = "journal-test-vendor";
 const ROOT_LEASE: &str = "00000000-0000-4000-8000-000000000001";
@@ -812,7 +812,7 @@ async fn boundary_scenario(
 #[derive(Clone)]
 enum Database {
     Sqlite(sqlx::SqlitePool),
-    Postgres(sqlx::PgPool),
+    Postgres(Arc<stravia_db::DbPool>),
 }
 
 impl Database {
@@ -824,12 +824,9 @@ impl Database {
                     .connect_with(pool.connect_options().as_ref().clone())
                     .await?,
             ),
-            Self::Postgres(pool) => Self::Postgres(
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(8)
-                    .connect_with(pool.connect_options().as_ref().clone())
-                    .await?,
-            ),
+            Self::Postgres(pool) => Self::Postgres(Arc::new(
+                stravia_db::DbPool::connect(pool.config().clone()).await?,
+            )),
         })
     }
 
@@ -847,10 +844,10 @@ impl Database {
             }
             Self::Postgres(pool) => {
                 sqlx::query(
-                    "UPDATE vendor_atomic_leases SET expires_at_ms=0 WHERE admission_id=$1",
+                    "UPDATE vendor_atomic_leases SET expires_at='epoch' WHERE admission_id=$1",
                 )
                 .bind(admission)
-                .execute(pool)
+                .execute(pool.primary())
                 .await?;
             }
         }
@@ -867,8 +864,8 @@ impl Database {
                 tx.commit().await?;
             }
             Self::Postgres(pool) => {
-                sqlx::query("UPDATE vendor_atomic_leases SET expires_at_ms=0")
-                    .execute(pool)
+                sqlx::query("UPDATE vendor_atomic_leases SET expires_at='epoch'")
+                    .execute(pool.primary())
                     .await?;
             }
         }
@@ -884,7 +881,7 @@ impl Database {
             }
             Self::Postgres(pool) => {
                 sqlx::query_scalar("SELECT COUNT(*) FROM vendor_atomic_boundary_facts")
-                    .fetch_one(pool)
+                    .fetch_one(pool.primary())
                     .await?
             }
         })
@@ -899,7 +896,7 @@ impl Database {
             }
             Self::Postgres(pool) => {
                 sqlx::query_scalar("SELECT COUNT(*) FROM contents")
-                    .fetch_one(pool)
+                    .fetch_one(pool.primary())
                     .await?
             }
         })
@@ -911,7 +908,10 @@ impl Database {
                 crate::content_store::sweep_sqlite(pool).await?;
             }
             Self::Postgres(pool) => {
-                crate::content_store::sweep_postgres(pool).await?;
+                crate::content_store::sweep_postgres(&sqlx::PgPool::from_native(
+                    pool.primary().clone(),
+                ))
+                .await?;
             }
         }
         Ok(())
@@ -920,7 +920,7 @@ impl Database {
     fn storage(&self) -> DynStorage {
         match self {
             Self::Sqlite(pool) => Arc::new(SqliteStorage::from_pool(pool.clone())),
-            Self::Postgres(pool) => Arc::new(PostgresStorage::from_pool(pool.clone())),
+            Self::Postgres(pool) => Arc::new(Pg18DomainStore::new(pool.as_ref().clone())),
         }
     }
 }
@@ -996,13 +996,11 @@ async fn sqlite_journal_persistence() -> anyhow::Result<()> {
 #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_journal_persistence() -> anyhow::Result<()> {
     let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let isolated =
-        crate::test_support::IsolatedPostgresSchema::connect_latest(&url, "journal_test", 4)
-            .await?;
-    let task_pool = isolated.pool.clone();
+    let isolated = stravia_core_test_support::Pg18V2TestDb::clone_from_admin_url(&url, &[]).await?;
+    let task_pool = Arc::new(isolated.pool().clone());
     let result =
         tokio::spawn(async move { Box::pin(scenario(Database::Postgres(task_pool))).await }).await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     match result {
         Ok(result) => result,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),

@@ -593,7 +593,10 @@ mod tests {
         assert!(
             matches!(super::super::upgrade_target(root, None, || Ok(None)), Err(error) if error.is::<super::super::MissingDatabaseConfig>())
         );
-        assert!(super::super::upgrade_target(root, Some(&sqlite), || Ok(None))?.is_none());
+        assert!(matches!(
+            super::super::upgrade_target(root, Some(&sqlite), || Ok(None)),
+            Err(error) if error.to_string().contains("Existing SQLite data detected")
+        ));
         Ok(())
     }
 
