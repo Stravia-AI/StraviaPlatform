@@ -32,7 +32,19 @@ async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
 async fn fts_words_positions_and_vector_limits() -> Result<()> {
     let cluster = LocalPg18Cluster::start()?;
     let mut db = Pg::connect(cluster.admin_url()).await?;
-    let error = stage(&mut db, &"a".repeat(2047)).await.unwrap_err();
+    stage(&mut db, &"a".repeat(2047)).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT lexeme FROM v1_history_search_segments, LATERAL unnest(tokens::tsvector)"
+        )
+        .fetch_one(&mut db)
+        .await?,
+        "a".repeat(2047)
+    );
+    sqlx::query("DROP TABLE v1_history_search_segments")
+        .execute(&mut db)
+        .await?;
+    let error = stage(&mut db, &"a".repeat(2048)).await.unwrap_err();
     let report = MigrationError::sanitize(error).report();
     assert_eq!(report.details["category"], "token_too_long");
     assert_eq!(report.details["rowid"], 41);

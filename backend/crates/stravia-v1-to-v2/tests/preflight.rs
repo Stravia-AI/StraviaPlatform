@@ -32,8 +32,12 @@ async fn sqlite_preflight_redacts_values_and_identifies_rows() -> Result<()> {
     pool.close().await;
     let target = LocalPg18Cluster::start()?;
     let pg = sqlx::PgPool::connect(target.admin_url()).await?;
-    sqlx::raw_sql("CREATE SCHEMA stravia; CREATE TABLE public.settings(name text,value text); INSERT INTO public.settings VALUES ('sentinel','unchanged')").execute(&pg).await?;
-    let url = format!("{}&options=-csearch_path%3Dstravia", target.admin_url());
+    sqlx::raw_sql("CREATE SCHEMA \"Stravia V2\"; CREATE TABLE public.settings(name text,value text); INSERT INTO public.settings VALUES ('sentinel','unchanged')").execute(&pg).await?;
+    // PostgreSQL 启动选项以反斜杠转义空格，双引号保留标识符大小写。
+    let url = format!(
+        "{}&options=-csearch_path%3D%22Stravia%5C%20V2%22",
+        target.admin_url()
+    );
     let stop = AtomicBool::new(false);
     let mut progress = Progress::new(&stop, |_| {});
     migrate_and_verify(
@@ -167,7 +171,7 @@ async fn sqlite_preflight_redacts_values_and_identifies_rows() -> Result<()> {
         .await,
         Err(MigrationError::TargetNotEmpty)
     ));
-    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.settings WHERE name='sentinel' AND value='unchanged') AND NOT EXISTS(SELECT FROM stravia.settings WHERE name='sentinel')").fetch_one(&pg).await?);
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.settings WHERE name='sentinel' AND value='unchanged') AND NOT EXISTS(SELECT FROM \"Stravia V2\".settings WHERE name='sentinel')").fetch_one(&pg).await?);
     pg.close().await;
     Ok(())
 }

@@ -495,10 +495,17 @@ async fn rollups_cover_global_filtered_and_project_queries() -> Result<()> {
         end_at: Some(172800000),
     };
     sqlx::query("INSERT INTO usage_rollups_15m(scope,identity,bucket_start,entity_id,label,request_count,upstream_request_count,last_used_at,owner_user_id)
-        SELECT s,'x',to_timestamp(86400),'x','X',3,4,to_timestamp(86405),CASE WHEN s='api_key' THEN 'u' END
+        SELECT s,'x',to_timestamp(86400),'x',CASE WHEN s='model' THEN 'Alpha' ELSE 'X' END,3,4,to_timestamp(86405),CASE WHEN s='api_key' THEN 'u' END
         FROM unnest(ARRAY['global','project','api_key','project_api_key:x','worker','provider','model']) AS s").execute(db.pool().primary()).await?;
     sqlx::query("INSERT INTO model_rollups_15m(filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key,label,request_count)
         SELECT 'provider','x',kind,to_timestamp(86400),'x','m','M',3 FROM unnest(ARRAY['route','upstream']) AS kind").execute(db.pool().primary()).await?;
+    sqlx::query("INSERT INTO usage_rollups_15m(scope,identity,bucket_start,entity_id,label,request_count,last_used_at)
+        VALUES ('model','x',to_timestamp(87300),'x','x',0,to_timestamp(87300))")
+        .execute(db.pool().primary()).await?;
+    assert_eq!(
+        stats.stats_by_model(day, StatsFilter::All).await?[0].model,
+        "Alpha"
+    );
     let filter = StatsFilter::Providers(vec!["x".into()]);
     assert_eq!(
         stats

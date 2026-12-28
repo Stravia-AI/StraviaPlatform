@@ -239,7 +239,7 @@ impl Source {
     max(occurrences) AS occurrences FROM terms GROUP BY doc;
  CREATE UNIQUE INDEX temp.vectors_doc ON vectors(doc)").execute(&mut *db).await?;
             if let Some(id) =
-                sqlx::query_scalar("SELECT doc FROM vectors WHERE longest>2046 LIMIT 1")
+                sqlx::query_scalar("SELECT doc FROM vectors WHERE longest>2047 LIMIT 1")
                     .fetch_optional(&mut *db)
                     .await?
             {

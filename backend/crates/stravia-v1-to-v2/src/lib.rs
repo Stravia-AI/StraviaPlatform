@@ -286,7 +286,7 @@ async fn execute(
         .fetch_one(&mut *db).await?;
     ensure!(ok, "target requires builtin / C.UTF-8");
     // 基线、分区维护与导入使用池中的不同连接。只允许一个有效目标，禁止跨 schema 回退。
-    let isolated: bool = sqlx::query_scalar("SELECT cardinality(current_schemas(false))=1 AND current_schema() NOT IN ('pg_catalog','information_schema')")
+    let isolated: bool = sqlx::query_scalar("SELECT cardinality(current_schemas(false))=1 AND current_schema() NOT LIKE 'pg\\_%' AND current_schema() <> 'information_schema'")
         .fetch_one(&mut *db).await?;
     ensure!(
         isolated,
@@ -299,7 +299,7 @@ async fn execute(
     if migrate {
         // 延续原来的空库判定：预装扩展会自带函数和类型，不算已有业务关系。
         let empty: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace)",
+            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace)",
         )
         .fetch_one(&mut *db)
         .await?;
@@ -478,7 +478,7 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
 async fn reset(db: &mut Pg) -> Result<()> {
     exec(db,"DO $$ DECLARE col record; maximum bigint; BEGIN
  FOR col IN SELECT r.relname AS table_name,a.attname AS column_name FROM pg_class r
- JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace=current_schema()::regnamespace
+ JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace
  AND NOT r.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
  EXECUTE format('SELECT max(%I) FROM %I',col.column_name,col.table_name) INTO maximum;
  PERFORM setval(pg_get_serial_sequence(quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));

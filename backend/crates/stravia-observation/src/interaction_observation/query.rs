@@ -1927,7 +1927,11 @@ impl ObservationStore {
     ) -> anyhow::Result<Option<InteractionEventsPage>> {
         // 快照前读取 run 行：through_sequence 缺省时快照上界必须不早于行状态已见的终态事件。
         let runs = self.runs(id).await?;
-        let current_sequence = self.max_sequence().await?;
+        let current_sequence = if query.through_sequence.is_some() {
+            self.max_sequence().await?
+        } else {
+            self.snapshot_sequence().await?
+        };
         let snapshot_sequence = query.through_sequence.unwrap_or(current_sequence);
         anyhow::ensure!(
             snapshot_sequence >= 0
@@ -2191,7 +2195,7 @@ impl ObservationStore {
             bounded_end,
             ..
         } = query_window(q.start_at, q.end_at, q.anchor_at, q.window_index)?;
-        let snapshot_sequence = self.max_sequence().await?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let limit = q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as i64;
         let (total, mut rows) = match self {
             Self::Sqlite(p, _) => rejections_sqlite(p, &q, start, end, bounded_end, limit).await?,
@@ -2230,7 +2234,7 @@ impl ObservationStore {
                 .map_or_else(|| "partial".into(), |trace| trace.status);
         }
         // 与 interaction 详情相同：快照序列在行读取之后获取，避免截掉行状态已见的终态事件。
-        let snapshot_sequence = self.max_sequence().await?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let events = self.rejection_events(id, snapshot_sequence).await?;
         Ok(Some(RejectionDetail {
             rejection: rejection_summary(row),

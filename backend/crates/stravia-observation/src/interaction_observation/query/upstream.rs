@@ -295,7 +295,6 @@ impl ObservationStore {
             ..Default::default()
         };
         let window = query_window(None, None, None, None)?;
-        let snapshot_sequence = self.snapshot_sequence().await?;
         let cursor: Option<&UpstreamErrorCursor> = None;
         let (_, rows) = match self {
             Self::Sqlite(pool, _) => {
@@ -310,6 +309,7 @@ impl ObservationStore {
         };
         let error = row.summary(self)?;
         let attempts = self.run_attempts(&error.run_id).await?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let mut events = match self {
             Self::Sqlite(pool, _) => map_sqlite_events(sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE run_id=? AND sequence<=? ORDER BY sequence")
                 .bind(&error.run_id).bind(snapshot_sequence).fetch_all(pool).await?)?,

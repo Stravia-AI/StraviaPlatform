@@ -5722,6 +5722,54 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_interaction_events_wait_for_earlier_uncommitted_sequence() -> anyhow::Result<()> {
+        use crate::interaction_observation::types::InteractionEventsQuery;
+        use crate::pg18::observations::ObservationTx;
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let mut tx = ObservationTx::begin(db.pool()).await?;
+        let now = chrono::Utc::now();
+        let interaction = tx.interaction("i", "p", "i", "run", "route", now).await?;
+        tx.run(&interaction, "run", "http", "route", now, false)
+            .await?;
+        tx.commit().await?;
+        let after = store.max_sequence().await?;
+        let insert = "INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind)
+            SELECT partition_day,interaction_id,id,now(),'run_state_changed' FROM inference_run_observations WHERE id='run' RETURNING sequence";
+        let mut pending = pool.begin().await?;
+        let first: i64 = sqlx::query_scalar(insert).fetch_one(&mut *pending).await?;
+        let second: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+        let page = store.get_interaction_events(
+            "i",
+            InteractionEventsQuery {
+                after_sequence: Some(after),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(page);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut page)
+                .await
+                .is_err()
+        );
+        pending.commit().await?;
+        let page = page.await?.expect("interaction");
+        assert_eq!(page.snapshot_sequence, second);
+        assert_eq!(
+            page.runs[0]
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            [first, second]
+        );
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn pg18_delivery_before_finish_rolls_up_once() -> anyhow::Result<()> {
         use crate::pg18::observations::ObservationTx;
         let (_cluster, db) = crate::test_db::pg18().await?;
@@ -6731,7 +6779,14 @@ mod tests {
             .await?;
         assert_eq!(store.query_rejections(Default::default()).await?.total, 1);
         assert_eq!(store.client_errors(Default::default()).await?.total, 1);
-        assert!(store.get_rejection("reject").await?.is_some());
+        let rejection = store.get_rejection("reject").await?.expect("rejection");
+        let detail = store
+            .client_error_detail("rejection", "reject", None)
+            .await?
+            .expect("client error");
+        assert_eq!(detail.snapshot_sequence, rejection.snapshot_sequence);
+        assert_eq!(detail.events[0].kind, "request_rejected");
+        assert!(detail.events[0].sequence <= detail.snapshot_sequence);
         db.cleanup().await?;
         Ok(())
     }

@@ -1575,6 +1575,13 @@ async fn worker_observation_filter_and_physical_metrics_roundtrip(
         .upstream_error_detail(&err.id, None)
         .await?
         .unwrap();
+    assert!(!detail.events.is_empty());
+    assert!(
+        detail
+            .events
+            .iter()
+            .all(|event| event.sequence <= detail.snapshot_sequence)
+    );
     let attempt = &detail.attempts[0];
     assert_eq!(attempt.backend_kind, crate::types::BackendKind::Worker);
     assert_eq!(attempt.worker_id.as_deref(), Some("worker-gpu-1"));
@@ -1596,11 +1603,21 @@ async fn sqlite_worker_observation_filter_and_physical_metrics_roundtrip() -> an
 }
 
 #[tokio::test]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
+#[ignore = "requires private PostgreSQL 18 cluster"]
 async fn postgres_worker_observation_filter_and_physical_metrics_roundtrip() -> anyhow::Result<()> {
-    let fixture = Fixture::postgres().await?;
-    let result =
-        worker_observation_filter_and_physical_metrics_roundtrip(&fixture.observation).await;
-    fixture.close().await?;
+    let directory = tempfile::tempdir()?;
+    let (_cluster, db) = crate::test_db::pg18().await?;
+    let observation = InteractionObservation::new(
+        None,
+        Some(sqlx::PgPool::from_native(db.pool().primary().clone())),
+        directory.path().to_path_buf(),
+        crate::history_retention::HistoryRetention::new(1),
+        true,
+        crate::test_db::noop_generations(),
+    )
+    .await;
+    let result = worker_observation_filter_and_physical_metrics_roundtrip(&observation).await;
+    observation.shutdown().await;
+    db.cleanup().await?;
     result
 }

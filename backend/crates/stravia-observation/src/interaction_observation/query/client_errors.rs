@@ -592,7 +592,6 @@ impl ObservationStore {
             ..Default::default()
         };
         let window = query_window(None, None, None, None)?;
-        let snapshot_sequence = self.snapshot_sequence().await?;
         let cursor: Option<&ClientErrorCursor> = None;
         let (_, rows) = match self {
             Self::Sqlite(pool, _) => client_error_rows!(
@@ -620,6 +619,7 @@ impl ObservationStore {
         let mut request = row.summary(self)?;
         self.client_error_services(std::slice::from_mut(&mut request))
             .await?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let (events, trace) = if kind == "rejection" {
             (
                 self.rejection_events(id, snapshot_sequence).await?,

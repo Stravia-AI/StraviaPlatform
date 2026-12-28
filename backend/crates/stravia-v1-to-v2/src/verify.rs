@@ -226,9 +226,9 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
     );
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT FROM pg_constraint
-        WHERE connamespace=current_schema()::regnamespace AND NOT convalidated)
+        WHERE connamespace=pg_catalog.quote_ident(current_schema())::regnamespace AND NOT convalidated)
         AND NOT EXISTS(SELECT FROM pg_partitioned_table p JOIN pg_class c ON c.oid=p.partrelid
-        WHERE c.relnamespace=current_schema()::regnamespace AND partdefid<>0)",
+        WHERE c.relnamespace=pg_catalog.quote_ident(current_schema())::regnamespace AND partdefid<>0)",
     )
     .fetch_one(&mut *db)
     .await?;
