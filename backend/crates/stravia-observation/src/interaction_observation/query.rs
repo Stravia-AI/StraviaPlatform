@@ -82,7 +82,7 @@ MAX(CASE WHEN r.id=i.root_run_id THEN r.grouping_reason END) root_grouping_reaso
 const INTERACTION_SELECT:&str=interaction_select!("i.started_at,i.last_active_at,
 i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM personal_key_owners WHERE api_key_id = i.api_key_id) AS key_owner,");
 const PG_INTERACTION_SELECT:&str=interaction_select!("(extract(epoch from i.started_at)*1000)::bigint AS started_at,(extract(epoch from i.last_active_at)*1000)::bigint AS last_active_at,
-i.cli_user_id, i.api_key_id, (SELECT owner_user_id FROM api_keys WHERE id = i.api_key_id) AS key_owner,");
+i.cli_user_id, i.api_key_id, COALESCE(i.api_key_owner_user_id, (SELECT owner_user_id FROM api_keys WHERE id = i.api_key_id)) AS key_owner,");
 // PostgreSQL promotes SUM(BIGINT) to NUMERIC; keep the public usage contract i64.
 macro_rules! run_select { ($columns:literal)=>{concat!("SELECT r.id,r.parent_run_id,r.generation_node_id,r.generation_parent_id,r.route_id,r.model_display_name,r.ingress_protocol,r.status,r.terminal_reason,r.user_interrupted,r.debug_enabled,r.client_output_committed,",$columns,"
 CAST(SUM(CASE WHEN a.input_tokens IS NOT NULL AND (a.cache_read_tokens IS NOT NULL OR COALESCE(a.route_purpose,(SELECT mdl.purpose FROM models mdl WHERE mdl.id=r.route_id LIMIT 1),'inference')<>'inference') THEN CASE WHEN a.input_tokens>COALESCE(a.cache_read_tokens,0) THEN a.input_tokens-COALESCE(a.cache_read_tokens,0) ELSE 0 END END) AS BIGINT) input_tokens,

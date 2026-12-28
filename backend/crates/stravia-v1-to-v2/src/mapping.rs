@@ -163,6 +163,9 @@ fn special(table: &str, col: &str) -> Option<&'static str> {
         }
         ("instance_window_state", "last_clock_at") => "pg_temp.ms(s.last_at_ms)",
         ("usage_rollups_15m", "owner_user_id") => "o.owner_user_id",
+        ("interaction_observations", "api_key_owner_user_id") => {
+            "(SELECT owner_user_id FROM v1_personal_key_owners WHERE api_key_id=s.api_key_id)"
+        }
         ("interaction_observations", "partition_day") => "pg_temp.ms(s.started_at)::date",
         ("rejected_request_observations", "partition_day") => "pg_temp.ms(s.occurred_at)::date",
         (_, "partition_day") => "d.partition_day",

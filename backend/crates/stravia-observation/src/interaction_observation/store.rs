@@ -1244,8 +1244,8 @@ impl ObservationStore {
                 }
                 let sequence:i64 = sqlx::query_scalar(
 "WITH owner AS (
- INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id)
- SELECT COALESCE((SELECT partition_day FROM interaction_observations WHERE id=$1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,$23
+ INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id,api_key_owner_user_id)
+ SELECT COALESCE((SELECT partition_day FROM interaction_observations WHERE id=$1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,$23,(SELECT owner_user_id FROM api_keys WHERE id=$3)
  ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id
  RETURNING partition_day,id
  ), admitted AS (
@@ -4078,10 +4078,10 @@ macro_rules! insert_start {
                         jsonb_build_object('charged_at',t.started_at,'route_id',t.route_id,'model_display_name',t.model_display_name,
                             'api_key_id',CASE WHEN i.cli_user_id IS NULL THEN t.api_key_id END,'api_key_name',t.api_key_name,
                             'project_id',CASE WHEN i.cli_user_id IS NULL THEN t.project_id END,'project_name',t.project_name,
-                            'owner_user_id',k.owner_user_id)
+                            'owner_user_id',i.api_key_owner_user_id)
                     FROM model_turn_observations t JOIN interaction_observations i
                       ON (i.partition_day,i.id)=(t.partition_day,t.interaction_id)
-                    LEFT JOIN api_keys k ON k.id=t.api_key_id WHERE t.id=$1")
+                    WHERE t.id=$1")
                     .bind(model_turn_id).execute(&mut *tx).await?;
             }
             Ok(())

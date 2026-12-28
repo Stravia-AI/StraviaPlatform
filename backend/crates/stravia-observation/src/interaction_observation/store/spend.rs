@@ -71,7 +71,7 @@ pub(super) async fn postgres(
     use crate::pg18::billing::{AttemptUsage, Backend, settle_in_tx};
     use sqlx::Row;
     // 尝试开始时间不会随终态重发而变化，和 attempt_id 共同构成结算幂等键。
-    let r=sqlx::query("SELECT a.started_at,a.interaction_id,a.run_id,t.api_key_id,COALESCE(NULLIF(a.project_id,''),NULLIF(t.project_id,''),k.project_id) AS project_id,COALESCE(i.cli_user_id,k.owner_user_id) AS owner_user_id,a.provider_id,a.worker_id,t.route_id,a.upstream_model,a.input_tokens,a.output_tokens,a.cache_read_tokens,a.cache_write_tokens,
+    let r=sqlx::query("SELECT a.started_at,a.interaction_id,a.run_id,t.api_key_id,COALESCE(NULLIF(a.project_id,''),NULLIF(t.project_id,''),k.project_id) AS project_id,COALESCE(i.cli_user_id,i.api_key_owner_user_id) AS owner_user_id,a.provider_id,a.worker_id,t.route_id,a.upstream_model,a.input_tokens,a.output_tokens,a.cache_read_tokens,a.cache_write_tokens,
     jsonb_build_object('status',a.status,'error_source',a.error_source,
         'backend_name',coalesce(a.provider_name,a.worker_name),'cli_user_id',i.cli_user_id,
         'reasoning_tokens',a.reasoning_tokens,'duration_ms',a.duration_ms,'first_token_ms',a.first_token_ms,

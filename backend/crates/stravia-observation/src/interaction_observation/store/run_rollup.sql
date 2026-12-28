@@ -1,14 +1,13 @@
 -- 与 Run 终态同事务快照恢复证据。清理观测后仍须能折叠，不能在消费端回查源表。
 WITH run AS (
     SELECT r.*, i.api_key_id, i.api_key_name, i.project_id, i.project_name, i.cli_user_id,
-           i.observation_gap, k.owner_user_id,
+           i.observation_gap, i.api_key_owner_user_id AS owner_user_id,
            r.status IN ('completed','failed','waiting_client','superseded')
            AND (r.failure_json IS NOT NULL OR coalesce(r.terminal_reason,'') NOT IN
                 ('cancelled','client_disconnected','websocket_delivery_dropped','request_aborted'))
            AND NOT r.rejected_before_target AS terminal
     FROM inference_run_observations r
     JOIN interaction_observations i ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id)
-    LEFT JOIN api_keys k ON k.id=i.api_key_id
     WHERE r.id=$1 AND r.finished_at IS NOT NULL
 ), attempts AS MATERIALIZED (
     SELECT a.* FROM target_attempt_observations a JOIN run r

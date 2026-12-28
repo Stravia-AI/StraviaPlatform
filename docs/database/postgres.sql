@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0005
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0006
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0005 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0006 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -1719,7 +1719,8 @@ CREATE TABLE public.interaction_observations (
     last_active_at timestamp with time zone NOT NULL,
     observation_gap boolean DEFAULT false NOT NULL,
     last_event_sequence bigint DEFAULT 0 NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 )
 PARTITION BY RANGE (partition_day);
 ALTER TABLE ONLY public.interaction_observations ALTER COLUMN principal SET STATISTICS 1000;
@@ -1751,7 +1752,8 @@ CREATE TABLE public.interaction_observations_p20261226 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261226 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261226 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1782,7 +1784,8 @@ CREATE TABLE public.interaction_observations_p20261227 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261227 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261227 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1813,7 +1816,8 @@ CREATE TABLE public.interaction_observations_p20261228 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261228 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261228 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1844,7 +1848,8 @@ CREATE TABLE public.interaction_observations_p20261229 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261229 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261229 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1875,7 +1880,8 @@ CREATE TABLE public.interaction_observations_p20261230 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261230 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261230 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1906,7 +1912,8 @@ CREATE TABLE public.interaction_observations_p20261231 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261231 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261231 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1937,7 +1944,8 @@ CREATE TABLE public.interaction_observations_p20270101 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270101 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270101 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1968,7 +1976,8 @@ CREATE TABLE public.interaction_observations_p20270102 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270102 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270102 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1999,7 +2008,8 @@ CREATE TABLE public.interaction_observations_p20270103 (
     last_active_at timestamp with time zone CONSTRAINT interaction_observations_last_active_at_not_null NOT NULL,
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
-    input_sequence bigint
+    input_sequence bigint,
+    api_key_owner_user_id text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270103 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270103 ALTER COLUMN project_id SET STATISTICS 1000;

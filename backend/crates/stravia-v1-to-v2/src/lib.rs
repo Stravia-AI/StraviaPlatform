@@ -312,7 +312,7 @@ async fn execute(
             .fetch_all(&mut *db)
             .await?;
     ensure!(
-        versions == [1, 2, 3, 4, 5],
+        versions == [1, 2, 3, 4, 5, 6],
         "Expected CE baseline 0001..0005"
     );
     // 临时快照仅在当前专用连接中保留。分阶段释放关系锁，避免跨历史分区累计。

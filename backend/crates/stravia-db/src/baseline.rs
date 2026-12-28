@@ -57,6 +57,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0005_observation_event_order.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 6,
+        description: "0006_observation_key_owner",
+        sql: include_str!("../../../migrations/postgres-v2/0006_observation_key_owner.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
