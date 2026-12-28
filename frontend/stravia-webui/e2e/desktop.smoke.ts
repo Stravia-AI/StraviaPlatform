@@ -10,6 +10,8 @@ import { promisify } from 'node:util'
 
 import { $, browser, expect } from '@wdio/globals'
 
+import { waitForDesktopAdmin } from './desktop-ready.js'
+
 interface DesktopPortState {
   currentPort: number
   fixedPort: number | null
@@ -220,10 +222,7 @@ async function unusedPort(): Promise<number> {
 }
 
 describe('Stravia desktop smoke', () => {
-  before(async () => {
-    await browser.tauri.switchWindow('main')
-    await $('nav a[data-sidebar="menu-button"][href="/admin"]').waitForExist({ timeout: 180_000 })
-  })
+  before(waitForDesktopAdmin)
 
   it('keeps resource searches, project visibility and personal controls scoped in the native WebView', async () => {
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number

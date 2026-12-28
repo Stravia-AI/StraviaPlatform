@@ -428,6 +428,7 @@ DESKTOP_EXE_WIN="${DESKTOP_EXE//\//\\}"
 HARNESS_EXE_WIN="${HARNESS_EXE//\//\\}"
 
 cat > "${TMP_DIR}/run-session1.ps1" <<PSEOF
+param([switch]\$Restricted)
 \$ErrorActionPreference = 'Stop'
 \$ProgressPreference = 'SilentlyContinue'
 \$logPath = 'C:\stravia-e2e\run.log'
@@ -453,8 +454,35 @@ function Invoke-Logged([string]\$Exe, [string[]]\$Arguments) {
   }
 }
 
+# PostgreSQL checks enabled Administrators and Power Users SIDs even in
+# --single mode. /RL LIMITED alone cannot filter a token with UAC disabled.
+\$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+\$privileged = \$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or
+              \$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::PowerUser)
+if (\$privileged -and -not \$Restricted -and '${WINDOWS_WARM_CACHE_ONLY}' -ne '1') {
+  try {
+    \$grant = '*' + \$principal.Identity.User.Value + ':(OI)(CI)M'
+    foreach (\$dir in 'C:\stravia-e2e', 'C:\tools\bun-cache', 'C:\tools\uv-cache') {
+      New-Item -ItemType Directory -Path \$dir -Force | Out-Null
+      & icacls.exe \$dir /grant \$grant /Q | Out-Null
+      if (\$LASTEXITCODE -ne 0) { throw "icacls failed (exit \$LASTEXITCODE)" }
+    }
+    & runas.exe /trustlevel:0x20000 "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \$PSCommandPath -Restricted"
+    if (\$LASTEXITCODE -ne 0) { throw "runas failed (exit \$LASTEXITCODE)" }
+    # The restricted child owns run.log and run.exit from here on.
+    exit 0
+  } catch {
+    Log-Line ("ERROR: Unable to launch restricted runner: " + \$_.Exception.Message)
+    Set-Content -Path \$exitPath -Value 1 -Encoding Ascii
+    exit 1
+  }
+}
+
 \$exitCode = 0
 try {
+  if (\$privileged -and '${WINDOWS_WARM_CACHE_ONLY}' -ne '1') {
+    throw 'PostgreSQL requires a non-administrative token; Administrators or Power Users is still enabled.'
+  }
   \$env:Path = "C:\tools\node;C:\tools\bun;C:\tools\uv;C:\tools\python312;C:\tools\python312\Scripts;\$env:Path"
   \$env:CI = '1'
   \$env:NO_COLOR = '1'
@@ -468,7 +496,7 @@ try {
   Set-Location 'C:\stravia-e2e'
 
   \$sessionId = (Get-Process -Id \$PID).SessionId
-  Log-Line "==> Session1 runner started (PID=\$PID, SessionId=\$sessionId, User=\$env:USERNAME)"
+  Log-Line "==> Session1 runner started (PID=\$PID, SessionId=\$sessionId, User=\$env:USERNAME, Privileged=\$privileged)"
   if (\$sessionId -lt 1) {
     throw "Expected interactive Session >= 1, got Session \$sessionId"
   }
@@ -601,12 +629,25 @@ run_win_ps "
 & schtasks.exe /Delete /TN \$taskName /F 2>&1 | Out-Null
 & schtasks.exe /Create /TN \$taskName /SC ONCE /ST 00:00 /RU '${WINDOWS_SSH_USER}' /IT /RL HIGHEST /F /TR 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\stravia-e2e\run-session1.ps1' 2>&1 | Out-Null
 if (\$LASTEXITCODE -ne 0) { throw \"schtasks /Create failed (exit \$LASTEXITCODE)\" }
+\$trace = 'StraviaE2eExit'
+try {
+  Register-WmiEvent -SourceIdentifier \$trace -Query \"SELECT * FROM Win32_ProcessStopTrace WHERE ProcessName='stravia-desktop.exe' OR ProcessName='initdb.exe' OR ProcessName='postgres.exe' OR ProcessName='pg_ctl.exe'\" -ErrorAction Stop | Out-Null
+} catch { Write-Warning 'Process exit tracing unavailable' }
 & schtasks.exe /Run /TN \$taskName 2>&1 | Out-Null
 if (\$LASTEXITCODE -ne 0) { throw \"schtasks /Run failed (exit \$LASTEXITCODE)\" }
 \$logPath = 'C:\stravia-e2e\run.log'
 \$exitPath = 'C:\stravia-e2e\run.exit'
 \$seen = 0
+\$startupDeadline = (Get-Date).AddMinutes(2)
 while (\$true) {
+  foreach (\$event in Get-Event -SourceIdentifier \$trace -ErrorAction SilentlyContinue) {
+    \$proc = \$event.SourceEventArgs.NewEvent
+    if (\$proc.ExitStatus -ne 0) {
+      Write-Output ('[guest] {0} pid={1} parent={2} exit=0x{3:X8}' -f \$proc.ProcessName, \$proc.ProcessID, \$proc.ParentProcessID, \$proc.ExitStatus)
+    }
+    Remove-Event -EventIdentifier \$event.EventIdentifier
+  }
+  if (\$seen -eq 0 -and (Get-Date) -gt \$startupDeadline) { throw 'Session 1 runner did not report startup after schtasks/runas' }
   if (Test-Path \$logPath) {
     \$lines = @(Get-Content -Path \$logPath -Encoding UTF8 -ErrorAction SilentlyContinue)
     if (\$lines.Count -gt \$seen) {

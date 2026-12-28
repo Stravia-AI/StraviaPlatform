@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { $, browser, expect } from '@wdio/globals'
 
+import { waitForDesktopAdmin } from './desktop-ready.js'
+
 function cliOptions() {
   const desktop = process.env.STRAVIA_DESKTOP_E2E_BINARY
   const cwd = process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT
@@ -261,8 +263,7 @@ async function withRestartedDesktop(
 describe('Desktop CLI approval', () => {
   let instance: string
   before(async () => {
-    await browser.tauri.switchWindow('main')
-    await $('nav a[data-sidebar="menu-button"][href="/admin"]').waitForExist({ timeout: 180_000 })
+    await waitForDesktopAdmin()
     const port = (await browser.tauri.execute(({ core }) => core.invoke('get_server_port'))) as number
     instance = `http://127.0.0.1:${port}`
     if (process.env.STRAVIA_CLI_PARITY_PYTHON) {
