@@ -18,9 +18,10 @@ describe('Desktop startup recovery', () => {
     await expect(surface).toBeDisplayed()
     const state = (await browser.tauri.execute(({ core }) => core.invoke('get_desktop_startup_state'))) as StartupState
     expect(state.status).toBe('failed')
-    expect(state.error?.code).toBe(
-      process.env.STRAVIA_DESKTOP_E2E_STARTUP_FAILURE === 'legacy' ? 'data_directory' : 'gateway',
-    )
+    // data/db/gateway.db 会先作为旧版 SQLite 升级源校验，失败时尚未启动 Gateway。
+    const database = process.env.STRAVIA_DESKTOP_E2E_STARTUP_FAILURE === 'database'
+    expect(state.stage).toBe(database ? 'database_upgrade' : 'data_directory')
+    expect(state.error?.code).toBe(database ? 'unsupported' : 'data_directory')
     await expect($('a[href="/admin/providers"]')).not.toExist()
     expect(new URL(await browser.getUrl()).pathname).not.toBe('/login')
     await expect(surface.$('button[data-testid="startup-restart"]')).toBeEnabled()
@@ -31,12 +32,7 @@ describe('Desktop startup recovery', () => {
 
     const runRoot = process.env.STRAVIA_DESKTOP_E2E_RUN_ROOT
     if (!runRoot) throw new Error('Missing isolated desktop test root')
-    const fixture = join(
-      runRoot,
-      'data',
-      ...(process.env.STRAVIA_DESKTOP_E2E_STARTUP_FAILURE === 'database' ? ['db'] : []),
-      'gateway.db',
-    )
+    const fixture = join(runRoot, 'data', ...(database ? ['db'] : []), 'gateway.db')
     expect(await readFile(fixture, 'utf8')).toBe('startup-recovery-fixture: preserve this data')
     expect(state.logPath).not.toBeNull()
     const diagnostic = await readFile(state.logPath!, 'utf8')
