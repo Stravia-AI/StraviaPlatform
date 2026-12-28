@@ -305,7 +305,8 @@ def test_public_tool_execution_cleanup_and_restart(
         process.kill()
         process.wait(timeout=15)
         start()
-        interrupted = read(pending_path)
+        # SIGKILL 不释放旧副本的 30 秒租约，等待租约过期及下一次恢复巡检。
+        interrupted = read(pending_path, wait=60)
         assert not interrupted["is_error"]
         assert interrupted["structured_content"]["status"] == "interrupted"
         assert interrupted["structured_content"]["error"]
