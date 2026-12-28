@@ -1908,6 +1908,8 @@ pub struct UpdateProviderModelSyncState {
 #[derive(Debug, Clone)]
 pub struct ProviderModelSyncFailure {
     pub summary: ProviderModelSyncSummary,
+    /// 合并并发发现请求后仍须保留 CAS 冲突分类，不依赖错误文案。
+    pub conflict: bool,
 }
 
 impl std::fmt::Display for ProviderModelSyncFailure {

@@ -19,7 +19,6 @@ from tests.common.helpers import (
 from tests.e2e.admin.test_admin import (
     _create_api_key, _create_model, _create_probe_provider, _model_probe_endpoint,
 )
-from tests.e2e.storage.conftest import storage_server_args
 
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
@@ -93,7 +92,6 @@ def sync_env(pg_database, stravia_binary: Path, tmp_path: Path):
         args = [
             "--host", "127.0.0.1", "--port", str(port), "--data-dir", str(tmp_path),
             "--test-catalog-base-url", f"{origin}/catalog",
-            *storage_server_args("postgres"),
         ]
         env: dict[str, Any] = {
             "admin": base, "proxy": base, "mock": origin, "upstream": upstream,

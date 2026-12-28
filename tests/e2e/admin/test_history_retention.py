@@ -91,8 +91,8 @@ def test_retention_sweep_failure_is_committed(isolated: dict[str, Any]) -> None:
     gateway_sql(isolated, """
         CREATE FUNCTION block_sweep() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN RAISE EXCEPTION 'sweep blocked'; END $$;
-        CREATE TRIGGER block_sweep BEFORE UPDATE ON history_retention_watermarks
-        FOR EACH ROW EXECUTE FUNCTION block_sweep()""")
+        CREATE TRIGGER block_sweep BEFORE UPDATE OF gc_candidate_at ON history_markers
+        FOR EACH STATEMENT EXECUTE FUNCTION block_sweep()""")
     status, body = save_retention(isolated, "1")
     assert status == 500 and body["commit_state"] == "committed", body
     assert body["code"] == "OPERATION_COMMITTED" and "sweep blocked" not in str(body)

@@ -201,6 +201,17 @@ impl AdminService {
         self.gw
             .sync_provider_inventory(provider_id, ModelChangeSource::ManualSync)
             .await
+            .map_err(|error| {
+                if error
+                    .downcast_ref::<ProviderModelSyncFailure>()
+                    .is_some_and(|e| e.conflict)
+                {
+                    let message = error.to_string();
+                    error.context(AdminErrorKind::Conflict.plain(message))
+                } else {
+                    error
+                }
+            })
     }
 
     pub async fn provider_model_sync_state(
@@ -870,7 +881,10 @@ impl RouteModule<'_> {
                         summary.error.as_deref().unwrap_or("Synchronization failed")
                     ));
                 }
-                Err(error.context(ProviderModelSyncFailure { summary }))
+                let conflict = error
+                    .downcast_ref::<AdminError>()
+                    .is_some_and(|e| e.kind == AdminErrorKind::Conflict);
+                Err(error.context(ProviderModelSyncFailure { summary, conflict }))
             }
         }
     }
@@ -1907,6 +1921,7 @@ mod tests {
             Some(502),
         ));
         let wrapped = upstream.context(ProviderModelSyncFailure {
+            conflict: false,
             summary: empty_summary(ModelChangeSource::AutomaticSync),
         });
         let cause = sync_failure_cause(&wrapped);
@@ -1940,6 +1955,7 @@ mod tests {
                 serde_json::json!({ "provider_id": "p1", "model_id": "gpt-6.2-sol" }),
             )
             .context(ProviderModelSyncFailure {
+                conflict: false,
                 summary: empty_summary(ModelChangeSource::AutomaticSync),
             });
         assert_eq!(
