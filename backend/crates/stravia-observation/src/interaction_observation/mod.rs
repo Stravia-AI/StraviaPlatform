@@ -9391,14 +9391,18 @@ mod snapshot_tests {
             VALUES (CURRENT_DATE,'i','p','i','r','route','completed',now(),now())";
         let event = "INSERT INTO observation_events(partition_day, occurred_at, kind, interaction_id) VALUES (CURRENT_DATE,now(),'run_state_changed','i') RETURNING sequence";
         sqlx::query(interaction).execute(&pool).await?;
+        sqlx::query(event).execute(&pool).await?;
         let old: i64 = sqlx::query_scalar(event).fetch_one(&pool).await?;
+        assert!(old > 1);
         assert_eq!(store.purge_clear_rows().await?.0, ["i"]);
         assert_eq!(store.snapshot_sequence().await?, old);
-        let mut stream = observation.subscribe(old + 1);
-        let reset = tokio::time::timeout(Duration::from_secs(5), stream.next()).await?;
-        assert!(
-            matches!(reset, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == old)
-        );
+        for after in [old - 1, old + 1] {
+            let mut stream = observation.subscribe(after);
+            let reset = tokio::time::timeout(Duration::from_secs(5), stream.next()).await?;
+            assert!(
+                matches!(reset, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == old)
+            );
+        }
 
         // 取上界后、打开列表读事务前，新的交互和事件一起提交。
         let mut tx = pool.begin().await?;
@@ -9419,7 +9423,7 @@ mod snapshot_tests {
                 .is_err()
         );
         tx.commit().await?;
-        let forest = forest.await?;
+        let forest = tokio::time::timeout(Duration::from_secs(5), forest).await??;
         let item = &forest.roots[0].interactions[0];
         assert_eq!(item.last_event_sequence, next);
         let changes = store
@@ -9448,27 +9452,91 @@ mod snapshot_tests {
 
         // 第一批写者结束前又出现新的乱序提交，不能把新快照中的缺口当作回滚。
         let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed') RETURNING sequence";
+        for commit in [false, true] {
+            let mut writer = pool.begin().await?;
+            sqlx::query(insert).execute(&mut *writer).await?;
+            let snapshot = store.query_forest(ForestQuery::default());
+            tokio::pin!(snapshot);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                    .await
+                    .is_err()
+            );
+            let mut pending = pool.begin().await?;
+            sqlx::query(insert).execute(&mut *pending).await?;
+            let latest: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+            writer.commit().await?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                    .await
+                    .is_err()
+            );
+            if commit {
+                pending.commit().await?;
+            } else {
+                pending.rollback().await?;
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), snapshot)
+                    .await??
+                    .snapshot_sequence,
+                latest
+            );
+        }
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_snapshot_rejects_recurring_gaps_and_stalled_writer() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(
+            pool.clone(),
+            crate::flight_recorder::FlightRecorderEngine::degraded(),
+        );
+        let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed')";
+        sqlx::query(insert).execute(&pool).await?;
         let mut writer = pool.begin().await?;
         sqlx::query(insert).execute(&mut *writer).await?;
         let snapshot = store.query_forest(ForestQuery::default());
         tokio::pin!(snapshot);
+        // 每轮在屏障采样后制造新缺口，上一轮的写者退出时仍有新的小序号在途。
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut snapshot)
+                    .await
+                    .is_err()
+            );
+            let mut pending = pool.begin().await?;
+            sqlx::query(insert).execute(&mut *pending).await?;
+            sqlx::query(insert).execute(&pool).await?;
+            writer.commit().await?;
+            writer = pending;
+        }
+        let error = tokio::time::timeout(Duration::from_secs(2), snapshot)
+            .await?
+            .expect_err("recurring gaps must fail");
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
-                .await
-                .is_err()
+            error.to_string().contains("observation snapshot gaps"),
+            "{error}"
         );
-        let mut pending = pool.begin().await?;
-        sqlx::query(insert).execute(&mut *pending).await?;
-        let latest: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
-        writer.commit().await?;
+        let error = tokio::time::timeout(Duration::from_secs(8), store.snapshot_sequence())
+            .await?
+            .unwrap_err();
         assert!(
-            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
-                .await
-                .is_err()
+            error
+                .to_string()
+                .contains("observation event insert barrier"),
+            "{error}"
         );
-        pending.rollback().await?;
-        assert_eq!(snapshot.await?.snapshot_sequence, latest);
-        observation.shutdown().await;
+        writer.rollback().await?;
+        assert_eq!(
+            store.snapshot_sequence().await?,
+            store.max_sequence().await?
+        );
         db.cleanup().await?;
         Ok(())
     }
@@ -9492,9 +9560,8 @@ mod snapshot_tests {
         let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed') RETURNING sequence";
         let after: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
         let mut live = observation.subscribe(0);
-        assert!(
-            matches!(live.next().await, Some(ObservationUpdate::Change(c)) if c.sequence == after)
-        );
+        let initial = tokio::time::timeout(Duration::from_secs(5), live.next()).await?;
+        assert!(matches!(initial, Some(ObservationUpdate::Change(c)) if c.sequence == after));
         let mut a = pool.begin().await?;
         let first: i64 = sqlx::query_scalar(insert).fetch_one(&mut *a).await?;
         let second: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
@@ -9533,9 +9600,11 @@ mod snapshot_tests {
         }
         a.commit().await?;
         publish(first)?;
-        assert_eq!(snapshot.await?.snapshot_sequence, second);
+        let snapshot = tokio::time::timeout(Duration::from_secs(5), snapshot).await??;
+        assert_eq!(snapshot.snapshot_sequence, second);
+        let reset = tokio::time::timeout(Duration::from_secs(5), expired.next()).await?;
         assert!(
-            matches!(expired.next().await, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == second)
+            matches!(reset, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == second)
         );
         let mut aborted = pool.begin().await?;
         sqlx::query(insert).execute(&mut *aborted).await?;

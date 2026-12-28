@@ -254,7 +254,10 @@ macro_rules! root_changes_reader {
             store: &ObservationStore,
         ) -> anyhow::Result<RootChangesRead> {
             let index = store.flight_recorder();
+            const MAX_SNAPSHOT_ATTEMPTS: u32 = 3;
+            let mut attempt = 0;
             let (mut tx, sequence, first) = loop {
+                attempt += 1;
                 let settled = match store {
                     ObservationStore::Postgres(..) => store.snapshot_sequence().await?,
                     ObservationStore::Sqlite(..) => i64::MAX,
@@ -278,6 +281,12 @@ macro_rules! root_changes_reader {
                     .await?;
                     if count != sequence - settled {
                         tx.rollback().await?;
+                        anyhow::ensure!(
+                            attempt < MAX_SNAPSHOT_ATTEMPTS,
+                            "observation snapshot gaps persisted for {attempt} attempts"
+                        );
+                        // 退避时不占用读连接，持续出现新缺口时拒绝返回不安全的游标。
+                        tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempt))).await;
                         continue;
                     }
                 }

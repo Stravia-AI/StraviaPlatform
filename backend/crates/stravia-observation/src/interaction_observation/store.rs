@@ -3227,6 +3227,7 @@ impl ObservationStore {
         {
             wait_for_event_inserts(pool).await?;
         }
+        // 屏障只覆盖采样时的写者。等待后重新取 MAX 可能越过新写者尚未提交的小序号。
         Ok(upper)
     }
 
@@ -4906,19 +4907,26 @@ async fn wait_for_event_inserts(pool: &PgPool) -> anyhow::Result<()> {
           AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
           AND mode='RowExclusiveLock' AND granted
           AND ($1::text[] IS NULL OR virtualtransaction=ANY($1))";
-    let mut pending: Option<Vec<String>> = None;
-    let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-    loop {
-        interval.tick().await;
-        let writers = sqlx::query_scalar(WRITERS)
-            .bind(pending)
-            .fetch_all(pool)
-            .await?;
-        if writers.is_empty() {
-            return Ok(());
+    // 整个屏障共用截止时间，包含获取连接和查询锁的时间。
+    const BARRIER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    tokio::time::timeout(BARRIER_TIMEOUT, async {
+        let mut pending: Option<Vec<String>> = None;
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let writers = sqlx::query_scalar(WRITERS)
+                .bind(pending)
+                .fetch_all(pool)
+                .await?;
+            if writers.is_empty() {
+                return Ok(());
+            }
+            pending = Some(writers);
         }
-        pending = Some(writers);
-    }
+    })
+    .await
+    .context("observation event insert barrier timed out")?
 }
 
 async fn load_events_postgres(pool: &PgPool, after: i64) -> anyhow::Result<Vec<ObservationEvent>> {
