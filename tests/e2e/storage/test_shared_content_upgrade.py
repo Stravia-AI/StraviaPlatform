@@ -69,6 +69,17 @@ def upgraded_server(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
     fixture: dict[str, Any], pg_upgrade,
 ) -> Iterator[dict[str, Any]]:
+    with migrated_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
+        with ExitStack() as stack:
+            env["received"] = attach_upstreams(env, fixture["expectations"], stack)
+            yield env
+
+
+@contextmanager
+def migrated_server(
+    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    fixture: dict[str, Any], pg_upgrade,
+) -> Iterator[dict[str, Any]]:
     """先在 0036 写入录制数据，再运行后续迁移，最后启动新服务端。"""
     process = None
     logs: list[str] = []
@@ -111,9 +122,7 @@ def upgraded_server(
             raise AssertionError(f"{error}\n" + "\n".join(logs[-40:])) from error
         env: dict[str, Any] = {"admin": base, "proxy": base, "auth": session.auth_headers(), "data_dir": tmp_path,
                                "backend": backend, "now_ms": now_ms, "database": database}
-        with ExitStack() as stack:
-            env["received"] = attach_upstreams(env, fixture["expectations"], stack)
-            yield env
+        yield env
     finally:
         if process is not None:
             stop_stravia_server(process, logs)

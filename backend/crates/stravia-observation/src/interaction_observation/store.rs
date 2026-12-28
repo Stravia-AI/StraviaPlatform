@@ -6479,6 +6479,11 @@ mod tests {
             1
         );
         assert_eq!(store.replay(0).await?.len(), 6);
+        // 另一个写事务挡住终态的 xmin：即使只消费了短页也不能停止调度。
+        let mut blocker = pool.begin().await?;
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *blocker)
+            .await?;
         store
             .finish_run(
                 id,
@@ -6496,6 +6501,8 @@ mod tests {
                 false,
             )
             .await?;
+        assert!(crate::history_recall::index::index_postgres(&pool, id).await?);
+        blocker.rollback().await?;
         super::super::search_index_task::reconcile(
             &store,
             &stravia_runtime_contract::CancellationToken::new(),

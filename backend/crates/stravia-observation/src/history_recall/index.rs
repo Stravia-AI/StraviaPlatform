@@ -606,7 +606,19 @@ pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<
         },
     )
     .await?;
-    Ok(n >= BATCH)
+    if n >= BATCH {
+        return Ok(true);
+    }
+    // 短页甚至空页也可能被全库 xmin 挡住，终态之后未必再有通知。
+    let behind = crate::interaction_observation::search_index_task::PG_BEHIND;
+    let sql = format!("SELECT EXISTS(SELECT FROM interaction_observations i
+        LEFT JOIN history_search_interactions p ON (p.partition_day,p.interaction_id)=(i.partition_day,i.id)
+        WHERE i.partition_day=$1 AND i.id=$2 AND ({behind}))");
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(day)
+        .bind(interaction)
+        .fetch_one(pool)
+        .await?)
 }
 
 pub(crate) async fn index_postgres_batch(

@@ -54,6 +54,7 @@ struct PendingIndex {
     // 仍有未消化完的 ready 积压或分页续批时置位，低负载立即续批、高负载仅受批间冷却约束。
     drain_ready: bool,
     last_indexed_at: Option<Instant>,
+    pg_continuation: bool,
 }
 
 impl PendingIndex {
@@ -92,10 +93,16 @@ impl PendingIndex {
     }
 
     fn cooldown_until(&self, pressured: bool) -> Option<Instant> {
-        pressured
+        (pressured || self.pg_continuation)
             .then_some(self.last_indexed_at)
             .flatten()
-            .map(|at| at + PRESSURE_BATCH_GAP)
+            .map(|at| {
+                at + if pressured {
+                    PRESSURE_BATCH_GAP
+                } else {
+                    COALESCE_DELAY
+                }
+            })
     }
 
     fn active_deadline(&self, pressured: bool) -> Option<Instant> {
@@ -250,6 +257,9 @@ pub(super) async fn run_with_pressure(
             let batch = pending.take_batch();
             let remaining =
                 index_batch(&db, &batch, &cancellation, &slots, pressure.as_ref()).await;
+            // PG 的剩余项可能在等全库 xmin；交回事件循环合并通知，避免持续空转。
+            pending.pg_continuation =
+                matches!(db, ObservationStore::Postgres(..)) && !remaining.is_empty();
             pending.finish_batch(remaining, Instant::now());
             if cancellation.is_cancelled() {
                 break;
@@ -468,7 +478,15 @@ async fn reconcile_with_slots(
             if !wait_reconcile_pressure(cancellation, pressure).await {
                 return Ok(());
             }
-            tokio::task::yield_now().await;
+            if matches!(db, ObservationStore::Postgres(..)) {
+                // 等候全库 xmin 前移，不持有连接或调度槽位。
+                tokio::select! {
+                    _ = cancellation.cancelled() => return Ok(()),
+                    _ = tokio::time::sleep(COALESCE_DELAY) => {}
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
             remaining = index_batch(db, &remaining, cancellation, slots, pressure).await;
         }
         if done || cancellation.is_cancelled() {
