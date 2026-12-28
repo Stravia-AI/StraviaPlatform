@@ -59,6 +59,22 @@ impl Running {
     }
 }
 
+#[cfg(all(test, windows))]
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN with PostgreSQL 18"]
+async fn windows_desktop_starts_and_stops_with_canonical_paths() -> Result<()> {
+    let run = tempfile::Builder::new()
+        .prefix("stravia-desktop-e2e-")
+        .tempdir()?;
+    let root = run.path().canonicalize()?.join("data");
+    let bin = PathBuf::from(std::env::var_os("STRAVIA_TEST_PG_BIN").context("missing PG bin")?);
+    // Tauri 的 resource_dir 来自 canonicalize 后的桌面程序路径。
+    let pg = PgSidecarSupervisor::new(root, bin.canonicalize()?);
+    pg.start().await?;
+    assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
+    Ok(())
+}
+
 #[cfg(test)]
 #[tokio::test]
 #[ignore = "requires STRAVIA_TEST_PG_BIN"]
@@ -209,9 +225,21 @@ impl PgSidecarSupervisor {
         })
     }
     pub fn new(root: impl Into<PathBuf>, bin: impl Into<PathBuf>) -> Self {
+        let bin = bin.into();
+        // Tauri 在 Windows 返回 \\?\C:\…；initdb 的 find_other_exec 会把它转成
+        // //?/C:/… 再通过管道执行 postgres -V，导致误报缺失。仅在普通路径能
+        // 还原为同一规范目录时使用它，不改变数据目录或运行时文件校验。
+        #[cfg(windows)]
+        let bin = bin
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(Path::new)
+            .filter(|path| path.is_absolute() && path.canonicalize().is_ok_and(|p| p == bin))
+            .map(Path::to_owned)
+            .unwrap_or(bin);
         Self {
             root: root.into(),
-            bin: bin.into(),
+            bin,
             running: Arc::default(),
         }
     }
@@ -506,21 +534,30 @@ impl PgSidecarSupervisor {
             "log_min_error_statement=panic",
             "postgres",
         ]);
+        cmd.stderr(Stdio::piped());
         let mut tree = ManagedProcessTree::spawn(&mut cmd)?;
+        let stderr = tree.take_stderr().context("missing PostgreSQL stderr")?;
         let rotation = async {
-            tree.write_stdin_line(&format!("ALTER ROLE postgres PASSWORD '{password}';"))
-                .await?;
-            tree.close_stdin();
-            tree.wait().await
+            let run = async {
+                let written = tree
+                    .write_stdin_line(&format!("ALTER ROLE postgres PASSWORD '{password}';"))
+                    .await;
+                tree.close_stdin();
+                Ok::<_, anyhow::Error>((tree.wait().await?, written))
+            };
+            let ((exit, written), reason) = tokio::try_join!(run, process::diagnostic(stderr))?;
+            process::report_exit("postgres --single", exit, reason);
+            written?;
+            ensure!(exit.success(), "PostgreSQL credential rotation failed");
+            Ok(())
         };
         match timeout(Duration::from_secs(10), rotation).await {
-            Ok(status) => ensure!(status?.success(), "PostgreSQL credential rotation failed"),
+            Ok(result) => result,
             Err(_) => {
                 tree.force_kill_tree().await?;
                 bail!("PostgreSQL credential rotation timed out");
             }
         }
-        Ok(())
     }
 
     async fn clear_residual(&self, data: &Path) -> Result<()> {
@@ -669,7 +706,7 @@ impl Postmaster {
             status=self.tree.wait()=>{
                 let exit=status?;
                 let reason=self.exit_reason().await?;
-                tracing::warn!(%exit,?reason,"PostgreSQL startup failed");
+                process::report_exit("postgres", exit, reason);
                 return Ok(Some(reason));
             },
             result=timeout(Duration::from_secs(15),probe)=>result.context("PostgreSQL readiness query timed out")?,

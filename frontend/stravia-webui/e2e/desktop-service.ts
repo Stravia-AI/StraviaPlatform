@@ -9,6 +9,8 @@ import TauriWorkerService, { launcher as TauriLauncher } from '@wdio/tauri-servi
 export default TauriWorkerService
 
 const MAX_STARTUP_STDERR_BYTES = 4096
+const sidecarDiagnostic =
+  /^\[pg-sidecar\] (?:initdb|postgres(?: --single)?|pg_ctl (?:status|stop)) exit=-?\d+ stderr=[A-Za-z]+$/
 let startupStderr = ''
 
 // 内嵌驱动由 WDIO launcher 启动，重启用例在另一个 worker 中运行。
@@ -22,9 +24,17 @@ function trackDesktop(message: unknown) {
     if (child.spawnfile === process.env.STRAVIA_DESKTOP_E2E_BINARY && child.pid) {
       process.env.STRAVIA_DESKTOP_E2E_PID = String(child.pid)
       startupStderr = ''
+      let pending = ''
       child.stderr?.on('data', (chunk: Buffer | string) => {
         const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
         startupStderr = (startupStderr + text).slice(-MAX_STARTUP_STDERR_BYTES)
+        // 恢复窗口有正常的 WebDriver 会话，不会触发 onPrepare 的异常分支。
+        // 只转发 sidecar 已分类的诊断行，不把原始 PostgreSQL 输出带到 CI。
+        const lines = (pending + text).split(/\r?\n/)
+        pending = (lines.pop() ?? '').slice(-MAX_STARTUP_STDERR_BYTES)
+        for (const line of lines) {
+          if (sidecarDiagnostic.test(line)) process.stderr.write(`${line}\n`)
+        }
       })
     }
   })

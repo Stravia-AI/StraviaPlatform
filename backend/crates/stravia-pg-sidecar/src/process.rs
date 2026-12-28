@@ -12,33 +12,106 @@ use tokio::{
 };
 
 /// 不把 stderr 原文带入日志或 IPC。仅用有界前缀分类，之后继续排空以避免堵塞进程。
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Diagnostic {
     PortConflict,
     AccessDenied,
     DiskFull,
     Configuration,
+    RestrictedToken,
+    AdministrativePrivileges,
+    InvalidLocale,
+    PostgresLookupFailed,
+    MissingInputFile,
+    DirectoryAccess,
+    DirectoryCreation,
+    DirectoryNotEmpty,
+    FileAccess,
+    EmptyStderr,
     Other,
 }
 
-async fn diagnostic(mut stderr: ChildStderr) -> Result<Diagnostic> {
+pub(super) async fn diagnostic(mut stderr: ChildStderr) -> Result<Diagnostic> {
     let mut buf = Vec::new();
     (&mut stderr).take(8192).read_to_end(&mut buf).await?;
     tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
-    let text = String::from_utf8_lossy(&buf);
-    Ok(
-        if text.contains("could not bind IPv4 address") || text.contains("Address already in use") {
-            Diagnostic::PortConflict
-        } else if text.contains("Permission denied") {
-            Diagnostic::AccessDenied
-        } else if text.contains("No space left") {
-            Diagnostic::DiskFull
-        } else if text.contains("configuration file") {
-            Diagnostic::Configuration
-        } else {
-            Diagnostic::Other
-        },
-    )
+    Ok(classify(&String::from_utf8_lossy(&buf)))
+}
+
+fn classify(text: &str) -> Diagnostic {
+    if text.contains("could not bind IPv4 address") || text.contains("Address already in use") {
+        Diagnostic::PortConflict
+    } else if text.contains("administrative permissions") {
+        Diagnostic::AdministrativePrivileges
+    } else if text.contains("restricted token") {
+        Diagnostic::RestrictedToken
+    } else if text.contains("Permission denied") || text.contains("Access is denied") {
+        Diagnostic::AccessDenied
+    } else if text.contains("No space left") {
+        Diagnostic::DiskFull
+    } else if text.contains("invalid locale") || text.contains("invalid LC_") {
+        Diagnostic::InvalidLocale
+    } else if text.contains("was not found in the same directory") {
+        Diagnostic::PostgresLookupFailed
+    } else if text.contains("file \"") && text.contains("does not exist") {
+        Diagnostic::MissingInputFile
+    } else if text.contains("could not access directory") {
+        Diagnostic::DirectoryAccess
+    } else if text.contains("could not create directory") {
+        Diagnostic::DirectoryCreation
+    } else if text.contains("exists but is not empty") {
+        Diagnostic::DirectoryNotEmpty
+    } else if text.contains("could not open file") || text.contains("could not access file") {
+        Diagnostic::FileAccess
+    } else if text.contains("configuration file") {
+        Diagnostic::Configuration
+    } else if text.is_empty() {
+        Diagnostic::EmptyStderr
+    } else {
+        Diagnostic::Other
+    }
+}
+
+#[test]
+fn stderr_diagnostics_never_forward_paths_or_sql() {
+    for (text, expected) in [
+        (
+            "initdb: error: program \"postgres\" is needed by initdb but was not found in the same directory as \"<private>\"",
+            Diagnostic::PostgresLookupFailed,
+        ),
+        (
+            "initdb: error: could not access directory \"<private>\"",
+            Diagnostic::DirectoryAccess,
+        ),
+        (
+            "initdb: error: file \"<private>\" does not exist",
+            Diagnostic::MissingInputFile,
+        ),
+        (
+            "pg_ctl: could not open file <private>: Permission denied",
+            Diagnostic::AccessDenied,
+        ),
+        (
+            "STATEMENT: ALTER ROLE postgres PASSWORD '<private>'",
+            Diagnostic::Other,
+        ),
+    ] {
+        assert_eq!(classify(text), expected);
+    }
+}
+
+pub(super) fn report_exit(label: &str, exit: ExitStatus, reason: Diagnostic) {
+    if exit.success() || (label == "pg_ctl status" && exit.code() == Some(3)) {
+        return;
+    }
+    tracing::warn!(label,%exit,?reason,"PostgreSQL command failed");
+    // WDIO 的恢复窗口不会抛出 launcher 异常。只发出固定命令名、退出码和 stderr 分类。
+    if std::env::var_os("STRAVIA_DESKTOP_E2E_RUN_ROOT").is_some() {
+        eprintln!(
+            "[pg-sidecar] {label} exit={} stderr={reason:?}",
+            exit.code().unwrap_or(-1)
+        );
+    }
 }
 
 pub(super) async fn status(cmd: &mut Command, label: &str) -> Result<ExitStatus> {
@@ -48,9 +121,7 @@ pub(super) async fn status(cmd: &mut Command, label: &str) -> Result<ExitStatus>
         async { Ok::<_, anyhow::Error>(child.wait().await?) },
         diagnostic(stderr)
     )?;
-    if !exit.success() {
-        tracing::debug!(label,%exit,?reason,"PostgreSQL command exited");
-    }
+    report_exit(label, exit, reason);
     Ok(exit)
 }
 
