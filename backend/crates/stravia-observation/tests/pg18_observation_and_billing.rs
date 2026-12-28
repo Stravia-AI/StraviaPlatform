@@ -21,6 +21,27 @@ use stravia_runtime_contract::replica_lease::{
 };
 use tokio::time::timeout;
 
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn event_sequence_increases_across_pool_connections() -> Result<()> {
+    let template = TemplateDb::shared(&[]).await?;
+    let db = template.clone_isolated().await?;
+    let pool = db.pool().primary();
+    let mut a = pool.acquire().await?;
+    let mut b = pool.acquire().await?;
+    let next = "SELECT nextval(pg_get_serial_sequence('observation_events','sequence'))";
+    let first: i64 = sqlx::query_scalar(next).fetch_one(&mut *a).await?;
+    let second: i64 = sqlx::query_scalar(next).fetch_one(&mut *b).await?;
+    let third: i64 = sqlx::query_scalar(next).fetch_one(&mut *a).await?;
+    assert!(
+        first < second && second < third,
+        "{first}, {second}, {third}"
+    );
+    drop((a, b));
+    db.cleanup().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires private PostgreSQL 18 cluster"]
 async fn pg18_observation_and_billing() -> Result<()> {

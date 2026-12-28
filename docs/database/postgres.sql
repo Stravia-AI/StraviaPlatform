@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0004
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0005
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0004 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0005 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -3013,7 +3013,7 @@ ALTER TABLE public.observation_events ALTER COLUMN sequence ADD GENERATED ALWAYS
     INCREMENT BY 1
     NO MINVALUE
     NO MAXVALUE
-    CACHE 64
+    CACHE 1
 );
 
 
