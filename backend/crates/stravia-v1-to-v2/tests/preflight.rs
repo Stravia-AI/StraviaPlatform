@@ -1,0 +1,173 @@
+use anyhow::Result;
+use serde_json::json;
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use std::sync::atomic::AtomicBool;
+use stravia_core::migrations::{V1SqliteUpgrade, run_sqlite_migrator};
+use stravia_db::test_harness::LocalPg18Cluster;
+use stravia_v1_to_v2::{
+    MigrationError, MigrationSource, Progress, migrate_and_verify, verify_only,
+};
+
+#[tokio::test]
+#[ignore = "requires STRAVIA_TEST_PG_BIN (PG 18)"]
+async fn sqlite_preflight_redacts_values_and_identifies_rows() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let clean = temp.path().join("clean.db");
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(&clean)
+            .create_if_missing(true),
+    )
+    .await?;
+    run_sqlite_migrator(
+        &pool,
+        &sqlx::migrate!("../stravia-core/migrations/sqlite"),
+        None,
+    )
+    .await?;
+    // 合法的反斜杠文本不等于 JSON 中编码的 NUL。
+    sqlx::query(r#"UPDATE projects SET feature_overrides_json='{"text":"\\u0000"}'"#)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let target = LocalPg18Cluster::start()?;
+    let pg = sqlx::PgPool::connect(target.admin_url()).await?;
+    sqlx::raw_sql("CREATE SCHEMA stravia; CREATE TABLE public.settings(name text,value text); INSERT INTO public.settings VALUES ('sentinel','unchanged')").execute(&pg).await?;
+    let url = format!("{}&options=-csearch_path%3Dstravia", target.admin_url());
+    let stop = AtomicBool::new(false);
+    let mut progress = Progress::new(&stop, |_| {});
+    migrate_and_verify(
+        MigrationSource::Sqlite(&clean, &V1SqliteUpgrade),
+        &url,
+        &mut progress,
+    )
+    .await?;
+    let path = temp.path().join("dirty.db");
+    for (sql, table, column, kind) in [
+        (
+            "INSERT INTO settings VALUES ('a','private-marker'||char(0),'now')",
+            "settings",
+            "value",
+            "nul",
+        ),
+        (
+            "INSERT INTO settings VALUES ('a',CAST(x'80' AS TEXT),'now')",
+            "settings",
+            "value",
+            "invalid_utf8",
+        ),
+        (
+            r#"UPDATE projects SET feature_overrides_json='{"private-marker":"\u0000"}'"#,
+            "projects",
+            "feature_overrides_json",
+            "json_nul",
+        ),
+        (
+            "INSERT INTO settings VALUES ('a','private-marker',NULL)",
+            "settings",
+            "updated_at",
+            "not_null",
+        ),
+        (
+            "INSERT INTO providers(id,name,protocol,base_url,api_key,priority) VALUES ('a','n','','','private-marker',NULL)",
+            "providers",
+            "priority",
+            "not_null",
+        ),
+        (
+            "INSERT INTO models(id,model_id,priority) VALUES ('a','m',NULL)",
+            "models",
+            "priority",
+            "not_null",
+        ),
+        (
+            "INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('a','n','','','private-marker'); INSERT INTO provider_oauth_credentials(provider_id,connection_id,created_at) VALUES ('a','c',NULL)",
+            "provider_oauth_credentials",
+            "created_at",
+            "not_null",
+        ),
+        (
+            "INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('a','n','','','private-marker'); INSERT INTO provider_oauth_credentials(provider_id,connection_id,updated_at) VALUES ('a','c',NULL)",
+            "provider_oauth_credentials",
+            "updated_at",
+            "not_null",
+        ),
+        (
+            "INSERT INTO api_keys(id,name,token) VALUES ('a',' N','private-marker'),('b','n ','other')",
+            "api_keys",
+            "name",
+            "duplicate_name",
+        ),
+        (
+            "INSERT INTO providers(id,name,protocol,base_url,api_key) VALUES ('a',' N','','','private-marker'),('b','n ','','','')",
+            "providers",
+            "name",
+            "duplicate_name",
+        ),
+        (
+            "INSERT INTO web_providers(id,name,kind) VALUES ('a',' N','k'),('b','n ','k')",
+            "web_providers",
+            "name",
+            "duplicate_name",
+        ),
+        (
+            "INSERT INTO credential_custom_rules VALUES ('a',' N','private-marker',1,'{}',0,0,NULL),('b','n ','',1,'{}',0,0,NULL)",
+            "credential_custom_rules",
+            "name",
+            "duplicate_name",
+        ),
+        (
+            "INSERT INTO credential_custom_rules VALUES ('a',' N','private-marker',1,'{}',0,0,'default'),('b','n ','',1,'{}',0,0,'default')",
+            "credential_custom_rules",
+            "name",
+            "duplicate_name",
+        ),
+    ] {
+        std::fs::copy(&clean, &path)?;
+        let pool = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&path)).await?;
+        sqlx::raw_sql(sql).execute(&pool).await?;
+        pool.close().await;
+        let error = verify_only(
+            MigrationSource::Sqlite(&path, &V1SqliteUpgrade),
+            &url,
+            &mut progress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, MigrationError::DirtyData { .. }),
+            "{table}.{column}: {error}"
+        );
+        let report = json!(error.report());
+        assert!(!report.to_string().contains("private-marker"));
+        assert_eq!(report["table"], table);
+        assert_eq!(report["column"], column);
+        assert_eq!(report["category"], kind);
+        match kind {
+            "duplicate_name" => assert_eq!(report["groups"], json!([["a", "b"]])),
+            "not_null" => {
+                assert_eq!(report["ids"], json!(["a"]));
+                assert_eq!(report["invalid_rows"], 1);
+            }
+            _ => assert!(report["rowid"].is_i64()),
+        }
+    }
+    verify_only(
+        MigrationSource::Sqlite(&clean, &V1SqliteUpgrade),
+        &url,
+        &mut progress,
+    )
+    .await?;
+    assert!(matches!(
+        migrate_and_verify(
+            MigrationSource::Sqlite(&clean, &V1SqliteUpgrade),
+            &url,
+            &mut progress
+        )
+        .await,
+        Err(MigrationError::TargetNotEmpty)
+    ));
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM public.settings WHERE name='sentinel' AND value='unchanged') AND NOT EXISTS(SELECT FROM stravia.settings WHERE name='sentinel')").fetch_one(&pg).await?);
+    pg.close().await;
+    Ok(())
+}

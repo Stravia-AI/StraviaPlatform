@@ -194,7 +194,7 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
     };
     let columns: Vec<(String, String)> = sqlx::query_as(
         "SELECT attname::text,format_type(atttypid,atttypmod) FROM pg_attribute
-         WHERE attrelid=to_regclass('public.'||$1) AND attnum>0 AND NOT attisdropped
+         WHERE attrelid=to_regclass($1) AND attnum>0 AND NOT attisdropped
             AND attgenerated='' ORDER BY attnum",
     )
     .bind(table)
@@ -210,6 +210,7 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
     } else {
         schema[source].clone()
     };
+    let mut json_columns = Vec::new();
     let mut select = Vec::new();
     let mut names = Vec::new();
     for (c, ty) in columns {
@@ -233,8 +234,11 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
             format!("{c}_unix_ms"),
         ]
         .into_iter()
-        .find(|n| source_cols.contains(n))
+        .find_map(|n| source_cols.iter().find(|col| **col == n))
         {
+            if ty == "jsonb" && !raw.starts_with("fold_") {
+                json_columns.push(name.as_str());
+            }
             let value = format!("s.\"{name}\"");
             match ty.as_str() {
                 "timestamp with time zone" => timestamp(table, &c, &value),
@@ -259,6 +263,7 @@ pub async fn project(db: &mut Pg, schema: &Schema, table: &str) -> Result<String
         select.push(format!("{expr} AS \"{c}\""));
         names.push(format!("\"{c}\""));
     }
+    super::preflight::json_columns(db, source, &json_columns).await?;
     ensure!(!select.is_empty(), "missing target {table}");
     exec(
         db,

@@ -1,6 +1,7 @@
 //! 离线 v1 → PG18；源必须停写。失败时保留源与原始备份，另建空目标后重试。
 mod mapping;
 pub mod orchestrator;
+mod preflight;
 mod source;
 mod verify;
 use anyhow::{Context, Result, ensure};
@@ -135,7 +136,7 @@ pub enum MigrationError {
     Unsupported { message: String },
     #[error("SQLite source changed during migration")]
     SourceModified,
-    #[error("target public schema must be empty; use a fresh database")]
+    #[error("target schema must be empty; use a fresh schema")]
     TargetNotEmpty,
     #[error("Migration cancelled")]
     Cancelled,
@@ -281,16 +282,24 @@ async fn execute(
         .fetch_one(&mut *db)
         .await?;
     ensure!(version >= 180000, "target requires PostgreSQL >=18");
-    let ok:bool=sqlx::query_scalar("SELECT datlocprovider='b' AND datlocale='C.UTF-8' AND current_schema()='public' FROM pg_database WHERE datname=current_database()").fetch_one(&mut *db).await?;
-    ensure!(ok, "target requires builtin / C.UTF-8 and public schema");
-    let ee: bool =
-        sqlx::query_scalar("SELECT to_regclass('public._stravia_ee_migrations') IS NOT NULL")
-            .fetch_one(&mut *db)
-            .await?;
+    let ok: bool = sqlx::query_scalar("SELECT datlocprovider='b' AND datlocale='C.UTF-8' FROM pg_database WHERE datname=current_database()")
+        .fetch_one(&mut *db).await?;
+    ensure!(ok, "target requires builtin / C.UTF-8");
+    // 基线、分区维护与导入使用池中的不同连接。只允许一个有效目标，禁止跨 schema 回退。
+    let isolated: bool = sqlx::query_scalar("SELECT cardinality(current_schemas(false))=1 AND current_schema() NOT IN ('pg_catalog','information_schema')")
+        .fetch_one(&mut *db).await?;
+    ensure!(
+        isolated,
+        "target search_path must resolve to a single application schema"
+    );
+    let ee: bool = sqlx::query_scalar("SELECT to_regclass('_stravia_ee_migrations') IS NOT NULL")
+        .fetch_one(&mut *db)
+        .await?;
     ensure!(!ee, "EE target requires the EE migration tool");
     if migrate {
+        // 延续原来的空库判定：预装扩展会自带函数和类型，不算已有业务关系。
         let empty: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace='public'::regnamespace)",
+            "SELECT NOT EXISTS(SELECT FROM pg_class WHERE relnamespace=current_schema()::regnamespace)",
         )
         .fetch_one(&mut *db)
         .await?;
@@ -319,7 +328,7 @@ async fn execute(
     // 双方必须保持离线；任何导入失败均不可切流，应换全新空库重做。
     exec(
         &mut db,
-        "SET search_path=pg_catalog,public; SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
+        "SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
     )
     .await?;
     let mut tx = sqlx::Connection::begin(&mut *db).await?;
@@ -329,14 +338,16 @@ async fn execute(
         None,
         "Preparing projections",
     )?;
+    let mut warnings = Vec::new();
     let mut schema = Schema::new();
     for table in same.clone().chain(mapping::EXTRA.split_whitespace()) {
         let cols = src
-            .stage(&mut tx, table, progress)
+            .stage(&mut tx, table, progress, &mut warnings)
             .await
             .with_context(|| format!("reading v1 {table}"))?;
         schema.insert(table.to_owned(), cols);
     }
+    preflight::constraints(&mut tx).await?;
     mapping::prepare(&mut tx)
         .await
         .context("preparing v1 folds")?;
@@ -359,9 +370,9 @@ async fn execute(
             progress.emit(Import, index as u64, Some(plan.len() as u64), table)?;
             let mut tx = sqlx::Connection::begin(&mut *db).await?;
             if matches!(*table, "settings" | "projects" | "prompt_admission_epoch") {
-                exec(&mut tx, format!("DELETE FROM public.{table}")).await?;
+                exec(&mut tx, format!("DELETE FROM {table}")).await?;
             }
-            exec(&mut tx,format!("INSERT INTO public.{table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"))
+            exec(&mut tx,format!("INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"))
                 .await.with_context(||format!("importing {table}"))?;
             tx.commit()
                 .await
@@ -395,14 +406,14 @@ async fn execute(
     verify::integrity(&mut db)
         .await
         .map_err(|e| MigrationError::VerifyFailed {
-            table: "public".into(),
+            table: "target schema".into(),
             message: MigrationError::sanitize(e).to_string(),
         })?;
     if migrate {
         reset(&mut db).await.context("resetting sequences")?;
         for (table, _) in plan {
             progress.check()?;
-            exec(&mut db, format!("ANALYZE public.{table}"))
+            exec(&mut db, format!("ANALYZE {table}"))
                 .await
                 .with_context(|| format!("analyzing {table}"))?;
         }
@@ -414,10 +425,14 @@ async fn execute(
         Some(rows.len() as u64),
         "Verified",
     )?;
+    let mut details = serde_json::Map::new();
+    if !warnings.is_empty() {
+        details.insert("warnings".into(), Value::Array(warnings));
+    }
     Ok(MigrationReport {
         ok: true,
         tables: rows,
-        details: Default::default(),
+        details,
     })
 }
 async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> Result<()> {
@@ -463,12 +478,12 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
 async fn reset(db: &mut Pg) -> Result<()> {
     exec(db,"DO $$ DECLARE col record; maximum bigint; BEGIN
  FOR col IN SELECT r.relname AS table_name,a.attname AS column_name FROM pg_class r
- JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace='public'::regnamespace
+ JOIN pg_attribute a ON a.attrelid=r.oid WHERE r.relnamespace=current_schema()::regnamespace
  AND NOT r.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
- EXECUTE format('SELECT max(%I) FROM public.%I',col.column_name,col.table_name) INTO maximum;
- PERFORM setval(pg_get_serial_sequence('public.'||quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
+ EXECUTE format('SELECT max(%I) FROM %I',col.column_name,col.table_name) INTO maximum;
+ PERFORM setval(pg_get_serial_sequence(quote_ident(col.table_name),col.column_name),greatest(maximum,1),coalesce(maximum>=1,false));
  END LOOP;
- SELECT greatest((SELECT max(generation::bigint) FROM v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM public.vendor_plugin_sources),
- (SELECT max(revision) FROM public.vendor_plugins)) INTO maximum;
- PERFORM setval('public.vendor_plugin_check_seq',greatest(maximum,1),coalesce(maximum>=1,false)); END $$".into()).await
+ SELECT greatest((SELECT max(generation::bigint) FROM v1_vendor_plugin_check_sequence),(SELECT max(check_generation) FROM vendor_plugin_sources),
+ (SELECT max(revision) FROM vendor_plugins)) INTO maximum;
+ PERFORM setval('vendor_plugin_check_seq',greatest(maximum,1),coalesce(maximum>=1,false)); END $$".into()).await
 }

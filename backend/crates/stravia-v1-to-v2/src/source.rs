@@ -16,8 +16,11 @@ pub fn sqlite_baseline() -> sqlx::migrate::Migrator {
             .collect(),
     )
 }
+use super::preflight;
 use anyhow::{Context, Result, bail, ensure};
-use sqlx::{AssertSqlSafe as Safe, PgConnection, SqliteConnection, sqlite::SqliteConnectOptions};
+use sqlx::{
+    AssertSqlSafe as Safe, PgConnection, Row, SqliteConnection, sqlite::SqliteConnectOptions,
+};
 use std::collections::BTreeMap;
 
 pub type Schema = BTreeMap<String, Vec<String>>;
@@ -207,6 +210,7 @@ impl Source {
         target: &mut Pg,
         table: &str,
         progress: &mut Progress<'_>,
+        warnings: &mut Vec<serde_json::Value>,
     ) -> Result<Vec<String>> {
         progress.check()?;
         let mut cols = self.columns(table).await?;
@@ -226,8 +230,35 @@ impl Source {
         {
             // FTS5 contentless 索引只公开词位，不从原始对话重新推断检索内容。
             sqlx::raw_sql("CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main,history_search_segments_fts,instance);
- CREATE TEMP TABLE vectors AS SELECT doc,group_concat(quote(term)||':'||(offset+1),' ' ORDER BY offset) AS terms FROM vocab GROUP BY doc;
+ CREATE TEMP TABLE vectors AS
+ WITH terms AS (
+    SELECT doc,term,group_concat(offset+1,',' ORDER BY offset) positions,
+           max(offset+1) last_position,count(*) occurrences FROM vocab GROUP BY term,doc
+ ) SELECT doc,group_concat(quote(replace(term,char(92),char(92,92)))||':'||positions,' ') AS terms,
+    max(length(CAST(term AS BLOB))) AS longest, max(last_position) AS last_position,
+    max(occurrences) AS occurrences FROM terms GROUP BY doc;
  CREATE UNIQUE INDEX temp.vectors_doc ON vectors(doc)").execute(&mut *db).await?;
+            if let Some(id) =
+                sqlx::query_scalar("SELECT doc FROM vectors WHERE longest>2046 LIMIT 1")
+                    .fetch_optional(&mut *db)
+                    .await?
+            {
+                bail!(preflight::row(table, "tokens", "token_too_long", id));
+            }
+            // PG 的绝对位置和每个词可保存的位置数分别受限；不可将钳位后的复核视为无损。
+            for (metric, limit, category) in [
+                ("last_position", 16383, "position_clamped"),
+                ("occurrences", 256, "positions_truncated"),
+            ] {
+                let ids: Vec<i64> = sqlx::query_scalar(Safe(format!(
+                    "SELECT doc FROM vectors WHERE {metric}>{limit} ORDER BY doc"
+                )))
+                .fetch_all(&mut *db)
+                .await?;
+                if !ids.is_empty() {
+                    warnings.push(json!({"table":table,"column":"tokens","category":category,"limit":limit,"ids":ids}));
+                }
+            }
             cols.push("tokens".into());
             expr.push(
                 "coalesce((SELECT terms FROM vectors WHERE doc=history_search_segments.id),'')"
@@ -239,25 +270,88 @@ impl Source {
             .map(|c| format!("\"{c}\" text"))
             .collect::<Vec<_>>()
             .join(",");
-        exec(target, format!("CREATE TEMP TABLE v1_{table} ({defs})")).await?;
+        exec(
+            target,
+            format!("CREATE TEMP TABLE v1_{table} ({defs}, _source_row bigint)"),
+        )
+        .await?;
         let fields = expr.join(",");
         let insert = format!(
-            "INSERT INTO v1_{table} SELECT {} FROM unnest($1::text[]::jsonb[]) AS a(j)",
+            "INSERT INTO v1_{table} SELECT {},(j->>{})::bigint FROM unnest($1::text[]::jsonb[]) AS a(j)",
             (0..cols.len())
                 .map(|i| format!("j->>{i}"))
                 .collect::<Vec<_>>()
-                .join(",")
+                .join(","),
+            cols.len()
         );
         // 两种驱动都只执行一次 SELECT，避免每批重算聚合视图。BoxStream 直接按需轮询。
         let mut stream = match self {
-            Self::Pg(db) => sqlx::query_scalar::<_, String>(Safe(format!(
-                "SELECT json_build_array({fields})::text FROM public.{table}"
+            Self::Pg(db) => sqlx::query(Safe(format!(
+                "SELECT json_build_array({fields},row_number() OVER ())::text FROM public.{table}"
             )))
+            .map(|r: sqlx::postgres::PgRow| -> Result<String> { Ok(r.try_get(0)?) })
             .fetch(db),
-            Self::Sqlite(db) => sqlx::query_scalar::<_, String>(Safe(format!(
-                "SELECT json_array({fields}) FROM main.{table}"
-            )))
-            .fetch(db),
+            Self::Sqlite(db) => {
+                let has_rowid: bool = sqlx::query_scalar("SELECT type='table' AND wr=0 FROM pragma_table_list WHERE schema='main' AND name=?")
+                    .bind(table).fetch_one(&mut *db).await?;
+                let locator = if has_rowid {
+                    "rowid"
+                } else {
+                    "row_number() OVER ()"
+                };
+                let keys: Vec<i64> = if has_rowid {
+                    Vec::new()
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT cid FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk",
+                    )
+                    .bind(table)
+                    .fetch_all(&mut *db)
+                    .await?
+                };
+                let names = &cols;
+                sqlx::query(Safe(format!("SELECT {locator},{fields} FROM main.{table}")))
+                    .map(move |r: sqlx::sqlite::SqliteRow| -> Result<String> {
+                        let id: i64 = r.try_get(0)?;
+                        let dirty = |col: &str, category: &str| {
+                            if has_rowid {
+                                return preflight::row(table, col, category, id);
+                            }
+                            // WITHOUT ROWID 的复合键可能本身就有坏字节；只报告可读键分量和快照行号。
+                            let mut key = serde_json::Map::new();
+                            for &index in &keys {
+                                let i = index as usize;
+                                if let Ok(s) = r.try_get_unchecked::<&str, _>(i + 1)
+                                    && !s.contains('\0')
+                                {
+                                    key.insert(names[i].clone(), json!(s));
+                                }
+                            }
+                            preflight::violation(
+                                table,
+                                col,
+                                category,
+                                json!({"row_number":id,"primary_key":key}),
+                            )
+                        };
+                        let mut values = Vec::with_capacity(names.len() + 1);
+                        for (i, col) in names.iter().enumerate() {
+                            let bytes: Option<&[u8]> = r.try_get_unchecked(i + 1)?;
+                            let value = bytes
+                                .map(std::str::from_utf8)
+                                .transpose()
+                                .map_err(|_| dirty(col, "invalid_utf8"))?;
+                            if value.is_some_and(|s| s.contains('\0')) {
+                                bail!(dirty(col, "nul"));
+                            }
+                            values.push(value);
+                        }
+                        let id = id.to_string();
+                        values.push(Some(&id));
+                        Ok(serde_json::to_string(&values)?)
+                    })
+                    .fetch(db)
+            }
         };
         let mut rows = Vec::with_capacity(512);
         loop {
@@ -266,7 +360,7 @@ impl Source {
                 .transpose()?;
             let done = next.is_none();
             if let Some(row) = next {
-                rows.push(row);
+                rows.push(row?);
             }
             if !rows.is_empty() && (done || rows.len() == 512) {
                 progress.check()?;
@@ -280,6 +374,7 @@ impl Source {
                 break;
             }
         }
+        drop(stream);
         Ok(cols)
     }
 }

@@ -97,7 +97,7 @@ pub async fn compare(db: &mut Pg, table: &str, columns: &str) -> Result<Value> {
     };
     for &(filter, source) in groups {
         let projection = format!("expected_{table}{filter}");
-        let target = format!("public.{table}{filter}");
+        let target = format!("{table}{filter}");
         let raw = if source.is_empty() {
             &projection
         } else {
@@ -210,42 +210,41 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         ("turn_node_gc", "turn_nodes", "count(gc_candidate_at)"),
     ] {
         let matches: bool = sqlx::query_scalar(Safe(format!(
-            "SELECT (SELECT count(*) FROM v1_{source})=(SELECT {expression} FROM public.{target})"
+            "SELECT (SELECT count(*) FROM v1_{source})=(SELECT {expression} FROM {target})"
         )))
         .fetch_one(&mut *db)
         .await?;
         ensure!(matches, "{source} → {target}: folded count mismatch");
     }
     let aligned:bool=sqlx::query_scalar("SELECT NOT EXISTS(
-        SELECT FROM public.observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
+        SELECT FROM observation_events e LEFT JOIN v1_history_search_progress p ON p.interaction_id=e.interaction_id
         WHERE CASE WHEN e.sequence<=p.last_event_sequence::bigint THEN e.commit_xid<>'3'::xid8 ELSE e.commit_xid<='3'::xid8 END
-    ) AND NOT EXISTS(SELECT FROM public.history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
+    ) AND NOT EXISTS(SELECT FROM history_search_interactions WHERE last_commit_xid<>'3'::xid8)").fetch_one(&mut *db).await?;
     ensure!(
         aligned,
         "observation_events: history_search_interactions watermark mismatch"
     );
     let ok: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS(SELECT FROM pg_constraint
-        WHERE connamespace='public'::regnamespace AND NOT convalidated)
+        WHERE connamespace=current_schema()::regnamespace AND NOT convalidated)
         AND NOT EXISTS(SELECT FROM pg_partitioned_table p JOIN pg_class c ON c.oid=p.partrelid
-        WHERE c.relnamespace='public'::regnamespace AND partdefid<>0)",
+        WHERE c.relnamespace=current_schema()::regnamespace AND partdefid<>0)",
     )
     .fetch_one(&mut *db)
     .await?;
     ensure!(
         ok,
-        "unvalidated constraints or DEFAULT partitions in public"
+        "unvalidated constraints or DEFAULT partitions in target schema"
     );
     let reserved="replica_leases instance_window_minute_buckets rpm_window_counters ephemeral_auth_flows
        worker_replica_routes billing_entries stats_rollup_outbox audit_events provider_allowance_samples_v2
        provider_allowance_latest provider_allowance_reset_requests provider_allowance_reset_baselines";
     for table in reserved.split_whitespace() {
-        let empty: bool = sqlx::query_scalar(Safe(format!(
-            "SELECT NOT EXISTS(SELECT FROM public.{table})"
-        )))
-        .fetch_one(&mut *db)
-        .await
-        .with_context(|| format!("checking {table}"))?;
+        let empty: bool =
+            sqlx::query_scalar(Safe(format!("SELECT NOT EXISTS(SELECT FROM {table})")))
+                .fetch_one(&mut *db)
+                .await
+                .with_context(|| format!("checking {table}"))?;
         ensure!(empty, "{table}: unexpected v2 rows");
     }
     Ok(())
