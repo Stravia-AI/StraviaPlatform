@@ -99,6 +99,16 @@ impl PersistenceRuntime {
         })
     }
 
+    pub fn install_before_key_deleted(
+        &self,
+        hook: Arc<dyn crate::BeforeKeyDeletedHook>,
+    ) -> anyhow::Result<()> {
+        match &self.backend {
+            Backend::Pg18 { store, .. } => store.install_before_key_deleted(hook),
+            Backend::Sqlite(_) => anyhow::bail!("before key deleted hook requires PostgreSQL 18"),
+        }
+    }
+
     pub fn db(&self) -> Option<&stravia_db::DbPool> {
         match &self.backend {
             Backend::Pg18 { store, .. } => Some(&store.pool),

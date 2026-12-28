@@ -8,7 +8,7 @@ use super::traits::{
 use anyhow::Context;
 use async_trait::async_trait;
 use sqlx::Postgres;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use stravia_db::{DbPool, PgPoolConfig, map_sqlx_error};
 use stravia_runtime_contract::usage::BeforeKeyDeletedHook;
 
@@ -72,7 +72,7 @@ pub struct Pg18DomainStore {
     pub(super) pool: DbPool,
     plugin_store: crate::plugin::PluginStore,
     route_snapshot: super::RouteSnapshotCache,
-    before_key_deleted: Option<Arc<dyn BeforeKeyDeletedHook>>,
+    before_key_deleted: Arc<OnceLock<Arc<dyn BeforeKeyDeletedHook>>>,
 }
 
 impl Pg18DomainStore {
@@ -81,13 +81,23 @@ impl Pg18DomainStore {
             plugin_store: crate::plugin::PluginStore::pg18(pool.clone()),
             route_snapshot: Default::default(),
             pool,
-            before_key_deleted: None,
+            before_key_deleted: Default::default(),
         }
     }
-    /// 在外键级联删除之前，同事务登记外部资源回收任务。
-    pub fn with_before_key_deleted(mut self, hook: Arc<dyn BeforeKeyDeletedHook>) -> Self {
-        self.before_key_deleted = Some(hook);
+    /// 构造时绑定一次；已安装时会 panic，晚绑请用 `install_before_key_deleted`。
+    pub fn with_before_key_deleted(self, hook: Arc<dyn BeforeKeyDeletedHook>) -> Self {
+        self.install_before_key_deleted(hook)
+            .expect("before key deleted hook must be unset during construction");
         self
+    }
+    /// 在外键级联删除之前，同事务登记外部资源回收任务。
+    pub fn install_before_key_deleted(
+        &self,
+        hook: Arc<dyn BeforeKeyDeletedHook>,
+    ) -> anyhow::Result<()> {
+        self.before_key_deleted
+            .set(hook)
+            .map_err(|_| anyhow::anyhow!("before key deleted hook already installed"))
     }
     pub async fn connect(config: PgPoolConfig) -> anyhow::Result<Self> {
         Ok(Self::new(DbPool::connect(config).await?))

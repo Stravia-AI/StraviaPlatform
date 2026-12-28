@@ -95,6 +95,7 @@ pub use stravia_media::{
     MediaPreprocessorBackend, NoopMediaPreprocessorBackend, OffloadPolicy,
     execute_with_offload_policy,
 };
+pub use stravia_runtime_contract::{db::ExtensionTx, usage::BeforeKeyDeletedHook};
 pub use stravia_worker::{
     AuthenticatedWorker, CE_MAX_ONLINE_WORKERS, CeSingleWorkerAdmissionPolicy,
     CeWorkerEntitlementProvider, ConsumedStreamDelivery, ControlCloseFrame, ControlFrame,

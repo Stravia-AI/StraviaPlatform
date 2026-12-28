@@ -61,6 +61,7 @@ impl ExtensionSetup {
                 policy_resolver,
                 window_policy_provider,
                 attempt_usage_sink,
+                before_key_deleted_hook,
                 worker_entitlement_provider,
                 worker_admission_policy,
                 worker_engine_upstream_source,

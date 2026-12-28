@@ -42,7 +42,7 @@ pub(super) async fn delete_owner(
         return Ok(());
     }
     if let Owner::Key = owner
-        && let Some(hook) = &store.before_key_deleted
+        && let Some(hook) = store.before_key_deleted.get()
     {
         hook.before_key_deleted(&mut tx, id).await?;
     }

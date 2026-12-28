@@ -718,6 +718,9 @@ impl Gateway {
         if let Some(sink) = ext.attempt_usage_sink.take() {
             gw.observation.install_attempt_usage_sink(sink)?;
         }
+        if let Some(hook) = ext.before_key_deleted_hook.take() {
+            persistence.install_before_key_deleted(hook)?;
+        }
         if let Some(source) = ext.model_routing_hold_provider {
             gw.model_routing_hold_provider.get_or_init(|| source);
         }
@@ -1522,6 +1525,86 @@ mod tests {
             .expect_err("configured cache must be validated");
         config.storage.backend = StorageBackendKind::Sqlite;
         Gateway::check_runtime_cache(&config).await
+    }
+
+    #[tokio::test]
+    async fn pg18_key_delete_hook_runs_under_lock_and_rolls_back() -> anyhow::Result<()> {
+        use stravia_runtime_contract::{db::DbValue, usage::HookError};
+
+        struct Probe;
+        #[async_trait::async_trait]
+        impl GatewayExtension for Probe {
+            async fn install(
+                &self,
+                _: &Gateway,
+                ext: &mut GatewayExtensions,
+            ) -> anyhow::Result<()> {
+                ext.before_key_deleted_hook = Some(Arc::new(Probe));
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::BeforeKeyDeletedHook for Probe {
+            async fn before_key_deleted(
+                &self,
+                tx: &mut dyn crate::ExtensionTx,
+                id: &str,
+            ) -> Result<(), HookError> {
+                // 此单写者夹具中，FOR UPDATE 将当前事务 ID 写入父行 xmax。
+                let rows = tx.execute(
+                    "DELETE FROM test_sessions s USING api_keys k WHERE s.key_id=k.id AND k.id=$1
+                     AND k.xmax=pg_current_xact_id()::xid",
+                    &[DbValue::text(id)],
+                ).await?;
+                assert_eq!(rows, 1);
+                Err(HookError::Unavailable("gc offline".into()))
+            }
+        }
+
+        let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[
+            "CREATE TABLE test_sessions(key_id text REFERENCES api_keys(id) ON DELETE CASCADE)",
+        ])
+        .await?;
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Pg18DomainStore::new(db.pool().clone()));
+        let gw = Gateway::builder(GatewayConfig {
+            data_dir: dir.path().to_owned(),
+            ..Default::default()
+        })
+        .storage(store.clone())
+        .extension(Arc::new(Probe))
+        .build()
+        .await?;
+        assert!(
+            store
+                .install_before_key_deleted(Arc::new(Probe))
+                .unwrap_err()
+                .to_string()
+                .contains("already installed")
+        );
+        let keys = store.api_keys();
+        let key = keys
+            .create(
+                None,
+                serde_json::from_value(serde_json::json!({"name":"bound"}))?,
+            )
+            .await?;
+        let pool = db.pool().primary();
+        sqlx::query("INSERT INTO test_sessions VALUES ($1)")
+            .bind(&key.id)
+            .execute(pool)
+            .await?;
+        let err = keys.delete(&key.id).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<HookError>(),
+            Some(HookError::Unavailable(_))
+        ));
+        sqlx::query("SELECT 1 FROM api_keys k JOIN test_sessions s ON s.key_id=k.id WHERE k.id=$1")
+            .bind(&key.id)
+            .fetch_one(pool)
+            .await?;
+        gw.shutdown().await;
+        db.cleanup().await
     }
 
     #[tokio::test]

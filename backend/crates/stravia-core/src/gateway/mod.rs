@@ -41,6 +41,8 @@ pub struct GatewayExtensions {
     pub window_policy_provider: Option<Arc<dyn crate::instance_window::WindowPolicyProvider>>,
     /// 在观测写事务内接收已结算尝试的累计用量；未安装时不额外读取或写入。
     pub attempt_usage_sink: Option<Arc<dyn interaction_observation::AttemptUsageSink>>,
+    /// 仅 PostgreSQL 18：锁定 API Key 后、级联删除前，在删除事务内执行。
+    pub before_key_deleted_hook: Option<Arc<dyn crate::BeforeKeyDeletedHook>>,
     pub project_lifecycle_hooks: Vec<Arc<dyn crate::project::ProjectLifecycleHook>>,
     pub resource_lifecycle_hooks: Vec<Arc<dyn crate::resource_lifecycle::ResourceLifecycleHook>>,
     pub worker_delete_guards: Vec<Arc<dyn stravia_worker::WorkerDeleteGuard>>,
