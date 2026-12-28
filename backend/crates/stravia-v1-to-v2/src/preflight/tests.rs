@@ -5,16 +5,25 @@ use std::sync::atomic::AtomicBool;
 use stravia_db::test_harness::LocalPg18Cluster;
 
 async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
-    let mut sqlite = SqliteConnection::connect("sqlite::memory:").await?;
+    let file = tempfile::NamedTempFile::new()?;
+    let mut sqlite = SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(file.path()),
+    )
+    .await?;
     // 生产 ascii tokenizer 会拆开标点；这里让词项实际包含这些字符以覆盖序列化边界。
     sqlx::raw_sql(r#"CREATE TABLE history_search_segments(id INTEGER PRIMARY KEY, interaction_id TEXT);
-        INSERT INTO history_search_segments VALUES(41,'interaction');
+        INSERT INTO history_search_segments VALUES(41,'interaction'),(42,'interaction');
         CREATE VIRTUAL TABLE history_search_segments_fts USING fts5(tokens, content='', tokenize="ascii tokenchars '\'' :'");"#)
         .execute(&mut sqlite).await?;
     sqlx::query("INSERT INTO history_search_segments_fts(rowid,tokens) VALUES(41,?)")
         .bind(text)
         .execute(&mut sqlite)
         .await?;
+    // 用旧实现计算测试预言值，只比较 PG 解析后的词位，不依赖文本词序。
+    sqlx::query("CREATE VIRTUAL TABLE temp.vocab USING fts5vocab(main,history_search_segments_fts,instance)").execute(&mut sqlite).await?;
+    let reference:String=sqlx::query_scalar("WITH terms AS (
+        SELECT term,group_concat(offset+1,',' ORDER BY offset) positions FROM temp.vocab GROUP BY term,doc)
+        SELECT group_concat(quote(replace(term,char(92),char(92,92)))||':'||positions,' ') FROM terms").fetch_one(&mut sqlite).await?;
     let mut warnings = Vec::new();
     Source::Sqlite(sqlite)
         .stage(
@@ -24,6 +33,10 @@ async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
             &mut warnings,
         )
         .await?;
+    let matches:bool=sqlx::query_scalar("SELECT (SELECT tokens::tsvector=$1::tsvector FROM v1_history_search_segments WHERE id='41')
+        AND (SELECT tokens='' FROM v1_history_search_segments WHERE id='42')
+        AND (SELECT n=2 AND merged=strip($1::tsvector) FROM search_words)").bind(reference).fetch_one(db).await?;
+    assert!(matches);
     Ok(warnings)
 }
 
@@ -41,13 +54,24 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
         .await?,
         "a".repeat(2047)
     );
-    sqlx::query("DROP TABLE v1_history_search_segments")
-        .execute(&mut db)
-        .await?;
+    sqlx::raw_sql(
+        "DROP VIEW v1_history_search_segments,search_words;DROP TABLE fts_export,v1_segment_meta",
+    )
+    .execute(&mut db)
+    .await?;
     let error = stage(&mut db, &"a".repeat(2048)).await.unwrap_err();
     let report = MigrationError::sanitize(error).report();
     assert_eq!(report.details["category"], "token_too_long");
     assert_eq!(report.details["rowid"], 41);
+    sqlx::query("DROP TABLE fts_export")
+        .execute(&mut db)
+        .await?;
+    stage(&mut db, &"a|".repeat(257)).await?;
+    sqlx::raw_sql(
+        "DROP VIEW v1_history_search_segments,search_words;DROP TABLE fts_export,v1_segment_meta",
+    )
+    .execute(&mut db)
+    .await?;
     let mut text = String::from(r"a\b|c'd|e f|h:i");
     for i in 5..=16384 {
         use std::fmt::Write;
@@ -71,8 +95,14 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
             ("w16384".into(), vec![16383])
         ]
     );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT n FROM search_words")
+            .fetch_one(&mut db)
+            .await?,
+        2
+    );
     sqlx::raw_sql(
-        "TRUNCATE v1_history_search_segments;
+        "DROP VIEW v1_history_search_segments,search_words; CREATE TEMP TABLE v1_history_search_segments(id text,interaction_id text,tokens text);
         INSERT INTO v1_history_search_segments(id, interaction_id, tokens)
         SELECT i::text,'interaction',i::text||repeat('x',2000) FROM generate_series(1,530) i",
     )

@@ -1,9 +1,3 @@
-CREATE FUNCTION pg_temp.ms(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
-    SELECT to_timestamp($1::bigint / 1000) + ($1::bigint % 1000) * interval '1 millisecond'
-$$;
-CREATE FUNCTION pg_temp.us(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
-    SELECT to_timestamp($1::bigint / 1000000) + ($1::bigint % 1000000) * interval '1 microsecond'
-$$;
 CREATE TEMP VIEW guard_keys AS
  SELECT provider_id,array_agg(allowance_key ORDER BY allowance_key) keys FROM v1_provider_allowance_guards GROUP BY provider_id;
 CREATE TEMP VIEW recovery_keys AS
@@ -48,6 +42,6 @@ CREATE TEMP VIEW fold_observation_ephemeral_refs AS
  UNION ALL SELECT principal,'2',tool_id,run_id,interaction_id,expires_at FROM v1_observation_pending_tools;
 CREATE TEMP VIEW fold_history_search_interactions AS
  SELECT pg_temp.ms(i.started_at)::date partition_day,p.interaction_id,i.principal,i.root_id,pg_temp.ms(i.started_at) occurred_at,
-        p.last_event_sequence::bigint,'3'::xid8 AS last_commit_xid,p.indexed_terminal::boolean,coalesce(s.n,0)::int segment_count,coalesce(array_to_tsvector(s.words),''::tsvector) merged_tokens
+        p.last_event_sequence::bigint,'3'::xid8 AS last_commit_xid,p.indexed_terminal::boolean,coalesce(s.n,0)::int segment_count,coalesce(s.merged,''::tsvector) merged_tokens
  FROM v1_history_search_progress p JOIN v1_interaction_observations i ON p.interaction_id=i.id
  LEFT JOIN search_words s USING(interaction_id);

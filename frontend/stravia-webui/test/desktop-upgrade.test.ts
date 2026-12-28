@@ -19,6 +19,11 @@ const phases = {
   upgrade_copy_backup: '正在创建安全备份',
   upgrade_sqlite_schema: '正在整理旧版数据的副本',
   upgrade_pg_init: '正在准备新版数据库',
+  upgrade_fts_export: '正在整理可搜索的历史记录',
+  upgrade_load: '正在读取旧版数据',
+  upgrade_index: '正在构建索引',
+  upgrade_validate_fk: '正在检查记录之间的关联',
+  upgrade_analyze: '正在优化新版数据库',
   upgrade_import: '正在导入旧版数据',
   upgrade_verify: '正在核对导入的数据',
   upgrade_cutover: '正在切换到新版数据库',
@@ -54,7 +59,7 @@ describe('Desktop data upgrade', () => {
           if (locale === 'zh-CN') expect(label).toContain(expected)
           labels.push(label)
         }
-        expect(new Set(labels).size).toBe(17)
+        expect(new Set(labels).size).toBe(labels.length)
         expect(labels.join(' ')).not.toMatch(/backend|SQLite|PostgreSQL|\bPG\d*\b|\bWAL\b|SHA-256|UUID|checkpoint/i)
       }
     } finally {

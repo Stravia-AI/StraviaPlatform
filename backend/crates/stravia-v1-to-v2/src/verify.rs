@@ -1,7 +1,7 @@
-use super::{Pg, exec};
+use super::{DbPool, MigrationError, Pg, copy::Fingerprint};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+
 use sqlx::AssertSqlSafe as Safe;
 
 // 各计数从原始 v1 数据独立求和，不走 expected_* 投影；十进制字符串避免 JSON 丢精度。
@@ -14,51 +14,50 @@ async fn metrics(db: &mut Pg, from: &str, agg: &str) -> Result<Value> {
     .await?)
 }
 
-// 由 PostgreSQL 排序（受 work_mem 限制、可落盘）。固定 32 字节行摘要可直接拼接，
-// 重复行保留重数；JSONB 在 UTC 下规范化列、精确整数、时间、数组与 NULL。
-async fn fingerprint(db: &mut Pg, from: &str, columns: &str, totals: Value) -> Result<Value> {
-    exec(
-        db,
-        format!(
-            "DECLARE hashes NO SCROLL CURSOR FOR
-        SELECT sha256(convert_to(to_jsonb(r)::text,'UTF8')) h
-        FROM (SELECT {columns} FROM {from}) r ORDER BY h"
-        ),
-    )
-    .await?;
-    let mut digest = Sha256::new();
-    loop {
-        let hashes: Vec<Vec<u8>> = sqlx::query_scalar("FETCH 10000 FROM hashes")
-            .fetch_all(&mut *db)
-            .await?;
-        let done = hashes.len() < 10000;
-        for hash in hashes {
-            digest.update(hash);
-        }
-        if done {
-            break;
-        }
+pub fn failure(table: &str, error: anyhow::Error) -> MigrationError {
+    match MigrationError::sanitize(error) {
+        MigrationError::Cancelled => MigrationError::Cancelled,
+        error => MigrationError::VerifyFailed {
+            table: table.into(),
+            message: error.to_string(),
+        },
     }
-    exec(db, "CLOSE hashes".into()).await?;
-    let mut hex = String::with_capacity(64);
-    for byte in digest.finalize() {
-        use std::fmt::Write;
-        write!(hex, "{byte:02x}")?;
-    }
-    Ok(json!({"metrics":totals,"sha256":hex}))
 }
 
-pub async fn compare(db: &mut Pg, table: &str, columns: &str) -> Result<Value> {
-    // 迁移事务号和 GC 入队时间由新库生成，只对可跨会话复核的状态做哈希。
-    let columns = columns
-        .split(',')
-        .map(|col| match col {
-            "\"commit_xid\"" => "(commit_xid>'3'::xid8) AS pending_index",
-            "\"gc_candidate_at\"" => "(gc_candidate_at<=now()) AS queued",
-            _ => col,
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+pub async fn compare(
+    pool: &DbPool,
+    snapshot: &str,
+    table: &str,
+    columns: &str,
+    expected: &Fingerprint,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let mut tx = pool.direct().begin().await?;
+    let setup = format!(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
+        SET TRANSACTION SNAPSHOT {snapshot}; SET LOCAL timezone='UTC'"
+    );
+    crate::exec(&mut tx, setup).await?;
+    let actual = crate::copy::fingerprint(&mut tx, table, columns, stop).await?;
+    tx.commit().await?;
+    ensure!(
+        *expected == actual,
+        "{table}: row count, aggregate or SHA-256 mismatch: expected={} rows {}, actual={} rows {}",
+        expected.rows,
+        expected.hex(),
+        actual.rows,
+        actual.hex()
+    );
+    Ok(())
+}
+
+pub async fn summary(
+    db: &mut Pg,
+    table: &str,
+    columns: &str,
+    fp: &Fingerprint,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Value> {
     let sums = match table {
         "spend_ledgers" => {
             ",sum(spent_custom_nanos::bigint) custom,sum(spent_usd_unconverted_nanos::bigint) usd,sum(coalesce(spend_limit_nanos::bigint,0)) limits"
@@ -74,7 +73,7 @@ pub async fn compare(db: &mut Pg, table: &str, columns: &str) -> Result<Value> {
         "instance_window_counts" => {
             ",max(cumulative) cumulative,(extract(epoch FROM min(started_at))*1000)::bigint first,(extract(epoch FROM max(started_at))*1000)::bigint last"
         }
-        _ => "",
+        _ => return Ok(json!([{"filter":"","summary":{"sha256":fp.hex(),"metrics":{"rows":fp.rows.to_string()}}}])),
     };
     let mut report = Vec::new();
     let groups: &[(&str, &str)] = match table {
@@ -110,18 +109,26 @@ pub async fn compare(db: &mut Pg, table: &str, columns: &str) -> Result<Value> {
         };
         let before = metrics(db, raw, raw_sums).await?;
         let after = metrics(db, &target, sums).await?;
-        let expected = fingerprint(db, &projection, &columns, before).await?;
-        let actual = fingerprint(db, &target, &columns, after).await?;
-        ensure!(
-            actual == expected,
-            "{table}{filter}: row count, aggregate or SHA-256 mismatch: expected={expected}, actual={actual}"
-        );
-        report.push(json!({"filter":filter,"summary":expected}));
+        ensure!(before == after, "{table}{filter}: aggregate mismatch");
+        let mut summary = json!({"metrics":before,"sha256":fp.hex()});
+        if !filter.is_empty() {
+            let expected = crate::copy::fingerprint(db, &projection, columns, stop).await?;
+            let actual = crate::copy::fingerprint(db, &target, columns, stop).await?;
+            ensure!(expected == actual, "{table}{filter}: SHA-256 mismatch");
+            summary["sha256"] = json!(expected.hex());
+        }
+        report.push(json!({"filter":filter,"summary":summary}));
     }
     Ok(report.into())
 }
 
 pub async fn integrity(db: &mut Pg) -> Result<()> {
+    crate::exec(db,"DO $$ DECLARE col record; maximum bigint; BEGIN
+    FOR col IN SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+      WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND NOT c.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
+      EXECUTE format('SELECT max(%I) FROM %I',col.attname,col.relname) INTO maximum;
+      IF maximum > coalesce(pg_sequence_last_value(pg_get_serial_sequence(quote_ident(col.relname),col.attname)::regclass),0) THEN RAISE EXCEPTION 'identity sequence behind'; END IF;
+    END LOOP; END $$".into()).await.context("checking identity sequences")?;
     // 独立核对折叠前后的基数，不以投影视图作为唯一证据。
     for (source, target, expression) in [
         ("turn_node_payloads", "turn_nodes", "count(payload)"),

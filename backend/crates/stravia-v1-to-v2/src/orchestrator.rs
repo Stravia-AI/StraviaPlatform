@@ -10,6 +10,7 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
+use std::io::{Read, Seek, Write};
 use std::{
     collections::BTreeMap,
     fs::{self, File, Metadata},
@@ -20,10 +21,6 @@ use std::{
 use stravia_host::{
     SqliteUpgrade,
     data_paths::{DataPaths, migration_staging, sqlite_sidecar},
-};
-use tokio::{
-    fs::File as AsyncFile,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 use uuid::Uuid;
 
@@ -217,36 +214,92 @@ impl Snapshot {
     }
 }
 
-async fn transfer(
-    input: &mut AsyncFile,
-    mut output: Option<&mut AsyncFile>,
-    mut digest: Option<&mut Sha256>,
-    done: &mut u64,
+fn transfer(
+    mut input: File,
+    mut output: Option<File>,
+    hash: bool,
+    clone: bool,
+    mut advance: impl FnMut(u64) -> Result<()>,
+) -> Result<String> {
+    let len = input.metadata()?.len();
+    #[cfg(target_os = "linux")]
+    let cloned = clone
+        && output
+            .as_ref()
+            .is_some_and(|out| rustix::fs::ioctl_ficlone(out, &input).is_ok());
+    #[cfg(not(target_os = "linux"))]
+    let cloned = {
+        let _clone = clone;
+        false
+    };
+    if cloned && let Some(mut file) = output.take() {
+        file.sync_all()?;
+        if !hash {
+            advance(len)?;
+            return Ok(String::new());
+        }
+        file.rewind()?;
+        input = file;
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 4 << 20];
+    let mut done = 0;
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(out) = &mut output {
+            out.write_all(&buffer[..n])?;
+        }
+        if hash {
+            digest.update(&buffer[..n]);
+        }
+        done += n as u64;
+        if done < len {
+            advance(done)?;
+        }
+    }
+    if done != len {
+        return Err(Error::SourceModified);
+    }
+    if let Some(out) = output {
+        out.sync_all()?;
+    }
+    advance(done)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
+async fn copy_file(
+    input: File,
+    output: Option<File>,
+    hash: bool,
+    offset: u64,
     total: u64,
     message: &'static str,
     progress: &mut Progress<'_>,
-) -> Result<()> {
-    let mut buffer = vec![0; 256 * 1024];
-    loop {
-        progress.check()?;
-        let count = input.read(&mut buffer).await?;
-        if count == 0 {
+) -> Result<String> {
+    progress.check()?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let job = tokio::task::spawn_blocking(move || {
+        transfer(input, output, hash, true, |n| {
+            tx.blocking_send(n).map_err(|_| Error::Cancelled)
+        })
+    });
+    while let Some(n) = rx.recv().await {
+        if progress
+            .emit(CopyAndBackup, offset + n, Some(total), message)
+            .is_err()
+        {
+            rx.close();
             break;
         }
-        if let Some(output) = &mut output {
-            output.write_all(&buffer[..count]).await?;
-        }
-        if let Some(digest) = &mut digest {
-            digest.update(&buffer[..count]);
-        }
-        *done = done.saturating_add(count as u64);
-        progress.emit(CopyAndBackup, *done, Some(total), message)?;
     }
-    if let Some(output) = output {
-        output.flush().await?;
-        output.sync_all().await?;
-    }
-    Ok(())
+    let result = job
+        .await
+        .map_err(|_| unsupported("SQLite copy worker failed"))?;
+    progress.check()?;
+    result
 }
 fn private_file(path: &Path) -> Result<File> {
     let mut options = File::options();
@@ -305,20 +358,21 @@ async fn recover_copy(
     progress.emit(CopyAndBackup, 0, Some(total), "Copying SQLite data")?;
     let mut done = 0;
     for (suffix, stamp) in SIDECARS.iter().zip(&before.0) {
-        if stamp.is_some() {
+        if let Some((len, _)) = stamp {
             let source = sqlite_sidecar(&db, suffix);
             inspect(&source, false)?.ok_or(Error::SourceModified)?;
-            let mut file = AsyncFile::from_std(private_file(&sqlite_sidecar(&copy, suffix))?);
-            transfer(
-                &mut AsyncFile::open(source).await?,
-                Some(&mut file),
-                None,
-                &mut done,
+            let file = private_file(&sqlite_sidecar(&copy, suffix))?;
+            copy_file(
+                File::open(source)?,
+                Some(file),
+                false,
+                done,
                 total,
                 "Copying SQLite data",
                 progress,
             )
             .await?;
+            done += len;
         }
     }
     before.check(&db)?;
@@ -452,57 +506,45 @@ async fn recover_and_archive(
     let copy = recover_copy(root, staging, progress).await?;
     before.check(&db)?;
     let file = root.join(BACKUP);
-    let mut source = AsyncFile::open(&copy).await?;
-    let size = source.metadata().await?.len();
-    let total = size.saturating_mul(2);
+    let source = File::open(&copy)?;
+    let size = source.metadata()?.len();
+    let existing = inspect(&file, false)?;
+    let total = if existing.is_some() {
+        size.saturating_mul(2)
+    } else {
+        size
+    };
     progress.emit(CopyAndBackup, 0, Some(total), ARCHIVE)?;
-    let (mut backup, temp) = if let Some(meta) = inspect(&file, false)? {
+    let (hash, temp) = if let Some(meta) = existing {
         if meta.len() != size {
             return Err(unsupported("Existing backup differs from SQLite source"));
         }
-        (AsyncFile::open(&file).await?, None)
+        let expected = copy_file(source, None, true, 0, total, ARCHIVE, progress).await?;
+        let actual = copy_file(
+            File::open(&file)?,
+            None,
+            true,
+            size,
+            total,
+            ARCHIVE,
+            progress,
+        )
+        .await?;
+        if expected != actual {
+            return Err(unsupported("Existing backup differs from SQLite source"));
+        }
+        (actual, None)
     } else {
         let (handle, path) = tempfile::Builder::new()
             .prefix(&format!("{TEMP}{}", Uuid::new_v4()))
             .rand_bytes(0)
             .tempfile_in(root)?
             .into_parts();
-        (AsyncFile::from_std(handle), Some(path))
+        (
+            copy_file(source, Some(handle), true, 0, total, ARCHIVE, progress).await?,
+            Some(path),
+        )
     };
-    // 流式写入时同步哈希；复用已打开句柄回读，不按临时路径重新打开。
-    let mut expected = Sha256::new();
-    let mut done = 0;
-    transfer(
-        &mut source,
-        temp.is_some().then_some(&mut backup),
-        Some(&mut expected),
-        &mut done,
-        total,
-        ARCHIVE,
-        progress,
-    )
-    .await?;
-    backup.rewind().await?;
-    let mut actual = Sha256::new();
-    transfer(
-        &mut backup,
-        None,
-        Some(&mut actual),
-        &mut done,
-        total,
-        ARCHIVE,
-        progress,
-    )
-    .await?;
-    drop(backup);
-    let hash = expected.finalize();
-    if actual.finalize() != hash {
-        return Err(if temp.is_some() {
-            Error::Io(ErrorKind::InvalidData)
-        } else {
-            unsupported("Existing backup differs from SQLite source")
-        });
-    }
     before.check(&db)?;
     if let Some(temp) = temp {
         temp.persist_noclobber(file)
@@ -510,7 +552,7 @@ async fn recover_and_archive(
         #[cfg(unix)]
         File::open(root)?.sync_all()?;
     }
-    Ok((copy, hex::encode(hash)))
+    Ok((copy, hash))
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -561,7 +603,7 @@ fn finish<T>(primary: Result<T>, cleanup: std::io::Result<()>) -> Result<T> {
     }
     primary
 }
-fn diagnostics(root: &Path, error: &Error) -> Result<()> {
+fn diagnostics(root: &Path, error: &Error, progress: &Progress<'_>) -> Result<()> {
     let dir = DataPaths::new(root).diagnostics();
     match fs::create_dir(&dir) {
         Ok(()) => {}
@@ -575,7 +617,8 @@ fn diagnostics(root: &Path, error: &Error) -> Result<()> {
         Utc::now().format("%Y%m%dT%H%M%S%fZ"),
         Uuid::new_v4()
     )))?;
-    serde_json::to_writer_pretty(&file, &error.report())
+    let report = error.diagnostic(progress.last.map(|(_, e)| e), progress.started.elapsed());
+    serde_json::to_writer_pretty(&file, &report)
         .map_err(|e| Error::Io(e.io_error_kind().unwrap_or(ErrorKind::Other)))?;
     file.sync_all()?;
     Ok(())
@@ -617,8 +660,7 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
     .await;
     let result = finish(result, staging.close());
     if let Err(error) = &result
-        && !matches!(error, Error::Cancelled)
-        && let Err(secondary) = diagnostics(root, error)
+        && let Err(secondary) = diagnostics(root, error, progress)
     {
         tracing::warn!(%secondary, "Could not write migration diagnostics");
     }
@@ -628,6 +670,25 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_snapshot_copies() -> Result<()> {
+        for clone in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let source = temp.path().join("original");
+            fs::write(&source, b"original bytes")?;
+            let backup = temp.path().join("backup");
+            let out = File::options()
+                .create_new(true)
+                .write(true)
+                .read(true)
+                .open(&backup)?;
+            let digest = transfer(File::open(&source)?, Some(out), true, clone, |_| Ok(()))?;
+            assert_eq!(digest, hex::encode(Sha256::digest(b"original bytes")));
+            fs::write(backup, b"changed")?;
+            assert_eq!(fs::read(source)?, b"original bytes");
+        }
+        Ok(())
+    }
     #[test]
     fn cleanup_error_preserves_primary() {
         let blocked = || Err(std::io::Error::from(ErrorKind::PermissionDenied));
@@ -650,7 +711,12 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
-                    diagnostics(root.path(), &Error::SourceModified).expect("diagnostics")
+                    diagnostics(
+                        root.path(),
+                        &Error::SourceModified,
+                        &Progress::new(&std::sync::atomic::AtomicBool::new(false), |_| {}),
+                    )
+                    .expect("diagnostics")
                 });
             }
         });

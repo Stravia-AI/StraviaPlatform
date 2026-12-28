@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use sqlx::{Connection, PgPool, Row};
 use sqlx_pg as sqlx;
 use stravia_runtime_contract::db::DbError;
@@ -600,6 +600,33 @@ impl PartitionMaintainer {
         Ok(report)
     }
 
+    /// 离线导入只建有数据的历史分区。每批单事务，统计采样推迟到数据提交后。
+    pub async fn ensure_import_partitions(
+        &self,
+        spec: &PartitionSpec,
+        dates: &[NaiveDate],
+    ) -> Result<(), DbError> {
+        validate_partition_spec(spec, spec.granularity)?;
+        for batch in dates.chunks(16) {
+            let mut sql = String::new();
+            for &day in batch {
+                let (child, ddl) = partition_ddl(spec, day)?;
+                sql.push_str(&ddl);
+                sql.push(';');
+                for col in spec.skewed_columns {
+                    sql.push_str(&format!(
+                        "ALTER TABLE {child} ALTER COLUMN {col} SET STATISTICS 1000;"
+                    ));
+                }
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
+        Ok(())
+    }
+
     /// 按 [`PartitionSpec`] 为指定按日分区父表幂等预建 `[from_day, to_day]`（含两端）UTC 子分区，
     /// 应用 `spec.storage_params`，并对新建或缺失统计目标的子分区补发 `SET STATISTICS 1000` 并 `ANALYZE`。
     pub async fn ensure_daily_partitions(
@@ -614,29 +641,14 @@ impl PartitionMaintainer {
             return Ok(Vec::new());
         }
 
-        let with_clause = if spec.storage_params.trim().is_empty() {
-            String::new()
-        } else {
-            format!(" WITH ({})", spec.storage_params.trim())
-        };
-
         let mut ensured = Vec::new();
         let mut cursor = from_day;
         while cursor <= to_day {
             let next_day = cursor
                 .succ_opt()
                 .ok_or_else(|| DbError::Other(format!("date overflow after {cursor}")))?;
-            let child = format!("{}_p{}", spec.parent_table, cursor.format("%Y%m%d"));
-            validate_sql_identifier("child_partition", &child)?;
-
+            let (child, ddl) = partition_ddl(spec, cursor)?;
             let existed = self.table_exists_in_current_schema(&child).await?;
-            let ddl = format!(
-                "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {} \
-                 FOR VALUES FROM ('{}') TO ('{}'){with_clause}",
-                spec.parent_table,
-                cursor.format("%Y-%m-%d"),
-                next_day.format("%Y-%m-%d")
-            );
             // parent_table / child / storage_params 已通过严格白名单校验，日期来自 NaiveDate 格式化。
             sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
                 .execute(&self.pool)
@@ -663,48 +675,10 @@ impl PartitionMaintainer {
         let mut ensured = Vec::new();
         for offset in 0..=spec.lookahead_units {
             let (start_y, start_m) = add_months(base_utc.year(), base_utc.month(), offset)?;
-            let (end_y, end_m) = add_months(start_y, start_m, 1)?;
-
-            let start_dt = Utc
-                .with_ymd_and_hms(start_y, start_m, 1, 0, 0, 0)
-                .single()
+            let day = NaiveDate::from_ymd_opt(start_y, start_m, 1)
                 .ok_or_else(|| DbError::Other(format!("invalid UTC month {start_y}-{start_m}")))?;
-            let end_dt = Utc
-                .with_ymd_and_hms(end_y, end_m, 1, 0, 0, 0)
-                .single()
-                .ok_or_else(|| DbError::Other(format!("invalid UTC month {end_y}-{end_m}")))?;
-
-            let child = format!("{}_p{:04}{:02}", spec.parent_table, start_y, start_m);
-            validate_sql_identifier("child_partition", &child)?;
-
+            let (child, ddl) = partition_ddl(spec, day)?;
             let existed = self.table_exists_in_current_schema(&child).await?;
-            let with_clause = if spec.storage_params.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" WITH ({})", spec.storage_params.trim())
-            };
-
-            let ddl = match spec.unit {
-                PartitionTimeUnit::Timestamptz => format!(
-                    "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {} \
-                     FOR VALUES FROM ('{}') TO ('{}'){with_clause}",
-                    spec.parent_table,
-                    start_dt.to_rfc3339(),
-                    end_dt.to_rfc3339(),
-                ),
-                PartitionTimeUnit::EpochMillis => format!(
-                    "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {} \
-                     FOR VALUES FROM ({}) TO ({}){with_clause}",
-                    spec.parent_table,
-                    start_dt.timestamp_millis(),
-                    end_dt.timestamp_millis(),
-                ),
-                PartitionTimeUnit::Date => format!(
-                    "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {} \
-                     FOR VALUES FROM ('{:04}-{:02}-01') TO ('{:04}-{:02}-01'){with_clause}",
-                    spec.parent_table, start_y, start_m, end_y, end_m,
-                ),
-            };
 
             // parent_table / child / storage_params 均已通过严格白名单校验。
             sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
@@ -1271,6 +1245,39 @@ fn select_role_scoped_leader(self_id: &str, live: &[ReplicaInfo]) -> (bool, Opti
         .map(|r| r.replica_id.clone());
     let is_leader = leader_id.as_deref() == Some(self_id);
     (is_leader, leader_id)
+}
+
+fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String), DbError> {
+    let (suffix, next) = match spec.granularity {
+        PartitionGranularity::Daily => ("%Y%m%d", day.succ_opt()),
+        PartitionGranularity::Monthly if day.day() == 1 => {
+            ("%Y%m", day.checked_add_months(chrono::Months::new(1)))
+        }
+        PartitionGranularity::Monthly => {
+            return Err(DbError::Other("expected first day of month".into()));
+        }
+    };
+    let next = next.ok_or_else(|| DbError::Other(format!("date overflow after {day}")))?;
+    let parent = spec.parent_table;
+    let child = format!("{parent}_p{}", day.format(suffix));
+    validate_sql_identifier("child_partition", &child)?;
+    let bound = |d: NaiveDate| {
+        let utc = d.and_time(chrono::NaiveTime::MIN).and_utc();
+        match spec.unit {
+            PartitionTimeUnit::Date => format!("'{d}'"),
+            PartitionTimeUnit::Timestamptz => format!("'{}'", utc.to_rfc3339()),
+            PartitionTimeUnit::EpochMillis => utc.timestamp_millis().to_string(),
+        }
+    };
+    let mut ddl = format!(
+        "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {parent} FOR VALUES FROM ({}) TO ({})",
+        bound(day),
+        bound(next)
+    );
+    if !spec.storage_params.trim().is_empty() {
+        ddl.push_str(&format!(" WITH ({})", spec.storage_params.trim()));
+    }
+    Ok((child, ddl))
 }
 
 fn validate_partition_spec(

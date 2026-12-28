@@ -1,4 +1,7 @@
 //! 离线 v1 → PG18；源必须停写。失败时保留源与原始备份，另建空目标后重试。
+mod copy;
+mod ddl;
+mod fts;
 mod mapping;
 pub mod orchestrator;
 mod preflight;
@@ -12,11 +15,19 @@ use source::{Schema, Source};
 use sqlx::AssertSqlSafe as Safe;
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use stravia_db::{DbPool, PartitionMaintenancePlan, PgPoolConfig};
 pub use stravia_host::SqliteUpgrade;
+
+/// 同时用于迁移的工作数上限和临时 PG 的每工作连接内存预算。
+pub fn parallelism() -> usize {
+    (std::thread::available_parallelism().map_or(1, usize::from) / 2).clamp(2, 8)
+}
 
 type Pg = <sqlx::Postgres as sqlx::Database>::Connection;
 pub enum MigrationSource<'a> {
@@ -31,8 +42,13 @@ pub enum MigrationStage {
     CopyAndBackup,
     SqliteUpgrade,
     PgInit,
+    FtsExport,
+    Load,
     Import,
+    Index,
+    ValidateFk,
     Verify,
+    Analyze,
     Cutover,
 }
 
@@ -46,6 +62,7 @@ pub struct MigrationProgress {
 
 /// 阶段变更和完成事件不节流。取消只在安全边界生效，不强制丢弃执行中的事务。
 pub struct Progress<'a> {
+    started: Instant,
     cancelled: &'a AtomicBool,
     callback: Box<dyn FnMut(MigrationProgress) + Send + 'a>,
     last: Option<(Instant, MigrationProgress)>,
@@ -56,6 +73,7 @@ impl<'a> Progress<'a> {
         callback: impl FnMut(MigrationProgress) + Send + 'a,
     ) -> Self {
         Self {
+            started: Instant::now(),
             cancelled,
             callback: Box::new(callback),
             last: None,
@@ -78,7 +96,9 @@ impl<'a> Progress<'a> {
         self.check()?;
         if let Some((at, prev)) = self.last
             && prev.stage == stage
+            && prev.message == message
             && prev.total == total
+            && (total.is_some() || prev.completed > 0 || completed == 0)
             && total != Some(completed)
             && at.elapsed() < Duration::from_millis(100)
             && total.is_none_or(|n| completed.abs_diff(prev.completed) < n.div_ceil(100))
@@ -158,6 +178,41 @@ impl MigrationError {
             _ => MigrationReport::failure(&self.to_string()),
         }
     }
+    /// 启动失败诊断不写业务键、冲突分组或原始值。命令行显式预检仍可定位问题行。
+    pub fn diagnostic(
+        &self,
+        event: Option<MigrationProgress>,
+        elapsed: Duration,
+    ) -> MigrationReport {
+        let mut report = self.report();
+        report.details.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "error" | "phase" | "table" | "column" | "category" | "invalid_rows" | "violations"
+            )
+        });
+        let table = match self {
+            Self::VerifyFailed { table, .. } => Some(table.as_str()),
+            _ => event.map(|e| e.message),
+        }
+        .filter(|name| {
+            [mapping::SAME, mapping::EXTRA, mapping::MERGED]
+                .iter()
+                .any(|list| list.split_whitespace().any(|t| t == *name))
+        });
+        report
+            .details
+            .entry("table")
+            .or_insert_with(|| json!(table));
+        report.details.insert(
+            "stage".into(),
+            json!(event.map_or(MigrationStage::Preflight, |e| e.stage)),
+        );
+        report
+            .details
+            .insert("elapsed_ms".into(), json!(elapsed.as_millis()));
+        report
+    }
     fn dirty(summary: String, table: &str) -> Self {
         let mut report = MigrationReport::failure(&summary);
         report.details.insert("phase".into(), json!("preflight"));
@@ -206,6 +261,23 @@ impl MigrationError {
     }
 }
 #[cfg(test)]
+#[tokio::test]
+async fn cancelled_desktop_task_never_connects() {
+    let result = tokio::spawn(async {
+        let cancel = AtomicBool::new(true);
+        migrate_and_verify(
+            MigrationSource::Postgres(""),
+            "",
+            &mut Progress::new(&cancel, |_| {}),
+        )
+        .await
+    })
+    .await
+    .expect("migration task");
+    assert!(matches!(result, Err(MigrationError::Cancelled)));
+}
+
+#[cfg(test)]
 #[test]
 fn progress_forwards_stage_percent_timeout_and_completion() -> Result<()> {
     let cancel = AtomicBool::new(false);
@@ -233,6 +305,58 @@ fn progress_forwards_stage_percent_timeout_and_completion() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+// 独立调度 CPU 密集的行编码与摘要，不能只在一个 Future 中轮询所有 COPY。
+// 首个错误或外部取消后先回收同一持锁进程内的所有任务，再向宿主返回。
+async fn workers<I, T, F, Fut>(
+    items: impl IntoIterator<Item = I>,
+    progress: &mut Progress<'_>,
+    stage: MigrationStage,
+    total: u64,
+    work: F,
+) -> Result<Vec<T>>
+where
+    I: Send,
+    T: Send + 'static,
+    F: Fn(I, Arc<AtomicBool>) -> Fut,
+    Fut: Future<Output = Result<(&'static str, T)>> + Send + 'static,
+{
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut queue = items.into_iter();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut results = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let result = async {
+        loop {
+            progress.check()?;
+            while tasks.len() < parallelism() {
+                let Some(item) = queue.next() else {
+                    break;
+                };
+                tasks.spawn(work(item, stop.clone()));
+            }
+            tokio::select! {
+                _=tick.tick()=>continue,
+                next=tasks.join_next()=>{
+                    let Some(next)=next else {break;};
+                    let (table,value)=next.context("migration worker failed")??;
+                    results.push(value);
+                    // 最后一张表由调用方在附加校验和事务提交后报告。
+                    if (results.len() as u64) < total {
+                        progress.emit(stage,results.len() as u64,Some(total),table)?;
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+    .await;
+    if result.is_err() {
+        stop.store(true, Ordering::Release);
+        tasks.shutdown().await;
+    }
+    result
 }
 
 async fn exec(db: &mut Pg, sql: String) -> Result<()> {
@@ -266,6 +390,10 @@ async fn execute(
 ) -> Result<MigrationReport> {
     use MigrationStage::*;
     progress.check()?;
+    let sqlite = match &source {
+        MigrationSource::Sqlite(path, _) => Some(path.canonicalize()?),
+        _ => None,
+    };
     let (mut src, skip_fingerprints) = Source::open(source).await?;
     let same = mapping::SAME
         .split_whitespace()
@@ -331,29 +459,46 @@ async fn execute(
         "SET timezone='UTC'; SET DateStyle='ISO, YMD'".into(),
     )
     .await?;
-    let mut tx = sqlx::Connection::begin(&mut *db).await?;
-    progress.emit(
-        if migrate { Import } else { Verify },
-        0,
-        None,
-        "Preparing projections",
-    )?;
+    let tables: Vec<_> = same
+        .clone()
+        .chain(mapping::MERGED.split_whitespace())
+        .collect();
+    let direct = if sqlite.is_some() { copy::DIRECT } else { &[] };
     let mut warnings = Vec::new();
     let mut schema = Schema::new();
-    for table in same.clone().chain(mapping::EXTRA.split_whitespace()) {
+    let staged: Vec<_> = same
+        .clone()
+        .chain(mapping::EXTRA.split_whitespace())
+        .filter(|t| !direct.contains(t))
+        .collect();
+    for (i, &table) in staged.iter().enumerate() {
+        progress.emit(Load, i as u64, Some(staged.len() as u64), table)?;
+        let mut tx = sqlx::Connection::begin(&mut *db).await?;
         let cols = src
             .stage(&mut tx, table, progress, &mut warnings)
             .await
             .with_context(|| format!("reading v1 {table}"))?;
+        tx.commit().await?;
         schema.insert(table.to_owned(), cols);
     }
+    progress.emit(
+        Load,
+        staged.len() as u64,
+        Some(staged.len() as u64),
+        "Loaded",
+    )?;
+    progress.emit(Load, 0, None, "Preparing projections")?;
+    let mut tx = sqlx::Connection::begin(&mut *db).await?;
     preflight::constraints(&mut tx).await?;
     mapping::prepare(&mut tx)
         .await
         .context("preparing v1 folds")?;
     let mut plan = Vec::new();
-    for table in same.chain(mapping::MERGED.split_whitespace()) {
-        progress.check()?;
+    for &table in &tables {
+        if direct.contains(&table) {
+            continue;
+        }
+        progress.emit(Load, 0, None, table)?;
         let cols = mapping::project(&mut tx, &schema, table)
             .await
             .with_context(|| format!("projecting {table}"))?;
@@ -361,70 +506,123 @@ async fn execute(
     }
     tx.commit().await?;
     drop(src);
-    if migrate {
+    let deferred = if migrate {
+        let deferred = ddl::Deferred::take(&mut db, &tables).await?;
         partitions(&mut db, &pool, progress)
             .await
             .context("precreating historical partitions")?;
-        // 每张表的 INSERT SELECT 是一个独立事务，自引用约束在该表提交时检查。
-        for (index, (table, columns)) in plan.iter().enumerate() {
-            progress.emit(Import, index as u64, Some(plan.len() as u64), table)?;
-            let mut tx = sqlx::Connection::begin(&mut *db).await?;
-            if matches!(*table, "settings" | "projects" | "prompt_admission_epoch") {
+        Some(deferred)
+    } else {
+        None
+    };
+    let stop = progress.cancelled;
+    let total = Some(tables.len() as u64);
+    let stage = if migrate { Import } else { Load };
+    // 在工作组边界擦除闭包借用的高阶生命周期，保证桌面启动 Future 可跨线程调度。
+    use futures::FutureExt;
+    let mut expected = Vec::new();
+    if let Some(path) = sqlite {
+        let opts = source::sqlite_options(&path);
+        progress.emit(stage, 0, total, "contents")?;
+        expected = workers(
+            copy::DIRECT.iter().copied(),
+            progress,
+            stage,
+            tables.len() as u64,
+            |table: &'static str, cancel| {
+                let options = opts.clone();
+                let pool = pool.clone();
+                async move {
+                    let mut conn = pool.direct().acquire().await?;
+                    let mut src = sqlx::SqliteConnection::connect_with(&options).await?;
+                    let (columns, fp) = copy::direct(&mut conn, &mut src, table, migrate, &cancel)
+                        .await
+                        .with_context(|| format!("copying {table}"))?;
+                    Ok((table, (table, columns, fp)))
+                }
+            },
+        )
+        .boxed()
+        .await?;
+    }
+    for (table, columns) in plan {
+        progress.emit(stage, expected.len() as u64, total, table)?;
+        let mut tx = sqlx::Connection::begin(&mut *db).await?;
+        let fp = copy::fingerprint(&mut tx, &format!("expected_{table}"), &columns, stop)
+            .await
+            .with_context(|| format!("projecting {table}"))?;
+        if migrate {
+            if matches!(table, "settings" | "projects" | "prompt_admission_epoch") {
                 exec(&mut tx, format!("DELETE FROM {table}")).await?;
             }
-            exec(&mut tx,format!("INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"))
-                .await.with_context(||format!("importing {table}"))?;
-            tx.commit()
+            let insert = format!(
+                "INSERT INTO {table} ({columns}) OVERRIDING SYSTEM VALUE SELECT * FROM expected_{table}"
+            );
+            exec(&mut tx, insert)
                 .await
-                .with_context(|| format!("committing {table}"))?;
+                .with_context(|| format!("importing {table}"))?;
         }
-        progress.emit(
-            Import,
-            plan.len() as u64,
-            Some(plan.len() as u64),
-            "Imported",
-        )?;
+        tx.commit().await?;
+        expected.push((table, columns, fp));
+    }
+    progress.emit(
+        stage,
+        expected.len() as u64,
+        total,
+        if migrate { "Imported" } else { "Loaded" },
+    )?;
+    if let Some(deferred) = deferred {
+        deferred.restore(&pool, &mut db, progress).await?;
+        reset(&mut db).await.context("resetting sequences")?;
     }
     let mut rows = serde_json::Map::new();
-    for (table, columns) in &plan {
-        progress.emit(Verify, rows.len() as u64, Some(plan.len() as u64), table)?;
-        let mut tx = sqlx::Connection::begin(&mut *db).await?;
-        exec(
-            &mut tx,
-            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
-        )
+    progress.emit(Verify, 0, total, "PostgreSQL")?;
+    let mut snapshot = sqlx::Connection::begin(&mut *db).await?;
+    exec(
+        &mut snapshot,
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
+    )
+    .await?;
+    let snapshot_id: String = sqlx::query_scalar("SELECT quote_literal(pg_export_snapshot())")
+        .fetch_one(&mut *snapshot)
         .await?;
-        let summary = verify::compare(&mut tx, table, columns)
+    let checks = workers(
+        expected,
+        progress,
+        Verify,
+        tables.len() as u64,
+        |(table, columns, fp), cancel| {
+            let id = snapshot_id.clone();
+            let target = pool.clone();
+            async move {
+                verify::compare(&target, &id, table, &columns, &fp, &cancel)
+                    .await
+                    .map_err(|e| verify::failure(table, e))?;
+                Ok((table, (table, columns, fp)))
+            }
+        },
+    )
+    .boxed()
+    .await?;
+    for (table, columns, fp) in checks {
+        progress.check()?;
+        let summary = verify::summary(&mut snapshot, table, &columns, &fp, stop)
             .await
-            .map_err(|e| MigrationError::VerifyFailed {
-                table: (*table).into(),
-                message: MigrationError::sanitize(e).to_string(),
-            })?;
-        rows.insert((*table).into(), summary);
-        tx.commit().await?;
+            .map_err(|e| verify::failure(table, e))?;
+        rows.insert(table.into(), summary);
     }
-    verify::integrity(&mut db)
+    verify::integrity(&mut snapshot)
         .await
         .map_err(|e| MigrationError::VerifyFailed {
             table: "target schema".into(),
             message: MigrationError::sanitize(e).to_string(),
         })?;
+    snapshot.commit().await?;
+    progress.emit(Verify, rows.len() as u64, total, "Verified")?;
     if migrate {
-        reset(&mut db).await.context("resetting sequences")?;
-        for (table, _) in plan {
-            progress.check()?;
-            exec(&mut db, format!("ANALYZE {table}"))
-                .await
-                .with_context(|| format!("analyzing {table}"))?;
-        }
+        ddl::analyze(&pool, &tables, progress).await?;
     }
     db.close().await?;
-    progress.emit(
-        Verify,
-        rows.len() as u64,
-        Some(rows.len() as u64),
-        "Verified",
-    )?;
     let mut details = serde_json::Map::new();
     if !warnings.is_empty() {
         details.insert("warnings".into(), Value::Array(warnings));
@@ -447,12 +645,12 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
     .fetch_all(&mut *db)
     .await?;
     for spec in plan.daily_specs {
-        for &day in &days {
+        for batch in days.chunks(16) {
             progress.check()?;
-            maintainer.ensure_daily_partitions(&spec, day, day).await?;
+            maintainer.ensure_import_partitions(&spec, batch).await?;
         }
     }
-    for mut spec in plan.monthly_specs {
+    for spec in plan.monthly_specs {
         if !matches!(
             spec.parent_table,
             "provider_allowance_samples"
@@ -467,10 +665,10 @@ async fn partitions(db: &mut Pg, pool: &DbPool, progress: &mut Progress<'_>) -> 
         )))
         .fetch_all(&mut *db)
         .await?;
-        spec.lookahead_units = 0;
-        for month in months {
+        let dates: Vec<_> = months.into_iter().map(|m| m.date_naive()).collect();
+        for batch in dates.chunks(16) {
             progress.check()?;
-            maintainer.ensure_monthly_partitions(&spec, month).await?;
+            maintainer.ensure_import_partitions(&spec, batch).await?;
         }
     }
     Ok(())

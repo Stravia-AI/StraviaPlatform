@@ -25,6 +25,11 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 
+[dev-dependencies]
+stravia-core.workspace = true
+sqlx.workspace = true
+zstd.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

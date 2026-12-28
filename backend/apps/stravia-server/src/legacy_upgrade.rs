@@ -254,6 +254,11 @@ fn phase(stage: MigrationStage) -> &'static str {
         CopyAndBackup => "upgrade_copy_backup",
         SqliteUpgrade => "upgrade_sqlite_schema",
         PgInit => "upgrade_pg_init",
+        FtsExport => "upgrade_fts_export",
+        Load => "upgrade_load",
+        Index => "upgrade_index",
+        ValidateFk => "upgrade_validate_fk",
+        Analyze => "upgrade_analyze",
         Import => "upgrade_import",
         Verify => "upgrade_verify",
         Cutover => "upgrade_cutover",
@@ -442,6 +447,8 @@ fn diagnostic(
     root: &Path,
     before: std::io::Result<HashSet<PathBuf>>,
     error: &Error,
+    event: MigrationProgress,
+    elapsed: Duration,
 ) -> std::io::Result<PathBuf> {
     let dir = DataPaths::new(root).diagnostics();
     let before = before?;
@@ -458,7 +465,7 @@ fn diagnostic(
         Uuid::new_v4()
     ));
     let temp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(&temp, &error.report())?;
+    serde_json::to_writer_pretty(&temp, &error.diagnostic(Some(event), elapsed))?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(&path)?;
     Ok(path)
@@ -469,6 +476,7 @@ pub(super) async fn run(
     target: &UpgradeTarget,
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<&'static str> {
+    let started = Instant::now();
     let (latest, _) = watch::channel(MigrationProgress {
         stage: MigrationStage::Preflight,
         completed: 0,
@@ -481,7 +489,7 @@ pub(super) async fn run(
     let before = reports(&DataPaths::new(root).diagnostics());
     upgrade(root, target, shutdown, &latest).await.map_err(|error| {
         let stage = phase(latest.borrow().stage);
-        let report = match diagnostic(root, before, &error) {
+        let report = match diagnostic(root, before, &error,*latest.borrow(),started.elapsed()) {
             Ok(path) => path.display().to_string(),
             Err(e) => format!("unavailable ({:?}); check diagnostics directory permissions and space", e.kind()),
         };

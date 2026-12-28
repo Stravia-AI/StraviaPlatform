@@ -108,7 +108,7 @@ impl Config {
             base: format!(
                 "listen_addresses = ''\nport = 5432\nunix_socket_directories = '\"{dir}\"'\n"
             ),
-            tuning: tuning(memory_bytes()),
+            tuning: runtime_tuning(),
         })
     }
 
@@ -123,7 +123,7 @@ impl Config {
         Ok(Self {
             endpoint: PgEndpoint(url),
             base: "listen_addresses = '127.0.0.1'\npassword_encryption = 'scram-sha-256'\n".into(),
-            tuning: tuning(memory_bytes()),
+            tuning: runtime_tuning(),
         })
     }
     #[cfg(windows)]
@@ -161,6 +161,40 @@ fn memory_bytes() -> u64 {
         return 0;
     }
     info.ullTotalPhys
+}
+
+pub(super) fn runtime_tuning() -> String {
+    tuning(memory_bytes())
+}
+
+// 只在可丢弃的迁移集群追加覆盖项。预算按并发连接分摊，未知容量采用下限。
+pub(super) fn migration_tuning(normal: &str) -> String {
+    let mb = memory_bytes() >> 20;
+    #[cfg(target_os = "linux")]
+    let mb = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(mb, |limit| mb.min(limit >> 20));
+    let workers = stravia_v1_to_v2::parallelism() as u64;
+    let shared = (mb / 16).clamp(32, 2048);
+    let work = (mb / 128 / workers).clamp(4, 128);
+    let maintenance = (mb / 12 / workers).clamp(16, 1024);
+    let parallel = workers.min(4);
+    format!(
+        "{normal}shared_buffers = {shared}MB
+work_mem = {work}MB
+maintenance_work_mem = {maintenance}MB
+max_parallel_maintenance_workers = {parallel}
+max_worker_processes = 16
+max_wal_size = 16GB
+min_wal_size = 1GB
+checkpoint_timeout = 30min
+synchronous_commit = off
+wal_level = minimal
+max_wal_senders = 0
+autovacuum = off
+"
+    )
 }
 
 fn tuning(memory: u64) -> String {

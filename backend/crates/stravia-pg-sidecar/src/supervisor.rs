@@ -184,6 +184,15 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
         .publish_stopped(next, &outcome, &AtomicBool::new(false))
         .await?;
     assert!(restarted.completed_at()?.is_some());
+    let published = fs::read_to_string(root.join("pg-data/18/postgresql.auto.conf"))?;
+    assert_eq!(published, super::config::runtime_tuning());
+    for forbidden in [
+        "synchronous_commit = off",
+        "wal_level = minimal",
+        "autovacuum = off",
+    ] {
+        assert!(!published.contains(forbidden));
+    }
     Ok(())
 }
 
@@ -465,7 +474,12 @@ impl PgSidecarSupervisor {
         );
         self.clear_residual(data).await?;
         atomic_write(&data.join("postgresql.conf"), config.base.as_bytes())?;
-        atomic_write(&data.join("postgresql.auto.conf"), config.tuning.as_bytes())?;
+        let tuning = if layout.migrating {
+            super::config::migration_tuning(&config.tuning)
+        } else {
+            config.tuning.clone()
+        };
+        atomic_write(&data.join("postgresql.auto.conf"), tuning.as_bytes())?;
         #[cfg(unix)]
         atomic_write(&data.join("pg_hba.conf"), b"local all all peer\n")?;
         #[cfg(windows)]

@@ -100,6 +100,11 @@ fn progress(event: MigrationProgress) -> StartupProgress {
             CopyAndBackup => "upgrade_copy_backup",
             SqliteUpgrade => "upgrade_sqlite_schema",
             PgInit => "upgrade_pg_init",
+            FtsExport => "upgrade_fts_export",
+            Load => "upgrade_load",
+            Index => "upgrade_index",
+            ValidateFk => "upgrade_validate_fk",
+            Analyze => "upgrade_analyze",
             Import => "upgrade_import",
             Verify => "upgrade_verify",
             Cutover => "upgrade_cutover",
@@ -134,7 +139,13 @@ fn reports(dir: &Path) -> io::Result<BTreeSet<PathBuf>> {
 
 const REPORT_TIMESTAMP: &str = "%Y%m%dT%H%M%S%fZ";
 
-fn failure_report(dir: &Path, before: &BTreeSet<PathBuf>, code: &str) -> io::Result<PathBuf> {
+fn failure_report(
+    dir: &Path,
+    before: &BTreeSet<PathBuf>,
+    code: &str,
+    phase: &str,
+    elapsed: std::time::Duration,
+) -> io::Result<PathBuf> {
     if let Some(path) = reports(dir)?.difference(before).next() {
         return Ok(path.clone());
     }
@@ -152,7 +163,10 @@ fn failure_report(dir: &Path, before: &BTreeSet<PathBuf>, code: &str) -> io::Res
         options.mode(0o600);
     }
     let file = options.create_new(true).write(true).open(&path)?;
-    serde_json::to_writer(&file, &serde_json::json!({"ok":false,"error":code}))?;
+    serde_json::to_writer(
+        &file,
+        &serde_json::json!({"ok":false,"error":code,"stage":phase,"table":null,"elapsed_ms":elapsed.as_millis()}),
+    )?;
     file.sync_all()?;
     Ok(path)
 }
@@ -166,11 +180,18 @@ pub async fn start(
 ) -> Result<(PgSidecarSupervisor, Option<orchestrator::BackupNotice>), UpgradeFailure> {
     let dir = DataPaths::new(root).diagnostics();
     let before = reports(&dir);
-    let mut result = start_inner(root, bin, cancelled, notify).await;
-    if let Err(error) = &mut result
-        && error.code != "cancelled"
-    {
-        match before.and_then(|old| failure_report(&dir, &old, error.code)) {
+    let started = std::time::Instant::now();
+    let mut phase = "upgrade_preflight";
+    let mut notify = notify;
+    let mut result = start_inner(root, bin, cancelled, |event| {
+        phase = event.phase;
+        notify(event);
+    })
+    .await;
+    if let Err(error) = &mut result {
+        match before
+            .and_then(|old| failure_report(&dir, &old, error.code, phase, started.elapsed()))
+        {
             Ok(path) => error.report_path = Some(path),
             Err(e) => tracing::warn!(kind=?e.kind(), "Could not locate or write upgrade report"),
         }

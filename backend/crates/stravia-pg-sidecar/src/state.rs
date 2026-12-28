@@ -444,6 +444,11 @@ impl Layout {
                 && metadata(&path.join("postmaster.pid"))?.is_none(),
             "invalid migration target"
         );
+        // 停机 checkpoint 完成后、写 publishing 标记之前恢复正常配置；两种发布入口共用。
+        atomic_write(
+            &path.join("postgresql.auto.conf"),
+            super::config::runtime_tuning().as_bytes(),
+        )?;
         let mut state = Self::read(&self.state)?;
         state.migration_from_sqlite = Some(Migration::from_outcome("publishing", outcome));
         atomic_write(

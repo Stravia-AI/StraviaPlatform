@@ -117,14 +117,21 @@ pub async fn vectors(db: &mut Pg) -> Result<()> {
         };
         bail!(row("history_search_segments", "tokens", category, id));
     }
+    if sqlx::query_scalar::<_, bool>("SELECT to_regclass('pg_temp.search_words') IS NOT NULL")
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Ok(());
+    }
+    // 只有 v1 PostgreSQL 源没有 FTS5 词位游标。
     // array_to_tsvector 的 20 位偏移上限按去重后的词项字节数计算，不含引号、空格和词位。
-    super::exec(db, "CREATE TEMP TABLE search_words AS
+    super::exec(db, "CREATE TEMP TABLE pg_words AS
         SELECT interaction_id, count(DISTINCT id) n, array_agg(DISTINCT word) FILTER (WHERE word IS NOT NULL) words
         FROM v1_history_search_segments LEFT JOIN LATERAL unnest(tsvector_to_array(tokens::tsvector)) word ON true
         GROUP BY interaction_id".into()).await?;
     let bad: Option<String> = sqlx::query_scalar(
-        "SELECT interaction_id FROM search_words WHERE (SELECT sum(octet_length(w)) FROM unnest(words) w) >= 1048576 LIMIT 1"
-    ).fetch_optional(db).await?;
+        "SELECT interaction_id FROM pg_words WHERE (SELECT sum(octet_length(w)) FROM unnest(words) w) >= 1048576 LIMIT 1"
+    ).fetch_optional(&mut *db).await?;
     if let Some(id) = bad {
         bail!(violation(
             "history_search_interactions",
@@ -133,5 +140,5 @@ pub async fn vectors(db: &mut Pg) -> Result<()> {
             json!({"interaction_id":id})
         ));
     }
-    Ok(())
+    super::exec(db,"CREATE TEMP VIEW search_words AS SELECT interaction_id,n,array_to_tsvector(words) merged FROM pg_words".into()).await
 }

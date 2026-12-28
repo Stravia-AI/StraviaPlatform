@@ -15,8 +15,18 @@ pub const MERGED: &str = "instance_window_state artifact_derivatives observation
 // 退役：artifact_upload{s,_parts}、stats_usage_batch{,_sources}、
 // stats_usage_checkpoints、instance_window_{requests,publications}；其余影子表由上面的视图或序列承接。
 
-pub async fn prepare(db: &mut Pg) -> Result<()> {
+pub async fn timestamps(db: &mut Pg) -> Result<()> {
     // 时间戳从整秒和不足一秒的余数构造，禁止用浮点数转换整个 epoch 微秒值。
+    exec(db,"CREATE FUNCTION pg_temp.ms(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
+        SELECT to_timestamp($1::bigint / 1000) + ($1::bigint % 1000) * interval '1 millisecond'
+    $$;
+    CREATE FUNCTION pg_temp.us(text) RETURNS timestamptz LANGUAGE SQL IMMUTABLE STRICT AS $$
+        SELECT to_timestamp($1::bigint / 1000000) + ($1::bigint % 1000000) * interval '1 microsecond'
+    $$;".into()).await
+}
+
+pub async fn prepare(db: &mut Pg) -> Result<()> {
+    timestamps(db).await?;
     exec(db, include_str!("projection.sql").into()).await?;
     for (child, key, parent, pk) in [
         (

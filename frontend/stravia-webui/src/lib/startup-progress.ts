@@ -21,6 +21,16 @@ export function startupPhaseLabel(progress: StartupProgress): string {
       return m.startup_phase_upgrade_sqlite_schema()
     case 'upgrade_pg_init':
       return m.startup_phase_upgrade_pg_init()
+    case 'upgrade_fts_export':
+      return m.startup_phase_upgrade_fts_export()
+    case 'upgrade_load':
+      return m.startup_phase_upgrade_load()
+    case 'upgrade_index':
+      return m.startup_phase_upgrade_index()
+    case 'upgrade_validate_fk':
+      return m.startup_phase_upgrade_validate_fk()
+    case 'upgrade_analyze':
+      return m.startup_phase_upgrade_analyze()
     case 'upgrade_import':
       return m.startup_phase_upgrade_import()
     case 'upgrade_verify':
