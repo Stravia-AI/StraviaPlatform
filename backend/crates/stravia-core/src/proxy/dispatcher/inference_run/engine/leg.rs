@@ -845,7 +845,7 @@ impl ModelLegConsume {
             LegFlow::Faulted => return LegAdvance::Aborted,
             LegFlow::Failed(failure) => return LegAdvance::Failed(failure),
         }
-        let history_boundary_gap = match continuation
+        let (history_boundary_gap, direct_delivery) = match continuation
             .finish(
                 &self.completion,
                 ledger,
@@ -885,6 +885,7 @@ impl ModelLegConsume {
             phase,
             generation: env.generation,
             history_boundary_gap,
+            direct_delivery,
             fixed_media_plan: env.fixed_media_plan,
         })
         .await

@@ -123,6 +123,7 @@ pub(super) struct FollowupLeg<'a> {
     pub phase: &'a mut PhaseTracker,
     pub generation: &'a mut GenerationChainRun,
     pub history_boundary_gap: usize,
+    pub direct_delivery: Option<String>,
     pub fixed_media_plan:
         Option<&'a stravia_runtime_contract::protocol::ir::request::MediaRoutingPlan>,
 }
@@ -170,6 +171,7 @@ pub(super) async fn acquire_followup_model_turn(
         phase,
         generation,
         history_boundary_gap,
+        direct_delivery,
         fixed_media_plan,
     } = leg;
     if request_context.cancellation.is_cancelled() {
@@ -185,6 +187,18 @@ pub(super) async fn acquire_followup_model_turn(
     let hook_outcome = inference_run.on_request_arc_with_provenance(request).await;
     let hook_outcome = hook_outcome.map(|outcome| {
         lineage.after_hook(request, &outcome, &mut generation.marker_projection);
+        // 保留请求 Hook 的控制权和结构化响应约束；直出沿用相同的客户端投影与结算。
+        if matches!(
+            outcome.control,
+            stravia_runtime_contract::hook::HookControl::Continue
+        ) && request.response_format.is_none()
+            && let Some(text) = direct_delivery
+        {
+            let mut response = AiResponse::new(uuid::Uuid::new_v4().to_string(), &request.model);
+            response.push_output_text(text);
+            response.stop_reason = Some("stop".into());
+            return stravia_runtime_contract::hook::HookControl::Respond(Box::new(response));
+        }
         outcome.control
     });
     match hook_outcome {

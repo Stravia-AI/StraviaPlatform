@@ -4189,19 +4189,19 @@ mod tests {
                 ready.send(()).unwrap();
                 selection.await
             });
-            (waiter, pending)
-        };
-        let assert_queued = async |pending: tokio::sync::oneshot::Receiver<()>| {
-            pending.await.expect("selection pending");
-            assert!(
-                rpm.try_acquire_worker_wait_slot().is_err(),
-                "waiter must occupy the queue slot"
-            );
+            let queued = async {
+                pending.await.expect("selection pending");
+                assert!(
+                    rpm.try_acquire_worker_wait_slot().is_err(),
+                    "waiter must occupy the queue slot"
+                );
+            };
+            (queued, waiter)
         };
 
         // 1. CapacityUpdate wakes queued waiter immediately.
-        let (waiter, pending) = queued_waiter();
-        assert_queued(pending).await;
+        let (queued, waiter) = queued_waiter();
+        queued.await;
         registry.update_slots(&w_solo, 1, 1, WorkerCapability::Tts, "kokoro");
 
         let mut policy = tokio::time::timeout(Duration::from_secs(2), waiter)
@@ -4216,8 +4216,8 @@ mod tests {
 
         // 2. While `policy` holds the 1 effective slot in RoutePolicyState (no CapacityUpdate yet),
         //    a second waiter blocks, then wakes immediately when `policy` drops locally!
-        let (waiter2, pending) = queued_waiter();
-        assert_queued(pending).await;
+        let (queued, waiter2) = queued_waiter();
+        queued.await;
         drop(policy);
         let mut policy2 = tokio::time::timeout(Duration::from_secs(2), waiter2)
             .await

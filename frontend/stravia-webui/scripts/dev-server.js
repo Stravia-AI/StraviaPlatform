@@ -8,10 +8,9 @@ import { DEFAULT_BACKEND_PORT, parseBackendPort, resolveAvailableBackendPort } f
 
 const webuiRoot = fileURLToPath(new URL('../', import.meta.url))
 const repositoryRoot = resolve(webuiRoot, '../..')
-const preparation = spawnSync('task', ['prepare:crates', 'prepare:pg-sidecar'], {
-  cwd: repositoryRoot,
-  stdio: 'inherit',
-})
+const prepareTasks = ['prepare:crates']
+if (process.env.STRAVIA_SKIP_PG_SIDECAR_PREPARE !== '1') prepareTasks.push('prepare:pg-sidecar')
+const preparation = spawnSync('task', prepareTasks, { cwd: repositoryRoot, stdio: 'inherit' })
 if (preparation.error) throw preparation.error
 if (preparation.status !== 0) throw new Error('Failed to prepare Cargo crates or PostgreSQL 18')
 

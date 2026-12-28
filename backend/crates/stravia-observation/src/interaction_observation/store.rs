@@ -6603,6 +6603,9 @@ mod tests {
         db.cleanup().await?;
         Ok(())
     }
+
+    const SQLITE_TOOL_RUN_STARTED_AT: i64 = 1;
+
     async fn admit_tool_run(
         store: &ObservationStore,
         id: &str,
@@ -6611,7 +6614,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let now = match store {
             ObservationStore::Postgres(..) => chrono::Utc::now().timestamp_millis(),
-            ObservationStore::Sqlite(..) => 1,
+            ObservationStore::Sqlite(..) => SQLITE_TOOL_RUN_STARTED_AT,
         };
         admit_tool_run_at(store, id, parent, principal, now).await
     }
@@ -6998,7 +7001,7 @@ mod tests {
         let store = ObservationStore::Sqlite(pool, FlightRecorderEngine::degraded());
         admit_tool_run(&store, "queued", None, "owner").await?;
         // writer 在请求结束后才记录排队事件；耗时仍应使用真实结束时刻。
-        let finished_at = 10;
+        let finished_at = SQLITE_TOOL_RUN_STARTED_AT + 10;
         let failure = store
             .persist_run_event(
                 "queued",
@@ -7041,7 +7044,7 @@ mod tests {
             })
             .await?;
         let item = &page.items[0];
-        assert_eq!(item.started_at, 1);
+        assert_eq!(item.started_at, SQLITE_TOOL_RUN_STARTED_AT);
         assert_eq!(item.duration_ms, Some(finished_at - item.started_at));
         Ok(())
     }

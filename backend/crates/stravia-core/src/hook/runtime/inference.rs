@@ -86,6 +86,8 @@ impl HookRuntime {
             dynamic_tools_loaded: false,
             resuming: false,
             exposed_tools: HashMap::new(),
+            private_tools: HashMap::new(),
+            direct_delivery: None,
             exposed_tool_specs: HashMap::new(),
             tool_feedback_alias: None,
             tool_feedback_enabled: false,
@@ -133,6 +135,8 @@ pub(crate) struct InferenceRun {
     dynamic_tools_loaded: bool,
     resuming: bool,
     exposed_tools: HashMap<String, ToolId>,
+    private_tools: HashMap<String, ToolId>,
+    direct_delivery: Option<(String, String)>,
     exposed_tool_specs: HashMap<String, ToolSpec>,
     tool_feedback_alias: Option<String>,
     tool_feedback_enabled: bool,
@@ -221,7 +225,10 @@ impl InferenceRun {
             crate::tool_execution::delivery_processing_error(&mut result);
         }
         let completed = result.clone();
-        execution.finish(Some(result)).await?;
+        let reference = execution.marker_reference().to_owned();
+        if let Some(text) = execution.finish(Some(result)).await? {
+            self.direct_delivery = Some((reference, text));
+        }
         Ok(Some(completed))
     }
 
@@ -738,6 +745,40 @@ impl InferenceRun {
         self.tools.is_composite(id)
     }
 
+    pub(crate) fn take_direct_delivery(&mut self, reference: &str) -> Option<String> {
+        let (owner, text) = self.direct_delivery.take()?;
+        (owner == reference && !text.trim().is_empty()).then_some(text)
+    }
+
+    /// 只裁剪当前发给模型的副本；后续轮次仍按完整的授权声明重新规划。
+    pub(crate) fn model_request(&mut self, request: &Arc<AiRequest>) -> Arc<AiRequest> {
+        self.private_tools.clear();
+        self.direct_delivery = None;
+        let mut model = request.clone();
+        let Some(specs) = &request.tools else {
+            return model;
+        };
+        let active = specs
+            .iter()
+            .filter_map(|spec| self.exposed_tools.get(&spec.name));
+        for parent in active.filter(|id| self.tools.is_composite(id)) {
+            for spec in specs {
+                if let Some(child) = self.exposed_tools.get(&spec.name)
+                    && !self.tools.is_composite(child)
+                    && self.tools.composed_only(parent, child)
+                {
+                    self.private_tools.insert(spec.name.clone(), child.clone());
+                }
+            }
+        }
+        if !self.private_tools.is_empty()
+            && let Some(tools) = Arc::make_mut(&mut model).tools.as_mut()
+        {
+            tools.retain(|spec| !self.private_tools.contains_key(&spec.name));
+        }
+        model
+    }
+
     pub(crate) fn child_plan(&self, request: &AiRequest) -> crate::tool_composition::Plan {
         crate::tool_composition::Plan::new(
             request,
@@ -748,10 +789,12 @@ impl InferenceRun {
             self.read_scope,
             self.active_generate_scope,
         )
+        .with_private_tools(&self.private_tools)
     }
 
     pub(crate) fn is_platform_tool(&self, name: &str) -> bool {
-        self.negotiated_tool_feedback_alias() == Some(name) || self.exposed_tools.contains_key(name)
+        self.negotiated_tool_feedback_alias() == Some(name)
+            || (self.exposed_tools.contains_key(name) && !self.private_tools.contains_key(name))
     }
 
     pub(crate) fn exposed_tool_names(&self) -> impl Iterator<Item = String> + '_ {
@@ -809,7 +852,7 @@ impl InferenceRun {
                 stravia_protocol_codec::codec::namespace_tools::item_namespace(item).is_some();
             for call in item.tool_calls.as_deref().into_iter().flatten() {
                 let is_client_only = is_namespaced || call.format.is_plain_text();
-                if !is_client_only {
+                if !is_client_only && !self.private_tools.contains_key(&call.name) {
                     let tool_id = if feedback_alias == Some(call.name.as_str()) {
                         Some(ToolId::new(call.name.as_str()))
                     } else {

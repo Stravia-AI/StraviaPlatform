@@ -287,7 +287,7 @@ impl PlatformOnlyContinuation {
             tokio::sync::mpsc::Receiver<crate::hook::activity::PlatformToolProgressEvent>,
         >,
         emit_live: bool,
-    ) -> Result<usize, CompletionFailure> {
+    ) -> Result<(usize, Option<String>), CompletionFailure> {
         let mut executions = context.gateway.start_history_marker_executions(
             context.principal.clone(),
             std::mem::take(&mut self.jobs),
@@ -446,7 +446,12 @@ impl PlatformOnlyContinuation {
         phase
             .transition(Phase::HiddenRound)
             .map_err(|error| CompletionFailure::hook(error, self.commit))?;
-        Ok(result_gap)
+        // 仅单个已持久化的成功调用可结束循环，不替其他并行调用决定最终答复。
+        let direct_delivery = match self.markers.as_slice() {
+            [only] => run.take_direct_delivery(&only.marker.reference),
+            _ => None,
+        };
+        Ok((result_gap, direct_delivery))
     }
 }
 

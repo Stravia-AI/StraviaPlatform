@@ -8,7 +8,7 @@
 #       * AutoLogon into interactive desktop Session 1 (1920x1080)
 #       * WebView2 Standalone Runtime, OpenSSH Server (dynamic STRAVIA_SEED key sync),
 #         Node.js 24, Bun 1.4.5, uv, standalone Python 3.12
-#   - Cross-compiled `stravia-desktop.exe` (debug + desktop-e2e feature), `stravia.exe` and
+#   - Cross-compiled `stravia-desktop.exe` (debug + desktop-e2e feature) with adjacent `pg18/`, `stravia.exe` and
 #     `target/vendor-test-fixtures/` already built on the Linux host.
 #
 # Key environment options:
@@ -79,6 +79,13 @@ if [[ "${WINDOWS_WARM_CACHE_ONLY}" != "1" ]]; then
     echo "ERROR: Cross-compiled desktop E2E binary not found: ${DESKTOP_EXE}" >&2
     exit 1
   fi
+  pg_runtime="$(dirname "${DESKTOP_EXE}")/pg18"
+  for tool in postgres initdb pg_ctl; do
+    if [[ ! -f "${REPO_ROOT}/${pg_runtime}/bin/${tool}.exe" ]]; then
+      echo "ERROR: Missing Windows desktop runtime: ${pg_runtime}/bin/${tool}.exe" >&2
+      exit 1
+    fi
+  done
   if [[ ",${WINDOWS_SUITES}," == *",storage-failures,"* && ! -f "${REPO_ROOT}/${HARNESS_EXE}" && ! -f "${HARNESS_EXE}" ]]; then
     echo "ERROR: storage-failures suite requested but harness binary not found: ${HARNESS_EXE}" >&2
     echo "       Build it with: cargo xwin build --locked -p stravia-server --bin stravia-storage-test-harness --features stravia-server/test-harness --target x86_64-pc-windows-msvc" >&2
@@ -375,6 +382,7 @@ TAR_ITEMS=(
 if [[ "${WINDOWS_WARM_CACHE_ONLY}" != "1" ]]; then
   TAR_ITEMS+=(
     "${DESKTOP_EXE}"
+    "${pg_runtime}"
     target/vendor-test-fixtures
   )
   if [[ ",${WINDOWS_SUITES}," == *",desktop,"* ]]; then
@@ -510,6 +518,11 @@ try {
       Log-Line "================================================================"
       switch (\$suite) {
         'desktop' {
+          \$pgBin = Join-Path (Split-Path \$env:STRAVIA_DESKTOP_E2E_BINARY) 'pg18\bin'
+          foreach (\$tool in 'postgres.exe', 'initdb.exe', 'pg_ctl.exe') {
+            \$rc = Invoke-Logged (Join-Path \$pgBin \$tool) @('--version')
+            if (\$rc -ne 0) { throw "Desktop PostgreSQL runtime check failed: \$tool (exit \$rc)" }
+          }
           Remove-Item Env:STRAVIA_DESKTOP_E2E_STARTUP_FAILURE -ErrorAction SilentlyContinue
           \$rc = Invoke-Logged 'C:\tools\bun\bun.exe' @('tests/common/run-in-tempdir.ts', 'bun', 'run', 'test:e2e:desktop')
           if (\$rc -ne 0) { throw "Suite 'desktop' failed with exit code \$rc" }

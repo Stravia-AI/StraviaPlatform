@@ -1780,7 +1780,7 @@ async fn acquire_turn_raw(
         run,
     } = input;
     lineage.set_exposed_tools(run.exposed_tool_names().collect());
-    let mut turn_input = TurnInput::new(generation.principal.clone(), Arc::clone(request))
+    let mut turn_input = TurnInput::new(generation.principal.clone(), run.model_request(request))
         .with_execution(
             request_context.cancellation.clone(),
             request_context.deadline.clone(),

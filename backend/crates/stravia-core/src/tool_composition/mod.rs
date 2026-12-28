@@ -174,6 +174,16 @@ impl Plan {
         }
     }
 
+    pub(crate) fn with_private_tools(mut self, private: &HashMap<String, ToolId>) -> Self {
+        if !private.is_empty() {
+            let view = Arc::get_mut(&mut self.view).expect("unshared child plan");
+            for (name, id) in private {
+                view.tools.insert(name.clone(), format!("platform:{id}"));
+            }
+        }
+        self
+    }
+
     async fn authorized(&self, gateway: &Gateway) -> bool {
         crate::proxy::security::Security::new(gateway.storage.auth())
             .authorize_child(gateway, &self.context.principal, &self.project)
