@@ -151,23 +151,27 @@ impl TemplateDb {
         .await
     }
 
-    /// 仅在本进程私有集群为旧版迁移测试建模板，绝不在 v2 基线上叠加 v1 表。
-    pub async fn legacy_local<F: Future<Output = Result<(), DbError>>>(
+    /// 在共享测试实例上单独创建旧版迁移模板，绝不在 v2 基线上叠加 v1 表。
+    pub async fn legacy_shared<F: Future<Output = Result<(), DbError>>>(
         migration_key: &str,
         seed: impl FnOnce(DbPool) -> F,
     ) -> Result<Arc<Self>, DbError> {
         let hash = hex::encode(Sha256::digest(format!("legacy:{migration_key}")));
-        Self::cached(LocalPg18Cluster::shared_admin_url()?, hash, seed).await
+        Self::cached(&Self::shared_admin_url()?, hash, seed).await
+    }
+
+    pub async fn shared(extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
+        Self::get_or_create(&Self::shared_admin_url()?, extra_sql).await
     }
 
     /// 默认使用本进程私有集群，仅专用 PG18 测试变量可显式指定隔离测试实例。
-    pub async fn shared(extra_sql: &[&str]) -> Result<Arc<Self>, DbError> {
+    fn shared_admin_url() -> Result<String, DbError> {
         if let Ok(url) = std::env::var("STRAVIA_TEST_PG18_URL")
             && !url.trim().is_empty()
         {
-            return Self::get_or_create(url.trim(), extra_sql).await;
+            return Ok(url.trim().to_owned());
         }
-        Self::get_or_create(LocalPg18Cluster::shared_admin_url()?, extra_sql).await
+        Ok(LocalPg18Cluster::shared_admin_url()?.to_owned())
     }
 
     async fn cached<F: Future<Output = Result<(), DbError>>>(

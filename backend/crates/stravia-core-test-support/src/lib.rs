@@ -1256,7 +1256,7 @@ pub fn decode_zstd_bytes(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     zstd::decode_all(raw)
 }
 
-/// 用原迁移器生成旧版契约或前缀迁移模板。与 v2 共用私有集群，不共用表。
+/// 用原迁移器生成旧版契约或前缀迁移模板。与 v2 共用测试实例，不共用表。
 #[cfg(feature = "pg18")]
 pub async fn legacy_postgres_db(
     migrations: &impl Migrations,
@@ -1265,7 +1265,7 @@ pub async fn legacy_postgres_db(
     use stravia_db::test_harness::TemplateDb;
     use stravia_runtime_contract::db::DbError;
     let key = migrations.postgres_template_cache_key(version);
-    let template = TemplateDb::legacy_local(&key, |db| async move {
+    let template = TemplateDb::legacy_shared(&key, |db| async move {
         let pool = PgPool::from_native(db.primary().clone());
         migrations
             .migrate_postgres_through(&pool, version)

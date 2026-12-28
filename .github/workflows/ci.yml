@@ -433,6 +433,8 @@ jobs:
       postgres:
         image: postgres:18
         env:
+          # Parallel migrations lock every partition and index (same budget as run-all.ts).
+          POSTGRES_INITDB_ARGS: "-c max_locks_per_transaction=256"
           POSTGRES_PASSWORD: ${{ github.run_id }}
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
@@ -1073,6 +1075,8 @@ jobs:
         image: postgres:18
         env:
           POSTGRES_USER: stravia
+          # Concurrent DROP SCHEMA CASCADE locks the entire partition tree.
+          POSTGRES_INITDB_ARGS: "-c max_locks_per_transaction=256"
           POSTGRES_PASSWORD: stravia
           POSTGRES_DB: stravia_test
         options: >-
