@@ -287,18 +287,19 @@ impl PgTsvectorSearchBackend {
     async fn try_consume(pool: &PgPool, key: InteractionKey<'_>) -> Result<Option<usize>> {
         let mut tx = pool.begin().await?;
         sqlx::query(super::TIER_B).execute(&mut *tx).await?;
+        // 清理先锁交互再删索引。建索引也先锁父行，避免持有索引行后在片段 FK 检查时反向等锁。
         let state = sqlx::query_as::<_,(String,String,i32,bool,DateTime<Utc>,i64)>("SELECT i.root_id,coalesce(h.last_commit_xid::text,'0'),coalesce(pg_column_size(strip(h.merged_tokens)),0),
                 (i.status NOT IN ('running','waiting_client')) IS DISTINCT FROM coalesce(h.indexed_terminal,false),i.started_at,coalesce(h.last_event_sequence,0)
             FROM interaction_observations i LEFT JOIN history_search_interactions h
             ON (h.partition_day,h.interaction_id)=(i.partition_day,i.id)
             WHERE i.partition_day=$1 AND i.id=$2 AND i.principal=$3 AND (h.principal IS NULL OR h.principal=i.principal)
               AND EXISTS (SELECT FROM inference_run_observations r WHERE r.partition_day=i.partition_day AND r.id=i.root_run_id
-                  AND r.interaction_id=i.id AND r.ingress_protocol NOT IN ('mcp','cli'))")
+                  AND r.interaction_id=i.id AND r.ingress_protocol NOT IN ('mcp','cli')) FOR KEY SHARE OF i")
             .bind(key.day).bind(key.interaction_id).bind(key.principal).fetch_optional(&mut *tx).await?;
         let Some((root, previous, bytes, status_changed, started, processed)) = state else {
             return Ok(Some(0));
         };
-        // IDENTITY 有连接级缓存，不能以 sequence 判断新旧。WITH TIES 不拆同一事务，
+        // 分配顺序不等于事务提交顺序，不能以 sequence 判断新旧。WITH TIES 不拆同一事务，
         // 因此即使下一事务的序号更小，最大序号与已完整消费的 xid 仍可独立单调推进。
         // 同 xid 内仍按序号固定截断顺序，不能依赖堆扫描顺序。
         // 先按分区和交互定位，再做 xid 区间过滤，避免 generic plan 的 BitmapAnd 扫全天。

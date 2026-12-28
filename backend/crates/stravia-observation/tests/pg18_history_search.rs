@@ -183,6 +183,10 @@ async fn out_of_order(
     backend: &dyn HistorySearchIndexBackend,
     key: InteractionKey<'_>,
 ) -> Result<()> {
+    // 0005 只影响后续分配；显式复现升级前 CACHE 64 的历史数据，保留乱序回填覆盖。
+    sqlx::query("ALTER SEQUENCE observation_events_sequence_seq CACHE 64")
+        .execute(pool.primary())
+        .await?;
     // B 的连接先取得一块缓存序号，B 虽然后写，序号却小于 A。
     let mut conn_b = pool.primary().acquire().await?;
     insert(&mut *conn_b, key, "旧记录").await?;
@@ -221,6 +225,9 @@ async fn out_of_order(
     };
     let (a, b) = tokio::try_join!(early, late)?;
     assert!(a > b);
+    sqlx::query("ALTER SEQUENCE observation_events_sequence_seq CACHE 1")
+        .execute(pool.primary())
+        .await?;
     assert_eq!(backend.index_interaction(key).await?, 2);
     assert_eq!(backend.index_interaction(key).await?, 0);
     let hits = backend
