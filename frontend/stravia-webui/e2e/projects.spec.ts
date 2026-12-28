@@ -476,6 +476,7 @@ test('ordinary launch restores only an accessible last project and explains a st
   projects = [beta, project]
   await page.goto('/')
   await expect(page).toHaveURL(/\/projects\/team$/)
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Team')
   await page.goto('/projects/beta')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Beta')
   projects = [project]
@@ -658,7 +659,7 @@ for (const failure of ['notification', 'refresh']) {
             status: 500,
             json: { code: 'PROJECT_COMMITTED', message: 'Reload', commit_state: 'committed', retryable: false },
           })
-        : route.fulfill({ json: { data: { deleted: true } } })
+        : route.fulfill({ json: { ok: true } })
     })
     await page.goto('/admin/projects')
     const actions = page.getByRole('button', { name: 'More actions for Team' })
@@ -1583,8 +1584,11 @@ async function openPrivateRules(page: Page, initiallyEmpty = false) {
       failCreation = false
       return route.fulfill({ status: 503, json: { error: 'Project save unavailable' } })
     }
-    if (request.method() === 'DELETE') rules = []
-    else rules = [{ ...request.postDataJSON(), id: 'private' }]
+    if (request.method() === 'DELETE') {
+      rules = []
+      return route.fulfill({ json: { ok: true } })
+    }
+    rules = [{ ...request.postDataJSON(), id: 'private' }]
     return route.fulfill({ json: { data: rules[0] ?? null } })
   })
   await page.goto('/projects/team/features')
@@ -1765,7 +1769,7 @@ test('Project credential protection protects unsaved changes, persists a project
   const save = page.getByRole('button', { name: 'Save', exact: true })
   await page.route(
     endpoint,
-    (route) => route.fulfill({ status: 503, json: { error: 'Protection override unavailable' } }),
+    (route) => route.fulfill({ status: 503, json: { error: 'Protection override unavailable', commit_state: 'none' } }),
     { times: 1 },
   )
   await save.click()

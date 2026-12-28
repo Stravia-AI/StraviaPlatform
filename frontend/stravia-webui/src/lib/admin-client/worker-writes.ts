@@ -64,11 +64,19 @@ export async function refreshRotatedCredential(client: QueryClient, id: string) 
 export function workerSlotPending(client: QueryClient) {
   return resourceWrites(client, 'workers').pending.size > 0
 }
-export function workerSwitchPending(client: QueryClient, target?: string | readonly string[]) {
-  if (workerSlotPending(client)) return true
+// 在组件初始化阶段取得两个集合，避免在条件渲染中首次创建时漏订阅第一次写入。
+export function workerSwitchGuard(client: QueryClient) {
+  const slots = resourceWrites(client, 'workers').pending
   const details = verifyingWrites(client, 'worker')
-  if (target === undefined) return details.size > 0
-  return typeof target === 'string' ? details.has(target) : target.some((id) => details.has(id))
+  return (target?: string | readonly string[]) => {
+    if (slots.size > 0) return true
+    if (target === undefined) return details.size > 0
+    return typeof target === 'string' ? details.has(target) : target.some((id) => details.has(id))
+  }
+}
+
+export function workerSwitchPending(client: QueryClient, target?: string | readonly string[]) {
+  return workerSwitchGuard(client)(target)
 }
 
 export function workerDetailQueryOptions(workerId: string) {

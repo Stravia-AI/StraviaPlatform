@@ -2,12 +2,13 @@
 import * as m from '#lib/paraglide/messages.js'
 import { useQueryClient } from '@tanstack/svelte-query'
 import { toast } from 'svelte-sonner'
-import { refreshWorkerSwitch, workerSwitchPending } from '#lib/admin-client.js'
+import { refreshWorkerSwitch, workerSwitchGuard } from '#lib/admin-client.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 
 let { workerIds }: { workerIds?: readonly string[] } = $props()
 const client = useQueryClient()
+const pending = workerSwitchGuard(client)
 let refreshing = $state(false)
 
 async function verify() {
@@ -15,14 +16,14 @@ async function verify() {
   refreshing = true
   try {
     await refreshWorkerSwitch(client, workerIds)
-    if (workerSwitchPending(client, workerIds)) toast.warning(m.workers_quota_switch_verify())
+    if (pending(workerIds)) toast.warning(m.workers_quota_switch_verify())
   } finally {
     refreshing = false
   }
 }
 </script>
 
-{#if workerSwitchPending(client, workerIds)}
+{#if pending(workerIds)}
   <div class="flex flex-wrap items-center gap-2" role="status">
     <span class="text-sm text-muted-foreground">{m.workers_switch_pending()}</span>
     <Button variant="outline" size="sm" disabled={refreshing} onclick={() => void verify()}>

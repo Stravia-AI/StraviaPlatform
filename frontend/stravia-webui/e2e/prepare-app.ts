@@ -495,7 +495,7 @@ export async function prepareApp(
     id: 'default',
     name: 'Default',
     description: '',
-    icon: '',
+    icon: 'orbit',
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     is_default: true,

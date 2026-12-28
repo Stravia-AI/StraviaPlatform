@@ -16,10 +16,25 @@ test('default project list and detail expose the same feature overrides', async 
   expect(list.data.items).toEqual([detail.data])
 })
 
+test('a later route must pass validation before its JSON reaches the browser', async ({ page }) => {
+  await prepareApp(page)
+  const path = '**/api/v1/projects'
+  await page.route(path, async (route) => {
+    await expect(route.fulfill({ json: { data: { items: [{}], total: 1 } } })).rejects.toThrow('project.id/name')
+    await route.fallback()
+  })
+  const response = await page.goto('/api/v1/projects')
+  expect(await response?.json()).toMatchObject({ data: { items: [{ id: 'default', name: 'Default' }] } })
+})
+
 test('OpenAPI mock routes distinguish methods, path parameters and non-SDK requests', async () => {
   await checkMock('GET', '/projects/team', json({ data: { id: 'team', name: 'Team' } }))
   await checkMock('GET', '/observations/interactions/example/live')
   await checkMock('GET', '/auth/state')
+  const bundle = `/observations/debug-bundles/${'a'.repeat(64)}`
+  await checkMock('GET', bundle)
+  await expect(checkMock('POST', bundle)).rejects.toThrow('Unknown OpenAPI mock route')
+  await expect(checkMock('GET', `${bundle}0`)).rejects.toThrow('Unknown OpenAPI mock route')
   await expect(checkMock('GET', '/projects/team/unknown')).rejects.toThrow('Unknown OpenAPI mock route')
   await expect(checkMock('POST', '/projects/team')).rejects.toThrow('Unknown OpenAPI mock route')
 })

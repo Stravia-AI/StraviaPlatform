@@ -17,6 +17,7 @@ test('Capability defaults count independent project overrides only after the lis
               items: [
                 {
                   id: 'alpha',
+                  name: 'Alpha',
                   feature_overrides: {
                     media_generation: { image: override, speech: override },
                     media_understanding: { audio: override },
@@ -24,6 +25,7 @@ test('Capability defaults count independent project overrides only after the lis
                 },
                 {
                   id: 'beta',
+                  name: 'Beta',
                   feature_overrides: { media_generation: { image: override }, web_search: { mode: 'inherit' } },
                 },
               ],

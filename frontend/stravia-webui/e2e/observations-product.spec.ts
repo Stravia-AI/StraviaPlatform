@@ -206,6 +206,8 @@ test('real Chromium selects, switches and closes native HTTP observation scopes'
     await expect(page).toHaveURL((url) => url.searchParams.get('duration_ms') === '1800000')
     await page.getByRole('tab', { name: 'Client Errors', exact: true }).click()
     await expect(page.getByText('Live', { exact: true })).toBeVisible()
+    // 确认新项目的首次列表已完成，再验证 SSE 驱动的增量刷新。
+    await expect(page.getByText('No client errors', { exact: true })).toBeVisible()
     const fail = async (key: string, model: string) => {
       const response = await context.request.post(`${ready.origin}/v1/responses`, {
         headers: { Authorization: `Bearer ${key}` },

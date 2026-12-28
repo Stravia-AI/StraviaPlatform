@@ -109,7 +109,7 @@ test('a compact key summary keeps owner navigation and destructive actions indep
       await pending.promise
       return route.fulfill({ status: 503, json: { error: 'Unavailable' } })
     }
-    return route.fulfill({ json: { data: null } })
+    return route.fulfill({ json: { ok: true } })
   })
   await page.goto('/admin/api-keys')
   const main = page.getByRole('main')

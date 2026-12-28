@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Page, Request, Route } from '@playwright/test'
 import * as sdk from '../src/lib/generated/admin/sdk.gen'
 
 // 让生成的 OpenAPI 操作把 HTTP 方法和路径模板交给记录器，不发送请求，也不维护第二份路由表。
@@ -30,6 +30,8 @@ function object(value: unknown): value is Record<string, unknown> {
 export async function checkMock(method: string, path: string, json?: () => Promise<unknown>) {
   // 首启、浏览器会话、CLI 设备与图标资源不在管理 SDK 中。
   if (/^\/(auth|setup|startup)(\/|$)|^\/cli\/(?!v2\/)|^\/catalog\/providers\/[^/]+\/logo$/.test(path)) return
+  // 一次性 ZIP 下载由浏览器直接发起，不在 JSON SDK 中。
+  if (method === 'GET' && /^\/observations\/debug-bundles\/[a-f0-9]{64}$/.test(path)) return
   const parts = path.split('/')
   const operation = operations.find(
     (op) =>
@@ -77,8 +79,45 @@ export async function checkMock(method: string, path: string, json?: () => Promi
 }
 
 export function guardMocks(page: Page) {
-  // 响应事件也覆盖 prepareApp 之后注册、优先于默认桩的 page.route。
+  // Chromium 在跳转或关闭页面时会释放响应体。JSON 桩在交给浏览器之前校验，
+  // 不让异步 response.json() 与下一次导航争用，也不忽略导航时发生的契约错误。
+  const checked = new WeakSet<Request>()
+  const wrapped = new WeakSet<Route>()
+  type Handler = Parameters<Page['route']>[1]
+  const handlers = new WeakMap<Handler, Handler>()
+  const register = page.route.bind(page)
+  const unregister = page.unroute.bind(page)
+  page.route = (url, handler, options) => {
+    const guarded: Handler =
+      handlers.get(handler) ??
+      ((route, request) => {
+        const { pathname } = new URL(request.url())
+        if (pathname.startsWith('/api/v1/') && !wrapped.has(route)) {
+          wrapped.add(route)
+          const fulfill = route.fulfill.bind(route)
+          route.fulfill = async (response) => {
+            if (response?.json !== undefined) {
+              const status = response.status ?? response.response?.status() ?? 200
+              await checkMock(
+                request.method(),
+                pathname.slice('/api/v1'.length),
+                status >= 200 && status < 300 ? () => Promise.resolve(response.json) : undefined,
+              )
+              checked.add(request)
+            }
+            return fulfill(response)
+          }
+        }
+        return handler(route, request)
+      })
+    handlers.set(handler, guarded)
+    return register(url, guarded, options)
+  }
+  page.unroute = (url, handler) => unregister(url, handler && (handlers.get(handler) ?? handler))
+
+  // 仍校验提前注册的处理器、原始 body 和文件响应。
   page.on('response', async (response) => {
+    if (checked.has(response.request())) return
     const { pathname } = new URL(response.url())
     if (!pathname.startsWith('/api/v1/')) return
     // 仅在需要检查字段时读取成功响应；即便桩忘设 JSON 头也不能绕过检查。

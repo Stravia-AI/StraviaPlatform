@@ -1,4 +1,5 @@
 <script lang="ts">
+import { resourceWrites } from '#lib/resource-writes.js'
 import { verifySnapshot } from '#lib/snapshot-policy.js'
 import * as m from '#lib/paraglide/messages.js'
 import { goto } from '$app/navigation'
@@ -247,7 +248,10 @@ $effect(() => {
         liveComponentJobs = patched.jobs
         if (patched.finishedOutcome) {
           componentActions?.componentFinished(event.payload.component_id)
-          void verifySnapshot(queryClient, 'worker-components', id)
+          // 另一组件的终态仍需刷新列表，但不能用这次读取核实尚未完成的写入。
+          if (resourceWrites(queryClient, 'worker-components').writing.has(id)) {
+            void queryClient.invalidateQueries({ queryKey: ['worker-components', id] })
+          } else void verifySnapshot(queryClient, 'worker-components', id)
           void queryClient.invalidateQueries({ queryKey: ['worker', id] })
         }
       }

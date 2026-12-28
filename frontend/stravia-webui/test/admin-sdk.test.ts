@@ -69,6 +69,30 @@ test('nullable data and bare success receipts still reject malformed values', as
   }
 })
 
+test('SDK accepts committed copies and only allows partial receipts for OAuth updates', async () => {
+  const provider = { id: 'copy' }
+  const request = (method: 'POST' | 'PATCH', url: string) =>
+    adminSdk.client.request({ method, url, throwOnError: true })
+  const copy = () => request('POST', '/providers/{provider_id}/connect-copy')
+  const saved = () => request('PATCH', '/providers/{provider_id}/oauth')
+  const receipt = { provider, request_id: 'request', published: true, commit_state: 'committed' }
+  respond(() => Response.json({ data: receipt }))
+  expect((await copy()).data).toEqual({ data: receipt })
+  await rejects(projectList(adminSdk), SyntaxError)
+  const partial = { provider, provider_id: provider.id, session_id: 'session', commit_state: 'partial' }
+  respond(() => Response.json({ data: partial }))
+  expect((await saved()).data).toEqual({ data: partial })
+  for (const invalid of [
+    { commit_state: 'partial' },
+    { commit_state: 'unknown' },
+    { task_error: {} },
+    { provider: null },
+  ]) {
+    respond(() => Response.json({ data: { ...receipt, ...invalid } }))
+    await rejects(copy(), SyntaxError)
+  }
+})
+
 test('SDK rejects corrupt 200 envelopes before returning data to consumers', async () => {
   for (const key of ['error', 'code', 'commit_state', 'TaskError', 'task_error', 'taskError']) {
     respond(() => Response.json({ data: [], [key]: 'failure' }))

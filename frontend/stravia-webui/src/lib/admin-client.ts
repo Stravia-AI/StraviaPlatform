@@ -28,6 +28,7 @@ export {
   verifyWorkerFailure,
   refreshRotatedCredential,
   workerSlotPending,
+  workerSwitchGuard,
   workerSwitchPending,
   workerDetailQueryOptions,
   refreshWorkerSwitch,

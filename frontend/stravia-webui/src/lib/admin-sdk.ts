@@ -1,6 +1,6 @@
 import { authenticatedFetch, decodeAdmin } from '#lib/auth.js'
 import { createClient } from '#lib/generated/admin/client/index.js'
-import { validEnvelope, validReceipt } from './response-checks.js'
+import { row, validEnvelope, validReceipt } from './response-checks.js'
 import * as m from '#lib/paraglide/messages.js'
 
 // SDK 用绝对 URL 构造 Request。网络地址只由 auth.ts 决定，绝不向文档提供的主机发送凭据。
@@ -81,7 +81,7 @@ export function observationFetch(onReplay: () => void) {
 const bareReceipts = new Map([
   ['GET /status', 'status'],
   ['GET /capabilities', 'capabilities'],
-  ['GET /instance-window', 'available'],
+  ['GET /instance-window', 'version'],
   ['GET /performance/timeline', 'traceEvents'],
   ['GET /cli/v2/catalog', 'commands'],
   ['POST /cli/v2/approvals', 'id'],
@@ -103,7 +103,29 @@ const nullableData = new Set([
   'DELETE /vendor-plugins/{vendor_id}',
 ])
 
+// 只有这些操作的成功数据本身包含提交态，不能把部分保存当作完整成功。
+const connectionReceipts = new Set([
+  'POST /providers/actions/create-oauth',
+  'PATCH /providers/{provider_id}/oauth',
+  'POST /providers/{provider_id}/connect-copy',
+  'GET /providers/{provider_id}/copies/{request_id}',
+])
+
 function validResponse(operation: string, value: unknown) {
+  if (connectionReceipts.has(operation)) {
+    if (!validReceipt(value) || !row(value.data)) return false
+    const { commit_state, ...receipt } = value.data
+    if (!validReceipt(receipt) || !row(receipt.provider) || typeof receipt.provider.id !== 'string') return false
+    if (
+      commit_state !== 'committed' &&
+      !(operation === 'PATCH /providers/{provider_id}/oauth' && commit_state === 'partial')
+    )
+      return false
+    if (operation === 'POST /providers/{provider_id}/connect-copy')
+      return typeof receipt.request_id === 'string' && typeof receipt.published === 'boolean'
+    if (operation === 'GET /providers/{provider_id}/copies/{request_id}') return typeof receipt.request_id === 'string'
+    return receipt.provider_id === receipt.provider.id && typeof receipt.session_id === 'string'
+  }
   const field = bareReceipts.get(operation)
   if (field) {
     if (!validReceipt(value) || 'data' in value) return false

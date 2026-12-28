@@ -1379,7 +1379,10 @@ for (const mode of [
       requestId = payload.request_id
       if (oauth && ++attempts === 1) return route.fulfill({ status: 400, json: { error: 'Name rejected' } })
       if (mode === 'binding-failure' || mode === 'unchecked-failure')
-        return route.fulfill({ status: 409, json: { code: 'PROVIDER_MODEL_NOT_FOUND', error: 'Model unavailable' } })
+        return route.fulfill({
+          status: 409,
+          json: { code: 'PROVIDER_MODEL_NOT_FOUND', error: 'Model unavailable', commit_state: 'none' },
+        })
       providers.push(copy)
       if (unknown) return route.abort()
       if (mode === 'refresh-failure')
@@ -3926,7 +3929,7 @@ test('dependency previews allow referenced Provider deletion and explain Route d
       providerDeletes += 1
       return route.fulfill({ status: 204 })
     }
-    await route.fulfill({ json: { data: routePage([provider, safeProvider]) } })
+    await route.fulfill({ json: { data: routePage(providerDeletes ? [provider] : [provider, safeProvider]) } })
   })
   await page.route('**/api/v1/models', async (route) => {
     await route.fulfill({ json: { data: routePage([routeModel]) } })
@@ -3935,7 +3938,15 @@ test('dependency previews allow referenced Provider deletion and explain Route d
     await route.fulfill({
       json: {
         data: {
-          items: [{ id: 'project-used', is_enabled: true, allow_all_models: false, model_ids: [routeModel.id] }],
+          items: [
+            {
+              id: 'project-used',
+              name: 'Production',
+              is_enabled: true,
+              allow_all_models: false,
+              model_ids: [routeModel.id],
+            },
+          ],
           total: 1,
         },
       },
@@ -3979,6 +3990,8 @@ test('dependency previews allow referenced Provider deletion and explain Route d
   await expect(page.getByRole('button', { name: 'Delete provider' })).toBeEnabled()
   await page.getByRole('button', { name: 'Delete provider' }).click()
   await expect.poll(() => providerDeletes).toBe(1)
+  await expect(page.getByRole('button', { name: `More actions for ${safeProvider.name}` })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: `More actions for ${provider.name}` })).toBeVisible()
 
   await page.goto('/models')
   await page.getByRole('button', { name: `More actions for ${routeModel.model_id}` }).click()
@@ -5374,7 +5387,8 @@ test('batch binding skips refresh on rejection and refreshes after navigating du
   await page.route('**/api/v1/models/actions/bind-batch', async (route) => {
     const { items } = route.request().postDataJSON()
     attempts.push(items.map((item: { model: string }) => item.model))
-    if (attempts.length === 1) return route.fulfill({ status: 409, json: { error: 'Batch rejected' } })
+    if (attempts.length === 1)
+      return route.fulfill({ status: 409, json: { error: 'Batch rejected', commit_state: 'none' } })
     started.resolve()
     await release.promise
     await route.fulfill({ status: 204 })
