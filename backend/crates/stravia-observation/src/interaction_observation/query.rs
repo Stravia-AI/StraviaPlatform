@@ -254,17 +254,35 @@ macro_rules! root_changes_reader {
             store: &ObservationStore,
         ) -> anyhow::Result<RootChangesRead> {
             let index = store.flight_recorder();
-            let upper = match store {
-                ObservationStore::Postgres(..) => store.snapshot_sequence().await?,
-                ObservationStore::Sqlite(..) => i64::MAX,
+            let (mut tx, sequence, first) = loop {
+                let settled = match store {
+                    ObservationStore::Postgres(..) => store.snapshot_sequence().await?,
+                    ObservationStore::Sqlite(..) => i64::MAX,
+                };
+                let mut tx = pool.begin().await?;
+                if let Some(sql) = $isolation {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+                let (sequence, first): (i64, Option<i64>) =
+                    sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
+                // 屏障期间提交的交互已在读快照中，不能用旧上界截断其游标。
+                // 与 SSE 回放一样，连续后缀可直接交付；有缺口则释放读事务，
+                // 等这批发号者结束后重新建立快照，避免越过尚未提交的小序号。
+                if sequence > settled {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT count(DISTINCT sequence) FROM observation_events WHERE sequence > $1 AND sequence <= $2",
+                    )
+                    .bind(settled)
+                    .bind(sequence)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if count != sequence - settled {
+                        tx.rollback().await?;
+                        continue;
+                    }
+                }
+                break (tx, sequence, first);
             };
-            let mut tx = pool.begin().await?;
-            if let Some(sql) = $isolation {
-                sqlx::query(sql).execute(&mut *tx).await?;
-            }
-            let (sequence, first): (i64, Option<i64>) =
-                sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
-            let sequence = sequence.min(upper);
             let mut filters = query.filters.clone();
             if !forest {
                 filters.cursor = None;
@@ -4626,7 +4644,7 @@ mod tests {
         let before = store.query_forest(filters.clone()).await?;
         store.mark_clear_tombstones().await?;
         store.purge_clear_rows().await?;
-        let expired = store
+        let after_clear = store
             .query_root_changes(RootChangesQuery {
                 filters: filters.clone(),
                 roots: vec![RootChangesBaseline {
@@ -4636,9 +4654,22 @@ mod tests {
                 }],
             })
             .await?;
-        assert!(expired.reset_required);
         let empty = store.query_forest(filters.clone()).await?;
-        assert_eq!(empty.snapshot_sequence, 0);
+        match store {
+            ObservationStore::Postgres(..) => {
+                // PG 的清理水位仍覆盖最后一条已删除事件，可直接返回根删除增量。
+                assert_eq!(empty.snapshot_sequence, before.snapshot_sequence);
+                assert!(!after_clear.reset_required);
+                assert_eq!(
+                    after_clear.changes[0].removal_reason.as_deref(),
+                    Some("deleted")
+                );
+            }
+            ObservationStore::Sqlite(..) => {
+                assert!(after_clear.reset_required);
+                assert_eq!(empty.snapshot_sequence, 0);
+            }
+        }
         assert_eq!(empty.root_total, 0);
         let recovered = store
             .query_root_changes(RootChangesQuery {

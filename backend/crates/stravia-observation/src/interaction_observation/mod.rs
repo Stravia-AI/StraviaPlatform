@@ -598,10 +598,16 @@ impl InteractionObservation {
                 if after > max
                     || (after > 0 && min.map_or(after < max, |min| after < min.saturating_sub(1)))
                 {
+                    // 过期游标需要重建快照。不能直接确认可见的 max，较小序号可能还未提交。
+                    let snapshot_sequence = match store.snapshot_sequence().await {
+                        Ok(sequence) => sequence,
+                        Err(error) => {
+                            tracing::warn!(cause=%writer::redacted_persist_cause(&error), "observation reset snapshot unavailable");
+                            reset
+                        }
+                    };
                     let _ = tx
-                        .send(ObservationUpdate::ResetRequired {
-                            snapshot_sequence: reset,
-                        })
+                        .send(ObservationUpdate::ResetRequired { snapshot_sequence })
                         .await;
                     return;
                 }
@@ -9364,6 +9370,111 @@ mod snapshot_tests {
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_reset_and_forest_share_a_safe_cursor_after_clear() -> anyhow::Result<()> {
+        use futures::StreamExt;
+        use types::{KnownInteraction, RootChangesBaseline};
+
+        let dir = tempfile::tempdir()?;
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let store = &observation.inner.store;
+        let interaction = "INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            VALUES (CURRENT_DATE,'i','p','i','r','route','completed',now(),now())";
+        let event = "INSERT INTO observation_events(partition_day, occurred_at, kind, interaction_id) VALUES (CURRENT_DATE,now(),'run_state_changed','i') RETURNING sequence";
+        sqlx::query(interaction).execute(&pool).await?;
+        let old: i64 = sqlx::query_scalar(event).fetch_one(&pool).await?;
+        assert_eq!(store.purge_clear_rows().await?.0, ["i"]);
+        assert_eq!(store.snapshot_sequence().await?, old);
+        let mut stream = observation.subscribe(old + 1);
+        let reset = tokio::time::timeout(Duration::from_secs(5), stream.next()).await?;
+        assert!(
+            matches!(reset, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == old)
+        );
+
+        // 取上界后、打开列表读事务前，新的交互和事件一起提交。
+        let mut tx = pool.begin().await?;
+        sqlx::query(interaction).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+            VALUES (CURRENT_DATE,'r','i','http','route','completed',false,now(),now())")
+            .execute(&mut *tx).await?;
+        let next: i64 = sqlx::query_scalar(event).fetch_one(&mut *tx).await?;
+        sqlx::query("UPDATE interaction_observations SET last_event_sequence=$1 WHERE id='i'")
+            .bind(next)
+            .execute(&mut *tx)
+            .await?;
+        let forest = store.query_forest(ForestQuery::default());
+        tokio::pin!(forest);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut forest)
+                .await
+                .is_err()
+        );
+        tx.commit().await?;
+        let forest = forest.await?;
+        let item = &forest.roots[0].interactions[0];
+        assert_eq!(item.last_event_sequence, next);
+        let changes = store
+            .query_root_changes(RootChangesQuery {
+                filters: ForestQuery::default(),
+                roots: vec![RootChangesBaseline {
+                    root_id: forest.roots[0].id.clone(),
+                    after_sequence: forest.snapshot_sequence,
+                    known_interactions: vec![KnownInteraction {
+                        id: item.id.clone(),
+                        last_event_sequence: item.last_event_sequence,
+                        matched: item.matched,
+                        debug_status: item.debug_status.clone(),
+                    }],
+                }],
+            })
+            .await?;
+        assert!(!changes.reset_required);
+        assert!(changes.changes[0].interactions.is_empty());
+        assert_eq!(forest.snapshot_sequence, next);
+        let removed = store
+            .purge_expired_batch(chrono::Utc::now().timestamp_millis() + 1000)
+            .await?;
+        assert_eq!(removed.removed_interactions, ["i"]);
+        assert_eq!(store.snapshot_sequence().await?, next);
+
+        // 第一批写者结束前又出现新的乱序提交，不能把新快照中的缺口当作回滚。
+        let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed') RETURNING sequence";
+        let mut writer = pool.begin().await?;
+        sqlx::query(insert).execute(&mut *writer).await?;
+        let snapshot = store.query_forest(ForestQuery::default());
+        tokio::pin!(snapshot);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                .await
+                .is_err()
+        );
+        let mut pending = pool.begin().await?;
+        sqlx::query(insert).execute(&mut *pending).await?;
+        let latest: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+        writer.commit().await?;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                .await
+                .is_err()
+        );
+        pending.rollback().await?;
+        assert_eq!(snapshot.await?.snapshot_sequence, latest);
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn pg18_replay_waits_for_earlier_uncommitted_sequence() -> anyhow::Result<()> {
         use futures::StreamExt;
         let dir = tempfile::tempdir()?;
@@ -9403,6 +9514,8 @@ mod snapshot_tests {
         };
         publish(second)?;
         let mut resumed = observation.subscribe(after);
+        let mut expired = observation.subscribe(second + 1);
+        assert_eq!(observation.inner.store.max_sequence().await?, second);
         // 列表快照也会被客户端直接拿作 after，不能在事务 A 尚未完成时确认 B。
         let snapshot = observation.inner.store.query_forest(ForestQuery::default());
         tokio::pin!(snapshot);
@@ -9411,7 +9524,7 @@ mod snapshot_tests {
                 .await
                 .is_err()
         );
-        for stream in [&mut live, &mut resumed] {
+        for stream in [&mut live, &mut resumed, &mut expired] {
             assert!(
                 tokio::time::timeout(Duration::from_millis(200), stream.next())
                     .await
@@ -9421,6 +9534,9 @@ mod snapshot_tests {
         a.commit().await?;
         publish(first)?;
         assert_eq!(snapshot.await?.snapshot_sequence, second);
+        assert!(
+            matches!(expired.next().await, Some(ObservationUpdate::ResetRequired { snapshot_sequence }) if snapshot_sequence == second)
+        );
         let mut aborted = pool.begin().await?;
         sqlx::query(insert).execute(&mut *aborted).await?;
         aborted.rollback().await?;

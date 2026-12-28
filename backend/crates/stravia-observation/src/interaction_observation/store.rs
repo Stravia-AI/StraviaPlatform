@@ -5716,6 +5716,14 @@ mod tests {
         }
         assert_eq!(store.min_sequence().await?, None);
         assert_eq!(store.max_sequence().await?, next);
+        assert_eq!(store.snapshot_sequence().await?, next);
+        assert_eq!(
+            store
+                .query_forest(ForestQuery::default())
+                .await?
+                .snapshot_sequence,
+            next
+        );
         db.cleanup().await?;
         Ok(())
     }
