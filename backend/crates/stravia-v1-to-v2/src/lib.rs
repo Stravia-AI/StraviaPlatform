@@ -307,9 +307,19 @@ fn progress_forwards_stage_percent_timeout_and_completion() -> Result<()> {
     Ok(())
 }
 
+// 外接库不能修改共享锁表。按最宽父表的叶子数为索引、FK 两端和其他会话留余量。
+async fn lock_parallelism(pool: &DbPool) -> Result<usize> {
+    let capacity: i64 = sqlx::query_scalar("SELECT current_setting('max_connections')::bigint * current_setting('max_locks_per_transaction')::bigint / (16 * coalesce(max(n),1))
+        FROM (SELECT count(*) n FROM pg_inherits i JOIN pg_class p ON p.oid=i.inhparent
+        WHERE p.relnamespace=quote_ident(current_schema())::regnamespace AND p.relkind='p' GROUP BY p.oid) parents")
+        .fetch_one(pool.direct()).await?;
+    Ok((capacity as usize).clamp(1, parallelism()))
+}
+
 // 独立调度 CPU 密集的行编码与摘要，不能只在一个 Future 中轮询所有 COPY。
 // 首个错误或外部取消后先回收同一持锁进程内的所有任务，再向宿主返回。
 async fn workers<I, T, F, Fut>(
+    limit: usize,
     items: impl IntoIterator<Item = I>,
     progress: &mut Progress<'_>,
     stage: MigrationStage,
@@ -330,7 +340,7 @@ where
     let result = async {
         loop {
             progress.check()?;
-            while tasks.len() < parallelism() {
+            while tasks.len() < limit {
                 let Some(item) = queue.next() else {
                     break;
                 };
@@ -466,13 +476,19 @@ async fn execute(
     let direct = if sqlite.is_some() { copy::DIRECT } else { &[] };
     let mut warnings = Vec::new();
     let mut schema = Schema::new();
-    let staged: Vec<_> = same
+    let mut staged: Vec<_> = same
         .clone()
         .chain(mapping::EXTRA.split_whitespace())
         .filter(|t| !direct.contains(t))
         .collect();
+    // 先导出 FTS，再连续报告按表加载，避免加载进度中途回跳。
+    if sqlite.is_some() {
+        staged.sort_by_key(|&table| table != "history_search_segments");
+    }
     for (i, &table) in staged.iter().enumerate() {
-        progress.emit(Load, i as u64, Some(staged.len() as u64), table)?;
+        if i != 0 || sqlite.is_none() {
+            progress.emit(Load, i as u64, Some(staged.len() as u64), table)?;
+        }
         let mut tx = sqlx::Connection::begin(&mut *db).await?;
         let cols = src
             .stage(&mut tx, table, progress, &mut warnings)
@@ -521,10 +537,11 @@ async fn execute(
     // 在工作组边界擦除闭包借用的高阶生命周期，保证桌面启动 Future 可跨线程调度。
     use futures::FutureExt;
     let mut expected = Vec::new();
-    if let Some(path) = sqlite {
-        let opts = source::sqlite_options(&path);
+    if let Some(ref path) = sqlite {
+        let opts = source::sqlite_options(path);
         progress.emit(stage, 0, total, "contents")?;
         expected = workers(
+            parallelism(),
             copy::DIRECT.iter().copied(),
             progress,
             stage,
@@ -563,6 +580,13 @@ async fn execute(
                 .with_context(|| format!("importing {table}"))?;
         }
         tx.commit().await?;
+        if sqlite.is_some() {
+            match table {
+                "history_search_segments" => exec(&mut db,"DROP VIEW pg_temp.expected_history_search_segments, pg_temp.v1_history_search_segments; DROP TABLE pg_temp.fts_segments, pg_temp.v1_segment_meta".into()).await?,
+                "history_search_interactions" => exec(&mut db,"DROP VIEW pg_temp.expected_history_search_interactions, pg_temp.fold_history_search_interactions; DROP TABLE pg_temp.search_words".into()).await?,
+                _ => {}
+            }
+        }
         expected.push((table, columns, fp));
     }
     progress.emit(
@@ -587,6 +611,7 @@ async fn execute(
         .fetch_one(&mut *snapshot)
         .await?;
     let checks = workers(
+        lock_parallelism(&pool).await?,
         expected,
         progress,
         Verify,

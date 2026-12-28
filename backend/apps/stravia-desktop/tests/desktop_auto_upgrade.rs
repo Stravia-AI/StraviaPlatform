@@ -91,6 +91,7 @@ async fn interrupted_wal_upgrade_retries_publishes_and_skips_completed() -> Resu
     };
     assert_eq!(error.code, "cancelled", "{error:?}");
     assert!(error.report_path.is_none());
+    assert!(!DataPaths::new(root).diagnostics().try_exists()?);
     assert_eq!(source(root)?, before);
     let data = root.join("pg-data");
     let stale = fs::read_dir(&data)?.next().context("staging")??.path();
@@ -121,8 +122,13 @@ async fn interrupted_wal_upgrade_retries_publishes_and_skips_completed() -> Resu
             "upgrade_copy_backup",
             "upgrade_sqlite_schema",
             "upgrade_pg_init",
+            "upgrade_fts_export",
+            "upgrade_load",
             "upgrade_import",
+            "upgrade_index",
+            "upgrade_validate_fk",
             "upgrade_verify",
+            "upgrade_analyze",
             "upgrade_cutover"
         ]
     );

@@ -132,6 +132,15 @@ async fn stopped_publication_preserves_io_failure_and_recovers_on_restart() -> R
     let root = temp.path();
     let bin = std::env::var_os("STRAVIA_TEST_PG_BIN").context("missing test runtime")?;
     let pg = PgSidecarSupervisor::new(root, &bin);
+    let endpoint = pg.start_migration(Uuid::new_v4()).await?;
+    let mut db = PgConnection::connect(endpoint.expose_dsn()).await?;
+    let limits: (i32,i32,i64,i64,i32) = sqlx_pg::query_as("SELECT current_setting('max_connections')::int,
+        current_setting('max_locks_per_transaction')::int,pg_size_bytes(current_setting('max_wal_size')),
+        pg_size_bytes(current_setting('min_wal_size')),extract(epoch FROM current_setting('checkpoint_timeout')::interval)::int").fetch_one(&mut db).await?;
+    assert_eq!(limits, (16, 1024, 4 << 30, 512 << 20, 600));
+    db.close().await?;
+    assert_eq!(pg.discard_migration().await?, ShutdownOutcome::Immediate);
+    stravia_v1_to_v2::orchestrator::cleanup_stale_staging(root)?;
     let id = Uuid::new_v4();
     pg.start_migration(id).await?;
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
@@ -208,7 +217,7 @@ impl PgLifecycle {
     }
     pub async fn stop(&mut self) -> Result<ShutdownOutcome> {
         match self.slot.take() {
-            Some(pg) => self.supervisor.shutdown_running(pg).await,
+            Some(pg) => self.supervisor.shutdown_running(pg, false).await,
             None => Ok(ShutdownOutcome::AlreadyStopped),
         }
     }
@@ -626,14 +635,25 @@ impl PgSidecarSupervisor {
     }
 
     pub async fn shutdown(&self) -> Result<ShutdownOutcome> {
+        self.stop_cluster(false).await
+    }
+
+    pub(super) async fn discard_migration(&self) -> Result<ShutdownOutcome> {
+        self.stop_cluster(true).await
+    }
+
+    async fn stop_cluster(&self, discard: bool) -> Result<ShutdownOutcome> {
         let mut slot = self.running.lock().await;
+        if discard && slot.as_ref().is_some_and(|pg| !pg.layout.migrating) {
+            bail!("Refusing to discard a published cluster");
+        }
         match slot.take() {
-            Some(pg) => self.shutdown_running(pg).await,
+            Some(pg) => self.shutdown_running(pg, discard).await,
             None => Ok(ShutdownOutcome::AlreadyStopped),
         }
     }
 
-    async fn shutdown_running(&self, mut pg: Running) -> Result<ShutdownOutcome> {
+    async fn shutdown_running(&self, mut pg: Running, discard: bool) -> Result<ShutdownOutcome> {
         let tree = &mut pg.process.tree;
         if let Some(status) = tree.wait().now_or_never() {
             bail!("PostgreSQL already exited: {}", status?);
@@ -643,7 +663,8 @@ impl PgSidecarSupervisor {
         } else {
             STOP_TIMEOUT
         };
-        for (mode, budget) in [("fast", fast), ("immediate", STOP_TIMEOUT)] {
+        let modes = [("fast", fast), ("immediate", STOP_TIMEOUT)];
+        for (mode, budget) in modes.into_iter().skip(usize::from(discard)) {
             let stop = self.stop(&pg.layout.data, pg.state.last_pid, mode, budget);
             match timeout(budget + Duration::from_secs(1), stop).await {
                 Ok(Ok(true)) => {}
@@ -654,7 +675,9 @@ impl PgSidecarSupervisor {
             if let Ok(status) = timeout(Duration::from_secs(1), tree.wait()).await {
                 let exit = status?;
                 if mode == "immediate" {
-                    tracing::warn!(%exit,"PostgreSQL stopped immediately; WAL recovery required");
+                    if !discard {
+                        tracing::warn!(%exit,"PostgreSQL stopped immediately; WAL recovery required");
+                    }
                     return Ok(ShutdownOutcome::Immediate);
                 }
                 ensure!(exit.success(), "PostgreSQL did not shut down cleanly");

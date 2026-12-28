@@ -73,19 +73,28 @@ pub async fn stage_upgrade<'a>(
         },
     )
     .await;
-    let stopped = pg.shutdown().await;
-    if matches!(stopped, Err(_) | Ok(ShutdownOutcome::Immediate)) {
+    let result = result.and_then(|outcome| {
+        if outcome.report.ok {
+            Ok(outcome)
+        } else {
+            Err(MigrationError::Unsupported {
+                message: "Verification failed".into(),
+            })
+        }
+    });
+    let discard = result.is_err() || cancelled.load(Ordering::Acquire);
+    let stopped = if discard {
+        pg.discard_migration().await
+    } else {
+        pg.shutdown().await
+    };
+    if stopped.is_err() || (!discard && matches!(stopped, Ok(ShutdownOutcome::Immediate))) {
         tracing::warn!("Temporary PostgreSQL shutdown was not clean");
     }
     if let Some(error) = init_error {
         return Err(StageError::Sidecar(error));
     }
     let outcome = finish_staging(result, stopped, cancelled.load(Ordering::Acquire))?;
-    if !outcome.report.ok {
-        return Err(StageError::Migration(MigrationError::Unsupported {
-            message: "Verification failed".into(),
-        }));
-    }
     Ok(StagedUpgrade { pg, id, outcome })
 }
 

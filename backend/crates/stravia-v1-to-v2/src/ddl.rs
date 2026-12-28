@@ -122,19 +122,26 @@ async fn run(
 ) -> Result<()> {
     let total = jobs.len() as u64;
     progress.emit(stage, 0, Some(total), "PostgreSQL")?;
-    let done = workers(jobs, progress, stage, total, |(table, sql), stop| {
-        let pool = pool.clone();
-        async move {
-            let mut db = pool.direct().acquire().await?;
-            for stmt in sql {
-                crate::copy::check(&stop)?;
-                exec(&mut db, stmt)
-                    .await
-                    .with_context(|| format!("{stage:?} {table}"))?;
+    let done = workers(
+        crate::lock_parallelism(pool).await?,
+        jobs,
+        progress,
+        stage,
+        total,
+        |(table, sql), stop| {
+            let pool = pool.clone();
+            async move {
+                let mut db = pool.direct().acquire().await?;
+                for stmt in sql {
+                    crate::copy::check(&stop)?;
+                    exec(&mut db, stmt)
+                        .await
+                        .with_context(|| format!("{stage:?} {table}"))?;
+                }
+                Ok((table, table))
             }
-            Ok((table, table))
-        }
-    })
+        },
+    )
     .await?;
     if let Some(&table) = done.last() {
         progress.emit(stage, total, Some(total), table)?;

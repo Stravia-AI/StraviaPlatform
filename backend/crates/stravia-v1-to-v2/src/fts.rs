@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     fmt::Write as _,
     io::{BufReader, BufWriter, Read, Seek, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use tokio::sync::mpsc::Sender;
 const TABLE: &str = "history_search_segments";
@@ -16,7 +16,19 @@ const SHARDS: usize = 32;
 
 enum Event {
     Scan(u64),
-    Batch(Vec<u8>, u64),
+    Batch(Batch, Vec<u8>, u64),
+}
+#[derive(Clone, Copy)]
+enum Batch {
+    Segments,
+    Interactions,
+}
+fn flush(tx: &Sender<Event>, kind: Batch, buf: &mut Vec<u8>, done: u64) -> Result<()> {
+    if !buf.is_empty() {
+        tx.blocking_send(Event::Batch(kind, std::mem::take(buf), done))
+            .map_err(|_| MigrationError::Cancelled)?;
+    }
+    Ok(())
 }
 fn quote(out: &mut String, word: &str) {
     if !out.is_empty() {
@@ -58,9 +70,48 @@ impl Interaction {
         Ok(())
     }
 }
+fn shards(snapshot: &Path) -> Result<Vec<BufWriter<std::fs::File>>> {
+    use crate::orchestrator::{DiskSpace, SystemSpace};
+    use std::io::ErrorKind;
+    let parent = snapshot.parent().context("missing snapshot directory")?;
+    let create = |dir: &Path| {
+        (0..SHARDS)
+            .map(|_| tempfile::tempfile_in(dir).map(|f| BufWriter::with_capacity(128 << 10, f)))
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    match create(parent) {
+        Ok(files) => Ok(files),
+        // 手动 CLI 允许提供整个目录只读的源。仅此时另选工作卷并独立预检，
+        // 不得在已预检的暂存卷空间不足时转移写入。
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            let dir = std::env::temp_dir();
+            let (_, available_bytes) = SystemSpace.available(&dir)?;
+            let required_bytes = snapshot
+                .metadata()?
+                .len()
+                .div_ceil(2)
+                .saturating_add(128 << 20);
+            if available_bytes < required_bytes {
+                bail!(MigrationError::DiskSpace {
+                    required_bytes,
+                    available_bytes,
+                    path: dir
+                });
+            }
+            Ok(create(&dir)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
-    let mut uri =
-        url::Url::from_file_path(path).map_err(|_| anyhow::anyhow!("invalid FTS snapshot path"))?;
+    let mut uri = url::Url::from_file_path(&path)
+        .map_err(|_| anyhow::anyhow!("invalid FTS snapshot path"))?;
     uri.set_query(Some("immutable=1"));
     let db = Connection::open_with_flags(
         uri.as_str(),
@@ -94,9 +145,7 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
         docs.insert(doc, idx);
     }
     drop(ids);
-    let mut files = (0..SHARDS)
-        .map(|_| tempfile::tempfile().map(|f| BufWriter::with_capacity(128 << 10, f)))
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut files = shards(&path)?;
     let mut clamped = BTreeSet::new();
     let mut truncated = BTreeSet::new();
     let mut stmt = db.prepare("SELECT term,doc,offset FROM temp.vocab")?;
@@ -195,33 +244,26 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
         }
         let mut buf = Vec::new();
         for (doc, tokens) in vectors {
-            buf.extend(5i16.to_be_bytes());
+            buf.extend(2i16.to_be_bytes());
             copy::field(&mut buf, Some(&doc.to_be_bytes()))?;
             copy::field(&mut buf, Some(tokens.as_bytes()))?;
-            for _ in 0..3 {
-                copy::field(&mut buf, None)?;
-            }
             if buf.len() >= 1 << 20 {
-                tx.blocking_send(Event::Batch(std::mem::take(&mut buf), done))
-                    .map_err(|_| MigrationError::Cancelled)?;
+                flush(&tx, Batch::Segments, &mut buf, done)?;
             }
         }
+        flush(&tx, Batch::Segments, &mut buf, done)?;
         for item in interactions.iter_mut().skip(shard).step_by(SHARDS) {
-            buf.extend(5i16.to_be_bytes());
-            copy::field(&mut buf, None)?;
-            copy::field(&mut buf, None)?;
+            buf.extend(3i16.to_be_bytes());
             copy::field(&mut buf, Some(item.id.as_bytes()))?;
             copy::field(&mut buf, Some(&item.n.to_be_bytes()))?;
             copy::field(&mut buf, Some(item.words.as_bytes()))?;
             item.words = String::new();
             done += item.n as u64;
             if buf.len() >= 1 << 20 {
-                tx.blocking_send(Event::Batch(std::mem::take(&mut buf), done))
-                    .map_err(|_| MigrationError::Cancelled)?;
+                flush(&tx, Batch::Interactions, &mut buf, done)?;
             }
         }
-        tx.blocking_send(Event::Batch(buf, done))
-            .map_err(|_| MigrationError::Cancelled)?;
+        flush(&tx, Batch::Interactions, &mut buf, done)?;
     }
     let mut warnings = Vec::new();
     for (ids, limit, category) in [
@@ -233,6 +275,21 @@ fn scan(path: PathBuf, tx: Sender<Event>) -> Result<Vec<Value>> {
         }
     }
     Ok(warnings)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn anonymous_shards_stay_with_snapshot() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir()?;
+    let paths = shards(&dir.path().join("snapshot.db"))?;
+    assert_eq!(paths.len(), SHARDS);
+    for file in paths {
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", file.get_ref().as_raw_fd()))?;
+        assert!(link.starts_with(dir.path().canonicalize()?));
+    }
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 0);
+    Ok(())
 }
 
 #[test]
@@ -257,7 +314,8 @@ async fn cancellation_stops_scan_and_releases_copy() -> Result<()> {
     use sqlx::Connection as _;
     use std::sync::atomic::{AtomicBool, Ordering};
     use stravia_db::test_harness::LocalPg18Cluster;
-    let file = tempfile::NamedTempFile::new()?;
+    let dir = tempfile::tempdir()?;
+    let file = tempfile::NamedTempFile::new_in(dir.path())?;
     let sqlite = Connection::open(file.path())?;
     sqlite.execute_batch(
         "CREATE TABLE history_search_segments(id INTEGER PRIMARY KEY,interaction_id TEXT);
@@ -293,8 +351,9 @@ async fn cancellation_stops_scan_and_releases_copy() -> Result<()> {
     let elapsed = cancelled.expect("scan cancellation").elapsed();
     eprintln!("FTS cancellation: {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(1));
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fts_export")
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM fts_segments")
             .fetch_one(&mut pg)
             .await?,
         0
@@ -309,22 +368,35 @@ pub async fn export(
     progress: &mut Progress<'_>,
 ) -> Result<Vec<Value>> {
     progress.emit(MigrationStage::FtsExport, 0, None, TABLE)?;
-    exec(db,"CREATE TEMP TABLE fts_export(doc bigint,tokens text STORAGE EXTERNAL,interaction_id text,n bigint,merged text STORAGE EXTERNAL)".into()).await?;
-    let mut out = db
-        .copy_in_raw("COPY fts_export FROM STDIN (FORMAT binary)")
-        .await?;
-    out.send(copy::HEADER).await?;
+    exec(
+        db,
+        "CREATE TEMP TABLE fts_segments(doc bigint,tokens text STORAGE EXTERNAL);
+        CREATE TEMP TABLE search_words(interaction_id text,n bigint,merged text STORAGE EXTERNAL)"
+            .into(),
+    )
+    .await?;
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let job = tokio::task::spawn_blocking(move || scan(path, tx));
     let mut cancelled = false;
     while let Some(event) = rx.recv().await {
         let status = match event {
             Event::Scan(n) => progress.emit(MigrationStage::FtsExport, n, None, TABLE),
-            Event::Batch(buf, n) => {
-                if !buf.is_empty() {
-                    out.send(&buf[..]).await?;
+            Event::Batch(kind, buf, n) => {
+                let mut out = db
+                    .copy_in_raw(match kind {
+                        Batch::Segments => "COPY fts_segments FROM STDIN (FORMAT binary)",
+                        Batch::Interactions => "COPY search_words FROM STDIN (FORMAT binary)",
+                    })
+                    .await?;
+                out.send(copy::HEADER).await?;
+                out.send(&buf[..]).await?;
+                out.send(copy::END).await?;
+                out.finish().await?;
+                if n < total {
+                    progress.emit(MigrationStage::FtsExport, n, Some(total), TABLE)
+                } else {
+                    progress.check()
                 }
-                progress.emit(MigrationStage::FtsExport, n, Some(total), TABLE)
             }
         };
         if status.is_err() {
@@ -335,11 +407,9 @@ pub async fn export(
     }
     let result = job.await.context("FTS worker failed")?;
     if cancelled {
-        out.abort("migration cancelled").await?;
         bail!(MigrationError::Cancelled);
     }
     if let Err(error) = result {
-        out.abort("FTS export failed").await?;
         return Err(if error.is::<MigrationError>() {
             error
         } else {
@@ -347,8 +417,16 @@ pub async fn export(
         });
     }
     let warnings = result?;
-    out.send(copy::END).await?;
-    out.finish().await?;
-    exec(db,"CREATE UNIQUE INDEX ON fts_export(doc); CREATE TEMP VIEW search_words AS SELECT interaction_id,n,merged::tsvector AS merged FROM fts_export WHERE interaction_id IS NOT NULL".into()).await?;
+    // 只解析一次；失败时回滚到保存点，定位违规段而不泄露词项。
+    let mut tx = sqlx::Connection::begin(&mut *db).await?;
+    if let Err(error) = exec(&mut tx,"ALTER TABLE fts_segments ALTER tokens TYPE tsvector USING tokens::tsvector, ADD PRIMARY KEY(doc)".into()).await {
+        tx.rollback().await?;
+        preflight::check_tokens(db, "fts_segments", "doc").await?;
+        return Err(error);
+    }
+    tx.commit().await?;
+    progress.check()?;
+    exec(db,"ALTER TABLE search_words ALTER merged TYPE tsvector USING merged::tsvector, ADD PRIMARY KEY(interaction_id)".into()).await?;
+    progress.emit(MigrationStage::FtsExport, total, Some(total), TABLE)?;
     Ok(warnings)
 }

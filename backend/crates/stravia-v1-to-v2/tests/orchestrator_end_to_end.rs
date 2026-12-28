@@ -1,6 +1,6 @@
 use anyhow::Result;
+use aws_lc_rs::digest;
 use chrono::{TimeDelta, Utc};
-use sha2::{Digest, Sha256};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
@@ -58,7 +58,10 @@ fn setup() -> Result<tempfile::TempDir> {
     Ok(root)
 }
 fn hash(path: &Path) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(path)?)))
+    Ok(hex::encode(digest::digest(
+        &digest::SHA256,
+        &fs::read(path)?,
+    )))
 }
 fn snapshot(db: &Path) -> Result<[String; 2]> {
     Ok([hash(db)?, hash(&sqlite_sidecar(db, "-wal"))?])
@@ -118,7 +121,7 @@ async fn disk_refusal_precedes_staging_and_init() -> Result<()> {
     )
     .await;
     assert!(
-        matches!(result,Err(MigrationError::DiskSpace{required_bytes,available_bytes:1,..}) if required_bytes==(256<<20)+18)
+        matches!(result,Err(MigrationError::DiskSpace{required_bytes,available_bytes:1,..}) if required_bytes==(256<<20)+33)
     );
     assert_eq!(snapshot(&db)?, before);
     assert_eq!(fs::read_dir(root)?.count(), 1);
@@ -132,9 +135,9 @@ async fn split_mount_adds_its_own_buffer_to_pg_size() -> Result<()> {
     impl DiskSpace for Split {
         fn available(&self, directory: &Path) -> Result<(PathBuf, u64), MigrationError> {
             if directory.ends_with("pg-data") {
-                Ok((directory.to_owned(), (128 << 20) + 7))
+                Ok((directory.to_owned(), (128 << 20) + 19))
             } else {
-                Ok(("/".into(), (128 << 20) + 10))
+                Ok(("/".into(), (128 << 20) + 13))
             }
         }
     }
@@ -153,7 +156,7 @@ async fn split_mount_adds_its_own_buffer_to_pg_size() -> Result<()> {
     )
     .await;
     assert!(
-        matches!(result,Err(MigrationError::DiskSpace{required_bytes,path,..}) if required_bytes==(128<<20)+8 && path.ends_with("pg-data"))
+        matches!(result,Err(MigrationError::DiskSpace{required_bytes,path,..}) if required_bytes==(128<<20)+20 && path.ends_with("pg-data"))
     );
     Ok(())
 }

@@ -357,7 +357,7 @@ impl Source {
         }
         let mut cols = cols;
         if fts {
-            exec(target,"CREATE TEMP VIEW v1_history_search_segments AS SELECT s.*,coalesce(f.tokens,'') tokens FROM v1_segment_meta s LEFT JOIN fts_export f ON f.doc=s.id::bigint".into()).await?;
+            exec(target,"CREATE TEMP VIEW v1_history_search_segments AS SELECT s.*,coalesce(f.tokens,'') tokens FROM v1_segment_meta s LEFT JOIN fts_segments f ON f.doc=s.id::bigint".into()).await?;
             cols.push("tokens".into());
         }
         Ok(cols)

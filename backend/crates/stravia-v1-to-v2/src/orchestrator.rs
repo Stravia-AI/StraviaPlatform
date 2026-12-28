@@ -4,8 +4,8 @@ use crate::{
     MigrationError as Error, MigrationReport, MigrationSource, MigrationStage::*, Progress,
     migrate_and_verify, source,
 };
+use aws_lc_rs::digest;
 use chrono::{DateTime, TimeDelta, Utc};
-use sha2::{Digest, Sha256};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
@@ -118,8 +118,12 @@ fn preflight_with_space(root: &Path, target: TargetKind, space: &dyn DiskSpace) 
             bytes = bytes.saturating_add(meta.len());
         }
     }
+    // 私有快照与分片在 database_dir，归档在 root；两者可能是不同挂载点。
     let mut allocations = vec![
-        (DataPaths::new(root).database_dir(), bytes),
+        (
+            DataPaths::new(root).database_dir(),
+            bytes.saturating_add(bytes.div_ceil(2)),
+        ),
         (root.to_owned(), bytes),
     ];
     if matches!(target, TargetKind::Embedded) {
@@ -129,7 +133,9 @@ fn preflight_with_space(root: &Path, target: TargetKind, space: &dyn DiskSpace) 
         } else {
             root.to_owned()
         };
-        allocations.push((dir, bytes.saturating_add(bytes.div_ceil(2))));
+        // 正式数据、索引和临时投影约两倍源库，另计预计 WAL。4 GiB 是 checkpoint 软目标，并非硬上限。
+        let data = bytes.saturating_mul(2);
+        allocations.push((dir, data.saturating_add(data.min(4 << 30))));
     }
     let mut mounts = BTreeMap::new();
     for (path, size) in allocations {
@@ -241,7 +247,7 @@ fn transfer(
         file.rewind()?;
         input = file;
     }
-    let mut digest = Sha256::new();
+    let mut digest = digest::Context::new(&digest::SHA256);
     let mut buffer = vec![0; 4 << 20];
     let mut done = 0;
     loop {
@@ -267,7 +273,7 @@ fn transfer(
         out.sync_all()?;
     }
     advance(done)?;
-    Ok(hex::encode(digest.finalize()))
+    Ok(hex::encode(digest.finish()))
 }
 
 async fn copy_file(
@@ -660,6 +666,7 @@ pub async fn run_seamless_upgrade<F: Future<Output = Result<String>>>(
     .await;
     let result = finish(result, staging.close());
     if let Err(error) = &result
+        && !matches!(error, Error::Cancelled)
         && let Err(secondary) = diagnostics(root, error, progress)
     {
         tracing::warn!(%secondary, "Could not write migration diagnostics");
@@ -683,7 +690,10 @@ mod tests {
                 .read(true)
                 .open(&backup)?;
             let digest = transfer(File::open(&source)?, Some(out), true, clone, |_| Ok(()))?;
-            assert_eq!(digest, hex::encode(Sha256::digest(b"original bytes")));
+            assert_eq!(
+                digest,
+                hex::encode(digest::digest(&digest::SHA256, b"original bytes"))
+            );
             fs::write(backup, b"changed")?;
             assert_eq!(fs::read(source)?, b"original bytes");
         }

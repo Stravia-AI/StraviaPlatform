@@ -188,7 +188,9 @@ pub async fn start(
         notify(event);
     })
     .await;
-    if let Err(error) = &mut result {
+    if let Err(error) = &mut result
+        && error.code != "cancelled"
+    {
         match before
             .and_then(|old| failure_report(&dir, &old, error.code, phase, started.elapsed()))
         {

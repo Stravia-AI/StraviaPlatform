@@ -2,8 +2,8 @@
 //! 复杂类型由原投影交给 PostgreSQL 处理，复核直接使用服务端规范二进制表示。
 use crate::{MigrationError, Pg, Safe, preflight};
 use anyhow::{Result, bail, ensure};
+use aws_lc_rs::digest;
 use futures::TryStreamExt;
-use sha2::{Digest, Sha256};
 use sqlx::{Row, SqliteConnection, ValueRef};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,9 +27,14 @@ pub struct Fingerprint {
 impl Fingerprint {
     fn add(&mut self, row: &[u8]) {
         self.rows += 1;
-        let digest = Sha256::digest(row);
+        let digest = digest::digest(&digest::SHA256, row);
         let mut carry = false;
-        for (limb, bytes) in self.sum.iter_mut().rev().zip(digest.rchunks_exact(8)) {
+        for (limb, bytes) in self
+            .sum
+            .iter_mut()
+            .rev()
+            .zip(digest.as_ref().rchunks_exact(8))
+        {
             let n = u64::from_be_bytes(bytes.try_into().expect("eight bytes"));
             let next = limb.wrapping_add(n).wrapping_add(u64::from(carry));
             carry = next < *limb || (carry && next == *limb);
@@ -57,7 +62,7 @@ pub async fn fingerprint(
         .split(',')
         .map(|c| match c {
             "\"commit_xid\"" => "(commit_xid>'3'::xid8)",
-            "\"gc_candidate_at\"" => "(gc_candidate_at<=now())",
+            "\"gc_candidate_at\"" => "(gc_candidate_at IS NOT NULL)",
             _ => c,
         })
         .collect::<Vec<_>>()
@@ -150,7 +155,17 @@ pub async fn direct(
         buf.extend(i16::try_from(cols.len())?.to_be_bytes());
         let mut queued = None;
         for (i, (name, ty)) in cols.iter().enumerate() {
-            if row.try_get_raw(i)?.is_null() {
+            let is_null = row.try_get_raw(i)?.is_null();
+            if name == "gc_candidate_at" {
+                ensure!(
+                    ty == "timestamp with time zone" && i + 1 == cols.len(),
+                    "unexpected GC column"
+                );
+                queued = Some((buf.len(), !is_null));
+                field(&mut buf, Some(&[u8::from(!is_null)]))?;
+                continue;
+            }
+            if is_null {
                 field(&mut buf, None)?;
                 continue;
             }
@@ -167,18 +182,14 @@ pub async fn direct(
                 )?,
                 "bigint" => field(&mut buf, Some(&row.try_get::<i64, _>(i)?.to_be_bytes()))?,
                 "smallint" => field(&mut buf, Some(&row.try_get::<i16, _>(i)?.to_be_bytes()))?,
-                "timestamp with time zone" if name == "gc_candidate_at" && i + 1 == cols.len() => {
-                    queued = Some(buf.len());
-                    field(&mut buf, Some(&[1]))?;
-                }
                 _ => bail!("unsupported direct column {table}.{name}"),
             }
         }
         fp.add(&buf[start..]);
-        // GC 列在末尾：摘要使用 queued=true，写入保留事务时间。
-        if let Some(offset) = queued {
+        // 摘要与目标 IS NOT NULL 一致；落库时将末列布尔状态还原为时间或 NULL。
+        if let Some((offset, present)) = queued {
             buf.truncate(offset);
-            field(&mut buf, Some(&now.to_be_bytes()))?;
+            field(&mut buf, present.then_some(&now.to_be_bytes()))?;
         }
         if buf.len() >= 1 << 20 || fp.rows.is_multiple_of(4096) {
             if let Some(out) = &mut sink {
@@ -238,6 +249,30 @@ async fn typed_copy_round_trip() -> Result<()> {
     assert_ne!(
         expected,
         fingerprint(&mut db, "vendor_atomic_cells", &cols, &stop).await?
+    );
+    sqlx::raw_sql(
+        "CREATE TABLE contents(id INTEGER); INSERT INTO contents VALUES(1),(2);
+        CREATE TABLE content_gc(content_id INTEGER); INSERT INTO content_gc VALUES(2)",
+    )
+    .execute(&mut src)
+    .await?;
+    sqlx::query("CREATE TEMP TABLE contents(id bigint, gc_candidate_at timestamptz)")
+        .execute(&mut db)
+        .await?;
+    let (cols, expected) = direct(&mut db, &mut src, "contents", true, &stop).await?;
+    sqlx::query("UPDATE contents SET gc_candidate_at=now()+interval '1 day' WHERE id=2")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(
+        expected,
+        fingerprint(&mut db, "contents", &cols, &stop).await?
+    );
+    sqlx::query("UPDATE contents SET gc_candidate_at=NULL WHERE id=2")
+        .execute(&mut db)
+        .await?;
+    assert_ne!(
+        expected,
+        fingerprint(&mut db, "contents", &cols, &stop).await?
     );
     let mut schema = Schema::new();
     let mut source = Source::Sqlite(src);

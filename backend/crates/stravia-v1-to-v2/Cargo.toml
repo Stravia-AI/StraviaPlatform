@@ -11,13 +11,13 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
-rusqlite = "0.43"
+rusqlite.workspace = true
 url.workspace = true
 chrono = { workspace = true, features = ["clock", "serde"] }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
+aws-lc-rs.workspace = true
 sqlx.workspace = true
 stravia-host = { workspace = true, features = ["sqlite-upgrade"] }
 stravia-db.workspace = true

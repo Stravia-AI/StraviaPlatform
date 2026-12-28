@@ -123,12 +123,15 @@ pub async fn summary(
 }
 
 pub async fn integrity(db: &mut Pg) -> Result<()> {
-    crate::exec(db,"DO $$ DECLARE col record; maximum bigint; BEGIN
+    // 在同一只读快照内按保存点释放分区及其索引锁，避免跨校验累计。
+    let mut sequences = sqlx::Connection::begin(&mut *db).await?;
+    crate::exec(&mut sequences,"DO $$ DECLARE col record; maximum bigint; BEGIN
     FOR col IN SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
       WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND NOT c.relispartition AND a.attidentity<>'' AND NOT a.attisdropped LOOP
       EXECUTE format('SELECT max(%I) FROM %I',col.attname,col.relname) INTO maximum;
       IF maximum > coalesce(pg_sequence_last_value(pg_get_serial_sequence(quote_ident(col.relname),col.attname)::regclass),0) THEN RAISE EXCEPTION 'identity sequence behind'; END IF;
     END LOOP; END $$".into()).await.context("checking identity sequences")?;
+    sequences.rollback().await?;
     // 独立核对折叠前后的基数，不以投影视图作为唯一证据。
     for (source, target, expression) in [
         ("turn_node_payloads", "turn_nodes", "count(payload)"),
@@ -216,11 +219,13 @@ pub async fn integrity(db: &mut Pg) -> Result<()> {
         ),
         ("turn_node_gc", "turn_nodes", "count(gc_candidate_at)"),
     ] {
+        let mut check = sqlx::Connection::begin(&mut *db).await?;
         let matches: bool = sqlx::query_scalar(Safe(format!(
             "SELECT (SELECT count(*) FROM v1_{source})=(SELECT {expression} FROM {target})"
         )))
-        .fetch_one(&mut *db)
+        .fetch_one(&mut *check)
         .await?;
+        check.rollback().await?;
         ensure!(matches, "{source} → {target}: folded count mismatch");
     }
     let aligned:bool=sqlx::query_scalar("SELECT NOT EXISTS(

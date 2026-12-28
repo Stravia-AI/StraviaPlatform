@@ -102,11 +102,11 @@ pub async fn constraints(db: &mut Pg) -> Result<()> {
     vectors(db).await
 }
 
-pub async fn vectors(db: &mut Pg) -> Result<()> {
-    let bad: Option<(i64, String)> = sqlx::query_as(
-        "SELECT id::bigint, (pg_input_error_info(tokens,'tsvector')).sql_error_code
-         FROM v1_history_search_segments WHERE NOT pg_input_is_valid(tokens,'tsvector') LIMIT 1",
-    )
+pub(super) async fn check_tokens(db: &mut Pg, table: &str, key: &str) -> Result<()> {
+    let bad: Option<(i64, String)> = sqlx::query_as(Safe(format!(
+        "SELECT {key}::bigint, (pg_input_error_info(tokens,'tsvector')).sql_error_code
+         FROM {table} WHERE NOT pg_input_is_valid(tokens,'tsvector') LIMIT 1"
+    )))
     .fetch_optional(&mut *db)
     .await?;
     if let Some((id, code)) = bad {
@@ -117,12 +117,17 @@ pub async fn vectors(db: &mut Pg) -> Result<()> {
         };
         bail!(row("history_search_segments", "tokens", category, id));
     }
+    Ok(())
+}
+
+pub async fn vectors(db: &mut Pg) -> Result<()> {
     if sqlx::query_scalar::<_, bool>("SELECT to_regclass('pg_temp.search_words') IS NOT NULL")
         .fetch_one(&mut *db)
         .await?
     {
         return Ok(());
     }
+    check_tokens(db, "v1_history_search_segments", "id").await?;
     // 只有 v1 PostgreSQL 源没有 FTS5 词位游标。
     // array_to_tsvector 的 20 位偏移上限按去重后的词项字节数计算，不含引号、空格和词位。
     super::exec(db, "CREATE TEMP TABLE pg_words AS

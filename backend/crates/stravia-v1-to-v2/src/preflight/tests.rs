@@ -25,15 +25,21 @@ async fn stage(db: &mut Pg, text: &str) -> Result<Vec<Value>> {
         SELECT term,group_concat(offset+1,',' ORDER BY offset) positions FROM temp.vocab GROUP BY term,doc)
         SELECT group_concat(quote(replace(term,char(92),char(92,92)))||':'||positions,' ') FROM terms").fetch_one(&mut sqlite).await?;
     let mut warnings = Vec::new();
+    let mut completions = 0;
     Source::Sqlite(sqlite)
         .stage(
             db,
             "history_search_segments",
-            &mut Progress::new(&AtomicBool::new(false), |_| {}),
+            &mut Progress::new(&AtomicBool::new(false), |e| {
+                if e.total == Some(e.completed) {
+                    completions += 1;
+                }
+            }),
             &mut warnings,
         )
         .await?;
-    let matches:bool=sqlx::query_scalar("SELECT (SELECT tokens::tsvector=$1::tsvector FROM v1_history_search_segments WHERE id='41')
+    assert_eq!(completions, 1);
+    let matches:bool=sqlx::query_scalar("SELECT (SELECT pg_typeof(tokens)='tsvector'::regtype AND tokens=$1::tsvector FROM v1_history_search_segments WHERE id='41')
         AND (SELECT tokens='' FROM v1_history_search_segments WHERE id='42')
         AND (SELECT n=2 AND merged=strip($1::tsvector) FROM search_words)").bind(reference).fetch_one(db).await?;
     assert!(matches);
@@ -54,24 +60,18 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
         .await?,
         "a".repeat(2047)
     );
-    sqlx::raw_sql(
-        "DROP VIEW v1_history_search_segments,search_words;DROP TABLE fts_export,v1_segment_meta",
-    )
-    .execute(&mut db)
-    .await?;
+    let clear =
+        "DROP VIEW v1_history_search_segments;DROP TABLE fts_segments,search_words,v1_segment_meta";
+    sqlx::raw_sql(clear).execute(&mut db).await?;
     let error = stage(&mut db, &"a".repeat(2048)).await.unwrap_err();
     let report = MigrationError::sanitize(error).report();
     assert_eq!(report.details["category"], "token_too_long");
     assert_eq!(report.details["rowid"], 41);
-    sqlx::query("DROP TABLE fts_export")
+    sqlx::query("DROP TABLE fts_segments,search_words")
         .execute(&mut db)
         .await?;
     stage(&mut db, &"a|".repeat(257)).await?;
-    sqlx::raw_sql(
-        "DROP VIEW v1_history_search_segments,search_words;DROP TABLE fts_export,v1_segment_meta",
-    )
-    .execute(&mut db)
-    .await?;
+    sqlx::raw_sql(clear).execute(&mut db).await?;
     let mut text = String::from(r"a\b|c'd|e f|h:i");
     for i in 5..=16384 {
         use std::fmt::Write;
@@ -102,7 +102,7 @@ async fn fts_words_positions_and_vector_limits() -> Result<()> {
         2
     );
     sqlx::raw_sql(
-        "DROP VIEW v1_history_search_segments,search_words; CREATE TEMP TABLE v1_history_search_segments(id text,interaction_id text,tokens text);
+        "DROP VIEW v1_history_search_segments; DROP TABLE search_words; CREATE TEMP TABLE v1_history_search_segments(id text,interaction_id text,tokens text);
         INSERT INTO v1_history_search_segments(id, interaction_id, tokens)
         SELECT i::text,'interaction',i::text||repeat('x',2000) FROM generate_series(1,530) i",
     )
