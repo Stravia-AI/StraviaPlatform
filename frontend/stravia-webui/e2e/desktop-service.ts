@@ -66,31 +66,62 @@ export class launcher extends TauriLauncher {
     if (process.platform === 'win32') {
       // A WebView child can outlive the native host. Match the complete private
       // profile argument, never executable names/prefixes belonging to the user.
-      const profile = join(runRoot, 'webview').replaceAll("'", "''")
-      const script = `
+      const script = String.raw`
 $ErrorActionPreference = 'Stop'
-$profile = '${profile}'
-$owned = Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" | Where-Object {
-  $argument = [regex]::Match($_.CommandLine, '(?:"--user-data-dir=([^"]+)"|--user-data-dir=(?:"([^"]+)"|([^ ]+)))')
-  $directory = if ($argument.Groups[1].Success) { $argument.Groups[1].Value } elseif ($argument.Groups[2].Success) { $argument.Groups[2].Value } else { $argument.Groups[3].Value }
-  $directory -eq $profile -or $directory -eq ($profile + '\\EBWebView')
-}
-foreach ($entry in $owned) {
-  $child = Get-Process -Id $entry.ProcessId -ErrorAction SilentlyContinue
-  if ($null -eq $child) { continue }
-  try {
-    $null = $child.Handle
-    if ([Math]::Abs(($child.StartTime.ToUniversalTime() - $entry.CreationDate.ToUniversalTime()).TotalMilliseconds) -ge 1) {
-      throw "Owned WebView PID changed before cleanup: $($entry.ProcessId)"
+$stage = 'enumerate'
+$processId = 0
+try {
+  $webviewDir = $env:STRAVIA_CLEANUP_WEBVIEW_DIR
+  if ([string]::IsNullOrWhiteSpace($webviewDir)) { throw 'Missing profile' }
+  $owned = Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" | Where-Object {
+    if ([string]::IsNullOrWhiteSpace($_.CommandLine)) { return $false }
+    $argument = [regex]::Match($_.CommandLine, '(?:^|\s)(?:"--user-data-dir=([^"]+)"|--user-data-dir=(?:"([^"]+)"|([^\s"]+)))(?=\s|$)')
+    $directory = if ($argument.Groups[1].Success) { $argument.Groups[1].Value } elseif ($argument.Groups[2].Success) { $argument.Groups[2].Value } else { $argument.Groups[3].Value }
+    $directory -eq $webviewDir -or $directory -eq ($webviewDir + '\EBWebView')
+  }
+  foreach ($entry in $owned) {
+    $processId = $entry.ProcessId
+    $child = $null
+    try {
+      $stage = 'open'
+      $child = Get-Process -Id $processId
+      if (!$child.Handle) { throw 'No process handle' }
+      if ($child.HasExited) { continue }
+      $stage = 'identity'
+      if ($child.ProcessName -ne 'msedgewebview2' -or
+          [Math]::Abs(($child.StartTime.ToUniversalTime() - $entry.CreationDate.ToUniversalTime()).TotalMilliseconds) -ge 1) {
+        throw 'WebView PID changed'
+      }
+      $stage = 'kill'
+      $child.Kill()
+      $stage = 'wait'
+      if (!$child.WaitForExit(5000)) { throw 'WebView exit timed out' }
+    } catch {
+      # 进程可能在枚举之后自行退出。只在确认 PID 已不存在时忽略失败。
+      if (Get-CimInstance Win32_Process -Filter "ProcessId = $processId") { throw }
+    } finally {
+      if ($null -ne $child) { $child.Dispose() }
     }
-    if (!$child.HasExited) { $child.Kill() }
-    if (!$child.WaitForExit(5000)) { throw "Owned WebView process did not exit: $($entry.ProcessId)" }
-  } finally { $child.Dispose() }
+  }
+} catch {
+  $failure = $_.Exception.GetBaseException()
+  [Console]::Error.WriteLine("WebView cleanup: stage=$stage pid=$processId type=$($failure.GetType().Name) hresult=$($failure.HResult)")
+  exit 1
 }
+# -Command 默认沿用最后一条命令的成功状态，即使进程已退出且错误已处理。
+exit 0
 `
-      await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        windowsHide: true,
-      })
+      try {
+        await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+          windowsHide: true,
+          env: { ...process.env, STRAVIA_CLEANUP_WEBVIEW_DIR: join(runRoot, 'webview') },
+        })
+      } catch (error) {
+        const { stderr, code } = error as NodeJS.ErrnoException & { stderr?: string }
+        const detail = stderr?.match(/^WebView cleanup: stage=\w+ pid=\d+ type=\w+ hresult=-?\d+$/m)?.[0]
+        // eslint-disable-next-line preserve-caught-error -- 原始 execFile 错误包含脚本和未过滤的 stderr。
+        throw new Error(detail ?? `WebView cleanup: PowerShell failed (exit=${code ?? 'unknown'})`)
+      }
     }
 
     // An inherited root belongs to the caller, not this launcher.

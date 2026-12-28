@@ -306,7 +306,8 @@ describe('Desktop CLI approval', () => {
     const { dialog, response } = await promptForLogin(instance, Math.floor(Date.now() / 1000) + 5)
     const result = await response
     expect(result.status).toBe(410)
-    expect(await result.json()).toEqual({ error: 'expired_token' })
+    // Desktop 通过公开扩展路由挂载，非契约错误会按 HTTP 状态归一化。
+    expect(await result.json()).toEqual({ code: 'GONE', message: 'Gone', commit_state: 'none', retryable: false })
     await expect(dialog).not.toExist()
     await expect($('body')).toHaveText(expect.stringContaining('This login request ended. Run stravia login again.'))
   })

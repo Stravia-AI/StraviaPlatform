@@ -73,7 +73,7 @@ printf '%s' "$REPORT_TEXT" | stravia read -
 
 `GET /api/v1/auth/state` 返回 `mode: "desktop"` 时，不打开 Server 批准页。请在本机打开 Stravia Desktop，保持应用运行并核对登录请求。
 
-1. CLI 与 Server 登录一样生成 `state`、回环 `redirect_uri` 和 S256 挑战。向用户显示 `code_challenge` 的前八位作为核对码（不是登录凭据），再用 JSON 将下节第 1 步的六个参数提交到 `POST /api/v1/cli/desktop/authorize`。仅接受回环连接且不得携带 `Origin`。请求等待原生决定，最多 180 秒；可用 `expires_at`（Unix 秒）指定更早的截止时间。同时只能有一项待确认申请，冲突返回 `409 approval_pending`，超时返回 `410 expired_token`。
+1. CLI 与 Server 登录一样生成 `state`、回环 `redirect_uri` 和 S256 挑战。向用户显示 `code_challenge` 的前八位作为核对码（不是登录凭据），再用 JSON 将下节第 1 步的六个参数提交到 `POST /api/v1/cli/desktop/authorize`。仅接受回环连接且不得携带 `Origin`。请求等待原生决定，最多 180 秒；可用 `expires_at`（Unix 秒）指定更早的截止时间。同时只能有一项待确认申请。Desktop 公开扩展路由返回统一错误体，冲突时为 HTTP `409`（`code=CONFLICT`），超时为 HTTP `410`（`code=GONE`）。CLI 按 HTTP 状态判断这两种结果。
 2. 只有应用主窗口显示核对码、当前身份和可访问项目。确认核对码一致后选择本次登录的默认项目并批准；未发起登录或核对码不一致时请取消。关闭对话框同样拒绝。HTTP 请求不能提交决定，Desktop 不提供 `/api/v1/cli/authorize` 的浏览器批准接口，也不提供密码登录。
 3. 原申请的响应直接返回 `{"redirect_uri": "…"}`，Desktop 不向回环地址发起网络请求。CLI 按 Server 契约核对原地址和 `state`，收到 `error=access_denied` 时结束，收到 `code` 时按下节第 3、4 步兑换、查询和退出。Desktop 退出会结束待批准申请，但不会撤销有效的 CLI 授权；重启后用原地址和有效凭据查询，无需重新批准。
 
