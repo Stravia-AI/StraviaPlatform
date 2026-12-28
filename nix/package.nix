@@ -329,7 +329,7 @@ let
     name = "cargo-vendor-dir";
     paths = [
       (rustPlatform.importCargoLock {
-        lockFile = dummyCargoLock;
+        lockFileContents = dummyCargoLockContents;
         outputHashes = {
           "tokio-tungstenite-0.28.0" = "sha256-V1xmnrfRWOcZZogelZEA4vvyMj2awCfHVA5/glQ6KAI=";
           "tungstenite-0.27.0" = "sha256-VVHhk7l9J/sEmG3q/UuV/sQ3f+fGsmq5vumSy8vbMvw=";
@@ -772,13 +772,18 @@ rustStdenv.mkDerivation (
       install -Dm755 "target/${cargoProfileDir}/stravia-server" "$out/bin/stravia-server"
       install -Dm644 LICENSE "$out/share/licenses/stravia-server/LICENSE"
       install -Dm644 LICENSE-PLUGINS "$out/share/licenses/stravia-server/LICENSE-PLUGINS"
-      # 宿主拒绝软链；直接执行 store 中的工具，保留 PostgreSQL 的 share/lib 查找路径。
-      pg_bin="$out/lib/stravia/pg18/bin"
-      mkdir -p "$pg_bin"
+      # 宿主拒绝软链，且残留进程的 /proc/<pid>/exe 必须指向随包的 postgres。
+      runtime="$out/lib/stravia/pg18"
+      mkdir -p "$runtime/bin"
       for tool in postgres initdb pg_ctl; do
-        printf '#!${stdenv.shell}\nexec "${postgresql_18}/bin/%s" "$@"\n' "$tool" > "$pg_bin/$tool"
-        chmod 0755 "$pg_bin/$tool"
+        pg_src=${postgresql_18}/bin/"$tool"
+        if test -f ${postgresql_18}/bin/."$tool"-wrapped; then
+          pg_src=${postgresql_18}/bin/."$tool"-wrapped
+        fi
+        install -m755 "$pg_src" "$runtime/bin/$tool"
       done
+      ln -s ${postgresql_18}/share "$runtime/share"
+      ln -s ${postgresql_18}/lib "$runtime/lib"
       runHook postInstall
     '';
     passthru = {
