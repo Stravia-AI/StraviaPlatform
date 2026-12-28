@@ -1363,7 +1363,13 @@ fn sample_process() {
 pub fn metrics_snapshot() -> Option<String> {
     let handle = RECORDER.get()?.as_ref()?;
     handle.run_upkeep();
-    Some(handle.render())
+    let snapshot = handle.render();
+    // 空录制窗口也返回有效的 Prometheus 文本，避免与下载截断混淆。
+    Some(if snapshot.is_empty() {
+        "# No performance samples recorded.\n".to_owned()
+    } else {
+        snapshot
+    })
 }
 
 #[cfg(test)]

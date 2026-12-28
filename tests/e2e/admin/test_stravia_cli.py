@@ -392,7 +392,7 @@ def authorize(cli, admin_env, project="default", *, instance=None, options=()):
 def advance_idle(env, device, days):
     # Move the isolated login's two deadlines instead of sleeping or changing the host clock.
     with psycopg.connect(env["dsn"]) as db:
-        db.execute("UPDATE cli_grants SET access_expires_at=now(), expires_at=now()+make_interval(secs => %s) WHERE id=%s",
+        db.execute("UPDATE cli_grants SET access_expires_at=date_trunc('second', now()), expires_at=date_trunc('second', now())+make_interval(secs => %s) WHERE id=%s",
                    ((30 - days) * 86400, device))
 
 
