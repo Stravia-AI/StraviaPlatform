@@ -274,7 +274,26 @@ async fn run_migrations_on_locked_conn(
         let started = Instant::now();
         // 单事务包裹 DDL 与账本 INSERT：任一步失败整体回滚，杜绝半应用无账本状态。
         let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
-        sqlx::raw_sql(migration.sql)
+        // 只限定 CE 基线显式命名的操作符类，不把外部 schema 加入业务 search_path。
+        // btree_gin / btree_gist 的默认操作符类由 PG 按类型和访问方法查找；
+        // 尚未安装的扩展仍由基线安装到当前 schema。账本始终校验原始脚本。
+        let mut ddl = std::borrow::Cow::Borrowed(migration.sql);
+        if idx == 0
+            && override_first_sha256.is_some()
+            && let Some(schema) = sqlx::query_scalar::<_, String>(
+                "SELECT pg_catalog.quote_ident(n.nspname) FROM pg_catalog.pg_extension e
+                 JOIN pg_catalog.pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='pg_trgm'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+        {
+            ddl = std::borrow::Cow::Owned(migration.sql.replace(
+                "search_text gin_trgm_ops",
+                &format!("search_text {schema}.gin_trgm_ops"),
+            ));
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(ddl.as_ref()))
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;

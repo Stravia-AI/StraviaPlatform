@@ -577,13 +577,19 @@ impl InteractionObservation {
                         return;
                     }
                 };
+                // PG 的可见最大序号只作回放上界，不能当成已经安全交付的游标。
+                let reset = if matches!(store, ObservationStore::Postgres(..)) {
+                    0
+                } else {
+                    max
+                };
                 let min = match store.min_sequence().await {
                     Ok(min) => min,
                     Err(error) => {
                         tracing::warn!(cause=%writer::redacted_persist_cause(&error), "observation subscription cursor unavailable");
                         let _ = tx
                             .send(ObservationUpdate::ResetRequired {
-                                snapshot_sequence: max,
+                                snapshot_sequence: reset,
                             })
                             .await;
                         return;
@@ -594,7 +600,7 @@ impl InteractionObservation {
                 {
                     let _ = tx
                         .send(ObservationUpdate::ResetRequired {
-                            snapshot_sequence: max,
+                            snapshot_sequence: reset,
                         })
                         .await;
                     return;
@@ -609,7 +615,7 @@ impl InteractionObservation {
                     tracing::warn!(cause=%writer::redacted_persist_cause(&error), "observation subscription replay unavailable");
                     let _ = tx
                         .send(ObservationUpdate::ResetRequired {
-                            snapshot_sequence: max,
+                            snapshot_sequence: reset,
                         })
                         .await;
                     return;
@@ -641,7 +647,7 @@ impl InteractionObservation {
                                 }
                                 continue;
                             }
-                            last = event.sequence;
+                            let sequence = event.sequence;
                             if let Err(error) = send_change(&store, &tx, event, &mut roots).await {
                                 if tx.is_closed() {
                                     return;
@@ -655,8 +661,15 @@ impl InteractionObservation {
                                     .await;
                                 return;
                             }
+                            last = sequence;
                         }
                         Ok(ObservationUpdate::ResetRequired { snapshot_sequence }) => {
+                            let snapshot_sequence =
+                                if matches!(store, ObservationStore::Postgres(..)) {
+                                    last
+                                } else {
+                                    snapshot_sequence
+                                };
                             if tx
                                 .send(ObservationUpdate::ResetRequired { snapshot_sequence })
                                 .await
@@ -673,7 +686,7 @@ impl InteractionObservation {
                             | ObservationUpdate::LiveFinished { .. },
                         ) => {}
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let snapshot = subscription_sequence(&store, max).await;
+                            let snapshot = subscription_sequence(&store, last).await;
                             let _ = tx
                                 .send(ObservationUpdate::ResetRequired {
                                     snapshot_sequence: snapshot,
@@ -835,6 +848,9 @@ impl InteractionObservation {
 }
 
 async fn subscription_sequence(store: &ObservationStore, fallback: i64) -> i64 {
+    if matches!(store, ObservationStore::Postgres(..)) {
+        return fallback;
+    }
     match store.max_sequence().await {
         Ok(sequence) => sequence,
         Err(error) => {
@@ -900,8 +916,9 @@ async fn replay_to(
             if event.sequence > through {
                 break;
             }
-            *last = event.sequence;
+            let sequence = event.sequence;
             send_change(store, sender, event, roots).await?;
+            *last = sequence;
         }
         if *last == before {
             break;
@@ -9342,6 +9359,83 @@ mod snapshot_tests {
         let pool = crate::test_db::migrated_sqlite_pool().await?;
         interrupted_usage(test_observation(&pool, dir.path(), false).await).await?;
         pool.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_replay_waits_for_earlier_uncommitted_sequence() -> anyhow::Result<()> {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir()?;
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed') RETURNING sequence";
+        let after: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+        let mut live = observation.subscribe(0);
+        assert!(
+            matches!(live.next().await, Some(ObservationUpdate::Change(c)) if c.sequence == after)
+        );
+        let mut a = pool.begin().await?;
+        let first: i64 = sqlx::query_scalar(insert).fetch_one(&mut *a).await?;
+        let second: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+        let publish = |sequence| -> anyhow::Result<usize> {
+            Ok(observation
+                .inner
+                .updates
+                .send(ObservationUpdate::Event(ObservationEvent {
+                    sequence,
+                    occurred_at: 0,
+                    interaction_id: None,
+                    run_id: None,
+                    rejection_id: None,
+                    kind: "run_state_changed".into(),
+                    payload: serde_json::Value::Null,
+                }))?)
+        };
+        publish(second)?;
+        let mut resumed = observation.subscribe(after);
+        // 列表快照也会被客户端直接拿作 after，不能在事务 A 尚未完成时确认 B。
+        let snapshot = observation.inner.store.query_forest(ForestQuery::default());
+        tokio::pin!(snapshot);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut snapshot)
+                .await
+                .is_err()
+        );
+        for stream in [&mut live, &mut resumed] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), stream.next())
+                    .await
+                    .is_err()
+            );
+        }
+        a.commit().await?;
+        publish(first)?;
+        assert_eq!(snapshot.await?.snapshot_sequence, second);
+        let mut aborted = pool.begin().await?;
+        sqlx::query(insert).execute(&mut *aborted).await?;
+        aborted.rollback().await?;
+        let third: i64 = sqlx::query_scalar(insert).fetch_one(&pool).await?;
+        publish(third)?;
+        for stream in [&mut live, &mut resumed] {
+            for expected in [first, second, third] {
+                let change = tokio::time::timeout(Duration::from_secs(5), stream.next()).await?;
+                assert!(
+                    matches!(change, Some(ObservationUpdate::Change(c)) if c.sequence == expected)
+                );
+            }
+        }
+        observation.close_subscriptions();
+        db.cleanup().await?;
         Ok(())
     }
 

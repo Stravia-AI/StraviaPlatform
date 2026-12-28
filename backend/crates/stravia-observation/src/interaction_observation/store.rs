@@ -3218,6 +3218,18 @@ impl ObservationStore {
                 .await?),
         }
     }
+    // 用作 SSE 起点的快照，先记下上界并等更早的发号者结束，再读业务数据。
+    // 先读数据后取 MAX 会跳过两次读取之间刚刚提交的事件。
+    pub(super) async fn snapshot_sequence(&self) -> anyhow::Result<i64> {
+        let upper = self.max_sequence().await?;
+        if upper > 0
+            && let Self::Postgres(pool, _) = self
+        {
+            wait_for_event_inserts(pool).await?;
+        }
+        Ok(upper)
+    }
+
     pub async fn min_sequence(&self) -> anyhow::Result<Option<i64>> {
         match self {
             Self::Sqlite(p, _) => Ok(sqlx::query_scalar(
@@ -4885,8 +4897,62 @@ async fn load_events_sqlite(
         })
         .collect()
 }
+// INSERT 在 IDENTITY 发号前取得父表 RowExclusiveLock，直到提交或回滚才释放。
+// 0005 的 CACHE 1 保证读页后才开始的 INSERT 不会填补页内缺口。只等这批写者，
+// 不持有连接或阻挡后续写入；即使回滚没有广播，订阅也能独立恢复。
+async fn wait_for_event_inserts(pool: &PgPool) -> anyhow::Result<()> {
+    const WRITERS: &str = "SELECT virtualtransaction FROM pg_catalog.pg_locks
+        WHERE locktype='relation' AND relation='observation_events'::regclass
+          AND database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+          AND mode='RowExclusiveLock' AND granted
+          AND ($1::text[] IS NULL OR virtualtransaction=ANY($1))";
+    let mut pending: Option<Vec<String>> = None;
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        interval.tick().await;
+        let writers = sqlx::query_scalar(WRITERS)
+            .bind(pending)
+            .fetch_all(pool)
+            .await?;
+        if writers.is_empty() {
+            return Ok(());
+        }
+        pending = Some(writers);
+    }
+}
+
 async fn load_events_postgres(pool: &PgPool, after: i64) -> anyhow::Result<Vec<ObservationEvent>> {
-    let rows=sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE sequence > $1 ORDER BY sequence LIMIT 512").bind(after).fetch_all(pool).await?;
+    // XID 分配顺序不一定等于 IDENTITY 顺序。未过 xmin 的行不能直接过滤掉再
+    // 发送后续行；已过 xmin 的行也可能排在更晚取得 XID 的未提交事件之后。
+    // 连续前缀本身就安全；有缺口时仅为已看到的这一页建立写入屏障，再取新快照。
+    const PAGE: &str = "SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs,
+        commit_xid < pg_snapshot_xmin(pg_current_snapshot()) AS settled
+        FROM observation_events WHERE sequence > $1 AND sequence <= $2 ORDER BY sequence LIMIT 512";
+    let mut rows = sqlx::query(PAGE)
+        .bind(after)
+        .bind(i64::MAX)
+        .fetch_all(pool)
+        .await?;
+    let mut previous = after;
+    for (index, row) in rows.iter().enumerate() {
+        let sequence: i64 = row.try_get(0)?;
+        if sequence != previous.saturating_add(1) {
+            // 尚未越过事务水位的缺口可能需要等待，先交付已连续的前缀。
+            if index > 0 && !row.try_get::<bool, _>("settled")? {
+                rows.truncate(index);
+                break;
+            }
+            let through: i64 = rows.last().unwrap().try_get(0)?;
+            wait_for_event_inserts(pool).await?;
+            rows = sqlx::query(PAGE)
+                .bind(after)
+                .bind(through)
+                .fetch_all(pool)
+                .await?;
+            break;
+        }
+        previous = sequence;
+    }
     rows.into_iter()
         .map(|r| {
             observation_event_from_row(

@@ -251,14 +251,20 @@ macro_rules! root_changes_reader {
             query: &RootChangesQuery,
             window: &QueryWindow,
             forest: bool,
-            index: &crate::flight_recorder::FlightRecorderEngine,
+            store: &ObservationStore,
         ) -> anyhow::Result<RootChangesRead> {
+            let index = store.flight_recorder();
+            let upper = match store {
+                ObservationStore::Postgres(..) => store.snapshot_sequence().await?,
+                ObservationStore::Sqlite(..) => i64::MAX,
+            };
             let mut tx = pool.begin().await?;
             if let Some(sql) = $isolation {
                 sqlx::query(sql).execute(&mut *tx).await?;
             }
             let (sequence, first): (i64, Option<i64>) =
                 sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
+            let sequence = sequence.min(upper);
             let mut filters = query.filters.clone();
             if !forest {
                 filters.cursor = None;
@@ -1526,10 +1532,10 @@ impl ObservationStore {
         let window = forest_window(&query.filters)?;
         let read = match self {
             Self::Sqlite(pool, _) => {
-                root_changes_sqlite(pool, &query, &window, false, self.flight_recorder()).await?
+                root_changes_sqlite(pool, &query, &window, false, self).await?
             }
             Self::Postgres(pool, _) => {
-                root_changes_postgres(pool, &query, &window, false, self.flight_recorder()).await?
+                root_changes_postgres(pool, &query, &window, false, self).await?
             }
         };
         let mut page = RootChangesPage {
@@ -1649,12 +1655,8 @@ impl ObservationStore {
         };
         let result = async {
             match self {
-                Self::Sqlite(p, _) => {
-                    root_changes_sqlite(p, &query, &window, true, self.flight_recorder()).await
-                }
-                Self::Postgres(p, _) => {
-                    root_changes_postgres(p, &query, &window, true, self.flight_recorder()).await
-                }
+                Self::Sqlite(p, _) => root_changes_sqlite(p, &query, &window, true, self).await,
+                Self::Postgres(p, _) => root_changes_postgres(p, &query, &window, true, self).await,
             }
         }
         .instrument(span.clone())
@@ -1746,12 +1748,8 @@ impl ObservationStore {
             }],
         };
         let read = match self {
-            Self::Sqlite(p, _) => {
-                root_changes_sqlite(p, &query, &window, false, self.flight_recorder()).await?
-            }
-            Self::Postgres(p, _) => {
-                root_changes_postgres(p, &query, &window, false, self.flight_recorder()).await?
-            }
+            Self::Sqlite(p, _) => root_changes_sqlite(p, &query, &window, false, self).await?,
+            Self::Postgres(p, _) => root_changes_postgres(p, &query, &window, false, self).await?,
         };
         let root_rows = read.rows;
         let Some(selected_row) = root_rows.iter().find(|row| row.id == id).cloned() else {

@@ -44,6 +44,35 @@ async fn event_sequence_increases_across_pool_connections() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires private PostgreSQL 18 cluster"]
+async fn route_rollup_preserves_display_name_across_batches() -> Result<()> {
+    let db = TemplateDb::shared(&[]).await?.clone_isolated().await?;
+    let pool = db.pool().primary();
+    let worker = StatsRollupWorker::new(db.pool().clone());
+    let bucket = Utc::now();
+    for (id, name, expected) in [
+        ("1", None, "z-route"),
+        ("2", Some("Alpha"), "Alpha"),
+        ("3", Some(""), "Alpha"),
+        ("4", Some("Bravo"), "Bravo"),
+    ] {
+        sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload)
+            VALUES (3,$1,$2,jsonb_build_object('charged_at',$2::timestamptz,'backend_kind','provider',
+                'provider_id','p','upstream_model','up','route_id','z-route','model_display_name',$3::text))")
+            .bind(id).bind(bucket).bind(name).execute(pool).await?;
+        assert_eq!(worker.fold_once().await?, 1);
+        let labels: Vec<String> = sqlx::query_scalar(
+            "SELECT label FROM model_rollups_15m WHERE filter_scope='provider' ORDER BY model_kind",
+        )
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(labels, [expected, "up"]);
+    }
+    db.cleanup().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
 async fn failed_attempts_do_not_contribute_partial_tokens() -> Result<()> {
     let template = TemplateDb::shared(&[]).await?;
     let db = template.clone_isolated().await?;

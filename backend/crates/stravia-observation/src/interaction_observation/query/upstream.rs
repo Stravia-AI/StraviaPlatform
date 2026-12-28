@@ -244,6 +244,7 @@ impl ObservationStore {
                     .map_err(|_| ObservationQueryError::InvalidEventPage.into())
             })
             .transpose()?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let limit = i64::from(q.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT));
         let (total, mut rows) = match self {
             Self::Sqlite(pool, _) => upstream_error_rows!(
@@ -280,7 +281,7 @@ impl ObservationStore {
             items,
             total,
             next_cursor,
-            snapshot_sequence: self.max_sequence().await?,
+            snapshot_sequence,
         })
     }
 
@@ -294,6 +295,7 @@ impl ObservationStore {
             ..Default::default()
         };
         let window = query_window(None, None, None, None)?;
+        let snapshot_sequence = self.snapshot_sequence().await?;
         let cursor: Option<&UpstreamErrorCursor> = None;
         let (_, rows) = match self {
             Self::Sqlite(pool, _) => {
@@ -307,7 +309,6 @@ impl ObservationStore {
             return Ok(None);
         };
         let error = row.summary(self)?;
-        let snapshot_sequence = self.max_sequence().await?;
         let attempts = self.run_attempts(&error.run_id).await?;
         let mut events = match self {
             Self::Sqlite(pool, _) => map_sqlite_events(sqlx::query("SELECT sequence,occurred_at,interaction_id,run_id,rejection_id,kind,attrs FROM observation_events WHERE run_id=? AND sequence<=? ORDER BY sequence")

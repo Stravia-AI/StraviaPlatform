@@ -279,7 +279,7 @@ impl UsageStatsStore for Pg18DomainStore {
             let identities = filter_identities(&filter);
             return Ok(sqlx::query_as::<_, ModelStats>(sqlx::AssertSqlSafe(format!(
                 "SELECT NULLIF(b.model_key, '') AS model_id,
-       MAX(b.label) AS model,
+       COALESCE(MAX(NULLIF(b.label, b.model_key)), b.model_key) AS model,
        NOT EXISTS (SELECT 1 FROM models live WHERE live.id = b.model_key) AS deleted,
        (COALESCE(SUM(b.request_count), 0))::BIGINT AS request_count,
        CASE WHEN SUM(b.input_tokens_known) > 0 THEN (SUM(b.input_tokens_sum))::BIGINT END AS total_input_tokens,

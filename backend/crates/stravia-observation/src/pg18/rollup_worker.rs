@@ -115,7 +115,8 @@ const FOLD:&str="WITH claimed AS (
 INSERT INTO model_rollups_15m AS m (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key,label,request_count,
     input_tokens_sum,input_tokens_known,output_tokens_sum,output_tokens_known,
     cache_read_tokens_sum,cache_read_tokens_known,cache_write_tokens_sum,cache_write_tokens_known)
-SELECT scope,entity,kind,bucket_start,backend,model,model,
+SELECT scope,entity,kind,bucket_start,backend,model,
+    coalesce(max(nullif(model_display_name,'')) FILTER (WHERE kind='route'),model),
     count(*) FILTER (WHERE source_kind=2 OR kind='upstream' OR scope IN ('provider','worker')),
     coalesce(sum(net_input) FILTER (WHERE success),0),count(net_input) FILTER (WHERE success),
     coalesce(sum(output_tokens) FILTER (WHERE success),0),count(output_tokens) FILTER (WHERE success),
@@ -127,6 +128,7 @@ WHERE (success OR upstream_error OR (source_kind=2 AND duration_ms IS NULL))
     AND (kind<>'route' OR scope NOT IN ('api_key','project') OR source_kind=2 OR success)
     AND model IS NOT NULL AND entity IS NOT NULL GROUP BY scope,entity,kind,bucket_start,backend,model ORDER BY 1,2,3,4,5,6
 ON CONFLICT (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key) DO UPDATE SET
+    label=coalesce(nullif(excluded.label,excluded.model_key),m.label),
     request_count=m.request_count+excluded.request_count,
     input_tokens_sum=m.input_tokens_sum+excluded.input_tokens_sum,input_tokens_known=m.input_tokens_known+excluded.input_tokens_known,
     output_tokens_sum=m.output_tokens_sum+excluded.output_tokens_sum,output_tokens_known=m.output_tokens_known+excluded.output_tokens_known,
