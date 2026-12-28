@@ -947,6 +947,7 @@ def test_crash_during_priced_attempt_records_unknown_cost_without_charge(
             lambda: (lambda view: view if view["actual_cost"]["unknown_count"] == 1 else None)(
                 stats(restarted_env)
             ),
+            timeout=60.0,  # SIGKILL 后须等待 30s 租约到期和下一次恢复。
         )
         money(overview["actual_cost"], "0", 0, 1)
         model_row = stats(restarted_env, "models")[0]

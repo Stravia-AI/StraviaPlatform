@@ -3022,6 +3022,21 @@ impl ObservationStore {
         }
     }
 
+    pub(super) async fn recover_expired_replicas(&self) -> anyhow::Result<()> {
+        let Self::Postgres(pool, _) = self else {
+            return Ok(());
+        };
+        // 常规巡检仅探测活动交互的部分索引；有候选才做完整对账，写事务内再次检查租约。
+        let stale: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM interaction_observations i
+            WHERE i.owner_replica_id IS NOT NULL AND i.status IN ('running','waiting_client')
+            AND NOT EXISTS (SELECT FROM replica_leases l WHERE l.replica_id=i.owner_replica_id AND l.expires_at>now()))")
+            .fetch_one(pool).await?;
+        if stale {
+            self.recover_after_restart().await?;
+        }
+        Ok(())
+    }
+
     pub async fn recover_after_restart(&self) -> anyhow::Result<()> {
         let now = chrono::Utc::now().timestamp_millis();
         match self {
@@ -3100,6 +3115,10 @@ impl ObservationStore {
                         OR EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.partition_day=r.partition_day AND mt.run_id=r.id AND mt.status='running')
                         OR EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=r.partition_day AND ta.run_id=r.id AND ta.status='running'))))
                     ORDER BY i.id FOR UPDATE OF i SKIP LOCKED").fetch_all(&mut *tx).await?;
+                if old_interactions.is_empty() {
+                    tx.commit().await?;
+                    return Ok(());
+                }
                 let mut affected: std::collections::HashMap<String, i64> =
                     old_interactions.into_iter().collect();
                 let ids: Vec<_> = affected.keys().collect();
@@ -3146,7 +3165,30 @@ impl ObservationStore {
                         .bind(now).bind(attrs).bind(rid).bind(iid).fetch_one(&mut *tx).await?;
                     sqlx::query("UPDATE inference_run_observations SET status=$1,terminal_reason=CASE WHEN status='running' OR (status='waiting_client' AND $1='interrupted') THEN 'process_restarted' ELSE terminal_reason END,finished_at=CASE WHEN status='running' THEN COALESCE(finished_at,$2) ELSE finished_at END,background_active=0,last_event_sequence=$3 WHERE id=$4").bind(status).bind(now).bind(seq).bind(rid).execute(&mut *tx).await?;
                     affected.insert(iid.clone(), seq);
-                    sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'process_restarted'),finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3").bind(now).bind(seq).bind(rid).execute(&mut *tx).await?;
+                    let attempts: Vec<(String, Option<String>)> = sqlx::query_as("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'process_restarted'),finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3 RETURNING id,cost_basis").bind(now).bind(seq).bind(rid).fetch_all(&mut *tx).await?;
+                    for (attempt, basis) in attempts {
+                        // 只沿用开始时的成本基准，不推断金额或用户账单。
+                        let cost_basis = match basis {
+                            Some(value) => serde_json::from_value(Value::String(value))?,
+                            None => CostBasis::Untracked,
+                        };
+                        spend::postgres(
+                            &mut tx,
+                            &attempt,
+                            &AttemptAmounts {
+                                cost_basis,
+                                cost: None,
+                                billing: None,
+                            },
+                        )
+                        .await?;
+                    }
+                    if old_status == "running" {
+                        sqlx::query(include_str!("store/run_rollup.sql"))
+                            .bind(rid)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
                     sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3").bind(now).bind(seq).bind(rid).execute(&mut *tx).await?;
                 }
                 for (id, seq) in affected {
@@ -6510,7 +6552,15 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(status, "running");
+        store.recover_expired_replicas().await?;
         lease.release().await?;
+        store.recover_expired_replicas().await?;
+        let reason: String = sqlx::query_scalar(
+            "SELECT terminal_reason FROM inference_run_observations WHERE interaction_id='owned-live'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(reason, "process_restarted");
         db.cleanup().await?;
         Ok(())
     }

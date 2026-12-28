@@ -254,6 +254,12 @@ impl Gateway {
         self.worker_control_plane.flush_pending_telemetry().await;
         self.lifecycle.shutdown().await;
         self.observation.shutdown().await;
+        if let Some(lease) = &self.gateway_lease {
+            use stravia_runtime_contract::replica_lease::ReplicaLease;
+            if let Err(error) = lease.release().await {
+                tracing::warn!(?error, "gateway replica lease release failed");
+            }
+        }
         self.runtime_cache.shutdown().await;
     }
 
@@ -413,11 +419,36 @@ impl Gateway {
                 ReplicaRole::Gateway,
             ))
         });
-        if let Some(lease) = &gateway_lease {
-            use stravia_runtime_contract::replica_lease::ReplicaLease;
+        let lifecycle = Arc::new(GatewayLifecycle::new());
+        if let Some(lease) = gateway_lease.clone() {
+            use stravia_runtime_contract::replica_lease::{
+                LeaseError, ReplicaLease, ReplicaLeaseRegistration,
+            };
             lease.acquire().await.map_err(|error| {
                 anyhow::anyhow!("gateway replica lease acquire failed: {error}")
             })?;
+            // 续租不能被清扫、分区 DDL 或故障恢复阻塞。
+            let cancellation = lifecycle.lease_cancellation.clone();
+            lifecycle.spawn(async move {
+                let ttl =
+                    std::time::Duration::from_secs(ReplicaLeaseRegistration::DEFAULT_TTL_SECS);
+                let mut interval = tokio::time::interval(ttl / 3);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    let renewed = match lease.heartbeat().await {
+                        Err(LeaseError::NotHeld { .. }) => lease.acquire().await,
+                        result => result,
+                    };
+                    if let Err(error) = renewed {
+                        tracing::warn!(?error, "gateway replica lease heartbeat failed");
+                    }
+                }
+            });
         }
         history_markers.recover_public_executions().await?;
         let agent_definitions = domains.agent_definitions;
@@ -643,7 +674,8 @@ impl Gateway {
             fingerprints,
             model_routing_hold_provider: Default::default(),
             allowance_suspension_observer: Default::default(),
-            lifecycle: Arc::new(GatewayLifecycle::new()),
+            lifecycle,
+            gateway_lease: gateway_lease.clone(),
             resources: Arc::default(),
             provider_model_sync: Arc::new(
                 super::provider_model_sync::ProviderModelSyncRuntime::default(),
@@ -959,6 +991,30 @@ impl Gateway {
             });
         }
 
+        if gateway_lease.is_some() {
+            use stravia_runtime_contract::replica_lease::ReplicaLeaseRegistration;
+            let observation = gw.observation.clone();
+            let markers = Arc::clone(&gw.history_markers);
+            let cancellation = gw.lifecycle.cancellation.clone();
+            gw.lifecycle.spawn(async move {
+                let ttl =
+                    std::time::Duration::from_secs(ReplicaLeaseRegistration::DEFAULT_TTL_SECS);
+                let mut interval = tokio::time::interval(ttl / 2);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return,
+                        _ = interval.tick() => {}
+                    }
+                    observation.recover_expired_replicas().await;
+                    if let Err(error) = markers.recover_public_executions().await {
+                        tracing::warn!(?error, "public execution recovery failed");
+                    }
+                }
+            });
+        }
+
         {
             let maintenance = gw.history_maintenance();
             let artifact_store = gw.artifact_store.clone();
@@ -987,28 +1043,17 @@ impl Gateway {
                         tracing::warn!(error = ?error, "history retention sweep failed");
                     }
                     if let Some((lease, pool)) = &partitions {
-                        use stravia_runtime_contract::replica_lease::ReplicaLease;
                         let days = std::num::NonZeroU32::new(maintenance.retention.days())
                             .unwrap_or(std::num::NonZeroU32::MIN);
-                        match lease.heartbeat().await {
-                            Ok(_) => {
-                                if let Err(error) = stravia_observation::pg18::retention::maintain(
-                                    pool,
-                                    lease,
-                                    chrono::Utc::now(),
-                                    days,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        ?error,
-                                        "observation partition maintenance failed"
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(?error, "gateway replica lease heartbeat failed")
-                            }
+                        if let Err(error) = stravia_observation::pg18::retention::maintain(
+                            pool,
+                            lease,
+                            chrono::Utc::now(),
+                            days,
+                        )
+                        .await
+                        {
+                            tracing::warn!(?error, "observation partition maintenance failed");
                         }
                     }
                     // 满队列表示已有对账通知，合并即可，不能阻塞回收或关闭。
@@ -1635,7 +1680,10 @@ mod tests {
                 }
             })
             .await;
+            gw.request_shutdown();
+            assert!(!gw.lifecycle.lease_cancellation.is_cancelled());
             gw.shutdown().await;
+            assert!(gw.lifecycle.lease_cancellation.is_cancelled());
             refreshed?;
             Ok(())
         }

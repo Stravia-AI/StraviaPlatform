@@ -2,6 +2,8 @@ use super::*;
 
 pub struct GatewayLifecycle {
     pub cancellation: stravia_runtime_contract::CancellationToken,
+    // request_shutdown 后宿主仍在排空在途请求；这段时间不能让副本租约过期。
+    pub(super) lease_cancellation: stravia_runtime_contract::CancellationToken,
     owners: AtomicUsize,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -10,6 +12,7 @@ impl GatewayLifecycle {
     pub(super) fn new() -> Self {
         Self {
             cancellation: stravia_runtime_contract::CancellationToken::new(),
+            lease_cancellation: stravia_runtime_contract::CancellationToken::new(),
             owners: AtomicUsize::new(1),
             tasks: Mutex::new(Vec::new()),
         }
@@ -55,6 +58,7 @@ impl GatewayLifecycle {
     /// operations drain normally.
     pub(super) async fn shutdown(&self) {
         self.cancellation.cancel();
+        self.lease_cancellation.cancel();
         loop {
             let tasks = {
                 let mut tasks = self.tasks.lock();

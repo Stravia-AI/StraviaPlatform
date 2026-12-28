@@ -6,6 +6,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from tests.common.postgres import isolated_postgres
 from tests.common.helpers import (
     WebSession, find_free_port, http_request, initialize_server,
     start_stravia_server, stop_stravia_server, wait_for_setup_token, wait_until_ready,
@@ -13,21 +14,21 @@ from tests.common.helpers import (
 from tests.e2e.admin.test_compaction import (
     _native_route, _run, _success, compaction_provider,
 )
-from tests.e2e.admin.test_observations import _detail, _route_interactions
+from tests.e2e.admin.test_observations import _detail, _route_interactions, _wait_for
+
+
+@pytest.fixture
+def compaction_database():
+    with isolated_postgres() as database:
+        yield database
 
 
 @pytest.mark.e2e
 @pytest.mark.storage
 @pytest.mark.parametrize("backend", ["postgres"], ids=["postgres"])
 def test_native_client_and_effective_windows_survive_restart_and_observation_clear(
-    stravia_binary: Path, storage_runtime, tmp_path: Path, backend, compaction_provider,
+    stravia_binary: Path, storage_runtime, tmp_path: Path, backend, compaction_provider, compaction_database,
 ):
-    pg_url = storage_runtime["pg_url"]
-    if not pg_url:
-        pytest.skip("postgres backend requires DB_URL")
-    schema = storage_runtime["make_isolated_schema"]("stravia_compaction_restart")
-    storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-    database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](pg_url, schema)}
     process = None
     logs = []
     port = find_free_port()
@@ -37,7 +38,7 @@ def test_native_client_and_effective_windows_survive_restart_and_observation_cle
     try:
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(f"{base}/api/v1/auth/state")
-        session = initialize_server(base, wait_for_setup_token(logs, process), database)
+        session = initialize_server(base, wait_for_setup_token(logs, process), compaction_database)
         env = {"admin": base, "proxy": base, "auth": session.auth_headers()}
         model = f"native-cold-{backend}"
         route, key = _native_route(env, compaction_provider[0], model)
@@ -94,6 +95,13 @@ def test_native_client_and_effective_windows_survive_restart_and_observation_cle
         second = _success(env, key, model, history)
         assert _run(env, route, second["id"])["generation_parent_id"] == first["id"]
         history += second["output"]
+        # 前一次 SIGKILL 不释放租约。清理会保留活动交互，先验证中断的压缩 Run 已恢复。
+        def interrupted_compaction():
+            return next((run for item in _route_interactions(env, route)
+                         for run in _detail(env, item["id"])["runs"]
+                         if run["status"] == "interrupted" and run["terminal_reason"] == "process_restarted"), None)
+
+        _wait_for("crashed native compaction recovery", interrupted_compaction, timeout=60.0)
         old_interactions = {item["id"] for item in _route_interactions(env, route)}
         status, body = http_request("DELETE", f"{base}/api/v1/observations/history", headers=env["auth"])
         assert status == 200, body
@@ -105,4 +113,3 @@ def test_native_client_and_effective_windows_survive_restart_and_observation_cle
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)

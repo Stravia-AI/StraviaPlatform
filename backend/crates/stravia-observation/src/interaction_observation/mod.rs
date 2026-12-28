@@ -524,6 +524,13 @@ impl InteractionObservation {
             .saturating_add(removed.deleted_rejections))
     }
 
+    /// 启动时仍存活的旧副本可能随后过期。仅 PG 使用副本租约。
+    pub async fn recover_expired_replicas(&self) {
+        if let Err(error) = self.inner.store.recover_expired_replicas().await {
+            tracing::warn!(cause=%writer::redacted_persist_cause(&error), "expired replica recovery unavailable");
+        }
+    }
+
     /// 索引任务复用 Observation 的存储连接，通知不经过推理写入路径。
     pub fn search_index_task(
         &self,

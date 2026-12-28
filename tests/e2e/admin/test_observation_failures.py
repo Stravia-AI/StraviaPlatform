@@ -584,6 +584,7 @@ def test_restart_interrupts_running_activity_and_pending_client_tools(
                     lambda: (lambda detail: detail if detail["interaction"]["status"] == "interrupted" else None)(
                         _detail(restarted_env, running_id)
                     ),
+                    timeout=60.0,  # SIGKILL 后须等待 30s 租约到期和下一次恢复。
                 )
                 assert interrupted["runs"][0]["status"] == "interrupted"
                 assert interrupted["runs"][0]["terminal_reason"] == "process_restarted"
