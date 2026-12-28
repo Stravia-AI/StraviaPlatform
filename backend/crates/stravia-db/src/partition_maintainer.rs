@@ -5,7 +5,7 @@
 //! - `CREATE TABLE child PARTITION OF parent` 在 PG 18 中不会继承父表列级 `attstattarget`，
 //!   因此新建子分区后自动按 `PartitionSpec::skewed_columns` 补发 `SET STATISTICS 1000` 并 `ANALYZE`
 //!   （CE 表与 EE `ee_wallet_ledger` 等扩展表共用同一可扩展规格声明，不再硬编码）；
-//! - 卸载过期子分区在自动提交（非事务）语句中按严格逆向 FK 顺序执行 `DETACH PARTITION ... CONCURRENTLY`
+//! - 事件及其内容分区在同一事务内预锁外键依赖、卸载并删除；其余分区按逆向 FK 顺序执行 `DETACH PARTITION ... CONCURRENTLY`
 //!   （`CE_DAILY_DETACH_ORDER` / `CE_MONTHLY_DETACH_ORDER`，支持注入专业版扩展顺序）；
 //! - 后台运行器 [`PartitionMaintainer::run_until_shutdown`] 每轮巡检前先检查 `pg_inherits.inhdetachpending`
 //!   并对半卸载子表执行 `DETACH PARTITION ... FINALIZE` 善后；同时通过 `pg_inherits` 枚举叶子子分区的
@@ -720,7 +720,7 @@ impl PartitionMaintainer {
         Ok(ensured)
     }
 
-    /// 在自动提交（非事务）语句中执行无锁 `DETACH PARTITION ... CONCURRENTLY` 并删除子表。
+    /// 事件分区须与清理水位原子提交；其他分区使用 `DETACH PARTITION ... CONCURRENTLY`。
     pub async fn detach_and_drop_partition_concurrently(
         &self,
         parent_table: &str,
@@ -728,6 +728,39 @@ impl PartitionMaintainer {
     ) -> Result<(), DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
+
+        // DROP 会为删除 FK 触发器逐个排他锁住引用目标（含各叶子），可能与读事务反序。
+        // 预先 NOWAIT 获取这些锁；繁忙时整批回滚并向维护器报告，留到下一轮，不能留下孤表。
+        // CONCURRENTLY 不能加入事务，因此事件分区在同一批 SQL 中卸载、记水位、删除。
+        let locks = match parent_table {
+            "observation_event_contents" => {
+                Some("contents, observation_events, observation_event_contents")
+            }
+            "observation_events" => Some(
+                "interaction_observations, inference_run_observations, rejected_request_observations, observation_events, observation_event_contents",
+            ),
+            _ => None,
+        };
+        if let Some(locks) = locks {
+            let watermark = if parent_table == "observation_events" {
+                format!("INSERT INTO history_retention_watermarks AS w (name, position)
+                    SELECT 'observation_events.sequence', max(sequence) FROM {child_table} HAVING max(sequence) IS NOT NULL
+                    ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
+                    WHERE w.position < excluded.position;")
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "LOCK TABLE {locks} IN ACCESS EXCLUSIVE MODE NOWAIT;
+                ALTER TABLE {parent_table} DETACH PARTITION {child_table};
+                {watermark} DROP TABLE {child_table};"
+            );
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+                .execute(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+            return Ok(());
+        }
 
         let detach_sql =
             format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} CONCURRENTLY");

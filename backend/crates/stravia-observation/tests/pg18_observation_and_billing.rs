@@ -42,6 +42,55 @@ async fn event_sequence_increases_across_pool_connections() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "requires private PostgreSQL 18 cluster"]
+async fn failed_attempts_do_not_contribute_partial_tokens() -> Result<()> {
+    let template = TemplateDb::shared(&[]).await?;
+    let db = template.clone_isolated().await?;
+    let pool = db.pool().primary();
+    sqlx::query("INSERT INTO stats_rollup_outbox (source_kind,source_id,bucket_start,payload)
+        SELECT 3,id,now(),jsonb_build_object('charged_at',now(),'status',status,'error_source',source,
+            'backend_kind','provider','provider_id','p','upstream_model','m','route_id','r',
+            'api_key_id','key','project_id','project','input_tokens',11,'output_tokens',5,
+            'cache_read_tokens',3,'cache_write_tokens',2)
+        FROM (VALUES ('a','failed','upstream'),('b','failed','platform'),('c','interrupted',NULL)) t(id,status,source)")
+        .execute(pool).await?;
+    assert_eq!(
+        StatsRollupWorker::new(db.pool().clone())
+            .fold_once()
+            .await?,
+        3
+    );
+    let usage: (i64, i64, i64) = sqlx::query_as(
+        "SELECT upstream_request_count,
+        input_tokens_sum+output_tokens_sum+cache_read_tokens_sum+cache_write_tokens_sum,
+        input_tokens_known+output_tokens_known+cache_read_tokens_known+cache_write_tokens_known
+        FROM usage_rollups_15m WHERE scope='global'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(usage, (1, 0, 0));
+    let models: Vec<(String, String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT filter_scope,model_kind,request_count,
+        input_tokens_sum+output_tokens_sum+cache_read_tokens_sum+cache_write_tokens_sum,
+        input_tokens_known+output_tokens_known+cache_read_tokens_known+cache_write_tokens_known
+        FROM model_rollups_15m ORDER BY filter_scope,model_kind",
+    )
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        models,
+        vec![
+            ("api_key".into(), "upstream".into(), 1, 0, 0),
+            ("project".into(), "upstream".into(), 1, 0, 0),
+            ("provider".into(), "route".into(), 1, 0, 0),
+            ("provider".into(), "upstream".into(), 1, 0, 0),
+        ]
+    );
+    db.cleanup().await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires private PostgreSQL 18 cluster"]
 async fn pg18_observation_and_billing() -> Result<()> {

@@ -245,7 +245,7 @@ struct RootChangesRead {
 }
 
 macro_rules! root_changes_reader {
-    ($name:ident, $pool:ty, $roots:ident, $members:ident, $matching:ident, $run_counts:ident, $flags:ident, $context:ident, $isolation:expr) => {
+    ($name:ident, $pool:ty, $roots:ident, $members:ident, $matching:ident, $run_counts:ident, $flags:ident, $context:ident, $isolation:expr, $bounds:expr) => {
         async fn $name(
             pool: &$pool,
             query: &RootChangesQuery,
@@ -257,12 +257,8 @@ macro_rules! root_changes_reader {
             if let Some(sql) = $isolation {
                 sqlx::query(sql).execute(&mut *tx).await?;
             }
-            // 两个标量子查询各自走 sequence 主键边界；空历史为 (0,NULL)。
-            let (sequence, first): (i64, Option<i64>) = sqlx::query_as(
-                "SELECT (SELECT COALESCE(MAX(sequence),0) FROM observation_events),(SELECT MIN(sequence) FROM observation_events)",
-            )
-            .fetch_one(&mut *tx)
-            .await?;
+            let (sequence, first): (i64, Option<i64>) =
+                sqlx::query_as($bounds).fetch_one(&mut *tx).await?;
             let mut filters = query.filters.clone();
             if !forest {
                 filters.cursor = None;
@@ -307,10 +303,12 @@ macro_rules! root_changes_reader {
             // forest 的分页根已通过轮次阈值；显式 root changes/detail 仍需
             // 用同一份局部聚合判定 matched，但成员本身必须全部返回。
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
-                read.rows.extend($members(&mut *tx, chunk, filters.project_id.as_deref()).await?);
+                read.rows
+                    .extend($members(&mut *tx, chunk, filters.project_id.as_deref()).await?);
             }
             if let Some(min_runs) = filters.min_runs.filter(|value| !forest && *value > 1) {
-                let counts = $run_counts(&mut *tx, &root_ids, filters.project_id.as_deref()).await?;
+                let counts =
+                    $run_counts(&mut *tx, &root_ids, filters.project_id.as_deref()).await?;
                 root_ids.retain(|root_id| counts.get(root_id).copied().unwrap_or(0) >= min_runs);
             }
             for chunk in root_ids.chunks(ROOT_ID_BATCH) {
@@ -402,7 +400,8 @@ root_changes_reader!(
     root_run_counts_sqlite,
     debug_flags_sqlite,
     context_events_sqlite,
-    None::<&str>
+    None::<&str>,
+    "SELECT (SELECT COALESCE(MAX(sequence),0) FROM observation_events),(SELECT MIN(sequence) FROM observation_events)"
 );
 root_changes_reader!(
     root_changes_postgres,
@@ -413,7 +412,8 @@ root_changes_reader!(
     root_run_counts_postgres,
     debug_flags_postgres,
     context_events_postgres,
-    Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+    Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"),
+    ObservationStore::PG_SEQUENCE_BOUNDS
 );
 
 macro_rules! interaction_batch_queries {

@@ -2792,14 +2792,14 @@ impl ObservationStore {
                             WHEN $1='superseded' OR ($1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)) THEN 'superseded' \
                             ELSE $2 END,\
                         generation_node_id=COALESCE($3,generation_node_id),\
-                        finished_at=$4,\
+                        finished_at=$4,stats_rolled_up=TRUE,\
                         last_active_at=GREATEST(last_active_at,CASE WHEN delivery_completed_at IS NULL AND $8::timestamptz IS NOT NULL THEN GREATEST($5,$8) ELSE $5 END),\
                         rejected_before_target=rejected_before_target OR $7,\
                         delivery_completed_at=COALESCE(delivery_completed_at,$9),\
                         client_output_committed=client_output_committed OR $10 \
                      WHERE id=$6 \
                      RETURNING user_interrupted,(extract(epoch from last_active_at)*1000)::bigint,client_output_committed,generation_parent_id,status,terminal_reason,(extract(epoch from delivery_completed_at)*1000)::bigint,background_active>0,
-                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6), OLD.finished_at IS NULL",
+                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6), NOT OLD.stats_rolled_up",
                 )
                 .bind(&outcome.status)
                 .bind(&outcome.terminal_reason)
@@ -3111,7 +3111,7 @@ impl ObservationStore {
                     WHERE NOT EXISTS (SELECT 1 FROM replica_leases l WHERE l.replica_id=i.owner_replica_id AND l.expires_at>now())
                     AND (i.status IN ('running','waiting_client') OR EXISTS (
                       SELECT 1 FROM inference_run_observations r WHERE r.partition_day=i.partition_day AND r.interaction_id=i.id
-                      AND (r.status='running' OR r.background_active>0
+                      AND (r.status='running' OR r.background_active>0 OR NOT r.stats_rolled_up
                         OR EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.partition_day=r.partition_day AND mt.run_id=r.id AND mt.status='running')
                         OR EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=r.partition_day AND ta.run_id=r.id AND ta.status='running'))))
                     ORDER BY i.id FOR UPDATE OF i SKIP LOCKED").fetch_all(&mut *tx).await?;
@@ -3123,7 +3123,7 @@ impl ObservationStore {
                     old_interactions.into_iter().collect();
                 let ids: Vec<_> = affected.keys().collect();
                 let mut runs: Vec<(String,String,String)> = sqlx::query_as("SELECT r.interaction_id,r.id,r.status FROM inference_run_observations r
-                    WHERE r.interaction_id=ANY($1) AND (r.status='running' OR r.background_active>0
+                    WHERE r.interaction_id=ANY($1) AND (r.status='running' OR r.background_active>0 OR NOT r.stats_rolled_up
                     OR EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.partition_day=r.partition_day AND mt.run_id=r.id AND mt.status='running')
                     OR EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=r.partition_day AND ta.run_id=r.id AND ta.status='running'))")
                     .bind(&ids).fetch_all(&mut *tx).await?;
@@ -3163,7 +3163,7 @@ impl ObservationStore {
                     let seq: i64 = sqlx::query_scalar("INSERT INTO observation_events (partition_day,occurred_at,interaction_id,run_id,kind,attrs)
                         SELECT partition_day,$1,interaction_id,id,'run_state_changed',$2 FROM inference_run_observations WHERE id=$3 AND interaction_id=$4 RETURNING sequence")
                         .bind(now).bind(attrs).bind(rid).bind(iid).fetch_one(&mut *tx).await?;
-                    sqlx::query("UPDATE inference_run_observations SET status=$1,terminal_reason=CASE WHEN status='running' OR (status='waiting_client' AND $1='interrupted') THEN 'process_restarted' ELSE terminal_reason END,finished_at=CASE WHEN status='running' THEN COALESCE(finished_at,$2) ELSE finished_at END,background_active=0,last_event_sequence=$3 WHERE id=$4").bind(status).bind(now).bind(seq).bind(rid).execute(&mut *tx).await?;
+                    let first_finish: bool = sqlx::query_scalar("UPDATE inference_run_observations SET status=$1,terminal_reason=CASE WHEN status='running' OR (status='waiting_client' AND $1='interrupted') THEN 'process_restarted' ELSE terminal_reason END,finished_at=CASE WHEN status='running' THEN COALESCE(finished_at,$2) ELSE finished_at END,background_active=0,last_event_sequence=$3,stats_rolled_up=TRUE WHERE id=$4 RETURNING NOT OLD.stats_rolled_up").bind(status).bind(now).bind(seq).bind(rid).fetch_one(&mut *tx).await?;
                     affected.insert(iid.clone(), seq);
                     let attempts: Vec<(String, Option<String>)> = sqlx::query_as("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'process_restarted'),finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3 RETURNING id,cost_basis").bind(now).bind(seq).bind(rid).fetch_all(&mut *tx).await?;
                     for (attempt, basis) in attempts {
@@ -3183,7 +3183,7 @@ impl ObservationStore {
                         )
                         .await?;
                     }
-                    if old_status == "running" {
+                    if first_finish {
                         sqlx::query(include_str!("store/run_rollup.sql"))
                             .bind(rid)
                             .execute(&mut *tx)
@@ -3200,7 +3200,12 @@ impl ObservationStore {
         Ok(())
     }
 
-    /// PG IDENTITY 有连接级缓存，只有已提交的事件才是可见水位。
+    // 同一 MVCC 快照下读取存活事件和清理水位，不能使用非事务性的 IDENTITY 序列。
+    pub(super) const PG_SEQUENCE_BOUNDS: &'static str = "SELECT greatest(
+        coalesce((SELECT max(sequence) FROM observation_events),0),
+        (SELECT position FROM history_retention_watermarks WHERE name='observation_events.sequence')),
+        (SELECT min(sequence) FROM observation_events)";
+
     pub async fn max_sequence(&self) -> anyhow::Result<i64> {
         match self {
             Self::Sqlite(pool, _) => Ok(sqlx::query_scalar(
@@ -3208,12 +3213,9 @@ impl ObservationStore {
             )
             .fetch_one(pool)
             .await?),
-            // SSE 游标跟随持久分配器；清理事件不能回退它。森林查询仍读事务内存活行的 MAX。
-            Self::Postgres(pool, _) => Ok(sqlx::query_scalar(
-                "SELECT coalesce(pg_sequence_last_value(pg_get_serial_sequence('observation_events','sequence')::regclass),0)",
-            )
-            .fetch_one(pool)
-            .await?),
+            Self::Postgres(pool, _) => Ok(sqlx::query_scalar(Self::PG_SEQUENCE_BOUNDS)
+                .fetch_one(pool)
+                .await?),
         }
     }
     pub async fn min_sequence(&self) -> anyhow::Result<Option<i64>> {
@@ -5588,6 +5590,136 @@ mod tests {
 
     use super::*;
     use crate::interaction_observation::types::{ClientErrorQuery, ForestQuery};
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_snapshot_excludes_pending_events_and_survives_retention() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        sqlx::query("INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            VALUES (CURRENT_DATE,'i','p','i','r','route','completed',now(),now())").execute(&pool).await?;
+        let insert = "INSERT INTO observation_events(partition_day, occurred_at, kind, interaction_id) SELECT partition_day,now(),'run_state_changed',id FROM interaction_observations RETURNING sequence";
+        let mut tx = pool.begin().await?;
+        let sequence: i64 = sqlx::query_scalar(insert).fetch_one(&mut *tx).await?;
+        assert_eq!(store.max_sequence().await?, 0);
+        tx.commit().await?;
+        assert_eq!(store.max_sequence().await?, sequence);
+        let mut tx = pool.begin().await?;
+        sqlx::query(insert).execute(&mut *tx).await?;
+        tx.rollback().await?;
+        assert_eq!(store.purge_clear_rows().await?.0, ["i"]);
+        assert_eq!(store.min_sequence().await?, None);
+        assert_eq!(store.max_sequence().await?, sequence);
+        let next: i64 = sqlx::query_scalar("INSERT INTO observation_events(partition_day, occurred_at, kind) VALUES (CURRENT_DATE, now(), 'run_state_changed') RETURNING sequence").fetch_one(&pool).await?;
+        let suffix: String = sqlx::query_scalar(
+            "SELECT to_char(partition_day,'YYYYMMDD') FROM observation_events WHERE sequence=$1",
+        )
+        .bind(next)
+        .fetch_one(&pool)
+        .await?;
+        let maintainer = db.pool().partition_maintainer();
+        for (parent, read) in [
+            (
+                "observation_event_contents",
+                "SELECT 1 FROM contents LIMIT 1",
+            ),
+            (
+                "observation_events",
+                "SELECT 1 FROM inference_run_observations LIMIT 1",
+            ),
+        ] {
+            let child = format!("{parent}_p{suffix}");
+            let mut reader = pool.begin().await?;
+            sqlx::query(read).execute(&mut *reader).await?;
+            let busy = maintainer
+                .detach_and_drop_partition_concurrently(parent, &child)
+                .await
+                .unwrap_err();
+            assert!(busy.to_string().contains("55P03"), "{busy}");
+            assert!(
+                maintainer
+                    .list_child_partitions(parent)
+                    .await?
+                    .contains(&child)
+            );
+            reader.commit().await?;
+            maintainer
+                .detach_and_drop_partition_concurrently(parent, &child)
+                .await?;
+        }
+        assert_eq!(store.min_sequence().await?, None);
+        assert_eq!(store.max_sequence().await?, next);
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_delivery_before_finish_rolls_up_once() -> anyhow::Result<()> {
+        use crate::pg18::observations::ObservationTx;
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let mut tx = ObservationTx::begin(db.pool()).await?;
+        let now = chrono::Utc::now();
+        let interaction = tx
+            .interaction("i", "p", "root", "run", "route", now)
+            .await?;
+        tx.run(&interaction, "run", "http", "route", now, false)
+            .await?;
+        tx.commit().await?;
+        let at = now.timestamp_millis() + 10;
+        assert!(
+            store
+                .persist_client_completion("run", "i", at, false, None)
+                .await?
+                .is_some()
+        );
+        for _ in 0..2 {
+            store
+                .finish_run_with_completion(
+                    "i",
+                    "run",
+                    &RunOutcome {
+                        client_output_committed: true,
+                        delivery: None,
+                        delivery_completed_at: Some(at),
+                        status: "completed".into(),
+                        terminal_reason: None,
+                        generation_node_id: None,
+                        generation_root_id: None,
+                    },
+                    at,
+                    false,
+                    None,
+                )
+                .await?;
+        }
+        let terminal_sql = "SELECT source_id FROM stats_rollup_outbox WHERE source_kind=1 AND payload->>'terminal'='true' ORDER BY source_id";
+        let terminal: Vec<String> = sqlx::query_scalar(terminal_sql).fetch_all(&pool).await?;
+        assert_eq!(terminal, ["run"]);
+        // 另一条 Run 在交付后、FinishRun 前崩溃，由重启恢复补齐且不能重算第一条。
+        let mut tx = ObservationTx::begin(db.pool()).await?;
+        let other = tx
+            .interaction("other", "p", "other", "pending", "route", now)
+            .await?;
+        tx.run(&other, "pending", "http", "route", now, false)
+            .await?;
+        tx.commit().await?;
+        assert!(
+            store
+                .persist_client_completion("pending", "other", at, false, None)
+                .await?
+                .is_some()
+        );
+        store.recover_after_restart().await?;
+        store.recover_after_restart().await?;
+        let terminal: Vec<String> = sqlx::query_scalar(terminal_sql).fetch_all(&pool).await?;
+        assert_eq!(terminal, ["pending", "run"]);
+        db.cleanup().await?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]

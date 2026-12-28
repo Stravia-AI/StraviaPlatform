@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0006
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0007
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0006 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0007 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -1352,6 +1352,7 @@ CREATE TABLE public.inference_run_observations (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 )
 PARTITION BY RANGE (partition_day);
@@ -1386,6 +1387,7 @@ CREATE TABLE public.inference_run_observations_p20261226 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1419,6 +1421,7 @@ CREATE TABLE public.inference_run_observations_p20261227 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1452,6 +1455,7 @@ CREATE TABLE public.inference_run_observations_p20261228 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1485,6 +1489,7 @@ CREATE TABLE public.inference_run_observations_p20261229 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1518,6 +1523,7 @@ CREATE TABLE public.inference_run_observations_p20261230 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1551,6 +1557,7 @@ CREATE TABLE public.inference_run_observations_p20261231 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1584,6 +1591,7 @@ CREATE TABLE public.inference_run_observations_p20270101 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1617,6 +1625,7 @@ CREATE TABLE public.inference_run_observations_p20270102 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 
@@ -1650,6 +1659,7 @@ CREATE TABLE public.inference_run_observations_p20270103 (
     delivery_completed_at timestamp with time zone,
     rejected_before_target boolean DEFAULT false CONSTRAINT inference_run_observations_rejected_before_target_not_null NOT NULL,
     grouping_reason text,
+    stats_rolled_up boolean DEFAULT false CONSTRAINT inference_run_observations_stats_rolled_up_not_null NOT NULL,
     CONSTRAINT inference_run_observations_background_active_check CHECK ((background_active >= 0))
 );
 

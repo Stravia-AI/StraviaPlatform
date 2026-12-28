@@ -127,6 +127,7 @@ fn join(table: &str) -> &'static str {
 }
 fn special(table: &str, col: &str) -> Option<&'static str> {
     Some(match (table, col) {
+        ("inference_run_observations", "stats_rolled_up") => "s.finished_at IS NOT NULL",
         // FirstNormalTransactionId 只标记已索引的前缀；尾部必须保留实际提交事务。
         ("observation_events", "commit_xid") => {
             "CASE WHEN s.sequence::bigint<=p.last_event_sequence::bigint THEN '3'::xid8 ELSE pg_current_xact_id() END"

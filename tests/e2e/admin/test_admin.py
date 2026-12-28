@@ -1120,6 +1120,9 @@ def test_proxy_request_updates_usage_analytics(admin_env: dict[str, str]) -> Non
         assert status == 200, body
         return body["data"]
 
+    with psycopg.connect(admin_env["dsn"], autocommit=True) as connection:
+        _wait_for("previous usage rollups", lambda: connection.execute(
+            "SELECT NOT EXISTS (SELECT FROM stats_rollup_outbox)").fetchone()[0])
     before = stats("overview")
 
     status, resp = http_request(

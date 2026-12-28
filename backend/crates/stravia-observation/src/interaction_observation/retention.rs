@@ -2,6 +2,26 @@ use super::{store::ObservationStore, types::ClearHistoryResult};
 
 const REJECTION_BATCH_SIZE: i64 = 100;
 
+// 拒绝事件随父行级联删除，父行已在追加事件时记录最大序号。交互则在锁定父行之后、
+// 删除事件之前取最大值。每批只推进一次水位，正常写入不争用水位行。
+async fn remember_deleted_sequences(
+    tx: &mut sqlx::PgConnection<'_>,
+    interactions: &[String],
+    rejected_max: Option<i64>,
+) -> anyhow::Result<()> {
+    if interactions.is_empty() && rejected_max.is_none() {
+        return Ok(());
+    }
+    sqlx::query("WITH watermark AS (
+            SELECT greatest(max(sequence), $2::bigint) AS position FROM observation_events WHERE interaction_id=ANY($1)
+        ) INSERT INTO history_retention_watermarks AS w (name, position)
+        SELECT 'observation_events.sequence', position FROM watermark WHERE position IS NOT NULL
+        ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
+        WHERE w.position < excluded.position")
+        .bind(interactions).bind(rejected_max).execute(tx).await?;
+    Ok(())
+}
+
 /// SQLite 下一条到期交互；写事务与写租约外的预读共用，预读据此猜测写事务将删除的交互。
 const SQLITE_NEXT_EXPIRED: &str = "SELECT id FROM interaction_observations WHERE last_active_at<=? AND status<>'running' ORDER BY last_active_at,id LIMIT 1";
 /// SQLite 删除交互 `?1` 后将失去这一处引用的正文。
@@ -154,18 +174,20 @@ impl ObservationStore {
             }
             Self::Postgres(p, _) => {
                 let mut tx = p.begin().await?;
-                let rejected = sqlx::query("DELETE FROM rejected_request_observations WHERE occurred_at<=$1 AND id IN (SELECT id FROM rejected_request_observations WHERE occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2)")
+                let (rejected, rejected_max): (i64, Option<i64>) = sqlx::query_as("WITH deleted AS (
+                    DELETE FROM rejected_request_observations WHERE occurred_at<=$1 AND id IN (SELECT id FROM rejected_request_observations WHERE occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2)
+                    RETURNING last_event_sequence) SELECT count(*), max(last_event_sequence) FROM deleted")
                     .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
                     .bind(REJECTION_BATCH_SIZE)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
+                    .fetch_one(&mut *tx).await?;
+                let rejected = u64::try_from(rejected)?;
                 // 锁住通过资格核验的父记录，直到子记录与父记录一起提交；
                 // 等待行锁后的 READ COMMITTED 重查保留已经续接的交互。
                 let interaction: Option<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE")
                     .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
                     .fetch_optional(&mut *tx)
                     .await?;
+                remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max).await?;
                 if let Some(id) = &interaction {
                     let content_ids: Vec<i64> = sqlx::query_scalar(
                         "SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id=$1)",
@@ -329,14 +351,19 @@ impl ObservationStore {
             }
             Self::Postgres(p, _) => {
                 let mut tx = p.begin().await?;
-                let rejected = sqlx::query("DELETE FROM rejected_request_observations")
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
+                let (rejected, rejected_max): (i64, Option<i64>) = sqlx::query_as(
+                    "WITH deleted AS (
+                    DELETE FROM rejected_request_observations RETURNING last_event_sequence)
+                    SELECT count(*), max(last_event_sequence) FROM deleted",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                let rejected = u64::try_from(rejected)?;
                 // Match the indexer's interaction-before-progress lock order.
                 let interaction_ids: Vec<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE status NOT IN ('running','waiting_client') ORDER BY id FOR UPDATE")
                     .fetch_all(&mut *tx)
                     .await?;
+                remember_deleted_sequences(&mut tx, &interaction_ids, rejected_max).await?;
                 // 引用行随交互级联删除；先记下将失去引用的正文，删除后在同一事务入 GC 队列。
                 let content_ids: Vec<i64> = sqlx::query_scalar("SELECT DISTINCT content_id FROM observation_event_contents WHERE sequence IN (SELECT sequence FROM observation_events WHERE interaction_id = ANY($1))")
                     .bind(&interaction_ids)

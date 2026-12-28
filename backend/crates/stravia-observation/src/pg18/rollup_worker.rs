@@ -56,8 +56,11 @@ const FOLD:&str="WITH claimed AS (
         count(*) FILTER (WHERE success AND NOT inference),coalesce(sum(image_count) FILTER (WHERE success),0),
         coalesce(sum(input_characters) FILTER (WHERE success),0),coalesce(sum(audio_duration_ms) FILTER (WHERE success),0),
         count(audio_duration_ms) FILTER (WHERE success),
-        count(*) FILTER (WHERE scope<>'model' AND (success OR upstream_error)),coalesce(sum(net_input),0),count(net_input),coalesce(sum(output_tokens),0),count(output_tokens),
-        coalesce(sum(cache_read_tokens),0),count(cache_read_tokens),coalesce(sum(cache_write_tokens),0),count(cache_write_tokens),max(charged_at),
+        count(*) FILTER (WHERE scope<>'model' AND (success OR upstream_error)),
+        coalesce(sum(net_input) FILTER (WHERE success),0),count(net_input) FILTER (WHERE success),
+        coalesce(sum(output_tokens) FILTER (WHERE success),0),count(output_tokens) FILTER (WHERE success),
+        coalesce(sum(cache_read_tokens) FILTER (WHERE success),0),count(cache_read_tokens) FILTER (WHERE success),
+        coalesce(sum(cache_write_tokens) FILTER (WHERE success),0),count(cache_write_tokens) FILTER (WHERE success),max(charged_at),
         coalesce(sum(cost_custom_nanos),0),coalesce(sum(cost_usd_nanos) FILTER (WHERE cost_custom_nanos IS NULL),0),
         count(cost_usd_nanos),count(*) FILTER (WHERE cost_basis IS NOT NULL AND cost_usd_nanos IS NULL),
         coalesce(sum(cost_custom_nanos) FILTER (WHERE cost_basis='usage'),0),
@@ -114,11 +117,15 @@ INSERT INTO model_rollups_15m AS m (filter_scope,filter_id,model_kind,bucket_sta
     cache_read_tokens_sum,cache_read_tokens_known,cache_write_tokens_sum,cache_write_tokens_known)
 SELECT scope,entity,kind,bucket_start,backend,model,model,
     count(*) FILTER (WHERE source_kind=2 OR kind='upstream' OR scope IN ('provider','worker')),
-    coalesce(sum(net_input),0),count(net_input),coalesce(sum(output_tokens),0),count(output_tokens),
-    coalesce(sum(cache_read_tokens),0),count(cache_read_tokens),coalesce(sum(cache_write_tokens),0),count(cache_write_tokens)
+    coalesce(sum(net_input) FILTER (WHERE success),0),count(net_input) FILTER (WHERE success),
+    coalesce(sum(output_tokens) FILTER (WHERE success),0),count(output_tokens) FILTER (WHERE success),
+    coalesce(sum(cache_read_tokens) FILTER (WHERE success),0),count(cache_read_tokens) FILTER (WHERE success),
+    coalesce(sum(cache_write_tokens) FILTER (WHERE success),0),count(cache_write_tokens) FILTER (WHERE success)
 FROM facts CROSS JOIN LATERAL (VALUES (backend_kind,backend_id),('api_key',api_key_id),('project',project_id)) d(scope,entity)
 CROSS JOIN LATERAL (VALUES ('upstream',backend_id,upstream_model),('route','',route_id)) m(kind,backend,model)
-WHERE (source_kind=3 OR (source_kind=2 AND duration_ms IS NULL)) AND model IS NOT NULL AND entity IS NOT NULL GROUP BY scope,entity,kind,bucket_start,backend,model ORDER BY 1,2,3,4,5,6
+WHERE (success OR upstream_error OR (source_kind=2 AND duration_ms IS NULL))
+    AND (kind<>'route' OR scope NOT IN ('api_key','project') OR source_kind=2 OR success)
+    AND model IS NOT NULL AND entity IS NOT NULL GROUP BY scope,entity,kind,bucket_start,backend,model ORDER BY 1,2,3,4,5,6
 ON CONFLICT (filter_scope,filter_id,model_kind,bucket_start,provider_id,model_key) DO UPDATE SET
     request_count=m.request_count+excluded.request_count,
     input_tokens_sum=m.input_tokens_sum+excluded.input_tokens_sum,input_tokens_known=m.input_tokens_known+excluded.input_tokens_known,

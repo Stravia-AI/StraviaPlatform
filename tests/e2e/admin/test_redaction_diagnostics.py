@@ -164,7 +164,8 @@ def test_diagnostics_mask_restored_plaintext_but_raw_wire_preserves_it(
                     if interaction["id"] in previous:
                         continue
                     detail = _detail(env, interaction["id"])
-                    if detail["runs"] and all((run.get("trace") or {}).get("status") == "complete" for run in detail["runs"]):
+                    if (detail["interaction"]["status"] != "running" and detail["runs"]
+                            and all((run.get("trace") or {}).get("status") == "complete" for run in detail["runs"])):
                         return detail
                 return None
 

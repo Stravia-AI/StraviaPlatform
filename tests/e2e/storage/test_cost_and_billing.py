@@ -1034,7 +1034,8 @@ def test_postgres_peer_currency_refresh_uses_snapshot_and_converted_limit(
                 {"username": "admin", "password": "correct horse battery staple"},
             )
             assert status == 200, body
-            env_b = {"admin": base_b, "proxy": base_b, "auth": session_b.auth_headers()}
+            env_b = {"admin": base_b, "proxy": base_b, "auth": session_b.auth_headers(),
+                     "backend": "postgres", "dsn": dsn}
             assert stats(env_b)["currency"] == {"kind": "usd", "symbol": "$"}
 
             # Prove B consumed an epoch published after startup before changing
