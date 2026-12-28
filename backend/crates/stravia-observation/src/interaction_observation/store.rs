@@ -1284,6 +1284,13 @@ impl ObservationStore {
                         }
                     }
                 }
+                sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload)
+                    SELECT 1,r.id,date_bin('15 minutes',r.started_at,timestamptz 'epoch'),
+                      jsonb_build_object('charged_at',r.started_at,'cli_user_id',i.cli_user_id,
+                        'project_id',CASE WHEN i.cli_user_id IS NOT NULL THEN i.project_id END,'project_name',i.project_name)
+                    FROM inference_run_observations r JOIN interaction_observations i
+                      ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id) WHERE r.id=$1")
+                    .bind(&admission.start.id).execute(&mut *tx).await?;
                 let last = follow_ups.last().map_or(sequence, |e| e.sequence);
                 EventWrites::new(admission.interaction_id, &admission.start.id)
                     .flush_postgres(&mut tx, Some(Progress::RestoreAdmission(last)))
@@ -2772,8 +2779,9 @@ impl ObservationStore {
                     Option<i64>,
                     bool,
                     bool,
+                    bool,
                 );
-                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, background,only_run): FinishedRunRow = sqlx::query_as(
+                let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, background,only_run,first_finish): FinishedRunRow = sqlx::query_as(
                     "UPDATE inference_run_observations SET \
                         status=CASE \
                             WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' \
@@ -2791,7 +2799,7 @@ impl ObservationStore {
                         client_output_committed=client_output_committed OR $10 \
                      WHERE id=$6 \
                      RETURNING user_interrupted,(extract(epoch from last_active_at)*1000)::bigint,client_output_committed,generation_parent_id,status,terminal_reason,(extract(epoch from delivery_completed_at)*1000)::bigint,background_active>0,
-                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6)",
+                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6), OLD.finished_at IS NULL",
                 )
                 .bind(&outcome.status)
                 .bind(&outcome.terminal_reason)
@@ -2807,6 +2815,12 @@ impl ObservationStore {
                 .fetch_one(&mut *tx)
                 .await?;
                 // 只有唯一 Run 且无需客户端工具证据时，RETURNING 已包含汇总所需的全部事实。
+                if first_finish {
+                    sqlx::query(include_str!("store/run_rollup.sql"))
+                        .bind(run_id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 let projection =
                     current_postgres_batch().filter(|_| only_run && status != "waiting_client");
                 let rolled = projection.as_ref().map(|_| {
@@ -2957,6 +2971,9 @@ impl ObservationStore {
                     .bind(&ingress.id).bind(pg_time(now)?).bind(&ingress.method).bind(&ingress.path).bind(&ingress.protocol).bind(&outcome.stage).bind(&outcome.code).bind(i64::from(outcome.status_code)).bind(debug).bind(0_i64)
                     .bind(pg_time(started_at)?).bind(duration_ms).bind(&failure).bind(&metadata.model).bind(&metadata.api_key_id).bind(&metadata.api_key_name).bind(&metadata.project_id).bind(&metadata.project_name).execute(&mut *tx).await?;
                     let seq:i64=sqlx::query_scalar("INSERT INTO observation_events(partition_day,occurred_at,rejection_id,kind,attrs) SELECT partition_day,occurred_at,id,'request_rejected',$2 FROM rejected_request_observations WHERE id=$1 RETURNING sequence").bind(&ingress.id).bind(encode_attrs(&payload)?).fetch_one(&mut *tx).await?;
+                    sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload)
+                        VALUES (4,$1,date_bin('15 minutes',$2::timestamptz,timestamptz 'epoch'),jsonb_build_object('charged_at',$2::timestamptz))")
+                        .bind(&ingress.id).bind(pg_time(started_at)?).execute(&mut *tx).await?;
                     sqlx::query("UPDATE rejected_request_observations SET last_event_sequence=$1 WHERE id=$2").bind(seq).bind(&ingress.id).execute(&mut *tx).await?;
                     Ok(event(
                         seq,
@@ -3149,8 +3166,9 @@ impl ObservationStore {
             )
             .fetch_one(pool)
             .await?),
+            // SSE 游标跟随持久分配器；清理事件不能回退它。森林查询仍读事务内存活行的 MAX。
             Self::Postgres(pool, _) => Ok(sqlx::query_scalar(
-                "SELECT COALESCE(MAX(sequence),0) FROM observation_events",
+                "SELECT coalesce(pg_sequence_last_value(pg_get_serial_sequence('observation_events','sequence')::regclass),0)",
             )
             .fetch_one(pool)
             .await?),
@@ -4053,6 +4071,18 @@ macro_rules! insert_start {
             let inserted = sql.build().execute(&mut *tx).await?;
             if turn.is_some() && inserted.rows_affected() == 0 {
                 return Err(sqlx::Error::RowNotFound.into());
+            }
+            if $postgres && let Some((RunEvent::ModelTurnStarted { model_turn_id, .. }, _, _)) = turn {
+                sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload)
+                    SELECT 2,t.id,date_bin('15 minutes',t.started_at,timestamptz 'epoch'),
+                        jsonb_build_object('charged_at',t.started_at,'route_id',t.route_id,'model_display_name',t.model_display_name,
+                            'api_key_id',CASE WHEN i.cli_user_id IS NULL THEN t.api_key_id END,'api_key_name',t.api_key_name,
+                            'project_id',CASE WHEN i.cli_user_id IS NULL THEN t.project_id END,'project_name',t.project_name,
+                            'owner_user_id',k.owner_user_id)
+                    FROM model_turn_observations t JOIN interaction_observations i
+                      ON (i.partition_day,i.id)=(t.partition_day,t.interaction_id)
+                    LEFT JOIN api_keys k ON k.id=t.api_key_id WHERE t.id=$1")
+                    .bind(model_turn_id).execute(&mut *tx).await?;
             }
             Ok(())
         }
@@ -6384,7 +6414,14 @@ mod tests {
             1
         );
         let counts:(i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM spend_ledgers WHERE spent_custom_nanos=7),(SELECT count(*) FROM stats_rollup_outbox),(SELECT count(*) FROM observation_event_contents)").fetch_one(&pool).await?;
-        assert_eq!(counts, (3, 1, 1));
+        assert_eq!(counts, (3, 3, 1));
+        let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
+        assert_eq!(worker.fold_once().await?, 3);
+        assert_eq!(worker.fold_once().await?, 0);
+        let totals: (i64, i64, i64) = sqlx::query_as(
+            "SELECT request_count, upstream_request_count, billing_custom_nanos FROM usage_rollups_15m WHERE scope='global'",
+        ).fetch_one(&pool).await?;
+        assert_eq!(totals, (1, 1, 7));
         assert!(
             store
                 .get_interaction(id, ForestQuery::default())
