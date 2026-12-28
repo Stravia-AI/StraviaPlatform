@@ -1264,10 +1264,8 @@ def test_tool_loop_concurrent_branches_and_new_user_group_at_interaction_seam(
     )
     assert len(loop_interactions) == 1
     loop_detail = _wait_for(
-        "four persisted tool-loop Runs",
-        lambda: (lambda detail: detail if len(detail["runs"]) == 4 else None)(
-            _detail(admin_env, loop_interactions[0]["id"])
-        ),
+        "four finalized tool-loop Runs",
+        lambda: _finished_detail(admin_env, loop_interactions[0]["id"]),
     )
     assert len(loop_detail["runs"]) == 4
     assert loop_detail["input_text"] == "observation-tool-loop"

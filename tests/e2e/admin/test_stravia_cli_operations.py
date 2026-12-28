@@ -10,6 +10,7 @@ from tests.e2e.admin.test_observations import _wait_for
 from tests.e2e.admin.test_stravia_cli import authorize, cli  # noqa: F401
 from tests.e2e.admin.test_stravia_cli_projects import _data, _input
 from tests.e2e.storage.test_cost_and_billing import admin, call, priced_route, wait_spent
+from tests.e2e.storage.test_usage_statistics import wait_usage_rollups
 
 pytestmark = [pytest.mark.e2e, pytest.mark.admin]
 
@@ -174,6 +175,7 @@ def test_global_user_limits_and_reset_are_confirmed_and_independent(cli, admin_e
     admin(env, "PATCH", "projects/" + project, {"spend_limit": "0.01"})
     call(env, key, route)
     wait_spent(env, key, "0.02")
+    wait_usage_rollups(env["dsn"])
     assert _data(cli, "stats", "overview")["billing"]["amount"] == "0.02"
     assert _data(cli, "quota", "spend")["spend"]["spent"] == "0.02"
     assert cli("quota", "reset-spend").returncode == 1

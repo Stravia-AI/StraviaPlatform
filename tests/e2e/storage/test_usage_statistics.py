@@ -304,14 +304,18 @@ def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_en
     assert _detail(env, baseline["id"])["interaction"]["usage"] == before["interaction"]["usage"]
 
 
-def stats(env, view="overview", **query):
+def wait_usage_rollups(dsn):
     # ADR-0121：spend 可见仅表示结算事务已提交。等已提交的增量折叠后，
     # 再对公开统计接口做一次断言；死信或积压必须使测试超时失败。
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        _wait_for("committed usage rollups", lambda: connection.execute(
+            "SELECT NOT EXISTS (SELECT FROM stats_rollup_outbox)"
+        ).fetchone()[0])
+
+
+def stats(env, view="overview", **query):
     if env.get("backend") == "postgres" and "dsn" in env:
-        with psycopg.connect(env["dsn"], autocommit=True) as connection:
-            _wait_for("committed usage rollups", lambda: connection.execute(
-                "SELECT NOT EXISTS (SELECT FROM stats_rollup_outbox)"
-            ).fetchone()[0])
+        wait_usage_rollups(env["dsn"])
     status, body = http_request("GET", f"{env['admin']}/api/v1/stats/{view}?{urlencode(query)}", headers=env["auth"])
     assert status == 200, body
     return body["data"]
