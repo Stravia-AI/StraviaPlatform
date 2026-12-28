@@ -8476,7 +8476,8 @@ mod snapshot_tests {
     async fn exact_parent_grouping_uses_delivery_and_ingress_across_restart() -> anyhow::Result<()>
     {
         let directory = tempfile::tempdir()?;
-        let pool = crate::test_db::migrated_sqlite_pool().await?;
+        // 关闭时取消后台查询可能让 SQLx 丢弃唯一的内存连接。用文件库验证跨连接重启后的归组。
+        let mut pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
         let mut observation = test_observation(&pool, directory.path(), false).await;
         let delivered_at = writer::now() - 100_000;
         for restarted in [false, true] {
@@ -8606,6 +8607,8 @@ mod snapshot_tests {
                 if restarted {
                     drop(first);
                     observation.shutdown().await;
+                    pool.close().await;
+                    pool = crate::test_db::migrated_sqlite_file_pool(directory.path()).await?;
                     observation = test_observation(&pool, directory.path(), false).await;
                 }
                 let child = make_run(
