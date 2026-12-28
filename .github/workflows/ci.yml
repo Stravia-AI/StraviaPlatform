@@ -217,7 +217,7 @@ jobs:
             --run-id "${{ needs.changes.outputs.reuse_run_id }}" \
             --timeout-seconds 8400
 
-  # Ultra-fast lane: no Rust/GTK needed; cached Bun/Task/ESLint + parallel WebUI checks.
+  # Ultra-fast lane: no Rust/GTK needed; cached Bun/Task/ESLint.
   check-fast:
     name: Fast checks (WebUI lint/typecheck/unit & CI scripts)
     needs: changes
@@ -261,7 +261,7 @@ jobs:
       - name: Run CI script unit tests (GitHub & Forgejo)
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
-      - name: Run WebUI typecheck, cached ESLint, format, and unit tests in parallel
+      - name: Run WebUI typecheck, cached ESLint, format, and unit tests sequentially
         if: needs.changes.outputs.web == 'true' || needs.changes.outputs.full == 'true'
         shell: bash
         run: |
@@ -270,27 +270,20 @@ jobs:
           bun run --filter stravia-webui i18n:check
           bun run --filter stravia-webui prepare:types
 
-          pids=()
-          names=()
-          run_bg() {
-            local label="$1"; shift
-            ("$@") &
-            pids+=("$!")
-            names+=("$label")
-          }
-
-          run_bg "svelte-check" env -C frontend/stravia-webui bun --bun run svelte-check --tsconfig ./tsconfig.json
-          run_bg "eslint" env -C frontend/stravia-webui bun --bun run eslint . --cache --cache-location "${ESLINT_CACHE_DIR}/webui.eslintcache" --cache-strategy content
-          run_bg "prettier" bun run format:check:web
-          run_bg "webui-unit" bun tests/common/run-in-tempdir.ts bun test --cwd frontend/stravia-webui --isolate ./test
-
+          # 容器内存上限为 6 GiB，串行检查避免 svelte-check 与 ESLint 的两个 Node 进程并行触发 OOM。
           failed=0
-          for i in "${!pids[@]}"; do
-            if ! wait "${pids[$i]}"; then
-              echo "::error::WebUI check failed: ${names[$i]}"
+          run_check() {
+            local label="$1"; shift
+            if ! "$@"; then
+              echo "::error::WebUI check failed: ${label}"
               failed=1
             fi
-          done
+          }
+
+          run_check "svelte-check" env -C frontend/stravia-webui bun --bun run svelte-check --tsconfig ./tsconfig.json
+          run_check "eslint" env -C frontend/stravia-webui bun --bun run eslint . --cache --cache-location "${ESLINT_CACHE_DIR}/webui.eslintcache" --cache-strategy content
+          run_check "prettier" bun run format:check:web
+          run_check "webui-unit" bun tests/common/run-in-tempdir.ts bun test --cwd frontend/stravia-webui --isolate ./test
           exit "$failed"
 
   # Parallel static Rust lane: fmt, WIT compatibility, and clippy run alongside unit tests
