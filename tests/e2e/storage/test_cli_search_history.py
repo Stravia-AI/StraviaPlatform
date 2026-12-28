@@ -227,6 +227,16 @@ def test_cli_search_bills_once_and_rejects_over_budget(search_gateway):
     assert [request["query"] for request in upstream.requests] == ["CLI evidence", "invalid report"]
 
 
+def _wait_for_indexed(env, count):
+    # 并发事务可能暂时挡住 PG 的 xmin 水位。与历史检索 E2E 使用同一等待预算，
+    # 只轮询索引，不让每次探测都产生新的 CLI Run 和用量。
+    _wait_for(
+        f"{count} indexed conversations",
+        lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == count,
+        timeout=30.0,
+    )
+
+
 @pytest.mark.usefixtures("count_only_instance_window")
 def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     env = usage_env
@@ -236,7 +246,7 @@ def test_cli_history_cursor_after_last_rpm_is_retrieval(usage_env):
     for n in range(11):
         prompt = [{"role": "user", "content": f"historypages {n}"}]
         assert _proxy(env, key, "history-pages", prompt)[0] == 200
-    _wait_for("all histories indexed", lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == 11)
+    _wait_for_indexed(env, 11)
     admin(env, "PUT", "user-quota/rpm", {"rpm_limit": 1})
     admin(env, "PATCH", f"projects/{project}", {"rpm_limit": 1})
     query = {"path": ROOT, "body": {"question": "historypages"}}
@@ -270,7 +280,7 @@ def test_cli_history_links_do_not_start_search_in_another_project(usage_env, str
         for n in range(count):
             prompt = [{"role": "user", "content": f"historypages {route} {n}"}]
             assert _proxy(env, key["key"], route, prompt)[0] == 200
-    _wait_for("both projects indexed", lambda: fetch_row(env, "SELECT COUNT(DISTINCT interaction_id) FROM history_search_segments")[0] == 12)
+    _wait_for_indexed(env, 12)
     cli, query = login(env, a), {"path": ROOT, "body": {"question": "historypages"}}
     first = call(tools(env, a), cli, **query)[1]["structured_content"]
     assert len(interaction_paths(first)) == 10
@@ -348,11 +358,9 @@ def test_cli_history_is_project_scoped_read_only_and_expires(usage_env):
         assert status == 200 and not result["is_error"], result
         return result["structured_content"]
 
-    def indexed():
-        page = read(ROOT, body={"question": "cliarchive"})
-        return page if len(interaction_paths(page)) == 2 else None
-
-    page = _wait_for("two indexed conversations", indexed)
+    _wait_for_indexed(env, 2)
+    page = read(ROOT, body={"question": "cliarchive"})
+    assert len(interaction_paths(page)) == 2
     listing = read(ROOT)
     assert all(label in listing["content"] for label in ("zebra", "cobalt"))
     assert "[redacted]" in listing["content"]

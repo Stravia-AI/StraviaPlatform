@@ -1569,8 +1569,11 @@ def test_upstream_errors_list_detail_filters_and_retention(
     def both() -> dict[str, Any] | None:
         page = _upstream_errors(admin_env, **window, limit=100)
         outcomes = {item["outcome"] for item in page["items"]}
-        # 尝试行先于所属运行终态落库；等到派生结果稳定再断言。
-        return page if page["total"] == 2 and outcomes == {"recovered", "caused_failure"} else None
+        # 运行终态来自观测表，调试记录由 Flight Recorder 独立收尾。
+        if page["total"] == 2 and outcomes == {"recovered", "caused_failure"}:
+            if all(item["debug_status"] == "complete" for item in page["items"]):
+                return page
+        return None
 
     whole = _wait_for("upstream errors for both runs", both)
     by_model = {item["model"]: item for item in whole["items"]}
