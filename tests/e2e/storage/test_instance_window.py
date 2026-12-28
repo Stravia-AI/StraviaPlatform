@@ -63,9 +63,10 @@ def test_window_snapshot_rejects_opposite_mode(enforce, limit, available, releas
 
 def seed(env, count):
     start = int(time.time() * 1000) - 3600000
-    _run_sql(env, [(f"""INSERT INTO instance_window_counts(instance_id,started_at_ms,cumulative)
-        SELECT value,{start},2 FROM settings WHERE name='instance_id'
-        UNION ALL SELECT value,{start + 1000},{count} FROM settings WHERE name='instance_id'""", ())])
+    _run_sql(env, [("""INSERT INTO instance_window_counts(instance_id,started_at,cumulative)
+        SELECT value,to_timestamp(%s / 1000.0),2 FROM settings WHERE name='instance_id'
+        UNION ALL SELECT value,to_timestamp(%s / 1000.0),%s FROM settings WHERE name='instance_id'""",
+        (start, start + 1000, count))])
     return start + 86400000
 
 
@@ -150,7 +151,7 @@ def test_instance_window_last_slot_and_restart(usage_env, stravia_binary):
             _websocket_send(connection, {**frame, "generate": False})
             responses_websocket_completed(connection)
             assert window(env, enforce=True)["total"] == 10000
-            _run_sql(env, [("UPDATE instance_window_counts SET started_at_ms=0 WHERE cumulative=2", ())])
+            _run_sql(env, [("UPDATE instance_window_counts SET started_at='epoch' WHERE cumulative=2", ())])
             assert window(env, enforce=True)["available"] == 2
             assert window(env, enforce=True)["earliest_release_at_ms"] == expires + 1000
             for _ in range(2):
@@ -190,7 +191,7 @@ def test_cli_window_rejections_are_not_executions(usage_env):
     seed(env, 10000)
     for status, code in [(429, "instance_window_exhausted"), (503, "instance_clock_anomaly")]:
         if status == 503:
-            _run_sql(env, [("UPDATE instance_window_clock SET last_at_ms=last_at_ms+86400000", ())])
+            _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
         result, body = call(url, cli, path="http://127.0.0.1/")
         assert result == status and body["error"] == code
         error = _wait_for(code, lambda: next((item for item in _client_errors(env)["items"]
@@ -199,8 +200,8 @@ def test_cli_window_rejections_are_not_executions(usage_env):
         assert error["error"]["status_code"] == status and error["error"]["source"] == "platform"
         view = stats(env)
         assert view["terminal_request_count"] == view["failed_request_count"] == 0
-    _run_sql(env, [("UPDATE instance_window_clock SET last_at_ms=last_at_ms-86400000", ()),
-                   ("UPDATE instance_window_counts SET started_at_ms=started_at_ms-86400000", ())])
+    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at-interval '24 hours'", ()),
+                   ("UPDATE instance_window_counts SET started_at=started_at-interval '24 hours'", ())])
     assert window(env, enforce=True)["total"] == 0
     assert call(url, cli, path="http://127.0.0.1/")[1]["is_error"]
     _wait_for("accepted fetch failed", lambda: stats(env)["failed_request_count"] == 1)
@@ -252,14 +253,14 @@ def test_instance_window_failure_retry_and_clock(usage_env):
     status, body = send("stream-error", True)
     assert status == 200 and "partial" in body, body
     assert window(env, enforce=False)["total"] == 3
-    _run_sql(env, [("UPDATE instance_window_clock SET last_at_ms=last_at_ms+86400000", ())])
+    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at+interval '24 hours'", ())])
     assert http_request("GET", env["admin"] + "/api/v1/instance-window", headers=env["auth"]) == (
         503, {"code": "instance_clock_anomaly", "message": "Check the system clock.",
               "retryable": True, "commit_state": "none"},
     )
     assert send("clock")[0] == 503 and "clock" not in env["attempts"]
     assert http_request("GET", env["admin"] + "/api/v1/capabilities", headers=env["auth"])[0] == 200
-    _run_sql(env, [("UPDATE instance_window_clock SET last_at_ms=last_at_ms-86400000", ())])
+    _run_sql(env, [("UPDATE instance_window_state SET last_clock_at=last_clock_at-interval '24 hours'", ())])
     assert window(env, enforce=False)["total"] == 3
     assert send("recalibrated")[0] == 200
     assert window(env, enforce=False)["total"] == 4

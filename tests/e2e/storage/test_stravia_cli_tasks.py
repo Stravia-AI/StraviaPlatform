@@ -247,7 +247,7 @@ def test_wait_revalidates_only_the_original_login_and_project(cli, usage_env, st
                 device, = devices(env)
                 if change in ("expire", "rotate"):
                     slot = "%s" if env["backend"] == "postgres" else "?"
-                    _run_sql(env, [("UPDATE cli_grants SET access_expires_at=1 WHERE id=" + slot, (device,))])
+                    _run_sql(env, [("UPDATE cli_grants SET access_expires_at='epoch' WHERE id=" + slot, (device,))])
                     if change == "rotate":
                         success(cli("status"))
                 elif change == "replace":
@@ -334,7 +334,7 @@ def test_task_scope_survives_new_login_but_not_revocation_or_expiry(cli, usage_e
         rejected(denied, 4)
         set_fetch(env, project, True)
         binding = "%s" if env["backend"] == "postgres" else "?"
-        _run_sql(env, [("UPDATE public_tool_executions SET expires_at=1 WHERE id=" + binding, (path.rsplit("/", 1)[1],))])
+        _run_sql(env, [("UPDATE public_tool_executions SET expires_at='epoch' WHERE id=" + binding, (path.rsplit("/", 1)[1],))])
         expired = cli(*task)
         rejected(expired, 1)
         assert "execution_unavailable" in expired.stderr and project in expired.stderr

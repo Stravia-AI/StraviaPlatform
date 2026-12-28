@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tests.common.postgres import suspend_provider_allowance
+from tests.common.postgres import isolated_postgres, suspend_provider_allowance
 from tests.common.helpers import save_setting
 from tests.common.observation_contents import input_text
 from tests.common.helpers import (
@@ -194,8 +194,15 @@ def usage_upstream():
 
 @contextmanager
 def _usage_server(backend, stravia_binary: Path, storage_runtime: dict[str, Any], data_dir: Path):
-    if not storage_runtime["pg_url"]:
-        pytest.fail("PostgreSQL stats contracts require isolated DB_URL")
+    # 扩展在数据库内只安装一次，模块共享服务与单例服务并存时不能互相遮蔽 gin_trgm_ops。
+    with isolated_postgres() as database:
+        runtime = {**storage_runtime, "pg_url": database["url"]}
+        with _usage_schema(backend, stravia_binary, runtime, data_dir) as env:
+            yield env
+
+
+@contextmanager
+def _usage_schema(backend, stravia_binary, storage_runtime, data_dir):
     schema = storage_runtime["make_isolated_schema"]("stravia_usage_contract")
     storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
     database = {"backend": "postgres", "url": storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)}
@@ -217,7 +224,6 @@ def _usage_server(backend, stravia_binary: Path, storage_runtime: dict[str, Any]
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)
 
 
 @pytest.fixture(params=["postgres"], ids=["postgres"])
@@ -299,6 +305,13 @@ def test_stats_write_failure_rejects_public_purge_and_preserves_history(usage_en
 
 
 def stats(env, view="overview", **query):
+    # ADR-0121：spend 可见仅表示结算事务已提交。等已提交的增量折叠后，
+    # 再对公开统计接口做一次断言；死信或积压必须使测试超时失败。
+    if env.get("backend") == "postgres" and "dsn" in env:
+        with psycopg.connect(env["dsn"], autocommit=True) as connection:
+            _wait_for("committed usage rollups", lambda: connection.execute(
+                "SELECT NOT EXISTS (SELECT FROM stats_rollup_outbox)"
+            ).fetchone()[0])
     status, body = http_request("GET", f"{env['admin']}/api/v1/stats/{view}?{urlencode(query)}", headers=env["auth"])
     assert status == 200, body
     return body["data"]

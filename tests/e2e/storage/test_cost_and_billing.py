@@ -249,7 +249,7 @@ def test_user_spend_across_projects_and_independent_resets(usage_env):
     call(env, shared, route)
     wait_spent(env, shared, "0.02")
     assert spent(user) == "0.04" and spent(f"projects/{first}") == "0.06"
-    _run_sql(env, [("UPDATE user_spend SET next_reset_at=1", ())])
+    _run_sql(env, [("UPDATE spend_ledgers SET next_reset_at='epoch' WHERE owner_kind=3", ())])
     assert spent(user) == "0" and spent(key_path) == "0.02"
     call(env, key, route)
     wait_spent(env, key, "0.04")
@@ -637,9 +637,9 @@ def test_spend_reset_independent_windows_concurrent_credit_and_cancellation(usag
         configured = admin(env, "PATCH", path, {"spend_limit": "0.02", "spend_reset_policy": policy})
         assert configured["spend_available"] == "0" and configured["spend_reset_policy"] == policy
         assert configured["spend"]["reset_at"] is None
-    param = "%s" if env["backend"] == "postgres" else "?"
-    expire_key = (f"UPDATE api_key_spend SET next_reset_at=1 WHERE api_key_id={param}", (key["id"],))
-    expire_project = (f"UPDATE project_spend SET next_reset_at=1 WHERE project_id={param}", (key["project_id"],))
+    expire = "UPDATE spend_ledgers SET next_reset_at='epoch' WHERE owner_kind=%s AND owner_id=%s"
+    expire_key = (expire, (1, key["id"]))
+    expire_project = (expire, (2, key["project_id"]))
     _run_sql(env, [expire_key])
     renewed = admin(env, "GET", key_path)
     assert renewed["spend_available"] == "0.02" and renewed["spend"]["reset_at"]
@@ -754,20 +754,20 @@ def test_spend_read_failure_fails_closed_before_upstream(usage_env):
     env = usage_env
     _, route, key = priced_route(env, "spend-read-error", spend_limit="1",
                                 billing={"mode": "per_call", "amount": "0.02", "currency": "usd"})
-    _run_sql(env, [("ALTER TABLE api_key_spend RENAME TO unavailable_test_spend", ())])
+    _run_sql(env, [("ALTER TABLE spend_ledgers RENAME TO unavailable_test_spend", ())])
     try:
         status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "must-not-run"}])
         assert status >= 500
     finally:
-        _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO api_key_spend", ())])
+        _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO spend_ledgers", ())])
     assert stats(env)["upstream_request_count"] == 0
     admin(env, "PUT", "user-quota/spend", {"spend_limit": "1"})
-    _run_sql(env, [("ALTER TABLE user_spend RENAME TO unavailable_test_spend", ())])
+    _run_sql(env, [("ALTER TABLE spend_ledgers RENAME TO unavailable_test_spend", ())])
     try:
         status, _ = _proxy(env, key["key"], route["model_id"], [{"role": "user", "content": "must-not-run"}])
         assert status >= 500
     finally:
-        _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO user_spend", ())])
+        _run_sql(env, [("ALTER TABLE unavailable_test_spend RENAME TO spend_ledgers", ())])
     assert stats(env)["upstream_request_count"] == 0
     call(env, key, route)
     wait_spent(env, key, "0.02")

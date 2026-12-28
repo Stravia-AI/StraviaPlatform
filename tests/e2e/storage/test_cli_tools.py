@@ -251,7 +251,7 @@ def test_paid_cli_tool_shares_user_limits_and_survives_restart(usage_env, stravi
         policy = {"type": "monthly", "day": 1, "timezone": "UTC",
                   "time": f"{(time.gmtime().tm_hour + 12) % 24:02}:00"}
         admin(env, "PUT", user, {"spend_limit": "0.02", "spend_reset_policy": policy})
-        _run_sql(env, [("UPDATE user_spend SET next_reset_at=1", ())])
+        _run_sql(env, [("UPDATE spend_ledgers SET next_reset_at='epoch' WHERE owner_kind=3", ())])
         result = native_cli("tools", "call", "agent_accounting", "--args", '{"prompt":"known","artifacts":[]}')
         assert result.returncode == 0 and not json.loads(result.stdout)["is_error"], result.stderr
         _wait_for("first charge after rollover", lambda: spent(f"projects/{first}") == "0.08")

@@ -18,7 +18,7 @@ from tests.common.helpers import (
 )
 from tests.e2e.admin.test_cli_device import poll, start
 from tests.e2e.admin.test_cli_oauth import approve, bearer, exchange, refresh
-from tests.e2e.storage.conftest import storage_harness_binary
+from tests.e2e.storage.conftest import pg_upgrade_databases, storage_harness_binary
 
 pytestmark = [pytest.mark.e2e, pytest.mark.storage]
 
@@ -73,23 +73,20 @@ def exercise_rotation_and_revoke(base, browser, devices):
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 @pytest.mark.parametrize("fixture", ["legacy-credential-mappings", "cli-before-rotation"])
 def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary, storage_runtime, tmp_path, backend, fixture):
-    schema = None
     database = {"backend": backend}
     env = {**os.environ, "STRAVIA_STORAGE_USAGE_UPGRADE_FIXTURE": fixture,
            "STRAVIA_STORAGE_BACKEND": backend}
-    if backend == "postgres":
-        schema = storage_runtime["make_isolated_schema"]("cli_grants")
-        pg_url = storage_runtime["pg_url"]
-        storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-        database["url"] = pg_url + ("&" if "?" in pg_url else "?") + f"options=-csearch_path%3D{schema}"
-        env["STRAVIA_STORAGE_PG_URL"] = database["url"]
-    else:
+    if backend == "sqlite":
         configure_sqlite_upgrade(tmp_path)
         (tmp_path / "db").mkdir()
         env["STRAVIA_STORAGE_SQLITE_PATH"] = str(tmp_path / "db" / "gateway.db")
-    try:
+    with pg_upgrade_databases(backend) as upgrade:
+        if upgrade:
+            env["STRAVIA_STORAGE_PG_URL"], migrate = upgrade
         subprocess.run([str(storage_harness_binary())], env=env, check=True, timeout=120)
         legacy = seed_access_only_login(env) if fixture == "cli-before-rotation" else None
+        if upgrade:
+            database = migrate()
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1], "--data-dir", str(tmp_path),
                 *storage_runtime["server_args"](backend)]
@@ -169,6 +166,3 @@ def test_cli_login_is_per_device_and_revocation_survives_restart(stravia_binary,
                 stop_stravia_server(process, logs)
                 assert not any(pair[key] in line for pair in devices + invalid
                                for key in ("access_token", "refresh_token") for line in logs)
-    finally:
-        if schema:
-            storage_runtime["run_schema_action"]("drop", pg_url=pg_url, schema=schema)

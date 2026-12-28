@@ -291,8 +291,7 @@ def test_external_search_route_bills_attempt_to_root_api_key(search_gateway):
     assert len(upstream.requests) == 1, upstream.requests
     assert upstream.requests[0]["query"] == "billing probe", upstream.requests
 
-    # The spend trigger and stats buckets commit with the attempt; the
-    # spend read is the public asynchronous barrier used by billing tests.
+    # Spend commits with the attempt; the usage rollup follows asynchronously.
     wait_spent(env, key, "0.01")
     assert admin(env, "GET", "user-quota/spend")["spend"]["spent"] == "0.01"
 

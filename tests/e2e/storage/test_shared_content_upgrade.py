@@ -67,10 +67,9 @@ def fixture() -> dict[str, Any]:
 @contextmanager
 def upgraded_server(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
-    fixture: dict[str, Any],
+    fixture: dict[str, Any], pg_upgrade,
 ) -> Iterator[dict[str, Any]]:
-    """harness 安装迁移 ≤36 → 写入录制数据 → 启动新服务端并完成初始化（执行 0037+ 迁移）。"""
-    schema = None
+    """先在 0036 写入录制数据，再运行后续迁移，最后启动新服务端。"""
     process = None
     logs: list[str] = []
     database: dict[str, Any] = {"backend": "sqlite"}
@@ -79,14 +78,8 @@ def upgraded_server(
     prepare_env["STRAVIA_STORAGE_BACKEND"] = backend
     try:
         if backend == "postgres":
-            pg_url = storage_runtime["pg_url"]
-            if not pg_url:
-                pytest.fail("PostgreSQL upgrade HTTP acceptance requires isolated DB_URL")
-            schema = storage_runtime["make_isolated_schema"]("stravia_shared_content_upgrade")
-            storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-            dsn = storage_runtime["postgres_dsn_for_schema"](pg_url, schema)
-            database = {"backend": "postgres", "url": dsn}
-            prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
+            source, migrate = pg_upgrade
+            prepare_env["STRAVIA_STORAGE_PG_URL"] = source
         else:
             configure_sqlite_upgrade(tmp_path)
             sqlite_path = tmp_path / "db" / "gateway.db"
@@ -101,7 +94,8 @@ def upgraded_server(
 
         now_ms = int(time.time() * 1000)
         if backend == "postgres":
-            insert_postgres(database["url"], fixture, now_ms)
+            insert_postgres(source, fixture, now_ms)
+            database = migrate()
         else:
             insert_sqlite(sqlite_path, fixture, now_ms)
 
@@ -123,8 +117,6 @@ def upgraded_server(
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)
 
 
 def repoint_provider(env: dict[str, Any], name: str, upstream: str) -> None:
@@ -251,13 +243,16 @@ def assert_swept_markers(env: dict[str, Any], fixture: dict[str, Any]) -> None:
     markers = fixture["expectations"]["synthetic"]["markers"]
     variants = {marker["reference"]: variant for variant, marker in markers.items()}
     # LEFT JOIN 保证丢失正文的过期行也会被发现，不能把断链误判为回收。
-    query = """SELECT m.reference, m.published_at, m.pending_until, m.segment_payload,
+    database = env["database"]
+    timestamps = ("(extract(epoch FROM m.published_at)*1000)::bigint, "
+                  "(extract(epoch FROM m.pending_until)*1000)::bigint"
+                  if database["backend"] == "postgres" else "m.published_at, m.pending_until")
+    query = f"""SELECT m.reference, {timestamps}, m.segment_payload,
                       r.ordinal, c.format, c.body
                FROM history_markers m
                LEFT JOIN history_marker_contents r ON r.reference = m.reference
                LEFT JOIN contents c ON c.id = r.content_id
                WHERE m.reference """
-    database = env["database"]
     if database["backend"] == "postgres":
         import psycopg
 
@@ -531,9 +526,9 @@ def assert_api_key_injections_converted(env: dict[str, Any]) -> None:
 @BACKENDS
 def test_upgrade_keeps_turn_content_markers_mappings_and_compactions(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
-    fixture: dict[str, Any],
+    fixture: dict[str, Any], pg_upgrade,
 ) -> None:
-    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture) as env:
+    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
         status, body = http_request("GET", f"{env['admin']}/api/v1/settings/log_retention_days", headers=env["auth"])
         assert status == 200 and str(body["data"]["setting"]["value"]) == fixture["settings"]["log_retention_days"], body
         assert_api_key_injections_converted(env)
@@ -549,10 +544,10 @@ def test_upgrade_keeps_turn_content_markers_mappings_and_compactions(
 @BACKENDS
 def test_upgrade_does_not_shorten_dependency_expiry_across_retention_sweep(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
-    fixture: dict[str, Any],
+    fixture: dict[str, Any], pg_upgrade,
 ) -> None:
     """清扫保留续期 Marker，回收过期 Marker，并遵循 0053 的映射寿命。"""
-    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture) as env:
+    with upgraded_server(stravia_binary, storage_runtime, tmp_path, backend, fixture, pg_upgrade) as env:
         status, body = save_setting(f"{env['admin']}/api/v1/settings/log_retention_days", int(fixture["settings"]["log_retention_days"]), env["auth"])
         # 保存设置会 await sweep_history；不依赖启动清扫进度，也不让回放请求改变引用。
         assert status == 200 and body["data"]["setting"] == {

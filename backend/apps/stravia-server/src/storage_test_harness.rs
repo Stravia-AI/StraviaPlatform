@@ -283,6 +283,26 @@ async fn prepare_usage_upgrade_fixture(fixture: &str) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if let Ok(target) = env::var("STRAVIA_STORAGE_UPGRADE_TARGET") {
+        use stravia_v1_to_v2::{MigrationSource, Progress, migrate_and_verify};
+        let source = env::var("STRAVIA_STORAGE_PG_URL")?;
+        ensure!(source != target, "upgrade requires a separate target");
+        // 历史夹具先由 v1 的完整迁移链补齐，再按 ADR-0120 离线切换；v2 服务端不升级旧库。
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&source)
+            .await?;
+        stravia_core::migrations::migrate_postgres(&pool, None).await?;
+        pool.close().await;
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        migrate_and_verify(
+            MigrationSource::Postgres(&source),
+            &target,
+            &mut Progress::new(&cancelled, |_| {}),
+        )
+        .await?;
+        return Ok(());
+    }
     if let Ok(fixture) = env::var("STRAVIA_STORAGE_USAGE_UPGRADE_FIXTURE") {
         return prepare_usage_upgrade_fixture(&fixture).await;
     }
@@ -336,7 +356,7 @@ async fn main() -> anyhow::Result<()> {
                     "SELECT EXISTS (
                         SELECT 1 FROM pg_catalog.pg_class AS relation
                         JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace
-                        WHERE namespace.nspname = $1 AND relation.relname = 'stats_usage_buckets'
+                        WHERE namespace.nspname = $1 AND relation.relname = 'stats_rollup_outbox'
                             AND relation.relkind IN ('r', 'p')
                     )",
                 )
@@ -351,26 +371,22 @@ async fn main() -> anyhow::Result<()> {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                         "CREATE FUNCTION \"{schema}\".stravia_test_stats_attempt_fault() RETURNS trigger
                          LANGUAGE plpgsql AS $$
-                         DECLARE previous_successful_attempt_count bigint := 0;
                          BEGIN
-                             IF TG_OP = 'UPDATE' THEN
-                                 previous_successful_attempt_count := COALESCE(OLD.successful_attempt_count, 0);
-                             END IF;
-                             IF NEW.successful_attempt_count > previous_successful_attempt_count THEN
+                             IF NEW.source_kind = 3 AND NEW.payload->>'status' = 'completed' THEN
                                  RAISE EXCEPTION 'isolated stats attempt persistence fault' USING ERRCODE = 'P0001';
                              END IF;
                              RETURN NEW;
                          END;
                          $$;
                          CREATE TRIGGER stravia_test_stats_attempt_fault
-                         BEFORE INSERT OR UPDATE ON \"{schema}\".stats_usage_buckets
+                         BEFORE INSERT ON \"{schema}\".stats_rollup_outbox
                          FOR EACH ROW EXECUTE FUNCTION \"{schema}\".stravia_test_stats_attempt_fault();",
                     )))
                     .execute(&mut *transaction)
                     .await?;
                 } else {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                        "DROP TRIGGER IF EXISTS stravia_test_stats_attempt_fault ON \"{schema}\".stats_usage_buckets;
+                        "DROP TRIGGER IF EXISTS stravia_test_stats_attempt_fault ON \"{schema}\".stats_rollup_outbox;
                          DROP FUNCTION IF EXISTS \"{schema}\".stravia_test_stats_attempt_fault();",
                     )))
                     .execute(&mut *transaction)

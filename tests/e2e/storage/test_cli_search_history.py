@@ -380,7 +380,7 @@ def test_cli_history_is_project_scoped_read_only_and_expires(usage_env):
     latest = read(ROOT)["content"]
     assert all(item["root_id"] not in latest for item in calls)
     param = "%s" if env["backend"] == "postgres" else "?"
-    _run_sql(env, [(f"UPDATE interaction_observations SET last_active_at=1 WHERE project_id={param}", (project,))])
+    _run_sql(env, [(f"UPDATE interaction_observations SET last_active_at='epoch' WHERE project_id={param}", (project,))])
     assert not interaction_paths(read(ROOT, body={"question": "cliarchive"}))
     assert "cliarchive" not in read(ROOT)["content"]
     for path in paths:

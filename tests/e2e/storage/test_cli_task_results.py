@@ -344,6 +344,6 @@ def test_cli_task_results_survive_login_cleanup_and_restart(usage_env, stravia_b
         set_fetch(env, project, True)
         # 只移动隔离夹具的到期时刻，读取仍走 OAuth 和真实存储。
         binding = "%s" if env["backend"] == "postgres" else "?"
-        _run_sql(env, [("UPDATE public_tool_executions SET expires_at=1 WHERE id=" + binding, (path.rsplit("/", 1)[1],))])
+        _run_sql(env, [("UPDATE public_tool_executions SET expires_at='epoch' WHERE id=" + binding, (path.rsplit("/", 1)[1],))])
         assert call(url, cli, path=path)[1]["structured_content"] == unknown[1]["structured_content"]
         assert call(url, cli, path=failure)[1] == failed

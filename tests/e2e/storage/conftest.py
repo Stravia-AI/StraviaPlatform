@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.common.postgres import load_pg_url
+from tests.common.postgres import isolated_postgres, load_pg_url
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -194,6 +195,33 @@ class _LifecycleHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+@pytest.fixture
+def pg_upgrade(backend):
+    with pg_upgrade_databases(backend) as upgrade:
+        yield upgrade
+
+
+@contextmanager
+def pg_upgrade_databases(backend):
+    """旧版迁移和 v2 投影都以 public 为边界，不能用同库 search_path 代替隔离库。"""
+    if backend != "postgres":
+        yield None
+        return
+    with isolated_postgres() as source, isolated_postgres(builtin_locale=True) as target:
+        def migrate():
+            result = subprocess.run(
+                [str(storage_harness_binary())], cwd=REPO_ROOT, capture_output=True, timeout=120,
+                env={**os.environ, "STRAVIA_STORAGE_PG_URL": source["url"],
+                     "STRAVIA_STORAGE_UPGRADE_TARGET": target["url"]},
+            )
+            if result.returncode:
+                error = result.stderr.decode(errors="replace").replace(source["url"], "<source>").replace(target["url"], "<target>")
+                raise RuntimeError(f"offline v1 upgrade failed: {error}")
+            return target
+
+        yield source["url"], migrate
+
+
 def storage_harness_binary() -> Path:
     override = os.environ.get("STRAVIA_STORAGE_HARNESS_BINARY")
     binary = (
@@ -217,7 +245,6 @@ def run_harness(
     *,
     upstream_port: int,
     work_dir: Path,
-    pg_url: str | None = None,
 ) -> str:
     env = os.environ.copy()
     env["STRAVIA_STORAGE_BACKEND"] = backend
@@ -225,22 +252,21 @@ def run_harness(
     env["STRAVIA_STORAGE_SERVER_PORT"] = str(find_free_port())
     env["STRAVIA_STORAGE_DATA_DIR"] = str(work_dir / f"{backend}-data")
 
-    if backend == "postgres":
-        if not pg_url:
-            raise RuntimeError("postgres backend requires DB_URL")
-        env["STRAVIA_TEST_REDIS_URL"] = postgres_redis_url()
-        env["STRAVIA_STORAGE_PG_URL"] = pg_url
-        env["STRAVIA_STORAGE_PG_SCHEMA"] = make_isolated_schema()
-
-    proc = subprocess.run(
-        [str(storage_harness_binary())],
-        env=env,
-        cwd=str(REPO_ROOT),
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        check=False,
-    )
+    # harness 自建 schema 并安装数据库级扩展，退出后整个测试库一并回收。
+    with isolated_postgres() if backend == "postgres" else nullcontext() as database:
+        if database:
+            env["STRAVIA_TEST_REDIS_URL"] = postgres_redis_url()
+            env["STRAVIA_STORAGE_PG_URL"] = database["url"]
+            env["STRAVIA_STORAGE_PG_SCHEMA"] = make_isolated_schema()
+        proc = subprocess.run(
+            [str(storage_harness_binary())],
+            env=env,
+            cwd=str(REPO_ROOT),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
     if proc.returncode != 0:
         raise RuntimeError(
             f"backend={backend} harness failed\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

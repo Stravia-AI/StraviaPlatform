@@ -141,14 +141,9 @@ def assert_retained_contract(env, actual):
 @pytest.mark.parametrize("fixture", ["empty", "retained"], ids=["empty0017", "retained0017"])
 def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backfill(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path,
-    backend: str, fixture: str,
+    backend: str, fixture: str, pg_upgrade,
 ):
-    """The preparer installs genuine old migrations; only the actual host upgrades.
-
-    Existing Core interrupted-transaction tests complement this HTTP cutover
-    acceptance; this test does not claim to inject host migration interruption.
-    """
-    schema = None
+    """Prepare genuine old migrations and exercise the offline cutover before HTTP setup."""
     process = None
     logs = []
     database: dict[str, Any] = {"backend": "sqlite"}
@@ -157,14 +152,7 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
     prepare_env["STRAVIA_STORAGE_BACKEND"] = backend
     try:
         if backend == "postgres":
-            pg_url = storage_runtime["pg_url"]
-            if not pg_url:
-                pytest.fail("PostgreSQL upgrade HTTP acceptance requires isolated DB_URL")
-            schema = storage_runtime["make_isolated_schema"]("stravia_usage_upgrade_http")
-            storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-            dsn = storage_runtime["postgres_dsn_for_schema"](pg_url, schema)
-            database = {"backend": "postgres", "url": dsn}
-            prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
+            prepare_env["STRAVIA_STORAGE_PG_URL"], migrate = pg_upgrade
         else:
             configure_sqlite_upgrade(tmp_path)
             sqlite_path = tmp_path / "db" / "gateway.db"
@@ -176,6 +164,8 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
         )
         assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
         assert f"usage_upgrade_fixture={fixture}" in prepared.stdout
+        if backend == "postgres":
+            database = migrate()
 
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
@@ -224,8 +214,6 @@ def test_supported0017_real_server_upgrade_retains_usage_without_duplicate_backf
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)
 
 
 def _encode_event_payload(payload: dict[str, Any]) -> bytes:
@@ -306,7 +294,7 @@ CLASSIFICATION_EVENTS = [
 ]
 
 
-def _seed_classification_fixture(backend, *, sqlite_path, pg_url, schema):
+def _seed_classification_fixture(backend, *, sqlite_path, pg_url):
     events = [
         (occurred_at, run_id, _encode_event_payload(payload))
         for occurred_at, run_id, payload in CLASSIFICATION_EVENTS
@@ -323,7 +311,6 @@ def _seed_classification_fixture(backend, *, sqlite_path, pg_url, schema):
         return
     import psycopg
     with psycopg.connect(pg_url) as connection:
-        connection.execute(f"SET search_path TO {schema}")
         for statement in CLASSIFICATION_FIXTURE_SQL:
             connection.execute(statement)
         for occurred_at, run_id, payload in events:
@@ -406,10 +393,9 @@ def assert_classification_contract(env, actual):
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"], ids=["sqlite", "postgres"])
 def test_supported0025_upgrade_backfills_request_classification_counters(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, pg_upgrade,
 ):
     """0017 明细升级后：保留期内回填分类与上游计数，过期桶保持零且旧贡献不变。"""
-    schema = None
     process = None
     logs = []
     pg_url = None
@@ -419,14 +405,8 @@ def test_supported0025_upgrade_backfills_request_classification_counters(
     prepare_env["STRAVIA_STORAGE_BACKEND"] = backend
     try:
         if backend == "postgres":
-            pg_url = storage_runtime["pg_url"]
-            if not pg_url:
-                pytest.fail("PostgreSQL upgrade HTTP acceptance requires isolated DB_URL")
-            schema = storage_runtime["make_isolated_schema"]("stravia_usage_classification")
-            storage_runtime["run_schema_action"]("create", pg_url=pg_url, schema=schema)
-            dsn = storage_runtime["postgres_dsn_for_schema"](pg_url, schema)
-            database = {"backend": "postgres", "url": dsn}
-            prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
+            pg_url, migrate = pg_upgrade
+            prepare_env["STRAVIA_STORAGE_PG_URL"] = pg_url
             sqlite_path = None
         else:
             configure_sqlite_upgrade(tmp_path)
@@ -440,8 +420,10 @@ def test_supported0025_upgrade_backfills_request_classification_counters(
         assert prepared.returncode == 0, (prepared.stdout, prepared.stderr)
         assert "usage_upgrade_fixture=empty" in prepared.stdout
         _seed_classification_fixture(
-            backend, sqlite_path=sqlite_path, pg_url=pg_url, schema=schema,
+            backend, sqlite_path=sqlite_path, pg_url=pg_url,
         )
+        if backend == "postgres":
+            database = migrate()
 
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1",
@@ -470,5 +452,3 @@ def test_supported0025_upgrade_backfills_request_classification_counters(
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)

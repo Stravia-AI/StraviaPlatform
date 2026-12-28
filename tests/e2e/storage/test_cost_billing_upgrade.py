@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 import subprocess
@@ -58,9 +57,8 @@ def remove_failure(connection, backend, name):
 @pytest.mark.parametrize("interrupted", [False, True], ids=["upgrade", "resume"])
 def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
     stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path,
-    backend: str, interrupted: bool,
+    backend: str, interrupted: bool, pg_upgrade,
 ):
-    schema = None
     dsn = None
     process = None
     logs: list[str] = []
@@ -73,12 +71,8 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
     database: dict[str, Any] = {"backend": backend}
     try:
         if backend == "postgres":
-            assert storage_runtime["pg_url"], "PostgreSQL upgrade requires isolated DB_URL"
-            schema = storage_runtime["make_isolated_schema"]("stravia_cost_upgrade")
-            storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
-            dsn = storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)
+            dsn, migrate = pg_upgrade
             prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
-            database["url"] = dsn
         else:
             prepare_env["STRAVIA_STORAGE_SQLITE_PATH"] = str(sqlite_path)
         result = subprocess.run([str(storage_harness_binary())], env=prepare_env, cwd=REPO_ROOT,
@@ -102,22 +96,26 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
             if interrupted:
                 install_failure(connection, backend, "legacy-100", "cost_upgrade_fault", "injected billing upgrade failure")
 
-        config = f'[database]\nbackend = "{backend}"\n'
-        if dsn:
-            config += f"url = {json.dumps(dsn)}\n"
-        (tmp_path / "server.toml").write_text(config, encoding="utf-8")
+        if backend == "sqlite":
+            (tmp_path / "server.toml").write_text('[database]\nbackend = "sqlite"\n', encoding="utf-8")
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
                 *storage_runtime["server_args"](backend)]
         if interrupted:
-            process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
-            _wait_for("second migration batch failure", lambda: any("injected billing upgrade failure" in line for line in logs), timeout=30)
-            stop_stravia_server(process, logs)
-            process = None
+            if backend == "postgres":
+                with pytest.raises(RuntimeError, match="injected billing upgrade failure"):
+                    migrate()
+            else:
+                process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
+                _wait_for("second migration batch failure", lambda: any("injected billing upgrade failure" in line for line in logs), timeout=30)
+                stop_stravia_server(process, logs)
+                process = None
             with fixture_database(backend, sqlite_path, dsn) as connection:
                 remove_failure(connection, backend, "cost_upgrade_fault")
                 install_failure(connection, backend, "legacy-000", "cost_upgrade_replay_guard", "committed batch was retried")
 
+        if backend == "postgres":
+            database = migrate()
         process, logs = start_stravia_server(stravia_binary=stravia_binary, args=args)
         wait_until_ready(base + "/api/v1/auth/state")
         session = initialize_server(base, wait_for_setup_token(logs, process), database)
@@ -135,5 +133,3 @@ def test_legacy_edited_models_keep_pins_and_resume_committed_batches(
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)

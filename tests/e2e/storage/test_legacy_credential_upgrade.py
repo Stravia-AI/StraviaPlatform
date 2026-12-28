@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from tests.common.scale_upgrade_fixture import codec_encode
 from tests.common.helpers import (
     find_free_port, http_request, initialize_server, start_stravia_server,
     configure_sqlite_upgrade, stop_stravia_server, wait_for_setup_token, wait_until_ready,
@@ -29,9 +30,8 @@ CURRENT_VALUE = "X9!ValidCleanupValue"
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])
 def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_restore(
-    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str,
+    stravia_binary: Path, storage_runtime: dict[str, Any], tmp_path: Path, backend: str, pg_upgrade,
 ) -> None:
-    schema = None
     dsn = None
     process = None
     logs: list[str] = []
@@ -46,11 +46,8 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
     placeholder = "%s" if backend == "postgres" else "?"
     try:
         if backend == "postgres":
-            schema = storage_runtime["make_isolated_schema"]("stravia_legacy_mapping_upgrade")
-            storage_runtime["run_schema_action"]("create", pg_url=storage_runtime["pg_url"], schema=schema)
-            dsn = storage_runtime["postgres_dsn_for_schema"](storage_runtime["pg_url"], schema)
+            dsn, migrate = pg_upgrade
             prepare_env["STRAVIA_STORAGE_PG_URL"] = dsn
-            database["url"] = dsn
         else:
             configure_sqlite_upgrade(tmp_path)
             prepare_env["STRAVIA_STORAGE_SQLITE_PATH"] = str(sqlite_path)
@@ -70,6 +67,11 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
                 f"VALUES('legacy-node',{placeholder},'response',6,{placeholder}) RETURNING node_pk",
                 (scope, now),
             ).fetchone()[0]
+            # 0054 将节点元数据和正文分表存储，v2 合并时两行必须齐全。
+            connection.execute(
+                f"INSERT INTO turn_node_payloads(node_pk,payload) VALUES({placeholder},{placeholder})",
+                (node, codec_encode(b'{}')),
+            )
             for reference, value, rules in [
                 (LEGACY_REFERENCE, "LegacyWord", []),
                 (RETIRED_REFERENCE, "RetiredWord", ["kingfisher.old", "removed-builtin"]),
@@ -86,6 +88,11 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
                     f"INSERT INTO turn_node_redaction_mappings(node_pk,reference) VALUES({placeholder},{placeholder})",
                     (node, reference),
                 )
+        if backend == "postgres":
+            database = migrate()
+            with fixture_database(backend, sqlite_path, dsn) as source:
+                assert source.execute("SELECT success FROM _sqlx_migrations WHERE version=55").fetchone()[0]
+            dsn = database["url"]
         base = f"http://127.0.0.1:{find_free_port()}"
         args = ["--data-dir", str(tmp_path), "--host", "127.0.0.1", "--port", base.rsplit(":", 1)[1],
                 *storage_runtime["server_args"](backend)]
@@ -102,9 +109,10 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
             assert connection.execute(
                 "SELECT reference FROM turn_node_redaction_mappings ORDER BY reference"
             ).fetchall() == [(CURRENT_REFERENCE,)]
-            assert connection.execute(
-                "SELECT success FROM _sqlx_migrations WHERE version=55"
-            ).fetchone()[0]
+            if backend == "sqlite":
+                assert connection.execute(
+                    "SELECT success FROM _sqlx_migrations WHERE version=55"
+                ).fetchone()[0]
         with echo_provider() as (url, received):
             env = {"admin": base, "proxy": base, "auth": session.auth_headers(), "mock": url}
             model = "legacy-cleanup-http"
@@ -128,5 +136,3 @@ def test_upgrade_removes_referenced_legacy_mappings_without_breaking_current_res
     finally:
         if process is not None:
             stop_stravia_server(process, logs)
-        if schema is not None:
-            storage_runtime["run_schema_action"]("drop", pg_url=storage_runtime["pg_url"], schema=schema)

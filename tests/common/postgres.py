@@ -42,7 +42,7 @@ def load_pg_url() -> str | None:
 
 
 @contextmanager
-def isolated_postgres() -> Iterator[dict[str, str]]:
+def isolated_postgres(*, builtin_locale: bool = False) -> Iterator[dict[str, str]]:
     """每次首次设置独占一个库，避免扩展和迁移记录随其他用例的 schema 一起删除。"""
     url = load_pg_url() or os.environ.get("STRAVIA_TEST_POSTGRES_URL")
     if not url:
@@ -61,7 +61,9 @@ def isolated_postgres() -> Iterator[dict[str, str]]:
     with psycopg.connect(url, autocommit=True) as admin:
         if admin.info.server_version // 10000 != 18:
             raise RuntimeError("E2E requires PostgreSQL 18")
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        create = ("CREATE DATABASE {} TEMPLATE template0 LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+                  if builtin_locale else "CREATE DATABASE {}")
+        admin.execute(sql.SQL(create).format(sql.Identifier(name)))
         try:
             yield {"backend": "postgres", "url": target}
         finally:

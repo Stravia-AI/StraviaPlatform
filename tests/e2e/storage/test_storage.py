@@ -41,7 +41,6 @@ def test_storage_backend_equivalence(storage_runtime: dict[str, object], backend
         backend,
         upstream_port=storage_runtime["upstream_port"],
         work_dir=storage_runtime["work_dir"],
-        pg_url=pg_url,
     )
 
     assert f"backend={backend}" in output
