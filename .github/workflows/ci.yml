@@ -48,7 +48,7 @@ jobs:
   changes:
     name: Detect changed scopes
     if: github.server_url != 'https://github.com'
-    runs-on: ubuntu-latest
+    runs-on: [ubuntu-24.04, x64, general]
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
@@ -194,6 +194,7 @@ jobs:
     name: Wait for reused CI run
     needs: changes
     if: github.server_url != 'https://github.com' && needs.changes.outputs.reuse == 'true'
+    # 最长等待 150 分钟，暂留主 runner，避免长期占用 chikage-develop-ci 的唯一并发槽；后续按需再评估迁移。
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -221,7 +222,7 @@ jobs:
     name: Fast checks (WebUI lint/typecheck/unit & CI scripts)
     needs: changes
     if: needs.changes.outputs.web == 'true' || needs.changes.outputs.ci_scripts == 'true' || needs.changes.outputs.full == 'true'
-    runs-on: ubuntu-latest
+    runs-on: [ubuntu-24.04, x64, general]
     container:
       image: git.stravia.cn/stravia/stravia-ci:x64
       credentials:
