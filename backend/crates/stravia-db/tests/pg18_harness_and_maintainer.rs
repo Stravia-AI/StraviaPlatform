@@ -27,8 +27,8 @@ use tokio::sync::watch;
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn partition_maintenance_survives_closed_primary() {
-    let cluster = TestClusterGuard::acquire();
-    let url = cluster.admin_url();
+    let template = TemplateDb::shared(&[]).await.expect("create TemplateDb");
+    let url = template.admin_url();
     let sep = if url.contains('?') { '&' } else { '?' };
     let config = stravia_db::PgPoolConfig::server(url)
         .with_direct_url(format!("{url}{sep}connect_timeout=5"));

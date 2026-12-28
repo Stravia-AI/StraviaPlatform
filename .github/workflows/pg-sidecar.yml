@@ -25,6 +25,7 @@ on:
         required: false
         default: false
         type: boolean
+  # Forgejo 17 的 workflow_call 只接受 inputs/outputs；注册表凭据由 release.yml 的调用 job 显式传入。
   workflow_call:
     inputs:
       pg_version:
@@ -49,9 +50,6 @@ on:
         required: false
         default: false
         type: boolean
-    secrets:
-      REGISTRY_PACKAGE_TOKEN:
-        required: false
 
 permissions:
   contents: read
