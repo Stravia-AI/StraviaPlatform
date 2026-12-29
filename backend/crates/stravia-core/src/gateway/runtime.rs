@@ -1182,27 +1182,25 @@ impl Gateway {
                         _ = interval.tick() => {}
                     }
 
-                    let now = chrono::Utc::now().timestamp_millis();
+                    let now = chrono::Utc::now();
+                    if let Some((lease, pool)) = &partitions {
+                        let days = std::num::NonZeroU32::new(maintenance.retention.days())
+                            .unwrap_or(std::num::NonZeroU32::MIN);
+                        let result = tokio::select! {
+                            _ = cancellation.cancelled() => return,
+                            result = maintenance.observation.maintain_partitions(pool, lease, now, days) => result,
+                        };
+                        if let Err(error) = result {
+                            tracing::warn!(?error, "observation partition maintenance failed; falling back to row sweep");
+                        }
+                    }
+                    let now = now.timestamp_millis();
                     let sweep = tokio::select! {
                         _ = cancellation.cancelled() => return,
                         result = maintenance.sweep_history(now) => result,
                     };
                     if let Err(error) = sweep {
                         tracing::warn!(error = ?error, "history retention sweep failed");
-                    }
-                    if let Some((lease, pool)) = &partitions {
-                        let days = std::num::NonZeroU32::new(maintenance.retention.days())
-                            .unwrap_or(std::num::NonZeroU32::MIN);
-                        if let Err(error) = stravia_observation::pg18::retention::maintain(
-                            pool,
-                            lease,
-                            chrono::Utc::now(),
-                            days,
-                        )
-                        .await
-                        {
-                            tracing::warn!(?error, "observation partition maintenance failed");
-                        }
                     }
                     if let Some(start) = start_monthly.take() {
                         let _ = start.send(());

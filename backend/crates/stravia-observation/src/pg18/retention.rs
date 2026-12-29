@@ -1,7 +1,10 @@
 //! 日表跟随动态保留期；月表预建和 GIN 清理由独立的维护循环负责。
 use chrono::{DateTime, Utc};
 use std::num::NonZeroU32;
-use stravia_db::{DbPool, LeaderRunOutcome, PartitionMaintainerConfig, PartitionMaintenancePlan};
+use stravia_db::{
+    CE_DAILY_DETACH_ORDER, DbPool, LeaderRunOutcome, PartitionMaintainerConfig,
+    PartitionMaintenancePlan,
+};
 use stravia_runtime_contract::{db::DbError, replica_lease::ReplicaLease};
 
 pub fn monthly_and_gin() -> PartitionMaintainerConfig {
@@ -24,15 +27,61 @@ fn daily_plan(days: NonZeroU32) -> PartitionMaintenancePlan {
     plan
 }
 
+pub(crate) const DAY_DDL_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// 只预建和善后；不允许通用维护器按单表拆开整日族。
+pub(crate) async fn prepare(
+    pool: &DbPool,
+    lease: &dyn ReplicaLease,
+    now: DateTime<Utc>,
+    days: NonZeroU32,
+) -> Result<(LeaderRunOutcome, DateTime<Utc>), DbError> {
+    let cutoff = now
+        .checked_sub_days(chrono::Days::new(days.get().into()))
+        .ok_or_else(|| DbError::Other("invalid retention cutoff".into()))?;
+    let mut plan = daily_plan(days);
+    plan.detach_expired_daily = false;
+    let result = pool
+        .partition_maintainer()
+        .try_run_once_as_leader(lease, &plan, now)
+        .await?;
+    Ok((result, cutoff))
+}
+
+/// 供没有运行中 Writer 的独立存储维护调用。网关必须经过
+/// `InteractionObservation::maintain_partitions` 的用量屏障与提交后失效。
 pub async fn maintain(
     pool: &DbPool,
     lease: &dyn ReplicaLease,
     now: DateTime<Utc>,
     days: NonZeroU32,
 ) -> Result<LeaderRunOutcome, DbError> {
-    pool.partition_maintainer()
-        .try_run_once_as_leader(lease, &daily_plan(days), now)
-        .await
+    let (mut result, cutoff) = prepare(pool, lease, now, days).await?;
+    if let LeaderRunOutcome::Executed(report) = &mut result {
+        let maintainer = pool.partition_maintainer();
+        let mut first_error = None;
+        for day in maintainer.expired_history_days(cutoff.date_naive()).await? {
+            match maintainer
+                .drop_history_day(day, cutoff, DAY_DDL_BUDGET)
+                .await
+            {
+                Err(error) => {
+                    tracing::warn!(%day, %error, "observation partition removal failed");
+                    first_error.get_or_insert(error);
+                }
+                Ok(None) => {}
+                Ok(Some(_)) => report.detached_partitions.extend(
+                    CE_DAILY_DETACH_ORDER
+                        .iter()
+                        .map(|parent| format!("{parent}_p{}", day.format("%Y%m%d"))),
+                ),
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

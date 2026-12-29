@@ -2,6 +2,9 @@
 use super::{Pg, source::Schema};
 use anyhow::{Result, bail, ensure};
 
+// 0013 将观测表之间的复合外键改为同日叶子约束，投影仍须使用归属日而非事件发生日。
+pub const CE_TARGET_VERSION: i64 = 13;
+
 // 与基线外键方向一致。自引用表一次 INSERT SELECT，避免跨批次依赖。
 pub const SAME:&str="settings instance_window_counts admin_identity admin_sessions projects api_keys cli_grants user_rpm_limits agent_definition_revisions
 providers provider_oauth_credentials provider_models provider_model_fingerprints provider_model_cost_rules provider_model_sync_state provider_cost_plans provider_account_holds provider_allowance_samples provider_allowance_suspensions models project_models agent_definition_configs workers model_backends model_changes web_providers worker_credentials worker_enrollment_tokens worker_models worker_model_download_jobs worker_model_license_acceptances worker_engine_spec_caches worker_telemetry_buckets worker_telemetry_gpu_buckets

@@ -173,18 +173,22 @@ impl ObservationStore {
                 })
             }
             Self::Postgres(p, _) => {
+                let cutoff = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff)
+                    .ok_or_else(|| anyhow::anyhow!("invalid retention cutoff"))?;
                 let mut tx = p.begin().await?;
                 let (rejected, rejected_max): (i64, Option<i64>) = sqlx::query_as("WITH deleted AS (
-                    DELETE FROM rejected_request_observations WHERE occurred_at<=$1 AND id IN (SELECT id FROM rejected_request_observations WHERE occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2)
+                    DELETE FROM rejected_request_observations WHERE partition_day<=$3 AND (partition_day,id) IN (SELECT partition_day,id FROM rejected_request_observations WHERE partition_day<=$3 AND occurred_at<=$1 ORDER BY occurred_at,id LIMIT $2 FOR UPDATE SKIP LOCKED)
                     RETURNING last_event_sequence) SELECT count(*), max(last_event_sequence) FROM deleted")
-                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
+                    .bind(cutoff)
                     .bind(REJECTION_BATCH_SIZE)
+                    .bind(cutoff.date_naive())
                     .fetch_one(&mut *tx).await?;
                 let rejected = u64::try_from(rejected)?;
                 // 锁住通过资格核验的父记录，直到子记录与父记录一起提交；
-                // 等待行锁后的 READ COMMITTED 重查保留已经续接的交互。
-                let interaction: Option<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE")
-                    .bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(cutoff))
+                // 整日争锁或当日仍有活跃交互时仍覆盖所有较旧日期；行锁繁忙留给下轮。
+                let interaction: Option<String> = sqlx::query_scalar("SELECT id FROM interaction_observations WHERE partition_day<=$2 AND last_active_at<=$1 AND status<>'running' ORDER BY last_active_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                    .bind(cutoff)
+                    .bind(cutoff.date_naive())
                     .fetch_optional(&mut *tx)
                     .await?;
                 remember_deleted_sequences(&mut tx, interaction.as_slice(), rejected_max).await?;

@@ -775,6 +775,62 @@ impl InteractionObservation {
             .consume(ticket)
             .map_err(anyhow::Error::new)
     }
+    fn purge_reset(&self) -> Arc<PurgeReset> {
+        Arc::new(PurgeReset {
+            pending: AtomicBool::new(false),
+            updates: self.inner.updates.clone(),
+            trace_sequence: Arc::clone(&self.inner.trace_sequence),
+        })
+    }
+
+    /// 领导副本预建后，每个完整日单独通过 Writer 的用量屏障。
+    /// 争锁失败、非完整日或仍有活跃交互均由随后的常规 sweep 行删兜底。
+    pub async fn maintain_partitions(
+        &self,
+        pool: &stravia_db::DbPool,
+        lease: &dyn stravia_runtime_contract::replica_lease::ReplicaLease,
+        now: chrono::DateTime<chrono::Utc>,
+        days: std::num::NonZeroU32,
+    ) -> anyhow::Result<()> {
+        self.flush().await?;
+        let (stravia_db::LeaderRunOutcome::Executed(_), cutoff) =
+            crate::pg18::retention::prepare(pool, lease, now, days).await?
+        else {
+            return Ok(());
+        };
+        let maintainer = pool.partition_maintainer();
+        let reset = self.purge_reset();
+        let mut first_error = None;
+        for day in maintainer.expired_history_days(cutoff.date_naive()).await? {
+            let (done, receiver) = oneshot::channel();
+            self.inner
+                .writer
+                .send(WriterCommand::Purge {
+                    expired_before: Some(cutoff.timestamp_millis()),
+                    day: Some((maintainer.clone(), day)),
+                    reset: Arc::clone(&reset),
+                    done,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?;
+            if let Err(error) = receiver
+                .await
+                .map_err(|_| anyhow::anyhow!("observation writer unavailable"))?
+            {
+                // 仅隔离单日数据库故障；用量屏障失败必须立即停止整轮。
+                if !error.is::<stravia_runtime_contract::db::DbError>() {
+                    return Err(error);
+                }
+                tracing::warn!(%day, %error, "observation partition removal failed; continuing with next day");
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     async fn purge_history(
         &self,
         expired_before: Option<i64>,
@@ -784,11 +840,7 @@ impl InteractionObservation {
             deleted_rejections: 0,
             skipped_active: 0,
         };
-        let reset = Arc::new(PurgeReset {
-            pending: AtomicBool::new(false),
-            updates: self.inner.updates.clone(),
-            trace_sequence: Arc::clone(&self.inner.trace_sequence),
-        });
+        let reset = self.purge_reset();
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
@@ -803,6 +855,7 @@ impl InteractionObservation {
                 .send(WriterCommand::Purge {
                     expired_before,
                     reset: Arc::clone(&reset),
+                    day: None,
                     done,
                 })
                 .await

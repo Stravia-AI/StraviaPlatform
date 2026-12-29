@@ -5931,6 +5931,13 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(busy.to_string().contains("55P03"), "{busy}");
+            if parent == "observation_event_contents" {
+                assert!(
+                    busy.to_string()
+                        .contains("could not obtain lock on relation \"contents\""),
+                    "{busy}"
+                );
+            }
             assert!(
                 maintainer
                     .list_child_partitions(parent)

@@ -26,6 +26,8 @@ use crate::pool::DbPool;
 pub const CE_BASELINE_V2_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0001_baseline.sql");
 
+const OBS_DETACH_SQL: &str = include_str!("../../../migrations/postgres-v2/0013_obs_detach_o1.sql");
+
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
         version: 1,
@@ -97,6 +99,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 12,
         description: "0012_tool_lineage_projection",
         sql: include_str!("../../../migrations/postgres-v2/0012_tool_lineage_projection.sql"),
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 13,
+        description: "0013_obs_detach_o1",
+        sql: OBS_DETACH_SQL,
         sha256: "",
     },
 ];
@@ -269,6 +277,21 @@ async fn run_migrations_on_locked_conn(
          VALUES ($1, $2, $3, $4)"
     );
 
+    if ledger_table == CE_MIGRATION_LEDGER_TABLE
+        && let Some(last) = migrations.last()
+    {
+        let newer: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM _stravia_migrations WHERE version > $1)")
+                .bind(last.version)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+        if newer {
+            return Err(DbError::Other(
+                "database schema is newer than this binary".into(),
+            ));
+        }
+    }
     let mut applied_versions = Vec::new();
     for (idx, migration) in migrations.iter().enumerate() {
         let computed = sha256_hex(migration.sql);
@@ -302,12 +325,33 @@ async fn run_migrations_on_locked_conn(
         }
 
         let started = Instant::now();
-        // 单事务包裹 DDL 与账本 INSERT：任一步失败整体回滚，杜绝半应用无账本状态。
+        // 顶层 DO 每四天提交叶键，再逐条核验并提交父键删除。两个会话锁跨事务持有至连接关闭。
+        let atomic_sql =
+            if ledger_table == CE_MIGRATION_LEDGER_TABLE && migration.sql == OBS_DETACH_SQL {
+                let (prepare, verify) = migration
+                    .sql
+                    .split_once("-- CE_ATOMIC_LEDGER")
+                    .ok_or_else(|| DbError::Other("missing observation FK verification".into()))?;
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(crate::PARTITION_MAINTAINER_ADVISORY_LOCK_KEY)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                crate::PartitionMaintainer::recover_pending_days(conn).await?;
+                sqlx::raw_sql(sqlx::AssertSqlSafe(prepare))
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(map_sqlx_error)?;
+                verify
+            } else {
+                migration.sql
+            };
+        // 最终检查与账本 INSERT 同事务；失败后按目录续跑，不重复删除已移除的父键。
         let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
         // 只限定 CE 基线显式命名的操作符类，不把外部 schema 加入业务 search_path。
         // btree_gin / btree_gist 的默认操作符类由 PG 按类型和访问方法查找；
         // 尚未安装的扩展仍由基线安装到当前 schema。账本始终校验原始脚本。
-        let mut ddl = std::borrow::Cow::Borrowed(migration.sql);
+        let mut ddl = std::borrow::Cow::Borrowed(atomic_sql);
         if idx == 0
             && override_first_sha256.is_some()
             && let Some(schema) = sqlx::query_scalar::<_, String>(
@@ -428,7 +472,169 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('idx_inference_runs_parent') IS NOT NULL AND EXISTS(SELECT FROM pg_constraint WHERE conrelid='inference_run_observations'::regclass AND confrelid='interaction_observations'::regclass)").fetch_one(pool.primary()).await.unwrap());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT to_regclass('idx_inference_runs_parent') IS NOT NULL
+            AND NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid='inference_run_observations'::regclass AND confrelid='interaction_observations'::regclass)
+            AND NOT EXISTS(SELECT FROM pg_inherits r WHERE r.inhparent='inference_run_observations'::regclass AND NOT EXISTS(
+                SELECT FROM pg_constraint k JOIN pg_inherits i ON i.inhrelid=k.confrelid
+                WHERE i.inhparent='interaction_observations'::regclass AND k.conrelid=r.inhrelid AND k.confdeltype='c' AND k.convalidated))").fetch_one(pool.primary()).await.unwrap());
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0013_recovers_pending_and_resumes_after_ledger_rollback() {
+        let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
+            .await
+            .unwrap();
+        apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..12],
+            Some(&ce_baseline_sha256()),
+        )
+        .await
+        .unwrap();
+        // 读者只阻塞 CONCURRENTLY 第二阶段。等目录真实出现 pending，再取消该连接的 DDL。
+        let mut reader = pool.direct().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM observation_event_contents LIMIT 1")
+            .execute(&mut *reader)
+            .await
+            .unwrap();
+        let mut ddl = pool.direct().acquire().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *ddl)
+            .await
+            .unwrap();
+        let child: String = sqlx::query_scalar("SELECT min(inhrelid::regclass::text) FROM pg_inherits WHERE inhparent='observation_event_contents'::regclass").fetch_one(&mut *ddl).await.unwrap();
+        validate_sql_identifier("child", &child).unwrap();
+        let detach = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE observation_event_contents DETACH PARTITION {child} CONCURRENTLY"
+        )))
+        .execute(&mut *ddl);
+        let maintainer = pool.partition_maintainer();
+        let cancel = async {
+            while maintainer
+                .list_pending_detach_partitions("observation_event_contents")
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                    .bind(pid)
+                    .fetch_one(pool.direct())
+                    .await
+                    .unwrap()
+            );
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(detach, cancel)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .unwrap_err()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .as_deref(),
+            Some("57014")
+        );
+        reader.rollback().await.unwrap();
+        drop(ddl);
+        // 迁移启动阶段汇总器尚未启动，待汇总行不能阻断旧 pending 的善后。
+        sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES (3,'pending',to_date(right($1,8),'YYYYMMDD')::timestamp AT TIME ZONE 'UTC','{}')").bind(&child).execute(pool.direct()).await.unwrap();
+        sqlx::query(
+            "ALTER TABLE _stravia_migrations ADD CONSTRAINT stop_cutover CHECK(version < 13)",
+        )
+        .execute(pool.direct())
+        .await
+        .unwrap();
+        let error = apply_ce_baseline(&pool).await.unwrap_err();
+        assert!(error.to_string().contains("stop_cutover"), "{error}");
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NULL")
+                .bind(child)
+                .fetch_one(pool.direct())
+                .await
+                .unwrap()
+        );
+        let counts = || {
+            sqlx::query_as::<_,(i64,i64,i64)>("SELECT (SELECT max(version) FROM _stravia_migrations),
+            count(*) FILTER(WHERE conrelid='observation_events'::regclass AND contype='f' AND conparentid=0),
+            count(*) FILTER(WHERE conname LIKE 'fk_obs_%' AND convalidated) FROM pg_constraint").fetch_one(pool.direct())
+        };
+        let (version, parents, leaves) = counts().await.unwrap();
+        assert_eq!((version, parents), (12, 0));
+        assert!(leaves > 4 * 17);
+        // 此时已经没有内部父键。续跑仍须重建缺失的叶键，不能直接补写账本。
+        sqlx::raw_sql("DO $$ DECLARE leaf regclass; BEGIN
+            SELECT inhrelid INTO leaf FROM pg_inherits WHERE inhparent='observation_events'::regclass LIMIT 1;
+            EXECUTE format('ALTER TABLE %s DROP CONSTRAINT fk_obs_interaction_id',leaf);
+        END $$;").execute(pool.direct()).await.unwrap();
+        assert_eq!(counts().await.unwrap(), (12, 0, leaves - 1));
+        sqlx::query("ALTER TABLE _stravia_migrations DROP CONSTRAINT stop_cutover")
+            .execute(pool.direct())
+            .await
+            .unwrap();
+        apply_ce_baseline(&pool).await.unwrap();
+        assert_eq!(counts().await.unwrap(), (13, 0, leaves));
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0013_resumes_after_one_parent_drop() {
+        let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
+            .await
+            .unwrap();
+        apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..12],
+            Some(&ce_baseline_sha256()),
+        )
+        .await
+        .unwrap();
+        let state = || {
+            sqlx::query_as::<_,(i64,i64,i64)>("WITH family AS (SELECT to_regclass(t) AS id FROM unnest($1::text[]) t)
+            SELECT (SELECT max(version) FROM _stravia_migrations),
+                   count(*) FILTER (WHERE conrelid IN (SELECT id FROM family) AND confrelid IN (SELECT id FROM family)),
+                   count(*) FILTER (WHERE conname LIKE 'fk_obs_%' AND convalidated)
+            FROM pg_constraint WHERE contype='f' AND conparentid=0")
+            .bind(crate::CE_DAILY_PARTITION_TABLES).fetch_one(pool.direct())
+        };
+        assert_eq!(state().await.unwrap(), (12, 17, 0));
+        // 第二次 DROP 强制报错：只允许第一条父键消失，不得提前登记版本。
+        sqlx::raw_sql("CREATE SEQUENCE drop_attempt;
+            CREATE FUNCTION interrupt_fk_cutover() RETURNS event_trigger LANGUAGE plpgsql AS $$
+            BEGIN IF nextval('drop_attempt')=2 THEN RAISE EXCEPTION 'stop second parent'; END IF; END $$;
+            CREATE EVENT TRIGGER interrupt_cutover ON sql_drop WHEN TAG IN ('ALTER TABLE') EXECUTE FUNCTION interrupt_fk_cutover();")
+            .execute(pool.direct()).await.unwrap();
+        let error = apply_ce_baseline(&pool).await.unwrap_err();
+        assert!(error.to_string().contains("stop second parent"), "{error}");
+        let (version, parents, leaves) = state().await.unwrap();
+        assert_eq!((version, parents), (12, 16));
+        assert_eq!(leaves, 17 * 9);
+        sqlx::query("DROP EVENT TRIGGER interrupt_cutover")
+            .execute(pool.direct())
+            .await
+            .unwrap();
+        apply_ce_baseline(&pool).await.unwrap();
+        assert_eq!(state().await.unwrap(), (13, 0, leaves));
+        assert!(pool.check_ce_migrations_applied().await.unwrap());
+    }
+
+    #[test]
+    fn detach_sql_has_one_atomic_ledger_boundary() {
+        assert_eq!(OBS_DETACH_SQL.matches("-- CE_ATOMIC_LEDGER").count(), 1);
     }
 
     #[test]
@@ -438,7 +644,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=12)
+                .eq(1..=13)
         );
     }
 

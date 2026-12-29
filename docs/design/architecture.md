@@ -25,11 +25,15 @@ Stravia 是面向 AI 编程客户端与智能体应用的本地运行、自托�
 | `stravia-web-access` / `stravia-web-access-contract` | 公共资源读取与外部 [Web Provider](web-access-providers.md) 契约 |
 | `stravia-server` / `stravia-desktop` / `stravia-webui` | HTTP transport、桌面原生集成与共用管理界面 |
 
-按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0012`；存储与派生缓存见[数据布局](data-layout-performance.md)。
+按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0013`；存储与派生缓存见[数据布局](data-layout-performance.md)。
 
 观测准入事务在 Interaction 行维护 `tool_lineage_tip`。只有从首个 Run 开始、每次都接续当前末端的交互，才能在该末端按工具 ID 直接查本交互事件。分叉或旧数据保留空值，非末端和无证明的查询按父链接回溯。跨交互仍需校验父 Run 与 Principal。清理以整个交互为单位；若引入交互内部单独删除或重挂 Run 的路径，必须在同一事务中先清空该证明。等待判定仅收集等待中 Run 的调用及同交互内同 ID 的全部证据，不改变历史事件读取。
 
 实例窗口按 32 片保存毫秒前缀，分钟桶只用于汇总。升级到 `0010_window_shards.sql` 前必须排空并停止全部旧写者，预留重建主键和唯一索引的空间与表锁时间；旧前缀归入 0 片，不能混跑或直接回退旧二进制。各片独立排队，合计最多使用主池一半连接（最少 1 条）。强制模式接近上限时按片号升序锁全片并重新核验策略和时间；同一实例须统一切换所有写者的模式。
+
+升级 `0013` 前须停掉所有旧写者和分区维护器（不支持混跑），并为迁移连接保留临时视图权限。由 CE 迁移器持维护锁，先按逆依赖顺序善后未完成的卸载，再每四天提交一批叶外键。每条父外键在其全部同日叶外键验证通过后单独删除并提交；确认已无内部父外键后才写迁移账本。中断后重新启动同版迁移器会重验完整拓扑，跳过已删除的父外键。不要把整个脚本包在单一事务里。单条父外键仍会递归锁定存量叶子和依赖对象，应在同规模副本实测共享锁容量并预留停机窗口。
+
+观测历史按 UTC 归属日共分区。自 `0013` 起，12 张日表间的复合外键指向同日叶子，保留级联删除；事件正文到 `contents` 的外键仍限制删除。跨日 `parent_run_id` 是软引用。预建和 v1 导入必须按依赖顺序建齐日族。预建时遇到缺少同日约束的旧叶子会报错，导入结束时按父表分组并行验证叶子外键。保留期维护只在整个日族到期时按逆序原子删除叶子，同时推进事件水位并标记正文 GC 候选；争锁或仍有活跃交互时回退到逐行清理。此设计不消除无日期查询的跨分区规划开销。
 
 v0.8.x 实例必须先升级到 v0.9.0，再升级到后续版本。v0.9.0 是最后一个内置 SQLite 自动迁移的版本；旧 PostgreSQL 库通过 `stravia-tools migrate-v2` 离线迁移。v0.9.0 发布后将移除 SQLite 和旧 PostgreSQL 的 v1 迁移链。
 关闭宿主时先停止新请求并取消 Gateway 后台任务，再排空 HTTP，最后关闭观测与缓存；手动同步可能在等待同一后台任务，不能等 HTTP 排空后才请求取消。

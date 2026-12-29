@@ -340,6 +340,96 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_writer_falls_back_for_active_day_and_invalidates_after_drop() -> anyhow::Result<()>
+    {
+        use crate::interaction_observation::InteractionObservation;
+        use stravia_runtime_contract::replica_lease::{
+            ReplicaLease, ReplicaLeaseRegistration, ReplicaRole,
+        };
+        let dir = tempfile::tempdir()?;
+        let (_template, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().to_path_buf(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        let lease = db.pool().replica_lease(ReplicaLeaseRegistration::new(
+            "writer",
+            ReplicaRole::Gateway,
+        ));
+        lease.acquire().await?;
+        let now = chrono::Utc::now();
+        let day = now.date_naive().pred_opt().unwrap();
+        sqlx::query("INSERT INTO interaction_observations(partition_day,id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            SELECT $1,id,'reader',id,id,'route',status,$1::date,$1::date FROM (VALUES ('old','completed'),('active','running')) AS t(id,status)")
+            .bind(day).execute(&pool).await?;
+        observation
+            .inner
+            .live_content
+            .replace(block("active", 1, "body"));
+        let maintain = || {
+            observation.maintain_partitions(
+                db.pool(),
+                &lease,
+                now + chrono::TimeDelta::days(1),
+                std::num::NonZeroU32::MIN,
+            )
+        };
+        maintain().await?;
+        let mut stream = observation.subscribe_live("active".into());
+        assert!(
+            matches!(stream.next().await, Some(ObservationUpdate::LiveSnapshot { blocks }) if blocks.len()==1)
+        );
+        let rows = observation
+            .purge_history(Some(now.timestamp_millis()))
+            .await?;
+        assert_eq!(rows.deleted_interactions, 1);
+        sqlx::query("UPDATE interaction_observations SET status='completed' WHERE id='active'")
+            .execute(&pool)
+            .await?;
+        // 更早的一天被独立读者占用，不应打断后续日期的清理和 live 失效。
+        let earlier = day.pred_opt().unwrap();
+        for spec in stravia_db::CE_DAILY_PARTITION_SPECS {
+            db.pool()
+                .partition_maintainer()
+                .ensure_import_partitions(spec, &[earlier])
+                .await?;
+        }
+        let mut reader = pool.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT 1 FROM observation_events_p{} LIMIT 1",
+            earlier.format("%Y%m%d")
+        )))
+        .execute(&mut *reader)
+        .await?;
+        let busy = maintain().await.unwrap_err();
+        assert!(busy.to_string().contains("55P03"), "{busy}");
+        reader.rollback().await?;
+        assert!(
+            matches!(observation.subscribe_live("active".into()).next().await, Some(ObservationUpdate::LiveSnapshot { blocks }) if blocks.is_empty())
+        );
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NULL")
+                .bind(format!(
+                    "interaction_observations_p{}",
+                    day.format("%Y%m%d")
+                ))
+                .fetch_one(&pool)
+                .await?
+        );
+        lease.release().await?;
+        observation.shutdown().await;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn scoped_snapshot_and_slow_consumer_receive_latest_without_unrelated_body() {
         let state = LiveState::default();
         state.replace(block("a", 1, "first"));

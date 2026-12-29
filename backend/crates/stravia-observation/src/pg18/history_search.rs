@@ -521,9 +521,8 @@ impl HistorySearchIndexBackend for PgTsvectorSearchBackend {
                 .contains(&child)
             {
                 // 不按表名猜测孤表归属；只有目录确认仍隶属于白名单父表时才善后。
-                maintainer.finalize_pending_detach(parent, &child).await?;
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {child}")))
-                    .execute(self.pool.direct())
+                maintainer
+                    .finalize_and_drop_partition(parent, &child)
                     .await?;
             }
         }

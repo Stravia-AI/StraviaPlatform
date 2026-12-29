@@ -429,6 +429,7 @@ pub(super) enum WriterCommand {
     Purge {
         expired_before: Option<i64>,
         reset: Arc<super::PurgeReset>,
+        day: Option<(stravia_db::PartitionMaintainer, chrono::NaiveDate)>,
         done: oneshot::Sender<anyhow::Result<PurgeProgress>>,
     },
     ClientCompletion {
@@ -2005,6 +2006,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 Some(WriterCommand::Purge {
                     expired_before,
                     reset,
+                    day,
                     done,
                 }) => {
                     commit_buffered_completions(
@@ -2022,7 +2024,15 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     let result = async {
                         let (removed, counts, has_more) = match expired_before {
                             Some(at) => {
-                                let batch = store.purge_expired_batch(at).await?;
+                                let batch = if let Some((maintainer, day)) = &day {
+                                    let cutoff = chrono::DateTime::from_timestamp_millis(at)
+                                        .ok_or_else(|| anyhow::anyhow!("invalid retention cutoff"))?;
+                                    let (removed_interactions, removed_rejections) = maintainer
+                                        .drop_history_day(*day, cutoff, crate::pg18::retention::DAY_DDL_BUDGET).await?.unwrap_or_default();
+                                    super::retention::RetentionBatch { removed_interactions, removed_rejections, has_more: false }
+                                } else {
+                                    store.purge_expired_batch(at).await?
+                                };
                                 let counts = ClearHistoryResult {
                                     deleted_interactions: batch.removed_interactions.len() as u64,
                                     deleted_rejections: batch.removed_rejections,
@@ -2050,7 +2060,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                             attribution.clear_tail();
                             store.remove_orphan_manifests().await?;
                         }
-                        if !has_more && expired_before.is_some() {
+                        if !has_more && expired_before.is_some() && day.is_none() {
                             store.remove_orphan_manifests().await?;
                         }
                         Ok::<_, anyhow::Error>(PurgeProgress {

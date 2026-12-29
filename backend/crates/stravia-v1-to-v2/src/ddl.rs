@@ -1,5 +1,5 @@
 //! 仅在空目标刚装好基线时捕获目录定义。保留主键、唯一性及排斥约束；
-//! 分区由父表递归重建。失败目标不可复用，绝不向已有部署应用这些 DDL。
+//! 父级约束递归重建，同日叶子的独立外键逐个恢复。失败目标不可复用，绝不向已有部署应用这些 DDL。
 use crate::{DbPool, MigrationStage, Pg, Progress, exec, workers};
 use anyhow::{Context, Result};
 
@@ -29,12 +29,21 @@ async fn restored_catalog_matches_baseline() -> Result<()> {
         .collect::<Vec<_>>();
     let ddl = Deferred::take(&mut db, &tables).await?;
     assert!(catalog(&mut db).await?.len() < before.len());
+    let mut validating_events = false;
     ddl.restore(
         &pool,
         &mut db,
-        &mut Progress::new(&AtomicBool::new(false), |_| {}),
+        &mut Progress::new(&AtomicBool::new(false), |event| {
+            if matches!(event.stage, MigrationStage::ValidateFk)
+                && event.message == "observation_events"
+                && event.total.is_some()
+            {
+                validating_events = true;
+            }
+        }),
     )
     .await?;
+    assert!(validating_events);
     let after = catalog(&mut db).await?;
     assert_eq!(before.len(), after.len());
     for (a, b) in before.iter().zip(after) {
@@ -46,7 +55,7 @@ pub struct Deferred {
     indexes: Jobs,
     add: Jobs,
     validate: Jobs,
-    empty_tables: Vec<(String, String)>,
+    direct_constraints: Vec<(String, String)>,
 }
 impl Deferred {
     pub async fn take(db: &mut Pg, tables: &[&'static str]) -> Result<Self> {
@@ -54,11 +63,17 @@ impl Deferred {
             indexes: Jobs::new(),
             add: Jobs::new(),
             validate: Jobs::new(),
-            empty_tables: Vec::new(),
+            direct_constraints: Vec::new(),
         };
-        let fks:Vec<(String,String,String)>=sqlx::query_as("SELECT c.relname::text,quote_ident(k.conname),pg_get_constraintdef(k.oid) FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND k.contype='f' AND k.conparentid=0 AND NOT c.relispartition ORDER BY k.oid").fetch_all(&mut *db).await?;
+        let fks: Vec<(String,String,String,String)> = sqlx::query_as(
+            "SELECT c.relname::text, coalesce(p.relname,c.relname)::text, quote_ident(k.conname),pg_get_constraintdef(k.oid)
+             FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid
+             LEFT JOIN pg_inherits i ON i.inhrelid=c.oid AND c.relispartition
+             LEFT JOIN pg_class p ON p.oid=i.inhparent
+             WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND k.contype='f' AND k.conparentid=0 ORDER BY k.oid"
+        ).fetch_all(&mut *db).await?;
         let indexes:Vec<(String,String,String)>=sqlx::query_as("SELECT c.relname::text,quote_ident(i.relname),pg_get_indexdef(i.oid) FROM pg_index x JOIN pg_class c ON c.oid=x.indrelid JOIN pg_class i ON i.oid=x.indexrelid WHERE c.relnamespace=quote_ident(current_schema())::regnamespace AND NOT c.relispartition AND NOT x.indisunique AND NOT x.indisexclusion ORDER BY i.oid").fetch_all(&mut *db).await?;
-        for (name, key, def) in fks {
+        for (name, parent, key, def) in fks {
             anyhow::ensure!(
                 name.bytes()
                     .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit()),
@@ -67,19 +82,20 @@ impl Deferred {
             exec(db, format!("ALTER TABLE {name} DROP CONSTRAINT {key}"))
                 .await
                 .with_context(|| crate::at_table("dropping references for", &name))?;
-            if let Some(&table) = tables.iter().find(|&&t| t == name) {
+            // 叶子按导入父表组织进度与并行任务，但 SQL 始终作用于原叶子。
+            if let Some(&table) = tables.iter().find(|&&t| t == parent) {
                 result.add.entry(table).or_default().push(format!(
-                    "ALTER TABLE {table} ADD CONSTRAINT {key} {def} NOT VALID"
+                    "ALTER TABLE {name} ADD CONSTRAINT {key} {def} NOT VALID"
                 ));
                 result
                     .validate
                     .entry(table)
                     .or_default()
-                    .push(format!("ALTER TABLE {table} VALIDATE CONSTRAINT {key}"));
+                    .push(format!("ALTER TABLE {name} VALIDATE CONSTRAINT {key}"));
             } else {
-                // 基线新增空表也会阻挡被引用表 TRUNCATE；恢复时直接校验空表。
+                // 非导入空表直接恢复。
                 let sql = format!("ALTER TABLE {name} ADD CONSTRAINT {key} {def}");
-                result.empty_tables.push((name, sql));
+                result.direct_constraints.push((name, sql));
             }
         }
         for (name, key, def) in indexes {
@@ -106,11 +122,15 @@ impl Deferred {
         // ADD 在两侧取强锁，串行注册后再按子表并行校验，避免交叉引用死锁。
         for (table, statements) in self.add {
             progress.emit(MigrationStage::ValidateFk, 0, None, table)?;
-            exec(db, statements.join(";"))
-                .await
-                .with_context(|| crate::at_table("restoring references for", table))?;
+            // 不把同一父表的全部历史日期塞入一个事务。
+            for batch in statements.chunks(16) {
+                progress.check()?;
+                exec(db, batch.join(";"))
+                    .await
+                    .with_context(|| crate::at_table("restoring references for", table))?;
+            }
         }
-        for (table, sql) in self.empty_tables {
+        for (table, sql) in self.direct_constraints {
             progress.check()?;
             exec(db, sql)
                 .await

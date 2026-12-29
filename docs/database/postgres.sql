@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0012
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0013
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0012 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0013 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -18156,11 +18156,1227 @@ ALTER TABLE ONLY public.credential_custom_rules
 
 
 --
--- Name: credential_mapping_reuses credential_mapping_reuses_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: credential_mapping_reuses_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE public.credential_mapping_reuses
-    ADD CONSTRAINT credential_mapping_reuses_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
+ALTER TABLE ONLY public.credential_mapping_reuses_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: credential_mapping_reuses_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.credential_mapping_reuses_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_interactions_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_interactions_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: history_search_segments_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.history_search_segments_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: inference_run_observations_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.inference_run_observations_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261228 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261228
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261229 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261229
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261230 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261230
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261231 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261231
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270101 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270101
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270102 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270102
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270103 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270103
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270104 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270104
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270105 fk_obs_interaction_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270105
+    ADD CONSTRAINT fk_obs_interaction_id FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261228 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261228
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261229 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261229
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261230 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261230
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261231 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261231
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270101 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270101
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270102 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270102
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270103 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270103
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270104 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270104
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270105 fk_obs_model_turn_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270105
+    ADD CONSTRAINT fk_obs_model_turn_id FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261228 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261228
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261229 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261229
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261230 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261230
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261231 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261231
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270101 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270101
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270102 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270102
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270103 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270103
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270104 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270104
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270105 fk_obs_rejection_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270105
+    ADD CONSTRAINT fk_obs_rejection_id FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261228 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261228
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261229 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261229
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261230 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261230
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20261231 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20261231
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270101 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270101
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270102 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270102
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270103 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270103
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270104 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270104
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_turn_observations_p20270105 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_turn_observations_p20270105
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261228 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261228
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261229 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261229
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261230 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261230
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20261231 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20261231
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270101 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270101
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270102 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270102
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270103 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270103
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270104 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270104
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_ephemeral_refs_p20270105 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_ephemeral_refs_p20270105
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261228 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261228
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261229 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261229
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261230 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261230
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20261231 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20261231
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270101 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270101
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270102 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270102
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270103 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270103
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270104 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270104
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_events_p20270105 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_events_p20270105
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261228 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261228
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261229 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261229
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261230 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261230
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20261231 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20261231
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270101 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270101
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270102 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270102
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270103 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270103
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270104 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270104
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_tail_sources_p20270105 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_sources_p20270105
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261228 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261228
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261228(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261229 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261229
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261229(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261230 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261230
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261230(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20261231 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20261231
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20261231(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270101 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270101
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270101(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270102 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270102
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270102(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270103 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270103
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270103(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270104 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270104
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270104(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: target_attempt_observations_p20270105 fk_obs_run_id; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.target_attempt_observations_p20270105
+    ADD CONSTRAINT fk_obs_run_id FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations_p20270105(partition_day, id) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20261228 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20261228
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20261228(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20261229 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20261229
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20261229(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20261230 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20261230
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20261230(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20261231 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20261231
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20261231(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20270101 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20270101
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20270101(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20270102 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20270102
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20270102(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20270103 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20270103
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20270103(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20270104 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20270104
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20270104(sequence, partition_day) ON DELETE CASCADE;
+
+
+--
+-- Name: observation_event_contents_p20270105 fk_obs_sequence; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_event_contents_p20270105
+    ADD CONSTRAINT fk_obs_sequence FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events_p20270105(sequence, partition_day) ON DELETE CASCADE;
 
 
 --
@@ -18177,30 +19393,6 @@ ALTER TABLE ONLY public.history_marker_contents
 
 ALTER TABLE ONLY public.history_marker_contents
     ADD CONSTRAINT history_marker_contents_reference_fkey FOREIGN KEY (reference) REFERENCES public.history_markers(reference) ON DELETE CASCADE;
-
-
---
--- Name: history_search_interactions history_search_interactions_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.history_search_interactions
-    ADD CONSTRAINT history_search_interactions_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: history_search_segments history_search_segments_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.history_search_segments
-    ADD CONSTRAINT history_search_segments_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: inference_run_observations inference_run_observations_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.inference_run_observations
-    ADD CONSTRAINT inference_run_observations_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
 
 
 --
@@ -18225,22 +19417,6 @@ ALTER TABLE ONLY public.model_backends
 
 ALTER TABLE ONLY public.model_backends
     ADD CONSTRAINT model_backends_worker_id_fkey FOREIGN KEY (worker_id) REFERENCES public.workers(id) ON DELETE RESTRICT;
-
-
---
--- Name: model_turn_observations model_turn_observations_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.model_turn_observations
-    ADD CONSTRAINT model_turn_observations_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: model_turn_observations model_turn_observations_partition_day_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.model_turn_observations
-    ADD CONSTRAINT model_turn_observations_partition_day_run_id_fkey FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations(partition_day, id) ON DELETE CASCADE;
 
 
 --
@@ -18284,75 +19460,11 @@ ALTER TABLE ONLY public.native_compactions
 
 
 --
--- Name: observation_ephemeral_refs observation_ephemeral_refs_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_ephemeral_refs
-    ADD CONSTRAINT observation_ephemeral_refs_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: observation_ephemeral_refs observation_ephemeral_refs_partition_day_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_ephemeral_refs
-    ADD CONSTRAINT observation_ephemeral_refs_partition_day_run_id_fkey FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
 -- Name: observation_event_contents observation_event_contents_content_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE public.observation_event_contents
     ADD CONSTRAINT observation_event_contents_content_id_fkey FOREIGN KEY (content_id) REFERENCES public.contents(id) ON DELETE RESTRICT;
-
-
---
--- Name: observation_event_contents observation_event_contents_sequence_partition_day_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_event_contents
-    ADD CONSTRAINT observation_event_contents_sequence_partition_day_fkey FOREIGN KEY (sequence, partition_day) REFERENCES public.observation_events(sequence, partition_day) ON DELETE CASCADE;
-
-
---
--- Name: observation_events observation_events_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_events
-    ADD CONSTRAINT observation_events_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: observation_events observation_events_partition_day_rejection_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_events
-    ADD CONSTRAINT observation_events_partition_day_rejection_id_fkey FOREIGN KEY (partition_day, rejection_id) REFERENCES public.rejected_request_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: observation_events observation_events_partition_day_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_events
-    ADD CONSTRAINT observation_events_partition_day_run_id_fkey FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: observation_tail_sources observation_tail_sources_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_tail_sources
-    ADD CONSTRAINT observation_tail_sources_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: observation_tail_sources observation_tail_sources_partition_day_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.observation_tail_sources
-    ADD CONSTRAINT observation_tail_sources_partition_day_run_id_fkey FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations(partition_day, id) ON DELETE CASCADE;
 
 
 --
@@ -18489,30 +19601,6 @@ ALTER TABLE ONLY public.provider_oauth_credentials
 
 ALTER TABLE ONLY public.public_tool_executions
     ADD CONSTRAINT public_tool_executions_marker_reference_fkey FOREIGN KEY (marker_reference) REFERENCES public.history_markers(reference) ON DELETE RESTRICT;
-
-
---
--- Name: target_attempt_observations target_attempt_observations_partition_day_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.target_attempt_observations
-    ADD CONSTRAINT target_attempt_observations_partition_day_interaction_id_fkey FOREIGN KEY (partition_day, interaction_id) REFERENCES public.interaction_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: target_attempt_observations target_attempt_observations_partition_day_model_turn_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.target_attempt_observations
-    ADD CONSTRAINT target_attempt_observations_partition_day_model_turn_id_fkey FOREIGN KEY (partition_day, model_turn_id) REFERENCES public.model_turn_observations(partition_day, id) ON DELETE CASCADE;
-
-
---
--- Name: target_attempt_observations target_attempt_observations_partition_day_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE public.target_attempt_observations
-    ADD CONSTRAINT target_attempt_observations_partition_day_run_id_fkey FOREIGN KEY (partition_day, run_id) REFERENCES public.inference_run_observations(partition_day, id) ON DELETE CASCADE;
 
 
 --

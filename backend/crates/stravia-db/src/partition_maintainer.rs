@@ -1,16 +1,18 @@
-//! PostgreSQL 18 声明式范围分区探测、滚动预建、GIN pending list 清理与无锁并发卸载维护器。
+//! PostgreSQL 18 声明式范围分区探测、滚动预建、GIN pending list 清理与原子卸载维护器。
 //!
 //! 严格遵循 D3、§6.3 与 §6.7 工程要点：
 //! - 全部 18 张社区版分区表与 3 张专业版分区表严禁定义 `DEFAULT` 分区；
 //! - `CREATE TABLE child PARTITION OF parent` 在 PG 18 中不会继承父表列级 `attstattarget`，
 //!   因此新建子分区后自动按 `PartitionSpec::skewed_columns` 补发 `SET STATISTICS 1000` 并 `ANALYZE`
 //!   （CE 表与 EE `ee_wallet_ledger` 等扩展表共用同一可扩展规格声明，不再硬编码）；
-//! - 事件及其内容分区在同一事务内预锁外键依赖、卸载并删除；其余分区按逆向 FK 顺序执行 `DETACH PARTITION ... CONCURRENTLY`
+//! - 按逆向 FK 顺序在同一事务内卸载并删除分区
 //!   （`CE_DAILY_DETACH_ORDER` / `CE_MONTHLY_DETACH_ORDER`，支持注入专业版扩展顺序）；
 //! - 后台运行器 [`PartitionMaintainer::run_until_shutdown`] 每轮巡检前先检查 `pg_inherits.inhdetachpending`
 //!   并对半卸载子表执行 `DETACH PARTITION ... FINALIZE` 善后；同时通过 `pg_inherits` 枚举叶子子分区的
 //!   真实 GIN 索引执行 `SELECT gin_clean_pending_list($1::regclass)`（严禁对分区父表虚拟索引调用）；
 //! - 多副本环境下结合 [`ReplicaLease`] 确定性主选举与 detached 连接非阻塞咨询锁双重保障单活执行 DDL。
+
+mod drop_day;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -114,7 +116,7 @@ pub const CE_DAILY_PARTITION_SPECS: &[PartitionSpec] = &[
     PartitionSpec::daily("history_search_segments", "partition_day", 7, Some(30), ""),
 ];
 
-/// 社区版 12 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载，保证 O(1) 分区剪枝零阻塞）。
+/// 社区版 12 张按日分区表的逆向 FK 安全卸载顺序（子表先于父表卸载）。
 pub const CE_DAILY_DETACH_ORDER: &[&str] = &[
     "observation_event_contents",
     "observation_events",
@@ -213,6 +215,8 @@ pub struct GinPendingCleanupReport {
 pub struct PartitionMaintenancePlan {
     pub daily_specs: Vec<PartitionSpec>,
     pub monthly_specs: Vec<PartitionSpec>,
+    /// 只控制步骤 4，步骤 1 始终按逆拓扑恢复半卸载。
+    pub detach_expired_daily: bool,
     pub daily_detach_order: Vec<&'static str>,
     pub monthly_detach_order: Vec<&'static str>,
     pub gin_parent_tables: Vec<&'static str>,
@@ -232,6 +236,7 @@ impl PartitionMaintenancePlan {
         Self {
             daily_specs: CE_DAILY_PARTITION_SPECS.to_vec(),
             monthly_specs: CE_MONTHLY_PARTITION_TABLES.to_vec(),
+            detach_expired_daily: true,
             daily_detach_order: CE_DAILY_DETACH_ORDER.to_vec(),
             monthly_detach_order: CE_MONTHLY_DETACH_ORDER.to_vec(),
             gin_parent_tables: CE_GIN_PARTITION_TABLES.to_vec(),
@@ -244,6 +249,7 @@ impl PartitionMaintenancePlan {
         Self {
             daily_specs: Vec::new(),
             monthly_specs: Vec::new(),
+            detach_expired_daily: true,
             daily_detach_order: Vec::new(),
             monthly_detach_order: Vec::new(),
             gin_parent_tables: Vec::new(),
@@ -424,7 +430,7 @@ pub struct PartitionRunnerSummary {
     pub last_report: Option<PartitionMaintenanceReport>,
 }
 
-/// 声明式分区探测、滚动预建、GIN 清理、无锁卸载与多副本后台运行维护器。
+/// 声明式分区探测、滚动预建、GIN 清理、原子卸载与多副本后台运行维护器。
 #[derive(Clone)]
 pub struct PartitionMaintainer {
     pool: PgPool,
@@ -494,31 +500,25 @@ impl PartitionMaintainer {
         &self,
         parent_table: &str,
     ) -> Result<Vec<String>, DbError> {
-        validate_sql_identifier("parent_table", parent_table)?;
-        let rows = sqlx::query(
-            "SELECT c.relname \
-             FROM pg_inherits i \
-             JOIN pg_class p ON p.oid = i.inhparent \
-             JOIN pg_class c ON c.oid = i.inhrelid \
-             JOIN pg_namespace n ON n.oid = p.relnamespace \
-             WHERE p.relname = $1 \
-               AND n.nspname = current_schema() \
-               AND i.inhdetachpending \
-             ORDER BY c.relname ASC",
-        )
-        .bind(parent_table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
+        Self::pending_on_connection(&mut conn, parent_table).await
+    }
 
-        let mut pending = Vec::with_capacity(rows.len());
-        for row in rows {
-            pending.push(
-                row.try_get::<String, _>("relname")
-                    .map_err(map_sqlx_error)?,
-            );
-        }
-        Ok(pending)
+    async fn pending_on_connection(
+        conn: &mut sqlx::PgConnection,
+        parent: &str,
+    ) -> Result<Vec<String>, DbError> {
+        validate_sql_identifier("parent_table", parent)?;
+        sqlx::query_scalar(
+            "SELECT c.relname::text FROM pg_inherits i
+            JOIN pg_class p ON p.oid=i.inhparent JOIN pg_class c ON c.oid=i.inhrelid
+            WHERE p.relname=$1 AND p.relnamespace=quote_ident(current_schema())::regnamespace
+              AND i.inhdetachpending ORDER BY c.relname",
+        )
+        .bind(parent)
+        .fetch_all(conn)
+        .await
+        .map_err(map_sqlx_error)
     }
 
     /// 恢复被中断的半卸载分区（`ALTER TABLE <parent> DETACH PARTITION <child> FINALIZE`）。
@@ -536,6 +536,15 @@ impl PartitionMaintainer {
             .await
             .map_err(map_sqlx_error)?;
         Ok(())
+    }
+
+    /// 维护器恢复遗留半卸载时必须把 FINALIZE 和 DROP 作为一个事务提交。
+    pub async fn finalize_and_drop_partition(
+        &self,
+        parent_table: &str,
+        child_table: &str,
+    ) -> Result<(), DbError> {
+        self.drop_partition(parent_table, child_table, true).await
     }
 
     /// 通过 `pg_inherits` 枚举指定分区父表所有活跃**叶子子分区**上的真实 GIN 索引（`relkind = 'i'`）。
@@ -672,6 +681,31 @@ impl PartitionMaintainer {
                 .await
                 .map_err(map_sqlx_error)?;
 
+            // IF NOT EXISTS 也可能输给旧维护器；无论是否新建，都核对同日目标、列序和级联。
+            let expected = observation_leaf_constraints(
+                spec.parent_table,
+                &cursor.format("%Y%m%d").to_string(),
+            );
+            if !expected.is_empty() {
+                let verified: Vec<String> = sqlx::query_scalar(
+                    "SELECT pg_get_constraintdef(k.oid) FROM pg_constraint k
+                    JOIN pg_inherits i ON i.inhrelid=k.conrelid AND i.inhparent=to_regclass($2)
+                    WHERE k.conrelid=to_regclass($1) AND k.contype='f' AND k.conparentid=0
+                      AND k.convalidated AND k.conenforced AND NOT i.inhdetachpending",
+                )
+                .bind(&child)
+                .bind(spec.parent_table)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(map_sqlx_error)?;
+                for (_, definition) in expected {
+                    if !verified.contains(&definition) {
+                        return Err(DbError::Other(format!(
+                            "missing validated observation FK on {child}: {definition}"
+                        )));
+                    }
+                }
+            }
             self.apply_skewed_statistics_and_analyze(&child, spec.skewed_columns, !existed)
                 .await?;
             ensured.push(child);
@@ -711,63 +745,13 @@ impl PartitionMaintainer {
         Ok(ensured)
     }
 
-    /// 事件分区须与清理水位原子提交；其他分区使用 `DETACH PARTITION ... CONCURRENTLY`。
+    /// 与在线流量争锁时快速失败；卸载、事件水位、正文入队和删除原子提交。
     pub async fn detach_and_drop_partition_concurrently(
         &self,
         parent_table: &str,
         child_table: &str,
     ) -> Result<(), DbError> {
-        validate_sql_identifier("parent_table", parent_table)?;
-        validate_sql_identifier("child_table", child_table)?;
-        self.guard_detach(parent_table, child_table).await?;
-
-        // DROP 会为删除 FK 触发器逐个排他锁住引用目标（含各叶子），可能与读事务反序。
-        // 预先 NOWAIT 获取这些锁；繁忙时整批回滚并向维护器报告，留到下一轮，不能留下孤表。
-        // CONCURRENTLY 不能加入事务，因此事件分区在同一批 SQL 中卸载、记水位、删除。
-        let locks = match parent_table {
-            "observation_event_contents" => {
-                Some("contents, observation_events, observation_event_contents")
-            }
-            "observation_events" => Some(
-                "interaction_observations, inference_run_observations, rejected_request_observations, observation_events, observation_event_contents",
-            ),
-            _ => None,
-        };
-        if let Some(locks) = locks {
-            let watermark = if parent_table == "observation_events" {
-                format!("INSERT INTO history_retention_watermarks AS w (name, position)
-                    SELECT 'observation_events.sequence', max(sequence) FROM {child_table} HAVING max(sequence) IS NOT NULL
-                    ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
-                    WHERE w.position < excluded.position;")
-            } else {
-                String::new()
-            };
-            let sql = format!(
-                "LOCK TABLE {locks} IN ACCESS EXCLUSIVE MODE NOWAIT;
-                ALTER TABLE {parent_table} DETACH PARTITION {child_table};
-                {watermark} DROP TABLE {child_table};"
-            );
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-                .execute(&self.pool)
-                .await
-                .map_err(map_sqlx_error)?;
-            return Ok(());
-        }
-
-        let detach_sql =
-            format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} CONCURRENTLY");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(detach_sql))
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-
-        let drop_sql = format!("DROP TABLE IF EXISTS {child_table}");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-
-        Ok(())
+        self.drop_partition(parent_table, child_table, false).await
     }
 
     // 同时保护正常卸载和崩溃后 FINALIZE；扩展计划不得覆盖财务/审计保留策略。
@@ -779,6 +763,10 @@ impl PartitionMaintainer {
             }
             return Ok(());
         };
+        self.guard_rollup_day(day).await
+    }
+
+    async fn guard_rollup_day(&self, day: NaiveDate) -> Result<(), DbError> {
         // 与 StatsRollupWorker 的 CLAIM 一致；死信独立保留，不永久阻止观测分区回收。
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT FROM stats_rollup_outbox
@@ -837,12 +825,7 @@ impl PartitionMaintainer {
             let result: Result<(), DbError> = async {
                 for child in self.list_pending_detach_partitions(parent).await? {
                     if !plan.dry_run {
-                        self.finalize_pending_detach(parent, &child).await?;
-                        let drop_sql = format!("DROP TABLE IF EXISTS {child}");
-                        sqlx::raw_sql(sqlx::AssertSqlSafe(drop_sql))
-                            .execute(&self.pool)
-                            .await
-                            .map_err(map_sqlx_error)?;
+                        self.finalize_and_drop_partition(parent, &child).await?;
                     }
                     report.finalized_detaches.push(child);
                 }
@@ -852,6 +835,7 @@ impl PartitionMaintainer {
             if let Err(error) = result {
                 tracing::warn!(%parent, %error, "pending partition detach failed");
                 failure.get_or_insert(error);
+                break;
             }
         }
         // 善后失败仍要预建未来分区，但本轮不得再启动新的卸载。
@@ -925,7 +909,11 @@ impl PartitionMaintainer {
             .collect();
         // 某个子表卸载失败时，同日依赖它的父表也必须保留。
         let mut blocked_days = BTreeSet::new();
-        for parent in plan.daily_detach_order.iter().filter(|_| detach_safe) {
+        for parent in plan
+            .daily_detach_order
+            .iter()
+            .filter(|_| detach_safe && plan.detach_expired_daily)
+        {
             let Some(spec) = daily_map.get(parent) else {
                 continue;
             };
@@ -1339,6 +1327,42 @@ fn select_role_scoped_leader(self_id: &str, live: &[ReplicaInfo]) -> (bool, Opti
     (is_leader, leader_id)
 }
 
+// 与 0013 迁移现有分区时的同日依赖一致，建表和约束在同一条语句生效。
+// 使用完整复合键，拒绝跨日错挂；仅 parent_run_id 是 0008 规定的跨日软引用。
+fn observation_leaf_constraints(parent: &str, suffix: &str) -> Vec<(&'static str, String)> {
+    let owner = ("interaction_id", "interaction_observations");
+    let run = ("run_id", "inference_run_observations");
+    let links: &[(&str, &str)] = match parent {
+        "inference_run_observations"
+        | "credential_mapping_reuses"
+        | "history_search_interactions"
+        | "history_search_segments" => &[owner],
+        "model_turn_observations" | "observation_ephemeral_refs" | "observation_tail_sources" => {
+            &[owner, run]
+        }
+        "target_attempt_observations" => {
+            &[owner, run, ("model_turn_id", "model_turn_observations")]
+        }
+        "observation_events" => &[
+            owner,
+            run,
+            ("rejection_id", "rejected_request_observations"),
+        ],
+        "observation_event_contents" => {
+            return vec![(
+                "sequence",
+                format!(
+                    "FOREIGN KEY (sequence, partition_day) REFERENCES observation_events_p{suffix}(sequence, partition_day) ON DELETE CASCADE"
+                ),
+            )];
+        }
+        _ => return Vec::new(),
+    };
+    links.iter().map(|&(key, target)| (key,format!(
+        "FOREIGN KEY (partition_day, {key}) REFERENCES {target}_p{suffix}(partition_day, id) ON DELETE CASCADE"
+    ))).collect()
+}
+
 fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String), DbError> {
     let (suffix, next) = match spec.granularity {
         PartitionGranularity::Daily => ("%Y%m%d", day.succ_opt()),
@@ -1351,7 +1375,8 @@ fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String
     };
     let next = next.ok_or_else(|| DbError::Other(format!("date overflow after {day}")))?;
     let parent = spec.parent_table;
-    let child = format!("{parent}_p{}", day.format(suffix));
+    let suffix = day.format(suffix).to_string();
+    let child = format!("{parent}_p{suffix}");
     validate_sql_identifier("child_partition", &child)?;
     let bound = |d: NaiveDate| {
         let utc = d.and_time(chrono::NaiveTime::MIN).and_utc();
@@ -1361,8 +1386,17 @@ fn partition_ddl(spec: &PartitionSpec, day: NaiveDate) -> Result<(String, String
             PartitionTimeUnit::EpochMillis => utc.timestamp_millis().to_string(),
         }
     };
+    let constraints = observation_leaf_constraints(parent, &suffix)
+        .into_iter()
+        .map(|(key, definition)| format!("CONSTRAINT fk_obs_{key} {definition}"))
+        .collect::<Vec<_>>();
+    let constraints = if constraints.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", constraints.join(","))
+    };
     let mut ddl = format!(
-        "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {parent} FOR VALUES FROM ({}) TO ({})",
+        "CREATE TABLE IF NOT EXISTS {child} PARTITION OF {parent}{constraints} FOR VALUES FROM ({}) TO ({})",
         bound(day),
         bound(next)
     );
