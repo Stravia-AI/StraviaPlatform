@@ -2561,18 +2561,14 @@ fn add_root_filters_sqlite(b: &mut QueryBuilder<sqlx::Sqlite>, q: &ForestQuery) 
     }
     b.push(")");
 }
-fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) {
+fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQuery) -> bool {
     if let Some(project) = &q.project_id {
         b.push(" AND i.project_id=").push_bind(project);
     }
-    // 仅项目过滤已由外层覆盖。其他条件可能由窗口之前的成员满足。
-    if q.status.is_none()
-        && q.api_key.is_none()
-        && q.model.is_none()
-        && q.provider.is_none()
-        && q.worker.is_none()
-    {
-        return;
+    // 单独的状态条件可先检查窗口内成员，再补查窗口外的同根成员。
+    // 多个条件必须由同一成员满足，不能拆分为独立聚合。
+    if q.api_key.is_none() && q.model.is_none() && q.provider.is_none() && q.worker.is_none() {
+        return q.status.is_some();
     }
     b.push(" AND i.root_id IN (SELECT f.root_id FROM interaction_observations f WHERE TRUE");
     if let Some(v) = &q.status {
@@ -2598,6 +2594,7 @@ fn add_root_filters_postgres(b: &mut QueryBuilder<sqlx::Postgres>, q: &ForestQue
         b.push(" AND EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.interaction_id=f.id AND ta.backend_kind='worker' AND ta.worker_id=").push_bind(v).push(")");
     }
     b.push(")");
+    false
 }
 
 // 游标只作用于聚合后的根页，不裁剪成员，也不影响总数。
@@ -2715,11 +2712,21 @@ async fn forest_roots_postgres(
     b.push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
         start,
     ));
-    add_root_filters_postgres(&mut b, q);
+    let status_only = add_root_filters_postgres(&mut b, q);
     b.push(" GROUP BY i.root_id");
     if bounded_end {
         b.push(" HAVING MAX(i.last_active_at)<")
             .push_bind(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(end));
+    }
+    if status_only && let Some(status) = &q.status {
+        b.push(if bounded_end { " AND " } else { " HAVING " })
+            .push("(BOOL_OR(i.status=").push_bind(status)
+            .push(") OR EXISTS (SELECT FROM interaction_observations f WHERE f.root_id=i.root_id AND f.status=")
+            .push_bind(status);
+        if let Some(project) = &q.project_id {
+            b.push(" AND f.project_id=").push_bind(project);
+        }
+        b.push("))");
     }
     if let Some(min_runs) = q.min_runs.filter(|value| *value > 1) {
         b.push("), run_counts AS (").push(ROOT_RUN_COUNT_SQL);
@@ -4778,6 +4785,54 @@ mod tests {
                 Some(expected_input)
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_forest_status_from_before_window_respects_project() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let mut tx = pool.begin().await?;
+        let start = chrono::Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        // 两根窗口内都只有 completed。第二根的 failed 属于另一个项目。
+        sqlx::query("INSERT INTO interaction_observations
+            (partition_day,id,principal,root_id,root_run_id,first_route_id,project_id,status,started_at,last_active_at)
+            SELECT (at_time AT TIME ZONE 'UTC')::date,id,'owner',root_id,id,'route',project_id,status,at_time,at_time
+            FROM (VALUES ('old-a','a','one','failed',$1::timestamptz-interval '1 second'),
+                         ('old-b','b','two','failed',$1-interval '1 second'),
+                         ('new-a','a','one','completed',$1+interval '2 seconds'),
+                         ('new-b','b','one','completed',$1+interval '1 second')) v(id,root_id,project_id,status,at_time)")
+            .bind(start).execute(&mut *tx).await?;
+        for (project_id, expected) in [(None, 2), (Some("one".to_owned()), 1)] {
+            let filters = ForestQuery {
+                project_id,
+                status: Some("failed".into()),
+                ..Default::default()
+            };
+            let (total, rows) = forest_roots_postgres(
+                &mut tx,
+                &filters,
+                start.timestamp_millis(),
+                start.timestamp_millis() + 3000,
+                true,
+                1,
+            )
+            .await?;
+            assert_eq!(total, expected);
+            // forest_page 多取一根供上层判定是否还有下一页。
+            let mut expected_rows = vec![("a".to_owned(), start.timestamp_millis() + 2000)];
+            if filters.project_id.is_none() {
+                expected_rows.push(("b".to_owned(), start.timestamp_millis() + 1000));
+            }
+            assert_eq!(rows, expected_rows);
+        }
+        tx.rollback().await?;
+        db.cleanup().await?;
         Ok(())
     }
 

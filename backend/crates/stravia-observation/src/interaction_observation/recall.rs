@@ -149,16 +149,25 @@ pub fn eligible(alias: &str) -> String {
     eligible_for(alias, None)
 }
 
+/// PG 日期分区只用作正向证据：root_run_id 没有同日外键，id 也不跨分区唯一。
+/// 同日没有可见根或已提交输出时，仍按原条件检查全部分区。
 pub(crate) fn eligible_for(alias: &str, day: Option<&str>) -> String {
-    let same_day = |run: &str| {
-        day.map(|day| format!(" AND {run}.partition_day={day}"))
-            .unwrap_or_default()
+    let root = format!(
+        "SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol NOT IN ('mcp','cli')"
+    );
+    let (local_root, local_output) = if let Some(day) = day {
+        (
+            format!("EXISTS ({root} AND root_run.partition_day={day} OFFSET 0) OR "),
+            format!(
+                "EXISTS (SELECT 1 FROM inference_run_observations r WHERE r.partition_day={day} AND r.interaction_id={alias}.id AND r.client_output_committed OFFSET 0) OR "
+            ),
+        )
+    } else {
+        (String::new(), String::new())
     };
     format!(
-        "{alias}.principal NOT IN ('','anonymous') AND EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id{} AND root_run.ingress_protocol NOT IN ('mcp','cli')) AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id{}),0)<>1)",
-        same_day("root_run"),
-        failed_run(),
-        same_day("r")
+        "{alias}.principal NOT IN ('','anonymous') AND ({local_root}EXISTS ({root})) AND ({alias}.status IN ('running','waiting_client') OR {local_output}COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id),0)<>1)",
+        failed_run()
     )
 }
 

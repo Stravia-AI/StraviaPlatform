@@ -25,7 +25,7 @@ Stravia 是面向 AI 编程客户端与智能体应用的本地运行、自托�
 | `stravia-web-access` / `stravia-web-access-contract` | 公共资源读取与外部 [Web Provider](web-access-providers.md) 契约 |
 | `stravia-server` / `stravia-desktop` / `stravia-webui` | HTTP transport、桌面原生集成与共用管理界面 |
 
-按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0010`；存储与派生缓存见[数据布局](data-layout-performance.md)。
+按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0011`；存储与派生缓存见[数据布局](data-layout-performance.md)。
 
 实例窗口按 32 片保存毫秒前缀，分钟桶只用于汇总。升级到 `0010_window_shards.sql` 前必须排空并停止全部旧写者，预留重建主键和唯一索引的空间与表锁时间；旧前缀归入 0 片，不能混跑或直接回退旧二进制。各片独立排队，合计最多使用主池一半连接（最少 1 条）。强制模式接近上限时按片号升序锁全片并重新核验策略和时间；同一实例须统一切换所有写者的模式。
 
