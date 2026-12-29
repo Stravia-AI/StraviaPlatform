@@ -7,7 +7,7 @@ import { idNameOption } from '#lib/search-combobox-option.js'
 import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
@@ -76,7 +76,7 @@ const chatModels = $derived(options?.models ?? [])
             <a
               href={resolve(projectPath(projectId, 'models'))}
               onclick={onNavigate}
-              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              class="shrink-0 font-medium text-brand underline-offset-2 hover:underline">
               {m.connect_action_configure_access()} →
             </a>
           </div>
@@ -124,7 +124,7 @@ const chatModels = $derived(options?.models ?? [])
             <a
               href={resolve(projectPath(projectId, 'features/web-search'))}
               onclick={onNavigate}
-              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              class="shrink-0 font-medium text-brand underline-offset-2 hover:underline">
               {options.webSearch === 'disabled' ? m.connect_action_enable() : m.connect_action_bind()} →
             </a>
           </div>
@@ -151,7 +151,7 @@ const chatModels = $derived(options?.models ?? [])
                 projectPath(projectId, options.imageGeneration === 'disabled' ? 'features/media-generation' : 'models'),
               )}
               onclick={onNavigate}
-              class="shrink-0 font-medium text-primary underline-offset-2 hover:underline">
+              class="shrink-0 font-medium text-brand underline-offset-2 hover:underline">
               {options.imageGeneration === 'disabled' ? m.connect_action_enable() : m.connect_action_configure_access()} →
             </a>
           </div>

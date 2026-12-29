@@ -33,11 +33,16 @@ describe('virtualSegments', () => {
     expect(virtualSegments(entries([0, 1]), items, keyOf, groupOf)[0].rows.map((row) => row.index)).toEqual([0, 1])
   })
 
+  test('keeps suffixed names distinct from repeated segments', () => {
+    const segments = virtualSegments(entries([0, 2, 4]), items, keyOf, (row) => (row.group === 'b' ? 'a#1' : row.group))
+    expect(segments.map((segment) => segment.key)).toEqual(['group:a', 'group:a#1', '1:group:a'])
+  })
+
   test('splits a group around a retained row that is not adjacent', () => {
     const segments = virtualSegments(entries([0, 1, 4]), items, keyOf, groupOf)
     expect(segments.map((segment) => [segment.key, segment.rows.map((row) => row.index)])).toEqual([
       ['group:a', [0, 1]],
-      ['group:a#1', [4]],
+      ['1:group:a', [4]],
     ])
   })
 

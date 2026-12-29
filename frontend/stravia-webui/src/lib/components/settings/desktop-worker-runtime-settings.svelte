@@ -36,8 +36,8 @@ import type { ResourceBlocker } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -355,7 +355,7 @@ async function executePurge(
   <a
     href={resolve(workerDetailPath)}
     data-slot="worker-runtime-purge-stop-link"
-    class="mt-1 inline-flex w-fit items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline">
+    class="mt-1 inline-flex w-fit items-center gap-1 text-xs font-medium text-brand underline-offset-4 hover:underline">
     <span>{m.settings_worker_runtime_purge_stop_link()}</span>
     <ArrowUpRightIcon class="size-3.5 shrink-0" aria-hidden="true" />
   </a>
@@ -554,7 +554,7 @@ async function executePurge(
   <AlertDialog.Root bind:open={() => migrationConfirmOpen, handleMigrationDialogOpenChange} pending={migrating}>
     <AlertDialog.Content
       data-slot="runtime-root-migration-dialog"
-      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
+      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover">
       <AlertDialog.Header class="place-items-start! text-left!">
         <AlertDialog.Title>{m.settings_worker_runtime_migration_confirm_title()}</AlertDialog.Title>
         <AlertDialog.Description class="text-pretty">
@@ -613,7 +613,7 @@ async function executePurge(
   <AlertDialog.Root bind:open={() => purgeDialogOpen, handlePurgeDialogOpenChange} pending={purging}>
     <AlertDialog.Content
       data-slot="worker-storage-purge-dialog"
-      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
+      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover">
       <AlertDialog.Header class="place-items-start! text-left!">
         <AlertDialog.Title>{m.settings_worker_runtime_purge_dialog_title()}</AlertDialog.Title>
         <AlertDialog.Description class="text-pretty">
@@ -634,7 +634,7 @@ async function executePurge(
               {#if !isWorkerDetail}
                 <a
                   href={resolve(workerDetailPath)}
-                  class="inline-flex w-fit items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
+                  class="inline-flex w-fit items-center gap-1 text-xs font-medium text-brand underline-offset-4 hover:underline"
                   onclick={() => (purgeDialogOpen = false)}>
                   <span>{m.settings_worker_runtime_purge_stop_link()}</span>
                   <ArrowUpRightIcon class="size-3.5 shrink-0" aria-hidden="true" />

@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import * as m from '#lib/paraglide/messages.js'
 import { page } from '$app/state'
 

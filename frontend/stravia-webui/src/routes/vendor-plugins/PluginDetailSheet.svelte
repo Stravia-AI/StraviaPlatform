@@ -92,7 +92,7 @@ function focusDetailClose(event: Event): void {
               <dd class="flex min-w-0 flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  class="min-w-0 text-start wrap-anywhere text-primary underline-offset-4 hover:underline"
+                  class="min-w-0 text-start wrap-anywhere text-brand underline-offset-4 hover:underline"
                   onclick={() => void openExternalUrl(row.source!.url)}>
                   {row.source.repository}
                 </button>
@@ -116,7 +116,7 @@ function focusDetailClose(event: Event): void {
                 {#if row.installed.origin}<span class="break-words">{row.installed.origin.repository}</span> ·
                   <button
                     type="button"
-                    class="font-technical text-primary underline-offset-4 hover:underline"
+                    class="font-technical text-brand underline-offset-4 hover:underline"
                     onclick={() => void openExternalUrl(row.installed!.origin!.release_url)}>
                     {row.installed.origin.release_tag}
                   </button>{:else}{sourceLabel(row.installed.source)}{/if}
@@ -166,7 +166,7 @@ function focusDetailClose(event: Event): void {
                   <div class="min-w-0">
                     <button
                       type="button"
-                      class="font-technical wrap-anywhere text-primary tabular-nums underline-offset-4 hover:underline"
+                      class="font-technical wrap-anywhere text-brand tabular-nums underline-offset-4 hover:underline"
                       onclick={() => void openExternalUrl(version.release_url)}>
                       {version.version}
                     </button>

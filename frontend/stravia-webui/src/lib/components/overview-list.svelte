@@ -43,7 +43,7 @@ const visible = $derived(!expanded && rows.length > limit ? rows.slice(0, limit)
   <Item.Root class="mb-2 justify-between gap-x-3 gap-y-1 border-0 p-0">
     <h2 class="route-section-title min-w-0 wrap-anywhere">{title}</h2>
     {#if moreHref}
-      <a class="overview-link me-1 inline-flex items-center gap-1 text-xs text-primary" href={resolve(moreHref)}>
+      <a class="overview-link me-1 inline-flex items-center gap-1 text-xs text-brand" href={resolve(moreHref)}>
         {m.overview_view_more()}<ArrowUpRightIcon class="size-3.5" />
       </a>
     {:else if !query.error && !query.isPending && rows.length}

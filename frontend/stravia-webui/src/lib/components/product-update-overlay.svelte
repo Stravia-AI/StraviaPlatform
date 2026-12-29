@@ -12,7 +12,7 @@ import UpdateNotification from '#lib/components/update-notification.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Dialog from '#lib/components/ui/dialog/index.js'
-import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import { supportsInAppInstallProgress } from '#lib/product-update.js'
@@ -104,7 +104,7 @@ function handleDownloadFromNotesDialog(): void {
       {@const downloadedReleaseUrl = updates.state.downloadedReleaseUrl}
       <button
         type="button"
-        class="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-primary underline-offset-4 hover:underline"
+        class="inline-flex w-fit items-center gap-1.5 text-sm font-medium text-brand underline-offset-4 hover:underline"
         onclick={() => void openExternalUrl(downloadedReleaseUrl)}>
         <ExternalLinkIcon class="size-3.5" aria-hidden="true" />
         {m.settings_update_view_on_github()}

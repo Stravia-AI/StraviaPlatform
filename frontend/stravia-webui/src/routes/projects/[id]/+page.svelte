@@ -1,6 +1,6 @@
 <script lang="ts">
 import SpendSummary from '#lib/components/spend-summary.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import '#lib/components/overview.css'
 import { untrack } from 'svelte'
 import { resolve } from '$app/paths'
@@ -22,9 +22,9 @@ import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { eligibleConnectKeys, projectReadOnlyReason } from '#lib/connect.js'
 import { getProjectWorkspace, projectPath } from '#lib/project-workspace.js'
 import { overviewWindow } from '#lib/overview-window.svelte.js'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 
@@ -224,7 +224,7 @@ function errorReason(group: ClientErrorGroup) {
             <span class="text-muted-foreground tabular-nums"><UsageCount value={errors.data.total} /></span>
           {/if}
           <a
-            class="ms-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary"
+            class="ms-auto inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-brand"
             href={resolve(errorLog)}>
             {m.overview_view_errors()}<ArrowUpRightIcon class="size-3.5" />
           </a>
@@ -240,7 +240,7 @@ function errorReason(group: ClientErrorGroup) {
               errorLog + '&type=' + group.type + (group.route_id ? '&model=' + encodeURIComponent(group.route_id) : '')}
             <a
               href={resolve(href)}
-              class="overview-link grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2 text-sm tabular-nums hover:text-primary @min-[24rem]/overview:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_4rem]">
+              class="overview-link grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 py-2 text-sm tabular-nums hover:text-brand @min-[24rem]/overview:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto_4rem]">
               <span class="truncate" title={model}>{model}</span>
               <span
                 class="col-start-1 row-start-2 truncate text-muted-foreground @min-[24rem]/overview:col-auto @min-[24rem]/overview:row-auto"
@@ -266,7 +266,7 @@ function errorReason(group: ClientErrorGroup) {
         <h2 class="route-section-title">{m.overview_project_access()}</h2>
         <div class="flex flex-wrap items-center gap-x-7 gap-y-3 text-sm tabular-nums">
           {#each [{ task: 'models', label: m.project_models_title(), count: models.error ? undefined : models.data?.length }, { task: 'api-keys', label: m.projects_tab_api_keys(), count: keys.error ? undefined : (keys.data?.length ?? project.api_key_count) }] as entry (entry.task)}
-            <a class="overview-link flex items-baseline gap-2 hover:text-primary" href={resolve(path(entry.task))}>
+            <a class="overview-link flex items-baseline gap-2 hover:text-brand" href={resolve(path(entry.task))}>
               <span class="text-muted-foreground">{entry.label}</span>
               <span class="font-medium">{formatNumber(entry.count)}</span>
             </a>
@@ -284,7 +284,7 @@ function errorReason(group: ClientErrorGroup) {
           {#if spent != null && Number(limit) > 0}
             <div class="mt-3 h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
               <div
-                class={['h-full', exhausted ? 'bg-warning' : 'bg-primary']}
+                class={['h-full', exhausted ? 'bg-warning' : 'bg-brand']}
                 style:width={`${Math.min(100, (Number(spent) * 100) / Number(limit))}%`}>
               </div>
             </div>

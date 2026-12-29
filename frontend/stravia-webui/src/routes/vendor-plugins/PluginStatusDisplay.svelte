@@ -1,7 +1,7 @@
 <script lang="ts">
 import * as m from '#lib/paraglide/messages.js'
 import { localizeMarketplaceError } from '#lib/backend-error.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { rowAutoUpdate, rowRelease, type AutoUpdateList, type MarketRow, type RowStatus } from './marketplace-rows.js'
 

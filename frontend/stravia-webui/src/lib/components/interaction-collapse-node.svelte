@@ -64,7 +64,7 @@ const title = $derived(
   font: 11px/16px var(--font-technical);
   font-variant-numeric: tabular-nums;
   color: var(--muted-foreground);
-  background: color-mix(in oklab, var(--primary) 5%, var(--card));
+  background: color-mix(in oklab, var(--brand) 5%, var(--card));
   border: 1px dashed var(--muted-foreground);
   border-radius: var(--radius);
   padding: 6px 12px;
@@ -76,8 +76,8 @@ const title = $derived(
   color: var(--card-foreground);
 }
 .capsule[data-zoom-tier='overview'] {
-  background: color-mix(in oklab, var(--primary) 16%, var(--card));
-  border: 4px dashed var(--primary);
+  background: color-mix(in oklab, var(--brand) 16%, var(--card));
+  border: 4px dashed var(--brand);
 }
 .capsule[data-zoom-tier='overview'] strong {
   font-size: var(--range-size);
@@ -94,7 +94,7 @@ const title = $derived(
   clip-path: inset(50%);
 }
 .capsule:is(:hover, :focus-visible, .spine) {
-  outline: 2px solid var(--primary);
+  outline: 2px solid var(--brand);
 }
 .subdued {
   opacity: 0.42;

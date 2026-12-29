@@ -23,12 +23,12 @@ import type {
 } from '#lib/types/worker.js'
 import { bytesPerSecToMibInput, formatGraceRemaining, mibToBytesPerSec } from '#lib/workers.js'
 import DraftDiscardDialog from '#lib/components/draft-discard-dialog.svelte'
-import EditorActions from '#lib/components/editor-actions.svelte'
+import EditorActions from '@dawnroof/ui/components/editor-actions'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SecretInput from '#lib/components/secret-input.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import WorkerEnrollmentCommand from './worker-enrollment-command.svelte'
 import WorkerSwitchVerification from './worker-switch-verification.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
@@ -746,7 +746,7 @@ async function saveWorkerSettings(event: SubmitEvent): Promise<void> {
 {#if isRemote}
   <!-- Issue Enrollment Token Dialog -->
   <Dialog.Root open={issueDialogOpen} onOpenChange={handleIssueDialogOpenChange}>
-    <Dialog.Content class="max-w-[calc(100%-2rem)]! sm:max-w-[36rem]! shadow-lg" showCloseButton={!issuingToken}>
+    <Dialog.Content class="max-w-[calc(100%-2rem)]! sm:max-w-[36rem]! shadow-popover" showCloseButton={!issuingToken}>
       <Dialog.Header>
         <Dialog.Title>{m.workers_issue_enrollment_token_title()}</Dialog.Title>
         {#if !issuedToken}

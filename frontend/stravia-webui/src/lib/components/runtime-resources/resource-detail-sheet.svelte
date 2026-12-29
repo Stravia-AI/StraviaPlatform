@@ -179,7 +179,7 @@ function resourceSeries(key: keyof Readings, label: string, primary: boolean): T
   return {
     key,
     label,
-    color: primary ? 'var(--primary)' : 'var(--muted-foreground)',
+    color: primary ? 'var(--brand)' : 'var(--muted-foreground)',
     areaFill: primary,
     values: displayPoints.map((point) => point.avg[key]),
     peaks: selectedRange === 'hour' ? undefined : displayPoints.map((point) => point.peak?.[key] ?? null),

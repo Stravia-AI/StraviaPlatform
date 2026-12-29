@@ -29,7 +29,7 @@ let failed = $state<string>()
     <img {src} alt="" loading="lazy" decoding="async" onerror={() => (failed = src)} />
   </span>
 {:else}
-  <span class="flex size-7 shrink-0 items-center justify-center rounded-md bg-accent text-primary" aria-hidden="true">
+  <span class="flex size-7 shrink-0 items-center justify-center rounded-md bg-accent text-brand" aria-hidden="true">
     <BoxesIcon class="size-4" />
   </span>
 {/if}

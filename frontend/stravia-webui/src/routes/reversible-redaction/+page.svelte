@@ -19,8 +19,8 @@ import {
   type RuleRow,
 } from '#lib/credential-rule-catalog.js'
 
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import CredentialMatchItem from '#lib/components/credential-match-item.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -1162,7 +1162,7 @@ function selectMatch(match: CredentialMatch): void {
   border-radius: 0.2rem;
 }
 .rule-link:hover {
-  color: var(--primary);
+  color: var(--brand);
 }
 .rule-link:focus-visible {
   outline: 2px solid var(--ring);

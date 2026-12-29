@@ -20,11 +20,11 @@ import { syncQueryParams } from '#lib/url-query-nav.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
 import { cn } from '#lib/utils.js'
 import { readViewState, writeViewState } from '#lib/view-state-storage.js'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -444,7 +444,7 @@ function openDetail(row: MarketRow, trigger: HTMLElement): void {
     </section>
   </Tabs.Root>
   {#if workflow.fileDragActive}<div
-      class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-background/90">
+      class="pointer-events-none absolute inset-0 z-40 flex items-center justify-center rounded-lg border-2 border-dashed border-brand bg-background/90">
       {m.vendor_plugins_drop_hint()}
     </div>{/if}
 </RoutePage>

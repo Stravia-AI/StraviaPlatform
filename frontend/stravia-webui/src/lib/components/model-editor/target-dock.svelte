@@ -106,7 +106,7 @@ function typeLabel(providerType: string): string {
       data-key={target.key}
       data-config-mode={target.configMode}
       class={[
-        'group flex w-full min-w-0 items-center rounded-md border bg-background pr-10 transition-[border-color,background-color,opacity] hover:border-primary/40 motion-reduce:transition-none',
+        'group flex w-full min-w-0 items-center rounded-md border bg-background pr-10 transition-[border-color,background-color,opacity] hover:border-brand/40 motion-reduce:transition-none',
         hasError
           ? 'border-destructive/50 bg-destructive/[0.04]'
           : providerDisabled
@@ -180,7 +180,7 @@ function typeLabel(providerType: string): string {
   class={[
     'min-w-0 rounded-lg border border-dashed p-3 transition-[border-color,background-color] duration-150 motion-reduce:transition-none',
     isDragging
-      ? 'border-primary/60 bg-primary/5 data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/15'
+      ? 'border-brand/60 bg-brand/5 data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/15'
       : 'border-border',
   ]}
   aria-label={m.model_editor_disabled_targets()}>

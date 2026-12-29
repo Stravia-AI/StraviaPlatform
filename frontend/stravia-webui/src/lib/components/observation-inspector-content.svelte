@@ -19,7 +19,7 @@ import { separateInputTokens } from '#lib/stats-chart.js'
 import ObservationConversation from '#lib/components/observation-conversation.svelte'
 import PlatformToolDiagnosticsRow from '#lib/components/platform-tool-diagnostics-row.svelte'
 import PrefixDiagnosticsPanel from '#lib/components/prefix-diagnostics-panel.svelte'
-import VirtualLog from '#lib/components/virtual-log.svelte'
+import VirtualLog from '@dawnroof/ui/components/virtual-log'
 import type { VirtualRow } from '#lib/virtual-list.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -447,7 +447,7 @@ async function showRunInDiagnostics(runId: string) {
                       {#each run.linked_ops as op (op.op_id)}
                         <a
                           href={resolve(`admin/logs?tab=platform-errors&op=${encodeURIComponent(op.op_id)}`)}
-                          class="font-technical text-xs text-primary underline underline-offset-2">
+                          class="font-technical text-xs text-brand underline underline-offset-2">
                           {op.domain} ({op.reason})
                         </a>
                       {/each}
@@ -843,6 +843,11 @@ async function showRunInDiagnostics(runId: string) {
           {#key interaction.interaction.id}
             <div class="min-h-0 flex-1">
               <VirtualLog
+                labels={{
+                  retry: m.observation_older_retry(),
+                  loading: m.observation_older_loading(),
+                  latest: m.observation_chat_latest(),
+                }}
                 bind:this={diagnosticsLog}
                 label={m.observation_diagnostics()}
                 rows={timeline.visibleRuns}
@@ -1012,7 +1017,7 @@ async function showRunInDiagnostics(runId: string) {
   border: 0;
   border-inline-start: 1px dashed var(--border);
   background: transparent;
-  color: var(--primary);
+  color: var(--brand);
   font-family: inherit;
   font-size: 0.72rem;
   white-space: nowrap;
@@ -1022,7 +1027,7 @@ button.run-parent:hover {
   background: var(--accent);
 }
 button.run-parent:focus-visible {
-  outline: 2px solid var(--primary);
+  outline: 2px solid var(--brand);
   outline-offset: -2px;
 }
 .run-parent[data-muted] {
@@ -1031,7 +1036,7 @@ button.run-parent:focus-visible {
 }
 .stream-run[data-flash] .run-band :global(.stream-row) {
   background: var(--accent);
-  box-shadow: inset 2px 0 0 var(--primary);
+  box-shadow: inset 2px 0 0 var(--brand);
 }
 :global(.stream-row) {
   position: relative;
@@ -1058,7 +1063,7 @@ button.run-parent:focus-visible {
   width: 0.5rem;
   height: 0.5rem;
   translate: 0 -50%;
-  border: 1px solid var(--primary);
+  border: 1px solid var(--brand);
   border-radius: 999px;
   background: var(--background);
 }

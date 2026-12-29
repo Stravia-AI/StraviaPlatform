@@ -106,7 +106,7 @@ button span {
 }
 button:is(:hover, [aria-current], :focus-visible) {
   background: var(--accent);
-  box-shadow: inset 2px 0 var(--primary);
+  box-shadow: inset 2px 0 var(--brand);
 }
 @container (width < 620px) {
   .turn-rail {

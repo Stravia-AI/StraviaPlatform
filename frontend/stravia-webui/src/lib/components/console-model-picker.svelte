@@ -111,7 +111,7 @@ async function pickModel(id: string) {
         <p
           class={[
             'text-base leading-tight font-semibold transition-colors duration-[140ms]',
-            peak ? 'text-peak' : 'text-primary',
+            peak ? 'text-peak' : 'text-brand',
           ]}
           aria-live="polite">
           {effortLabel}

@@ -28,7 +28,7 @@ import {
 } from '#lib/worker-models-workspace.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SafeMarkdown from '#lib/components/SafeMarkdown.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Sheet from '#lib/components/ui/sheet/index.js'
@@ -233,7 +233,7 @@ const safeLicenseUrl = $derived(
                   target="_blank"
                   rel="external noopener noreferrer"
                   referrerpolicy="no-referrer"
-                  class="inline-flex items-center gap-0.5 text-primary hover:underline">
+                  class="inline-flex items-center gap-0.5 text-brand hover:underline">
                   {m.workers_license_view_upstream()}
                   <ArrowUpRightIcon class="size-3" />
                 </a>

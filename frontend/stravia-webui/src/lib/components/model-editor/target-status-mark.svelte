@@ -1,5 +1,5 @@
 <script lang="ts">
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 let { tone, label }: { tone: 'healthy' | 'warning' | 'error' | 'neutral'; label: string } = $props()

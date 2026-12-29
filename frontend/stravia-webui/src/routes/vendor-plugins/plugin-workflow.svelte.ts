@@ -6,7 +6,7 @@ import { toast } from 'svelte-sonner'
 import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage, localizeMarketplaceError } from '#lib/backend-error.js'
 import { type pluginSync } from '#lib/plugin-sync.js'
-import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/index.js'
 import type {
   MarketplaceProgress,
   MarketplaceRelease,

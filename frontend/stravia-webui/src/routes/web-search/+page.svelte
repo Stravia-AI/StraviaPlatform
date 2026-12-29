@@ -11,14 +11,14 @@ import { WEB_SEARCH_FETCH_EXTENSIONS_SLOT } from '#lib/extensions/index.js'
 import { effectiveModelDisplayName, logicalModelOption, sortLogicalModels } from '#lib/logical-model.js'
 import type { ExternalSearchRoute, WebAccessSettings, WebSearchBackend, WebSearchConfig } from '#lib/types.js'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
 import FormSheet from '#lib/components/form-sheet.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -357,7 +357,7 @@ async function selectFetchProxyMode(nextMode: string): Promise<void> {
               <span>{m.web_search_external_route_unavailable()}</span>
               <a
                 href={resolve('admin/models')}
-                class="shrink-0 font-medium text-primary underline underline-offset-3 hover:text-primary/80">
+                class="shrink-0 font-medium text-brand underline underline-offset-3 hover:text-brand/80">
                 {m.web_search_manage_models()}
               </a>
             </Alert.Description>

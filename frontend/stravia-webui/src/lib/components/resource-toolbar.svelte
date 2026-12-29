@@ -302,7 +302,7 @@ function rememberPosition(node: HTMLElement) {
               data-selected={selected > 0}>
               <SlidersHorizontalIcon />
               {#if !narrow}{m.resource_filter()}{/if}
-              {#if selected}<span class="rounded-sm bg-primary px-1 text-xs text-primary-foreground tabular-nums">
+              {#if selected}<span class="rounded-sm bg-brand px-1 text-xs text-brand-foreground tabular-nums">
                   {selected}
                 </span>{/if}
             </Button>
@@ -320,7 +320,7 @@ function rememberPosition(node: HTMLElement) {
           <Popover.Content
             align="start"
             aria-label={m.resource_filter()}
-            class="max-h-[min(85svh,var(--bits-popover-content-available-height))] w-[23rem] gap-0 rounded-xl p-0 shadow-lg"
+            class="max-h-[min(85svh,var(--bits-popover-content-available-height))] w-[23rem] gap-0 rounded-xl p-0 shadow-popover"
             sideOffset={8}
             collisionPadding={12}>
             {@render panel()}

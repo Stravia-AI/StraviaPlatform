@@ -6,7 +6,7 @@ import * as m from '#lib/paraglide/messages.js'
 import { featureTemplates } from '#lib/feature-templates.js'
 import { projectPath } from '#lib/project-workspace.js'
 import type { EffectiveProjectConfigView, FeatureOverrideMode } from '#lib/types.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 
 let { effective }: { effective: EffectiveProjectConfigView } = $props()
 const id = $derived(effective.project_id)
@@ -28,7 +28,7 @@ const entries = $derived({
   <div class="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
     {#if label}<span class="min-w-0 flex-1 text-muted-foreground">{label}</span>{/if}
     <div class="ms-auto flex items-center gap-4">
-      <span class={view.mode === 'override' ? 'text-xs text-primary' : 'text-xs text-muted-foreground'}>
+      <span class={view.mode === 'override' ? 'text-xs text-brand' : 'text-xs text-muted-foreground'}>
         {view.mode === 'override' ? m.projects_features_mode_override() : m.projects_features_mode_inherit()}
       </span>
       <StatusIndicator

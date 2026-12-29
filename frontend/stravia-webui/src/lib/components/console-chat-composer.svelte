@@ -134,7 +134,7 @@ function drop(event: DragEvent) {
   <form
     class={[
       'relative flex min-w-0 flex-col gap-2 rounded-xl border bg-card px-3 pt-3 pb-2 shadow-[0_-6px_20px_-10px_rgb(0_0_0/0.16)] transition-[border-color,box-shadow] duration-[140ms] dark:shadow-[0_-6px_20px_-10px_rgb(0_0_0/0.7)] focus-within:border-ring focus-within:ring-3 focus-within:ring-ring/50',
-      attachments.dragging && 'outline-2 outline-primary',
+      attachments.dragging && 'outline-2 outline-brand',
     ]}
     onsubmit={(event) => {
       event.preventDefault()

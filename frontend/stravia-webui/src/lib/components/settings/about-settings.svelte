@@ -17,10 +17,10 @@ import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import { copyText } from '#lib/clipboard.js'
 import { openExternalUrl, websiteUrl } from '#lib/open-external.js'
 import EditionInfo from '#lib/components/edition-info.svelte'
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Popover from '#lib/components/ui/popover/index.js'
@@ -155,7 +155,7 @@ const handleCopyWechatName: MouseEventHandler<HTMLElement> = ({ currentTarget })
           {#if isCommercial}
             <Badge
               variant="outline"
-              class="h-auto max-w-full whitespace-normal border-primary/25 bg-primary/10 text-primary dark:border-primary/35 dark:bg-primary/15">
+              class="h-auto max-w-full whitespace-normal border-brand/25 bg-brand/10 text-brand dark:border-brand/35 dark:bg-brand/15">
               {editionLabel}
             </Badge>
           {:else}

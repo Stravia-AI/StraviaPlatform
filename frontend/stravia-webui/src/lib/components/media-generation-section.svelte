@@ -18,7 +18,7 @@ import type {
 } from '#lib/types.js'
 import MediaGenerationModelList from '#lib/components/media-generation-model-list.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'

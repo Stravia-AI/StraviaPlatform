@@ -27,7 +27,7 @@ import {
 import { workerModelCapabilityLabels, workerSearchOption } from './worker-model-badges.js'
 import { isTextPurpose, textModelMetadata } from '#lib/worker-text.js'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'

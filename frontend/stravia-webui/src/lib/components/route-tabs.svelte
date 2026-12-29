@@ -1,7 +1,7 @@
 <script lang="ts" generics="T extends { id: string; label: () => string }">
 import type { Snippet } from 'svelte'
 import { resolve } from '$app/paths'
-import { tabsListVariants, tabsTriggerVariants } from '#lib/components/ui/tabs/index.js'
+import Tabs from '@dawnroof/ui/components/route-tabs'
 
 /** 跨路由导航使用原生链接，页内面板切换仍使用 Tabs。 */
 interface Props {
@@ -49,13 +49,13 @@ function measureStickyBar(bar: HTMLElement) {
 
 {#snippet navigation()}
   <nav
-    class={tabsListVariants({ variant: 'line', class: ['route-tabs', variant === 'sticky' && 'grow'] })}
+    class="route-tabs"
+    class:grow={variant === 'sticky'}
     data-variant="line"
     data-orientation="horizontal"
     aria-label={label}>
     {#each items as item (item.id)}
       <a
-        class={tabsTriggerVariants()}
         data-active={current === item.id ? '' : undefined}
         aria-current={current === item.id ? 'page' : undefined}
         data-sveltekit-reset={keepFocus ? false : undefined}
@@ -73,9 +73,16 @@ function measureStickyBar(bar: HTMLElement) {
     {@render navigation()}
   </div>
 {:else}
-  <div class="route-tab-bar">
-    {@render navigation()}
-  </div>
+  {#if !actions && !suffix && !keepFocus}
+    <Tabs
+      ariaLabel={label}
+      {current}
+      items={items.map((item) => ({ id: item.id, label: item.label(), href: resolve(href(item.id)) }))} />
+  {:else}
+    <div class="route-tab-bar">
+      {@render navigation()}
+    </div>
+  {/if}
 {/if}
 
 <style>

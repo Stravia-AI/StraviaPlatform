@@ -43,7 +43,7 @@ function conversationPath(id: string): string {
         data-sveltekit-reset={mobile ? false : undefined}>
         <span class="min-w-0 flex-1 truncate" title={label}>{label}</span>
         {#if generating}
-          <span role="status" aria-label={m.console_chat_generating()} class="size-1.5 shrink-0 rounded-full bg-primary"
+          <span role="status" aria-label={m.console_chat_generating()} class="size-1.5 shrink-0 rounded-full bg-brand"
           ></span>
         {/if}
         {#if current}<CheckIcon />{/if}

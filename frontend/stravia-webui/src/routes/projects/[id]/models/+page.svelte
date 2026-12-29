@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import ArrowRightIcon from '@lucide/svelte/icons/arrow-right'
 import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
 import SearchIcon from '@lucide/svelte/icons/search'
@@ -7,7 +7,7 @@ import { createQuery } from '@tanstack/svelte-query'
 import { admin, currencyQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ModelMark from '#lib/components/model-mark.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import { tokenPriceGroups } from '#lib/components/price-form.js'
 import UsageCount from '#lib/components/usage-count.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
@@ -79,7 +79,7 @@ const weekdays = [
     {/if}
     {#if billing.mode === 'per_token' || peak}
       <Popover.Root>
-        <Popover.Trigger class="inline-flex items-center gap-1 rounded-sm text-primary hover:underline">
+        <Popover.Trigger class="inline-flex items-center gap-1 rounded-sm text-brand hover:underline">
           {billing.mode === 'per_token' ? m.billing_mode_per_token() : m.pricing_peak_title()}
           <ChevronDownIcon class="size-3.5" />
         </Popover.Trigger>

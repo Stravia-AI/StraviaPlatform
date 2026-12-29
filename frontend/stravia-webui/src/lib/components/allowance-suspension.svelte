@@ -5,7 +5,7 @@ import { formatLogTime } from '#lib/format.js'
 import { allowanceNow } from '#lib/allowance-clock.js'
 import { allowanceResetText } from '#lib/provider-allowance-format.js'
 import { localeState } from '#lib/localization.svelte.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 let { suspension }: { suspension: AllowanceSuspension } = $props()
 const hintId = $props.id()

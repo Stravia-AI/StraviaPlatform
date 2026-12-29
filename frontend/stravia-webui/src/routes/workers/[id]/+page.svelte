@@ -75,12 +75,12 @@ import {
 } from '#lib/workers.js'
 import DesktopWorkerRuntimeSettings from '#lib/components/settings/desktop-worker-runtime-settings.svelte'
 import ExtensionSlot from '#lib/components/extension-slot.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RouteTabs from '#lib/components/route-tabs.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import WorkerComponentsSection from '#lib/components/workers/worker-components-section.svelte'
 import WorkerDesktopHostSection from '#lib/components/workers/worker-desktop-host-section.svelte'
@@ -769,7 +769,7 @@ async function executeDelete(fromConflictRetry = false): Promise<void> {
   <RoutePage class="route-tabbed">
     <PageHeader title={workerDisplayName(worker)}>
       {#snippet mark()}
-        <div class="grid size-full place-items-center rounded-lg border bg-card text-primary">
+        <div class="grid size-full place-items-center rounded-lg border bg-card text-brand">
           <CpuIcon class="size-3/5" aria-hidden="true" />
         </div>
       {/snippet}

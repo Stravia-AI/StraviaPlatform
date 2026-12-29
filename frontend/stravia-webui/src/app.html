@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <title>Stravia</title>
-    <meta name="theme-color" content="#f8fbff" />
+    <meta name="theme-color" content="#f5f7f9" />
+    <script src="%sveltekit.assets%/appearance-init.js" data-storage-prefix="stravia"></script>
     <script>
       // SPA 的入口 HTML 早于布局样式到达。只在首绘前使用纸面色，布局加载后由 app.css 接管。
       {
@@ -15,25 +16,18 @@
           }
         }
         const root = document.documentElement
-        const mode = read('stravia-theme')
-        const dark = mode === 'dark' || (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
-        const palette = read('stravia-palette')
+        const dark = root.classList.contains('dark')
         const background = read('stravia-background')
-        const papers = {
-          steel: ['#f8fbff', '#0d1725'],
-          sky: ['#f4fcfe', '#021a1f'],
-          teal: ['#f4fbf9', '#091b1c'],
-          emerald: ['#f6fcf7', '#0c1a0f'],
-          amber: ['#fff9f4', '#1f1308'],
-          coral: ['#fff9f7', '#22110e'],
-          rose: ['#fff8fb', '#201018'],
-          iris: ['#faf9ff', '#151427'],
-        }
-        root.dataset.palette = Object.hasOwn(papers, palette) ? palette : 'steel'
         root.dataset.background = background === 'winter' || background === 'custom' ? background : 'none'
-        root.classList.toggle('dark', dark)
         root.style.colorScheme = dark ? 'dark' : 'light'
-        const paper = papers[root.dataset.palette][dark ? 1 : 0]
+        const paper =
+          root.dataset.surface === 'mineral'
+            ? dark
+              ? 'oklch(0.184 0.004 80)'
+              : 'oklch(0.970 0.006 86)'
+            : dark
+              ? 'oklch(0.180 0.008 240)'
+              : 'oklch(0.974 0.004 240)'
         root.style.backgroundColor = paper
         document.querySelector('meta[name="theme-color"]').content = paper
 

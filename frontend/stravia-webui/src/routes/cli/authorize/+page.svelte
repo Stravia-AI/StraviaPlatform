@@ -11,12 +11,12 @@ import {
   isDeviceAuthorizeSearch,
   type CliAuthorizePhase,
 } from '#lib/cli-device-code.js'
-import BrandMark from '#lib/components/brand-mark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
 import CliStepUp from '#lib/components/cli-step-up.svelte'
 import { cliInspectApproval } from '#lib/generated/admin/index.js'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import LanguageSelector from '#lib/components/language-selector.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import AuthShell from '@dawnroof/ui/components/auth-shell'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -306,20 +306,19 @@ function switchToDeviceFlow(): void {
   </dl>
 {/snippet}
 
-<RoutePage bind:ref={pageElement} variant="standalone" data-page="cli-authorize" class="cli-authorize-page">
-  <div class="cli-authorize-shell mx-auto my-auto flex w-full max-w-[29rem] min-w-0 flex-col">
-    <section
-      class="cli-authorize-card flex w-full min-w-0 flex-col gap-5 rounded-2xl border border-border/80 bg-card/92 p-4 text-card-foreground shadow-md backdrop-blur-md min-[380px]:p-5 sm:p-7 dark:bg-card/88"
-      aria-labelledby="cli-title">
-      <header class="flex items-center justify-between gap-3 border-b border-border/70 pb-4">
-        <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
-          <BrandMark class="size-7 shrink-0" state={brandState} />
-          <p class="text-lg"><BrandWordmark /></p>
-          <p class="hidden text-xs tracking-[0.08em] text-muted-foreground min-[380px]:block">观策行</p>
-        </div>
-        <LanguageSelector compact class="shrink-0" />
-      </header>
-
+<main bind:this={pageElement} data-page="cli-authorize" class="auth-page">
+  <AuthShell variant="slit" stage="verify">
+    {#snippet brand()}
+      <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
+        <BrandMark class="size-7 shrink-0" state={brandState} />
+        <p class="text-lg"><BrandWordmark /></p>
+        <p class="hidden text-xs tracking-[0.08em] text-muted-foreground min-[380px]:block">观策行</p>
+      </div>
+    {/snippet}
+    {#snippet headerMeta()}
+      <LanguageSelector compact class="shrink-0" />
+    {/snippet}
+    <section class="flex min-w-0 flex-col gap-5" aria-labelledby="cli-title">
       <div class="flex flex-col gap-1.5">
         <h1
           id="cli-title"
@@ -350,7 +349,7 @@ function switchToDeviceFlow(): void {
                     : completed
                       ? 'border-success/35 bg-success/12 text-success'
                       : active
-                        ? 'border-primary bg-primary text-primary-foreground'
+                        ? 'border-brand bg-brand text-brand-foreground'
                         : 'border-border bg-muted/70 text-muted-foreground',
                 ]}>
                 {#if deniedFinal}
@@ -393,7 +392,7 @@ function switchToDeviceFlow(): void {
         {@render connectionSummary()}
         <div class="flex flex-col items-center gap-4 py-2 text-center">
           <div
-            class="flex size-11 items-center justify-center rounded-full border border-primary/25 bg-primary/10 text-primary">
+            class="flex size-11 items-center justify-center rounded-full border border-brand/25 bg-brand/10 text-brand">
             <LogInIcon class="size-5" aria-hidden="true" />
           </div>
           <div class="flex flex-col gap-1">
@@ -551,7 +550,7 @@ function switchToDeviceFlow(): void {
       {:else if activeConsent}
         {#if device && verified}
           <div
-            class="flex flex-col items-center gap-1 rounded-xl border border-primary/25 bg-primary/[0.06] px-4 py-3.5 text-center dark:bg-primary/[0.12]">
+            class="flex flex-col items-center gap-1 rounded-xl border border-brand/25 bg-brand/[0.06] px-4 py-3.5 text-center dark:bg-brand/[0.12]">
             <span class="text-xs font-medium text-muted-foreground">{m.cli_device_confirm_code_label()}</span>
             <strong class="font-mono text-2xl font-semibold tracking-[0.2em] text-foreground tabular-nums">
               {verified.user_code}
@@ -630,31 +629,5 @@ function switchToDeviceFlow(): void {
         </Field.FieldGroup>
       {/if}
     </section>
-  </div>
-</RoutePage>
-
-<style>
-/* 授权页需要严格视口居中，不受宽屏冬日或自定义壁纸的侧栏留白偏移影响。 */
-:global(.shell-standalone:has(.cli-authorize-page)) {
-  padding-inline: 0;
-}
-
-:global(.shell-standalone:has(.cli-authorize-page) > [data-scroll-area-content]) {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  min-height: 100%;
-}
-
-:global(.cli-authorize-page) {
-  flex: 1 0 auto;
-  width: 100%;
-  align-items: center;
-}
-
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .cli-authorize-card {
-    background-color: var(--card);
-  }
-}
-</style>
+  </AuthShell>
+</main>

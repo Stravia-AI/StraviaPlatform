@@ -60,7 +60,9 @@ function handleNavigate(): void {
 </script>
 
 <AlertDialog.Root pending={busy} bind:open={() => open, handleOpenChange}>
-  <AlertDialog.Content data-slot="resource-conflict-dialog" class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
+  <AlertDialog.Content
+    data-slot="resource-conflict-dialog"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover">
     <AlertDialog.Header class="place-items-start! text-left!">
       <div class="flex w-full items-start gap-2.5">
         <span

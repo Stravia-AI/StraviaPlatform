@@ -8,7 +8,7 @@ import type {
 } from '#lib/types.js'
 import { toast } from 'svelte-sonner'
 import { extractBackendErrorCode, localizeBackendErrorMessage } from '#lib/backend-error.js'
-import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/options.js'
+import { INTERACTIVE_TOAST_OPTIONS } from '#lib/components/ui/sonner/index.js'
 
 export interface ModelChanges {
   show: (providerId?: string) => void

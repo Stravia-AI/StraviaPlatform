@@ -23,10 +23,10 @@ import UsageCount from './usage-count.svelte'
 import { displayCurrency, formatCostAmount } from '#lib/money.js'
 import type { ApiKey, Project } from '#lib/types.js'
 import ApiKeyEditor from '#lib/components/api-key-editor.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -473,7 +473,7 @@ async function deleteKey(): Promise<void> {
 
 {#snippet nameCell(context: DataTableCellContext<ApiKey>)}
   <Item.Root size="xs" class="items-start flex-nowrap border-0 p-0">
-    <Item.Media variant="icon" class="size-7 rounded-md bg-accent text-primary">
+    <Item.Media variant="icon" class="size-7 rounded-md bg-accent text-brand">
       <KeyRoundIcon />
     </Item.Media>
     <Item.Content>

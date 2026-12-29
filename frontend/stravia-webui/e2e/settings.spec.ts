@@ -847,11 +847,11 @@ test('an old preference read cannot undo local writes or swallow a newer sync re
     await route.fulfill({ json: { data } })
   })
   await page.goto('/account')
-  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Glaze' })).toBeChecked()
   holdRead = true
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
   await readStarted.promise
-  const iris = page.getByRole('radio', { name: 'Iris' })
+  const iris = page.getByRole('radio', { name: 'Indigo' })
   await iris.click()
   await writeStarted.promise
   background = 'winter'

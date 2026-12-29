@@ -1,5 +1,8 @@
-/** 选项顺序也是键盘浏览顺序；首项是缺失或非法偏好使用的默认值。 */
-export const palettes = ['steel', 'sky', 'teal', 'emerald', 'amber', 'coral', 'rose', 'iris'] as const
+import { PALETTES, resolvePalette } from '@dawnroof/ui/utils/appearance'
+
+// 账号接口仍只接受八个旧键；无账号对应项的松烟和纸面仅保存在本机。
+export const palettes = PALETTES.flatMap(({ legacyAlias }) => (legacyAlias ? [legacyAlias] : []))
+export { PALETTES, resolvePalette }
 export const builtinBackgrounds = ['none', 'winter'] as const
 
 /** 允许上传的自定义背景图片 MIME 类型；不接收 SVG，避免内联脚本风险。 */
@@ -20,9 +23,9 @@ export type BuiltinBackground = (typeof builtinBackgrounds)[number]
 export type Background = BuiltinBackground | 'custom'
 export type CustomBackgroundValidationError = 'empty' | 'unsupported_format' | 'too_large'
 
-/** 仅接收本机保存的完整配色标识，未知值回到钢蓝。 */
+/** 仅接收本机保存的完整配色标识，未知值回到晨曦。 */
 export function parsePalette(value: string | null | undefined): Palette {
-  return palettes.find((item) => item === value) ?? palettes[0]
+  return PALETTES.find((item) => item.id === resolvePalette(value))?.legacyAlias ?? palettes[0]
 }
 
 /** 仅接收受控背景标识，不把外部地址或 CSS 片段传入界面。 */

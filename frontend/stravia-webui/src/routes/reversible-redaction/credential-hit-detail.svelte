@@ -77,7 +77,7 @@ function selectMatch(index: number): void {
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
     target.animate(
       [
-        { outlineOffset: '0px', outlineColor: 'var(--primary)' },
+        { outlineOffset: '0px', outlineColor: 'var(--brand)' },
         { outlineOffset: '5px', outlineColor: 'transparent' },
       ],
       { duration: 480, easing: 'cubic-bezier(0.2, 0, 0, 1)' },
@@ -246,8 +246,8 @@ function selectMatch(index: number): void {
 }
 .entry-box .entry-hit {
   border-radius: 2px;
-  background: color-mix(in oklab, var(--primary) 18%, transparent);
-  box-shadow: inset 0 -1px 0 var(--primary);
+  background: color-mix(in oklab, var(--brand) 18%, transparent);
+  box-shadow: inset 0 -1px 0 var(--brand);
 }
 .entry-box .entry-match {
   border-radius: 2px;
@@ -268,17 +268,17 @@ function selectMatch(index: number): void {
 /* 点选列表某一行后，正文里对应的那一块用实线描边加深底色标出；遮罩时所有令牌外观相同，靠它区分。 */
 .entry-box .entry-hit[data-active='true'],
 .entry-box .entry-match[data-active='true'] {
-  outline: 2px solid var(--primary);
+  outline: 2px solid var(--brand);
   outline-offset: 1px;
-  background: color-mix(in oklab, var(--primary) 30%, transparent);
+  background: color-mix(in oklab, var(--brand) 30%, transparent);
   box-shadow: none;
   color: var(--foreground);
 }
 .entry-box[data-masked='true'] .entry-hit[data-active='true'],
 .entry-box[data-masked='true'] .entry-match[data-active='true'] {
   border-style: solid;
-  border-color: var(--primary);
-  background: color-mix(in oklab, var(--primary) 30%, var(--muted));
+  border-color: var(--brand);
+  background: color-mix(in oklab, var(--brand) 30%, var(--muted));
   color: var(--foreground);
 }
 /* 匹配逐行紧凑排列：规则名在左、行列范围在右，与条目框同一套边界；
@@ -315,7 +315,7 @@ function selectMatch(index: number): void {
 }
 /* 当前点选的一行：底色与正文高亮同色系，前景色加深。 */
 .match-row[aria-current='true'] {
-  background: color-mix(in oklab, var(--primary) 14%, transparent);
+  background: color-mix(in oklab, var(--brand) 14%, transparent);
   color: var(--foreground);
 }
 .match-name {

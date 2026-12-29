@@ -97,7 +97,7 @@ async function handleSubmit(event: SubmitEvent): Promise<void> {
 </script>
 
 <Dialog.Root {open} onOpenChange={handleOpenChange}>
-  <Dialog.Content class="max-w-[calc(100%-2rem)]! sm:max-w-[36rem]! shadow-lg" showCloseButton={!submitting}>
+  <Dialog.Content class="max-w-[calc(100%-2rem)]! sm:max-w-[36rem]! shadow-popover" showCloseButton={!submitting}>
     <Dialog.Header>
       <Dialog.Title>
         {created ? m.workers_create_ready_title({ name: created.worker.name }) : m.workers_add_remote()}

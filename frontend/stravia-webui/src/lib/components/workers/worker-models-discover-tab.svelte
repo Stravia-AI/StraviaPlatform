@@ -47,7 +47,7 @@ import {
   type ModelCardTarget,
 } from '#lib/worker-models-workspace.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -437,7 +437,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
         class={cn(
           'inline-flex h-7 items-center rounded-md border px-2 text-xs font-medium transition-colors',
           categoryFilter === 'all'
-            ? 'border-primary/40 bg-primary/12 text-primary'
+            ? 'border-brand/40 bg-brand/12 text-brand'
             : 'border-border text-muted-foreground hover:text-foreground',
         )}
         onclick={() => {
@@ -452,7 +452,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
           class={cn(
             'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors',
             categoryFilter === cat.value
-              ? 'border-primary/40 bg-primary/12 text-primary'
+              ? 'border-brand/40 bg-brand/12 text-brand'
               : 'border-border text-muted-foreground hover:text-foreground',
           )}
           onclick={() => {
@@ -484,7 +484,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
           class={cn(
             'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors',
             taskFilter === t.value
-              ? 'bg-primary/15 font-medium text-primary'
+              ? 'bg-brand/15 font-medium text-brand'
               : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
           )}
           onclick={() => (taskFilter = taskFilter === t.value ? 'all' : t.value)}>
@@ -504,7 +504,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                 size="sm"
                 class={cn(
                   'h-7 gap-1 px-2 text-xs',
-                  activeOverflowTask ? 'font-medium text-primary' : 'text-muted-foreground',
+                  activeOverflowTask ? 'font-medium text-brand' : 'text-muted-foreground',
                 )}>
                 {#if activeOverflowTask}
                   <span class="font-technical uppercase">{activeOverflowTask.value}</span>
@@ -527,7 +527,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                   class={cn(
                     'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs transition-colors',
                     taskFilter === t.value
-                      ? 'bg-primary/15 font-medium text-primary'
+                      ? 'bg-brand/15 font-medium text-brand'
                       : 'text-muted-foreground hover:bg-muted hover:text-foreground',
                   )}
                   onclick={() => {
@@ -557,7 +557,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
             <span>{m.workers_discover_filters_action()}</span>
             {#if activeSecondaryFilterCount > 0}
               <span
-                class="inline-flex h-4 min-w-4 items-center justify-center rounded-sm bg-primary px-1 font-technical text-[10px] text-primary-foreground tabular-nums">
+                class="inline-flex h-4 min-w-4 items-center justify-center rounded-sm bg-brand px-1 font-technical text-[10px] text-brand-foreground tabular-nums">
                 {activeSecondaryFilterCount}
               </span>
             {/if}
@@ -574,7 +574,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                 class={cn(
                   'inline-flex h-7 items-center rounded-md px-2 text-xs transition-colors',
                   engineFilter === 'all'
-                    ? 'bg-primary/15 font-medium text-primary'
+                    ? 'bg-brand/15 font-medium text-brand'
                     : 'text-muted-foreground hover:bg-muted',
                 )}
                 onclick={() => (engineFilter = 'all')}>
@@ -586,7 +586,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                   class={cn(
                     'inline-flex h-7 items-center gap-1 rounded-md px-2 font-technical text-xs transition-colors',
                     engineFilter === eng.engine_id
-                      ? 'bg-primary/15 font-medium text-primary'
+                      ? 'bg-brand/15 font-medium text-brand'
                       : 'text-muted-foreground hover:bg-muted',
                   )}
                   onclick={() => (engineFilter = engineFilter === eng.engine_id ? 'all' : eng.engine_id)}>
@@ -672,7 +672,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
             class={cn(
               'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
               fitFilter === opt.value
-                ? 'bg-primary/12 font-medium text-primary'
+                ? 'bg-brand/12 font-medium text-brand'
                 : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
             onclick={() => (fitFilter = opt.value)}>
@@ -692,7 +692,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
             class={cn(
               'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
               categoryFilter === 'all'
-                ? 'bg-primary/12 font-medium text-primary'
+                ? 'bg-brand/12 font-medium text-brand'
                 : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
             onclick={() => {
@@ -708,7 +708,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
               class={cn(
                 'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
                 categoryFilter === cat.value
-                  ? 'bg-primary/12 font-medium text-primary'
+                  ? 'bg-brand/12 font-medium text-brand'
                   : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               )}
               onclick={() => {
@@ -733,7 +733,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
             class={cn(
               'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
               taskFilter === 'all'
-                ? 'bg-primary/12 font-medium text-primary'
+                ? 'bg-brand/12 font-medium text-brand'
                 : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
             onclick={() => (taskFilter = 'all')}>
@@ -746,7 +746,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
               class={cn(
                 'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
                 taskFilter === t.value
-                  ? 'bg-primary/12 font-medium text-primary'
+                  ? 'bg-brand/12 font-medium text-brand'
                   : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               )}
               onclick={() => (taskFilter = taskFilter === t.value ? 'all' : t.value)}>
@@ -777,7 +777,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
             class={cn(
               'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
               engineFilter === 'all'
-                ? 'bg-primary/12 font-medium text-primary'
+                ? 'bg-brand/12 font-medium text-brand'
                 : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
             onclick={() => (engineFilter = 'all')}>
@@ -789,7 +789,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
               class={cn(
                 'flex h-7 w-full items-center justify-between rounded-md px-2 text-left text-xs transition-colors',
                 engineFilter === eng.engine_id
-                  ? 'bg-primary/12 font-medium text-primary'
+                  ? 'bg-brand/12 font-medium text-brand'
                   : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
               )}
               onclick={() => (engineFilter = engineFilter === eng.engine_id ? 'all' : eng.engine_id)}>
@@ -982,7 +982,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
               class={cn(
                 'relative grid w-full grid-cols-[minmax(0,1fr)_4.5rem] items-center gap-3 px-2.5 py-2.5 text-left transition-colors focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60',
                 isSelected
-                  ? 'bg-primary/10 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary'
+                  ? 'bg-brand/10 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-brand'
                   : 'hover:bg-muted/40',
               )}
               onclick={() => (selectedFamily = item.family)}>
@@ -997,7 +997,7 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                   {#if activeJob}
                     {@const pct = downloadProgressPercent(activeJob.downloaded_bytes, activeJob.total_bytes)}
                     <span
-                      class="inline-flex h-4 shrink-0 items-center gap-1 rounded-sm bg-primary/12 px-1.5 font-technical text-[10px] font-medium text-primary tabular-nums">
+                      class="inline-flex h-4 shrink-0 items-center gap-1 rounded-sm bg-brand/12 px-1.5 font-technical text-[10px] font-medium text-brand tabular-nums">
                       {activeJob.status === 'queued' || pct == null ? m.workers_discover_queued_badge() : `${pct}%`}
                     </span>
                   {:else if isInstalled}
@@ -1170,14 +1170,14 @@ const fitFilterOptions: { value: DiscoverFitFilter; label: string }[] = $derived
                     title={pkg.label || pkg.package_id}
                     class={cn(
                       'grid w-full grid-cols-[minmax(0,1fr)_4.5rem_4.5rem] items-center gap-2 px-3.5 py-2 text-left text-xs transition-colors',
-                      isPkgSelected ? 'bg-primary/10' : 'hover:bg-muted/40',
+                      isPkgSelected ? 'bg-brand/10' : 'hover:bg-muted/40',
                     )}
                     onclick={() => setSelectedPackage(item.family, pkg.package_id)}>
                     <span class="flex min-w-0 items-center gap-2">
                       <span
                         class={cn(
                           'size-3 shrink-0 rounded-full border transition-colors',
-                          isPkgSelected ? 'border-4 border-primary bg-background' : 'border-muted-foreground/50',
+                          isPkgSelected ? 'border-4 border-brand bg-background' : 'border-muted-foreground/50',
                         )}
                         aria-hidden="true"></span>
                       <span class="min-w-0">

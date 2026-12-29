@@ -15,7 +15,7 @@ import type { Route, WorkerTarget, WorkerTargetRuntimeStatus } from '#lib/types/
 import type { ResourceBlocker, WorkerDetailView } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import WorkerBindRouteDialog from './worker-bind-route-dialog.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'

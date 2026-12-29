@@ -1,316 +1,59 @@
-@import '@fontsource/ibm-plex-sans/latin-400.css';
-@import '@fontsource/ibm-plex-sans/latin-500.css';
-@import '@fontsource/ibm-plex-sans/latin-600.css';
-@import '@fontsource/ibm-plex-mono/latin-400.css';
-@import '@fontsource/ibm-plex-mono/latin-500.css';
-@import '@fontsource/ibm-plex-mono/latin-600.css';
-@import 'tailwindcss';
-@import 'tw-animate-css';
-
-/* IBM Plex Sans SC Hinted 子集（SIL OFL 1.1；仅含 CJK 与中文标点，按 OFL 要求以 Stravia Sans SC 命名）。 */
-@font-face {
-  font-family: 'Stravia Sans SC';
-  font-style: normal;
-  font-weight: 400;
-  font-display: swap;
-  src: url('./assets/fonts/ibm-plex-sans-sc-400.woff2') format('woff2');
-  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
-}
-
-@font-face {
-  font-family: 'Stravia Sans SC';
-  font-style: normal;
-  font-weight: 500;
-  font-display: swap;
-  src: url('./assets/fonts/ibm-plex-sans-sc-500.woff2') format('woff2');
-  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
-}
-
-@font-face {
-  font-family: 'Stravia Sans SC';
-  font-style: normal;
-  font-weight: 600;
-  font-display: swap;
-  src: url('./assets/fonts/ibm-plex-sans-sc-600.woff2') format('woff2');
-  unicode-range: U+2000-206F, U+2100-214F, U+2190-21FF, U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
-}
-
-@custom-variant dark (&:is(.dark *));
-@custom-variant data-active (&[data-state='active']);
-@custom-variant data-checked (&[data-state='checked']);
-@custom-variant data-unchecked (&[data-state='unchecked']);
-@custom-variant data-open (&[data-state='open']);
-@custom-variant data-closed (&[data-state='closed']);
+@import '@dawnroof/ui/tokens';
+@source '../vendor/dawnroof-ui/src';
+@source not '../vendor/dawnroof-ui/showcase';
+@source not '../vendor/dawnroof-ui/tests';
 
 @layer base {
-  /* 根节点与外观缩略图共用配色；纸面与 app.html 的首绘底色保持一致。 */
-  :root,
-  [data-palette='steel'] {
-    --palette-hue: 251;
-    --paper-light: #f8fbff;
-    --paper-dark: #0d1725;
-    --ink-light: oklch(0.45 0.126 251);
-    --ink-dark: oklch(0.783 0.112 247);
-  }
-
-  [data-palette='sky'] {
-    --palette-hue: 216;
-    --paper-light: #f4fcfe;
-    --paper-dark: #021a1f;
-    --ink-light: oklch(0.44 0.095 216);
-    --ink-dark: oklch(0.79 0.118 214);
-  }
-
-  [data-palette='teal'] {
-    --palette-hue: 181;
-    --paper-light: #f4fbf9;
-    --paper-dark: #091b1c;
-    --ink-light: oklch(0.425 0.085 181);
-    --ink-dark: oklch(0.796 0.132 177);
-  }
-
-  [data-palette='emerald'] {
-    --palette-hue: 150;
-    --paper-light: #f6fcf7;
-    --paper-dark: #0c1a0f;
-    --ink-light: oklch(0.43 0.11 150);
-    --ink-dark: oklch(0.79 0.135 148);
-  }
-
-  [data-palette='amber'] {
-    --palette-hue: 66;
-    --paper-light: #fff9f4;
-    --paper-dark: #1f1308;
-    --ink-light: oklch(0.44 0.105 62);
-    --ink-dark: oklch(0.8 0.132 70);
-  }
-
-  [data-palette='coral'] {
-    --palette-hue: 28;
-    --paper-light: #fff9f7;
-    --paper-dark: #22110e;
-    --ink-light: oklch(0.46 0.145 28);
-    --ink-dark: oklch(0.77 0.132 28);
-  }
-
-  [data-palette='rose'] {
-    --palette-hue: 350;
-    --paper-light: #fff8fb;
-    --paper-dark: #201018;
-    --ink-light: oklch(0.46 0.155 350);
-    --ink-dark: oklch(0.77 0.138 350);
-  }
-
-  [data-palette='iris'] {
-    --palette-hue: 287;
-    --paper-light: #faf9ff;
-    --paper-dark: #151427;
-    --ink-light: oklch(0.454 0.165 287);
-    --ink-dark: oklch(0.786 0.121 291);
-  }
-
-  :root,
-  [data-palette] {
-    --background: var(--paper-light);
-    --foreground: oklch(0.226 0.041 var(--palette-hue));
-    --card: oklch(0.999 0.001 var(--palette-hue));
-    --card-foreground: var(--foreground);
-    --popover: var(--card);
-    --popover-foreground: var(--foreground);
-    --primary: var(--ink-light);
-    --primary-foreground: white;
-    --secondary: oklch(0.938 0.022 var(--palette-hue));
-    --secondary-foreground: var(--foreground);
-    --muted: oklch(0.932 0.016 var(--palette-hue));
-    --muted-foreground: oklch(0.436 0.034 var(--palette-hue));
-    --accent: oklch(0.913 0.045 var(--palette-hue));
-    --accent-foreground: oklch(0.344 0.081 var(--palette-hue));
-    --destructive: oklch(0.481 0.158 27);
-    --destructive-foreground: white;
-    --success: oklch(0.43 0.094 153);
-    --warning: oklch(0.453 0.102 65);
-    --border: oklch(0.875 0.02 var(--palette-hue));
-    --input: oklch(0.616 0.04 var(--palette-hue));
-    --ring: var(--primary);
-    --chart-1: var(--primary);
-    --chart-2: oklch(0.556 0.103 var(--palette-hue));
-    --chart-3: oklch(0.654 0.084 var(--palette-hue));
-    --chart-4: oklch(0.757 0.059 var(--palette-hue));
-    --chart-5: var(--destructive);
-    --sidebar: oklch(0.919 0.032 var(--palette-hue));
-    --sidebar-foreground: var(--foreground);
-    --sidebar-primary: var(--primary);
-    --sidebar-primary-foreground: var(--primary-foreground);
-    --sidebar-accent: oklch(0.861 0.062 var(--palette-hue));
-    --sidebar-accent-foreground: oklch(0.319 0.082 var(--palette-hue));
-    --sidebar-border: oklch(0.793 0.042 var(--palette-hue));
-    --sidebar-ring: var(--ring);
-    --shell-chrome-bg: var(--sidebar);
-    --shell-main-border: color-mix(in oklch, var(--sidebar-border) 68%, transparent);
-    --shell-nav-hover: color-mix(in oklch, var(--sidebar-accent) 68%, transparent);
-    --shell-nav-active-border: transparent;
+  /* 表单边线保留宿主明度，色相只跟随纸面。 */
+  :root {
+    --input: oklch(0.616 0.008 240);
     --shell-control-hover: color-mix(in oklch, var(--foreground) 7.5%, transparent);
     --shell-control-active: color-mix(in oklch, var(--foreground) 12%, transparent);
     --shell-window-frame: color-mix(in oklch, var(--foreground) 15%, transparent);
-    --font-sans:
-      'IBM Plex Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
-      system-ui, sans-serif;
-    --font-structural:
-      'IBM Plex Sans', 'Stravia Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei',
-      sans-serif;
-    --font-mono: 'IBM Plex Mono', 'Stravia Sans SC', 'PingFang SC', 'Microsoft YaHei UI', ui-monospace, monospace;
-    --font-technical: var(--font-mono);
-    --radius: 0.5rem;
-    --signal: oklch(0.467 0.132 48);
-    --peak: oklch(0.472 0.16 300);
-    --shadow-2xs: 0 1px 1px rgb(17 20 23 / 0.04);
-    --shadow-xs: 0 1px 2px rgb(17 20 23 / 0.05);
-    --shadow-sm: 0 1px 2px rgb(17 20 23 / 0.06), 0 1px 1px rgb(17 20 23 / 0.04);
-    --shadow: 0 1px 3px rgb(17 20 23 / 0.08), 0 1px 2px rgb(17 20 23 / 0.04);
-    --shadow-md: 0 10px 28px rgb(17 20 23 / 0.12), 0 2px 8px rgb(17 20 23 / 0.08);
-    --shadow-lg: 0 18px 48px rgb(17 20 23 / 0.16), 0 4px 12px rgb(17 20 23 / 0.1);
-    --shadow-xl: 0 28px 72px rgb(17 20 23 / 0.2), 0 6px 18px rgb(17 20 23 / 0.12);
-    --shadow-2xl: 0 36px 96px rgb(17 20 23 / 0.24), 0 8px 24px rgb(17 20 23 / 0.14);
-    --tracking-normal: 0em;
-    --spacing: 0.25rem;
-    --shell-gutter: 0.5rem;
-    --shell-titlebar-height: 2.5rem;
-    --page-inset: 1rem;
-    /* 内容宽度契约：容器、设置列、阅读列。组件通过这些变量取值，不写死 rem。 */
-    --content-max-width: 120rem;
-    --page-heading-max-width: 72rem;
-    --content-column-max-width: 48rem;
-    --reading-max-width: 56rem;
-    --entry-max-width: 58rem;
-    --resource-max-width: 68rem;
-    --comparison-max-width: 70rem;
   }
-
-  .dark,
-  .dark [data-palette] {
-    --background: var(--paper-dark);
-    --foreground: oklch(0.963 0.015 var(--palette-hue));
-    --card: oklch(0.253 0.03 var(--palette-hue));
-    --popover: oklch(0.283 0.033 var(--palette-hue));
-    --primary: var(--ink-dark);
-    --primary-foreground: oklch(0.184 0.042 var(--palette-hue));
-    --secondary: oklch(0.315 0.036 var(--palette-hue));
-    --muted: oklch(0.295 0.023 var(--palette-hue));
-    --muted-foreground: oklch(0.776 0.031 var(--palette-hue));
-    --accent: oklch(0.352 0.063 var(--palette-hue));
-    --accent-foreground: oklch(0.889 0.052 var(--palette-hue));
-    --destructive: oklch(0.757 0.131 27);
-    --destructive-foreground: oklch(0.189 0.028 27);
-    --success: oklch(0.782 0.126 153);
-    --warning: oklch(0.816 0.125 76);
-    --border: oklch(0.379 0.035 var(--palette-hue));
-    --input: oklch(0.606 0.047 var(--palette-hue));
-    --chart-2: oklch(0.67 0.101 var(--palette-hue));
-    --chart-3: oklch(0.575 0.084 var(--palette-hue));
-    --chart-4: oklch(0.479 0.068 var(--palette-hue));
-    --sidebar: oklch(0.247 0.042 var(--palette-hue));
-    --sidebar-accent: oklch(0.362 0.077 var(--palette-hue));
-    --sidebar-accent-foreground: oklch(0.906 0.049 var(--palette-hue));
-    --sidebar-border: oklch(0.407 0.05 var(--palette-hue));
-    --shell-main-border: color-mix(in oklch, var(--sidebar-border) 65%, transparent);
-    --shell-nav-hover: color-mix(in oklch, var(--sidebar-accent) 72%, transparent);
+  :root.dark {
+    --input: oklch(0.606 0.012 240);
     --shell-control-hover: color-mix(in oklch, var(--foreground) 9%, transparent);
     --shell-control-active: color-mix(in oklch, var(--foreground) 14%, transparent);
     --shell-window-frame: color-mix(in oklch, var(--foreground) 14%, transparent);
-    --signal: oklch(0.756 0.125 48);
-    --peak: oklch(0.779 0.13 302);
-    --shadow-md: 0 12px 32px rgb(0 0 0 / 0.36), 0 2px 8px rgb(0 0 0 / 0.24);
-    --shadow-lg: 0 20px 56px rgb(0 0 0 / 0.44), 0 4px 14px rgb(0 0 0 / 0.28);
-    --shadow-xl: 0 30px 80px rgb(0 0 0 / 0.52), 0 6px 20px rgb(0 0 0 / 0.34);
-    --shadow-2xl: 0 40px 108px rgb(0 0 0 / 0.58), 0 10px 28px rgb(0 0 0 / 0.38);
+  }
+  :root[data-surface='mineral'] {
+    --input: oklch(0.616 0.01 86);
+  }
+  :root.dark[data-surface='mineral'] {
+    --input: oklch(0.606 0.007 80);
   }
 
-  /* Windows Mica 与 macOS Sidebar 保留原生透光，染色、交互及边界跟随配色。 */
   html.window-material[data-window-material='mica'] {
     --shell-chrome-bg: color-mix(in oklch, var(--sidebar) 16%, transparent);
     --shell-main-border: color-mix(in oklch, var(--foreground) 12%, transparent);
-    --shell-nav-hover: color-mix(in oklch, var(--primary) 8%, transparent);
-    --shell-nav-active-border: color-mix(in oklch, var(--primary) 16%, transparent);
-    --sidebar-accent: color-mix(in oklch, var(--primary) 15%, transparent);
+    --shell-nav-hover: color-mix(in oklch, var(--brand) 8%, transparent);
+    --shell-nav-active-border: color-mix(in oklch, var(--brand) 16%, transparent);
+    --sidebar-accent: color-mix(in oklch, var(--brand) 15%, transparent);
     --sidebar-border: color-mix(in oklch, var(--foreground) 13%, transparent);
   }
 
   html.dark.window-material[data-window-material='mica'] {
     --shell-chrome-bg: color-mix(in oklch, var(--sidebar) 20%, transparent);
-    --shell-nav-active-border: color-mix(in oklch, var(--primary) 18%, transparent);
-    --sidebar-accent: color-mix(in oklch, var(--primary) 16%, transparent);
+    --shell-nav-active-border: color-mix(in oklch, var(--brand) 18%, transparent);
+    --sidebar-accent: color-mix(in oklch, var(--brand) 16%, transparent);
   }
 
   html.window-material[data-window-material='sidebar'] {
     --shell-chrome-bg: color-mix(in oklch, var(--sidebar) 50%, transparent);
     --shell-main-border: color-mix(in oklch, var(--foreground) 14%, transparent);
   }
-}
+  html.window-material,
+  html.window-material body {
+    background: transparent;
+  }
 
-/* text-sm 是 13px 正文档，text-xs 是 12px 辅助档；与 body 保持同一基准。 */
-@theme {
-  --text-sm: 0.8125rem;
-  --text-sm--line-height: 1.5;
-}
+  .settings-column,
+  [data-variant='settings'] {
+    --settings-row-inset: 1rem;
+  }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --color-card: var(--card);
-  --color-card-foreground: var(--card-foreground);
-  --color-popover: var(--popover);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-primary: var(--primary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-secondary: var(--secondary);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-muted: var(--muted);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-accent: var(--accent);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-destructive: var(--destructive);
-  --color-destructive-foreground: var(--destructive-foreground);
-  --color-success: var(--success);
-  --color-warning: var(--warning);
-  --color-signal: var(--signal);
-  --color-peak: var(--peak);
-  --color-border: var(--border);
-  --color-input: var(--input);
-  --color-ring: var(--ring);
-  --color-chart-1: var(--chart-1);
-  --color-chart-2: var(--chart-2);
-  --color-chart-3: var(--chart-3);
-  --color-chart-4: var(--chart-4);
-  --color-chart-5: var(--chart-5);
-  --color-sidebar: var(--sidebar);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-ring: var(--sidebar-ring);
-  --font-sans: var(--font-sans);
-  --font-structural: var(--font-structural);
-  --font-technical: var(--font-technical);
-  --font-mono: var(--font-mono);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-  --shadow-2xs: var(--shadow-2xs);
-  --shadow-xs: var(--shadow-xs);
-  --shadow-sm: var(--shadow-sm);
-  --shadow: var(--shadow);
-  --shadow-md: var(--shadow-md);
-  --shadow-lg: var(--shadow-lg);
-  --shadow-xl: var(--shadow-xl);
-  --shadow-2xl: var(--shadow-2xl);
-}
-
-@layer base {
   * {
-    @apply border-border outline-ring/50;
     --scrollbar-thumb: var(--border);
     --scrollbar-thumb-hover: var(--muted-foreground);
     scrollbar-color: var(--scrollbar-thumb) transparent;
@@ -328,110 +71,63 @@
       scrollbar-width: auto;
     }
 
-    *::-webkit-scrollbar {
-      width: 10px;
-      height: 10px;
-    }
-
-    *::-webkit-scrollbar-track,
-    *::-webkit-scrollbar-corner {
-      background: transparent;
-    }
-
     *::-webkit-scrollbar-thumb {
-      min-width: 32px;
-      min-height: 32px;
-      border: 2px solid transparent;
-      border-radius: 9999px;
       background-color: var(--scrollbar-thumb);
-      background-clip: content-box;
     }
-
     *::-webkit-scrollbar-thumb:hover {
       background-color: var(--scrollbar-thumb-hover);
     }
-
-    *::-webkit-scrollbar-button,
-    *::-webkit-scrollbar-button:single-button,
-    *::-webkit-scrollbar-button:vertical:decrement,
-    *::-webkit-scrollbar-button:vertical:increment,
-    *::-webkit-scrollbar-button:horizontal:decrement,
-    *::-webkit-scrollbar-button:horizontal:increment {
-      display: none;
-      width: 0;
-      height: 0;
-      background: transparent;
-      appearance: none;
-    }
-  }
-
-  html {
-    min-width: 320px;
-    background: var(--background);
-    font-synthesis: none;
-    text-rendering: optimizeLegibility;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-
-  body {
-    @apply bg-background text-foreground;
-    min-height: 100svh;
-    overflow-x: hidden;
-    font-size: var(--text-sm);
-    line-height: var(--text-sm--line-height);
-    text-wrap: pretty;
-  }
-
-  html.window-material,
-  html.window-material body {
-    background: transparent;
-  }
-
-  button,
-  a,
-  input,
-  textarea,
-  select {
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  h1,
-  h2,
-  h3 {
-    text-wrap: balance;
-  }
-
-  code,
-  pre,
-  time,
-  [data-technical] {
-    font-variant-numeric: tabular-nums;
-  }
-
-  :focus-visible {
-    outline: 2px solid var(--ring);
-    outline-offset: 2px;
-  }
-
-  html[lang='zh-CN'] body {
-    line-height: 1.58;
   }
 }
 
 @layer utilities {
-  html[lang='zh-CN'] .font-structural {
-    letter-spacing: 0;
+  .shell-standalone:has(.auth-page) {
+    padding-inline: 0;
+  }
+  .shell-standalone:has(.auth-page) > [data-scroll-area-content] {
+    padding: 0;
+    width: 100%;
+  }
+  .auth-page > [data-variant='slit'] {
+    min-height: calc(100dvh - var(--shell-titlebar-height));
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+/* 报表和扩展直接使用这些布局类，不依赖路由懒加载顺序。 */
+
+@layer components {
+  .route-code-plane {
+    max-height: 32rem;
+    overflow: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: color-mix(in oklch, var(--foreground) 3%, var(--background));
+    padding: 1rem;
+    font-family: var(--font-technical);
+    font-size: 0.75rem;
+    line-height: 1.65;
+    tab-size: 2;
+    white-space: pre-wrap;
+  }
+  .route-metric-strip {
+    display: grid;
+    min-width: 0;
+    padding: 1rem clamp(0.875rem, 1.5cqi, 1.5rem);
+    background: color-mix(in oklch, var(--brand) 4%, var(--card));
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    gap: 1rem;
+  }
+
+  .route-metric-strip__item {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  @container route-page (width < 36rem) {
+    .route-metric-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 }

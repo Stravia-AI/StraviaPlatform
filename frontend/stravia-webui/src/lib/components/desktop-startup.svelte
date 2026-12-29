@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import AlertTriangleIcon from '@lucide/svelte/icons/alert-triangle'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import FileTextIcon from '@lucide/svelte/icons/file-text'
@@ -9,8 +9,8 @@ import { onMount, tick } from 'svelte'
 import type { MouseEventHandler } from 'svelte/elements'
 
 import { CopyGestureRequired, copyText } from '#lib/clipboard.js'
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import StartupProgress from '#lib/components/startup-progress.svelte'
 import WindowControls from '#lib/components/window-controls.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'

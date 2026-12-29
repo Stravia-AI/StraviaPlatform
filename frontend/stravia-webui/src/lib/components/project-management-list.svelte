@@ -16,7 +16,7 @@ import type { Project } from '#lib/types.js'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
 import ResourceTableActions from '#lib/components/resource-table-actions.svelte'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Item from '#lib/components/ui/item/index.js'
 import {
   DataTable,
@@ -135,7 +135,7 @@ const columns = column.columns([
       {#if spent != null && Number(project.spend_limit) > 0}
         <span class="h-1.5 w-12 overflow-hidden rounded-full bg-muted" aria-hidden="true">
           <span
-            class="block h-full rounded-full bg-primary"
+            class="block h-full rounded-full bg-brand"
             style:width={`${Math.min(100, (Number(spent) * 100) / Number(project.spend_limit))}%`}></span>
         </span>
       {/if}

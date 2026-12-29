@@ -25,7 +25,7 @@ let { item, name }: { item: InteractionSummary; name: string | undefined } = $pr
   border-radius: calc(var(--radius) * 0.6);
   padding: 0 0.3rem;
   font: 500 0.6875rem/1rem var(--font-technical);
-  background: color-mix(in oklab, var(--primary) 9%, var(--card));
-  color: color-mix(in oklab, var(--primary) 80%, var(--foreground));
+  background: color-mix(in oklab, var(--brand) 9%, var(--card));
+  color: color-mix(in oklab, var(--brand) 80%, var(--foreground));
 }
 </style>

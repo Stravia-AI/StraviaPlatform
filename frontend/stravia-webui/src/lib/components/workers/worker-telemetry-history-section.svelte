@@ -842,7 +842,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
           {formatTelemetryTooltipTime(point.bucket, selectedWindow, locale)}
         </span>
         {#if activeGpuLabel}
-          <span class="truncate font-sans text-[11px] text-primary">{activeGpuLabel}</span>
+          <span class="truncate font-sans text-[11px] text-brand">{activeGpuLabel}</span>
         {/if}
       </div>
       {#if point.resolution}
@@ -1095,14 +1095,14 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
           class={[
             'inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-xs font-medium transition-[background-color,border-color,color] duration-[140ms]',
             effectiveGpuScope === 'all'
-              ? 'border-primary/40 bg-primary/10 text-foreground'
+              ? 'border-brand/40 bg-brand/10 text-foreground'
               : 'border-border/70 bg-card/50 text-muted-foreground hover:bg-accent/60 hover:text-foreground',
           ]}
           onclick={() => (selectedGpuId = 'all')}>
           <span
             class={[
               'size-1.5 shrink-0 rounded-full',
-              effectiveGpuScope === 'all' ? 'bg-primary' : 'bg-muted-foreground/50',
+              effectiveGpuScope === 'all' ? 'bg-brand' : 'bg-muted-foreground/50',
             ]}
             aria-hidden="true"></span>
           <span>{m.workers_telemetry_gpu_all({ count: gpuDevices.length })}</span>
@@ -1120,7 +1120,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
             class={[
               'inline-flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1 text-xs transition-[background-color,border-color,color] duration-[140ms]',
               selected
-                ? 'border-primary/40 bg-primary/10 font-medium text-foreground'
+                ? 'border-brand/40 bg-brand/10 font-medium text-foreground'
                 : 'border-border/70 bg-card/50 text-muted-foreground hover:bg-accent/60 hover:text-foreground',
             ]}
             onclick={() => (selectedGpuId = gpu.device_id)}>
@@ -1301,7 +1301,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
                   motion="none"
                   fadeDuration={0}
                   props={{ root: { role: 'tooltip' } }}
-                  class="rounded-[8px] border border-border bg-popover px-3 py-2 text-popover-foreground shadow-md">
+                  class="rounded-[8px] border border-border bg-popover px-3 py-2 text-popover-foreground shadow-popover">
                   {#snippet children({ data: point }: { data: WorkerTelemetryChartPoint })}
                     {@render telemetryTooltipContent(point)}
                   {/snippet}
@@ -1438,7 +1438,7 @@ const hasEverConnected = $derived(Boolean(worker.connected_at || worker.last_see
                   motion="none"
                   fadeDuration={0}
                   props={{ root: { role: 'tooltip' } }}
-                  class="rounded-[8px] border border-border bg-popover px-3 py-2 text-popover-foreground shadow-md">
+                  class="rounded-[8px] border border-border bg-popover px-3 py-2 text-popover-foreground shadow-popover">
                   {#snippet children({ data: point }: { data: WorkerTelemetryChartPoint })}
                     {@render telemetryTooltipContent(point)}
                   {/snippet}

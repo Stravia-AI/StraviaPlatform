@@ -22,7 +22,7 @@ import ConversationMessage from '#lib/components/conversation-message.svelte'
 import type { InteractionDetail, LiveContentBlock } from '#lib/types.js'
 import MarkdownContent from '#lib/components/markdown-content.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
-import VirtualLog from '#lib/components/virtual-log.svelte'
+import VirtualLog from '@dawnroof/ui/components/virtual-log'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
@@ -210,6 +210,11 @@ const activityKey = $derived(
   {/if}
   <div class="conversation-viewport">
     <VirtualLog
+      labels={{
+        retry: m.observation_older_retry(),
+        loading: m.observation_older_loading(),
+        latest: m.observation_chat_latest(),
+      }}
       bind:this={logViewport}
       label={m.observation_conversation()}
       {rows}

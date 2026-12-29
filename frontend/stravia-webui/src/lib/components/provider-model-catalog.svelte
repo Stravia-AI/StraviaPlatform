@@ -56,7 +56,7 @@ import type {
   ProviderModelSyncSummary,
 } from '#lib/types.js'
 import type { ProviderModelSubmission } from '#lib/components/price-form.js'
-import EditorActions from '#lib/components/editor-actions.svelte'
+import EditorActions from '@dawnroof/ui/components/editor-actions'
 import ProviderModelEditor from '#lib/components/provider-model-editor.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -72,7 +72,7 @@ import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { allCatalogFilterValue, catalogFilterOptions } from './provider-model-catalog/filter-options'
 import {
@@ -719,7 +719,7 @@ function clearManualTemplate(): void {
       {#if until !== undefined}
         <Button
           variant="ghost"
-          class="size-5 shrink-0 text-primary"
+          class="size-5 shrink-0 text-brand"
           aria-label={m.model_allowance_resume()}
           title={m.model_allowance_resume()}
           size="xs"

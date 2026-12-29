@@ -51,13 +51,13 @@ import {
 } from '#lib/provider-connection-check.js'
 
 import type { Provider, ProviderDescriptor, ProviderOAuthStatus, VendorChannelDescriptor } from '#lib/types.js'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ProviderEditor from '#lib/components/provider-editor.svelte'
 import ProviderOAuthAuthorization from '#lib/components/provider-oauth-authorization.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
@@ -722,7 +722,7 @@ function configureCopy(): void {
         {...props}
         data-slot="allowance-link"
         class={[
-          'flex min-w-0 items-center gap-2 rounded-sm leading-4 hover:text-primary',
+          'flex min-w-0 items-center gap-2 rounded-sm leading-4 hover:text-brand',
           mobile ? 'col-span-full' : 'me-2',
         ]}
         aria-label={m.allowances_provider_details({ provider: provider.name || provider.id }) +

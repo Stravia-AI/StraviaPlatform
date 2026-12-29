@@ -94,7 +94,7 @@ async function selectFile() {
             aria-label={label}
             class="peer absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed" />
           <span
-            class="grid h-8 place-items-center rounded-md border border-input text-muted-foreground transition-colors peer-[:enabled:not(:checked):hover]:bg-accent peer-[:enabled:not(:checked):hover]:text-accent-foreground peer-checked:border-primary peer-checked:bg-primary peer-checked:text-primary-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-disabled:opacity-50">
+            class="grid h-8 place-items-center rounded-md border border-input text-muted-foreground transition-colors peer-[:enabled:not(:checked):hover]:bg-accent peer-[:enabled:not(:checked):hover]:text-accent-foreground peer-checked:border-brand peer-checked:bg-brand peer-checked:text-brand-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-focus-visible:ring-offset-2 peer-disabled:opacity-50">
             <ProjectGlyph {icon} class="size-4" />
           </span>
         </label>

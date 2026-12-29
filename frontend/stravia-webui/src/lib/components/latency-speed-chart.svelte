@@ -272,7 +272,7 @@ function firstTokenReading(seconds: number | null): string {
         motion="none"
         fadeDuration={0}
         props={{ root: { role: 'tooltip' } }}
-        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-md">
+        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-popover">
         {#snippet children({ data: point }: { data: LatencyChartPoint })}
           <div class="w-max min-w-[min(12rem,calc(100vw-3.5rem))] max-w-[min(18rem,calc(100vw-3.5rem))] text-xs">
             <p class="mb-2 border-b border-border/70 pb-1.5 font-technical font-medium text-foreground tabular-nums">

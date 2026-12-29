@@ -31,9 +31,9 @@ import { Spinner } from '#lib/components/ui/spinner/index.js'
 import { Switch } from '#lib/components/ui/switch/index.js'
 import { untrack } from 'svelte'
 import { getProjectStale, getProjectWorkspace } from '#lib/project-workspace.js'
-import EditorActions from '#lib/components/editor-actions.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import EditorActions from '@dawnroof/ui/components/editor-actions'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RequestFailure from '#lib/components/request-failure.svelte'
 
 const current = getProjectWorkspace()

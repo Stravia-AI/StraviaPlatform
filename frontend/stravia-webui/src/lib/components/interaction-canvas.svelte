@@ -381,7 +381,7 @@ let edges = $derived.by<Edge[]>(() => {
         link.kind === 'native'
           ? 'var(--muted-foreground)'
           : onPath
-            ? 'var(--primary)'
+            ? 'var(--brand)'
             : 'color-mix(in oklab, var(--muted-foreground) 42%, var(--border))'
       const dash = link.kind === 'native' ? '3 3' : link.kind === 'inferred' ? '8 5' : undefined
       const style = `stroke: ${stroke}; stroke-width: 1.5${dash ? `; stroke-dasharray: ${dash}` : ''}`

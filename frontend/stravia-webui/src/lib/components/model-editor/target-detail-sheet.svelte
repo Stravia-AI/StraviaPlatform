@@ -52,7 +52,7 @@ import {
 import ModelDetailsDialog from '#lib/components/model-details-dialog.svelte'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Alert from '#lib/components/ui/alert/index.js'

@@ -5,7 +5,7 @@ import { createSettingWrite } from './setting-write.js'
 
 import { getDesktopClientSettings, setDesktopLaunchAtLogin, setDesktopSilentStart } from '#lib/desktop-client.js'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'

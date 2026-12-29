@@ -73,7 +73,7 @@ let input = $state<HTMLInputElement | null>(null)
               onSelect={() => (open = false)}>
               <item.icon />
               <span class="truncate">{label}</span>
-              {#if item.current}<CheckIcon class="ms-auto text-primary" />{/if}
+              {#if item.current}<CheckIcon class="ms-auto text-brand" />{/if}
             </Command.LinkItem>
           {/each}
         </Command.Group>

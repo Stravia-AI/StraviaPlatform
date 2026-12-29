@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import XIcon from '@lucide/svelte/icons/x'
 import { untrack, type Snippet } from 'svelte'
@@ -47,8 +47,8 @@ import TokenActivityGrid from '#lib/components/token-activity-grid.svelte'
 import TokenActivityLegend from '#lib/components/token-activity-legend.svelte'
 import UsageCount from './usage-count.svelte'
 import TokenSummary from './token-summary.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
@@ -389,6 +389,7 @@ function formatBucket(value: number | Date): string {
 
     {#if overviewQuery.isPending}
       <MetricStrip
+        report
         loading
         loadingLabel={m.stats_loading_analytics_metrics()}
         placeholderCount={projectScoped ? 8 : 9} />
@@ -400,7 +401,7 @@ function formatBucket(value: number | Date): string {
         {@render queryFailure(overviewQuery.error, overviewQuery.refetch, overviewQuery.isFetching)}
       </section>
     {:else}
-      <MetricStrip {metrics} label={m.common_usage_summary()} />
+      <MetricStrip report {metrics} label={m.common_usage_summary()} />
       {#if overview && !hasTraffic}
         <p class="text-sm text-muted-foreground">{m.stats_send_first_request()}</p>
       {/if}
@@ -600,7 +601,7 @@ function formatBucket(value: number | Date): string {
                       align="end"
                       sideOffset={6}
                       collisionPadding={16}
-                      class="flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-0 p-0 shadow-lg"
+                      class="flex w-88 max-w-[calc(100vw-2rem)] flex-col gap-0 p-0 shadow-popover"
                       role="dialog"
                       aria-label={m.stats_other_models_title({ count: otherModelStats.length })}>
                       <Popover.Header

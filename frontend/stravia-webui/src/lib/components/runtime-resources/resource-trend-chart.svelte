@@ -394,7 +394,7 @@ function handleKeydown(event: KeyboardEvent) {
         <div
           role="tooltip"
           class={cn(
-            'pointer-events-none absolute top-1 z-20 w-max max-w-[min(17rem,calc(100%-1rem))] rounded-md border border-border bg-popover px-2.5 py-2 text-xs text-popover-foreground shadow-md',
+            'pointer-events-none absolute top-1 z-20 w-max max-w-[min(17rem,calc(100%-1rem))] rounded-md border border-border bg-popover px-2.5 py-2 text-xs text-popover-foreground shadow-popover',
           )}
           style:left={tooltipOnLeft ? undefined : `${Math.min(svgWidth - 16, activeX + 10)}px`}
           style:right={tooltipOnLeft ? `${Math.max(4, svgWidth - activeX + 10)}px` : undefined}>

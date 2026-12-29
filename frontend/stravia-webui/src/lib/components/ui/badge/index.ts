@@ -1,2 +1,1 @@
-export { default as Badge } from './badge.svelte'
-export { badgeVariants, type BadgeSize, type BadgeVariant } from './variants.js'
+export * from '@dawnroof/ui/ui/badge'

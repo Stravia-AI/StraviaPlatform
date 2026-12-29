@@ -120,14 +120,14 @@ const geometry = $derived.by((): { host: SeriesGeometry; service: SeriesGeometry
       <path
         d={pathData}
         fill="none"
-        stroke="var(--primary)"
+        stroke="var(--brand)"
         stroke-width="1.5"
         stroke-linecap="round"
         stroke-linejoin="round"
         vector-effect="non-scaling-stroke" />
     {/each}
     {#each geometry.service.isolatedDots as dot, idx (`s-dot-${idx}`)}
-      <circle cx={dot.x} cy={dot.y} r="1.75" fill="var(--primary)" />
+      <circle cx={dot.x} cy={dot.y} r="1.75" fill="var(--brand)" />
     {/each}
   {:else}
     <line

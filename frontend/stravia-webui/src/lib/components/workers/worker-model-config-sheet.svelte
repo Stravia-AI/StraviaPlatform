@@ -20,7 +20,7 @@ import {
 } from '#lib/worker-models-workspace.js'
 import FormSheet from '#lib/components/form-sheet.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'

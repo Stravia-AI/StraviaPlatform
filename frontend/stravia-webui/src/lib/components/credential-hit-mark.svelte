@@ -2,7 +2,7 @@
 import type { Snippet } from 'svelte'
 import * as m from '#lib/paraglide/messages.js'
 import type { HitMark } from '#lib/credential-hit-highlights.js'
-import { badgeVariants } from '#lib/components/ui/badge/variants.js'
+import { badgeVariants } from '#lib/components/ui/badge/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 import { cn } from '#lib/utils.js'
 
@@ -67,7 +67,7 @@ const kind = $derived(hits.some((hit) => hit.kind === 'created') ? 'created' : h
 /* 与 Run 跳转高亮同一套视觉语言：新增用强调色，复用弱化。 */
 .hit[data-credential-hit='created'] {
   background: var(--accent);
-  box-shadow: inset 2px 0 0 var(--primary);
+  box-shadow: inset 2px 0 0 var(--brand);
 }
 .hit[data-credential-hit='reused'] {
   background: var(--muted);

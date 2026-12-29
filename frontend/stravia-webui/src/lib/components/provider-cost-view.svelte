@@ -339,7 +339,7 @@ function suggestionPrice(item: CostSuggestion): string {
             <span
               class={[
                 'relative z-10 ms-[3px] size-[9px] rounded-full border-2 bg-background',
-                index === 0 ? 'border-primary bg-primary' : 'border-input',
+                index === 0 ? 'border-brand bg-brand' : 'border-input',
               ]}
               aria-hidden="true"></span>
             <span class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium">

@@ -21,16 +21,16 @@ import { effectiveModelDisplayName, logicalModelSecondaryId } from '#lib/logical
 import { countLinkedModels } from '#lib/provider-list.js'
 import { parseEnumParam } from '#lib/url-query-state.js'
 import type { Provider, ProviderModelSyncSummary } from '#lib/types.js'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RouteTabs from '#lib/components/route-tabs.svelte'
 import ProviderAccountHoldPanel from '#lib/components/provider-account-hold-panel.svelte'
 import ProviderConnectionView from '#lib/components/provider-connection-view.svelte'
 import ProviderCostView from '#lib/components/provider-cost-view.svelte'
 import ProviderMark from '#lib/components/provider-mark.svelte'
 import ProviderModelCatalog from '#lib/components/provider-model-catalog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import AccountHoldBadge from '#lib/components/account-hold-badge.svelte'
 import AllowanceSuspension from '#lib/components/allowance-suspension.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
@@ -284,7 +284,7 @@ async function syncModels(id = providerId, session = syncSession): Promise<Provi
   </RoutePage>
 {:else}
   <RoutePage class="route-tabbed provider-detail">
-    <PageHeader title={provider.name.trim() || provider.id}>
+    <PageHeader inlineActionsOnMobile title={provider.name.trim() || provider.id}>
       {#snippet mark()}
         <ProviderMark
           class="size-full"

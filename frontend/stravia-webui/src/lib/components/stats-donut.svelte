@@ -181,7 +181,7 @@ function sectorPath(start: number, end: number, outer: number): string {
         </span>
       {/snippet}
       <li
-        class="-mx-1.5 min-w-0 rounded-sm transition-[background-color,box-shadow] duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] data-[active=true]:bg-accent data-[selected=true]:bg-accent data-[selected=true]:ring-1 data-[selected=true]:ring-primary/35 data-[selected=true]:ring-inset"
+        class="-mx-1.5 min-w-0 rounded-sm transition-[background-color,box-shadow] duration-[140ms] ease-[cubic-bezier(0.2,0,0,1)] data-[active=true]:bg-accent data-[selected=true]:bg-accent data-[selected=true]:ring-1 data-[selected=true]:ring-brand/35 data-[selected=true]:ring-inset"
         data-active={activeKey === slice.key}
         data-selected={selectedKey === slice.key}
         onpointerenter={() => setActive(slice.key)}

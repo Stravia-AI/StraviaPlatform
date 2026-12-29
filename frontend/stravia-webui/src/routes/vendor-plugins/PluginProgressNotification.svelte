@@ -33,7 +33,7 @@ let {
 </script>
 
 <div
-  class="plugin-progress flex items-start gap-2.5 rounded-xl border bg-popover/90 px-3.5 py-3 text-popover-foreground shadow-lg backdrop-blur-lg"
+  class="plugin-progress flex items-start gap-2.5 rounded-xl border bg-popover/90 px-3.5 py-3 text-popover-foreground shadow-popover backdrop-blur-lg"
   role="status">
   <ProviderMark {name} {svg} class="size-8" />
   <div class="flex min-w-0 flex-1 flex-col gap-1.5">
@@ -72,7 +72,7 @@ let {
       class="h-1 overflow-hidden rounded-full bg-muted">
       <div
         class={cn(
-          'h-full rounded-full bg-primary',
+          'h-full rounded-full bg-brand',
           done && 'bg-success',
           onRetry && 'bg-destructive',
           percent == null && !onRetry && 'indeterminate',

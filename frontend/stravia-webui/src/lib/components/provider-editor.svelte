@@ -330,7 +330,7 @@ function saveProvider(): void {
   <button
     type="button"
     data-provider-option
-    class="flex min-h-14 min-w-0 items-center gap-3 rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-primary/45 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
+    class="flex min-h-14 min-w-0 items-center gap-3 rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-brand/45 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-3 focus-visible:ring-ring/50"
     onkeydown={handleProviderOptionKeydown}
     onclick={() => chooseOption(option)}>
     <!-- 自定义入口固定用 Plug：目录里同名的 logo 是通用图形，不代表任何服务。 -->

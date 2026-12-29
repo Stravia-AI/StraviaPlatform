@@ -25,7 +25,7 @@ import * as m from '#lib/paraglide/messages.js'
 import ConsoleChatActions from '#lib/components/console-chat-actions.svelte'
 import ConsoleChatComposer from '#lib/components/console-chat-composer.svelte'
 import ConsoleChatNotices from '#lib/components/console-chat-notices.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import ConsoleResponseProgress from '#lib/components/console-response-progress.svelte'
 import ConversationMessage from '#lib/components/conversation-message.svelte'
 import ConsolePlatformActivity from '#lib/components/console-platform-activity.svelte'
@@ -33,10 +33,10 @@ import ObservationActivity from '#lib/components/observation-activity.svelte'
 import DesktopPortNotice from '#lib/components/desktop-port-notice.svelte'
 import MarkdownContent from '#lib/components/markdown-content.svelte'
 import StreamingMarkdown from '#lib/components/streaming-markdown.svelte'
-import VirtualList from '#lib/components/virtual-list.svelte'
+import VirtualList from '@dawnroof/ui/components/virtual-list'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
-import BrandMark from '#lib/components/brand-mark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
 import ArrowDownIcon from '@lucide/svelte/icons/arrow-down'
 import CopyIcon from '@lucide/svelte/icons/copy'
 import PencilIcon from '@lucide/svelte/icons/pencil'
@@ -546,7 +546,7 @@ async function submitEdit(id: string) {
               class={buttonVariants({
                 variant: 'outline',
                 size: 'icon',
-                class: 'jump-latest rounded-full bg-card shadow-md dark:bg-card',
+                class: 'jump-latest rounded-full bg-card shadow-popover dark:bg-card',
               })}>
               <ArrowDownIcon />
             </Tooltip.Trigger>

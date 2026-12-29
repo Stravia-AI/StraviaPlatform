@@ -11,7 +11,7 @@ import {
   licenseClassPresentation,
   type LicenseGateContext,
 } from '#lib/worker-models-workspace.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -59,7 +59,7 @@ function handleOpenChange(nextOpen: boolean): void {
 <Dialog.Root {open} onOpenChange={handleOpenChange}>
   <Dialog.Content
     data-slot="worker-license-gate-dialog"
-    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover"
     showCloseButton={!submitting}>
     <Dialog.Header>
       <Dialog.Title class="flex items-center gap-2">
@@ -130,7 +130,7 @@ function handleOpenChange(nextOpen: boolean): void {
               target="_blank"
               rel="external noopener noreferrer"
               referrerpolicy="no-referrer"
-              class="inline-flex items-center gap-1 text-primary underline underline-offset-2">
+              class="inline-flex items-center gap-1 text-brand underline underline-offset-2">
               <span>{m.workers_license_view_upstream()}</span>
               <ArrowUpRightIcon class="size-3.5" />
             </a>

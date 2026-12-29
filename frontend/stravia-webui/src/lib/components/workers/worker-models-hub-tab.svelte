@@ -19,7 +19,7 @@ import {
 } from '#lib/worker-models-workspace.js'
 import { AUDIO_ENGINE, TEXT_ENGINE } from '#lib/worker-text.js'
 import WorkerEnginePicker from './worker-engine-picker.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Checkbox } from '#lib/components/ui/checkbox/index.js'

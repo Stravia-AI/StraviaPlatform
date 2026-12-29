@@ -391,7 +391,7 @@ async function handleKeydown(event: KeyboardEvent) {
     collisionPadding={16}
     strategy="fixed"
     updatePositionStrategy="optimized"
-    class="flex max-w-[min(32rem,calc(100vw-2rem))] flex-col items-stretch gap-0 rounded-lg border border-border bg-popover p-0 text-popover-foreground shadow-md"
+    class="flex max-w-[min(32rem,calc(100vw-2rem))] flex-col items-stretch gap-0 rounded-lg border border-border bg-popover p-0 text-popover-foreground shadow-popover"
     arrowClasses="bg-popover border-border border-r border-b"
     onInteractOutside={(event: Event) => {
       if (trigger?.contains(event.target as Node)) event.preventDefault()

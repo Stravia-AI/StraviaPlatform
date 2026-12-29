@@ -118,9 +118,9 @@ async function save(): Promise<void> {
         <div
           class="flex w-[72%] flex-col gap-[2cqi] rounded-lg border border-card/80 bg-card/60 p-[3cqi] shadow-sm backdrop-blur-sm">
           <div class="flex items-center gap-[1.5cqi]">
-            <span class="size-[3cqi] rounded-[1cqi] bg-primary/80"></span>
+            <span class="size-[3cqi] rounded-[1cqi] bg-brand/80"></span>
             <span class="h-[1.5cqi] w-1/3 rounded-full bg-foreground/45"></span>
-            <span class="ml-auto h-[2.5cqi] w-1/6 rounded-full bg-primary/20"></span>
+            <span class="ml-auto h-[2.5cqi] w-1/6 rounded-full bg-brand/20"></span>
           </div>
           <div class="flex flex-col gap-[2cqi] border-t pt-[2cqi]">
             <span class="h-[1.2cqi] w-4/5 rounded-full bg-foreground/20"></span>

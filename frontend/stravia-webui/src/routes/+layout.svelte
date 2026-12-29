@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import { browser } from '$app/env'
 import { afterNavigate, goto } from '$app/navigation'
 import { resolve } from '$app/paths'

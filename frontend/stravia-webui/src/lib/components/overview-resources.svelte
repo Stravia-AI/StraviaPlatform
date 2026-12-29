@@ -4,7 +4,7 @@ import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 
 import { admin } from '#lib/admin-client.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Item from '#lib/components/ui/item/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'

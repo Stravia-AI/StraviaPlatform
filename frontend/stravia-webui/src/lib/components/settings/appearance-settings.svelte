@@ -11,7 +11,7 @@ import { numberScale, type NumberScale } from '#lib/number-scale.js'
 import {
   CUSTOM_BACKGROUND_FORMATS,
   builtinBackgrounds,
-  palettes,
+  PALETTES,
   validateCustomBackgroundFile,
 } from '#lib/appearance.js'
 import { appearance } from '#lib/appearance.svelte.js'
@@ -26,7 +26,7 @@ import winterPreview from '../../../assets/backgrounds/winter-preview.webp'
 
 import { localeState, type Locale } from '#lib/localization.svelte.js'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { SegmentedControl, type SegmentedControlOption } from '#lib/components/ui/segmented-control/index.js'
 
 type ThemePreference = PreferenceValues['theme']
@@ -49,7 +49,12 @@ const scaleOptions = $derived<readonly SegmentedControlOption<NumberScale>[]>([
   { value: 'chinese', label: m.settings_number_scale_chinese() },
 ])
 
+const surfaceOptions = $derived([
+  { value: 'slate' as const, label: m.settings_surface_slate() },
+  { value: 'mineral' as const, label: m.settings_surface_mineral() },
+])
 const paletteLabels = {
+  ink: m.settings_palette_ink,
   steel: m.settings_palette_steel,
   sky: m.settings_palette_sky,
   teal: m.settings_palette_teal,
@@ -116,22 +121,33 @@ async function removeCustomBackground(): Promise<void> {
       onValueChange={(value: ThemePreference) => personalSettings.change('theme', value)}
       ariaLabel={m.settings_theme_preference()} />
   </SettingRow>
-  <SettingRow title={m.settings_palette()}>
+  <SettingRow title={m.settings_surface()}>
+    <SegmentedControl
+      id="surface-preference"
+      options={surfaceOptions}
+      value={appearance.surface}
+      onValueChange={(value: 'mineral' | 'slate') => appearance.setSurface(value)}
+      ariaLabel={m.settings_surface()} />
+  </SettingRow>
+  <SettingRow title={m.settings_palette()} description={m.settings_palette_local()}>
     {#snippet children({ titleId })}
       <Field.Set aria-labelledby={titleId} class="flex-row flex-wrap items-center gap-2.5">
-        {#each palettes as value (value)}
-          <label class="swatch" data-palette={value}>
+        {#each PALETTES as { id: value, legacyAlias, light, dark } (value)}
+          <label class="swatch" data-palette={value} style:--swatch-light={light} style:--swatch-dark={dark}>
             <input
               type="radio"
               name="palette"
               {value}
-              checked={appearance.palette === value}
+              checked={appearance.accent === value}
               disabled={personalSettings.verifying.has('palette')}
-              onchange={() => personalSettings.change('palette', value)} />
-            {#if appearance.palette === value}
+              onchange={() => {
+                appearance.setInk(!legacyAlias)
+                if (legacyAlias) personalSettings.change('palette', legacyAlias)
+              }} />
+            {#if appearance.accent === value}
               <CheckIcon aria-hidden="true" class="swatch-check" />
             {/if}
-            <span class="sr-only">{paletteLabels[value]()}</span>
+            <span class="sr-only">{paletteLabels[legacyAlias ?? 'ink']()}</span>
           </label>
         {/each}
       </Field.Set>
@@ -342,8 +358,8 @@ async function removeCustomBackground(): Promise<void> {
 }
 
 .choice:has(:checked) {
-  border-color: var(--primary);
-  box-shadow: inset 0 0 0 1px var(--primary);
+  border-color: var(--brand);
+  box-shadow: inset 0 0 0 1px var(--brand);
   color: var(--accent-foreground);
   background: var(--accent);
 }
@@ -393,8 +409,8 @@ async function removeCustomBackground(): Promise<void> {
   height: 1.125rem;
   padding: 0.125rem;
   border-radius: 50%;
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--brand);
+  color: var(--brand-foreground);
   box-shadow: 0 0 0 1.5px var(--card);
   pointer-events: none;
 }
@@ -418,18 +434,22 @@ async function removeCustomBackground(): Promise<void> {
 }
 
 .swatch {
+  --brand: var(--swatch-light);
   position: relative;
   display: inline-grid;
   place-items: center;
   width: 1.75rem;
   height: 1.75rem;
   border-radius: 999px;
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--brand);
+  color: var(--brand-foreground);
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--foreground) 16%, transparent);
   cursor: pointer;
 }
 
+:global(.dark) .swatch {
+  --brand: var(--swatch-dark);
+}
 .swatch input {
   position: absolute;
   inset: 0;
@@ -446,7 +466,7 @@ async function removeCustomBackground(): Promise<void> {
 .swatch:has(:checked) {
   box-shadow:
     0 0 0 2px var(--background),
-    0 0 0 4px var(--primary);
+    0 0 0 4px var(--brand);
 }
 
 .swatch:has(:focus-visible) {

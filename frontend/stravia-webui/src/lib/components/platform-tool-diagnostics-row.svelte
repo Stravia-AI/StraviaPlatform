@@ -54,9 +54,9 @@ const details = $derived(
   font-weight: 500;
 }
 .tool-diag-location[data-tone='worker'] {
-  border-color: color-mix(in oklch, var(--primary) 32%, var(--border));
-  background: color-mix(in oklch, var(--primary) 10%, var(--background));
-  color: var(--primary);
+  border-color: color-mix(in oklch, var(--brand) 32%, var(--border));
+  background: color-mix(in oklch, var(--brand) 10%, var(--background));
+  color: var(--brand);
 }
 .tool-diag-location[data-tone='fallback'] {
   border-color: color-mix(in oklch, var(--warning) 40%, var(--border));

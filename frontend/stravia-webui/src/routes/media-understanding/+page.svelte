@@ -7,8 +7,8 @@ import { admin } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import AudioUnderstandingSection from '#lib/components/audio-understanding-section.svelte'
 import MediaUnderstandingSection from '#lib/components/media-understanding-section.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
 const writer = snapshotWriter(useQueryClient(), 'media-understanding-config', { detached: true })

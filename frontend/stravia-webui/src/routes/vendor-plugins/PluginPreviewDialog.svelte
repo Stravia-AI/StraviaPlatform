@@ -147,7 +147,7 @@ const safeNotes = $derived.by(() => {
               {#if preview.origin}<span class="break-words">{preview.origin.repository}</span> ·
                 <button
                   type="button"
-                  class="font-technical text-primary underline-offset-4 hover:underline"
+                  class="font-technical text-brand underline-offset-4 hover:underline"
                   onclick={() => void openExternalUrl(preview.origin!.release_url)}>
                   {preview.origin.release_tag}
                 </button>{:else}{sourceLabel(preview.target_source)}{/if}

@@ -87,7 +87,7 @@ test('current navigation stays highlighted without hover across routes and sideb
     await expect(models).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   }
 
-  expect(await connect.evaluate((el) => getComputedStyle(el, '::before').content)).not.toBe('none')
+  expect(await connect.evaluate((el) => getComputedStyle(el, '::before').content)).toBe('none')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
   await expect.poll(() => connect.evaluate((el) => getComputedStyle(el, '::before').content)).toBe('none')
   await expect(connect).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')

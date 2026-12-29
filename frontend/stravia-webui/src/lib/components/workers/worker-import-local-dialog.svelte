@@ -192,7 +192,7 @@ async function handleImport(): Promise<void> {
 <Dialog.Root {open} onOpenChange={handleOpenChange}>
   <Dialog.Content
     data-slot="worker-import-local-dialog"
-    class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-lg"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-popover"
     showCloseButton={!probing && !importing}>
     <Dialog.Header>
       {#if verifying && !importing}<Button

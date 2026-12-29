@@ -1,3 +1,4 @@
+import { getDataTableLabels as withDefaults } from '@dawnroof/ui/utils/data-table-labels'
 import * as m from '#lib/paraglide/messages.js'
 
 import type { DataTableFilterMatchMode, DataTableLabels } from '#lib/components/ui/data-table/index.js'
@@ -17,8 +18,8 @@ function getFilterMatchModeLabel(mode: DataTableFilterMatchMode): string {
   }[mode]
 }
 
-export function getDataTableLabels(): Partial<DataTableLabels> {
-  return {
+export function getDataTableLabels(): DataTableLabels {
+  return withDefaults({
     addFilterRule: m.common_table_add_filter_rule(),
     applyFilter: m.common_table_apply_filter(),
     cancelCellEdit: m.common_table_cancel_cell_edit(),
@@ -44,5 +45,5 @@ export function getDataTableLabels(): Partial<DataTableLabels> {
     saveCell: m.common_table_save_cell(),
     saveRow: (index) => m.common_table_save_row({ index }),
     showFilterMenu: (column) => m.common_table_show_filter_menu({ column }),
-  }
+  })
 }

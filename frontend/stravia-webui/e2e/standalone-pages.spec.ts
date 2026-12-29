@@ -160,7 +160,7 @@ test.describe('Setup', () => {
       if (viewport.width >= 1440) expect(title.height).toBeLessThan(45)
       else expect(title.width).toBeGreaterThanOrEqual(viewport.width - 80)
       expect(title.x + title.width).toBeLessThanOrEqual(viewport.width)
-      expect((await box(page, 'main > div')).width).toBeLessThanOrEqual(rem(48))
+      expect((await box(page, 'main div:has(> h1)')).width).toBeLessThanOrEqual(rem(48))
       await expectContainedHorizontally(page)
     }
   })

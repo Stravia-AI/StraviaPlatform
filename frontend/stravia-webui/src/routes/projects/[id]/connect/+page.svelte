@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import * as m from '#lib/paraglide/messages.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
@@ -64,9 +64,9 @@ import ConnectControlRow from '#lib/components/connect-control-row.svelte'
 import ConnectHarnessInstall from '#lib/components/connect-harness-install.svelte'
 import ConnectOmpOptions from '#lib/components/connect-omp-options.svelte'
 import ConnectStraviaCli from '#lib/components/connect-stravia-cli.svelte'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
@@ -611,7 +611,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
     <button
       type="button"
       aria-label={m.connect_manage_api_keys()}
-      class="font-medium text-primary underline-offset-2 hover:underline"
+      class="font-medium text-brand underline-offset-2 hover:underline"
       onclick={() => manageResource('/api-keys')}>
       {m.connect_key_manage_short()}
     </button>
@@ -620,7 +620,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
   <button
     type="button"
     aria-label={m.connect_create_an_api_key()}
-    class="font-medium text-primary underline-offset-2 hover:underline"
+    class="font-medium text-brand underline-offset-2 hover:underline"
     onclick={() => manageResource('/api-keys', true)}>
     {m.connect_key_create_short()}
   </button>
@@ -804,7 +804,7 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
               <h2 id="cli-output-title" class="sr-only">{m.providers_connection_check_stage_configuration()}</h2>
             {:else}
               <div
-                class="mb-3 flex shrink-0 flex-col gap-2 sm:mb-5 sm:rounded-xl sm:border sm:border-primary/20 sm:bg-primary/5 sm:p-4">
+                class="mb-3 flex shrink-0 flex-col gap-2 sm:mb-5 sm:rounded-xl sm:border sm:border-brand/20 sm:bg-brand/5 sm:p-4">
                 <h2 id="cli-output-title" class="route-section-title font-structural max-sm:sr-only">
                   {m.connect_agent_prompt_title({ client: selectedTool.name })}
                 </h2>
@@ -1352,22 +1352,6 @@ function manageResource(path: '/models' | '/api-keys', createKey = false): void 
 </RoutePage>
 
 <style>
-@layer components {
-  :global(.route-tabbed .route-code-plane) {
-    max-height: 32rem;
-    overflow: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: color-mix(in oklch, var(--foreground) 3%, var(--background));
-    padding: 1rem;
-    font-family: var(--font-technical);
-    font-size: 0.75rem;
-    line-height: 1.65;
-    tab-size: 2;
-    white-space: pre-wrap;
-  }
-}
-
 @container route-page (min-width: 68rem) {
   .route-code-plane {
     min-height: 0;

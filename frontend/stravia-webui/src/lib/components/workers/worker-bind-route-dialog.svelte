@@ -182,7 +182,7 @@ async function submitBind(event: SubmitEvent): Promise<void> {
 <Dialog.Root {open} onOpenChange={handleOpenChange}>
   <Dialog.Content
     data-slot="worker-bind-route-dialog"
-    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover"
     showCloseButton={!binding}>
     <Dialog.Header>
       <Dialog.Title>{m.workers_routes_bind_dialog_title()}</Dialog.Title>

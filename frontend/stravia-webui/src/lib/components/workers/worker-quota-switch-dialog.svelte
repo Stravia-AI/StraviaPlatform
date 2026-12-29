@@ -221,7 +221,9 @@ async function drainCurrent(): Promise<void> {
 </script>
 
 <AlertDialog.Root {open} onOpenChange={handleOpenChange}>
-  <AlertDialog.Content data-slot="worker-quota-switch-dialog" class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg">
+  <AlertDialog.Content
+    data-slot="worker-quota-switch-dialog"
+    class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover">
     <AlertDialog.Header class="place-items-start! text-left!">
       <div class="flex w-full items-start gap-2.5">
         <span

@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import '#lib/components/overview.css'
 import { resolve } from '$app/paths'
 import * as m from '#lib/paraglide/messages.js'
@@ -17,7 +17,7 @@ import { STATS_TOP_N } from '#lib/stats-table.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Item from '#lib/components/ui/item/index.js'
 import * as Table from '#lib/components/ui/table/index.js'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import ArrowUpRightIcon from '@lucide/svelte/icons/arrow-up-right'
 import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import OverviewList from '#lib/components/overview-list.svelte'
@@ -40,7 +40,7 @@ import {
 } from '#lib/provider-allowance-format.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 import { localeState } from '#lib/localization.svelte.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import type { ProjectStats, Provider, ProviderAllowanceTarget, WorkerSummaryView } from '#lib/types.js'
 
 const capabilities = createQuery(capabilitiesQueryOptions)
@@ -141,7 +141,7 @@ const ranking = $derived(
 
 {#snippet errorLink(label: string, count: number, reading: string, query: string)}
   <a
-    class="overview-link group flex min-w-0 items-center gap-2 py-2 text-sm wrap-anywhere hover:text-primary"
+    class="overview-link group flex min-w-0 items-center gap-2 py-2 text-sm wrap-anywhere hover:text-brand"
     title={m.usage_exact_value({ value: formatExactCount(count) })}
     href={resolve(logs + query)}>
     <span>{label}</span>
@@ -149,7 +149,7 @@ const ranking = $derived(
       {reading}
     </span>
     <ArrowUpRightIcon
-      class="size-3.5 shrink-0 text-muted-foreground transition-colors duration-[140ms] group-hover:text-primary" />
+      class="size-3.5 shrink-0 text-muted-foreground transition-colors duration-[140ms] group-hover:text-brand" />
   </a>
 {/snippet}
 
@@ -286,7 +286,7 @@ const ranking = $derived(
               {#each group.items as provider (provider.id)}
                 {@const name = provider.name || provider.id}
                 <a
-                  class="inline-flex min-w-0 items-center gap-1 hover:text-primary hover:underline"
+                  class="inline-flex min-w-0 items-center gap-1 hover:text-brand hover:underline"
                   href={resolve(adminPath('providers/' + encodeURIComponent(provider.id)) + '?view=connection')}
                   aria-label={name + ' · ' + group.label}>
                   <span class="wrap-anywhere">{name}</span><ArrowUpRightIcon

@@ -1,7 +1,1 @@
-import Root from './switch.svelte'
-
-export {
-  Root,
-  //
-  Root as Switch,
-}
+export * from '@dawnroof/ui/ui/switch'

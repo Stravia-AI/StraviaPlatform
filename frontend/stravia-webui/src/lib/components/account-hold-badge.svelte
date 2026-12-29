@@ -6,7 +6,7 @@ import { localeState } from '#lib/localization.svelte.js'
 import { accountHoldReasonLabel, accountHoldStatusTone } from '#lib/provider-account-hold.js'
 import { cn } from '#lib/utils.js'
 import { badgeVariants } from '#lib/components/ui/badge/index.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Tooltip from '#lib/components/ui/tooltip/index.js'
 
 interface Props {

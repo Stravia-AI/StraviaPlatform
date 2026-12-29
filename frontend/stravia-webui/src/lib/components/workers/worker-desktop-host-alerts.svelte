@@ -14,7 +14,7 @@ import {
 } from '#lib/desktop-worker.js'
 import { desktopOperationStageLabel } from '#lib/desktop-worker-presentation.js'
 import { formatBytes } from '#lib/format.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'

@@ -1,36 +1,3 @@
-import Content from './field-content.svelte'
-import Description from './field-description.svelte'
-import Error from './field-error.svelte'
-import Group from './field-group.svelte'
-import Help from './field-help.svelte'
-import Label from './field-label.svelte'
-import Legend from './field-legend.svelte'
-import Separator from './field-separator.svelte'
-import Set from './field-set.svelte'
-import Title from './field-title.svelte'
-import Field from './field.svelte'
-
-export {
-  Field,
-  Set,
-  Legend,
-  Group,
-  Content,
-  Label,
-  Help,
-  Title,
-  Description,
-  Separator,
-  Error,
-  //
-  Set as FieldSet,
-  Legend as FieldLegend,
-  Group as FieldGroup,
-  Content as FieldContent,
-  Label as FieldLabel,
-  Help as FieldHelp,
-  Title as FieldTitle,
-  Description as FieldDescription,
-  Separator as FieldSeparator,
-  Error as FieldError,
-}
+export * from '@dawnroof/ui/ui/field'
+export { default as Label, default as FieldLabel } from './field-label.svelte'
+export { default as Help, default as FieldHelp } from './field-help.svelte'

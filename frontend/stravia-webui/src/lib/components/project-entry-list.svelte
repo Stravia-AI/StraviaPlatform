@@ -17,7 +17,7 @@ import PlugIcon from '@lucide/svelte/icons/plug'
 import ResourceNoResults from '#lib/components/resource-no-results.svelte'
 import ResourceTableActions from '#lib/components/resource-table-actions.svelte'
 import ResourceToolbar from '#lib/components/resource-toolbar.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import {
   DataTable,
@@ -118,7 +118,7 @@ const labels = $derived(getDataTableLabels())
     </ProjectIdentity>
     <div
       data-slot="project-activity"
-      class="activity relative [&_button]:relative flex min-w-0 flex-wrap items-end justify-between gap-x-3 gap-y-1.5 text-xs text-muted-foreground hover:text-primary">
+      class="activity relative [&_button]:relative flex min-w-0 flex-wrap items-end justify-between gap-x-3 gap-y-1.5 text-xs text-muted-foreground hover:text-brand">
       {#if stats}
         <span class="min-w-0 flex-1 wrap-anywhere">
           <a href={resolve(projectPath(project.id, 'stats') + queryString)} class="before:absolute before:inset-0">
@@ -132,7 +132,7 @@ const labels = $derived(getDataTableLabels())
           <svg
             viewBox="0 0 142 28"
             preserveAspectRatio="none"
-            class="mb-1.5 h-7 w-1/2 max-w-[9.5rem] shrink-0 fill-primary/85"
+            class="mb-1.5 h-7 w-1/2 max-w-[9.5rem] shrink-0 fill-brand/85"
             role="img"
             aria-label={m.projects_hourly_requests({ peak: formatNumber(Math.max(...stats.hourly_requests)) })}>
             {#each stats.hourly_requests as count, i (i)}
@@ -236,7 +236,7 @@ const labels = $derived(getDataTableLabels())
   gap: 0.375rem;
 }
 .shortcuts a:hover {
-  color: var(--primary);
+  color: var(--brand);
 }
 .shortcuts :global(svg) {
   width: 0.875rem;

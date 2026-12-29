@@ -30,7 +30,7 @@ const stateId = id + '-state'
   aria-label={project.name}
   aria-describedby="{stateId} {id}">
   <Item.Root size="xs" class="flex-nowrap border-0 p-0">
-    <Item.Media variant="icon" class="size-7 rounded-md border bg-accent text-primary">
+    <Item.Media variant="icon" class="size-7 rounded-md border bg-accent text-brand">
       <ProjectIcon icon={project.icon} class="size-4" />
     </Item.Media>
     <Item.Content>

@@ -1,7 +1,7 @@
 import * as m from '#lib/paraglide/messages.js'
 import type { ComponentProps } from 'svelte'
 import { marketplaceStatus } from '#lib/marketplace-status.js'
-import type StatusIndicator from '#lib/components/status-indicator.svelte'
+import type StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import type {
   BundledPluginSummary,
   MarketplaceEntry,

@@ -17,10 +17,10 @@ import {
   type ProxySettings,
 } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import CountryFlag from '#lib/components/country-flag.svelte'
+import CountryFlag from '@dawnroof/ui/components/country-flag'
 import { proxyDisplayName, redactProxyUrl } from '#lib/proxy-display.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import FormSheet from '#lib/components/form-sheet.svelte'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'

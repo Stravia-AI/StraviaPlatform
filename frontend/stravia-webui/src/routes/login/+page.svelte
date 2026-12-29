@@ -1,5 +1,5 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import AuthShell from '@dawnroof/ui/components/auth-shell'
 import { goto } from '$app/navigation'
 import { page } from '$app/state'
 import { resolve } from '$app/paths'
@@ -10,8 +10,8 @@ import SecretInput from '#lib/components/secret-input.svelte'
 
 import { login } from '#lib/auth.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import LanguageSelector from '#lib/components/language-selector.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
@@ -61,17 +61,18 @@ async function submit(): Promise<void> {
 
 <svelte:head><title>{m.login_sign_stravia()}</title></svelte:head>
 
-<RoutePage variant="standalone">
-  <div class="flex w-full max-w-md flex-col gap-6">
-    <header class="flex items-center justify-between gap-4 border-b pb-5">
+<main class="auth-page">
+  <AuthShell variant="slit" stage="signin">
+    {#snippet brand()}
       <div class="flex min-w-0 items-center gap-2" aria-label="Stravia 观策行">
         <BrandMark class="size-7 shrink-0" state={submitting ? 'running' : 'static'} />
         <p class="text-lg"><BrandWordmark /></p>
         <p class="text-xs tracking-[0.08em] text-muted-foreground">观策行</p>
       </div>
+    {/snippet}
+    {#snippet headerMeta()}
       <LanguageSelector compact class="shrink-0" />
-    </header>
-
+    {/snippet}
     <section aria-labelledby="login-title">
       <h1
         id="login-title"
@@ -116,5 +117,5 @@ async function submit(): Promise<void> {
         </Field.FieldGroup>
       </form>
     </section>
-  </div>
-</RoutePage>
+  </AuthShell>
+</main>

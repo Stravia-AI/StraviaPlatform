@@ -35,8 +35,8 @@ import ProjectLaunch from '#lib/components/project-launch.svelte'
 import ProjectScope from '#lib/components/project-scope.svelte'
 import ConsoleChatNavigation from '#lib/components/console-chat-navigation.svelte'
 import EditionInfo from '#lib/components/edition-info.svelte'
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ShellHistory from '#lib/components/shell-history.svelte'
 import { useDraftExit } from '#lib/draft-guard.svelte.js'
@@ -601,7 +601,7 @@ onMount(() => {
     data-controls={hasNavigation ? windowChrome.controls : undefined}
     class={[
       'shell-titlebar relative z-40 flex shrink-0 select-none items-stretch',
-      hasNavigation ? 'h-14 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
+      hasNavigation ? 'h-11 md:h-(--shell-titlebar-height)' : 'h-(--shell-titlebar-height)',
     ]}
     onmousedown={(event) => windowChrome.startDrag(event)}
     ondblclick={(event) => windowChrome.toggleMaximize(event)}>
@@ -726,7 +726,7 @@ onMount(() => {
 
       <ScrollArea.Root
         type="auto"
-        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-xl md:shadow-md md:after:hidden">
+        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-xl md:shadow-card md:after:hidden">
         <ScrollArea.Viewport
           role="main"
           tabindex={0}
@@ -753,7 +753,7 @@ onMount(() => {
                         data-extension-contribution={contribution.id}>
                         {#if contribution.title && contribution.href}
                           <a
-                            class="w-fit font-medium break-words text-pretty text-primary underline-offset-4 hover:underline"
+                            class="w-fit font-medium break-words text-pretty text-brand underline-offset-4 hover:underline"
                             href={resolve(contribution.href)}>
                             {contribution.title}
                           </a>
@@ -763,7 +763,7 @@ onMount(() => {
                         {#if contribution.description}
                           {#if !contribution.title && contribution.href}
                             <a
-                              class="w-fit text-xs break-words text-pretty text-primary underline-offset-4 hover:underline"
+                              class="w-fit text-xs break-words text-pretty text-brand underline-offset-4 hover:underline"
                               href={resolve(contribution.href)}>
                               {contribution.description}
                             </a>
@@ -863,33 +863,14 @@ onMount(() => {
 }
 
 .shell-navigation :global([data-sidebar='menu-button'][data-active='true']) {
-  background-color: var(--sidebar-primary);
-  color: var(--sidebar-primary-foreground);
+  background-color: var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
   font-weight: 600;
 }
 
 .shell-navigation :global([data-sidebar='menu-button'][data-active='true'] > svg) {
   color: inherit;
   stroke-width: 2.25;
-}
-
-/* 展开时在图标左侧显示三段标记，收起时只保留选中底色。 */
-.shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
-  content: '';
-  position: absolute;
-  inset-inline-start: 0.25rem;
-  width: 2px;
-  height: 4px;
-  border-radius: 1px;
-  background: currentColor;
-  box-shadow:
-    0 -6px,
-    0 6px;
-  transform: skewY(-24deg);
-}
-
-:global([data-collapsible='icon']) .shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
-  content: none;
 }
 
 .shell-navigation :global([data-sidebar='menu-item']:has([data-sidebar='menu-badge']) [data-sidebar='menu-button']) {
@@ -924,8 +905,7 @@ onMount(() => {
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .shell-content > :global(.route-page),
-  .shell-navigation :global([data-sidebar='menu-button'][data-active='true'])::before {
+  .shell-content > :global(.route-page) {
     animation: arrive 160ms cubic-bezier(0.2, 0, 0, 1);
   }
 }

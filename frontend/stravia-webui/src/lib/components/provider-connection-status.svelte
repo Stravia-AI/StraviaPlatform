@@ -143,7 +143,7 @@ const items = $derived.by<StatusItem[]>(() => {
       <div class="mt-3">
         <a
           href={resolve(`admin/logs?tab=platform-errors&subject_id=${encodeURIComponent(provider.id)}`)}
-          class="text-xs text-primary underline underline-offset-2">
+          class="text-xs text-brand underline underline-offset-2">
           {m.observation_platform_errors()}
         </a>
       </div>

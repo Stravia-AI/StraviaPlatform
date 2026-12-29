@@ -345,7 +345,7 @@ function dateLabel(timestamp: number): string {
                       : m.plugin_sources_prerelease_follows_release()}
                     <a
                       href={resolve(settingsGroupHref('general', 'updates'))}
-                      class="text-foreground underline underline-offset-2 hover:text-primary">
+                      class="text-foreground underline underline-offset-2 hover:text-brand">
                       {m.plugin_sources_open_update_settings()}
                     </a>
                   </p>

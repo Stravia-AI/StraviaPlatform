@@ -229,7 +229,7 @@ $effect(() => {
                   </span>
                 </span>
                 {#if isSelected}
-                  <CheckIcon class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  <CheckIcon class="size-3.5 shrink-0 text-brand" aria-hidden="true" />
                 {/if}
               </button>
             {/each}
@@ -246,7 +246,7 @@ $effect(() => {
                     class={[
                       'inline-flex shrink-0 items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium whitespace-nowrap tabular-nums',
                       previewIndex === 0
-                        ? 'bg-primary text-primary-foreground'
+                        ? 'bg-brand text-brand-foreground'
                         : 'border border-border bg-background text-foreground',
                     ]}>
                     {layerLabel(previewIndex)}
@@ -302,7 +302,7 @@ $effect(() => {
                     {m.provider_batch_preview_incoming()}
                   </p>
                   <div
-                    class="flex items-center gap-2 rounded-md border border-dashed border-primary/50 bg-primary/[0.06] px-2 py-1.5">
+                    class="flex items-center gap-2 rounded-md border border-dashed border-brand/50 bg-brand/[0.06] px-2 py-1.5">
                     <ProviderMark
                       class="size-5 shrink-0 text-[0.625rem]"
                       name={provider.name}

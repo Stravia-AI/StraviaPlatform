@@ -31,14 +31,17 @@ import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 import { Spinner } from '#lib/components/ui/spinner/index.js'
 import * as Table from '#lib/components/ui/table/index.js'
-import ColumnMenu from './column-menu.svelte'
-import Paginator from './paginator.svelte'
-import TableHeader from './table-header.svelte'
-import TableRow from './table-row.svelte'
-import type { DataTableRenderStyles, RenderedRow } from './render-types.js'
-import { exportDataTableCsv } from './export.js'
+import ColumnMenu from '../../../../../vendor/dawnroof-ui/src/ui/data-table/column-menu.svelte'
+import Paginator from '../../../../../vendor/dawnroof-ui/src/ui/data-table/paginator.svelte'
+import TableHeader from '../../../../../vendor/dawnroof-ui/src/ui/data-table/table-header.svelte'
+import TableRow from '../../../../../vendor/dawnroof-ui/src/ui/data-table/table-row.svelte'
+import type {
+  DataTableRenderStyles,
+  RenderedRow,
+} from '../../../../../vendor/dawnroof-ui/src/ui/data-table/render-types.js'
+import { exportDataTableCsv } from '../../../../../vendor/dawnroof-ui/src/ui/data-table/export.js'
 import { parseDataTableState, serializeDataTableState } from './state-persistence.js'
-import { dataTableVirtualRange } from './virtual-rows.js'
+import { dataTableVirtualRange } from '../../../../../vendor/dawnroof-ui/src/ui/data-table/virtual-rows.js'
 import { isInteractiveTarget } from './row-interaction.js'
 import {
   activeFilterConstraints,

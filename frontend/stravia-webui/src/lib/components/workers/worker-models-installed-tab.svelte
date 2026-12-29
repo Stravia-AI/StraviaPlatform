@@ -38,7 +38,7 @@ import {
 import WorkerModelConfigSheet from './worker-model-config-sheet.svelte'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
@@ -531,7 +531,7 @@ function sourceKindLabel(sourceKind: WorkerModelSourceKind | undefined): string 
                   {#each boundRoutes as route (route.model_id)}
                     <a
                       href={resolve(`admin/models/${encodeURIComponent(route.model_id)}`)}
-                      class="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 font-technical text-[11px] text-primary hover:bg-muted/50">
+                      class="inline-flex items-center rounded-sm border border-border px-1.5 py-0.5 font-technical text-[11px] text-brand hover:bg-muted/50">
                       {route.model_id}
                     </a>
                   {/each}

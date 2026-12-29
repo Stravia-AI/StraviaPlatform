@@ -1,8 +1,8 @@
 <script lang="ts">
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import StartupProgress from '#lib/components/startup-progress.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as m from '#lib/paraglide/messages.js'
 import type { ServerStartupState } from '#lib/server-startup.js'

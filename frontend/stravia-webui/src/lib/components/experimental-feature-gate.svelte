@@ -1,11 +1,11 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import * as m from '#lib/paraglide/messages.js'
 import { resolve } from '$app/paths'
 import type { Snippet } from 'svelte'
 import { getExperimentalFeature, type ExperimentalFeatureId } from '#lib/experimental-features.js'
 import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
-import PageHeader from '#lib/components/page-header.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as Empty from '#lib/components/ui/empty/index.js'
 

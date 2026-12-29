@@ -1,13 +1,13 @@
 <script lang="ts">
-import RoutePage from '#lib/components/route-page.svelte'
+import AuthShell from '@dawnroof/ui/components/auth-shell'
 import * as m from '#lib/paraglide/messages.js'
 import { rememberProject } from '#lib/project-selection.js'
 import CheckIcon from '@lucide/svelte/icons/check'
 
 import { claimSetup, completeSetup, getAuthState, testDatabase, type DatabaseConfig } from '#lib/auth.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
-import BrandMark from '#lib/components/brand-mark.svelte'
-import BrandWordmark from '#lib/components/brand-wordmark.svelte'
+import BrandMark from '@dawnroof/ui/components/brand-mark'
+import BrandWordmark from '@dawnroof/ui/components/brand-wordmark'
 import LanguageSelector from '#lib/components/language-selector.svelte'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
 import * as Collapsible from '#lib/components/ui/collapsible/index.js'
@@ -140,23 +140,23 @@ async function complete(): Promise<void> {
 
 <svelte:head><title>{m.setup_title()}</title></svelte:head>
 
-<RoutePage variant="standalone">
-  <div class="mx-auto flex w-full max-w-3xl flex-col gap-6">
-    <header class="flex flex-col gap-4 border-b pb-5">
-      <div class="flex items-center justify-between gap-4">
-        <div class="flex min-w-0 items-center gap-2">
-          <BrandMark
-            class="size-7 shrink-0"
-            state={loading || claiming || testing || completing ? 'running' : databaseTested ? 'complete' : 'static'} />
-          <p class="text-lg"><BrandWordmark /></p>
-        </div>
-        <LanguageSelector compact class="shrink-0" />
+<main class="auth-page">
+  <AuthShell variant="slit" stage="setup">
+    {#snippet brand()}
+      <div class="flex min-w-0 items-center gap-2">
+        <BrandMark
+          class="size-7 shrink-0"
+          state={loading || claiming || testing || completing ? 'running' : databaseTested ? 'complete' : 'static'} />
+        <p class="text-lg"><BrandWordmark /></p>
       </div>
-      <h1
-        class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] text-balance sm:text-2xl sm:leading-[1.15]">
-        {m.setup_title()}
-      </h1>
-    </header>
+    {/snippet}
+    {#snippet headerMeta()}
+      <LanguageSelector compact class="shrink-0" />
+    {/snippet}
+    <h1
+      class="font-structural text-[1.375rem] leading-[1.2] font-semibold tracking-[-0.025em] text-balance sm:text-2xl sm:leading-[1.15]">
+      {m.setup_title()}
+    </h1>
 
     {#if loading}
       <div class="flex min-h-64 items-center justify-center" role="status">
@@ -234,7 +234,7 @@ async function complete(): Promise<void> {
                   {m.common_advanced()}
                 </Collapsible.Trigger>
                 <Collapsible.Content>
-                  <div class="grid gap-4 sm:grid-cols-3">
+                  <div class="grid gap-4 sm:grid-cols-2">
                     <Field.Field orientation="vertical" size="number" data-invalid={maxInvalid || undefined}>
                       <Field.FieldLabel for="max-connections">{m.setup_max_connections()}</Field.FieldLabel>
                       <Input
@@ -350,5 +350,5 @@ async function complete(): Promise<void> {
         </div>
       </form>
     {/if}
-  </div>
-</RoutePage>
+  </AuthShell>
+</main>

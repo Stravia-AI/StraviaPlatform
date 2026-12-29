@@ -2,7 +2,7 @@ import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import type { Path } from '$app/types'
-import { sameRelativeUrl, withQueryParams } from '#lib/url-query-state.js'
+import { syncQueryParams as sync } from '@dawnroof/ui/utils/url-query-nav'
 
 export interface SyncQueryParamsOptions {
   /** 等于默认值的参数会从 URL 中省略。 */
@@ -21,9 +21,13 @@ export async function syncQueryParams(
   options: SyncQueryParamsOptions = {},
 ): Promise<void> {
   const current = page.shallow?.url ?? page.url
-  const next = withQueryParams(current, updates, options.defaults)
-  if (sameRelativeUrl(current, next)) return
-  const shallow = options.shallow ?? false
-  const href = `${next.pathname.slice(resolve('').length)}${next.search}${next.hash}` as Path
-  await goto(resolve(href), { replace: options.replace ?? true, shallow, reset: false })
+  await sync(
+    new URL(current.href),
+    updates,
+    async (next, { replace }) => {
+      const href = `${next.pathname.slice(resolve('').length)}${next.search}${next.hash}` as Path
+      await goto(resolve(href), { replace, shallow: options.shallow ?? false, reset: false })
+    },
+    options,
+  )
 }

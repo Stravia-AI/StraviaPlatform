@@ -189,7 +189,7 @@ const usage = $derived([
 }
 .turn {
   font-size: 11px;
-  color: var(--primary);
+  color: var(--brand);
 }
 .summary-actions {
   display: flex;
@@ -200,7 +200,7 @@ const usage = $derived([
   font-size: 20px;
   line-height: 32px;
   background: var(--card);
-  color: var(--primary);
+  color: var(--brand);
   border-radius: var(--radius);
   flex: 1;
   cursor: pointer;
@@ -250,9 +250,9 @@ const usage = $derived([
 }
 .node-selected,
 .node-spine {
-  border-color: var(--primary);
+  border-color: var(--brand);
   box-shadow:
-    0 0 0 1px color-mix(in oklab, var(--primary) 28%, transparent),
+    0 0 0 1px color-mix(in oklab, var(--brand) 28%, transparent),
     var(--shadow);
 }
 .node-subdued {

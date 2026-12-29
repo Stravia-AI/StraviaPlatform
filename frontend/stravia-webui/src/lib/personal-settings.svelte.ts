@@ -102,6 +102,7 @@ class PersonalSettings {
       const initial = !this.#account
       const previousOwner = localStorage.getItem(ownerKey)
       const changed = initial && previousOwner !== null && previousOwner !== owner
+      if (changed) appearance.setInk(false)
       const current = currentValues()
       const values: PreferenceValues = {
         theme: snapshot.theme ?? (changed ? 'system' : current.theme),

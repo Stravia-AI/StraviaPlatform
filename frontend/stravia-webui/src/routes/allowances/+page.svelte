@@ -68,9 +68,9 @@ import type {
   ProviderAllowanceStatus,
   ProviderAllowanceTarget,
 } from '#lib/types.js'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge, type BadgeVariant } from '#lib/components/ui/badge/index.js'
 import * as ToggleGroup from '#lib/components/ui/toggle-group/index.js'
 import { Button, buttonVariants } from '#lib/components/ui/button/index.js'
@@ -567,7 +567,7 @@ function openAllowance(providerId: string): void {
     onfocus={() => (focusedAllowanceId = id ?? null)}
     onblur={() => (focusedAllowanceId = null)}
     data-highlighted={highlightedAllowanceId === id ? 'true' : undefined}
-    class={cn('min-w-0 scroll-m-4 rounded-sm', highlightedAllowanceId === id && 'bg-accent ring-2 ring-primary')}>
+    class={cn('min-w-0 scroll-m-4 rounded-sm', highlightedAllowanceId === id && 'bg-accent ring-2 ring-brand')}>
     <!-- 两侧槽位不随周期名、百分比精度或守护图标变化，长读数只在自己的槽位内换行。 -->
     <div
       class={cn(
@@ -591,7 +591,7 @@ function openAllowance(providerId: string): void {
               : alert && 'text-warning',
         )}>
         {#if !model && provider.snapshot?.guard_supported && item.guarded}
-          <ShieldCheckIcon class="size-3 shrink-0 text-primary" aria-hidden="true" />
+          <ShieldCheckIcon class="size-3 shrink-0 text-brand" aria-hidden="true" />
           <span class="sr-only">{m.allowances_guard_enabled()}</span>
         {/if}
         <span class="min-w-0 text-balance">{readingValue.value}</span>
@@ -795,8 +795,8 @@ function openAllowance(providerId: string): void {
     <Card.Root
       size="sm"
       class={cn(
-        'allowance-card relative isolate h-full gap-2 transition-colors hover:ring-primary/40',
-        highlightedAllowanceId?.startsWith(allowancePrefix(providerId)) && 'ring-primary',
+        'allowance-card relative isolate h-full gap-2 transition-colors hover:ring-brand/40',
+        highlightedAllowanceId?.startsWith(allowancePrefix(providerId)) && 'ring-brand',
       )}>
       <a
         href={resolve(providerViewPath(providerId, 'allowance'))}

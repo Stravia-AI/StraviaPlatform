@@ -1,7 +1,7 @@
 <script lang="ts">
 import { resolve } from '$app/paths'
 import * as Item from '#lib/components/ui/item/index.js'
-import SettingsSection from './settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import type { SummarySlotContribution } from '#lib/extensions/registry.js'
 
 interface Props {
@@ -37,7 +37,7 @@ const items = $derived(
         <div role="listitem" class="min-w-0 border-t" data-extension-contribution={item.id}>
           {#if item.href}
             {@const href = item.href}
-            <Item.Root size="xs" class="px-0 text-primary underline-offset-4 hover:underline">
+            <Item.Root size="xs" class="px-0 text-brand underline-offset-4 hover:underline">
               {#snippet child({ props })}
                 <a {...props} href={resolve(href)}>
                   {@render content()}

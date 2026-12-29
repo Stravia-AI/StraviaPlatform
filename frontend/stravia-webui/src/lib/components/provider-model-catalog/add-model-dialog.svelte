@@ -207,7 +207,7 @@ const displayError = $derived(validationError || submitError)
                 class={[
                   'flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left text-sm transition-colors',
                   checked
-                    ? 'border-primary bg-accent/60 text-foreground'
+                    ? 'border-brand bg-accent/60 text-foreground'
                     : 'border-border bg-background text-foreground hover:bg-muted/50',
                   submitting && 'pointer-events-none opacity-60',
                 ]}
@@ -217,10 +217,10 @@ const displayError = $derived(validationError || submitError)
                     aria-hidden="true"
                     class={[
                       'grid size-4 shrink-0 place-items-center rounded-full border',
-                      checked ? 'border-primary' : 'border-input',
+                      checked ? 'border-brand' : 'border-input',
                     ]}>
                     {#if checked}
-                      <span class="size-2 rounded-full bg-primary"></span>
+                      <span class="size-2 rounded-full bg-brand"></span>
                     {/if}
                   </span>
                   <span class="truncate font-medium">{routePurposeLabels[purpose]()}</span>

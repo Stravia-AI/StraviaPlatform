@@ -40,8 +40,8 @@ import { formatBytes } from '#lib/format.js'
 import type { WorkerDetailView } from '#lib/types/worker.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import TechnicalValue from '#lib/components/technical-value.svelte'
 import WorkerDesktopHostAlerts from './worker-desktop-host-alerts.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
@@ -485,7 +485,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
             {/if}
             {#if updateCheck?.update_available}
               <ArrowRightIcon class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-              <span class="font-technical text-xs font-medium text-primary tabular-nums">
+              <span class="font-technical text-xs font-medium text-brand tabular-nums">
                 v{updateCheck.latest_version}
               </span>
             {:else if updateCheck && !updateCheck.update_available}
@@ -580,7 +580,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
   <Dialog.Root open={installDialogOpen} onOpenChange={handleInstallDialogOpenChange}>
     <Dialog.Content
       data-slot="desktop-worker-core-update-dialog"
-      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-lg"
+      class="max-w-[calc(100%-2rem)]! sm:max-w-lg! shadow-popover"
       showCloseButton={!installingCore}>
       <Dialog.Header>
         <Dialog.Title>{m.workers_desktop_install_dialog_title()}</Dialog.Title>
@@ -675,7 +675,7 @@ async function handleImportOfflinePackage(event: SubmitEvent): Promise<void> {
   <Dialog.Root open={offlineDialogOpen} onOpenChange={handleOfflineDialogOpenChange}>
     <Dialog.Content
       data-slot="desktop-worker-offline-import-dialog"
-      class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-lg"
+      class="max-w-[calc(100%-2rem)]! sm:max-w-xl! shadow-popover"
       showCloseButton={!importingOffline && !pickingOfflineField}>
       <Dialog.Header>
         <Dialog.Title>{m.workers_desktop_offline_dialog_title()}</Dialog.Title>

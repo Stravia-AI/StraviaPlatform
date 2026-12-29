@@ -1,22 +1,9 @@
 <script lang="ts">
-import { Pagination as PaginationPrimitive } from 'bits-ui'
-import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
+import type { ComponentProps } from 'svelte'
+import { Next as Component } from '@dawnroof/ui/ui/pagination'
 import * as m from '#lib/paraglide/messages.js'
-import { buttonVariants } from '#lib/components/ui/button/index.js'
-import { cn } from '#lib/utils.js'
 
-let { ref = $bindable(null), class: className, children, ...restProps }: PaginationPrimitive.NextButtonProps = $props()
+let { ref = $bindable(null), ...props }: ComponentProps<typeof Component> = $props()
 </script>
 
-<PaginationPrimitive.NextButton
-  bind:ref
-  aria-label="Go to next page"
-  class={cn(buttonVariants({ variant: 'ghost', size: 'default' }), 'pr-1.5!', className)}
-  {...restProps}>
-  {#if children}
-    {@render children()}
-  {:else}
-    <span class="cn-pagination-next-text hidden sm:block">{m.common_next()}</span>
-    <ChevronRightIcon data-icon="inline-end" />
-  {/if}
-</PaginationPrimitive.NextButton>
+<Component label={m.common_next()} bind:ref {...props} />

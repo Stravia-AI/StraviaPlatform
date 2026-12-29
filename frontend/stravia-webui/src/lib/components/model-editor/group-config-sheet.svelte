@@ -32,7 +32,7 @@ import {
 } from '../route-targets-form.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
 import SearchCombobox from '#lib/components/search-combobox.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -358,7 +358,7 @@ function handleApply(): void {
               type="button"
               data-provider-disabled={memberProviderDisabled ? 'true' : undefined}
               class={[
-                'inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors hover:border-primary/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
+                'inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs transition-colors hover:border-brand/50 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50',
                 memberProviderDisabled
                   ? memberIsCustom
                     ? 'border-dashed border-warning/50 bg-muted/25 text-muted-foreground'

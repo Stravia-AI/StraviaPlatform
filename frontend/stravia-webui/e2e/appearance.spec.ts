@@ -109,14 +109,15 @@ test('saved paper and system mode match before and after the SPA loads', async (
   })
   const { promise: gate, resolve: release } = Promise.withResolvers<void>()
   await page.route('**/*', async (route) => {
-    if (route.request().resourceType() === 'script') await gate
+    if (route.request().resourceType() === 'script' && !route.request().url().endsWith('/appearance-init.js'))
+      await gate
     await route.fallback()
   })
   const root = page.locator('html')
   let firstPaper: string
   try {
     await page.goto('/account', { waitUntil: 'commit' })
-    await expect(root).toHaveAttribute('data-palette', 'iris')
+    await expect(root).toHaveAttribute('data-palette', 'indigo')
     await expect(root).toHaveAttribute('data-background', 'winter')
     await expect(root).toHaveCSS('color-scheme', 'dark')
     firstPaper = await root.evaluate((element) => getComputedStyle(element).backgroundColor)
@@ -124,12 +125,26 @@ test('saved paper and system mode match before and after the SPA loads', async (
   } finally {
     release()
   }
-  await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Indigo' })).toBeChecked()
   await expect(page.getByRole('radio', { name: 'Winter' })).toBeChecked()
   await expect(page.locator('body')).toHaveCSS('background-color', firstPaper)
   await page.emulateMedia({ colorScheme: 'light' })
   await expect(root).toHaveCSS('color-scheme', 'light')
   await expect(page.locator('body')).not.toHaveCSS('background-color', firstPaper)
+})
+
+test('device surface and Ink survive reload without changing the account palette', async ({ page }) => {
+  await page.goto('/account')
+  await savePalette(page, 'Glaze', 'sky')
+  const panel = page.locator('#appearance')
+  await panel.getByRole('radio', { name: 'Mineral' }).click()
+  await panel.getByRole('radio', { name: 'Ink' }).click()
+  await page.reload()
+  await expect(panel.getByRole('radio', { name: 'Ink' })).toBeChecked()
+  await expect(page.locator('html')).toHaveAttribute('data-surface', 'mineral')
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'ink')
+  await savePalette(page, 'Dawn', 'steel')
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'dawn')
 })
 
 test('keyboard choices persist on a narrow screen without changing the language or mode', async ({ page }) => {
@@ -138,8 +153,8 @@ test('keyboard choices persist on a narrow screen without changing the language 
   await page.goto('/account')
   const panel = page.locator('#appearance')
   await panel.getByRole('radio', { name: 'Dark' }).click()
-  await panel.getByRole('radio', { name: 'Steel blue' }).press('ArrowRight')
-  const sky = panel.getByRole('radio', { name: 'Sky' })
+  await panel.getByRole('radio', { name: 'Dawn' }).press('ArrowRight')
+  const sky = panel.getByRole('radio', { name: 'Glaze' })
   await expect(sky).toBeChecked()
   await expect(sky).toBeFocused()
   await expect(sky.locator('..')).toHaveCSS('outline-style', 'solid')
@@ -147,7 +162,7 @@ test('keyboard choices persist on a narrow screen without changing the language 
   expect(await panel.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true)
   await panel.getByRole('radio', { name: '简体中文' }).click()
   await page.reload()
-  for (const name of ['深色', '晴蓝', '冬日', '简体中文']) {
+  for (const name of ['深色', '青釉', '冬日', '简体中文']) {
     await expect(panel.getByRole('radio', { name, exact: true })).toBeChecked()
   }
   await expect(page.locator('html')).toHaveAttribute('data-background', 'winter')
@@ -165,7 +180,7 @@ test('unknown preferences fall back and changes from other windows apply without
   await page.goto('/account')
   const root = page.locator('html')
   await expect(page.getByRole('radio', { name: 'System', exact: true })).toBeChecked()
-  await expect(root).toHaveAttribute('data-palette', 'steel')
+  await expect(root).toHaveAttribute('data-palette', 'dawn')
   await expect(root).toHaveAttribute('data-background', 'none')
   const peer = await context.newPage()
   await peer.goto('/stravia-favicon.svg')
@@ -173,7 +188,7 @@ test('unknown preferences fall back and changes from other windows apply without
     localStorage.setItem('stravia-palette', 'iris')
     localStorage.setItem('stravia-background', 'winter')
   })
-  await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Indigo' })).toBeChecked()
   await expect(page.getByRole('radio', { name: 'Winter' })).toBeChecked()
   await peer.evaluate(() => localStorage.setItem('stravia-background', 'custom'))
   await expect(page.getByRole('radio', { name: 'None', exact: true })).toBeChecked()
@@ -181,7 +196,7 @@ test('unknown preferences fall back and changes from other windows apply without
     localStorage.removeItem('stravia-palette')
     localStorage.setItem('stravia-background', 'solid')
   })
-  await expect(root).toHaveAttribute('data-palette', 'steel')
+  await expect(root).toHaveAttribute('data-palette', 'dawn')
   await expect(root).toHaveAttribute('data-background', 'none')
 })
 
@@ -333,8 +348,12 @@ function contrastIssues(target: 'palette' | 'focus'): string[] {
   canvas.width = canvas.height = 1
   const ctx = canvas.getContext('2d', { willReadFrequently: true })!
   const issues: string[] = []
-  const luminance = (color: string) => {
+  const luminance = (color: string, underlay?: string) => {
     ctx.clearRect(0, 0, 1, 1)
+    if (underlay) {
+      ctx.fillStyle = style.getPropertyValue('--' + underlay).trim()
+      ctx.fillRect(0, 0, 1, 1)
+    }
     ctx.fillStyle = color
     ctx.fillRect(0, 0, 1, 1)
     const rgb = ctx.getImageData(0, 0, 1, 1).data
@@ -347,7 +366,9 @@ function contrastIssues(target: 'palette' | 'focus'): string[] {
   }
   function check(text: string, surface: string, minimum = 4.5) {
     const a = luminance(target === 'palette' ? style.getPropertyValue('--' + text).trim() : text)
-    const b = luminance(target === 'palette' ? style.getPropertyValue('--' + surface).trim() : surface)
+    // 半透明选中底分别叠在内容纸面与侧栏上，按最终像素计算对比度。
+    const underlay = surface === 'sidebar-accent' ? 'sidebar' : surface === 'accent' ? 'background' : undefined
+    const b = luminance(target === 'palette' ? style.getPropertyValue('--' + surface).trim() : surface, underlay)
     const contrast = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
     if (contrast < minimum) issues.push(text + ' on ' + surface + ': ' + contrast.toFixed(2))
   }
@@ -406,7 +427,7 @@ test('a clean browser restores preferences on login, syncs on focus and isolates
   await page.goto('/account')
   const panel = page.locator('#appearance')
   await panel.getByRole('radio', { name: 'Dark' }).click()
-  await panel.getByRole('radio', { name: 'Sky' }).click()
+  await panel.getByRole('radio', { name: 'Glaze' }).click()
   await page.locator('#experimental-features-enabled').click()
   await panel
     .locator('input[type=file]')
@@ -437,7 +458,7 @@ test('a clean browser restores preferences on login, syncs on focus and isolates
     await expect(other.locator('html')).toHaveAttribute('lang', 'en-US')
     await signIn('playwright-admin')
     const restored = other.locator('#appearance')
-    for (const name of ['深色', '晴蓝', '简体中文', 'Evening lake']) {
+    for (const name of ['深色', '青釉', '简体中文', 'Evening lake']) {
       await expect(restored.getByRole('radio', { name, exact: true })).toBeChecked()
     }
     await expect(other.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
@@ -465,12 +486,12 @@ test('a clean browser restores preferences on login, syncs on focus and isolates
     await edit.getByRole('textbox').fill('Sunset')
     await edit.getByRole('button', { name: '保存', exact: true }).click()
     await expect(panel.getByRole('radio', { name: 'Sunset' })).toBeChecked()
-    await savePalette(page, '鸢尾', 'iris')
+    await savePalette(page, '靛青', 'iris')
     const timeOrigin = await other.evaluate(() => {
       window.dispatchEvent(new Event('focus'))
       return performance.timeOrigin
     })
-    await expect(restored.getByRole('radio', { name: '鸢尾' })).toBeChecked()
+    await expect(restored.getByRole('radio', { name: '靛青' })).toBeChecked()
     await expect(restored.getByRole('radio', { name: 'Sunset' })).toBeChecked()
     expect(await other.evaluate(() => performance.timeOrigin)).toBe(timeOrigin)
 
@@ -498,15 +519,15 @@ test('no idle polling; reconnect and returning to a visible page pull changed pr
     if (request.method() === 'GET' && request.url().endsWith('/account/preferences')) reads++
   })
   await page.goto('/account')
-  await savePalette(page, 'Sky', 'sky')
+  await savePalette(page, 'Glaze', 'sky')
   const account = preferences.get('playwright-admin')!
   const initial = reads
   account.palette = 'iris'
   await page.clock.fastForward(60_000)
-  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Glaze' })).toBeChecked()
   expect(reads).toBe(initial)
   await page.evaluate(() => window.dispatchEvent(new Event('online')))
-  await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Indigo' })).toBeChecked()
   account.experimental = true
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
   await expect(page.locator('#experimental-features-enabled')).toHaveAttribute('aria-checked', 'true')
@@ -573,29 +594,29 @@ test('a stalled image download does not block other account preferences', async 
   await page.goto('/account', { waitUntil: 'domcontentloaded' })
   try {
     await expect(page.getByRole('radio', { name: 'Winter' })).toBeChecked()
-    await expect(page.getByRole('radio', { name: 'Iris' })).toBeChecked()
-    await savePalette(page, 'Sky', 'sky')
+    await expect(page.getByRole('radio', { name: 'Indigo' })).toBeChecked()
+    await savePalette(page, 'Glaze', 'sky')
   } finally {
     download.resolve()
   }
   await expect(page.getByText('Could not sync your preferences')).toBeVisible()
-  await expect(page.getByRole('radio', { name: 'Sky' })).toBeChecked()
+  await expect(page.getByRole('radio', { name: 'Glaze' })).toBeChecked()
 })
 
 test('a failed palette change restores the last saved choice and shows a retry message', async ({ page }) => {
   await page.goto('/account')
   const panel = page.locator('#appearance')
-  await savePalette(page, 'Sky', 'sky')
+  await savePalette(page, 'Glaze', 'sky')
   await page.route('**/api/v1/account/preferences', (route) => {
     if (route.request().method() === 'PUT') {
       return route.fulfill({ status: 500, json: { error: 'Storage unavailable' } })
     }
     return route.fallback()
   })
-  await panel.getByRole('radio', { name: 'Iris' }).click()
+  await panel.getByRole('radio', { name: 'Indigo' }).click()
   await expect(page.locator('[data-sonner-toast]')).toContainText('Could not save your preferences. Try again.')
-  await expect(panel.getByRole('radio', { name: 'Sky' })).toBeChecked()
-  await expect(page.locator('html')).toHaveAttribute('data-palette', 'sky')
+  await expect(panel.getByRole('radio', { name: 'Glaze' })).toBeChecked()
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'glaze')
 })
 
 test('a rejected image upload reports the account failure and leaves the previous choice selected', async ({
@@ -952,7 +973,7 @@ test('text, selection and focus stay legible in every palette and mode', async (
   const panel = page.locator('#appearance')
   for (const mode of ['Light', 'Dark']) {
     await panel.getByRole('radio', { name: mode, exact: true }).click()
-    for (const palette of ['Steel blue', 'Sky', 'Teal', 'Emerald', 'Amber', 'Coral', 'Rose', 'Iris']) {
+    for (const palette of ['Dawn', 'Glaze', 'Celadon', 'Moss', 'Daybreak', 'Terracotta', 'Camellia', 'Indigo', 'Ink']) {
       await panel.getByRole('radio', { name: palette }).click()
       const failures = await page.evaluate(contrastIssues, 'palette')
       expect(failures, mode + ' / ' + palette).toEqual([])

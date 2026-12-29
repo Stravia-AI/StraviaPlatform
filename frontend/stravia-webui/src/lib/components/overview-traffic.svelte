@@ -202,7 +202,7 @@ a {
 }
 
 a:hover {
-  color: var(--primary);
+  color: var(--brand);
   text-decoration: underline;
 }
 

@@ -25,8 +25,8 @@ import RequestHistorySettings from '#lib/components/settings/request-history-set
 import { provideSettingsSections } from '#lib/components/settings/section-index.js'
 import ExtensionSettings from '#lib/components/settings/extension-settings.svelte'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RouteTabs from '#lib/components/route-tabs.svelte'
 import ProductUpdateSettings from '#lib/components/product-update-settings.svelte'
 import RpmManagement from '#lib/components/rpm-management.svelte'
@@ -168,7 +168,7 @@ $effect(() => {
 
 @container route-page (width < 24rem) {
   .settings-column {
-    --settings-row-inset: 0px;
+    --settings-row-inset: 0.5rem;
     gap: 1rem;
   }
 }
@@ -183,12 +183,6 @@ $effect(() => {
 @container route-page (width >= 18rem) {
   .settings-column :global(:is(section, h2, button, input, a, [tabindex])) {
     scroll-margin-block-start: calc(var(--category-height) + 1rem);
-  }
-}
-
-@container route-page (width >= 48rem) {
-  .settings-column {
-    --settings-row-inset: 0px;
   }
 }
 </style>

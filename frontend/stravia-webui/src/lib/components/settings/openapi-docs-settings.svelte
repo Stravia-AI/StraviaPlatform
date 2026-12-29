@@ -12,7 +12,7 @@ import { copyText } from '#lib/clipboard.js'
 import { openExternalUrl } from '#lib/open-external.js'
 import { initialOpenApiDocsUrls, openapiDocsUrlsQueryKey, resolveOpenApiDocsUrls } from '#lib/openapi-docs.js'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import * as InputGroup from '#lib/components/ui/input-group/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 
@@ -86,7 +86,7 @@ async function openUrl(url: string): Promise<void> {
           onclick={(event: MouseEvent & { currentTarget: HTMLElement }) =>
             void copyUrl(target, url, event.currentTarget)}>
           {#if copiedTarget === target}
-            <CheckIcon class="text-primary" />
+            <CheckIcon class="text-brand" />
           {:else}
             <CopyIcon />
           {/if}

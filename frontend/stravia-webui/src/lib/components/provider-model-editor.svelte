@@ -4,7 +4,7 @@ import ChevronRightIcon from '@lucide/svelte/icons/chevron-right'
 import PlusIcon from '@lucide/svelte/icons/plus'
 import { tick, untrack, type Snippet } from 'svelte'
 
-import FormSection from '#lib/components/form-section.svelte'
+import FormSection from '@dawnroof/ui/components/form-section'
 import ModalitySelect from '#lib/components/modality-select.svelte'
 import PriceEditor from '#lib/components/price-editor.svelte'
 import ReasoningEffortSelect from '#lib/components/reasoning-effort-select.svelte'

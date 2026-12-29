@@ -68,11 +68,11 @@ import {
   workerSearchText,
   workerStatusSortOrder,
 } from '#lib/workers.js'
-import PageHeader from '#lib/components/page-header.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import PageHeader from '@dawnroof/ui/components/page-header'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import WorkerCreateDialog from '#lib/components/workers/worker-create-dialog.svelte'
 import WorkerDownloadSettingsSheet from '#lib/components/workers/worker-download-settings-sheet.svelte'
 import WorkerQuotaSwitchDialog from '#lib/components/workers/worker-quota-switch-dialog.svelte'
@@ -733,7 +733,7 @@ async function executeDelete(worker: WorkerSummaryView, fromConflictRetry = fals
           </a>
         {/if}
         {#if online && worker.active_download_count > 0}
-          <a class="text-primary" href={resolve(`${path}?view=models&tab=downloads`)}>
+          <a class="text-brand" href={resolve(`${path}?view=models&tab=downloads`)}>
             {m.workers_active_downloads_compact({ count: worker.active_download_count })}
           </a>
         {/if}

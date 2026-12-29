@@ -56,7 +56,7 @@ import { formatAcceleratorBackend } from '#lib/workers.js'
 import { supportsTextRetrieval, textErrorHint } from '#lib/worker-text.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import ResourceConflictDialog from '#lib/components/ResourceConflictDialog.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
@@ -475,7 +475,7 @@ async function executeUninstall(
                   <StatusIndicator compact tone={statusMeta.tone} label={statusMeta.label} />
                   {#if item.update_available && item.latest_version}
                     <span
-                      class="rounded-sm bg-primary/10 px-1.5 py-0.5 font-technical text-[11px] font-medium leading-none text-primary">
+                      class="rounded-sm bg-brand/10 px-1.5 py-0.5 font-technical text-[11px] font-medium leading-none text-brand">
                       {m.workers_comp_update_available({ version: item.latest_version })}
                     </span>
                   {/if}
@@ -506,7 +506,7 @@ async function executeUninstall(
                             target="_blank"
                             rel="external noopener noreferrer"
                             referrerpolicy="no-referrer"
-                            class="inline-flex items-center text-muted-foreground transition-colors hover:text-primary"
+                            class="inline-flex items-center text-muted-foreground transition-colors hover:text-brand"
                             aria-label={m.workers_comp_release_notes_aria({ version: item.latest_version })}>
                             <ArrowUpRightIcon class="size-3.5" />
                           </a>
@@ -528,7 +528,7 @@ async function executeUninstall(
                             target="_blank"
                             rel="external noopener noreferrer"
                             referrerpolicy="no-referrer"
-                            class="inline-flex items-center text-primary hover:underline"
+                            class="inline-flex items-center text-brand hover:underline"
                             aria-label={m.workers_comp_release_notes_aria({ version: item.latest_version })}>
                             <ArrowUpRightIcon class="size-3.5" />
                           </a>
@@ -689,7 +689,7 @@ async function executeUninstall(
                       ? 'border-success'
                       : liveJob.status === 'cancelled'
                         ? 'border-border'
-                        : 'border-primary',
+                        : 'border-brand',
                 ]}>
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <div class="flex flex-wrap items-center gap-2">

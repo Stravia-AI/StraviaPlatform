@@ -198,7 +198,7 @@ async function run(action: Action): Promise<void> {
           target="_blank"
           rel="external noopener noreferrer"
           referrerpolicy="no-referrer"
-          class="w-fit text-xs text-primary underline underline-offset-2">
+          class="w-fit text-xs text-brand underline underline-offset-2">
           {displayedHelp ? m.allowances_verification_learn_more() : actionLabel}
         </a>
       {/if}

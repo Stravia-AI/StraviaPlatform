@@ -11,7 +11,7 @@ import { capabilitiesQueryOptions } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import { ensureBuildExtensionsRegistered } from '#lib/extensions/index.js'
 import RequestFailure from '#lib/components/request-failure.svelte'
-import RoutePage from '#lib/components/route-page.svelte'
+import RoutePage from '@dawnroof/ui/components/route-page'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
 

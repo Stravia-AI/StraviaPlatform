@@ -9,7 +9,7 @@ export function useShellAppearance() {
     document.documentElement.style.removeProperty('background-color')
   }
   // 首次挂载只记录表面色。保留 ModeWatcher 对文字和控件的即时换色，仅让壳层底色补间。
-  let previousPaint: { mode: string; palette: string; paper: string; sidebar: string } | undefined
+  let previousPaint: { mode: string; surface: string; paper: string; sidebar: string } | undefined
   $effect(() => {
     const scheme = mode.current
     if (!scheme) return
@@ -17,14 +17,14 @@ export function useShellAppearance() {
     const style = getComputedStyle(root)
     const next = {
       mode: scheme,
-      palette: appearance.palette,
+      surface: appearance.surface,
       paper: style.getPropertyValue('--background').trim(),
       sidebar: style.getPropertyValue('--sidebar').trim(),
     }
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', next.paper)
     const previous = previousPaint
     previousPaint = next
-    if (!previous || (previous.mode === scheme && previous.palette === next.palette)) return
+    if (!previous || (previous.mode === scheme && previous.surface === next.surface)) return
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
 
     const animations: Animation[] = []

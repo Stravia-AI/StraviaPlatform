@@ -417,7 +417,7 @@ function onkeydown(event: KeyboardEvent) {
         motion="none"
         fadeDuration={0}
         props={{ root: { role: 'tooltip' } }}
-        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-md">
+        class="rounded-lg border border-border bg-popover px-3 py-2.5 text-popover-foreground shadow-popover">
         {#snippet children({ data: point }: { data: AvailabilityChartPoint })}
           {#if mode === 'upstream'}
             <div class="w-max min-w-[min(12.5rem,calc(100vw-3.5rem))] max-w-[min(18rem,calc(100vw-3.5rem))] text-xs">

@@ -5,12 +5,29 @@ import {
   computeScaledDimensions,
   isWithinSourceDimensionBudget,
   parseBackground,
+  resolvePalette,
   parsePalette,
   readImageDimensions,
   validateCustomBackgroundFile,
 } from '../src/lib/appearance'
 
 describe('local appearance preferences', () => {
+  test('canonical accents round-trip through the existing account vocabulary', () => {
+    for (const [legacy, accent] of Object.entries({
+      steel: 'dawn',
+      sky: 'glaze',
+      teal: 'celadon',
+      emerald: 'moss',
+      amber: 'daybreak',
+      coral: 'terracotta',
+      rose: 'camellia',
+      iris: 'indigo',
+    })) {
+      expect(accent).toBe(resolvePalette(legacy))
+      expect(legacy).toBe(parsePalette(accent))
+    }
+    expect(resolvePalette('ink')).toBe('ink')
+  })
   test('restores palette and background independently when one preference is stale', () => {
     expect(parsePalette('teal')).toBe('teal')
     expect(parseBackground('teal')).toBe('none')

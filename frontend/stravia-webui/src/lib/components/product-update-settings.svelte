@@ -17,7 +17,7 @@ import { admin, PROXY_MODE_SYSTEM } from '#lib/admin-client.js'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import ProxySelect from '#lib/components/proxy-select.svelte'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import RequestFailure from '#lib/components/request-failure.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
@@ -193,11 +193,11 @@ async function checkNow(): Promise<void> {
           <span class="break-all">{updates.status?.current_version ?? '–'}</span>
           {#if available}
             <ArrowRightIcon class="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span class="break-all text-primary">{available.version}</span>
+            <span class="break-all text-brand">{available.version}</span>
           {/if}
         </span>
         {#if available}
-          <span class="inline-flex items-center gap-1.5 text-sm font-medium text-primary">
+          <span class="inline-flex items-center gap-1.5 text-sm font-medium text-brand">
             <CircleArrowUpIcon class="size-4" aria-hidden="true" />{m.settings_update_status_available()}
           </span>
         {:else if updates.status?.last_failure && !checkUnavailable}

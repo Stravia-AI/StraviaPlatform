@@ -5,7 +5,7 @@ import { experimentalFeatures } from '#lib/experimental-features.svelte.js'
 import { personalSettings } from '#lib/personal-settings.svelte.js'
 import { formatList } from '#lib/format.js'
 import SettingRow from '#lib/components/setting-row.svelte'
-import SettingsSection from '#lib/components/settings/settings-section.svelte'
+import SettingsSection from '@dawnroof/ui/components/settings-section'
 import { Switch } from '#lib/components/ui/switch/index.js'
 
 const includedFeatures = $derived(formatList(EXPERIMENTAL_FEATURE_CATALOG.map((feature) => feature.label())))

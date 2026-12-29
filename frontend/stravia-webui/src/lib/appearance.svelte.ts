@@ -1,7 +1,9 @@
-import { palettes, parseBackground, parsePalette, type Background, type Palette } from './appearance.js'
+import { resolveSurface, type Surface } from '@dawnroof/ui/utils/appearance'
+import { resolvePalette, palettes, parseBackground, parsePalette, type Background, type Palette } from './appearance.js'
 import type { CustomBackground } from './custom-background-store.js'
 import { numberScale, parseNumberScale, type NumberScale } from './number-scale.js'
 
+const surfaceKey = 'stravia-surface'
 const paletteKey = 'stravia-palette'
 const backgroundKey = 'stravia-background'
 const numberScaleKey = 'stravia-number-scale'
@@ -18,9 +20,31 @@ export function cachePreference(key: string, value: string): void {
 }
 
 class Appearance {
+  #ink = $state(false)
+  #surface = $state<Surface>('slate')
   #palette = $state<Palette>(palettes[0])
   #background = $state<Background>('none')
   #customBackground = $state.raw<LoadedBackground | null>()
+
+  get accent() {
+    return this.#ink ? 'ink' : resolvePalette(this.#palette)
+  }
+
+  get surface() {
+    return this.#surface
+  }
+
+  setSurface(surface: Surface, persist = true): void {
+    this.#surface = surface
+    document.documentElement.dataset.surface = surface
+    if (persist) cachePreference(surfaceKey, surface)
+  }
+
+  setInk(enabled: boolean, persist = true): void {
+    this.#ink = enabled
+    document.documentElement.dataset.palette = this.accent
+    if (persist) cachePreference(paletteKey, this.accent)
+  }
 
   get palette(): Palette {
     return this.#palette
@@ -66,7 +90,9 @@ class Appearance {
 
   /** 接管 app.html 恢复的首屏配色与背景标识，未鉴权时不读图片。 */
   restore(): void {
-    const { palette, background } = document.documentElement.dataset
+    const { palette, background, surface } = document.documentElement.dataset
+    this.#ink = palette === 'ink'
+    this.#surface = resolveSurface(surface)
     this.#palette = parsePalette(palette)
     this.#background = parseBackground(background)
     this.setNumberScale(parseNumberScale(localStorage.getItem(numberScaleKey)), false)
@@ -80,8 +106,7 @@ class Appearance {
 
   setPalette(value: Palette, persist = true): void {
     this.#palette = value
-    document.documentElement.dataset.palette = value
-    if (persist) cachePreference(paletteKey, value)
+    if (!this.#ink) this.setInk(false, persist)
   }
 
   setBackground(value: Background, persist = true): void {
@@ -92,7 +117,11 @@ class Appearance {
 
   /** 同源窗口修改首屏缓存时只更新显示，不再次提交。 */
   sync(event: StorageEvent): void {
-    if (event.key === null || event.key === paletteKey) this.setPalette(parsePalette(event.newValue), false)
+    if (event.key === null || event.key === surfaceKey) this.setSurface(resolveSurface(event.newValue), false)
+    if (event.key === null || event.key === paletteKey) {
+      if (event.newValue !== 'ink') this.#palette = parsePalette(event.newValue)
+      this.setInk(event.newValue === 'ink', false)
+    }
     if (event.key === null || event.key === backgroundKey) this.setBackground(parseBackground(event.newValue), false)
     if (event.key === null || event.key === numberScaleKey) this.setNumberScale(parseNumberScale(event.newValue), false)
   }

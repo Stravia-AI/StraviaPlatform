@@ -3,7 +3,7 @@ import type { FingerprintStatusProjection } from '#lib/generated/admin/types.gen
 import * as m from '#lib/paraglide/messages.js'
 import { formatLogTime } from '#lib/format.js'
 import { localeState } from '#lib/localization.svelte.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { states, stateOf, reasons } from './state.js'
 let { status }: { status: FingerprintStatusProjection } = $props()
 const state = $derived(stateOf(status))
@@ -32,7 +32,7 @@ const max = $derived(Math.max(0, ...scores.map((item) => item.score)))
           </span>
         </div>
         <div class="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true">
-          <div class="h-full bg-primary/70" style:width={`${fraction * 100}%`}></div>
+          <div class="h-full bg-brand/70" style:width={`${fraction * 100}%`}></div>
         </div>
       </div>
     {/each}

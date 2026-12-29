@@ -27,7 +27,7 @@ import {
   type AllowanceWindow,
 } from '#lib/provider-allowance-summary.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { cn } from '#lib/utils.js'
 
 let {

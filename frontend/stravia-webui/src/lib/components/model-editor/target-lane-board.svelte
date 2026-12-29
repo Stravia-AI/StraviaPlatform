@@ -14,7 +14,7 @@ import type { ComponentProps } from 'svelte'
 import { localizeBackendErrorMessage } from '#lib/backend-error.js'
 import type { Provider, RoutePurpose, WorkerSummaryView } from '#lib/types.js'
 import ModelSpecification from '#lib/components/model-specification.svelte'
-import StatusIndicator from '#lib/components/status-indicator.svelte'
+import StatusIndicator from '@dawnroof/ui/components/status-indicator'
 import { Badge } from '#lib/components/ui/badge/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
 import * as DropdownMenu from '#lib/components/ui/dropdown-menu/index.js'
@@ -127,7 +127,7 @@ function typeLabel(providerType: string): string {
       'relative mx-auto flex w-full items-center justify-center rounded-lg border transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none',
       isBetween ? 'min-h-6 text-center' : 'h-6',
       isDragging
-        ? 'border-dashed border-primary/60 bg-primary/5 text-primary data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/20'
+        ? 'border-dashed border-brand/60 bg-brand/5 text-brand data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/20'
         : 'border-transparent text-muted-foreground',
     ]}
     role="group"
@@ -247,7 +247,7 @@ function typeLabel(providerType: string): string {
           class={[
             'relative mx-auto flex min-h-16 w-full items-center justify-center rounded-lg border border-dashed transition-[border-color,background-color,color] duration-150 motion-reduce:transition-none',
             isDragging
-              ? 'border-primary/60 bg-primary/5 text-primary data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/20'
+              ? 'border-brand/60 bg-brand/5 text-brand data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/20'
               : 'border-border/80 bg-muted/20 text-muted-foreground',
           ]}
           role="group"
@@ -269,7 +269,7 @@ function typeLabel(providerType: string): string {
               class={[
                 'overflow-hidden rounded-lg border bg-card/40 transition-[border-color,background-color] duration-150 motion-reduce:transition-none',
                 isDragging
-                  ? 'border-dashed border-primary/60 bg-primary/[0.025] data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10'
+                  ? 'border-dashed border-brand/60 bg-brand/[0.025] data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/10'
                   : 'border-border',
               ]}
               aria-label={m.model_editor_layer_value({ index: laneIndex + 1 })}>
@@ -279,7 +279,7 @@ function typeLabel(providerType: string): string {
                     class={[
                       'inline-flex shrink-0 items-center rounded-md px-2 py-0.5 font-technical text-xs font-medium whitespace-nowrap tabular-nums',
                       laneIndex === 0
-                        ? 'bg-primary text-primary-foreground'
+                        ? 'bg-brand text-brand-foreground'
                         : 'border border-border bg-background text-foreground',
                     ]}>
                     {m.model_editor_layer_value({ index: laneIndex + 1 })}
@@ -486,7 +486,7 @@ function typeLabel(providerType: string): string {
                           data-key={first.key}
                           data-config-mode={first.configMode}
                           class={[
-                            'group col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-start rounded-md border pt-0.5 transition-[border-color,background-color,opacity] data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none',
+                            'group col-span-full row-start-1 grid min-w-0 grid-cols-subgrid items-start rounded-md border pt-0.5 transition-[border-color,background-color,opacity] data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/10 motion-reduce:transition-none',
                             hasError
                               ? 'border-destructive/45 bg-destructive/[0.04]'
                               : providerDisabled
@@ -645,7 +645,7 @@ function typeLabel(providerType: string): string {
                             data-key={target.key}
                             data-config-mode={target.configMode}
                             class={[
-                              'group flex min-h-9 max-w-full min-w-0 grow items-center rounded-md border text-sm transition-[border-color,background-color,opacity] hover:border-primary/50 data-[drag-over=true]:border-primary data-[drag-over=true]:bg-primary/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
+                              'group flex min-h-9 max-w-full min-w-0 grow items-center rounded-md border text-sm transition-[border-color,background-color,opacity] hover:border-brand/50 data-[drag-over=true]:border-brand data-[drag-over=true]:bg-brand/10 motion-reduce:transition-none @lg/targets:grow-0 @2xl/targets:min-h-7',
                               hasError
                                 ? 'border-destructive/50 bg-destructive/[0.04]'
                                 : providerDisabled
