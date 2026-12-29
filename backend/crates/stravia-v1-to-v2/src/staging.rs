@@ -73,18 +73,18 @@ pub async fn load(
         // PG v1 与 SQLite 一样必须读同一快照，主连接一直保留到工作组退出。
         let reader = src.reader(pg_url).await?;
         workers(
+            (pool, db),
             crate::parallelism(),
             staged,
             progress,
             MigrationStage::Load,
             total,
-            |table, stop| {
-                let pool = pool.clone();
+            move |table, stop, conn| {
                 let reader = reader.clone();
-                async move {
+                Box::pin(async move {
                     async {
                         let mut src = reader.open().await?;
-                        let mut tx = pool.direct().begin().await?;
+                        let mut tx = conn.begin().await?;
                         let cols = src
                             .stage(&mut tx, table, &mut Progress::new(&stop, |_| {}), staging)
                             .await?;
@@ -93,7 +93,7 @@ pub async fn load(
                     }
                     .await
                     .with_context(|| at_table("reading v1", table))
-                }
+                })
             },
         )
         .boxed()
@@ -184,26 +184,23 @@ pub async fn import(
     progress.emit(stage, 0, Some(total), "Projecting")?;
     jobs.sort_by_key(|job| priority(job.0));
     let results = if migrate {
+        let sqlite = sqlite.map(Path::to_owned);
         workers(
+            (pool, db),
             crate::lock_parallelism(pool).await?,
             jobs,
             progress,
             stage,
             total,
-            |job, stop| {
-                let pool = pool.clone();
-                let sqlite = sqlite.map(Path::to_owned);
-                async move {
+            move |job, stop, conn| {
+                let sqlite = sqlite.clone();
+                Box::pin(async move {
                     let table = job.0;
-                    async {
-                        let mut conn = pool.direct().acquire().await?;
-                        let (columns, fp) =
-                            transfer(&mut conn, job, sqlite.as_deref(), true, &stop).await?;
-                        Ok::<_, anyhow::Error>((table, (table, columns, fp)))
-                    }
-                    .await
-                    .with_context(|| at_table("importing", table))
-                }
+                    let (columns, fp) = transfer(conn, job, sqlite.as_deref(), true, &stop)
+                        .await
+                        .with_context(|| at_table("importing", table))?;
+                    Ok((table, (table, columns, fp)))
+                })
             },
         )
         .boxed()

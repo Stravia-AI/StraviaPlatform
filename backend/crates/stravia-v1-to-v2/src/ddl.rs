@@ -102,7 +102,7 @@ impl Deferred {
         db: &mut Pg,
         progress: &mut Progress<'_>,
     ) -> Result<()> {
-        run(pool, self.indexes, MigrationStage::Index, progress).await?;
+        run(pool, db, self.indexes, MigrationStage::Index, progress).await?;
         // ADD 在两侧取强锁，串行注册后再按子表并行校验，避免交叉引用死锁。
         for (table, statements) in self.add {
             progress.emit(MigrationStage::ValidateFk, 0, None, table)?;
@@ -116,16 +116,25 @@ impl Deferred {
                 .await
                 .with_context(|| crate::at_table("restoring references for", &table))?;
         }
-        run(pool, self.validate, MigrationStage::ValidateFk, progress).await
+        run(
+            pool,
+            db,
+            self.validate,
+            MigrationStage::ValidateFk,
+            progress,
+        )
+        .await
     }
 }
 pub async fn analyze(
     pool: &DbPool,
+    db: &mut Pg,
     tables: &[&'static str],
     progress: &mut Progress<'_>,
 ) -> Result<()> {
     run(
         pool,
+        db,
         tables
             .iter()
             .map(|&table| (table, vec![format!("ANALYZE {table}")]))
@@ -137,6 +146,7 @@ pub async fn analyze(
 }
 async fn run(
     pool: &DbPool,
+    db: &mut Pg,
     jobs: Jobs,
     stage: MigrationStage,
     progress: &mut Progress<'_>,
@@ -144,23 +154,22 @@ async fn run(
     let total = jobs.len() as u64;
     progress.emit(stage, 0, Some(total), "PostgreSQL")?;
     let done = workers(
+        (pool, db),
         crate::lock_parallelism(pool).await?,
         jobs,
         progress,
         stage,
         total,
-        |(table, sql), stop| {
-            let pool = pool.clone();
-            async move {
-                let mut db = pool.direct().acquire().await?;
+        move |(table, sql), stop, db| {
+            Box::pin(async move {
                 for stmt in sql {
                     crate::copy::check(&stop)?;
-                    exec(&mut db, stmt)
+                    exec(db, stmt)
                         .await
                         .with_context(|| crate::at_table(format!("{stage:?}"), table))?;
                 }
                 Ok((table, table))
-            }
+            })
         },
     )
     .await?;

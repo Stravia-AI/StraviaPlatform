@@ -1,4 +1,4 @@
-use super::{DbPool, MigrationError, Pg, copy::Fingerprint};
+use super::{MigrationError, Pg, copy::Fingerprint};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -25,14 +25,14 @@ pub fn failure(table: &str, error: anyhow::Error) -> MigrationError {
 }
 
 pub async fn compare(
-    pool: &DbPool,
+    db: &mut Pg,
     snapshot: &str,
     table: &str,
     columns: &str,
     expected: &Fingerprint,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let mut tx = pool.direct().begin().await?;
+    let mut tx = sqlx::Connection::begin(db).await?;
     let setup = format!(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
         SET TRANSACTION SNAPSHOT {snapshot}; SET LOCAL timezone='UTC'"

@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -250,7 +250,10 @@ impl MigrationError {
             Err(e) => e,
         };
         // 驱动和依赖的错误链可能包含连接参数或业务行，不透传。
-        if let Some(sql) = err.downcast_ref::<sqlx::Error>() {
+        if let Some(sql) = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+        {
             let state = sql.as_database_error().and_then(|d| d.code()).filter(|c| {
                 c.len() == 5
                     && c.bytes()
@@ -270,20 +273,133 @@ impl MigrationError {
                 message: format!("{phase} ({})", state.as_deref().unwrap_or("driver")),
             };
         }
-        if table.is_some() {
-            return Self::Database {
-                message: err.to_string(),
-                table,
-            };
-        }
         if let Some(io) = err.downcast_ref::<std::io::Error>() {
             return Self::Io(io.kind());
+        }
+        if err.chain().any(|cause| cause.is::<rusqlite::Error>()) {
+            let phase = err
+                .downcast_ref::<TableContext>()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "database operation failed".into());
+            return Self::Database {
+                table,
+                message: format!("{phase} (sqlite)"),
+            };
+        }
+        if table.is_some() {
+            let phase = err.to_string();
+            let message = match err.chain().nth(1) {
+                Some(inner) => format!("{phase}: {inner}"),
+                None => phase,
+            };
+            return Self::Database { message, table };
         }
         Self::Unsupported {
             message: err.to_string(),
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn table_errors_keep_contract_reasons_but_redact_drivers() {
+    let sanitize =
+        |e: anyhow::Error| MigrationError::sanitize(e.context(at_table("exporting", "contents")));
+    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private path");
+    assert!(matches!(
+        sanitize(io.into()),
+        MigrationError::Io(std::io::ErrorKind::PermissionDenied)
+    ));
+    for (error, expected) in [
+        (
+            anyhow::Error::new(rusqlite::Error::InvalidColumnName("private data".into()))
+                .context("reading SQLite FTS index"),
+            "exporting contents (sqlite)",
+        ),
+        (
+            sqlx::Error::Protocol("private data".into()).into(),
+            "exporting contents (driver)",
+        ),
+        (
+            anyhow::anyhow!("COPY row count mismatch"),
+            "exporting contents: COPY row count mismatch",
+        ),
+    ] {
+        assert!(
+            matches!(sanitize(error), MigrationError::Database { table, message } if table.as_deref()==Some("contents") && message==expected)
+        );
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18"]
+async fn failed_worker_releases_peer_lock_before_discard() -> Result<()> {
+    let cluster = stravia_db::test_harness::LocalPg18Cluster::start()?;
+    let pool = DbPool::connect(PgPoolConfig::server(cluster.admin_url())).await?;
+    let mut db = pool.direct().acquire().await?;
+    exec(
+        &mut db,
+        "CREATE TABLE slow_import AS SELECT 1 AS id; CREATE SEQUENCE vendor_plugin_check_seq"
+            .into(),
+    )
+    .await?;
+    let oid: i64 = sqlx::query_scalar("SELECT 'slow_import'::regclass::oid::bigint")
+        .fetch_one(&mut *db)
+        .await?;
+    let cancel = AtomicBool::new(false);
+    let slow_pid = Arc::new(AtomicI32::new(0));
+    let observed = slow_pid.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let error =
+            workers(
+                (&pool, &mut db),
+                2,
+                [true, false],
+                &mut Progress::new(&cancel, |_| {}),
+                MigrationStage::Import,
+                2,
+                move |slow, _, conn| {
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        if slow {
+                            sqlx::query("SELECT pg_sleep(60) FROM slow_import")
+                                .execute(conn)
+                                .await?;
+                            return Ok(("slow_import", ()));
+                        }
+                        // 等待服务端实际持锁，再让同伴失败，不依赖调度顺序。
+                        let pid =
+                            loop {
+                                if let Some(pid) = sqlx::query_scalar(
+                            "SELECT pid FROM pg_locks WHERE relation='slow_import'::regclass
+                             AND granted AND mode='AccessShareLock'",
+                        ).fetch_optional(&mut *conn).await? {
+                            break pid;
+                        }
+                                tokio::task::yield_now().await;
+                            };
+                        observed.store(pid, Ordering::Release);
+                        anyhow::bail!("peer failed");
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "peer failed");
+        staging::discard(&mut db, &[oid]).await?;
+        let alive: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid=$1)")
+                .bind(slow_pid.load(Ordering::Acquire))
+                .fetch_one(&mut *db)
+                .await?;
+        assert!(!alive);
+        drop(db);
+        pool.close().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
 #[cfg(test)]
 #[test]
 fn diagnostic_does_not_blame_last_successful_worker() {
@@ -367,7 +483,8 @@ async fn lock_parallelism(pool: &DbPool) -> Result<usize> {
 
 // 独立调度 CPU 密集的行编码与摘要，不能只在一个 Future 中轮询所有 COPY。
 // 首个错误或外部取消后先回收同一持锁进程内的所有任务，再向宿主返回。
-async fn workers<I, T, F, Fut>(
+async fn workers<I, T, F>(
+    (pool, db): (&DbPool, &mut Pg),
     limit: usize,
     items: impl IntoIterator<Item = I>,
     progress: &mut Progress<'_>,
@@ -376,11 +493,16 @@ async fn workers<I, T, F, Fut>(
     work: F,
 ) -> Result<Vec<T>>
 where
-    I: Send,
+    I: Send + 'static,
     T: Send + 'static,
-    F: Fn(I, Arc<AtomicBool>) -> Fut,
-    Fut: Future<Output = Result<(&'static str, T)>> + Send + 'static,
+    F: Fn(I, Arc<AtomicBool>, &mut Pg) -> futures::future::BoxFuture<'_, Result<(&'static str, T)>>
+        + Clone
+        + Send
+        + 'static,
 {
+    // 每个并发槽复用同一物理连接，整个阶段只查一次 PID，不按表往返。
+    let active: Arc<[_]> = (0..limit).map(|_| AtomicI32::new(0)).collect();
+    let mut idle: Vec<_> = (0..limit).map(|slot| (slot, None)).collect();
     let stop = Arc::new(AtomicBool::new(false));
     let mut queue = items.into_iter();
     let mut tasks = tokio::task::JoinSet::new();
@@ -393,13 +515,34 @@ where
                 let Some(item) = queue.next() else {
                     break;
                 };
-                tasks.spawn(work(item, stop.clone()));
+                let (slot, cached) = idle.pop().expect("one slot per worker");
+                let pool = pool.clone();
+                let active = active.clone();
+                let work = work.clone();
+                let stop = stop.clone();
+                tasks.spawn(async move {
+                    let (mut conn, pid) = match cached {
+                        Some(pair) => pair,
+                        None => {
+                            let mut conn = pool.direct().acquire().await?;
+                            let pid = sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()")
+                                .fetch_one(&mut *conn)
+                                .await?;
+                            (conn, pid)
+                        }
+                    };
+                    active[slot].store(pid, Ordering::Release);
+                    let output = work(item, stop, &mut conn).await?;
+                    active[slot].store(0, Ordering::Release);
+                    Ok::<_, anyhow::Error>((slot, (conn, pid), output))
+                });
             }
             tokio::select! {
                 _=tick.tick()=>continue,
                 next=tasks.join_next()=>{
                     let Some(next)=next else {break;};
-                    let (table,value)=next.context("migration worker failed")??;
+                    let (slot,conn,(table,value))=next.context("migration worker failed")??;
+                    idle.push((slot,Some(conn)));
                     results.push(value);
                     // 最后一张表由调用方在附加校验和事务提交后报告。
                     if (results.len() as u64) < total {
@@ -414,6 +557,21 @@ where
     if result.is_err() {
         stop.store(true, Ordering::Release);
         tasks.shutdown().await;
+        // 丢弃 Future 不会取消服务端语句；先终止残留会话，避免清理等待其表锁。
+        for slot in active.iter() {
+            let pid = slot.load(Ordering::Acquire);
+            if pid == 0 {
+                continue;
+            }
+            if sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_terminate_backend($1, 1000)")
+                .bind(pid)
+                .fetch_one(&mut *db)
+                .await
+                .is_err()
+            {
+                tracing::warn!(pid, "Could not terminate migration worker");
+            }
+        }
     }
     result
 }
@@ -447,7 +605,6 @@ async fn execute(
     migrate: bool,
     progress: &mut Progress<'_>,
 ) -> Result<MigrationReport> {
-    use MigrationStage::*;
     progress.check()?;
     let sqlite = match &source {
         MigrationSource::Sqlite(path, _) => Some(path.canonicalize()?),
@@ -457,13 +614,37 @@ async fn execute(
         MigrationSource::Postgres(url) => Some(*url),
         _ => None,
     };
-    let (mut src, skip_fingerprints) = Source::open(source).await?;
-    let same = mapping::SAME
-        .split_whitespace()
-        .filter(|table| !skip_fingerprints || *table != "provider_model_fingerprints");
+    let (src, skip_fingerprints) = Source::open(source).await?;
     let pool = DbPool::connect(PgPoolConfig::server(target_pg_url))
         .await
         .map_err(|_| MigrationError::database("Cannot connect to PostgreSQL 18 target"))?;
+    let result = execute_connected(
+        pool.clone(),
+        src,
+        skip_fingerprints,
+        sqlite,
+        pg_url,
+        migrate,
+        progress,
+    )
+    .await;
+    pool.close().await;
+    result
+}
+
+async fn execute_connected(
+    pool: DbPool,
+    mut src: Source,
+    skip_fingerprints: bool,
+    sqlite: Option<PathBuf>,
+    pg_url: Option<&str>,
+    migrate: bool,
+    progress: &mut Progress<'_>,
+) -> Result<MigrationReport> {
+    use MigrationStage::*;
+    let same = mapping::SAME
+        .split_whitespace()
+        .filter(|table| !skip_fingerprints || *table != "provider_model_fingerprints");
     let mut db = pool
         .direct()
         .acquire()
@@ -603,20 +784,20 @@ async fn execute(
             .fetch_one(&mut *snapshot)
             .await?;
         let checks = workers(
+            (&pool, &mut snapshot),
             lock_parallelism(&pool).await?,
             expected,
             progress,
             Verify,
             tables.len() as u64,
-            |(table, columns, fp), cancel| {
+            move |(table, columns, fp), cancel, conn| {
                 let id = snapshot_id.clone();
-                let target = pool.clone();
-                async move {
-                    verify::compare(&target, &id, table, &columns, &fp, &cancel)
+                Box::pin(async move {
+                    verify::compare(conn, &id, table, &columns, &fp, &cancel)
                         .await
                         .map_err(|e| verify::failure(table, e))?;
                     Ok((table, (table, columns, fp)))
-                }
+                })
             },
         )
         .boxed()
@@ -654,7 +835,7 @@ async fn execute(
             staging::cleanup(&mut db)
                 .await
                 .context("cleaning up v1 staging objects")?;
-            ddl::analyze(&pool, &tables, progress).await?;
+            ddl::analyze(&pool, &mut db, &tables, progress).await?;
         }
         Ok::<_, anyhow::Error>((rows, warnings))
     }
