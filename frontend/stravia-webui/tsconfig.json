@@ -5,6 +5,9 @@
     "strict": true,
     "types": ["$app/types", "bun"],
     "paths": {
+      "@dawnroof/ui/components/*": ["./vendor/dawnroof-ui/src/components/*.svelte"],
+      "@dawnroof/ui/ui/*": ["./vendor/dawnroof-ui/src/ui/*/index.ts"],
+      "@dawnroof/ui/utils/*": ["./vendor/dawnroof-ui/src/utils/*.ts"],
       "#host/slots": ["./src/lib/host/slots.ts"],
       "#host/client": ["./src/lib/host/client.ts"],
       "#host/i18n": ["./src/lib/host/i18n.ts"],

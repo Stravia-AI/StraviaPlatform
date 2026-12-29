@@ -9,6 +9,7 @@
   };
 
   inputs = {
+    self.submodules = true;
     nixpkgs.url = "github:NixOS/nixpkgs/9215894a320ddc5c43b6bae70a5aee66b7fe061a";
     crane.url = "github:ipetkov/crane/5b11710bb76ad7a97764dc630775a89d34d8c019";
     rust-overlay = {

@@ -232,6 +232,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Bootstrap Bun & Task (no Rust)
         id: bootstrap
@@ -620,6 +622,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Bootstrap Linux x64 Rust & Bun toolchain
         id: bootstrap
@@ -1226,6 +1230,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Bootstrap Bun & Task (no Rust needed)
         id: bootstrap
@@ -1469,6 +1475,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Bootstrap Linux x64 cross-compile toolchain
         id: bootstrap
@@ -1656,6 +1664,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Bootstrap Linux x64 toolchain
         id: bootstrap
@@ -1923,6 +1933,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
 
       - name: Restore Nix bun2nix local cache
         id: nix-bun2nix-cache

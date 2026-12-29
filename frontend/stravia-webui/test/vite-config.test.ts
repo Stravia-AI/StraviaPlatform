@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { build, createServer, type ViteDevServer } from 'vite'
 import { parseBackendPort, resolveAvailableBackendPort } from '../scripts/dev-server-port.ts'
-import config, { stripLegacyFontFallbacks } from '../vite.config'
+import config, { extensionTailwindSourcePlugin, stripLegacyFontFallbacks } from '../vite.config'
 
 for (const strict of [false, true]) {
   test(`host boundary: ${strict ? 'strict' : 'default'} resolution and builds`, async () => {
@@ -30,6 +30,8 @@ for (const strict of [false, true]) {
         const resolver = server.environments.client.pluginContainer
         if (strict) {
           for (const source of [
+            '@dawnroof/ui/ui/button',
+            '../stravia-webui/vendor/dawnroof-ui/src/ui/button/index.ts',
             '#lib/auth.js',
             '#lib?raw',
             '#lib#fragment',
@@ -95,6 +97,14 @@ for (const strict of [false, true]) {
     }
   })
 }
+
+test('extension utilities share the host token stylesheet', async () => {
+  const css = join(import.meta.dir, '../src/app.css')
+  const source = await Bun.file(css).text()
+  const plugin = extensionTailwindSourcePlugin(join(import.meta.dir, '../../custom'), css)
+  expect(plugin.transform(source, css + '?direct')).toContain('@source "../../custom";')
+  expect(plugin.transform(source, css + '.other')).toBeNull()
+})
 
 const originalPort = process.env.STRAVIA_PORT
 

@@ -1,4 +1,5 @@
 import adapter from '@sveltejs/adapter-static'
+import { copyFileSync } from 'node:fs'
 import { dirname, isAbsolute, posix, relative, sep } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +10,7 @@ import { defineConfig, loadEnv, searchForWorkspaceRoot, type Plugin } from 'vite
 import { DEFAULT_BACKEND_PORT, parseBackendPort } from './scripts/dev-server-port.ts'
 import manifest from './package.json' with { type: 'json' }
 
+const dawnroofRoot = fileURLToPath(new URL('./vendor/dawnroof-ui/', import.meta.url))
 const libRoot = fileURLToPath(new URL('./src/lib', import.meta.url))
 const hostAliases = Object.entries(manifest.imports)
   .filter(([name]) => name.startsWith('#host/'))
@@ -26,6 +28,7 @@ function cleanPath(id: string): string {
 export function hostBoundaryPlugin(): Plugin {
   const sourceRoot = cleanPath(fileURLToPath(new URL('./src/', import.meta.url)))
   const generatedRoot = cleanPath(fileURLToPath(new URL('./.svelte-kit/', import.meta.url)))
+  const vendorRoot = cleanPath(dawnroofRoot)
   const allowed = ['lib/host/', 'lib/components/ui/'].map((dir) => sourceRoot + dir)
   const message = 'External extensions must import #host/* instead of private host sources'
   return {
@@ -44,6 +47,7 @@ export function hostBoundaryPlugin(): Plugin {
       const result = await resolve(source)
       if (result) {
         const target = cleanPath(result.id)
+        if (target.startsWith(vendorRoot) && !from.startsWith(vendorRoot)) this.error(message)
         if (target.startsWith(sourceRoot) && !allowed.some((dir) => target.startsWith(dir))) this.error(message)
       }
       return result
@@ -100,7 +104,7 @@ function extensionPackageFallbackPlugin(extDir: string, rootFile: string): Plugi
  * Emitting a second `@tailwind utilities` stylesheet from an extension breaks CSS cascade
  * ordering (e.g., an extension `.hidden` overrides CE `@layer utilities` `.md:block`).
  */
-function extensionTailwindSourcePlugin(extDir: string, appCssPath: string): Plugin {
+export function extensionTailwindSourcePlugin(extDir: string, appCssPath: string) {
   const normalizedAppCss = appCssPath.replaceAll('\\', '/')
   const rawRelativeSource = relative(dirname(appCssPath), extDir).replaceAll('\\', '/')
   const normalizedSourcePath =
@@ -113,10 +117,11 @@ function extensionTailwindSourcePlugin(extDir: string, appCssPath: string): Plug
     transform(code, id) {
       const cleanId = id.split('?', 1)[0]?.replaceAll('\\', '/')
       if (cleanId !== normalizedAppCss) return null
-      if (!/@import\s+['"]tailwindcss['"];/.test(code)) return null
-      return code.replace(/@import\s+['"]tailwindcss['"];/, (match) => `${match}\n${sourceDirective}`)
+      const tokens = /@import\s+['"]@dawnroof\/ui\/tokens['"];/
+      if (!tokens.test(code)) throw new Error('Missing Dawnroof token import in src/app.css')
+      return code.replace(tokens, (match) => `${match}\n${sourceDirective}`)
     },
-  }
+  } satisfies Plugin
 }
 
 /**
@@ -164,7 +169,19 @@ export default defineConfig(({ mode }) => {
   return {
     envDir: repositoryRoot,
     resolve: {
+      dedupe: [
+        'svelte',
+        'bits-ui',
+        'mode-watcher',
+        'svelte-sonner',
+        '@tanstack/svelte-table',
+        '@tanstack/svelte-virtual',
+      ],
       alias: [
+        { find: /^@dawnroof\/ui\/tokens$/, replacement: `${dawnroofRoot}tokens/tokens.css` },
+        { find: /^@dawnroof\/ui\/components\/(.+)$/, replacement: `${dawnroofRoot}src/components/$1.svelte` },
+        { find: /^@dawnroof\/ui\/utils\/(.+)$/, replacement: `${dawnroofRoot}src/utils/$1.ts` },
+        { find: /^@dawnroof\/ui\/ui\/(.+)$/, replacement: `${dawnroofRoot}src/ui/$1/index.ts` },
         ...hostAliases,
         ...(strictHost ? [] : [{ find: '#lib', replacement: libRoot }]),
         { find: /^#app-css$/, replacement: appCssFile },
@@ -172,6 +189,15 @@ export default defineConfig(({ mode }) => {
       ],
     },
     plugins: [
+      {
+        name: 'stravia-appearance-init',
+        configResolved() {
+          copyFileSync(
+            `${dawnroofRoot}tokens/appearance-init.js`,
+            new URL('./static/appearance-init.js', import.meta.url),
+          )
+        },
+      },
       ...(strictHost ? [hostBoundaryPlugin()] : []),
       ...(customExtensionsPath
         ? [

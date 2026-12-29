@@ -1,7 +1,14 @@
 {
   "plugins": ["typescript"],
   "categories": { "correctness": "error" },
-  "ignorePatterns": [".svelte-kit/**", "build/**", "dist/**", "dist-desktop-e2e/**", "src/lib/paraglide/**"],
+  "ignorePatterns": [
+    "vendor/dawnroof-ui/**",
+    ".svelte-kit/**",
+    "build/**",
+    "dist/**",
+    "dist-desktop-e2e/**",
+    "src/lib/paraglide/**"
+  ],
   "rules": {
     "svelte/infinite-reactive-loop": "error",
     "svelte/no-at-html-tags": "error",

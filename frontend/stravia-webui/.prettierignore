@@ -8,3 +8,6 @@ test-results/
 project.inlang/.lix/
 project.inlang/.meta.json
 project.inlang/README.md
+
+vendor/dawnroof-ui/
+static/appearance-init.js
