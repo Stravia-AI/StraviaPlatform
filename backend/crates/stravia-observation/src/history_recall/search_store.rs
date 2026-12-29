@@ -661,7 +661,7 @@ mod tests {
 
     enum Backend {
         Sqlite(SqlitePool),
-        Postgres(crate::test_db::IsolatedPostgresSchema),
+        Postgres(stravia_db::test_harness::IsolatedTestDb),
     }
 
     impl SearchFixture {
@@ -685,18 +685,11 @@ mod tests {
         }
 
         async fn postgres() -> anyhow::Result<Self> {
-            let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")
-                .expect("set STRAVIA_TEST_POSTGRES_URL to an isolated test database");
             let directory = tempfile::tempdir()?;
-            let isolated = crate::test_db::IsolatedPostgresSchema::connect_latest(
-                &url,
-                "stravia_search_test",
-                4,
-            )
-            .await?;
+            let (_template, isolated) = crate::test_db::pg18().await?;
             let observation = crate::interaction_observation::InteractionObservation::new(
                 None,
-                Some(isolated.pool.clone()),
+                Some(sqlx::PgPool::from_native(isolated.pool().primary().clone())),
                 directory.path().to_path_buf(),
                 crate::history_retention::HistoryRetention::new(1),
                 true,
@@ -710,36 +703,43 @@ mod tests {
             })
         }
 
-        async fn execute(&self, sql: &'static str) -> anyhow::Result<()> {
-            match &self.backend {
-                Backend::Sqlite(pool) => {
-                    let mut tx = pool.begin_write().await?;
-                    sqlx::raw_sql(sql).execute(&mut *tx).await?;
-                    tx.commit().await?;
-                }
-                Backend::Postgres(isolated) => {
-                    sqlx::raw_sql(sql).execute(&isolated.pool).await?;
-                }
-            }
-            Ok(())
-        }
-
         async fn close(self) -> anyhow::Result<()> {
             self.observation.shutdown().await;
             match self.backend {
                 Backend::Sqlite(pool) => pool.close().await,
-                Backend::Postgres(isolated) => isolated.close().await?,
+                Backend::Postgres(isolated) => isolated.cleanup().await?,
             }
             Ok(())
         }
     }
 
+    // 同一份种子生成 PG18 的交互、运行、分词段与进度；NULL tokens 表示索引滞后。
+    async fn seed_postgres(
+        db: &stravia_db::test_harness::IsolatedTestDb,
+        rows: &'static str,
+    ) -> anyhow::Result<()> {
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let mut tx = pool.begin_write().await?;
+        sqlx::raw_sql("CREATE TEMP TABLE seeds(id text, seq bigint, weight int, ms bigint, tokens tsvector) ON COMMIT DROP").execute(&mut *tx).await?;
+        sqlx::raw_sql(rows).execute(&mut *tx).await?;
+        sqlx::raw_sql("INSERT INTO interaction_observations(partition_day,id,principal,project_id,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            SELECT current_date,id,'owner','shared-project',id,id||'-run','route','completed',to_timestamp(ms/1000.0),to_timestamp(ms/1000.0) FROM seeds;
+            INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed)
+            SELECT partition_day,root_run_id,id,CASE WHEN id='mcp' THEN 'mcp' ELSE 'responses' END,'route',status,false,started_at,last_active_at,true FROM interaction_observations;
+            INSERT INTO history_search_segments(partition_day,interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens)
+            SELECT current_date,id,'owner',id,seq,0,weight,to_timestamp(ms/1000.0),0,10,tokens FROM seeds WHERE tokens IS NOT NULL;
+            INSERT INTO history_search_interactions(partition_day,interaction_id,principal,root_id,occurred_at,indexed_terminal,merged_tokens,segment_count)
+            SELECT partition_day,interaction_id,principal,root_id,occurred_at,true,tokens,1 FROM history_search_segments").execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// 两个 Interaction 有相同命中词；第三个只缺进度，用来验证搜索如实报告索引滞后。
     async fn limitations_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
+                sqlx::raw_sql("INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('current','owner','current','current-run','route','completed',1000,1000,1),('past','owner','past','past-run','route','completed',1000,1000,1),('lag','owner','lag','lag-run','route','completed',1000,1000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('current-run','current','responses','route','completed',false,1000,1000,true),('past-run','past','responses','route','completed',false,1000,1000,true),('lag-run','lag','responses','route','completed',false,1000,1000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").execute(&mut *tx).await?;
                 for (id, event) in [("current", 1_i64), ("past", 2_i64)] {
                     let segment: i64 = sqlx::query_scalar("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) VALUES ($1,'owner',$1,$2,0,3,1000,0,6) RETURNING id")
                         .bind(id).bind(event).fetch_one(&mut *tx).await?;
@@ -749,8 +749,7 @@ mod tests {
                 tx.commit().await?;
             }
             Backend::Postgres(isolated) => {
-                sqlx::query("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('current','owner','current',1,0,3,1000,0,6,'needle:1'),('past','owner','past',2,0,3,1000,0,6,'needle:1')").execute(&isolated.pool).await?;
-                sqlx::query("INSERT INTO history_search_progress(interaction_id,last_event_sequence,indexed_terminal) VALUES ('current',1,true),('past',1,true)").execute(&isolated.pool).await?;
+                seed_postgres(isolated, "INSERT INTO seeds VALUES ('current',1,3,1000,'needle:1'),('past',2,3,1000,'needle:1'),('lag',3,3,1000,NULL)").await?;
             }
         }
         let query = parse_query("needle").unwrap();
@@ -788,7 +787,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn postgres_search_reports_index_lag_and_excludes_issuing_interaction()
     -> anyhow::Result<()> {
         let fixture = SearchFixture::postgres().await?;
@@ -800,15 +799,15 @@ mod tests {
     /// Interaction 命中且得分最高，也不能占用上限或出现在结果中。`broad` 命中 2,001 个可列出的
     /// Interaction，超过上限；`edge` 恰好命中 2,000 个，不算过宽。
     async fn candidate_cap_contract(fixture: &SearchFixture) -> anyhow::Result<()> {
-        fixture.execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").await?;
         match &fixture.backend {
             Backend::Sqlite(pool) => {
                 let mut tx = pool.begin_write().await?;
+                sqlx::raw_sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) SELECT 'i'||x,'owner','i'||x,'r'||x,'route','completed',1000,1000+x,1 FROM n; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) SELECT 'r'||x,'i'||x,'responses','route','completed',false,1000,1000+x,true FROM n; INSERT INTO interaction_observations(id,principal,root_id,root_run_id,first_route_id,status,started_at,last_active_at,last_event_sequence) VALUES ('expired','owner','expired','expired-run','route','completed',800,800,1),('mcp','owner','mcp','mcp-run','route','completed',5000,5000,1); INSERT INTO inference_run_observations(id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at,client_output_committed) VALUES ('expired-run','expired','responses','route','completed',false,800,800,true),('mcp-run','mcp','mcp','route','completed',false,5000,5000,true); UPDATE interaction_observations SET project_id='shared-project' WHERE principal='owner'").execute(&mut *tx).await?;
                 sqlx::raw_sql("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<2001) INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10 FROM n; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end) VALUES ('expired','owner','expired',3001,0,3,800,0,10),('mcp','owner','mcp',3002,0,3,5000,0,10); INSERT INTO history_search_segments_fts(rowid,tokens) SELECT id,CASE WHEN event_sequence=2001 THEN 'broad' ELSE 'broad edge' END FROM history_search_segments").execute(&mut *tx).await?;
                 tx.commit().await?;
             }
             Backend::Postgres(isolated) => {
-                sqlx::raw_sql("INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) SELECT 'i'||x,'owner','i'||x,x,0,1,1000+x,0,10,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO history_search_segments(interaction_id,principal,root_id,event_sequence,segment_ordinal,role_weight,occurred_at,byte_start,byte_end,tokens) VALUES ('expired','owner','expired',3001,0,3,800,0,10,'broad:1 edge:2'),('mcp','owner','mcp',3002,0,3,5000,0,10,'broad:1 edge:2')").execute(&isolated.pool).await?;
+                seed_postgres(isolated, "INSERT INTO seeds SELECT 'i'||x,x,1,1000+x,CASE WHEN x=2001 THEN 'broad:1'::tsvector ELSE 'broad:1 edge:2'::tsvector END FROM generate_series(1,2001) x; INSERT INTO seeds VALUES ('expired',3001,3,800,'broad:1 edge:2'),('mcp',3002,3,5000,'broad:1 edge:2')").await?;
             }
         }
         // 词项按用户原文回显（大小写、全角不归一化）。
@@ -846,7 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test database"]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn postgres_term_cap_counts_only_listable_interactions() -> anyhow::Result<()> {
         let fixture = SearchFixture::postgres().await?;
         candidate_cap_contract(&fixture).await?;
