@@ -158,7 +158,7 @@ impl SqlMappingStore {
                     .map_err(|error| self.storage(error))?;
                 for references in due.chunks(400) {
                     let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                        "UPDATE reversible_redaction_mappings SET pending_until = NULL, gc_candidate_at = last_detected_at, published_at = to_timestamp(",
+                        "UPDATE reversible_redaction_mappings SET pending_until = NULL, gc_candidate_at = NULL, published_at = to_timestamp(",
                     );
                     query
                         .push_bind(timestamp)
@@ -345,7 +345,7 @@ impl MappingStore for SqlMappingStore {
                         Some(mut mapping) if mapping.last_detected_at < renew_before => {
                             let updated = sqlx::query(
                                 "UPDATE reversible_redaction_mappings \
-                                 SET gc_candidate_at = COALESCE(pending_until, to_timestamp($1::bigint / 1000.0)),
+                                 SET gc_candidate_at = pending_until,
                                      last_detected_at = GREATEST(last_detected_at, to_timestamp($1::bigint / 1000.0)) WHERE reference = $2",
                             )
                             .bind(now)
@@ -523,11 +523,11 @@ impl MappingStore for SqlMappingStore {
                 // collect_domain3 尚未接入 HistoryMaintenance；沿用其候选列和行锁协议，
                 // 每轮只领一个批次，是否继续由外层历史回收统一决定。
                 let mut tx = pool.begin().await.map_err(|error| self.storage(error))?;
-                // v1 只迁移了旧队列中的标记。未标记的行到期且无引用时，在同一批次补标。
+                // 已发布或 v1 未标记的行走期限索引；有退避标记时仍须遵守。
                 let due = sqlx::query_scalar::<_, String>(
                     "WITH due AS MATERIALIZED (
                      SELECT m.reference FROM reversible_redaction_mappings m
-                     WHERE (m.gc_candidate_at IS NULL OR m.gc_candidate_at <= to_timestamp($1::bigint/1000.0))
+                     WHERE coalesce(m.gc_candidate_at,'-infinity'::timestamptz) <= to_timestamp($1::bigint/1000.0)
                        AND ((published_at IS NULL AND pending_until <= to_timestamp($1::bigint/1000.0))
                          OR (published_at IS NOT NULL AND last_detected_at <= to_timestamp($2::bigint/1000.0)))
                        AND NOT EXISTS(SELECT FROM turn_node_redaction_mappings r WHERE r.reference=m.reference)

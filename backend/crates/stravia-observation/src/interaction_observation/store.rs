@@ -8,6 +8,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use stravia_runtime_contract::protocol::ir::content::ContentFormat;
 
 use super::content_refs::{text_content, value_content};
 use super::event_writes::{BlockRow, EventWrites, Progress};
@@ -1249,8 +1250,8 @@ impl ObservationStore {
  ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id
  RETURNING partition_day,id
  ), admitted AS (
- INSERT INTO inference_run_observations (partition_day,id,interaction_id,parent_run_id,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,request_model,grouping_reason)
- SELECT partition_day,$10,id,$14,$15,$16,$11,$12,'running',$17,$18,$13,$19,$20 FROM owner RETURNING partition_day,id,interaction_id)
+ INSERT INTO inference_run_observations (partition_day,id,interaction_id,parent_run_id,parent_partition_day,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,request_model,grouping_reason)
+ SELECT partition_day,$10,id,$14,CASE WHEN $14::text IS NULL THEN NULL ELSE (SELECT p.partition_day FROM inference_run_observations p WHERE p.id=$14 LIMIT 1) END,$15,$16,$11,$12,'running',$17,$18,$13,$19,$20 FROM owner RETURNING partition_day,id,interaction_id)
  INSERT INTO observation_events(partition_day,occurred_at,interaction_id,run_id,kind,attrs)
  SELECT partition_day,$13,interaction_id,id,'run_admitted',$21 FROM admitted RETURNING sequence",
                 )
@@ -1504,12 +1505,16 @@ impl ObservationStore {
         interaction_id: &str,
         run_id: &str,
         events: Vec<RunEvent>,
-        _now: i64,
+        now: i64,
     ) -> anyhow::Result<Vec<RunEvent>> {
+        let mut first_values = std::collections::HashMap::new();
         let mut ids: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
-                RunEvent::ClientToolResult { tool_id, .. } if !tool_id.is_empty() => {
+                RunEvent::ClientToolResult {
+                    tool_id, content, ..
+                } if !tool_id.is_empty() => {
+                    first_values.entry(tool_id.as_str()).or_insert(content);
                     Some(tool_id.as_str())
                 }
                 _ => None,
@@ -1517,7 +1522,7 @@ impl ObservationStore {
             .collect();
         ids.sort_unstable();
         ids.dedup();
-        let ids = serde_json::to_string(&ids)?;
+        let mut identities = std::collections::HashMap::new();
         // 同一工具在血缘里只取最新一行结果；handoff 行用于确认这些结果确实被要求过。
         // (tool_id, kind, is_error, content_id, 是否有 handoff)
         type LineageResultRow = (String, String, Option<bool>, Option<i64>, bool);
@@ -1545,36 +1550,38 @@ impl ObservationStore {
                 )
                 SELECT tool_id,kind,is_error,content_id,handoff_sequence IS NOT NULL FROM ranked WHERE position=1",
             )
-                .bind(run_id).bind(interaction_id).bind(&ids).fetch_all(conn).await?
+                .bind(run_id).bind(interaction_id).bind(serde_json::to_string(&ids)?).fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
-                sqlx::query_as(
-                "WITH RECURSIVE lineage(id,parent_run_id,principal) AS (
-                    SELECT r.id,r.parent_run_id,i.principal
-                    FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
-                    WHERE r.id=$1 AND r.interaction_id=$2
-                    UNION
-                    SELECT r.id,r.parent_run_id,i.principal
-                    FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
-                    JOIN lineage child ON r.id=child.parent_run_id AND i.principal=child.principal
-                ), ranked AS (
-                    SELECT COALESCE(tr.tool_id, e.tool_id) AS tool_id, e.kind, tr.is_error, tr.content_id,
-                        ROW_NUMBER() OVER (PARTITION BY COALESCE(tr.tool_id, e.tool_id) ORDER BY e.sequence DESC, tr.ordinal DESC) AS position,
-                        MAX(CASE WHEN e.kind='client_tool_handoff' THEN e.sequence END)
-                            OVER (PARTITION BY COALESCE(tr.tool_id, e.tool_id)) AS handoff_sequence
-                    FROM lineage l
-                    JOIN observation_events e ON e.run_id=l.id
-                    LEFT JOIN observation_event_contents tr ON tr.sequence=e.sequence AND tr.tool_id IS NOT NULL
-                    WHERE e.kind IN ('client_tool_handoff','client_tool_result')
-                        AND COALESCE(tr.tool_id, e.tool_id) IN (SELECT jsonb_array_elements_text($3::jsonb))
+                let mut results = Vec::new();
+                for row in postgres_tool_lineage(
+                    conn,
+                    run_id,
+                    interaction_id,
+                    &ids,
+                    pg_time(now)?.date_naive(),
                 )
-                SELECT tool_id,kind,is_error,content_id,handoff_sequence IS NOT NULL FROM ranked WHERE position=1",
-            )
-                .bind(run_id).bind(interaction_id).bind(&ids).fetch_all(conn).await?
+                .await?
+                {
+                    if let (Some(id), Some(format), Some(digest), Some(len)) =
+                        (row.content_id, row.format, row.digest, row.raw_len)
+                    {
+                        identities.insert(id, (format, digest, len));
+                    }
+                    results.push((
+                        row.tool_id,
+                        row.kind.context("missing lineage kind")?,
+                        row.is_error,
+                        row.content_id,
+                        row.called,
+                    ));
+                }
+                results
             }),
         };
         enum PreviousResult {
             Stored(Value, bool),
+            Text(Vec<u8>, i64, bool),
             Batch(usize),
         }
         let mut latest = std::collections::HashMap::new();
@@ -1589,7 +1596,30 @@ impl ObservationStore {
             if kind == "client_tool_result"
                 && let (Some(is_error), Some(content_id)) = (is_error, content_id)
             {
-                stored.push((tool_id, is_error, content_id));
+                if let Some((format, digest, len)) = identities.get(&content_id)
+                    && crate::content_store::format_from_code(i64::from(*format))
+                        == Some(ContentFormat::Text)
+                {
+                    latest.insert(
+                        tool_id,
+                        PreviousResult::Text(digest.clone(), *len, is_error),
+                    );
+                } else if let Some((format, digest, len)) = identities.get(&content_id)
+                    && crate::content_store::format_from_code(i64::from(*format))
+                        == Some(ContentFormat::Json)
+                    && let Some(&value) = first_values.get(tool_id.as_str())
+                    && !value.is_null()
+                    && !value.is_string()
+                    && let raw = serde_json::to_vec(value)?
+                    && raw.len() as i64 == *len
+                    && crate::content_store::content_digest(ContentFormat::Json, &raw).as_slice()
+                        == digest
+                {
+                    latest.insert(tool_id, PreviousResult::Stored(value.clone(), is_error));
+                } else {
+                    // JSON 的值相等不要求键顺序或数字序列化完全相同。
+                    stored.push((tool_id, is_error, content_id));
+                }
             }
         }
         // 祖先链只含同 Principal 的 Run，正文都在该 Principal 的 scope 内。
@@ -1637,6 +1667,18 @@ impl ObservationStore {
                 && latest.get(tool_id).is_some_and(|previous| match previous {
                     PreviousResult::Stored(previous, error) => {
                         previous == content && error == is_error
+                    }
+                    PreviousResult::Text(digest, len, error) => {
+                        error == is_error
+                            && content.as_str().is_some_and(|text| {
+                                text.len() as i64 == *len
+                                    && crate::content_store::content_digest(
+                                        ContentFormat::Text,
+                                        text.as_bytes(),
+                                    )
+                                    .as_slice()
+                                        == digest
+                            })
                     }
                     PreviousResult::Batch(index) => matches!(
                         &persisted[*index],
@@ -2233,12 +2275,12 @@ impl ObservationStore {
                 )))
             }),
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let interaction: Option<String> = sqlx::query_scalar("SELECT interaction_id FROM inference_run_observations WHERE id=$1 AND status='waiting_client' AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)")
+                let interaction: Option<(String,chrono::NaiveDate)> = sqlx::query_as("SELECT interaction_id,partition_day FROM inference_run_observations WHERE id=$1 AND status='waiting_client' AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)")
                     .bind(run_id).fetch_optional(&mut *tx).await?;
-                let Some(interaction) = interaction else {
+                let Some((interaction, day)) = interaction else {
                     return Ok(None);
                 };
-                let evidence = client_tool_evidence_postgres(&mut tx, &interaction).await?;
+                let evidence = client_tool_evidence_postgres(&mut tx, &interaction, day).await?;
                 if resolved_evidence(&evidence).contains(run_id) {
                     return Ok(None);
                 }
@@ -2353,12 +2395,13 @@ impl ObservationStore {
             }
             Self::Postgres(pool, _) => {
                 let mut tx = begin_postgres_write(pool, false).await?;
-                let candidates: Vec<(String, String)> = sqlx::query_as("SELECT interaction_id,id FROM inference_run_observations r WHERE r.status='waiting_client' AND r.last_active_at<=$1 AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=r.id) ORDER BY r.interaction_id,r.id").bind(pg_time(cutoff)?).fetch_all(&mut *tx).await?;
+                let candidates: Vec<(String, String,chrono::NaiveDate)> = sqlx::query_as("SELECT interaction_id,id,partition_day FROM inference_run_observations r WHERE r.status='waiting_client' AND r.last_active_at<=$1 AND NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=r.id) ORDER BY r.interaction_id,r.id").bind(pg_time(cutoff)?).fetch_all(&mut *tx).await?;
                 let mut events = Vec::new();
                 let mut index = 0;
                 while index < candidates.len() {
                     let iid = candidates[index].0.clone();
-                    let evidence = client_tool_evidence_postgres(&mut tx, &iid).await?;
+                    let evidence =
+                        client_tool_evidence_postgres(&mut tx, &iid, candidates[index].2).await?;
                     let resolved = resolved_evidence(&evidence);
                     let mut last_seq = None;
                     while index < candidates.len() && candidates[index].0 == iid {
@@ -3127,7 +3170,7 @@ impl ObservationStore {
                     OR EXISTS (SELECT 1 FROM model_turn_observations mt WHERE mt.partition_day=r.partition_day AND mt.run_id=r.id AND mt.status='running')
                     OR EXISTS (SELECT 1 FROM target_attempt_observations ta WHERE ta.partition_day=r.partition_day AND ta.run_id=r.id AND ta.status='running'))")
                     .bind(&ids).fetch_all(&mut *tx).await?;
-                let waiting: Vec<(String, String, String)> = sqlx::query_as("SELECT r.interaction_id,r.id,r.status FROM inference_run_observations r
+                let waiting: Vec<(String, String, String,chrono::NaiveDate)> = sqlx::query_as("SELECT r.interaction_id,r.id,r.status,r.partition_day FROM inference_run_observations r
                     WHERE r.interaction_id=ANY($1) AND r.status='waiting_client'
                     AND NOT EXISTS (SELECT 1 FROM inference_run_observations c WHERE c.partition_day=r.partition_day AND c.parent_run_id=r.id AND c.interaction_id=r.interaction_id)
                     ORDER BY r.interaction_id,r.id").bind(&ids).fetch_all(&mut *tx).await?;
@@ -3138,13 +3181,15 @@ impl ObservationStore {
                 let mut index = 0;
                 while index < waiting.len() {
                     let iid = &waiting[index].0;
-                    let evidence = client_tool_evidence_postgres(&mut tx, iid).await?;
+                    let evidence =
+                        client_tool_evidence_postgres(&mut tx, iid, waiting[index].3).await?;
                     let resolved = resolved_evidence(&evidence);
                     while index < waiting.len() && &waiting[index].0 == iid {
                         if !resolved.contains(waiting[index].1.as_str()) {
                             unresolved.insert(waiting[index].1.as_str());
                             if !existing.contains(waiting[index].1.as_str()) {
-                                pending.push(waiting[index].clone());
+                                let (iid, rid, status, _) = &waiting[index];
+                                pending.push((iid.clone(), rid.clone(), status.clone()));
                             }
                         }
                         index += 1;
@@ -4584,12 +4629,94 @@ async fn refresh_interaction_sqlite(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct LineageTool {
+    tool_id: String,
+    kind: Option<String>,
+    is_error: Option<bool>,
+    content_id: Option<i64>,
+    called: bool,
+    sequence: i64,
+    format: Option<i16>,
+    digest: Option<Vec<u8>>,
+    raw_len: Option<i64>,
+    principal: String,
+    parent_day: Option<chrono::NaiveDate>,
+}
+
+async fn postgres_tool_lineage(
+    conn: &mut sqlx::PgConnection<'_>,
+    run: &str,
+    interaction: &str,
+    tools: &[&str],
+    today: chrono::NaiveDate,
+) -> anyhow::Result<Vec<LineageTool>> {
+    // 当前请求通常仍在准入日；跨午夜续写不能用事件发生日代替分区键。
+    let day: Option<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT partition_day FROM inference_run_observations WHERE id=$1 AND partition_day=$2",
+    )
+    .bind(run)
+    .bind(today)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let mut next = Some((run.to_owned(), day));
+    let mut seen = std::collections::HashSet::new();
+    let mut principal: Option<String> = None;
+    let mut latest = std::collections::HashMap::<String, LineageTool>::new();
+    while let Some((id, day)) = next.take() {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        let day = match day {
+            Some(day) => day,
+            None => {
+                let Some(day) = sqlx::query_scalar::<_, chrono::NaiveDate>(
+                    "SELECT partition_day FROM inference_run_observations WHERE id=$1",
+                )
+                .bind(&id)
+                .fetch_optional(&mut *conn)
+                .await?
+                else {
+                    break;
+                };
+                day
+            }
+        };
+        let rows = sqlx::query_as::<_, LineageTool>(include_str!("client_tool_lineage.sql"))
+            .bind(id)
+            .bind(principal.is_none().then_some(interaction))
+            .bind(tools)
+            .bind(day)
+            .bind(principal.as_deref())
+            .fetch_all(&mut *conn)
+            .await?;
+        for mut row in rows {
+            if row.kind.is_none() {
+                principal = Some(row.principal);
+                next = Some((row.tool_id, row.parent_day));
+                continue;
+            }
+            // 跨分区仍按全局 sequence 判新旧，不能假定祖先没有迟到的事件。
+            if let Some(old) = latest.get_mut(&row.tool_id) {
+                old.called |= row.called;
+                if old.sequence >= row.sequence {
+                    continue;
+                }
+                row.called = old.called;
+            }
+            latest.insert(row.tool_id.clone(), row);
+        }
+    }
+    Ok(latest.into_values().collect())
+}
+
 async fn client_tool_evidence_postgres(
     tx: &mut sqlx::PgConnection<'_>,
     iid: &str,
+    day: chrono::NaiveDate,
 ) -> anyhow::Result<Vec<(i64, String, Option<String>, bool)>> {
-    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_event_contents tr ON tr.partition_day=e.partition_day AND tr.sequence=e.sequence AND tr.tool_id IS NOT NULL WHERE e.interaction_id=$1 AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
-        .bind(iid).fetch_all(&mut *tx).await?)
+    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_event_contents tr ON tr.partition_day=$2 AND tr.sequence=e.sequence AND tr.tool_id IS NOT NULL WHERE e.partition_day=$2 AND e.interaction_id=$1 AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
+        .bind(iid).bind(day).fetch_all(&mut *tx).await?)
 }
 
 async fn recompute_status_postgres(
@@ -4606,19 +4733,19 @@ async fn refresh_interaction_postgres(
     seq: i64,
     input_sequence: Option<i64>,
 ) -> anyhow::Result<()> {
-    let runs: Vec<(String, String, bool, bool, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("SELECT r.id,r.status,r.background_active>0,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=r.partition_day AND c.parent_run_id=r.id AND c.interaction_id=r.interaction_id),r.last_active_at FROM inference_run_observations r WHERE r.interaction_id=$1")
+    let runs: Vec<(String, String, bool, bool, chrono::DateTime<chrono::Utc>,chrono::NaiveDate)> = sqlx::query_as("SELECT r.id,r.status,r.background_active>0,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=r.partition_day AND c.parent_run_id=r.id AND c.interaction_id=r.interaction_id),r.last_active_at,r.partition_day FROM inference_run_observations r WHERE r.interaction_id=$1")
         .bind(iid).fetch_all(&mut *tx).await?;
-    let evidence = if runs
+    let evidence = if let Some(run) = runs
         .iter()
-        .any(|(_, status, _, leaf, _)| status == "waiting_client" && *leaf)
+        .find(|(_, status, _, leaf, ..)| status == "waiting_client" && *leaf)
     {
-        client_tool_evidence_postgres(tx, iid).await?
+        client_tool_evidence_postgres(tx, iid, run.5).await?
     } else {
         Vec::new()
     };
     let resolved = resolved_evidence(&evidence);
     let status =
-        super::grouping::rollup_status(runs.iter().map(|(id, status, background, leaf, _)| {
+        super::grouping::rollup_status(runs.iter().map(|(id, status, background, leaf, ..)| {
             (
                 if *background {
                     "running"
@@ -6984,6 +7111,45 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_search_index_task_reconciles_historical_days() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let today = chrono::Utc::now().date_naive();
+        let old = today - chrono::Days::new(30);
+        let maintainer = db.pool().partition_maintainer();
+        for spec in &stravia_db::PartitionMaintenancePlan::ce_default().daily_specs {
+            maintainer.ensure_daily_partitions(spec, old, old).await?;
+        }
+        for (id, day) in [("past", old), ("today", today)] {
+            admit_tool_run_at(
+                &store,
+                id,
+                None,
+                "alice",
+                day.and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp_millis(),
+            )
+            .await?;
+        }
+        super::super::search_index_task::reconcile(
+            &store,
+            &stravia_runtime_contract::CancellationToken::new(),
+        )
+        .await?;
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT interaction_id FROM history_search_interactions ORDER BY partition_day",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(ids, ["past", "today"]);
+        db.cleanup().await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn pg18_cross_midnight_lineage_survives_detach_but_not_row_deletion() -> anyhow::Result<()>
     {
         let (_cluster, db) = crate::test_db::pg18().await?;
@@ -7003,7 +7169,56 @@ mod tests {
         for action in ["expire", "clear", "detach"] {
             let child = format!("child-{action}");
             admit_tool_run_at(&store, action, None, "alice", midnight - 1).await?;
+            let handoff = RunEvent::ClientToolHandoff {
+                tool_id: "probe".into(),
+                name: "tool".into(),
+                input: None,
+            };
+            let result = RunEvent::ClientToolResult {
+                tool_id: "probe".into(),
+                content: Value::String("same".into()),
+                is_error: false,
+            };
+            store
+                .persist_run_event(action, action, &handoff, midnight - 1)
+                .await?;
+            store
+                .persist_tool_results(action, action, &[(result.clone(), midnight - 1)])
+                .await?;
             admit_tool_run_at(&store, &child, Some(action), "alice", midnight).await?;
+            let saved_day: Option<chrono::NaiveDate> = sqlx::query_scalar(
+                "SELECT parent_partition_day FROM inference_run_observations WHERE id=$1",
+            )
+            .bind(&child)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(saved_day, Some(day));
+            // 文本命中应有完整摘要，不能因 scope 连接失败而回读正文。
+            let rows = pg_read!(pool, |conn| {
+                postgres_tool_lineage(conn, &child, &child, &["probe"], day.succ_opt().unwrap())
+                    .await?
+            });
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].raw_len, Some(4));
+            assert_eq!(rows[0].digest.as_ref().map(Vec::len), Some(32));
+            assert_eq!(
+                crate::content_store::format_from_code(i64::from(rows[0].format.unwrap())),
+                Some(ContentFormat::Text)
+            );
+            if action == "clear" {
+                sqlx::query(
+                    "UPDATE inference_run_observations SET parent_partition_day=NULL WHERE id=$1",
+                )
+                .bind(&child)
+                .execute(&pool)
+                .await?;
+            }
+            assert!(
+                store
+                    .filter_client_tool_results(&child, &child, vec![result.clone()], midnight)
+                    .await?
+                    .is_empty()
+            );
             let parent = || {
                 sqlx::query_scalar::<_,Option<String>>("SELECT parent_run_id FROM inference_run_observations WHERE id=$1 AND partition_day='2024-02-01'").bind(&child).fetch_one(&pool)
             };
@@ -7033,6 +7248,13 @@ mod tests {
             assert_eq!(
                 parent().await?.as_deref(),
                 (action == "detach").then_some(action)
+            );
+            assert_eq!(
+                store
+                    .filter_client_tool_results(&child, &child, vec![result], midnight)
+                    .await?
+                    .len(),
+                1
             );
         }
         Ok(())

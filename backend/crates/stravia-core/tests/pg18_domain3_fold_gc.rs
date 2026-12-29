@@ -494,6 +494,15 @@ async fn gc_pending_and_renewed_rows_keep_their_retention_floor() -> anyhow::Res
             .deleted,
         2
     );
+    sqlx::query("INSERT INTO reversible_redaction_mappings(reference,principal,secret,published_at,created_at,last_detected_at,gc_candidate_at)
+        VALUES('published','owner','',now(),now(),now()-interval '121 minutes',NULL)").execute(pool).await?;
+    assert_eq!(
+        store
+            .collect_domain3(10, Duration::from_secs(3600))
+            .await?
+            .deleted,
+        1
+    );
     db.cleanup().await
 }
 

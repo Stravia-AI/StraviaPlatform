@@ -2084,6 +2084,39 @@ async fn sqlite_child_prefixes_contract() {
 }
 
 #[tokio::test]
+async fn pg18_shortened_retention_collects_existing_turn() -> anyhow::Result<()> {
+    use crate::history_retention::{HistoryRetention, MIN_RETENTION_DAYS};
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let store = SqlTurnChainStore::postgres(
+        sqlx::PgPool::from_native(db.pool().primary().clone()),
+        HistoryRetention::new(30),
+    );
+    let id = TurnNodeId::response();
+    store
+        .commit(TurnCommit {
+            atomic_checkpoint_id: None,
+            id: id.clone(),
+            kind: TurnNodeKind::Response,
+            parent_id: None,
+            principal: principal("shortened-retention"),
+            payload_version: 1,
+            payload: serde_json::json!({"system": "short lived"}),
+            marker_references: Vec::new(),
+            redaction_references: Vec::new(),
+            compaction_record_ids: Vec::new(),
+            reusable_prefix: None,
+        })
+        .await
+        .unwrap();
+    let now = now_millis() + crate::history_retention::DAY_MILLIS * i64::from(MIN_RETENTION_DAYS);
+    assert_eq!(store.sweep_history(now).await.unwrap(), 0);
+    store.retention.set_days(MIN_RETENTION_DAYS);
+    assert_eq!(store.sweep_history(now).await.unwrap(), 1);
+    assert_eq!(scoped_node_count(&store, &id).await, 0);
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn pg18_reusable_prefix_store_contract() -> anyhow::Result<()> {
     let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let store = SqlTurnChainStore::postgres(

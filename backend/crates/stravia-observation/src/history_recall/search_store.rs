@@ -11,7 +11,7 @@ use sqlx::{Database, Encode, FromRow, PgPool, QueryBuilder, SqlitePool, Type};
 use super::search_text::parse_query;
 use super::search_text::{ParsedQuery, QueryTerm, Token};
 use crate::interaction_observation::{
-    InteractionObservation, SearchPool, eligible, index_progress_inconsistent,
+    InteractionObservation, SearchPool, eligible_for, index_progress_inconsistent,
 };
 
 pub(super) const TERM_INTERACTION_LIMIT: i64 = 2_000;
@@ -142,7 +142,13 @@ fn common_predicates<DB: Database>(
             .push(" AND i.last_active_at>")
             .push_bind(active_since);
     }
-    builder.push(" AND (").push(eligible("i")).push(")");
+    builder
+        .push(" AND (")
+        .push(eligible_for(
+            "i",
+            (DB::NAME == "PostgreSQL").then_some("i.partition_day"),
+        ))
+        .push(")");
     match scope {
         SearchScope::Root => {}
         SearchScope::Chain(root_id) => {
@@ -247,7 +253,7 @@ fn count_unindexed_query<DB: Database>(
     let (progress, behind) = if DB::NAME == "PostgreSQL" {
         (
             "history_search_interactions p ON p.partition_day=i.partition_day AND p.interaction_id=i.id",
-            crate::interaction_observation::search_index_task::PG_BEHIND.to_owned(),
+            crate::interaction_observation::search_index_task::pg_behind("i.partition_day"),
         )
     } else {
         (
@@ -255,7 +261,15 @@ fn count_unindexed_query<DB: Database>(
             index_progress_inconsistent("i", "p"),
         )
     };
-    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status FROM interaction_observations i LEFT JOIN ").push(progress).push(" WHERE i.project_id=").push_bind(project_id.to_owned());
+    builder.push("WITH candidates AS MATERIALIZED (SELECT i.id,i.principal,i.root_run_id,i.status");
+    if DB::NAME == "PostgreSQL" {
+        builder.push(",i.partition_day");
+    }
+    builder
+        .push(" FROM interaction_observations i LEFT JOIN ")
+        .push(progress)
+        .push(" WHERE i.project_id=")
+        .push_bind(project_id.to_owned());
     if DB::NAME == "PostgreSQL" {
         builder
             .push(" AND i.last_active_at>to_timestamp(")
@@ -287,7 +301,10 @@ fn count_unindexed_query<DB: Database>(
     }
     builder
         .push(") SELECT COUNT(*) FROM candidates i WHERE (")
-        .push(eligible("i"))
+        .push(eligible_for(
+            "i",
+            (DB::NAME == "PostgreSQL").then_some("i.partition_day"),
+        ))
         .push(")");
 }
 

@@ -143,6 +143,23 @@ const MAX_EVENT_DISCOVERIES: usize = 50;
 /// 单个映射最多记录的位置数。
 const MAX_DISCOVERY_LOCATORS: usize = 50;
 
+// 最后一份引用可能在调用方退出后才由 writer 释放，覆盖取消时仍在提交的批次。
+struct PurgeReset {
+    pending: AtomicBool,
+    updates: broadcast::Sender<ObservationUpdate>,
+    trace_sequence: Arc<AtomicI64>,
+}
+
+impl Drop for PurgeReset {
+    fn drop(&mut self) {
+        if self.pending.load(Ordering::Acquire) {
+            let _ = self.updates.send(ObservationUpdate::ResetRequired {
+                snapshot_sequence: self.trace_sequence.load(Ordering::Acquire),
+            });
+        }
+    }
+}
+
 struct Inner {
     store: ObservationStore,
     attempt_usage_sink: attempt_usage::SinkSlot,
@@ -761,6 +778,11 @@ impl InteractionObservation {
             deleted_rejections: 0,
             skipped_active: 0,
         };
+        let reset = Arc::new(PurgeReset {
+            pending: AtomicBool::new(false),
+            updates: self.inner.updates.clone(),
+            trace_sequence: Arc::clone(&self.inner.trace_sequence),
+        });
         loop {
             // 预读在写者任务之外进行：写者与全库写租约都只等删除本身。
             if let Some(cutoff) = expired_before {
@@ -774,6 +796,7 @@ impl InteractionObservation {
                 .writer
                 .send(WriterCommand::Purge {
                     expired_before,
+                    reset: Arc::clone(&reset),
                     done,
                 })
                 .await

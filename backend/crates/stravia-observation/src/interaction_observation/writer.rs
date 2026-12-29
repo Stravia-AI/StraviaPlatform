@@ -428,6 +428,7 @@ pub(super) enum WriterCommand {
     },
     Purge {
         expired_before: Option<i64>,
+        reset: Arc<super::PurgeReset>,
         done: oneshot::Sender<anyhow::Result<PurgeProgress>>,
     },
     ClientCompletion {
@@ -2000,6 +2001,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                 }
                 Some(WriterCommand::Purge {
                     expired_before,
+                    reset,
                     done,
                 }) => {
                     commit_buffered_completions(
@@ -2033,9 +2035,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         // 每批提交后立即失效；续批由调用方重新排队，不能独占 writer。
                         live.invalidate(&removed);
                         if !removed.is_empty() || expired_before.is_none() {
-                            let _ = updates.send(ObservationUpdate::ResetRequired {
-                                snapshot_sequence: trace_sequence.load(Ordering::Acquire),
-                            });
+                            reset.pending.store(true, Ordering::Release);
                         }
                         attribution.forget_interactions(&removed);
                         failures.gaps.retain(|interaction, _| !removed.contains(interaction));
@@ -2056,6 +2056,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                         })
                     }
                     .await;
+                    drop(reset);
                     let _ = done.send(result);
                 }
                 Some(WriterCommand::ClientCompletion {

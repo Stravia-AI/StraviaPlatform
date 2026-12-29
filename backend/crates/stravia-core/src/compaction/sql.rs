@@ -347,8 +347,10 @@ impl Store {
             Self::Postgres(pool) => {
                 let mut tx = pool.begin().await.map_err(storage)?;
                 for id in ids {
-                    let updated = sqlx::query("UPDATE native_compactions SET confirmed_at=coalesce(confirmed_at,clock_timestamp()),pending_until=NULL,gc_candidate_at=clock_timestamp() WHERE id=$1 AND principal=$2")
-                        .bind(id).bind(&principal).execute(&mut *tx).await.map_err(storage)?;
+                    // 确认时没有动态保留期句柄；先按可配置下限排期，回收仍复核实际期限。
+                    let updated = sqlx::query("UPDATE native_compactions SET confirmed_at=coalesce(confirmed_at,statement_timestamp()),pending_until=NULL,gc_candidate_at=coalesce(confirmed_at,statement_timestamp())+$3::bigint*interval '24 hours' WHERE id=$1 AND principal=$2")
+                        .bind(id).bind(&principal).bind(i64::from(crate::history_retention::MIN_RETENTION_DAYS))
+                        .execute(&mut *tx).await.map_err(storage)?;
                     if updated.rows_affected() != 1 {
                         return Err(CompactionError::Unavailable);
                     }

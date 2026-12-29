@@ -316,7 +316,8 @@ impl Pg18DomainStore {
         let mut stats = GcStats::default();
         for entity in entities {
             // 与凭据保护的 expiry_cutoff 共用检出续期节流宽限窗。
-            let floor = if entity.table == "reversible_redaction_mappings" {
+            let mapping = entity.table == "reversible_redaction_mappings";
+            let floor = if mapping {
                 retention.saturating_add(RENEWAL_GRANULARITY)
             } else {
                 retention
@@ -329,7 +330,7 @@ impl Pg18DomainStore {
                 .await?;
             let mut scopes = Vec::new();
             // 历史维护按本轮保留期筛选，不能把尚未到期的行推迟到旧保留期末，否则缩短保留期会漏删。
-            let (now, due) = match history_now {
+            let (now, mut due) = match history_now {
                 Some(now) => (
                     now,
                     format!("gc_candidate_at <= $3 AND ({}) <= $3", entity.deadline),
@@ -341,6 +342,14 @@ impl Pg18DomainStore {
                     "gc_candidate_at <= $2".to_owned(),
                 ),
             };
+            if mapping {
+                // 已发布或迁移的映射可以没有候选标记；只补领已到期且无引用的行。
+                // 带标记的行仍走原有退避与清标流程。
+                due = format!(
+                    "gc_candidate_at <= $3 OR (e.gc_candidate_at IS NULL AND ({}) <= $3 AND NOT ({}))",
+                    entity.deadline, entity.referenced
+                );
+            }
             let claim = format!(
                 "SELECT {key}::text FROM {table} e WHERE {due}
                 ORDER BY gc_candidate_at, e.{key}
@@ -350,7 +359,7 @@ impl Pg18DomainStore {
             );
             let mut query =
                 sqlx::query_scalar(AssertSqlSafe(claim.as_str())).bind(i64::from(limit));
-            if history_now.is_some() {
+            if history_now.is_some() || mapping {
                 query = query.bind(retention_ms);
             }
             let ids: Vec<String> = query.bind(now).fetch_all(&mut *tx).await?;

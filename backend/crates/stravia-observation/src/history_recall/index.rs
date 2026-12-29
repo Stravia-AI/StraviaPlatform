@@ -575,25 +575,51 @@ pub async fn index_sqlite_batch(
 
 /// 使用 PG18 事务水位消费同一交互；按项目授权的检索仍由 search_store 负责。
 pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<bool> {
+    index_postgres_on(pool, interaction, None).await
+}
+
+pub(crate) async fn index_postgres_on(
+    pool: &PgPool,
+    interaction: &str,
+    partition: Option<chrono::NaiveDate>,
+) -> anyhow::Result<bool> {
     use crate::pg18::history_search::{BATCH, InteractionKey, PgTsvectorSearchBackend};
+    let day = if partition.is_some() {
+        " AND i.partition_day=$2"
+    } else {
+        ""
+    };
     let sql = format!(
-        "SELECT i.partition_day,i.principal FROM interaction_observations i WHERE i.id=$1 AND ({})",
-        eligible("i")
+        "SELECT i.partition_day,i.principal FROM interaction_observations i WHERE i.id=$1{day} AND ({})",
+        crate::interaction_observation::eligible_for(
+            "i",
+            Some(if partition.is_some() {
+                "$2"
+            } else {
+                "i.partition_day"
+            })
+        )
     );
-    let key: Option<(chrono::NaiveDate, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(interaction)
-        .fetch_optional(pool)
-        .await?;
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(interaction);
+    if let Some(day) = partition {
+        query = query.bind(day);
+    }
+    let key: Option<(chrono::NaiveDate, String)> = query.fetch_optional(pool).await?;
     let Some((day, principal)) = key else {
         let mut tx = pool.begin().await?;
-        sqlx::query("DELETE FROM history_search_segments WHERE interaction_id=$1")
-            .bind(interaction)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM history_search_interactions WHERE interaction_id=$1")
-            .bind(interaction)
-            .execute(&mut *tx)
-            .await?;
+        for table in ["history_search_segments", "history_search_interactions"] {
+            let filter = if partition.is_some() {
+                " AND partition_day=$2"
+            } else {
+                ""
+            };
+            let sql = format!("DELETE FROM {table} WHERE interaction_id=$1{filter}");
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(interaction);
+            if let Some(day) = partition {
+                query = query.bind(day);
+            }
+            query.execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         return Ok(false);
     };
@@ -610,7 +636,7 @@ pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<
         return Ok(true);
     }
     // 短页甚至空页也可能被全库 xmin 挡住，终态之后未必再有通知。
-    let behind = crate::interaction_observation::search_index_task::PG_BEHIND;
+    let behind = crate::interaction_observation::search_index_task::pg_behind("$1");
     let sql = format!("SELECT EXISTS(SELECT FROM interaction_observations i
         LEFT JOIN history_search_interactions p ON (p.partition_day,p.interaction_id)=(i.partition_day,i.id)
         WHERE i.partition_day=$1 AND i.id=$2 AND ({behind}))");
@@ -621,14 +647,15 @@ pub async fn index_postgres(pool: &PgPool, interaction: &str) -> anyhow::Result<
         .await?)
 }
 
-pub(crate) async fn index_postgres_batch(
+pub(crate) async fn index_postgres_batch_on(
     pool: &PgPool,
     interactions: &[String],
+    partition: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<Vec<String>> {
     let mut remaining = Vec::new();
     let mut seen = HashSet::new();
     for id in interactions {
-        if seen.insert(id) && index_postgres(pool, id).await? {
+        if seen.insert(id) && index_postgres_on(pool, id, partition).await? {
             remaining.push(id.clone());
         }
     }
@@ -636,8 +663,12 @@ pub(crate) async fn index_postgres_batch(
 }
 #[cfg(test)]
 mod tests {
-    use super::{IndexWork, PREPARE_BYTES, Rebuild, index_postgres_batch, segments};
+    use super::{IndexWork, PREPARE_BYTES, PgPool, Rebuild, index_postgres_batch_on, segments};
     use crate::interaction_observation::ObservationEvent;
+
+    async fn index_postgres_batch(pool: &PgPool, ids: &[String]) -> anyhow::Result<Vec<String>> {
+        index_postgres_batch_on(pool, ids, None).await
+    }
 
     #[test]
     fn segments_overlap_and_preserve_source_ranges() {

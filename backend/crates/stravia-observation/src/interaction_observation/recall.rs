@@ -146,9 +146,19 @@ fn display_status(interaction: &str, status: &str) -> String {
 // 独立工具执行不是对话，不能把 CLI 或 MCP 的私有结果通过项目回看再次交付。
 // 一次扫描该 Interaction 的 Run：2 表示有已提交输出，1 表示只有失败请求。
 pub fn eligible(alias: &str) -> String {
+    eligible_for(alias, None)
+}
+
+pub(crate) fn eligible_for(alias: &str, day: Option<&str>) -> String {
+    let same_day = |run: &str| {
+        day.map(|day| format!(" AND {run}.partition_day={day}"))
+            .unwrap_or_default()
+    };
     format!(
-        "{alias}.principal NOT IN ('','anonymous') AND EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id AND root_run.ingress_protocol NOT IN ('mcp','cli')) AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id),0)<>1)",
-        failed_run()
+        "{alias}.principal NOT IN ('','anonymous') AND EXISTS (SELECT 1 FROM inference_run_observations root_run WHERE root_run.id={alias}.root_run_id{} AND root_run.ingress_protocol NOT IN ('mcp','cli')) AND ({alias}.status IN ('running','waiting_client') OR COALESCE((SELECT MAX(CASE WHEN r.client_output_committed THEN 2 WHEN {} THEN 1 ELSE 0 END) FROM inference_run_observations r WHERE r.interaction_id={alias}.id{}),0)<>1)",
+        same_day("root_run"),
+        failed_run(),
+        same_day("r")
     )
 }
 
@@ -166,7 +176,10 @@ fn listed(pg: bool, alias: &str, root: Option<&str>) -> String {
     };
     format!(
         "{alias}.project_id=$1 AND {alias}.last_active_at>{cutoff}{root} AND {}",
-        eligible(alias)
+        eligible_for(
+            alias,
+            pg.then(|| format!("{alias}.partition_day")).as_deref()
+        )
     )
 }
 

@@ -186,7 +186,7 @@ macro_rules! insert_node {
 const INSERT_NODE_POSTGRES: &str = "INSERT INTO turn_nodes(id,scope_id,kind,parent_pk,payload_version,created_at,\
     prefix_namespace,prefix_fingerprint,prefix_item_count,prefix_completed_at,\
     prefix_projection_version,prefix_controls_fingerprint,prefix_context_fingerprint,payload,gc_candidate_at) \
-    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,clock_timestamp()) \
+    VALUES($1,$2,$3,$4,$5,to_timestamp($6::bigint/1000.0),$7,$8,$9,to_timestamp($10::bigint/1000.0),$11,$12,$13,$14,to_timestamp($15::bigint/1000.0)) \
     ON CONFLICT(id) DO NOTHING RETURNING node_pk";
 
 macro_rules! live_node {
@@ -1101,6 +1101,11 @@ impl SqlTurnChainStore {
             encoded,
             principal,
             now,
+            // 动态保留期可能缩短；回收时再按当轮配置检查实际期限。
+            gc_candidate_at: now.saturating_add(
+                i64::from(crate::history_retention::MIN_RETENTION_DAYS)
+                    * crate::history_retention::DAY_MILLIS,
+            ),
         };
         match &self.backend {
             Backend::Sqlite(pool) => self.sqlite_groups.submit(pool, Box::new(prepared)).await,
@@ -1122,6 +1127,7 @@ struct PreparedTurn {
     encoded: content::Encoded,
     principal: String,
     now: i64,
+    gc_candidate_at: i64,
 }
 
 enum CommitConnection<'a, 'c> {
@@ -1186,7 +1192,7 @@ impl PreparedTurn {
                     .bind(projection.map(|proof| i64::from(proof.version)))
                     .bind(projection.map(|proof| proof.controls_fingerprint.as_str()))
                     .bind(projection.map(|proof| proof.context_fingerprint.as_str()));
-                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)) } else { insert }
+                let node_pk = if $postgres { insert.bind(std::mem::take(&mut self.encoded.payload)).bind(self.gc_candidate_at) } else { insert }
                     .fetch_optional(&mut *transaction).await.map_err(commit_storage)?
                     .ok_or(TurnCommitError::AlreadyExists)?;
                 if !$postgres {
