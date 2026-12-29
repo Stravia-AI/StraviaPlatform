@@ -195,6 +195,13 @@ async fn pg18_observation_and_billing() -> Result<()> {
         .map(|name| format!("{name}_p{suffix}"))
         .collect();
     assert_eq!(report.detached_partitions, expected);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT FROM observation_tail_source_index WHERE run_id='r')"
+        )
+        .fetch_one(pool.primary())
+        .await?
+    );
     for table in expected {
         assert!(
             sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NULL")
@@ -347,6 +354,9 @@ async fn cross_midnight(pool: &DbPool, midnight: DateTime<Utc>) -> Result<Run> {
     tx.commit().await?;
     let key = Interaction::load(pool, start.date_naive(), "i").await?;
     assert_eq!(key.partition_day(), start.date_naive());
+    assert!(sqlx::query_scalar::<_,bool>("SELECT interaction_id='i' AND principal='p' AND project_id IS NULL AND last_unit_hash='hash' AND expires_at=$2
+        FROM observation_tail_source_index WHERE partition_day=$1 AND run_id='r'")
+        .bind(key.partition_day()).bind(end).fetch_one(pool.primary()).await?);
     let (attrs,envelope,at):(Vec<u8>,Vec<u8>,DateTime<Utc>)=sqlx::query_as("SELECT e.attrs,e.envelope,i.last_active_at FROM interaction_observations i
         JOIN observation_events e ON (i.partition_day,i.id)=(e.partition_day,e.interaction_id)
         JOIN observation_event_contents c ON (c.sequence,c.partition_day)=(e.sequence,e.partition_day) WHERE i.partition_day=$1 AND e.sequence=$2")

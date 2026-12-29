@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0013
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0014
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0013 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0014 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -3071,6 +3071,22 @@ ALTER TABLE public.observation_events ALTER COLUMN sequence ADD GENERATED ALWAYS
     NO MINVALUE
     NO MAXVALUE
     CACHE 1
+);
+
+
+--
+-- Name: observation_tail_source_index; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.observation_tail_source_index (
+    partition_day date CONSTRAINT _stravia_tail_source_build_partition_day_not_null NOT NULL,
+    run_id text CONSTRAINT _stravia_tail_source_build_run_id_not_null NOT NULL,
+    interaction_id text CONSTRAINT _stravia_tail_source_build_interaction_id_not_null NOT NULL,
+    principal text CONSTRAINT _stravia_tail_source_build_principal_not_null NOT NULL,
+    project_id text,
+    last_unit_hash text CONSTRAINT _stravia_tail_source_build_last_unit_hash_not_null NOT NULL,
+    generation_node_id text,
+    expires_at timestamp with time zone CONSTRAINT _stravia_tail_source_build_expires_at_not_null NOT NULL
 );
 
 
@@ -8030,6 +8046,14 @@ ALTER TABLE ONLY public.observation_events_p20270105
 
 
 --
+-- Name: observation_tail_source_index observation_tail_source_index_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.observation_tail_source_index
+    ADD CONSTRAINT observation_tail_source_index_pkey PRIMARY KEY (partition_day, run_id);
+
+
+--
 -- Name: observation_tail_sources observation_tail_sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -10193,6 +10217,13 @@ CREATE INDEX idx_observation_events_tool ON ONLY public.observation_events USING
 --
 
 CREATE INDEX idx_observation_events_visible ON ONLY public.observation_events USING btree (interaction_id, sequence) WHERE ((kind = 'client_visible_content'::text) AND (item_ordinal IS NOT NULL));
+
+
+--
+-- Name: idx_observation_tail_source_index_hash; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_observation_tail_source_index_hash ON public.observation_tail_source_index USING btree (principal, last_unit_hash, expires_at DESC);
 
 
 --

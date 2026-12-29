@@ -8,8 +8,8 @@
 //! 1. 从 `pool.direct()` 获取连接后立即 `detach()` 脱离连接池，在独立物理连接上获取会话级
 //!    咨询锁；无论成功、出错、解锁失败还是调用方在 `await` 期间取消 Future，连接均显式关闭
 //!    或随 drop 断连，PostgreSQL 立即自动释放会话级咨询锁，绝不将持锁连接归还连接池。
-//! 2. 每条迁移脚本与账本 `INSERT` 处于同一个事务中（`0001_baseline.sql` 与 EE 扩展基线均
-//!    不含顶层 `BEGIN`/`COMMIT` 与 `CONCURRENTLY` DDL），避免 DDL 成功而账本写入失败造成半迁移状态。
+//! 2. 常规迁移与账本 `INSERT` 同事务。0013、0014 先在维护锁下分批提交可续跑的准备段，
+//!    最后核验或发布与账本写入同事务；账本仍校验完整文件。
 
 use std::time::Instant;
 
@@ -27,6 +27,9 @@ pub const CE_BASELINE_V2_SQL: &str =
     include_str!("../../../migrations/postgres-v2/0001_baseline.sql");
 
 const OBS_DETACH_SQL: &str = include_str!("../../../migrations/postgres-v2/0013_obs_detach_o1.sql");
+const TAIL_INDEX_SQL: &str =
+    include_str!("../../../migrations/postgres-v2/0014_tail_source_index.sql");
+const ATOMIC_LEDGER: &str = "-- CE_ATOMIC_LEDGER";
 
 pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
     SchemaMigration {
@@ -105,6 +108,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         version: 13,
         description: "0013_obs_detach_o1",
         sql: OBS_DETACH_SQL,
+        sha256: "",
+    },
+    SchemaMigration {
+        version: 14,
+        description: "0014_tail_source_index",
+        sql: TAIL_INDEX_SQL,
         sha256: "",
     },
 ];
@@ -292,6 +301,7 @@ async fn run_migrations_on_locked_conn(
             ));
         }
     }
+    let mut maintenance_locked = false;
     let mut applied_versions = Vec::new();
     for (idx, migration) in migrations.iter().enumerate() {
         let computed = sha256_hex(migration.sql);
@@ -325,27 +335,31 @@ async fn run_migrations_on_locked_conn(
         }
 
         let started = Instant::now();
-        // 顶层 DO 每四天提交叶键，再逐条核验并提交父键删除。两个会话锁跨事务持有至连接关闭。
-        let atomic_sql =
-            if ledger_table == CE_MIGRATION_LEDGER_TABLE && migration.sql == OBS_DETACH_SQL {
-                let (prepare, verify) = migration
-                    .sql
-                    .split_once("-- CE_ATOMIC_LEDGER")
-                    .ok_or_else(|| DbError::Other("missing observation FK verification".into()))?;
+        // 顶层 DO 分批释放叶锁；会话锁跨事务持有至连接关闭。
+        let atomic_sql = if ledger_table == CE_MIGRATION_LEDGER_TABLE
+            && matches!(migration.sql, OBS_DETACH_SQL | TAIL_INDEX_SQL)
+        {
+            let (prepare, verify) = migration
+                .sql
+                .split_once(ATOMIC_LEDGER)
+                .ok_or_else(|| DbError::Other("missing migration verification boundary".into()))?;
+            if !maintenance_locked {
                 sqlx::query("SELECT pg_advisory_lock($1)")
                     .bind(crate::PARTITION_MAINTAINER_ADVISORY_LOCK_KEY)
                     .execute(&mut *conn)
                     .await
                     .map_err(map_sqlx_error)?;
                 crate::PartitionMaintainer::recover_pending_days(conn).await?;
-                sqlx::raw_sql(sqlx::AssertSqlSafe(prepare))
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(map_sqlx_error)?;
-                verify
-            } else {
-                migration.sql
-            };
+                maintenance_locked = true;
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(prepare))
+                .execute(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?;
+            verify
+        } else {
+            migration.sql
+        };
         // 最终检查与账本 INSERT 同事务；失败后按目录续跑，不重复删除已移除的父键。
         let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
         // 只限定 CE 基线显式命名的操作符类，不把外部 schema 加入业务 search_path。
@@ -482,6 +496,63 @@ mod tests {
     #[cfg(feature = "test-harness")]
     #[tokio::test]
     #[ignore = "requires isolated PostgreSQL 18"]
+    async fn upgrade_0014_backfills_tail_project_by_day_and_rolls_back() {
+        let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
+        let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
+            .await
+            .unwrap();
+        apply_migrations_under_lock(
+            &pool,
+            CE_MIGRATION_LEDGER_TABLE,
+            CE_MIGRATION_ADVISORY_LOCK_KEY,
+            &CE_MIGRATIONS[..13],
+            Some(&ce_baseline_sha256()),
+        )
+        .await
+        .unwrap();
+        let db = pool.primary();
+        sqlx::raw_sql("INSERT INTO interaction_observations
+            (partition_day,id,principal,project_id,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+            SELECT current_date-n,'i','owner',n::text,'i','r','route','running',now(),now() FROM generate_series(0,1)n;
+            INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+            SELECT partition_day,'r',id,'http','route','running',false,now(),now() FROM interaction_observations;
+            INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,expires_at)
+            SELECT partition_day,id,interaction_id,'owner','hash','epoch' FROM inference_run_observations;
+            ALTER TABLE _stravia_migrations ADD CONSTRAINT stop_tail CHECK(version<14)")
+            .execute(db).await.unwrap();
+        assert!(apply_ce_baseline(&pool).await.is_err());
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT to_regclass('observation_tail_source_index') IS NULL"
+            )
+            .fetch_one(db)
+            .await
+            .unwrap()
+        );
+        sqlx::query("ALTER TABLE _stravia_migrations DROP CONSTRAINT stop_tail")
+            .execute(db)
+            .await
+            .unwrap();
+        apply_ce_baseline(&pool).await.unwrap();
+        let rows: Vec<String> = sqlx::query_scalar("SELECT project_id FROM observation_tail_source_index WHERE expires_at='epoch' ORDER BY partition_day DESC").fetch_all(db).await.unwrap();
+        assert_eq!(rows, ["0", "1"]);
+        let leaf: String = sqlx::query_scalar("SELECT tableoid::regclass::text FROM observation_tail_sources WHERE partition_day=current_date-1")
+            .fetch_one(db).await.unwrap();
+        pool.partition_maintainer()
+            .detach_and_drop_partition_concurrently("observation_tail_sources", &leaf)
+            .await
+            .unwrap();
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT project_id FROM observation_tail_source_index")
+                .fetch_all(db)
+                .await
+                .unwrap();
+        assert_eq!(remaining, ["0"]);
+    }
+
+    #[cfg(feature = "test-harness")]
+    #[tokio::test]
+    #[ignore = "requires isolated PostgreSQL 18"]
     async fn upgrade_0013_recovers_pending_and_resumes_after_ledger_rollback() {
         let cluster = crate::test_harness::LocalPg18Cluster::start().unwrap();
         let pool = DbPool::connect(crate::PgPoolConfig::server(cluster.admin_url()))
@@ -583,7 +654,7 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(counts().await.unwrap(), (13, 0, leaves));
+        assert_eq!(counts().await.unwrap(), (14, 0, leaves));
     }
 
     #[cfg(feature = "test-harness")]
@@ -628,13 +699,15 @@ mod tests {
             .await
             .unwrap();
         apply_ce_baseline(&pool).await.unwrap();
-        assert_eq!(state().await.unwrap(), (13, 0, leaves));
+        assert_eq!(state().await.unwrap(), (14, 0, leaves));
         assert!(pool.check_ce_migrations_applied().await.unwrap());
     }
 
     #[test]
-    fn detach_sql_has_one_atomic_ledger_boundary() {
-        assert_eq!(OBS_DETACH_SQL.matches("-- CE_ATOMIC_LEDGER").count(), 1);
+    fn batched_migrations_have_one_atomic_ledger_boundary() {
+        for sql in [OBS_DETACH_SQL, TAIL_INDEX_SQL] {
+            assert_eq!(sql.matches(ATOMIC_LEDGER).count(), 1);
+        }
     }
 
     #[test]
@@ -644,7 +717,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=13)
+                .eq(1..=14)
         );
     }
 

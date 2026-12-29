@@ -996,17 +996,13 @@ impl ObservationStore {
                 builder.build_query_as().fetch_all(conn).await?
             }),
             Self::Postgres(pool, _) => pg_read!(pool, |conn| {
-                // 先按 (principal, last_unit_hash) 找候选。OFFSET 0 隔开外层的时效、排序与
-                // LIMIT，否则通用计划可能倒扫到期索引，在未命中时逐条比对全部历史。
+                // 全局投影已按同日归属写入项目；单语句快照包含同批次尚未提交的写入。
                 sqlx::query_as(
-                    "SELECT s.run_id,s.interaction_id,s.generation_node_id
-                 FROM (SELECT run_id,interaction_id,generation_node_id,expires_at
-                       FROM observation_tail_sources
-                       WHERE principal=$1 AND last_unit_hash=ANY($5::text[]) AND run_id<>$3
-                       OFFSET 0) s
-                 JOIN interaction_observations i ON i.id=s.interaction_id
-                 WHERE i.project_id IS NOT DISTINCT FROM $2 AND s.expires_at>$4
-                 ORDER BY s.expires_at DESC,s.run_id DESC LIMIT $6",
+                    "SELECT run_id,interaction_id,generation_node_id
+                     FROM observation_tail_source_index
+                     WHERE principal=$1 AND last_unit_hash=ANY($5::text[]) AND expires_at>$4
+                       AND project_id IS NOT DISTINCT FROM $2 AND run_id<>$3
+                     ORDER BY expires_at DESC,run_id DESC LIMIT $6",
                 )
                 .bind(principal)
                 .bind(project_id)
@@ -3126,11 +3122,11 @@ impl ObservationStore {
                     )
                     .await?;
                 } else if let Some(node) = outcome.generation_node_id.as_deref() {
-                    sqlx::query(
-                        "UPDATE observation_tail_sources SET generation_node_id=$1 WHERE run_id=$2 AND partition_day=$3",
-                    )
-                    .bind(node)
-                    .bind(run_id).bind(day)
+                    sqlx::query(crate::pg18::events::project_tail!(
+                        "UPDATE observation_tail_sources SET generation_node_id=$3 WHERE run_id=$2 AND partition_day=$1"
+                    ))
+                    .bind(day)
+                    .bind(run_id).bind(node)
                     .execute(&mut *tx)
                     .await?;
                 }
@@ -5314,10 +5310,15 @@ async fn write_tail_source_postgres(
     generation_node_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let expiry = pg_time(tail.expires_at)?;
-    let day:chrono::NaiveDate=sqlx::query_scalar("INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at)
-SELECT partition_day,id,interaction_id,$3,$4,$5,$6 FROM inference_run_observations WHERE id=$1 AND interaction_id=$2 AND partition_day=$7
-ON CONFLICT(run_id,partition_day) DO UPDATE SET principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,generation_node_id=COALESCE(excluded.generation_node_id,observation_tail_sources.generation_node_id),expires_at=excluded.expires_at RETURNING partition_day")
-.bind(run_id).bind(interaction_id).bind(tail.principal).bind(tail.last_unit_hash).bind(generation_node_id).bind(expiry).bind(day).fetch_one(&mut *tx).await?;
+    sqlx::query(crate::pg18::events::project_tail!(
+        "INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at)
+         SELECT partition_day,id,interaction_id,$4,$5,$6,$7 FROM inference_run_observations
+         WHERE partition_day=$1 AND id=$2 AND interaction_id=$3
+         ON CONFLICT(run_id,partition_day) DO UPDATE SET principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,
+         generation_node_id=COALESCE(excluded.generation_node_id,observation_tail_sources.generation_node_id),expires_at=excluded.expires_at"
+    ))
+    .bind(day).bind(run_id).bind(interaction_id).bind(tail.principal).bind(tail.last_unit_hash)
+    .bind(generation_node_id).bind(expiry).fetch_one(&mut *tx).await?;
     sqlx::query("DELETE FROM observation_ephemeral_refs WHERE run_id=$1 AND partition_day=$2")
         .bind(run_id)
         .bind(day)
@@ -9847,6 +9848,48 @@ mod tests {
             interleaved_batch_scenario(&store).await?;
             pending_tools_replacement_scenario(&store).await?;
             delivered_markers_replacement_scenario(&store).await?;
+            // 先交付后结束时，节点补写和项目内候选必须在同批次立即可见。
+            let (result, committed) = store
+                .with_batch(false, async {
+                    store
+                        .finish_run_with_completion(
+                            "pending-root",
+                            "pending-root",
+                            &RunOutcome {
+                                client_output_committed: true,
+                                delivery: None,
+                                delivery_completed_at: Some(3),
+                                status: "completed".into(),
+                                terminal_reason: None,
+                                generation_node_id: Some("final-node".into()),
+                                generation_root_id: None,
+                            },
+                            5,
+                            false,
+                            None,
+                        )
+                        .await?;
+                    // pending_tools_replacement_scenario 最后用 empty 覆盖了 second。
+                    assert!(
+                        store
+                            .tail_sources_by_hashes("alice", None, "other", &["second".into()], 9)
+                            .await?
+                            .is_empty()
+                    );
+                    store
+                        .tail_sources_by_hashes("alice", None, "other", &["empty".into()], 9)
+                        .await
+                })
+                .await;
+            assert_eq!(
+                result?,
+                [(
+                    "pending-root".into(),
+                    "pending-root".into(),
+                    Some("final-node".into())
+                )]
+            );
+            assert!(committed?);
             tail_candidates_scenario(&store).await
         }
         .await;

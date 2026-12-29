@@ -9,6 +9,27 @@ pub enum Source<'a> {
     Rejection(&'a Rejection),
 }
 
+// 所有来源写入都以 $1 绑定归属日。以 RETURNING 的最终值为准（包括
+// ON CONFLICT 保留的节点），在同一条语句投影不可变的入场项目。
+macro_rules! project_tail {
+    ($write:literal) => {
+        concat!(
+            "WITH source AS (", $write, " RETURNING *)
+            INSERT INTO observation_tail_source_index
+                (partition_day,run_id,interaction_id,principal,project_id,last_unit_hash,generation_node_id,expires_at)
+            SELECT s.partition_day,s.run_id,s.interaction_id,s.principal,i.project_id,
+                   s.last_unit_hash,s.generation_node_id,s.expires_at
+            FROM source s JOIN interaction_observations i
+              ON i.partition_day=$1 AND i.partition_day=s.partition_day AND i.id=s.interaction_id
+            ON CONFLICT (partition_day,run_id) DO UPDATE SET
+                interaction_id=excluded.interaction_id,principal=excluded.principal,project_id=excluded.project_id,
+                last_unit_hash=excluded.last_unit_hash,generation_node_id=excluded.generation_node_id,expires_at=excluded.expires_at
+            RETURNING partition_day"
+        )
+    };
+}
+pub(crate) use project_tail;
+
 const PAYLOAD_LIMIT: usize = 8 * 1024 * 1024;
 
 /// 明文只编码一次；已编码输入必须是可完整解码的 storage_codec 单帧。
@@ -129,10 +150,11 @@ impl ObservationTx {
                 hash,
                 generation_node,
             } => {
-                sqlx::query("INSERT INTO observation_tail_sources (partition_day,interaction_id,principal,run_id,last_unit_hash,generation_node_id,expires_at)
+                sqlx::query(project_tail!("INSERT INTO observation_tail_sources (partition_day,interaction_id,principal,run_id,last_unit_hash,generation_node_id,expires_at)
                     SELECT partition_day,id,principal,$3,$4,$5,$6 FROM interaction_observations WHERE partition_day=$1 AND id=$2
                     ON CONFLICT (run_id,partition_day) DO UPDATE SET last_unit_hash=excluded.last_unit_hash,
-                    generation_node_id=excluded.generation_node_id, expires_at=excluded.expires_at RETURNING run_id")
+                    generation_node_id=excluded.generation_node_id, expires_at=excluded.expires_at"))
+                    .persistent(false)
                     .bind(key.day).bind(&key.id).bind(&run.id).bind(hash).bind(generation_node).bind(expires).fetch_one(&mut *self.0).await?;
                 return Ok(());
             }

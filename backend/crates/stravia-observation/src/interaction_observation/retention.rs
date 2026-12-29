@@ -212,7 +212,8 @@ impl ObservationStore {
                         "DELETE FROM observation_events WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM credential_mapping_reuses WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM observation_ephemeral_refs WHERE partition_day=$2 AND interaction_id=$1",
-                        "DELETE FROM observation_tail_sources WHERE partition_day=$2 AND interaction_id=$1",
+                        "WITH removed AS (DELETE FROM observation_tail_sources WHERE partition_day=$2 AND interaction_id=$1 RETURNING partition_day,run_id)
+                         DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=$2 AND t.partition_day=r.partition_day AND t.run_id=r.run_id",
                         "DELETE FROM target_attempt_observations WHERE partition_day=$2 AND interaction_id=$1",
                         "DELETE FROM model_turn_observations WHERE partition_day=$2 AND interaction_id=$1",
                         // 子 Run 可以跨日，只有父 Run 可裁剪到已锁定的交互日。
@@ -397,6 +398,11 @@ impl ObservationStore {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query("DELETE FROM credential_mapping_reuses WHERE interaction_id = ANY($1)")
+                    .bind(&interaction_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("WITH removed AS (DELETE FROM observation_tail_sources WHERE interaction_id=ANY($1) RETURNING partition_day,run_id)
+                             DELETE FROM observation_tail_source_index t USING removed r WHERE t.partition_day=r.partition_day AND t.run_id=r.run_id")
                     .bind(&interaction_ids)
                     .execute(&mut *tx)
                     .await?;

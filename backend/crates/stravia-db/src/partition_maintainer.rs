@@ -530,7 +530,11 @@ impl PartitionMaintainer {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
         self.guard_detach(parent_table, child_table).await?;
-        let sql = format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE");
+        let mut sql =
+            format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE;");
+        if parent_table == "observation_tail_sources" {
+            sql.push_str(&drop_day::tail_cleanup_sql(child_table));
+        }
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
             .await

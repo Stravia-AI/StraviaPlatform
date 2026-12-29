@@ -130,6 +130,82 @@ pub async fn summary(
     Ok(report.into())
 }
 
+// 调用方持有 REPEATABLE READ 快照。每批回滚到保存点以释放本批关系锁。
+async fn tail_index(db: &mut Pg) -> Result<()> {
+    let days = crate::mapping::tail_days(db).await?;
+    let orphan: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM observation_tail_source_index WHERE NOT (partition_day=ANY($1::date[])))")
+        .bind(&days).fetch_one(&mut *db).await?;
+    ensure!(
+        !orphan,
+        "observation_tail_source_index: orphan partition day"
+    );
+    for batch in days.chunks(crate::mapping::TAIL_BATCH) {
+        let mut tails = sqlx::Connection::begin(&mut *db).await?;
+        let mismatch: bool = sqlx::query_scalar("SELECT EXISTS (
+            SELECT FROM (SELECT * FROM observation_tail_sources WHERE partition_day=ANY($1::date[])) s
+            FULL JOIN (SELECT * FROM observation_tail_source_index WHERE partition_day=ANY($1::date[])) t
+              ON (t.partition_day,t.run_id)=(s.partition_day,s.run_id)
+            LEFT JOIN interaction_observations i ON i.partition_day=ANY($1::date[])
+              AND i.partition_day=s.partition_day AND i.id=s.interaction_id
+            WHERE i.id IS NULL OR t.run_id IS NULL OR
+              (s.interaction_id,s.principal,i.project_id,s.last_unit_hash,s.generation_node_id,s.expires_at)
+              IS DISTINCT FROM
+              (t.interaction_id,t.principal,t.project_id,t.last_unit_hash,t.generation_node_id,t.expires_at))")
+            .persistent(false).bind(batch).fetch_one(&mut *tails).await?;
+        tails.rollback().await?;
+        ensure!(
+            !mismatch,
+            "observation_tail_source_index: inconsistent tail projection"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL 18"]
+async fn tail_projection_rejects_missing_rows_and_orphan_days() -> Result<()> {
+    let db = stravia_db::test_harness::TemplateDb::shared(&[])
+        .await?
+        .clone_isolated()
+        .await?;
+    let mut conn = db.pool().direct().acquire().await?;
+    sqlx::raw_sql("INSERT INTO interaction_observations
+        (partition_day,id,principal,project_id,root_id,root_run_id,first_route_id,status,started_at,last_active_at)
+        VALUES (current_date,'i','owner','project','i','r','route','running',now(),now());
+        INSERT INTO inference_run_observations(partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+        VALUES (current_date,'r','i','http','route','running',false,now(),now());
+        INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,expires_at)
+        VALUES (current_date,'r','i','owner','hash','epoch')").execute(&mut *conn).await?;
+    crate::mapping::build_tail_index(&mut conn).await?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    tail_index(&mut tx).await?;
+    sqlx::query("UPDATE observation_tail_source_index SET partition_day=current_date-1000")
+        .execute(&mut *tx)
+        .await?;
+    assert!(
+        tail_index(&mut tx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("orphan partition day")
+    );
+    sqlx::query("DELETE FROM observation_tail_source_index")
+        .execute(&mut *tx)
+        .await?;
+    assert!(
+        tail_index(&mut tx)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent tail projection")
+    );
+    tx.rollback().await?;
+    drop(conn);
+    db.cleanup().await?;
+    Ok(())
+}
+
 pub async fn integrity(
     db: &mut Pg,
     mut sqlite: Option<&mut sqlx::SqliteConnection<'_>>,
@@ -143,6 +219,8 @@ pub async fn integrity(
       IF maximum > coalesce(pg_sequence_last_value(pg_get_serial_sequence(quote_ident(col.relname),col.attname)::regclass),0) THEN RAISE EXCEPTION 'identity sequence behind'; END IF;
     END LOOP; END $$".into()).await.context("checking identity sequences")?;
     sequences.rollback().await?;
+    // 来源和归属表已分别对照 v1 指纹；再查投影的缺行、孤儿和可空列差异。
+    tail_index(db).await?;
     // 独立核对折叠前后的基数，不以投影视图作为唯一证据。
     for (source, target, expression) in [
         ("turn_node_payloads", "turn_nodes", "count(payload)"),

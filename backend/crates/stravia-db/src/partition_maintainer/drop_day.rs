@@ -6,6 +6,17 @@ use std::fmt::Write;
 // 先 NOWAIT 获取父表和到期叶子，FK 隐式锁用短 lock_timeout 兜底。
 const BEGIN_DDL: &str = "SET LOCAL lock_timeout='50ms'; SET LOCAL synchronous_commit=on;";
 
+// 单表入口不能仅从叶名推断日期。按已锁定叶的真实键清理；0013 恢复
+// 遗留的半卸载叶时，0014 投影表尚未创建。
+pub(super) fn tail_cleanup_sql(child: &str) -> String {
+    format!(
+        "DO $cleanup$ BEGIN IF to_regclass('observation_tail_source_index') IS NOT NULL THEN
+        DELETE FROM observation_tail_source_index t USING {child} s
+        WHERE t.partition_day=s.partition_day AND t.run_id=s.run_id;
+        END IF; END $cleanup$;"
+    )
+}
+
 fn append_drop(sql: &mut String, parent: &str, child: &str, pending: bool, verified_family: bool) {
     match parent {
         // 候选不等于删除授权。GC 在持有正文行锁后用新快照重检全部域和跨日引用。
@@ -21,6 +32,7 @@ fn append_drop(sql: &mut String, parent: &str, child: &str, pending: bool, verif
                 ON CONFLICT (name) DO UPDATE SET position=greatest(w.position,excluded.position), updated_at=now()
                 WHERE w.position < excluded.position;");
         }
+        "observation_tail_sources" if !verified_family => sql.push_str(&tail_cleanup_sql(child)),
         _ => {}
     }
     // 0013：外键两端已在同一日族内，按逆拓扑直接删叶子；不使用 CASCADE。
@@ -208,6 +220,12 @@ impl PartitionMaintainer {
         .persistent(false)
         .fetch_one(&mut *tx)
         .await?;
+        // 已锁定且确认日界的叶子不会再接受写入。先按主键前缀清理，
+        // 避免持父表排他锁扫描当天的投影；后续 DDL 失败则一并回滚。
+        sqlx::query("DELETE FROM observation_tail_source_index WHERE partition_day=$1")
+            .bind(day)
+            .execute(&mut *tx)
+            .await?;
         // PG 对多语句分别计时。将所有 DDL 放入一个匿名块，超出预算时服务端
         // 取消整个块，避免持锁跨过多个超时窗口。标识符仅来自 CE 常量和日期。
         let mut sql = format!(

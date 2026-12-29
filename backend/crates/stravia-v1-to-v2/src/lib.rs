@@ -772,6 +772,9 @@ async fn execute_connected(
             staging::import(&pool, &mut db, plan, sqlite.as_deref(), migrate, progress).await?;
         if let Some(deferred) = deferred {
             deferred.restore(&pool, &mut db, progress).await?;
+            mapping::build_tail_index(&mut db)
+                .await
+                .context("building observation_tail_source_index")?;
             reset(&mut db).await.context("resetting sequences")?;
         }
         let mut rows = serde_json::Map::new();
