@@ -171,6 +171,7 @@ fn join(table: &str) -> &'static str {
 }
 fn special(table: &str, col: &str) -> Option<&'static str> {
     Some(match (table, col) {
+        ("interaction_observations", "tool_lineage_tip") => "NULL::text",
         ("inference_run_observations", "parent_partition_day") => "NULL::date",
         ("inference_run_observations", "stats_rolled_up") => "s.finished_at IS NOT NULL",
         // FirstNormalTransactionId 只标记已索引的前缀；尾部必须保留实际提交事务。

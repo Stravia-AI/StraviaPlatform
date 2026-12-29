@@ -25,7 +25,9 @@ Stravia 是面向 AI 编程客户端与智能体应用的本地运行、自托�
 | `stravia-web-access` / `stravia-web-access-contract` | 公共资源读取与外部 [Web Provider](web-access-providers.md) 契约 |
 | `stravia-server` / `stravia-desktop` / `stravia-webui` | HTTP transport、桌面原生集成与共用管理界面 |
 
-按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0011`；存储与派生缓存见[数据布局](data-layout-performance.md)。
+按 [ADR-0120](../adr/0120-unify-storage-on-postgresql-18-and-retire-sqlite.md)，服务端与桌面端统一使用 PostgreSQL 18。表和索引见[参考结构](../database/postgres.sql)，对应 `backend/migrations/postgres-v2/` 的 `0001..0012`；存储与派生缓存见[数据布局](data-layout-performance.md)。
+
+观测准入事务在 Interaction 行维护 `tool_lineage_tip`。只有从首个 Run 开始、每次都接续当前末端的交互，才能在该末端按工具 ID 直接查本交互事件。分叉或旧数据保留空值，非末端和无证明的查询按父链接回溯。跨交互仍需校验父 Run 与 Principal。清理以整个交互为单位；若引入交互内部单独删除或重挂 Run 的路径，必须在同一事务中先清空该证明。等待判定仅收集等待中 Run 的调用及同交互内同 ID 的全部证据，不改变历史事件读取。
 
 实例窗口按 32 片保存毫秒前缀，分钟桶只用于汇总。升级到 `0010_window_shards.sql` 前必须排空并停止全部旧写者，预留重建主键和唯一索引的空间与表锁时间；旧前缀归入 0 片，不能混跑或直接回退旧二进制。各片独立排队，合计最多使用主池一半连接（最少 1 条）。强制模式接近上限时按片号升序锁全片并重新核验策略和时间；同一实例须统一切换所有写者的模式。
 

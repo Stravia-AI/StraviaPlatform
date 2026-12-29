@@ -93,6 +93,12 @@ pub(crate) const CE_MIGRATIONS: &[SchemaMigration] = &[
         sql: include_str!("../../../migrations/postgres-v2/0011_history_100x_indexes.sql"),
         sha256: "",
     },
+    SchemaMigration {
+        version: 12,
+        description: "0012_tool_lineage_projection",
+        sql: include_str!("../../../migrations/postgres-v2/0012_tool_lineage_projection.sql"),
+        sha256: "",
+    },
 ];
 
 /// 社区版迁移账本表名。
@@ -432,7 +438,7 @@ mod tests {
             CE_MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
-                .eq(1..=11)
+                .eq(1..=12)
         );
     }
 

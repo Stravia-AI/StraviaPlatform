@@ -1,9 +1,9 @@
 -- Stravia postgres final-state schema
--- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0009
+-- Generated on PostgreSQL 18.7 by applying CE baseline migrations 0001..0012
 -- (migrations/postgres-v2/) to an isolated database and running pg_dump.
 -- DBA review artifact only; initialize deployments with the server migrations.
 -- SQLx migration history and business data are intentionally omitted.
--- Regenerate: apply migrations/postgres-v2/0001..0009 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
+-- Regenerate: apply migrations/postgres-v2/0001..0012 on PostgreSQL 18, then PGTZ=UTC pg_dump --schema-only --no-owner --no-privileges --no-tablespaces
 
 --
 -- PostgreSQL database dump
@@ -1682,8 +1682,11 @@ CREATE TABLE public.instance_window_counts (
     instance_id text NOT NULL,
     started_at timestamp with time zone NOT NULL,
     cumulative bigint NOT NULL,
-    CONSTRAINT instance_window_counts_cumulative_check CHECK ((cumulative > 0))
-);
+    shard_id smallint DEFAULT 0 NOT NULL,
+    CONSTRAINT instance_window_counts_cumulative_check CHECK ((cumulative > 0)),
+    CONSTRAINT instance_window_counts_shard_id_check CHECK (((shard_id >= 0) AND (shard_id <= 31)))
+)
+WITH (fillfactor='80', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
 
 --
@@ -1696,7 +1699,21 @@ CREATE TABLE public.instance_window_minute_buckets (
     shard smallint NOT NULL,
     request_count bigint DEFAULT 0 NOT NULL,
     CONSTRAINT instance_window_minute_buckets_request_count_check CHECK ((request_count >= 0)),
-    CONSTRAINT instance_window_minute_buckets_shard_check CHECK (((shard >= 0) AND (shard <= 7)))
+    CONSTRAINT instance_window_minute_buckets_shard_check CHECK (((shard >= 0) AND (shard <= 31)))
+)
+WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
+
+
+--
+-- Name: instance_window_shard_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.instance_window_shard_state (
+    instance_id text NOT NULL,
+    shard_id smallint NOT NULL,
+    last_clock_at timestamp with time zone NOT NULL,
+    CONSTRAINT instance_window_shard_state_instance_id_check CHECK ((length(btrim(instance_id)) > 0)),
+    CONSTRAINT instance_window_shard_state_shard_id_check CHECK (((shard_id >= 0) AND (shard_id <= 31)))
 )
 WITH (fillfactor='75', autovacuum_vacuum_scale_factor='0.02', autovacuum_vacuum_threshold='50');
 
@@ -1740,7 +1757,8 @@ CREATE TABLE public.interaction_observations (
     observation_gap boolean DEFAULT false NOT NULL,
     last_event_sequence bigint DEFAULT 0 NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 )
 PARTITION BY RANGE (partition_day);
 ALTER TABLE ONLY public.interaction_observations ALTER COLUMN principal SET STATISTICS 1000;
@@ -1773,7 +1791,8 @@ CREATE TABLE public.interaction_observations_p20261228 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261228 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261228 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1805,7 +1824,8 @@ CREATE TABLE public.interaction_observations_p20261229 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261229 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261229 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1837,7 +1857,8 @@ CREATE TABLE public.interaction_observations_p20261230 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261230 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261230 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1869,7 +1890,8 @@ CREATE TABLE public.interaction_observations_p20261231 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20261231 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20261231 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1901,7 +1923,8 @@ CREATE TABLE public.interaction_observations_p20270101 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270101 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270101 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1933,7 +1956,8 @@ CREATE TABLE public.interaction_observations_p20270102 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270102 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270102 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1965,7 +1989,8 @@ CREATE TABLE public.interaction_observations_p20270103 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270103 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270103 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -1997,7 +2022,8 @@ CREATE TABLE public.interaction_observations_p20270104 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270104 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270104 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -2029,7 +2055,8 @@ CREATE TABLE public.interaction_observations_p20270105 (
     observation_gap boolean DEFAULT false CONSTRAINT interaction_observations_observation_gap_not_null NOT NULL,
     last_event_sequence bigint DEFAULT 0 CONSTRAINT interaction_observations_last_event_sequence_not_null NOT NULL,
     input_sequence bigint,
-    api_key_owner_user_id text
+    api_key_owner_user_id text,
+    tool_lineage_tip text
 );
 ALTER TABLE ONLY public.interaction_observations_p20270105 ALTER COLUMN principal SET STATISTICS 1000;
 ALTER TABLE ONLY public.interaction_observations_p20270105 ALTER COLUMN project_id SET STATISTICS 1000;
@@ -7499,11 +7526,11 @@ ALTER TABLE ONLY public.inference_run_observations_p20270105
 
 
 --
--- Name: instance_window_counts instance_window_counts_instance_id_cumulative_key; Type: CONSTRAINT; Schema: public; Owner: -
+-- Name: instance_window_counts instance_window_counts_instance_id_shard_id_cumulative_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.instance_window_counts
-    ADD CONSTRAINT instance_window_counts_instance_id_cumulative_key UNIQUE (instance_id, cumulative);
+    ADD CONSTRAINT instance_window_counts_instance_id_shard_id_cumulative_key UNIQUE (instance_id, shard_id, cumulative);
 
 
 --
@@ -7511,7 +7538,7 @@ ALTER TABLE ONLY public.instance_window_counts
 --
 
 ALTER TABLE ONLY public.instance_window_counts
-    ADD CONSTRAINT instance_window_counts_pkey PRIMARY KEY (instance_id, started_at);
+    ADD CONSTRAINT instance_window_counts_pkey PRIMARY KEY (instance_id, shard_id, started_at);
 
 
 --
@@ -7520,6 +7547,14 @@ ALTER TABLE ONLY public.instance_window_counts
 
 ALTER TABLE ONLY public.instance_window_minute_buckets
     ADD CONSTRAINT instance_window_minute_buckets_pkey PRIMARY KEY (instance_id, bucket_minute, shard);
+
+
+--
+-- Name: instance_window_shard_state instance_window_shard_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.instance_window_shard_state
+    ADD CONSTRAINT instance_window_shard_state_pkey PRIMARY KEY (instance_id, shard_id);
 
 
 --
@@ -9391,6 +9426,20 @@ CREATE INDEX history_search_segments_p20261228_interaction_id_idx ON public.hist
 
 
 --
+-- Name: idx_history_search_segments_recent; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_history_search_segments_recent ON ONLY public.history_search_segments USING btree (occurred_at DESC);
+
+
+--
+-- Name: history_search_segments_p20261228_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20261228_occurred_at_idx ON public.history_search_segments_p20261228 USING btree (occurred_at DESC);
+
+
+--
 -- Name: idx_history_search_segments_tokens; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9412,6 +9461,13 @@ CREATE INDEX history_search_segments_p20261229_interaction_id_idx ON public.hist
 
 
 --
+-- Name: history_search_segments_p20261229_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20261229_occurred_at_idx ON public.history_search_segments_p20261229 USING btree (occurred_at DESC);
+
+
+--
 -- Name: history_search_segments_p20261229_principal_tokens_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9426,6 +9482,13 @@ CREATE INDEX history_search_segments_p20261230_interaction_id_idx ON public.hist
 
 
 --
+-- Name: history_search_segments_p20261230_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20261230_occurred_at_idx ON public.history_search_segments_p20261230 USING btree (occurred_at DESC);
+
+
+--
 -- Name: history_search_segments_p20261230_principal_tokens_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9437,6 +9500,13 @@ CREATE INDEX history_search_segments_p20261230_principal_tokens_idx ON public.hi
 --
 
 CREATE INDEX history_search_segments_p20261231_interaction_id_idx ON public.history_search_segments_p20261231 USING btree (interaction_id);
+
+
+--
+-- Name: history_search_segments_p20261231_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20261231_occurred_at_idx ON public.history_search_segments_p20261231 USING btree (occurred_at DESC);
 
 
 --
@@ -9489,6 +9559,13 @@ CREATE INDEX history_search_segments_p20270101_interaction_id_idx ON public.hist
 
 
 --
+-- Name: history_search_segments_p20270101_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20270101_occurred_at_idx ON public.history_search_segments_p20270101 USING btree (occurred_at DESC);
+
+
+--
 -- Name: history_search_segments_p20270101_principal_tokens_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9500,6 +9577,13 @@ CREATE INDEX history_search_segments_p20270101_principal_tokens_idx ON public.hi
 --
 
 CREATE INDEX history_search_segments_p20270102_interaction_id_idx ON public.history_search_segments_p20270102 USING btree (interaction_id);
+
+
+--
+-- Name: history_search_segments_p20270102_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20270102_occurred_at_idx ON public.history_search_segments_p20270102 USING btree (occurred_at DESC);
 
 
 --
@@ -9517,6 +9601,13 @@ CREATE INDEX history_search_segments_p20270103_interaction_id_idx ON public.hist
 
 
 --
+-- Name: history_search_segments_p20270103_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20270103_occurred_at_idx ON public.history_search_segments_p20270103 USING btree (occurred_at DESC);
+
+
+--
 -- Name: history_search_segments_p20270103_principal_tokens_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9531,6 +9622,13 @@ CREATE INDEX history_search_segments_p20270104_interaction_id_idx ON public.hist
 
 
 --
+-- Name: history_search_segments_p20270104_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20270104_occurred_at_idx ON public.history_search_segments_p20270104 USING btree (occurred_at DESC);
+
+
+--
 -- Name: history_search_segments_p20270104_principal_tokens_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -9542,6 +9640,13 @@ CREATE INDEX history_search_segments_p20270104_principal_tokens_idx ON public.hi
 --
 
 CREATE INDEX history_search_segments_p20270105_interaction_id_idx ON public.history_search_segments_p20270105 USING btree (interaction_id);
+
+
+--
+-- Name: history_search_segments_p20270105_occurred_at_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX history_search_segments_p20270105_occurred_at_idx ON public.history_search_segments_p20270105 USING btree (occurred_at DESC);
 
 
 --
@@ -9787,6 +9892,13 @@ CREATE INDEX idx_inference_runs_parent ON ONLY public.inference_run_observations
 --
 
 CREATE INDEX idx_inference_runs_waiting_active ON ONLY public.inference_run_observations USING btree (last_active_at) WHERE (status = 'waiting_client'::text);
+
+
+--
+-- Name: idx_inference_runs_waiting_tools; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_inference_runs_waiting_tools ON ONLY public.inference_run_observations USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -10644,6 +10756,13 @@ CREATE INDEX inference_run_observations_p20261228_id_idx ON public.inference_run
 
 
 --
+-- Name: inference_run_observations_p20261228_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20261228_interaction_id_id_idx ON public.inference_run_observations_p20261228 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
+
+
+--
 -- Name: inference_run_observations_p20261228_last_active_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10676,6 +10795,13 @@ CREATE INDEX inference_run_observations_p20261229_generation_node_id_idx ON publ
 --
 
 CREATE INDEX inference_run_observations_p20261229_id_idx ON public.inference_run_observations_p20261229 USING btree (id);
+
+
+--
+-- Name: inference_run_observations_p20261229_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20261229_interaction_id_id_idx ON public.inference_run_observations_p20261229 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -10714,6 +10840,13 @@ CREATE INDEX inference_run_observations_p20261230_id_idx ON public.inference_run
 
 
 --
+-- Name: inference_run_observations_p20261230_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20261230_interaction_id_id_idx ON public.inference_run_observations_p20261230 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
+
+
+--
 -- Name: inference_run_observations_p20261230_last_active_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10746,6 +10879,13 @@ CREATE INDEX inference_run_observations_p20261231_generation_node_id_idx ON publ
 --
 
 CREATE INDEX inference_run_observations_p20261231_id_idx ON public.inference_run_observations_p20261231 USING btree (id);
+
+
+--
+-- Name: inference_run_observations_p20261231_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20261231_interaction_id_id_idx ON public.inference_run_observations_p20261231 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -10784,6 +10924,13 @@ CREATE INDEX inference_run_observations_p20270101_id_idx ON public.inference_run
 
 
 --
+-- Name: inference_run_observations_p20270101_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20270101_interaction_id_id_idx ON public.inference_run_observations_p20270101 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
+
+
+--
 -- Name: inference_run_observations_p20270101_last_active_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10816,6 +10963,13 @@ CREATE INDEX inference_run_observations_p20270102_generation_node_id_idx ON publ
 --
 
 CREATE INDEX inference_run_observations_p20270102_id_idx ON public.inference_run_observations_p20270102 USING btree (id);
+
+
+--
+-- Name: inference_run_observations_p20270102_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20270102_interaction_id_id_idx ON public.inference_run_observations_p20270102 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -10854,6 +11008,13 @@ CREATE INDEX inference_run_observations_p20270103_id_idx ON public.inference_run
 
 
 --
+-- Name: inference_run_observations_p20270103_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20270103_interaction_id_id_idx ON public.inference_run_observations_p20270103 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
+
+
+--
 -- Name: inference_run_observations_p20270103_last_active_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10889,6 +11050,13 @@ CREATE INDEX inference_run_observations_p20270104_id_idx ON public.inference_run
 
 
 --
+-- Name: inference_run_observations_p20270104_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20270104_interaction_id_id_idx ON public.inference_run_observations_p20270104 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
+
+
+--
 -- Name: inference_run_observations_p20270104_last_active_at_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -10921,6 +11089,13 @@ CREATE INDEX inference_run_observations_p20270105_generation_node_id_idx ON publ
 --
 
 CREATE INDEX inference_run_observations_p20270105_id_idx ON public.inference_run_observations_p20270105 USING btree (id);
+
+
+--
+-- Name: inference_run_observations_p20270105_interaction_id_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX inference_run_observations_p20270105_interaction_id_id_idx ON public.inference_run_observations_p20270105 USING btree (interaction_id, id) WHERE (status = 'waiting_client'::text);
 
 
 --
@@ -13990,6 +14165,13 @@ ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION publ
 
 
 --
+-- Name: history_search_segments_p20261228_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20261228_occurred_at_idx;
+
+
+--
 -- Name: history_search_segments_p20261228_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14008,6 +14190,13 @@ ALTER INDEX public.idx_history_search_segments_tokens ATTACH PARTITION public.hi
 --
 
 ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION public.history_search_segments_p20261229_interaction_id_idx;
+
+
+--
+-- Name: history_search_segments_p20261229_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20261229_occurred_at_idx;
 
 
 --
@@ -14032,6 +14221,13 @@ ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION publ
 
 
 --
+-- Name: history_search_segments_p20261230_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20261230_occurred_at_idx;
+
+
+--
 -- Name: history_search_segments_p20261230_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14050,6 +14246,13 @@ ALTER INDEX public.idx_history_search_segments_tokens ATTACH PARTITION public.hi
 --
 
 ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION public.history_search_segments_p20261231_interaction_id_idx;
+
+
+--
+-- Name: history_search_segments_p20261231_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20261231_occurred_at_idx;
 
 
 --
@@ -14130,6 +14333,13 @@ ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION publ
 
 
 --
+-- Name: history_search_segments_p20270101_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20270101_occurred_at_idx;
+
+
+--
 -- Name: history_search_segments_p20270101_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14148,6 +14358,13 @@ ALTER INDEX public.idx_history_search_segments_tokens ATTACH PARTITION public.hi
 --
 
 ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION public.history_search_segments_p20270102_interaction_id_idx;
+
+
+--
+-- Name: history_search_segments_p20270102_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20270102_occurred_at_idx;
 
 
 --
@@ -14172,6 +14389,13 @@ ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION publ
 
 
 --
+-- Name: history_search_segments_p20270103_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20270103_occurred_at_idx;
+
+
+--
 -- Name: history_search_segments_p20270103_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14193,6 +14417,13 @@ ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION publ
 
 
 --
+-- Name: history_search_segments_p20270104_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20270104_occurred_at_idx;
+
+
+--
 -- Name: history_search_segments_p20270104_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14211,6 +14442,13 @@ ALTER INDEX public.idx_history_search_segments_tokens ATTACH PARTITION public.hi
 --
 
 ALTER INDEX public.idx_history_search_segments_interaction ATTACH PARTITION public.history_search_segments_p20270105_interaction_id_idx;
+
+
+--
+-- Name: history_search_segments_p20270105_occurred_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_history_search_segments_recent ATTACH PARTITION public.history_search_segments_p20270105_occurred_at_idx;
 
 
 --
@@ -14312,6 +14550,13 @@ ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_o
 
 
 --
+-- Name: inference_run_observations_p20261228_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20261228_interaction_id_id_idx;
+
+
+--
 -- Name: inference_run_observations_p20261228_last_active_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14351,6 +14596,13 @@ ALTER INDEX public.idx_inference_runs_generation ATTACH PARTITION public.inferen
 --
 
 ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_observations_p20261229_id_idx;
+
+
+--
+-- Name: inference_run_observations_p20261229_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20261229_interaction_id_id_idx;
 
 
 --
@@ -14396,6 +14648,13 @@ ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_o
 
 
 --
+-- Name: inference_run_observations_p20261230_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20261230_interaction_id_id_idx;
+
+
+--
 -- Name: inference_run_observations_p20261230_last_active_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14435,6 +14694,13 @@ ALTER INDEX public.idx_inference_runs_generation ATTACH PARTITION public.inferen
 --
 
 ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_observations_p20261231_id_idx;
+
+
+--
+-- Name: inference_run_observations_p20261231_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20261231_interaction_id_id_idx;
 
 
 --
@@ -14480,6 +14746,13 @@ ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_o
 
 
 --
+-- Name: inference_run_observations_p20270101_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20270101_interaction_id_id_idx;
+
+
+--
 -- Name: inference_run_observations_p20270101_last_active_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14519,6 +14792,13 @@ ALTER INDEX public.idx_inference_runs_generation ATTACH PARTITION public.inferen
 --
 
 ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_observations_p20270102_id_idx;
+
+
+--
+-- Name: inference_run_observations_p20270102_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20270102_interaction_id_id_idx;
 
 
 --
@@ -14564,6 +14844,13 @@ ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_o
 
 
 --
+-- Name: inference_run_observations_p20270103_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20270103_interaction_id_id_idx;
+
+
+--
 -- Name: inference_run_observations_p20270103_last_active_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14606,6 +14893,13 @@ ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_o
 
 
 --
+-- Name: inference_run_observations_p20270104_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20270104_interaction_id_id_idx;
+
+
+--
 -- Name: inference_run_observations_p20270104_last_active_at_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 --
 
@@ -14645,6 +14939,13 @@ ALTER INDEX public.idx_inference_runs_generation ATTACH PARTITION public.inferen
 --
 
 ALTER INDEX public.idx_inference_runs_id ATTACH PARTITION public.inference_run_observations_p20270105_id_idx;
+
+
+--
+-- Name: inference_run_observations_p20270105_interaction_id_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.idx_inference_runs_waiting_tools ATTACH PARTITION public.inference_run_observations_p20270105_interaction_id_id_idx;
 
 
 --

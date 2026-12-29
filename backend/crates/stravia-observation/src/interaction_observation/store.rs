@@ -1139,7 +1139,8 @@ impl ObservationStore {
         let generation_fallback = admission.generation_root_id.filter(|_| {
             admission.generation_parent_id.is_none() || admission.parent_run_id.is_some()
         });
-        match self {
+        let mut admitted_day = None;
+        let result = match self {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 if admission.interrupt_parent
                     && let Some(parent) = admission.parent_interaction_id
@@ -1231,11 +1232,25 @@ impl ObservationStore {
                 {
                     interrupt_predecessors_postgres(&mut tx, parent, admission.now).await?;
                 }
+                let parent = match admission.parent_run_id {
+                    Some(run) => {
+                        locate_postgres_run(
+                            &mut tx,
+                            run,
+                            None,
+                            pg_time(admission.ingress_received_at)?.date_naive(),
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
                 if admission.parent_interaction_id.is_none()
                     && let Some(parent_run) = admission.parent_run_id
+                    && let Some(parent) = &parent
                 {
                     supersede_waiting_parent_postgres(
                         &mut tx,
+                        parent.partition_day,
                         admission.interaction_id,
                         parent_run,
                         &admission.start.id,
@@ -1243,17 +1258,18 @@ impl ObservationStore {
                     )
                     .await?;
                 }
-                let sequence:i64 = sqlx::query_scalar(
+                let (sequence,day):(i64,chrono::NaiveDate) = sqlx::query_as(
 "WITH owner AS (
- INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id,api_key_owner_user_id)
- SELECT COALESCE((SELECT partition_day FROM interaction_observations WHERE id=$1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8),$9,$1),$10,$11,$12,'running',$13,$13,$23,(SELECT owner_user_id FROM api_keys WHERE id=$3)
- ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id
+ INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id,api_key_owner_user_id,tool_lineage_tip)
+ SELECT COALESCE($25::date,(SELECT partition_day FROM interaction_observations WHERE id=$1 LIMIT 1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8 LIMIT 1),$9,$1),$10,$11,$12,'running',$13,$13,$23,(SELECT owner_user_id FROM api_keys WHERE id=$3),$10
+ ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id,
+ tool_lineage_tip=CASE WHEN interaction_observations.tool_lineage_tip=$14 THEN EXCLUDED.tool_lineage_tip END
  RETURNING partition_day,id
  ), admitted AS (
  INSERT INTO inference_run_observations (partition_day,id,interaction_id,parent_run_id,parent_partition_day,generation_parent_id,ingress_protocol,route_id,model_display_name,status,debug_enabled,started_at,last_active_at,request_model,grouping_reason)
- SELECT partition_day,$10,id,$14,CASE WHEN $14::text IS NULL THEN NULL ELSE (SELECT p.partition_day FROM inference_run_observations p WHERE p.id=$14 LIMIT 1) END,$15,$16,$11,$12,'running',$17,$18,$13,$19,$20 FROM owner RETURNING partition_day,id,interaction_id)
+ SELECT partition_day,$10,id,$14,$24,$15,$16,$11,$12,'running',$17,$18,$13,$19,$20 FROM owner RETURNING partition_day,id,interaction_id)
  INSERT INTO observation_events(partition_day,occurred_at,interaction_id,run_id,kind,attrs)
- SELECT partition_day,$13,interaction_id,id,'run_admitted',$21 FROM admitted RETURNING sequence",
+ SELECT partition_day,$13,interaction_id,id,'run_admitted',$21 FROM admitted RETURNING sequence,partition_day",
                 )
                 .bind(admission.interaction_id).bind(&admission.start.principal).bind(&admission.start.api_key_id).bind(&admission.start.api_key_name)
                 .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
@@ -1267,7 +1283,10 @@ impl ObservationStore {
                 .bind(admission.grouping_reason).bind(encode_attrs(&admitted)?)
                 .bind(admission.metadata.and_then(|m| m.cli_user_id.as_deref()))
                 .bind(crate::replica_id())
+                .bind(parent.as_ref().map(|p| p.partition_day))
+                .bind(parent.filter(|p| p.interaction_id == admission.interaction_id).map(|p| p.partition_day))
                 .fetch_one(&mut *tx).await?;
+                admitted_day = Some(day);
                 let mut follow_ups = Vec::new();
                 let mut follow_up_failure = None;
                 if !admission.follow_ups.is_empty() {
@@ -1310,7 +1329,17 @@ impl ObservationStore {
                     follow_up_failure,
                 })
             }),
+        }?;
+        if let Some(day) = admitted_day {
+            let slot = run_day_slot(&admission.start.id);
+            if let Some(batch) = current_postgres_batch() {
+                batch.activity.lock().run_days.push((slot, day));
+            } else {
+                // 批外 pg_write! 成功返回时已提交。
+                remember_run_day(slot, day);
+            }
         }
+        Ok(result)
     }
 
     #[tracing::instrument(
@@ -1569,7 +1598,7 @@ impl ObservationStore {
                         identities.insert(id, (format, digest, len));
                     }
                     results.push((
-                        row.tool_id,
+                        row.tool_id.context("missing lineage tool id")?,
                         row.kind.context("missing lineage kind")?,
                         row.is_error,
                         row.content_id,
@@ -3479,16 +3508,18 @@ async fn supersede_waiting_parent_sqlite(
 }
 async fn supersede_waiting_parent_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: chrono::NaiveDate,
     interaction_id: &str,
     parent_run_id: &str,
     superseded_by: &str,
     now: i64,
 ) -> anyhow::Result<()> {
     let parent: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM inference_run_observations WHERE id=$1 AND interaction_id=$2 FOR UPDATE",
+        "SELECT status FROM inference_run_observations WHERE id=$1 AND interaction_id=$2 AND partition_day=$3 FOR UPDATE",
     )
     .bind(parent_run_id)
     .bind(interaction_id)
+    .bind(day)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(status) = parent else {
@@ -3497,17 +3528,11 @@ async fn supersede_waiting_parent_postgres(
     if status != "waiting_client" {
         return Ok(());
     }
-    let seq = append_postgres(
-        tx,
-        interaction_id,
-        parent_run_id,
-        now,
-        "run_state_changed",
-        &state_payload("superseded", Some(superseded_by)),
-    )
-    .await?;
-    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',last_event_sequence=$1 WHERE id=$2 AND status='waiting_client'")
-        .bind(seq).bind(parent_run_id).execute(&mut *tx).await?.rows_affected();
+    let seq:i64 = sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,attrs) VALUES($1,$2,$3,$4,'run_state_changed',$5) RETURNING sequence")
+        .bind(day).bind(interaction_id).bind(parent_run_id).bind(pg_time(now)?)
+        .bind(encode_attrs(&state_payload("superseded", Some(superseded_by)))?).fetch_one(&mut *tx).await?;
+    let changed = sqlx::query("UPDATE inference_run_observations SET status='superseded',terminal_reason='superseded',last_event_sequence=$1 WHERE id=$2 AND partition_day=$3 AND status='waiting_client'")
+        .bind(seq).bind(parent_run_id).bind(day).execute(&mut *tx).await?.rows_affected();
     if changed == 0 {
         return Ok(());
     }
@@ -4626,9 +4651,9 @@ async fn refresh_interaction_sqlite(
     Ok(())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, Debug, PartialEq)]
 struct LineageTool {
-    tool_id: String,
+    tool_id: Option<String>,
     kind: Option<String>,
     is_error: Option<bool>,
     content_id: Option<i64>,
@@ -4641,6 +4666,93 @@ struct LineageTool {
     parent_day: Option<chrono::NaiveDate>,
 }
 
+// 只缓存分区提示，不缓存授权、存活或事件。槽冲突、回滚、跨库及清理均由真实行复核。
+type RunDaySlot = &'static parking_lot::Mutex<Option<chrono::NaiveDate>>;
+
+fn run_day_slot(run: &str) -> RunDaySlot {
+    use std::hash::BuildHasher;
+    static HASH: std::sync::LazyLock<std::hash::RandomState> =
+        std::sync::LazyLock::new(std::hash::RandomState::new);
+    static DAYS: [parking_lot::Mutex<Option<chrono::NaiveDate>>; 16384] =
+        [const { parking_lot::Mutex::new(None) }; 16384];
+    &DAYS[HASH.hash_one(run) as usize % DAYS.len()]
+}
+
+fn remember_run_day(slot: RunDaySlot, day: chrono::NaiveDate) {
+    *slot.lock() = Some(day);
+}
+
+#[derive(sqlx::FromRow)]
+struct RunLocation {
+    partition_day: chrono::NaiveDate,
+    interaction_id: String,
+    is_linear_tip: bool,
+}
+
+async fn locate_postgres_run(
+    conn: &mut sqlx::PgConnection<'_>,
+    run: &str,
+    known_day: Option<chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+) -> anyhow::Result<Option<RunLocation>> {
+    let hint = known_day.unwrap_or_else(|| run_day_slot(run).lock().unwrap_or(today));
+    let probe = |day: chrono::NaiveDate| {
+        sqlx::query_as::<_, RunLocation>("SELECT r.partition_day,r.interaction_id,coalesce(i.tool_lineage_tip=r.id,false) AS is_linear_tip
+            FROM inference_run_observations r JOIN interaction_observations i ON i.partition_day=$2 AND i.id=r.interaction_id
+            WHERE r.id=$1 AND r.partition_day=$2")
+            .bind(run).bind(day)
+    };
+    let hit = probe(hint).fetch_optional(&mut *conn).await?;
+    if hit.is_some() || known_day.is_some() {
+        return Ok(hit);
+    }
+    // 冷定位只查 Run 的日期，避免把第二张表的全部日分区一起带入计划。
+    let day = sqlx::query_scalar(
+        "SELECT partition_day FROM inference_run_observations WHERE id=$1 LIMIT 1",
+    )
+    .bind(run)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(day) = day else { return Ok(None) };
+    probe(day).fetch_optional(conn).await.map_err(Into::into)
+}
+
+const LINEAR_TOOLS: &str = concat!(
+    include_str!("client_tool_anchor.sql"),
+    include_str!("client_tool_probes.sql"),
+    ", matched AS (SELECT p.*,b.principal FROM probes p CROSS JOIN boundary b)\n",
+    include_str!("client_tool_results.sql")
+);
+const ANCESTOR_TOOLS: &str = concat!(
+    include_str!("client_tool_lineage.sql"),
+    include_str!("client_tool_results.sql")
+);
+
+async fn postgres_tool_segment(
+    conn: &mut sqlx::PgConnection<'_>,
+    run: &str,
+    location: &RunLocation,
+    principal: Option<&str>,
+    tools: &[&str],
+) -> anyhow::Result<Vec<LineageTool>> {
+    let query = |sql: &'static str| {
+        sqlx::query_as::<_, LineageTool>(sql)
+            .bind(&location.interaction_id)
+            .bind(location.partition_day)
+            .bind(tools)
+            .bind(run)
+            .bind(principal)
+    };
+    if location.is_linear_tip {
+        let rows = query(LINEAR_TOOLS).fetch_all(&mut *conn).await?;
+        if !rows.is_empty() {
+            return Ok(rows);
+        }
+        // 定位后可能有其他副本准入了分支；不能把失效的证明当作没有证据。
+    }
+    Ok(query(ANCESTOR_TOOLS).fetch_all(conn).await?)
+}
+
 async fn postgres_tool_lineage(
     conn: &mut sqlx::PgConnection<'_>,
     run: &str,
@@ -4648,15 +4760,7 @@ async fn postgres_tool_lineage(
     tools: &[&str],
     today: chrono::NaiveDate,
 ) -> anyhow::Result<Vec<LineageTool>> {
-    // 当前请求通常仍在准入日；跨午夜续写不能用事件发生日代替分区键。
-    let day: Option<chrono::NaiveDate> = sqlx::query_scalar(
-        "SELECT partition_day FROM inference_run_observations WHERE id=$1 AND partition_day=$2",
-    )
-    .bind(run)
-    .bind(today)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let mut next = Some((run.to_owned(), day));
+    let mut next = Some((run.to_owned(), None));
     let mut seen = std::collections::HashSet::new();
     let mut principal: Option<String> = None;
     let mut latest = std::collections::HashMap::<String, LineageTool>::new();
@@ -4664,44 +4768,29 @@ async fn postgres_tool_lineage(
         if !seen.insert(id.clone()) {
             break;
         }
-        let day = match day {
-            Some(day) => day,
-            None => {
-                let Some(day) = sqlx::query_scalar::<_, chrono::NaiveDate>(
-                    "SELECT partition_day FROM inference_run_observations WHERE id=$1",
-                )
-                .bind(&id)
-                .fetch_optional(&mut *conn)
-                .await?
-                else {
-                    break;
-                };
-                day
-            }
+        let Some(location) = locate_postgres_run(conn, &id, day, today).await? else {
+            break;
         };
-        let rows = sqlx::query_as::<_, LineageTool>(include_str!("client_tool_lineage.sql"))
-            .bind(id)
-            .bind(principal.is_none().then_some(interaction))
-            .bind(tools)
-            .bind(day)
-            .bind(principal.as_deref())
-            .fetch_all(&mut *conn)
-            .await?;
+        if principal.is_none() && location.interaction_id != interaction {
+            break;
+        }
+        let rows = postgres_tool_segment(conn, &id, &location, principal.as_deref(), tools).await?;
         for mut row in rows {
             if row.kind.is_none() {
                 principal = Some(row.principal);
-                next = Some((row.tool_id, row.parent_day));
+                next = row.tool_id.map(|parent| (parent, row.parent_day));
                 continue;
             }
             // 跨分区仍按全局 sequence 判新旧，不能假定祖先没有迟到的事件。
-            if let Some(old) = latest.get_mut(&row.tool_id) {
+            let tool_id = row.tool_id.as_ref().context("missing lineage tool id")?;
+            if let Some(old) = latest.get_mut(tool_id) {
                 old.called |= row.called;
                 if old.sequence >= row.sequence {
                     continue;
                 }
                 row.called = old.called;
             }
-            latest.insert(row.tool_id.clone(), row);
+            latest.insert(tool_id.clone(), row);
         }
     }
     Ok(latest.into_values().collect())
@@ -4712,8 +4801,15 @@ async fn client_tool_evidence_postgres(
     iid: &str,
     day: chrono::NaiveDate,
 ) -> anyhow::Result<Vec<(i64, String, Option<String>, bool)>> {
-    Ok(sqlx::query_as("SELECT e.sequence,e.run_id,COALESCE(tr.tool_id,e.tool_id),e.kind='client_tool_handoff' FROM observation_events e LEFT JOIN observation_event_contents tr ON tr.partition_day=$2 AND tr.sequence=e.sequence AND tr.tool_id IS NOT NULL WHERE e.partition_day=$2 AND e.interaction_id=$1 AND e.run_id IS NOT NULL AND e.kind IN ('client_tool_handoff','client_tool_result') ORDER BY e.sequence,tr.ordinal")
-        .bind(iid).bind(day).fetch_all(&mut *tx).await?)
+    Ok(sqlx::query_as(concat!(
+        include_str!("client_tool_active.sql"),
+        include_str!("client_tool_probes.sql"),
+        include_str!("client_tool_evidence.sql")
+    ))
+    .bind(iid)
+    .bind(day)
+    .fetch_all(&mut *tx)
+    .await?)
 }
 
 async fn recompute_status_postgres(
@@ -7164,6 +7260,11 @@ mod tests {
                 .ensure_daily_partitions(spec, day, day.succ_opt().unwrap())
                 .await?;
         }
+        for spec in &plan.monthly_specs {
+            maintainer
+                .ensure_monthly_partitions(spec, day.and_hms_opt(0, 0, 0).unwrap().and_utc())
+                .await?;
+        }
         for action in ["expire", "clear", "detach"] {
             let child = format!("child-{action}");
             admit_tool_run_at(&store, action, None, "alice", midnight - 1).await?;
@@ -7233,6 +7334,10 @@ mod tests {
                     assert_eq!(store.purge_clear_rows().await?.0, [action]);
                 }
                 _ => {
+                    // 准入会写统计 outbox，摘分区前必须先按生产路径完成折叠。
+                    let worker =
+                        crate::pg18::rollup_worker::StatsRollupWorker::new(db.pool().clone());
+                    assert!(worker.fold_once().await? > 0);
                     for table in &plan.daily_detach_order {
                         maintainer
                             .detach_and_drop_partition_concurrently(
@@ -7258,8 +7363,206 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_tool_tip_falls_back_after_concurrent_fork() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let now = chrono::Utc::now();
+        let day = now.date_naive();
+        let now = now.timestamp_millis();
+        let mut reader = pool.acquire().await?;
+        for depth in [1, 1000] {
+            let iid = format!("line-{depth}");
+            let root = format!("{iid}-1");
+            let tip = format!("{iid}-{depth}");
+            admit_tool_run_in(&store, &iid, &root, None, "alice", now).await?;
+            let handoff = RunEvent::ClientToolHandoff {
+                tool_id: "early".into(),
+                name: "tool".into(),
+                input: None,
+            };
+            store.persist_run_event(&iid, &root, &handoff, now).await?;
+            if depth > 1 {
+                // 批量填入中间节点，首轮 handoff 仍是唯一的有效证据。
+                sqlx::query("WITH chain AS (
+                    INSERT INTO inference_run_observations(partition_day,id,interaction_id,parent_run_id,parent_partition_day,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+                    SELECT $1,$2||'-'||n,$2,$2||'-'||(n-1),$1,'responses','route','completed',false,now(),now() FROM generate_series(2,$3) n)
+                    UPDATE interaction_observations SET tool_lineage_tip=$4 WHERE partition_day=$1 AND id=$2")
+                    .bind(day).bind(&iid).bind(depth).bind(&tip).execute(&pool).await?;
+            }
+            let tools = ["early"];
+            let hint = locate_postgres_run(&mut reader, &tip, None, day)
+                .await?
+                .unwrap();
+            assert!(hint.is_linear_tip);
+            let expected = postgres_tool_lineage(&mut reader, &tip, &iid, &tools, day).await?;
+            assert_eq!(expected.len(), 1);
+            assert!(expected[0].called);
+            assert!(
+                postgres_tool_lineage(&mut reader, &tip, &iid, &["absent"], day)
+                    .await?
+                    .is_empty()
+            );
+            // 保持 reader 连接，另一连接在定位和实际查询之间提交兄弟分支及其结果。
+            let sibling = format!("fork-{depth}");
+            admit_tool_run_in(
+                &store,
+                &iid,
+                &sibling,
+                (depth > 1).then_some(root.as_str()),
+                "alice",
+                now,
+            )
+            .await?;
+            let result = RunEvent::ClientToolResult {
+                tool_id: "early".into(),
+                content: Value::String("other".into()),
+                is_error: false,
+            };
+            store
+                .persist_tool_results(&iid, &sibling, &[(result, now)])
+                .await?;
+            let current = locate_postgres_run(&mut reader, &tip, None, day)
+                .await?
+                .unwrap();
+            assert!(!current.is_linear_tip);
+            let fallback = postgres_tool_segment(&mut reader, &tip, &hint, None, &tools).await?;
+            assert_eq!(fallback, expected);
+            assert_eq!(
+                fallback,
+                postgres_tool_segment(&mut reader, &tip, &current, None, &tools).await?
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_tool_run_day_is_not_published_on_batch_rollback() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let run = "rollback-tool-day";
+        let now = chrono::Utc::now();
+        let previous = now.date_naive().pred_opt();
+        *run_day_slot(run).lock() = previous;
+        let (commands, commit) = store.with_batch(false, async {
+            admit_tool_run_at(&store,run,None,"alice",now.timestamp_millis()).await?;
+            assert_eq!(*run_day_slot(run).lock(),previous);
+            pg_write!(pool, |tx| {
+                sqlx::query("CREATE TEMP TABLE deferred_failure(id int PRIMARY KEY, parent int REFERENCES deferred_failure(id) DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP").execute(&mut *tx).await?;
+                sqlx::query("INSERT INTO deferred_failure VALUES (1,2)").execute(&mut *tx).await?;
+                Ok(())
+            })
+        }).await;
+        commands?;
+        assert!(commit.unwrap_err().to_string().contains("deferred_failure"));
+        assert_eq!(*run_day_slot(run).lock(), previous);
+        let (command, commit) = store
+            .with_batch(
+                false,
+                admit_tool_run_at(&store, run, None, "alice", now.timestamp_millis()),
+            )
+            .await;
+        command?;
+        assert!(commit?);
+        assert_eq!(*run_day_slot(run).lock(), Some(now.date_naive()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_tool_tip_reads_committed_history_and_rejects_siblings() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let now = chrono::Utc::now();
+        let day = now.date_naive();
+        let now = now.timestamp_millis();
+        let call = RunEvent::ClientToolHandoff {
+            tool_id: "early".into(),
+            name: "tool".into(),
+            input: None,
+        };
+        let result = RunEvent::ClientToolResult {
+            tool_id: "early".into(),
+            content: Value::String("same".into()),
+            is_error: false,
+        };
+        admit_tool_run_at(&store, "root", None, "alice", now).await?;
+        store.persist_run_event("root", "root", &call, now).await?;
+        admit_tool_run_in(&store, "root", "tip", Some("root"), "alice", now).await?;
+        store
+            .persist_tool_results("root", "tip", &[(result.clone(), now)])
+            .await?;
+        sqlx::query(
+            "UPDATE inference_run_observations SET status='waiting_client' WHERE id='root'",
+        )
+        .execute(&pool)
+        .await?;
+        pg_read!(&pool, |conn| {
+            let evidence = client_tool_evidence_postgres(conn, "root", day).await?;
+            assert!(resolved_evidence(&evidence).contains("root"));
+            let rows = postgres_tool_lineage(conn, "tip", "root", &["early"], day).await?;
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows[0].called
+                    && rows[0].digest.is_some()
+                    && rows[0].format.is_some()
+                    && rows[0].raw_len == Some(4)
+            );
+        });
+        // 破坏测试库中的正文：若回表读取，解码失败或不再相等。
+        assert_eq!(sqlx::query("UPDATE contents SET body='\\x00' WHERE id IN (SELECT content_id FROM observation_event_contents WHERE tool_id='early')").execute(&pool).await?.rows_affected(),1);
+        let filter = || store.filter_client_tool_results("root", "tip", vec![result.clone()], now);
+        assert!(filter().await?.is_empty());
+        // 另一连接迟到的重新调用仅在提交后可见；不能复用旧结果。
+        let mut tx = pool.begin().await?;
+        sqlx::query("INSERT INTO observation_events(partition_day,sequence,occurred_at,interaction_id,run_id,kind,tool_id) OVERRIDING SYSTEM VALUE SELECT $1,max(sequence)+1,now(),'root','root','client_tool_handoff','early' FROM observation_events").bind(day).execute(&mut *tx).await?;
+        assert!(filter().await?.is_empty());
+        tx.commit().await?;
+        assert_eq!(filter().await?.len(), 1);
+        pg_read!(&pool, |conn| {
+            let evidence = client_tool_evidence_postgres(conn, "root", day).await?;
+            assert!(!resolved_evidence(&evidence).contains("root"));
+        });
+        sqlx::query("DELETE FROM observation_events WHERE sequence=(SELECT max(sequence) FROM observation_events)").execute(&pool).await?;
+        assert!(filter().await?.is_empty());
+        admit_tool_run_in(&store, "root", "fork", Some("root"), "alice", now).await?;
+        assert_eq!(
+            store
+                .filter_client_tool_results("root", "fork", vec![result.clone()], now)
+                .await?
+                .len(),
+            1
+        );
+        assert!(filter().await?.is_empty());
+        admit_tool_run_at(&store, "foreign", Some("tip"), "bob", now).await?;
+        assert_eq!(
+            store
+                .filter_client_tool_results("foreign", "foreign", vec![result], now)
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
     async fn admit_tool_run_at(
         store: &ObservationStore,
+        id: &str,
+        parent: Option<&str>,
+        principal: &str,
+        now: i64,
+    ) -> anyhow::Result<()> {
+        admit_tool_run_in(store, id, id, parent, principal, now).await
+    }
+
+    async fn admit_tool_run_in(
+        store: &ObservationStore,
+        interaction_id: &str,
         id: &str,
         parent: Option<&str>,
         principal: &str,
@@ -7277,7 +7580,7 @@ mod tests {
                     model_display_name: None,
                     ingress_protocol: "responses".into(),
                 },
-                interaction_id: id,
+                interaction_id,
                 generation_root_id: None,
                 generation_parent_id: None,
                 has_new_user: true,

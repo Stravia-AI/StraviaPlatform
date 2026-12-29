@@ -7,6 +7,8 @@ pub(super) struct ActivityBatch {
     changes: BTreeMap<String, Activity>,
     // 只在 SQLite 单写事务内分配，外部读者仍只能看到上次已提交水位。
     pub(super) sqlite_next: Option<i64>,
+    // 准入成功仅代表命令保存点结算，分区提示必须等外层提交。
+    pub(super) run_days: Vec<(super::RunDaySlot, chrono::NaiveDate)>,
 }
 
 struct Activity {
@@ -100,6 +102,9 @@ macro_rules! commit_activity {
                 return Err(error.into());
             }
             tx.commit().await?;
+            for (slot, day) in batch.run_days {
+                super::remember_run_day(slot, day);
+            }
             Ok(true)
         }
     };
