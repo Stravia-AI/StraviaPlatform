@@ -4979,10 +4979,16 @@ async fn locate_postgres_run(
     probe(day).fetch_optional(conn).await.map_err(Into::into)
 }
 
-const LINEAR_TOOLS: &str = concat!(
+const LINEAR_TOOL: &str = concat!(
     include_str!("client_tool_anchor.sql"),
+    ", requested AS (SELECT $1::text AS interaction_id,unnest($3::text[]) AS tool_id),\n",
     include_str!("client_tool_probes.sql"),
     ", matched AS (SELECT p.*,b.principal FROM probes p CROSS JOIN boundary b)\n",
+    include_str!("client_tool_results.sql")
+);
+const LINEAR_TOOL_BATCH: &str = concat!(
+    include_str!("client_tool_anchor.sql"),
+    include_str!("client_tool_batch.sql"),
     include_str!("client_tool_results.sql")
 );
 const ANCESTOR_TOOLS: &str = concat!(
@@ -5006,7 +5012,13 @@ async fn postgres_tool_segment(
             .bind(principal)
     };
     if location.is_linear_tip {
-        let rows = query(LINEAR_TOOLS).fetch_all(&mut *conn).await?;
+        // 单工具保留点查，避免为一次续接读取整段；批量历史只扫描一次本交互。
+        let sql = if tools.len() <= 1 {
+            LINEAR_TOOL
+        } else {
+            LINEAR_TOOL_BATCH
+        };
+        let rows = query(sql).fetch_all(&mut *conn).await?;
         if !rows.is_empty() {
             return Ok(rows);
         }
@@ -7841,6 +7853,10 @@ mod tests {
             let fallback = postgres_tool_segment(&mut reader, &tip, &hint, None, &tools).await?;
             assert_eq!(fallback, expected);
             assert_eq!(
+                postgres_tool_segment(&mut reader, &tip, &hint, None, &["early", "absent"]).await?,
+                expected
+            );
+            assert_eq!(
                 fallback,
                 postgres_tool_segment(&mut reader, &tip, &current, None, &tools).await?
             );
@@ -7912,11 +7928,21 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        // 即使事件级 ID 匹配，也必须以该事件的工具子项为准。
+        let updated = sqlx::query("UPDATE observation_events SET tool_id='shadow' WHERE interaction_id='root' AND kind='client_tool_result'")
+            .execute(&pool)
+            .await?;
+        assert_eq!(updated.rows_affected(), 1);
         pg_read!(&pool, |conn| {
             let evidence = client_tool_evidence_postgres(conn, "root", day).await?;
             assert!(resolved_evidence(&evidence).contains("root"));
             let rows = postgres_tool_lineage(conn, "tip", "root", &["early"], day).await?;
             assert_eq!(rows.len(), 1);
+            let batch = ["early", "shadow", "early", "absent"];
+            assert_eq!(
+                postgres_tool_lineage(conn, "tip", "root", &batch, day).await?,
+                rows
+            );
             assert!(
                 rows[0].called
                     && rows[0].digest.is_some()
