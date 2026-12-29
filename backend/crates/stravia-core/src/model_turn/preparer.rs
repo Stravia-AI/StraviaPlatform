@@ -430,6 +430,38 @@ async fn prepare_continuation(
     continuation_fallback
 }
 
+pub(crate) fn project_session_metadata(
+    metadata: &mut BTreeMap<String, serde_json::Value>,
+    principal: &Principal,
+    canonical_request: &AiRequest,
+    lineage: &SealedTurnLineage,
+    model_turn_id: &str,
+    target_key: &str,
+) -> String {
+    let session_affinity =
+        crate::generation_chain::generation_session_fingerprint(canonical_request);
+    // A client session can span independent Generation Chain roots. Prefer its
+    // canonical fingerprint for transport reuse; a new root or request
+    // correlation must not discard an otherwise matching socket. This key is
+    // still namespaced by Principal and Target, and the pool separately checks
+    // credentials, plugin identity, effective proxy, and handshake identity.
+    let affinity = namespace_fingerprint(&(
+        principal.continuation_key(),
+        target_key,
+        session_affinity
+            .as_deref()
+            .or_else(|| lineage.client_conversation().map(|c| c.id.as_str()))
+            .or(lineage.generation_root_id())
+            .unwrap_or(model_turn_id),
+    ));
+    lineage.project_vendor_metadata(metadata, principal, target_key);
+    metadata.insert(
+        "transport_affinity".into(),
+        serde_json::Value::String(affinity.clone()),
+    );
+    affinity
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_transport_and_vendor_metadata(
     principal: &Principal,
@@ -448,22 +480,6 @@ fn assemble_transport_and_vendor_metadata(
     egress_base_url: &str,
     metrics: &mut PreparationMetrics,
 ) -> (String, BTreeMap<String, serde_json::Value>) {
-    let session_affinity =
-        crate::generation_chain::generation_session_fingerprint(canonical_request);
-    // A client session can span independent Generation Chain roots. Prefer its
-    // canonical fingerprint for transport reuse; a new root or request
-    // correlation must not discard an otherwise matching socket. This key is
-    // still namespaced by Principal and Target, and the pool separately checks
-    // credentials, plugin identity, effective proxy, and handshake identity.
-    let websocket_affinity = namespace_fingerprint(&(
-        principal.continuation_key(),
-        target_key,
-        session_affinity
-            .as_deref()
-            .or_else(|| lineage.client_conversation().map(|c| c.id.as_str()))
-            .or(lineage.generation_root_id())
-            .unwrap_or(model_turn_id),
-    ));
     let mut metadata = BTreeMap::new();
     if let Some(alias) = tool_feedback_alias
         && !compact
@@ -483,10 +499,13 @@ fn assemble_transport_and_vendor_metadata(
             alias.into(),
         );
     }
-    lineage.project_vendor_metadata(&mut metadata, principal, target_key);
-    metadata.insert(
-        "transport_affinity".into(),
-        serde_json::Value::String(websocket_affinity.clone()),
+    let websocket_affinity = project_session_metadata(
+        &mut metadata,
+        principal,
+        canonical_request,
+        lineage,
+        model_turn_id,
+        target_key,
     );
     for (key, identifier) in [
         (

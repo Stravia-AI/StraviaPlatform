@@ -1,6 +1,129 @@
 use super::*;
+use stravia_runtime_contract::Principal;
+
+/// 单次调用独占的临时主体。不能从外部指定主体，也不发布历史或 checkpoint。
+pub(crate) struct TemporaryConversation {
+    principal: Principal,
+    store: Option<PluginStore>,
+}
+
+impl TemporaryConversation {
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    pub(crate) async fn close(mut self) -> anyhow::Result<()> {
+        let task = self.start_cleanup();
+        task.await?
+    }
+
+    fn start_cleanup(&mut self) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+        let store = self
+            .store
+            .take()
+            .expect("temporary conversation closed once");
+        let owner = self.principal.continuation_key();
+        tokio::spawn(async move {
+            let result = store.clear_temporary_conversation(&owner).await;
+            if let Err(error) = &result {
+                tracing::warn!(%error, "failed to release temporary vendor conversation");
+            }
+            result
+        })
+    }
+}
+
+impl Drop for TemporaryConversation {
+    fn drop(&mut self) {
+        // 调用方被取消时，清理任务仍须独立完成。
+        if self.store.is_some() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                drop(self.start_cleanup());
+            } else {
+                tracing::warn!(
+                    "temporary vendor conversation left for lease expiry outside runtime"
+                );
+            }
+        }
+    }
+}
 
 impl PluginStore {
+    pub(crate) fn temporary_conversation(&self) -> TemporaryConversation {
+        TemporaryConversation {
+            principal: Principal::new(format!("temporary:{}", uuid::Uuid::new_v4())),
+            store: Some(self.clone()),
+        }
+    }
+
+    async fn clear_temporary_conversation(&self, owner: &str) -> anyhow::Result<()> {
+        // 使用和 GC 相同的写屏障，避免取消中的插件操作在清理后重新发布状态。
+        macro_rules! clear {
+            ($pool:expr, $lock:literal, $content:ident) => {{
+                let mut tx = $pool.begin_write().await?;
+                sqlx::query($lock).execute(&mut *tx).await?;
+                for query in [
+                    "DELETE FROM vendor_atomic_leases WHERE principal=$1",
+                    "DELETE FROM vendor_atomic_cells WHERE principal=$1",
+                    "DELETE FROM vendor_atomic_lineages WHERE principal=$1",
+                ] {
+                    sqlx::query(query).bind(owner).execute(&mut *tx).await?;
+                }
+                // 临时根没有继承节点；按租约 pin 定位新节点，级联释放 pin，避免扫描全部历史。
+                let bodies: Vec<i64> = sqlx::query_scalar(
+                    "DELETE FROM vendor_atomic_journal_nodes WHERE principal=$1 AND node_id IN
+                     (SELECT node_id FROM vendor_atomic_journal_pins WHERE principal=$1)
+                     RETURNING content_id",
+                )
+                .bind(owner)
+                .fetch_all(&mut *tx)
+                .await?;
+                crate::content_store::$content::enqueue_unreferenced(&mut *tx, &bodies).await?;
+                tx.commit().await?;
+            }};
+        }
+        match &self.backend {
+            PluginStoreBackend::Sqlite(pool) => clear!(
+                pool,
+                "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                sqlite
+            ),
+            PluginStoreBackend::Postgres(pool) => clear!(
+                pool,
+                "SELECT pg_advisory_xact_lock(7342179085017261)",
+                postgres
+            ),
+            #[cfg(any(test, feature = "test-support"))]
+            PluginStoreBackend::Memory(store) => {
+                let mut data = store.data.write().await;
+                let pool = store
+                    .history_pool
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("atomic history pool lock poisoned"))?
+                    .clone();
+                if let Some(pool) = pool {
+                    clear!(
+                        pool,
+                        "UPDATE vendor_atomic_revision SET revision=revision WHERE id=1",
+                        sqlite
+                    );
+                }
+                data.atomic_leases.retain(|(p, ..), _| p != owner);
+                data.atomic_cells.retain(|(_, _, p, ..), _| p != owner);
+                data.atomic_lineage_cells.retain(|(p, _), _| p != owner);
+                data.atomic_lineages.retain(|(p, _), _| p != owner);
+                data.atomic_lineage_epochs.retain(|(p, _), _| p != owner);
+                data.atomic_lineage_cursors.retain(|(p, _), _| p != owner);
+                data.atomic_lineage_branched.retain(|(p, _), _| p != owner);
+                data.atomic_lineage_boundary_heads
+                    .retain(|(p, _), _| p != owner);
+                data.journal_pins.retain(|(p, ..), _| p != owner);
+                data.journal_nodes.retain(|_, node| node.principal != owner);
+            }
+        }
+        Ok(())
+    }
+
     /// Reclaim only unreferenced conversation-scoped state. SQLite serializes
     /// writers; PostgreSQL uses the exclusive atomic-state GC gate.
     pub(crate) async fn sweep_conversation_atomic_state(

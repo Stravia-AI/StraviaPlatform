@@ -207,6 +207,9 @@ impl Gateway {
         context.operation_sink = Some(status.clone());
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         context.events = Some(tx);
+        let store = self.storage.vendor_plugins();
+        let conversation = store.temporary_conversation();
+        let principal = conversation.principal();
         let run = async {
             let prepared = self
                 .prepare_vendor_execution(
@@ -217,14 +220,46 @@ impl Gateway {
                 )
                 .await
                 .map_err(|_| Reason::UpstreamError)?;
-            let req = request(model, prompt, effort, prepared.protocol());
+            let mut req = Arc::new(request(model, prompt, effort, prepared.protocol()));
+            // 每道题都是独立的根轮次。只向插件投影身份，不发布历史、观测或用量。
+            let lineage = crate::generation_chain::TurnLineage::admit_for_execution(
+                None,
+                self.storage.prompt_admissions().as_ref(),
+                store,
+                &self.compaction,
+                principal,
+                &req,
+                &token,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(code = error.code(), "fingerprint admission failed");
+                Reason::UpstreamError
+            })?;
+            let (lineage, ()) = lineage
+                .seal_before_redaction(&mut req, &self.compaction, principal, async |_| {
+                    Ok::<_, stravia_runtime_contract::model_turn::ModelTurnError>(())
+                })
+                .await
+                .map_err(|_| Reason::UpstreamError)?;
+            let turn_id = stravia_runtime_contract::identifier::new_type_id(
+                stravia_runtime_contract::identifier::prefix::TRN,
+            );
+            crate::model_turn::preparer::project_session_metadata(
+                &mut context.metadata,
+                principal,
+                &req,
+                &lineage,
+                &turn_id,
+                &crate::router::selector::target_key(&model.provider_id, &model.model_id),
+            );
+            context.atomic_state = lineage.atomic_conversation().cloned();
+            context.model_turn_registration = lineage.model_turn_registration(turn_id.clone());
+            context.model_turn_id = Some(turn_id);
             // 准备阶段可能刷新凭据，不能把辅助请求的状态当作推理响应。
             status.take();
-            let execution = self.execute_prepared_vendor_once(
-                prepared,
-                VendorRequest::Infer(Arc::new(req)),
-                &context,
-            );
+            let execution =
+                self.execute_prepared_vendor_once(prepared, VendorRequest::Infer(req), &context);
             tokio::pin!(execution);
             let mut text = String::new();
             let mut finish = None;
@@ -264,11 +299,14 @@ impl Gateway {
         };
         let result = tokio::select! {biased;_=token.cancelled()=>Err(Reason::Cancelled),result=tokio::time::timeout(TIMEOUT,run)=>result.unwrap_or(Err(Reason::Timeout))};
         token.cancel();
+        drop(context);
+        let cleanup = conversation.close().await;
         let response_status = status.take();
         sample.http_status = response_status.map(|s| match s {
             ResponseStatus::Http(n) | ResponseStatus::WebSocket(n) => n,
         });
         let text = result?;
+        cleanup.map_err(|_| Reason::UpstreamError)?;
         completed(response_status, sample.finish_reason.as_deref())?;
         Ok(text)
     }
@@ -397,6 +435,9 @@ impl Gateway {
         Ok(result)
     }
 }
+#[cfg(test)]
+mod vendor_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -335,6 +335,31 @@ async fn scenario(storage: DynStorage) -> anyhow::Result<()> {
     store
         .fork_atomic_state("bob", "root", None, BOB_LEASE)
         .await?;
+    // 即使准入和租约标识相同，临时主体的清理也不能撤销其他会话。
+    let temporary = store.temporary_conversation();
+    let owner = temporary.principal().continuation_key();
+    store
+        .fork_atomic_state(&owner, "root", None, ROOT_LEASE)
+        .await?;
+    let cell = crate::plugin::store::AtomicStateKey {
+        vendor_id: "test-vendor",
+        provider_id: &a.id,
+        data_epoch: 1,
+        principal: Some(&owner),
+        admission: Some("root"),
+        lease: Some(ROOT_LEASE),
+        key: "cell",
+    };
+    assert!(
+        store
+            .compare_exchange_atomic_state(&cell, 0, Some(b"temporary"))
+            .await?
+    );
+    temporary.close().await?;
+    assert!(matches!(
+        store.load_atomic_state(&cell).await,
+        Err(PluginStorageError::StaleOperation)
+    ));
     store
         .renew_atomic_state_lease("alice", "root", ROOT_LEASE)
         .await?;
