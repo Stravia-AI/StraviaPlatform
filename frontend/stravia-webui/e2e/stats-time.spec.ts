@@ -116,6 +116,8 @@ test('a fixed global window survives another tab choosing a different live prese
   const previous = { start: LIVE_END - 48 * HOUR, end: LIVE_END - 24 * HOUR }
   await page.getByRole('button', { name: 'Previous window' }).click()
   await expectWindow(first, previous)
+  const selection = page.getByRole('combobox', { name: 'Select time range' })
+  await expect(selection).toHaveText('Custom')
   const other = await context.newPage()
   const second = await fixture(other)
   await other.goto('/stats')
@@ -126,7 +128,10 @@ test('a fixed global window survives another tab choosing a different live prese
   first.length = 0
   await page.reload()
   await expectWindow(first, previous)
+  await expect(selection).toHaveText('Custom')
   await expect(page.getByRole('button', { name: 'Date and time range', exact: true })).not.toContainText('Live')
+  await page.getByRole('button', { name: 'Return to live' }).click()
+  await expect(selection).toHaveText('Last 24h')
 })
 
 test('a bookmarked quiet project stays scoped while rankings load and after they return empty', async ({ page }) => {

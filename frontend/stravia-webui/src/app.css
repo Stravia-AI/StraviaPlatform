@@ -7,6 +7,8 @@
   /* 表单边线保留宿主明度，色相只跟随纸面。 */
   :root {
     --input: oklch(0.616 0.008 240);
+    /* 悬停用 brand-soft，当前位置使用独立选中色。 */
+    --sidebar-accent: var(--brand-selected);
     --shell-control-hover: color-mix(in oklch, var(--foreground) 7.5%, transparent);
     --shell-control-active: color-mix(in oklch, var(--foreground) 12%, transparent);
     --shell-window-frame: color-mix(in oklch, var(--foreground) 15%, transparent);
@@ -81,6 +83,52 @@
 }
 
 @layer utilities {
+  /* Tabs.List 的通用换行、内距和指示条偏移也是 utilities，日志工具栏还会嵌套 Tabs.Root。 */
+  .route-tab-bar .route-tabs[role='tablist'] {
+    flex-wrap: nowrap;
+    gap: 1.5rem;
+    padding: 0;
+    overflow-x: auto;
+  }
+
+  .route-tab-bar .route-tabs > [role='tab'] {
+    min-height: 2.75rem;
+    border: 0;
+    border-radius: 0;
+    padding: 0;
+    white-space: nowrap;
+    outline-offset: -2px;
+  }
+
+  .route-tab-bar .route-tabs > [role='tab']:focus-visible {
+    box-shadow: none;
+  }
+
+  .route-tab-bar .route-tabs > [role='tab']::after {
+    bottom: 0;
+  }
+
+  @container route-page (width < 36rem) {
+    .route-tab-bar .route-tabs[role='tablist'] {
+      width: 100%;
+      justify-content: space-between;
+      column-gap: 0.375rem;
+    }
+
+    .route-tab-bar .route-tabs > [role='tab'] {
+      gap: 0.1875rem;
+      font-size: 0.75rem;
+    }
+
+    .route-tabs [data-slot='badge'] {
+      padding-inline: 0.25rem;
+    }
+  }
+
+  .auth-page > [data-stage='setup'] > .grid:has(#setup-admin-title) {
+    max-width: 36rem;
+  }
+
   .shell-standalone:has(.auth-page) {
     padding-inline: 0;
   }
@@ -96,6 +144,13 @@
 /* 报表和扩展直接使用这些布局类，不依赖路由懒加载顺序。 */
 
 @layer components {
+  html[data-background]:not([data-background='none'])
+    .route-page[data-resource='comparison']
+    :is([data-slot='data-table-viewport'], .route-mobile-list) {
+    background: color-mix(in oklab, var(--background) 24%, transparent);
+    backdrop-filter: blur(12px);
+  }
+
   .route-code-plane {
     max-height: 32rem;
     overflow: auto;

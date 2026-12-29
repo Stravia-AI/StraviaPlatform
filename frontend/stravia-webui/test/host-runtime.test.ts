@@ -13,7 +13,12 @@ const localeState = {
 await mock.module('#lib/localization.svelte.js', () => ({ localeState }))
 
 const { hostI18n } = await import('#host/i18n')
-const { DraftBaseline, resolveExtensionHref } = await import('#host/runtime')
+const { DraftBaseline, now, resolveExtensionHref } = await import('#host/runtime')
+
+test('host shares the reactive UI clock', async () => {
+  const clock = await import('@dawnroof/ui/utils/clock')
+  expect(now).toBe(clock.now)
+})
 
 test('host locale writes and both readers share the application locale', () => {
   hostI18n.setLocale('zh-CN')

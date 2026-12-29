@@ -89,7 +89,7 @@ function parseStatsViewState(value: unknown): StatsRestoredViewState | undefined
     if (startAt !== undefined && endAt !== undefined && startAt < endAt) {
       const rangeSpanMs = endAt - startAt
       if (Number.isFinite(rangeSpanMs) && rangeSpanMs > 0 && endAt <= liveStatsWindow(rangeSpanMs).end_at) {
-        restoredHours = presetHours && Number(presetHours) * HOUR_MS === rangeSpanMs ? presetHours : ''
+        restoredHours = ''
         restoredSpanMs = rangeSpanMs
         restoredLive = false
         restoredWindow = { start_at: startAt, end_at: endAt }
@@ -178,7 +178,7 @@ export function restoreStatsView(
     return saved
   return {
     ...saved,
-    hours: parseEnum(String(span / HOUR_MS), STATS_PRESET_HOURS) ?? '',
+    hours: fixed ? '' : (parseEnum(String(span / HOUR_MS), STATS_PRESET_HOURS) ?? ''),
     spanMs: span,
     live: !fixed,
     window: fixed ? { start_at: start, end_at: end } : now,

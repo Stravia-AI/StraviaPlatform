@@ -4570,6 +4570,15 @@ for (const width of [390, 320]) {
   })
 }
 
+test('Provider comparison keeps wallpaper blur on the table and mobile list', async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem('stravia-background', 'winter'))
+  await page.route('**/api/v1/providers', (route) => route.fulfill({ json: { data: routePage(listProviders) } }))
+  await page.goto('/providers')
+  await expect(page.locator('[data-slot="data-table-viewport"]')).toHaveCSS('backdrop-filter', 'blur(12px)')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.locator('.route-mobile-list')).toHaveCSS('backdrop-filter', 'blur(12px)')
+})
+
 test('Provider list keeps actions near names on wide screens, fills remaining height and hides vendor names', async ({
   page,
 }) => {

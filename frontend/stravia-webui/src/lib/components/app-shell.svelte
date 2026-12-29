@@ -936,10 +936,6 @@ onMount(() => {
   flex-shrink: 0;
 }
 
-:global(html[data-background]:not([data-background='none']) .shell-standalone main) {
-  background-color: transparent;
-}
-
 :global(html[data-background='winter'] .shell-wallpaper) {
   --scene: url('../../assets/backgrounds/winter-mobile-light.webp');
   --scene-height: min(34cqi, 18svh, 10rem);

@@ -172,7 +172,7 @@ function dateLabel(timestamp: number): string {
       }
     })
   }>
-  <Sheet.Content side="right" width="36rem" locked={guard.busy} closeLabel={m.common_close()}>
+  <Sheet.Content side="right" width="36rem" locked={guard.busy}>
     <Sheet.Header class="pr-12">
       <Sheet.Title>{m.plugin_sources_title()}</Sheet.Title>
       <Sheet.Description>{m.plugin_sources_description()}</Sheet.Description>

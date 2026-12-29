@@ -604,6 +604,17 @@ test('automatic-update completion refreshes the installed version without a succ
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
 })
 
+test('plugin preview uses the Chinese dialog close label', async ({ page }) => {
+  await mockMarketplace(page)
+  await page.addInitScript(() => localStorage.setItem('stravia-locale', 'zh-CN'))
+  await page.route('**/api/v1/plugin-marketplace/preview-install', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: `event: preview\ndata: ${JSON.stringify(preview)}\n\n` }),
+  )
+  await page.goto('/vendor-plugins')
+  await page.getByRole('button', { name: '安装', exact: true }).click()
+  await expect(page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+})
+
 for (const locale of ['en-US', 'zh-CN'] as const) {
   test(`automatic-update switch is labeled and operable in ${locale}`, async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 900 })
@@ -613,6 +624,9 @@ for (const locale of ['en-US', 'zh-CN'] as const) {
     await page.goto('/vendor-plugins')
     await page.getByRole('button', { name: locale === 'en-US' ? 'Plugin sources' : '插件来源' }).click()
     const dialog = page.getByRole('dialog')
+    await expect(dialog.locator('[data-slot="sheet-close"]')).toHaveAccessibleName(
+      locale === 'en-US' ? 'Close' : '关闭',
+    )
     const toggle = dialog.getByRole('switch', { name: locale === 'en-US' ? 'Auto-update' : '自动更新', exact: true })
     await expect(toggle).not.toBeChecked()
     await toggle.focus()

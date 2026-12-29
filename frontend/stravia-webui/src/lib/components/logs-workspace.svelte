@@ -941,15 +941,36 @@ async function refreshWindowAnchor(): Promise<void> {
     padding-inline: 0.5rem;
   }
 }
+@container observation (width >= 48rem) {
+  .workspace-toolbar.route-tab-bar {
+    column-gap: 0.75rem;
+  }
+  .toolbar-tabs {
+    align-self: flex-end;
+  }
+  .workspace-toolbar :global(.window-controls [data-slot='select-trigger']) {
+    width: 8rem;
+  }
+}
+@container observation (48rem <= width < 66rem) {
+  .toolbar-tabs :global(.route-tabs) {
+    column-gap: 1rem;
+  }
+}
 @container observation (width < 48rem) {
   .workspace-toolbar.route-tab-bar {
     align-items: stretch;
     flex-direction: column;
+    border-bottom: 0;
+  }
+  .toolbar-tabs {
+    border-bottom: 1px solid var(--border);
   }
 }
 @container observation (width < 36rem) {
   .toolbar-tabs :global([data-slot='tabs']) {
     width: 100%;
+    letter-spacing: -0.025em;
   }
 }
 </style>

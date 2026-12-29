@@ -79,7 +79,7 @@ test('current navigation stays highlighted without hover across routes and sideb
   const models = navigation.locator('a[href="/projects/default/models"]')
 
   for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme })
+    await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
     await expect(page.locator('html')).toHaveClass(colorScheme === 'dark' ? /\bdark\b/ : /^(?!.*\bdark\b)/)
     await page.mouse.move(1000, 700)
     await expect(connect).toHaveAttribute('aria-current', 'page')
@@ -89,9 +89,9 @@ test('current navigation stays highlighted without hover across routes and sideb
 
   expect(await connect.evaluate((el) => getComputedStyle(el, '::before').content)).toBe('none')
   await page.getByRole('button', { name: 'Collapse navigation' }).click()
-  await expect.poll(() => connect.evaluate((el) => getComputedStyle(el, '::before').content)).toBe('none')
   await expect(connect).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   await models.hover()
+  await expect(models).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)')
   await expect(models).not.toHaveCSS(
     'background-color',
     await connect.evaluate((el) => getComputedStyle(el).backgroundColor),

@@ -255,10 +255,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/eslint
-          key: ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json') }}-${{ hashFiles('frontend/stravia-webui/src/**', 'frontend/stravia-webui/test/**', 'frontend/stravia-webui/e2e/**') }}
+          key: ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json', 'frontend/stravia-webui/vendor/dawnroof-ui/**') }}-${{ hashFiles('frontend/stravia-webui/src/**', 'frontend/stravia-webui/test/**', 'frontend/stravia-webui/e2e/**') }}
           restore-keys: |
-            ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json') }}-
-            ci-eslint-v1-
+            ci-eslint-v1-${{ hashFiles('frontend/stravia-webui/eslint.config.js', 'frontend/stravia-webui/tsconfig*.json', 'frontend/stravia-webui/vendor/dawnroof-ui/**') }}-
 
       - name: Run CI script unit tests (GitHub & Forgejo)
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v

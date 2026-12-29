@@ -15,7 +15,7 @@ let { range = $bindable(), projectScoped }: { range: StatsRange; projectScoped: 
 function changeRange({ live, startMs, endMs }: StatsRangeValue): void {
   const duration = endMs - startMs
   const moved = range.live !== live || !live || range.window.end_at - range.window.start_at !== duration
-  const hours = parseEnum(String(duration / HOUR_MS), STATS_PRESET_HOURS) ?? ''
+  const hours = live ? (parseEnum(String(duration / HOUR_MS), STATS_PRESET_HOURS) ?? '') : ''
   range = { live, hours, window: { start_at: startMs, end_at: endMs } }
   if (!projectScoped || !moved) return
   const query = live ? 'duration_ms=' + duration : 'start_at=' + startMs + '&end_at=' + endMs
@@ -31,10 +31,14 @@ const presets = $derived([
   { hours: 2160, label: m.stats_last_90d() },
   { hours: 8760, label: m.stats_last_1y() },
 ])
+// Range 按时长匹配选项；历史窗口的同长实时入口由「返回实时」提供。
+const availablePresets = $derived(
+  range.live ? presets : presets.filter(({ hours }) => hours * HOUR_MS !== range.window.end_at - range.window.start_at),
+)
 </script>
 
 <Range
-  {presets}
+  presets={availablePresets}
   formatTime={formatLogTime}
   locale={localeState.current}
   bind:range={() => ({ live: range.live, startMs: range.window.start_at, endMs: range.window.end_at }), changeRange}

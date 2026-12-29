@@ -1108,7 +1108,7 @@ test.describe('Interaction Observation canvas', () => {
         gridImage: grid.backgroundImage,
       }
     })
-    expect(lightStyles.workspaceBg).toBe('rgb(248, 251, 255)')
+    expect(lightStyles.workspaceBg).toBe('oklch(0.974 0.004 240)')
     expect(lightStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
     expect(lightStyles.flowColorScheme).toBe('light')
     expect(lightStyles.gridImage).toContain('radial-gradient(')
@@ -1132,6 +1132,9 @@ test.describe('Interaction Observation canvas', () => {
     await page.keyboard.press('Tab')
     const activeTab = page.getByRole('tab', { selected: true })
     await expect(activeTab).toBeFocused()
+    const tabs = page.getByRole('tab')
+    expect(await tabs.evaluateAll((items) => new Set(items.map((tab) => tab.getBoundingClientRect().top)).size)).toBe(1)
+    expect(await activeTab.evaluate((el) => getComputedStyle(el, '::after').bottom)).toBe('0px')
     expect(await activeTab.evaluate((el) => getComputedStyle(el).boxShadow)).toBe('none')
 
     // Dark app theme keeps the canvas transparent so the active palette paper shows through instead of #141414.
@@ -1146,7 +1149,7 @@ test.describe('Interaction Observation canvas', () => {
       const flow = getComputedStyle(document.querySelector('.svelte-flow')!)
       return { workspaceBg: workspace.backgroundColor, flowBg: flow.backgroundColor, flowColorScheme: flow.colorScheme }
     })
-    expect(darkStyles.workspaceBg).toBe('rgb(13, 23, 37)')
+    expect(darkStyles.workspaceBg).toBe('oklch(0.18 0.008 240)')
     expect(darkStyles.flowBg).toBe('rgba(0, 0, 0, 0)')
     expect(darkStyles.flowColorScheme).toBe('dark')
   })

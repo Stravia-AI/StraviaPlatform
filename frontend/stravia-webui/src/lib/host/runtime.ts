@@ -2,6 +2,7 @@ import { queryOptions } from '@tanstack/svelte-query'
 import { admin } from '#lib/admin-client.js'
 import { adminPath } from '#lib/admin-workspace.js'
 
+export { now } from '@dawnroof/ui/utils/clock'
 export { DraftBaseline, DraftGuard } from '#lib/draft-guard.svelte.js'
 export { formatBytes, formatLogTime } from '#lib/format.js'
 export { copyText } from '#lib/clipboard.js'

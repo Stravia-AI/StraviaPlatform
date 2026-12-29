@@ -390,7 +390,7 @@ function contrastIssues(target: 'palette' | 'focus'): string[] {
     check('muted-foreground', surface)
     check('ring', surface, 3)
   }
-  for (const surface of ['primary', 'accent', 'sidebar-accent', 'destructive']) {
+  for (const surface of ['primary', 'brand', 'accent', 'sidebar-accent', 'destructive']) {
     check(surface + '-foreground', surface)
   }
   for (const tone of ['warning', 'destructive', 'success']) {
@@ -973,10 +973,23 @@ test('text, selection and focus stay legible in every palette and mode', async (
   const panel = page.locator('#appearance')
   for (const mode of ['Light', 'Dark']) {
     await panel.getByRole('radio', { name: mode, exact: true }).click()
-    for (const palette of ['Dawn', 'Glaze', 'Celadon', 'Moss', 'Daybreak', 'Terracotta', 'Camellia', 'Indigo', 'Ink']) {
-      await panel.getByRole('radio', { name: palette }).click()
-      const failures = await page.evaluate(contrastIssues, 'palette')
-      expect(failures, mode + ' / ' + palette).toEqual([])
+    for (const surface of ['Slate', 'Mineral']) {
+      await panel.getByRole('radio', { name: surface, exact: true }).click()
+      for (const palette of [
+        'Dawn',
+        'Glaze',
+        'Celadon',
+        'Moss',
+        'Daybreak',
+        'Terracotta',
+        'Camellia',
+        'Indigo',
+        'Ink',
+      ]) {
+        await panel.getByRole('radio', { name: palette }).click()
+        const failures = await page.evaluate(contrastIssues, 'palette')
+        expect(failures, mode + ' / ' + surface + ' / ' + palette).toEqual([])
+      }
     }
   }
 })

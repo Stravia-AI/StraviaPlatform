@@ -130,7 +130,7 @@ async function pickModel(id: string) {
         <Slider
           id="chat-thinking"
           size="lg"
-          rangeClass={peak ? 'bg-linear-to-r from-primary to-peak' : undefined}
+          rangeClass={peak ? 'bg-linear-to-r from-brand to-peak' : undefined}
           aria-label={m.console_chat_effort()}
           aria-valuetext={effortLabel}
           min={0}
