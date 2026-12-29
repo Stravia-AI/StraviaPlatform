@@ -26,6 +26,59 @@ use tokio::sync::watch;
 
 #[tokio::test]
 #[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
+async fn pg18_billing_detach_guards() {
+    let template = TemplateDb::shared(&[]).await.unwrap();
+    let db = template.clone_isolated().await.unwrap();
+    let maintainer = db.pool().partition_maintainer();
+    for parent in ["billing_entries", "audit_events"] {
+        let child = format!("{parent}_p202601");
+        for result in [
+            maintainer
+                .detach_and_drop_partition_concurrently(parent, &child)
+                .await,
+            maintainer.finalize_pending_detach(parent, &child).await,
+        ] {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("protected partition parent")
+            );
+        }
+    }
+    let day = NaiveDate::from_ymd_opt(2025, 1, 31).unwrap();
+    let spec = PartitionMaintenancePlan::ce_default()
+        .daily_specs
+        .into_iter()
+        .find(|s| s.parent_table == "observation_event_contents")
+        .unwrap();
+    maintainer
+        .ensure_daily_partitions(&spec, day, day)
+        .await
+        .unwrap();
+    let child = "observation_event_contents_p20250131";
+    let pool = db.pool().primary();
+    sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload) VALUES (3,'attempt','2025-01-31 23:45:00+00','{}')").execute(pool).await.unwrap();
+    assert!(
+        maintainer
+            .detach_and_drop_partition_concurrently(spec.parent_table, child)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("pending rollup outbox")
+    );
+    sqlx::query("UPDATE stats_rollup_outbox SET payload=jsonb_build_object('_dead',true) WHERE source_id='attempt'")
+        .execute(pool)
+        .await
+        .unwrap();
+    maintainer
+        .detach_and_drop_partition_concurrently(spec.parent_table, child)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires local PG 18 binary (STRAVIA_TEST_PG_BIN / PATH) or STRAVIA_TEST_PG18_URL"]
 async fn partition_maintenance_survives_closed_primary() {
     let template = TemplateDb::shared(&[]).await.expect("create TemplateDb");
     let url = template.admin_url();

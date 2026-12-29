@@ -1,10 +1,11 @@
 //! 队列接收不等于提交。调用者须等待回执，失败或回执中断时用原始幂等键重提。
-use super::billing::{AttemptUsage, settle};
+use super::billing::{AttemptUsage, settle_observed};
 use anyhow::{Context, Result};
+use sqlx::{PgPool, types::Json};
 use std::{sync::Arc, time::Duration};
 use stravia_db::DbPool;
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
@@ -13,7 +14,28 @@ const LIMIT: usize = 256;
 const DELAY: Duration = Duration::from_millis(100);
 type Outcome = Result<(), Arc<anyhow::Error>>;
 pub type Receipt = oneshot::Receiver<Outcome>;
-type Pending = (AttemptUsage, oneshot::Sender<Outcome>);
+pub(super) enum Confirmation {
+    Async(oneshot::Sender<Outcome>),
+    Sync(std::sync::mpsc::SyncSender<Outcome>),
+}
+impl Confirmation {
+    pub(super) fn deliver(self, result: Outcome) -> bool {
+        match self {
+            Self::Async(tx) => tx.send(result).is_ok(),
+            Self::Sync(tx) => tx.send(result).is_ok(),
+        }
+    }
+}
+pub(super) type Pending = (
+    AttemptUsage,
+    (Option<Json<serde_json::Value>>, Confirmation),
+);
+
+#[derive(Default)]
+pub(super) struct Drained {
+    pub stats: BatchStats,
+    pub undelivered_failed: usize,
+}
 
 #[derive(Default, Debug)]
 pub struct BatchStats {
@@ -23,20 +45,25 @@ pub struct BatchStats {
 }
 
 pub struct AttemptUsageBatcher {
-    queue: mpsc::Sender<Pending>,
-    worker: JoinHandle<BatchStats>,
+    queue: async_channel::Sender<Pending>,
+    worker: JoinHandle<Drained>,
 }
 impl AttemptUsageBatcher {
     pub fn start(pool: DbPool) -> Self {
-        let (queue, rx) = mpsc::channel(LIMIT * 2);
-        let worker = tokio::spawn(drain(pool, rx));
+        let (queue, rx) = async_channel::bounded(LIMIT * 2);
+        let worker = tokio::spawn(drain(
+            PgPool::from_native(pool.primary().clone()),
+            rx,
+            LIMIT,
+            DELAY,
+        ));
         Self { queue, worker }
     }
     pub async fn enqueue(&self, usage: AttemptUsage) -> Result<Receipt> {
         usage.validate()?;
         let (tx, rx) = oneshot::channel();
         self.queue
-            .send((usage, tx))
+            .send((usage, (None, Confirmation::Async(tx))))
             .await
             .map_err(|_| anyhow::anyhow!("billing queue closed"))?;
         Ok(rx)
@@ -47,12 +74,16 @@ impl AttemptUsageBatcher {
         self.worker
             .await
             .context("billing batcher stopped unexpectedly")
+            .map(|drained| drained.stats)
     }
 }
 
 // 行级数据错误、额度累加溢出和锁定前账户被删可以隔离。连接或事务故障不能扇出重试。
 fn classify(error: &anyhow::Error) -> (bool, String) {
-    match error.downcast_ref::<sqlx::Error>() {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+    {
         Some(sqlx::Error::Database(db)) => {
             let code = db.code().unwrap_or_default();
             (
@@ -67,22 +98,38 @@ fn classify(error: &anyhow::Error) -> (bool, String) {
     }
 }
 
-async fn drain(pool: DbPool, mut rx: mpsc::Receiver<Pending>) -> BatchStats {
-    let mut stats = BatchStats::default();
-    while let Some(first) = rx.recv().await {
-        let deadline = Instant::now() + DELAY;
+pub(super) async fn drain(
+    pool: PgPool,
+    rx: async_channel::Receiver<Pending>,
+    limit: usize,
+    delay: Duration,
+) -> Drained {
+    let mut drained = Drained::default();
+    let stats = &mut drained.stats;
+    while let Ok(first) = rx.recv().await {
+        let deadline = Instant::now() + delay;
         let mut pending = vec![first];
-        while pending.len() < LIMIT {
+        while pending.len() < limit {
             match timeout_at(deadline, rx.recv()).await {
-                Ok(Some(item)) => pending.push(item),
+                Ok(Ok(item)) => pending.push(item),
                 _ => break,
             }
         }
-        let (batch, receipts): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
+        let (batch, (observations, receipts)): (Vec<_>, (Vec<_>, Vec<_>)) =
+            pending.into_iter().unzip();
         let mut receipts = receipts.into_iter();
-        let mut work = vec![batch.as_slice()];
+        let mut work = vec![0..batch.len()];
         while let Some(part) = work.pop() {
-            let result = match settle(&pool, part).await {
+            let snapshots = observations[part.clone()]
+                .iter()
+                .any(Option::is_some)
+                .then(|| {
+                    observations[part.clone()]
+                        .iter()
+                        .map(|value| value.clone().unwrap_or_else(|| Json(serde_json::json!({}))))
+                        .collect()
+                });
+            let result = match settle_observed(&pool, &batch[part.clone()], snapshots).await {
                 Ok(n) => {
                     stats.inserted += n;
                     Ok(())
@@ -90,22 +137,36 @@ async fn drain(pool: DbPool, mut rx: mpsc::Receiver<Pending>) -> BatchStats {
                 Err(error) => {
                     let (isolatable, e) = classify(&error);
                     if isolatable && part.len() > 1 {
-                        let (left, right) = part.split_at(part.len() / 2);
+                        let mid = part.start + part.len() / 2;
                         // 栈先处理左半，保持回执顺序和同键首条优先。
-                        work.extend([right, left]);
+                        work.extend([mid..part.end, part.start..mid]);
                         continue;
                     }
                     stats.failed += part.len();
+                    metrics::counter!("stravia_billing_commit_failures_total")
+                        .increment(part.len() as u64);
                     tracing::warn!(error=%e,count=part.len(),"billing settlement failed; replay original keys");
                     Err(Arc::new(error))
                 }
             };
             for receipt in receipts.by_ref().take(part.len()) {
-                if receipt.send(result.clone()).is_err() {
+                if !receipt.deliver(result.clone()) {
+                    if result.is_err() {
+                        drained.undelivered_failed += 1;
+                    }
                     tracing::debug!("billing receipt receiver closed");
                 }
             }
         }
     }
-    stats
+    drained
+}
+
+#[cfg(test)]
+#[test]
+fn wrapped_connection_fault_does_not_split_settlement() {
+    let error = anyhow::Error::new(sqlx::Error::PoolClosed)
+        .context("settle")
+        .context("outer");
+    assert!(!classify(&error).0);
 }

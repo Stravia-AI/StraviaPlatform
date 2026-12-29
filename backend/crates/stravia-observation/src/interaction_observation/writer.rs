@@ -1294,6 +1294,9 @@ async fn run_deferred_trace_actions(
     }
 }
 
+// Writer 只保存展示，直接调用 ObservationStore 的导入/修订路径仍需自行结算。
+tokio::task_local! { pub(super) static DISPLAY_ONLY: (); }
+
 pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
         attempt_usage_sink,
@@ -3036,7 +3039,10 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
         }
     };
-    let handle = tokio::spawn(super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)));
+    let handle = tokio::spawn(DISPLAY_ONLY.scope(
+        (),
+        super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)),
+    ));
     (tx, handle)
 }
 
@@ -3065,7 +3071,7 @@ async fn flush_active_traces(
 
 /// Persistence errors may echo SQL statements, bind values or payload text;
 /// only the driver error class and database error code are safe diagnostics.
-pub(super) fn redacted_persist_cause(error: &anyhow::Error) -> String {
+pub(crate) fn redacted_persist_cause(error: &anyhow::Error) -> String {
     for cause in error.chain() {
         match cause.downcast_ref::<sqlx::Error>() {
             Some(sqlx::Error::Database(database)) => {

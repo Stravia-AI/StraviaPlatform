@@ -529,7 +529,7 @@ impl PartitionMaintainer {
     ) -> Result<(), DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
-        validate_detach_parent(parent_table)?;
+        self.guard_detach(parent_table, child_table).await?;
         let sql = format!("ALTER TABLE {parent_table} DETACH PARTITION {child_table} FINALIZE");
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
@@ -719,7 +719,7 @@ impl PartitionMaintainer {
     ) -> Result<(), DbError> {
         validate_sql_identifier("parent_table", parent_table)?;
         validate_sql_identifier("child_table", child_table)?;
-        validate_detach_parent(parent_table)?;
+        self.guard_detach(parent_table, child_table).await?;
 
         // DROP 会为删除 FK 触发器逐个排他锁住引用目标（含各叶子），可能与读事务反序。
         // 预先 NOWAIT 获取这些锁；繁忙时整批回滚并向维护器报告，留到下一轮，不能留下孤表。
@@ -767,6 +767,31 @@ impl PartitionMaintainer {
             .await
             .map_err(map_sqlx_error)?;
 
+        Ok(())
+    }
+
+    // 同时保护正常卸载和崩溃后 FINALIZE；扩展计划不得覆盖财务/审计保留策略。
+    async fn guard_detach(&self, parent: &str, child: &str) -> Result<(), DbError> {
+        validate_detach_parent(parent)?;
+        let Some(day) = parse_daily_partition_date(parent, child) else {
+            if CE_DAILY_PARTITION_TABLES.contains(&parent) {
+                return Err(DbError::Other(format!("unknown daily partition: {child}")));
+            }
+            return Ok(());
+        };
+        // 与 StatsRollupWorker 的 CLAIM 一致；死信独立保留，不永久阻止观测分区回收。
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM stats_rollup_outbox
+            WHERE NOT (payload ? '_dead') AND bucket_start >= ($1::date::timestamp AT TIME ZONE 'UTC')
+              AND bucket_start < (($1::date + 1)::timestamp AT TIME ZONE 'UTC'))",
+        )
+        .bind(day)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        if pending {
+            return Err(DbError::Other(format!("pending rollup outbox for {day}")));
+        }
         Ok(())
     }
 

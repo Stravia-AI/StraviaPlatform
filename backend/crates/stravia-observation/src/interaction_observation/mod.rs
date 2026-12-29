@@ -1,4 +1,7 @@
 mod attempt_usage;
+mod settlement;
+use crate::pg18::billing::BillingSettler;
+pub(crate) use writer::redacted_persist_cause as billing_error;
 mod attribution;
 mod blocks;
 mod bundle;
@@ -161,6 +164,7 @@ impl Drop for PurgeReset {
 }
 
 struct Inner {
+    billing: Option<BillingSettler>,
     store: ObservationStore,
     attempt_usage_sink: attempt_usage::SinkSlot,
     writer: writer::WriterSender,
@@ -199,6 +203,7 @@ impl InteractionObservation {
     ) -> Self {
         let generation_chains: Arc<dyn crate::seam::AncestorHistorySource> =
             Arc::new(generation_chains);
+        let billing = postgres.as_ref().map(BillingSettler::start);
         let performance_sqlite_pool = sqlite.clone();
         let performance_postgres_pool = postgres.clone();
         let ephemeral_root = (!persistent).then(|| {
@@ -325,6 +330,7 @@ impl InteractionObservation {
         });
         Self {
             inner: Arc::new(Inner {
+                billing,
                 store,
                 attempt_usage_sink,
                 writer,
@@ -867,6 +873,12 @@ impl InteractionObservation {
                 tracing::debug!(%error, "observation writer task failed during shutdown");
             }
         }
+        // 展示收口期间仍允许在途尝试结算，最后再关闭计费入口并等待线程退出。
+        if let Some(billing) = &self.inner.billing
+            && let Err(error) = billing.shutdown().await
+        {
+            tracing::error!(cause=%billing_error(&error), "billing drain failed; recovery required");
+        }
         self.inner.flight_recorder.shutdown().await;
         if let Some(root) = &self.inner.ephemeral_root
             && let Err(error) = tokio::fs::remove_dir_all(root).await
@@ -1001,6 +1013,7 @@ async fn send_change(
 
 #[derive(Default)]
 pub struct RequestMetadata {
+    api_key_owner_user_id: Option<String>,
     cli_user_id: Option<String>,
     model: Option<String>,
     api_key_id: Option<String>,
@@ -1066,6 +1079,10 @@ impl IngressObserver {
         self.metadata.api_key_name = Some(key_name.to_owned());
     }
 
+    pub fn set_authenticated_key_owner(&mut self, user_id: Option<&str>) {
+        self.metadata.api_key_owner_user_id = user_id.map(str::to_owned);
+    }
+
     pub fn set_authenticated_cli(&mut self, user_id: &str) {
         self.metadata.cli_user_id = Some(user_id.to_owned());
     }
@@ -1127,6 +1144,12 @@ impl IngressObserver {
         );
         let (interaction_sender, interaction_id) = tokio::sync::watch::channel(None);
         let mut inner = RunObserverInner {
+            billing: self
+                .observation
+                .inner
+                .billing
+                .as_ref()
+                .map(|_| Mutex::new(settlement::Attribution::new(&start, &self.metadata))),
             interaction_id,
             observation: self.observation.clone(),
             run_id: start.id.clone(),
@@ -1352,6 +1375,7 @@ pub struct RunPublicationGuard {
 }
 
 struct RunObserverInner {
+    billing: Option<Mutex<settlement::Attribution>>,
     interaction_id: tokio::sync::watch::Receiver<Option<String>>,
     observation: InteractionObservation,
     run_id: String,
@@ -1800,7 +1824,93 @@ impl RunObserver {
     pub fn run_id(&self) -> &str {
         &self.inner.run_id
     }
-    pub fn record(&self, mut event: RunEvent) {
+    pub fn record(&self, event: RunEvent) {
+        self.record_at(event, writer::now());
+    }
+
+    pub fn record_at(&self, event: RunEvent, occurred_at: i64) {
+        if let Some((billing, entry)) = self.capture(&event, occurred_at)
+            && let Err(error) = billing.submit_sync(entry)
+        {
+            tracing::error!(cause=%billing_error(&error), "synchronous settlement failed");
+        }
+        self.record_display_only(event, occurred_at);
+    }
+
+    pub async fn record_settled(&self, mut event: RunEvent) -> anyhow::Result<()> {
+        let at = writer::now();
+        let result = self.settle_event(&event, at).await;
+        // complete 已消耗唯一终态。失败时保留原始用量和耗时，但不展示未确认的金额，
+        // 也不能经 record 再次结算。所有引擎共用这一条展示出口。
+        if result.is_err()
+            && let RunEvent::TargetAttemptFinished {
+                status,
+                status_code,
+                error_code,
+                error,
+                amounts,
+                ..
+            } = &mut event
+        {
+            *status = "interrupted".into();
+            *status_code = None;
+            *error_code = Some("billing_failed".into());
+            *error = Some(FailureDiagnostic::platform(
+                "billing_failed",
+                "Billing commit not confirmed",
+                500,
+            ));
+            *amounts = None;
+        }
+        self.record_display_only(event, at);
+        result
+    }
+
+    async fn settle_event(&self, event: &RunEvent, at: i64) -> anyhow::Result<()> {
+        if let Some((billing, entry)) = self.capture(event, at) {
+            billing
+                .submit_async(entry)
+                .await?
+                .await?
+                .map_err(|_| anyhow::anyhow!("billing commit not confirmed"))?;
+        } else if self.inner.billing.is_some()
+            && matches!(
+                event,
+                RunEvent::TargetAttemptFinished {
+                    amounts: Some(_),
+                    ..
+                }
+            )
+        {
+            anyhow::bail!("missing settlement snapshot");
+        }
+        Ok(())
+    }
+
+    fn capture(
+        &self,
+        event: &RunEvent,
+        occurred_at: i64,
+    ) -> Option<(&BillingSettler, crate::pg18::billing::Settlement)> {
+        if matches!(
+            event,
+            RunEvent::ModelTurnStarted { .. }
+                | RunEvent::ModelTurnFinished { .. }
+                | RunEvent::TargetAttemptStarted { .. }
+                | RunEvent::TargetAttemptFinished { .. }
+        ) && let (Some(state), Some(billing)) =
+            (&self.inner.billing, &self.inner.observation.inner.billing)
+        {
+            let entry =
+                state
+                    .lock()
+                    .capture(event, occurred_at, &self.inner.interaction_id.borrow());
+            return entry.map(|entry| (billing, entry));
+        }
+        None
+    }
+
+    fn record_display_only(&self, mut event: RunEvent, occurred_at: i64) {
         if !self.inner.admission_queued {
             return;
         }
@@ -1860,7 +1970,7 @@ impl RunObserver {
         {
             self.close_thinking(model_turn_id, attempt_id);
         }
-        self.send_event(event);
+        self.send_event_at(event, occurred_at);
     }
 
     pub fn record_visible_delta(
@@ -1923,11 +2033,13 @@ impl RunObserver {
             self.inner.gap.store(true, Ordering::Release);
         }
     }
-    fn send_event(&self, mut event: RunEvent) {
+    fn send_event(&self, event: RunEvent) {
+        self.send_event_at(event, writer::now());
+    }
+    fn send_event_at(&self, mut event: RunEvent, occurred_at: i64) {
         if !self.inner.admission_queued || store::is_empty_credential_mapping(&event) {
             return;
         }
-        let occurred_at = writer::now();
         // Keep concurrently produced activity ordered with Finish without rejecting
         // meaningful background events that arrive after client delivery.
         let _boundary = self.inner.event_boundary.lock();
@@ -4565,6 +4677,146 @@ mod snapshot_tests {
         assert_eq!(usage["usage"]["input_tokens"], 7);
         observation.shutdown().await;
         pool.close().await;
+        Ok(())
+    }
+
+    #[test]
+    fn billing_ignores_blank_identifiers_and_preserves_zero_charge() {
+        use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
+        let mut state = settlement::Attribution::new(
+            &RunStart {
+                id: "run".into(),
+                principal: "owner".into(),
+                api_key_id: Some(" ".into()),
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            &RequestMetadata {
+                project_id: Some(String::new()),
+                cli_user_id: Some("\t".into()),
+                api_key_owner_user_id: Some("owner".into()),
+                ..Default::default()
+            },
+        );
+        let at = 1_799_999_999_999;
+        state.capture(&flow_attempt_started("turn", "attempt"), at, &None);
+        let mut finish = flow_attempt_finished("turn", "attempt", "completed");
+        if let RunEvent::TargetAttemptFinished { amounts, .. } = &mut finish {
+            *amounts = Some(AttemptAmounts {
+                cost_basis: CostBasis::Usage,
+                cost: None,
+                billing: Some(BillingOutcome::Charged(Amount {
+                    usd_nanos: 0,
+                    custom_nanos: Some(0),
+                })),
+            });
+        }
+        let usage = state.capture(&finish, at + 1, &None).unwrap().usage;
+        assert_eq!(usage.charged_at.timestamp_millis(), at);
+        assert_eq!(usage.api_key_id, None);
+        assert_eq!(usage.project_id, None);
+        assert_eq!(usage.owner_user_id.as_deref(), Some("owner"));
+        assert!(matches!(
+            usage.amounts.billing,
+            Some(BillingOutcome::Charged(Amount {
+                custom_nanos: Some(0),
+                ..
+            }))
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg18_billing_survives_full_observation_queue() -> anyhow::Result<()> {
+        use crate::billing::{Amount, AttemptAmounts, BillingOutcome, CostBasis};
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = sqlx::PgPool::from_native(db.pool().primary().clone());
+        let dir = tempfile::tempdir()?;
+        let observation = InteractionObservation::new(
+            None,
+            Some(pool.clone()),
+            dir.path().into(),
+            crate::history_retention::HistoryRetention::new(1),
+            false,
+            crate::test_db::noop_generations(),
+        )
+        .await;
+        // 暂停自动折叠，分别验收原始 outbox 与手动折叠后的汇总。
+        let sweeper = observation.inner.rolling_sweeper.lock().take().unwrap();
+        sweeper.abort();
+        assert!(sweeper.await.unwrap_err().is_cancelled());
+        let mut ingress = observation.observe_ingress(IngressStart {
+            id: "full".into(),
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            protocol: "responses".into(),
+        });
+        ingress.set_authenticated_project("project", "project");
+        ingress.set_authenticated_cli("operator");
+        let run = ingress.admit(
+            RunStart {
+                id: "full".into(),
+                principal: "owner".into(),
+                api_key_id: Some("key".into()),
+                api_key_name: None,
+                route_id: "route".into(),
+                model_display_name: None,
+                ingress_protocol: "responses".into(),
+            },
+            facts(Vec::new()),
+        );
+        run.record(flow_turn_started("turn"));
+        observation.flush().await?;
+        let permits: Vec<_> =
+            std::iter::from_fn(|| observation.inner.writer.clone().try_reserve_owned().ok())
+                .collect();
+        assert_eq!(observation.inner.writer.capacity(), 0);
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..500 {
+            let run = run.clone();
+            tasks.spawn(async move {
+                let id = format!("attempt-{i}");
+                run.record(flow_attempt_started("turn", &id));
+                let mut finish = flow_attempt_finished("turn", &id, "completed");
+                if let RunEvent::TargetAttemptFinished {
+                    amounts,
+                    duration_ms,
+                    ..
+                } = &mut finish
+                {
+                    *duration_ms = i + 3;
+                    *amounts = Some(AttemptAmounts {
+                        cost_basis: CostBasis::Usage,
+                        cost: None,
+                        billing: Some(BillingOutcome::Charged(Amount {
+                            usd_nanos: 5,
+                            custom_nanos: Some(7),
+                        })),
+                    });
+                }
+                run.record_settled(finish).await.unwrap();
+            });
+        }
+        tasks.join_all().await;
+        assert!(run.inner.gap.load(Ordering::Acquire));
+        drop(permits);
+        observation.flush().await?;
+        let totals:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT count(*),coalesce(sum(billing_custom_nanos),0)::bigint,(SELECT count(*) FROM spend_ledgers WHERE spent_custom_nanos=3500),(SELECT count(*) FROM stats_rollup_outbox WHERE source_kind=3),(SELECT coalesce(sum((payload->>'billing_custom_nanos')::bigint),0)::bigint FROM stats_rollup_outbox WHERE source_kind=3) FROM billing_entries").fetch_one(&pool).await?;
+        eprintln!("gap=true entries/nanos/ledgers/outbox/nanos={totals:?}");
+        assert_eq!(totals, (500, 3500, 3, 500, 3500));
+        let matched:i64 = sqlx::query_scalar("SELECT count(*) FROM stats_rollup_outbox WHERE source_kind=3 AND (payload->>'duration_ms')::bigint = 3 + split_part(source_id,'-',2)::bigint").fetch_one(&pool).await?;
+        assert_eq!(matched, 500);
+        let worker = crate::pg18::rollup_worker::StatsRollupWorker::from_pool(pool.clone());
+        while worker.fold_once().await? != 0 {}
+        let total: i64 = sqlx::query_scalar(
+            "SELECT SUM(billing_custom_nanos)::bigint FROM usage_rollups_15m WHERE scope='global'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(total, 3500);
+        drop(run);
+        observation.shutdown().await;
         Ok(())
     }
 

@@ -123,8 +123,9 @@ impl TextRetrievalService<'_> {
                         reasoning_tokens: Some(0),
                         ..Default::default()
                     });
-                    attempt.finish("completed", Some(200), None, None, None);
+                    let settlement = attempt.complete(Some(200), None).await;
                     ready.attempt.success().await;
+                    settlement.map_err(|_| Error::internal())?;
                     return Ok(response);
                 }
                 Err(task_err) => {

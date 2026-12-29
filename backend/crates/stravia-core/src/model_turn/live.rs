@@ -2304,7 +2304,7 @@ async fn drive_vendor_attempt(
                         &mut first_token_ms,
                     )
                     .await;
-                if let Some(first_token_ms) = published {
+                if published.is_some() {
                     if policy.context.allows_cache_affinity() {
                         gateway
                             .cache_affinity
@@ -2318,7 +2318,6 @@ async fn drive_vendor_attempt(
                     }
                     policy.record_success(&target).await;
                     lifecycle.complete();
-                    attempt.finish("completed", None, None, Some(first_token_ms), None);
                 }
                 return;
             }
@@ -2330,10 +2329,9 @@ async fn drive_vendor_attempt(
                         &mut first_token_ms,
                     )
                     .await;
-                if let Some(first_token_ms) = published {
+                if published.is_some() {
                     policy.record_success(&target).await;
                     lifecycle.complete();
-                    attempt.finish("completed", None, None, Some(first_token_ms), None);
                 }
                 return;
             }

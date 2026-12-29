@@ -8040,6 +8040,7 @@ name = "stravia-observation"
 version = "0.8.5"
 dependencies = [
  "anyhow",
+ "async-channel",
  "async-trait",
  "aws-lc-rs",
  "axum",

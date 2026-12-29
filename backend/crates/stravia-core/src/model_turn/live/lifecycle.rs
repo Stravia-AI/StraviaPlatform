@@ -143,15 +143,11 @@ impl<'a> OutputLifecycle<'a> {
             self.operation_cancellation,
             self.deadline,
             Ok(event),
+            Some((attempt, timing, first_commit)),
         )
         .await;
         match result {
-            Ok(()) => {
-                if first_commit {
-                    attempt.record_first_token();
-                }
-                Some(timing)
-            }
+            Ok(()) => Some(timing),
             Err(error) => {
                 attempt.finish("interrupted", None, Some(error.code.clone()), None, None);
                 if first_commit && let Some(ready) = self.ready.take() {
@@ -768,6 +764,7 @@ impl Operation<'_, '_> {
             self.lifecycle.operation_cancellation,
             self.lifecycle.deadline,
             Ok(CanonicalEvent::Delta(delta)),
+            None,
         )
         .await
         .map_err(|error| AttemptFailure::terminal(error.code, error.message))?;
@@ -783,6 +780,7 @@ async fn send_vendor_output(
     operation_cancellation: &stravia_runtime_contract::CancellationToken,
     deadline: &Deadline,
     event: Result<CanonicalEvent, ModelTurnError>,
+    terminal: Option<(&AttemptObservation, i64, bool)>,
 ) -> Result<(), ModelTurnError> {
     let permit = tokio::select! {
         biased;
@@ -805,6 +803,21 @@ async fn send_vendor_output(
     let guard = publication.write_fence().await.map_err(|_| {
         ModelTurnError::new("cancelled", "Vendor result can no longer be published")
     })?;
+    // 已通过取消检查并持有发布权后才计费。流式调用方也不能提前看到成功终态。
+    if let Some((attempt, timing, first_commit)) = terminal {
+        attempt.record_first_token();
+        if attempt.complete(None, Some(timing)).await.is_err() {
+            let error = ModelTurnError::new("billing_failed", "Billing commit not confirmed");
+            // 首次发布失败由 ready 通知，只有已交付流需要错误终态。
+            if !first_commit {
+                permit.send(VendorPublishedResult {
+                    result: Err(error.clone()),
+                    publication: publication.clone(),
+                });
+            }
+            return Err(error);
+        }
+    }
     permit.send(VendorPublishedResult {
         result: event,
         publication: publication.clone(),

@@ -1114,8 +1114,9 @@ impl AudioSpeechService {
             ..Default::default()
         };
         attempt.confirm_confirmed_usage(confirmed);
-        attempt.finish("completed", Some(200), None, None, None);
+        let settlement = attempt.complete(Some(200), None).await;
         worker.success().await;
+        settlement.map_err(|_| AudioSpeechError::internal("Billing commit not confirmed"))?;
         turn_obs.finish("completed");
         Ok(SpeechArtifactResult {
             artifact_id,
@@ -1248,8 +1249,10 @@ impl AudioSpeechService {
                     ..Default::default()
                 };
                 attempt.confirm_confirmed_usage(confirmed);
-                attempt.finish("completed", Some(200), None, first_byte_ms, None);
+                let settlement = attempt.complete(Some(200), first_byte_ms).await;
                 worker.success().await;
+                settlement
+                    .map_err(|_| AudioSpeechError::internal("Billing commit not confirmed"))?;
                 turn_obs.finish("completed");
                 if let Some(mut fin) = run_finalizer.take() {
                     fin.finish("completed", true, None);
@@ -1996,8 +1999,20 @@ async fn drive_committed_tts_stream(
         ..Default::default()
     };
     attempt.confirm_confirmed_usage(confirmed);
-    attempt.finish("completed", Some(200), None, first_chunk_ms, None);
+    let settlement = attempt.complete(Some(200), first_chunk_ms).await;
     worker.success().await;
+    if settlement.is_err() {
+        turn_obs.finish("failed");
+        if let Some(mut fin) = run_finalizer.take() {
+            fin.finish("failed", true, Some("billing_failed".into()));
+        }
+        let _ = tx
+            .send(Err(AudioSpeechError::internal(
+                "Billing commit not confirmed",
+            )))
+            .await;
+        return;
+    }
     turn_obs.finish("completed");
     if let Some(mut fin) = run_finalizer.take() {
         fin.finish("completed", true, None);

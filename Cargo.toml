@@ -73,6 +73,7 @@ wasmprinter = "=0.264.0"
 wat = "=1.264.0"
 serde-saphyr = "3"
 json5 = "1"
+async-channel = "2.5.0"
 async-trait = "0.1"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-appender = "0.2"

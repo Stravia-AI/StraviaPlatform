@@ -1218,9 +1218,18 @@ async fn execute_transcription_on_route(
                     } else {
                         attempt.record_unreported_usage();
                     }
-                    attempt.finish("completed", Some(200), None, None, None);
-                    turn_guard.finish("completed");
+                    let settlement = attempt.complete(Some(200), None).await;
                     ready.attempt.success().await;
+                    if settlement.is_err() {
+                        turn_guard.finish("failed");
+                        return Err((
+                            AudioTranscriptionError::Internal(
+                                "Billing commit not confirmed".into(),
+                            ),
+                            cleanup,
+                        ));
+                    }
+                    turn_guard.finish("completed");
 
                     return Ok(RouteExecutionOutcome::Complete {
                         completed: CompletedTranscription {
@@ -1464,13 +1473,7 @@ async fn execute_transcription_on_route(
                             })
                         });
 
-                        let _ = sse_tx
-                            .send(Ok(TranscriptionSseEvent::Done {
-                                text: final_text,
-                                usage: usage_json,
-                            }))
-                            .await;
-
+                        let mut committed = true;
                         if let Some(attempt) = guard.attempt.take() {
                             if effective_duration_ms.is_some() {
                                 attempt.confirm_confirmed_usage(ConfirmedUsage {
@@ -1480,20 +1483,37 @@ async fn execute_transcription_on_route(
                             } else {
                                 attempt.record_unreported_usage();
                             }
-                            attempt.finish("completed", Some(200), None, None, None);
+                            committed = attempt.complete(Some(200), None).await.is_ok();
                         }
+                        let (status, result) = if committed {
+                            (
+                                "completed",
+                                Ok(TranscriptionSseEvent::Done {
+                                    text: final_text,
+                                    usage: usage_json,
+                                }),
+                            )
+                        } else {
+                            (
+                                "failed",
+                                Err(AudioTranscriptionError::Internal(
+                                    "Billing commit not confirmed".into(),
+                                )),
+                            )
+                        };
+                        let _ = sse_tx.send(result).await;
                         if let Some(obs) = guard.observer.take() {
                             obs.record(RunEvent::ModelTurnFinished {
                                 retention_detached: false,
                                 model_turn_id: guard.model_turn_id.clone(),
-                                status: "completed".to_owned(),
+                                status: status.to_owned(),
                             });
                             obs.finish(RunOutcome {
                                 client_output_committed: true,
                                 delivery: None,
                                 delivery_completed_at: Some(chrono::Utc::now().timestamp_millis()),
-                                status: "completed".to_owned(),
-                                terminal_reason: None,
+                                status: status.to_owned(),
+                                terminal_reason: (!committed).then(|| "billing_failed".into()),
                                 generation_node_id: None,
                                 generation_root_id: None,
                             });

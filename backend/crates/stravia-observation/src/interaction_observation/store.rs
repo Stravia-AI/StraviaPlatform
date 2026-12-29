@@ -3210,24 +3210,9 @@ impl ObservationStore {
                         .bind(now).bind(attrs).bind(rid).bind(iid).fetch_one(&mut *tx).await?;
                     let first_finish: bool = sqlx::query_scalar("UPDATE inference_run_observations SET status=$1,terminal_reason=CASE WHEN status='running' OR (status='waiting_client' AND $1='interrupted') THEN 'process_restarted' ELSE terminal_reason END,finished_at=CASE WHEN status='running' THEN COALESCE(finished_at,$2) ELSE finished_at END,background_active=0,last_event_sequence=$3,stats_rolled_up=TRUE WHERE id=$4 RETURNING NOT OLD.stats_rolled_up").bind(status).bind(now).bind(seq).bind(rid).fetch_one(&mut *tx).await?;
                     affected.insert(iid.clone(), seq);
-                    let attempts: Vec<(String, Option<String>)> = sqlx::query_as("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'process_restarted'),finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3 RETURNING id,cost_basis").bind(now).bind(seq).bind(rid).fetch_all(&mut *tx).await?;
-                    for (attempt, basis) in attempts {
-                        // 只沿用开始时的成本基准，不推断金额或用户账单。
-                        let cost_basis = match basis {
-                            Some(value) => serde_json::from_value(Value::String(value))?,
-                            None => CostBasis::Untracked,
-                        };
-                        spend::postgres(
-                            &mut tx,
-                            &attempt,
-                            &AttemptAmounts {
-                                cost_basis,
-                                cost: None,
-                                billing: None,
-                            },
-                        )
-                        .await?;
-                    }
+                    // 恢复只有展示状态，没有结算事实。不能抢占另一副本尚在提交的幂等键，
+                    // 也不能为同一次尝试额外生成一条成本未知的 outbox。
+                    sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'process_restarted'),finished_at=COALESCE(finished_at,$1),last_event_sequence=$2 WHERE status='running' AND run_id=$3").bind(now).bind(seq).bind(rid).execute(&mut *tx).await?;
                     if first_finish {
                         sqlx::query(include_str!("store/run_rollup.sql"))
                             .bind(rid)
@@ -4209,6 +4194,7 @@ async fn finish_model_turn_sqlite(
 // 独立终态与合并终态使用同一份 RETURNING 快照。
 type StoredUsage = (
     bool,
+    Option<chrono::NaiveDate>,
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -4227,11 +4213,22 @@ macro_rules! rollover {
     };
     (Postgres,$tx:expr,$id:expr,$state:expr) => {};
 }
+macro_rules! settlement_day {
+    (Sqlite) => {
+        "NULL"
+    };
+    (Postgres) => {
+        "partition_day"
+    };
+}
 macro_rules! settle_attempt {
-    (Sqlite,$tx:expr,$id:expr,$amounts:expr) => {};
-    (Postgres,$tx:expr,$id:expr,$amounts:expr) => {
-        if let Some(amounts) = $amounts {
-            spend::postgres($tx, $id, amounts).await?;
+    (Sqlite,$tx:expr,$id:expr,$amounts:expr,$row:expr) => {};
+    (Postgres,$tx:expr,$id:expr,$amounts:expr,$row:expr) => {
+        if super::writer::DISPLAY_ONLY.try_with(|_| ()).is_err()
+            && let Some(amounts) = $amounts
+            && let Some((_, Some(day), ..)) = $row.as_ref()
+        {
+            spend::postgres($tx, $id, *day, amounts).await?;
         }
     };
 }
@@ -4252,7 +4249,7 @@ macro_rules! finish_attempt {
         } = event else { anyhow::bail!("attempt settlement requires a terminal attempt") };
             let usage=usage.as_ref();
             macro_rules! returning {
-                ($update:literal) => {concat!($update," RETURNING usage_recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms")};
+                ($update:literal) => {concat!($update," RETURNING usage_recorded,",settlement_day!($backend),",input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms")};
             }
             let sql=match (amounts.is_some(),usage.is_some()) {
                 (true,true)=>returning!($all), (true,false)=>returning!($cost),
@@ -4297,11 +4294,11 @@ macro_rules! finish_attempt {
             }
 
             let row=query.bind(seq).bind(attempt_id).fetch_optional(&mut *tx).await?;
-            if row.is_some(){settle_attempt!($backend,&mut *tx,attempt_id,amounts);}
+            settle_attempt!($backend,&mut *tx,attempt_id,amounts,row);
             if row.as_ref().is_some_and(|row| row.0) && let Some(sink) = super::attempt_usage::sink() {
                 Box::pin(super::AttemptUsageTx::$backend(tx).deliver(sink.as_ref(), attempt_id, seq, now)).await?;
             }
-            Ok(row.and_then(|(recorded,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms)| recorded.then(|| ConfirmedUsage {
+            Ok(row.and_then(|(recorded,_,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms)| recorded.then(|| ConfirmedUsage {
                 input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,coverage:usage.and_then(|v|v.coverage.clone()),
             })))
         }
