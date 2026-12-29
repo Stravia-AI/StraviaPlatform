@@ -64,6 +64,9 @@ tasks:
     desc: Install the locked Bun workspace dependencies.
     # 并行构建分支共享 node_modules，单次调用内必须只安装一次。
     run: once
+    preconditions:
+      - sh: test -f frontend/stravia-webui/vendor/dawnroof-ui/tokens/tokens.css
+        msg: Run git submodule update --init --recursive before installing WebUI dependencies.
     # The run launcher also routes dependency lifecycle scripts through Bun.
     cmds:
       - bun --bun run bun ci
@@ -151,6 +154,10 @@ tasks:
       - frontend/stravia-webui/src/**/*
       - exclude: frontend/stravia-webui/src/lib/paraglide/**/*
       - frontend/stravia-webui/static/**/*
+      - exclude: frontend/stravia-webui/static/appearance-init.js
+      - frontend/stravia-webui/vendor/dawnroof-ui/src/**/*
+      - frontend/stravia-webui/vendor/dawnroof-ui/tokens/**/*
+      - frontend/stravia-webui/vendor/dawnroof-ui/assets/**/*
       - frontend/stravia-webui/messages/*.json
       - frontend/stravia-webui/project.inlang/**/*
       - frontend/stravia-webui/scripts/compile-i18n.ts

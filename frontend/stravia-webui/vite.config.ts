@@ -114,7 +114,7 @@ export function extensionTailwindSourcePlugin(extDir: string, appCssPath: string
   return {
     name: 'stravia-extension-tailwind-source',
     enforce: 'pre',
-    transform(code, id) {
+    transform(this: void, code: string, id: string) {
       const cleanId = id.split('?', 1)[0]?.replaceAll('\\', '/')
       if (cleanId !== normalizedAppCss) return null
       const tokens = /@import\s+['"]@dawnroof\/ui\/tokens['"];/
