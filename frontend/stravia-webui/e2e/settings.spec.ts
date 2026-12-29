@@ -546,12 +546,12 @@ test('settings fields align in wide containers and stack in narrow containers', 
   const retention = await boxOf(page, '#log-retention')
   const clientAddress = await boxOf(page, '#artifact-client-base-url')
   expect(Math.abs(retention.width - 112)).toBeLessThan(1)
-  expect(Math.abs(dataPanel.right - retention.right)).toBeLessThan(1.5)
+  expect(Math.abs(dataPanel.right - panelInset - retention.right)).toBeLessThan(1.5)
   // Free-text rows stack: the title sits above a control that fills the panel's inner width.
   const clientAddressLabel = await boxOf(page, 'label[for="artifact-client-base-url"]')
   expect(clientAddressLabel.bottom).toBeLessThanOrEqual(clientAddress.y)
-  expect(Math.abs(clientAddress.x - dataPanel.x)).toBeLessThan(1.5)
-  expect(Math.abs(dataPanel.right - clientAddress.right)).toBeLessThan(1.5)
+  expect(Math.abs(clientAddress.x - dataPanel.x - panelInset)).toBeLessThan(1.5)
+  expect(Math.abs(dataPanel.right - panelInset - clientAddress.right)).toBeLessThan(1.5)
 
   await page.route('**/api/v1/settings/outbound-proxy/system', (route) =>
     route.fulfill({ json: { data: { source: 'os', detected_url: null } } }),
@@ -594,8 +594,8 @@ test('settings fields align in wide containers and stack in narrow containers', 
     .boundingBox()
     .then((box) => box!)
   expect(Math.abs(addProxy.x + addProxy.width - networkPanel.right)).toBeLessThan(1.5)
-  expect(Math.abs(systemTitle.x - networkPanel.x)).toBeLessThan(1.5)
-  expect(Math.abs(networkPanel.right - (savedMore.x + savedMore.width))).toBeLessThan(1.5)
+  expect(Math.abs(systemTitle.x - networkPanel.x - panelInset)).toBeLessThan(1.5)
+  expect(Math.abs(networkPanel.right - panelInset - (savedMore.x + savedMore.width))).toBeLessThan(1.5)
   expect(Math.abs(systemProbe.x - savedProbe.x)).toBeLessThan(1.5)
 
   await page.setViewportSize({ width: 500, height: 900 })

@@ -1217,6 +1217,40 @@ test('A project can deny its last model and persist an empty allowlist', async (
 })
 
 const effective = projectCapabilitiesFixture(project.id)
+test('project media selectors support keyboard selection and switching audio mode', async ({ page }) => {
+  const data = projectCapabilitiesFixture(project.id, true)
+  for (const kind of ['image', 'audio'] as const) {
+    const config = data.media_understanding[kind]
+    Object.assign(config, {
+      mode: 'override',
+      override: { mode: 'override', config: { enabled: true, model_id: modelId, thinking_level: null } },
+      global_enabled: true,
+    })
+    Object.assign(config.effective, {
+      enabled: true,
+      state: 'available',
+      model_id: modelId,
+      eligible_models: [
+        { id: modelId, display_name: modelName, model_id: modelId, supported_thinking_levels: ['low', 'high'] },
+      ],
+    })
+  }
+  await page.route('**/api/v1/projects/team/capabilities', (route) => route.fulfill({ json: { data } }))
+  await page.goto('/projects/team/features/media-understanding')
+  for (const id of ['proj-mu-img-thinking', 'proj-mu-aud-thinking']) {
+    const trigger = page.locator(`#${id}`)
+    await trigger.press('Enter')
+    await page.keyboard.press('End')
+    await page.keyboard.press('Enter')
+    await expect(trigger).toHaveText('high')
+  }
+  const mode = page.locator('#proj-mu-aud-exec-mode')
+  await mode.click()
+  await page.getByRole('option', { name: 'STT transcription bridge' }).click()
+  await expect(mode).toHaveText('STT transcription bridge')
+  await expect(page.locator('#proj-mu-aud-stt-route')).toBeVisible()
+})
+
 const inherited = effective.web_fetch
 const generation = effective.media_generation.image
 

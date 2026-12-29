@@ -30,6 +30,7 @@ import ProjectFeatureSection from '#lib/components/project-feature-section.svelt
 import SearchCombobox from '#lib/components/search-combobox.svelte'
 import * as Alert from '#lib/components/ui/alert/index.js'
 import { Button } from '#lib/components/ui/button/index.js'
+import * as Select from '#lib/components/ui/select/index.js'
 import * as Field from '#lib/components/ui/field/index.js'
 import { Input } from '#lib/components/ui/input/index.js'
 import { Skeleton } from '#lib/components/ui/skeleton/index.js'
@@ -578,15 +579,15 @@ async function saveMediaGenerationSpeech(): Promise<void> {
             </Field.Field>
             <Field.Field>
               <Field.Label for="proj-mu-img-thinking">{m.projects_features_thinking_level()}</Field.Label>
-              <select
-                id="proj-mu-img-thinking"
-                bind:value={muImgThinking}
-                class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
-                <option value="">{m.projects_features_select_thinking()}</option>
-                {#each imageThinkingLevels as level (level)}
-                  <option value={level}>{level}</option>
-                {/each}
-              </select>
+              <Select.Root type="single" bind:value={muImgThinking}>
+                <Select.Trigger id="proj-mu-img-thinking" class="w-full">
+                  {muImgThinking || m.projects_features_select_thinking()}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Item value="" label={m.projects_features_select_thinking()} />
+                  {#each imageThinkingLevels as level (level)}<Select.Item value={level} label={level} />{/each}
+                </Select.Content>
+              </Select.Root>
             </Field.Field>
           </div>
         {/if}
@@ -607,13 +608,18 @@ async function saveMediaGenerationSpeech(): Promise<void> {
           <div class="mt-4 grid gap-4">
             <Field.Field>
               <Field.Label for="proj-mu-aud-exec-mode">{m.projects_features_audio_mode()}</Field.Label>
-              <select
-                id="proj-mu-aud-exec-mode"
-                bind:value={muAudExecMode}
-                class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
-                <option value="native_inference">{m.projects_features_audio_mode_native()}</option>
-                <option value="stt_bridge">{m.projects_features_audio_mode_stt_bridge()}</option>
-              </select>
+              <Select.Root type="single" bind:value={muAudExecMode}>
+                <Select.Trigger id="proj-mu-aud-exec-mode" class="w-full">
+                  {muAudExecMode === 'stt_bridge'
+                    ? m.projects_features_audio_mode_stt_bridge()
+                    : m.projects_features_audio_mode_native()}
+                </Select.Trigger>
+                <Select.Content>
+                  <Select.Item value="native_inference" label={m.projects_features_audio_mode_native()} /><Select.Item
+                    value="stt_bridge"
+                    label={m.projects_features_audio_mode_stt_bridge()} />
+                </Select.Content>
+              </Select.Root>
             </Field.Field>
 
             <div class="grid gap-4 @lg/feature:grid-cols-2">
@@ -632,15 +638,15 @@ async function saveMediaGenerationSpeech(): Promise<void> {
               </Field.Field>
               <Field.Field>
                 <Field.Label for="proj-mu-aud-thinking">{m.projects_features_thinking_level()}</Field.Label>
-                <select
-                  id="proj-mu-aud-thinking"
-                  bind:value={muAudThinking}
-                  class="h-8 w-full min-w-0 rounded-lg border border-input bg-background px-2 text-sm">
-                  <option value="">{m.projects_features_select_thinking()}</option>
-                  {#each audioThinkingLevels as level (level)}
-                    <option value={level}>{level}</option>
-                  {/each}
-                </select>
+                <Select.Root type="single" bind:value={muAudThinking}>
+                  <Select.Trigger id="proj-mu-aud-thinking" class="w-full">
+                    {muAudThinking || m.projects_features_select_thinking()}
+                  </Select.Trigger>
+                  <Select.Content>
+                    <Select.Item value="" label={m.projects_features_select_thinking()} />
+                    {#each audioThinkingLevels as level (level)}<Select.Item value={level} label={level} />{/each}
+                  </Select.Content>
+                </Select.Root>
               </Field.Field>
             </div>
 
