@@ -73,9 +73,31 @@ export function turnPath(end?: Turn) {
   return path.reverse()
 }
 
+export function shortcutTarget(path: Turn[], current: string | undefined, key: string, shift: boolean) {
+  const index = path.findIndex((turn) => turn.item.id === current)
+  // 活跃列表可以定位到主路径以外的分支；此时从当前路径末尾继续。
+  const start = index < 0 ? path.length - 1 : index
+  if (key === '[' || key === ']') return path[start + (key === '[' ? -1 : 1)]?.item.id
+  for (let n = 1; n <= path.length; n++) {
+    const offset = start + (shift ? -n : n)
+    const turn = path[((offset % path.length) + path.length) % path.length]
+    if ((key === 'e' && abnormal(turn.item)) || (key === 'f' && turn.children.length > 1)) return turn.item.id
+  }
+}
+
 export interface Capsule {
   id: string
   members: Turn[]
+}
+
+export function updateVisiblePins(
+  pins: Set<string>,
+  turns: ReadonlyMap<string, Turn>,
+  hidden: ReadonlyMap<string, Capsule>,
+) {
+  // 淘汰以完整图为准，不能用折叠或视口裁剪后的节点集合。
+  for (const id of pins) if (!turns.has(id)) pins.delete(id)
+  for (const id of turns.keys()) if (!hidden.has(id)) pins.add(id)
 }
 
 export function projectSpines(

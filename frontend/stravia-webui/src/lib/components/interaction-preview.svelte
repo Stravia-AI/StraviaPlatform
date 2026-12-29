@@ -78,6 +78,8 @@ let content = $state<HTMLDivElement | null>(null)
 let tailOverflowTop = $state(false)
 const contentId = $props.id()
 const canvasState = getInteractionCanvasState()
+// 中景保留可悬停的短预览和同一份缓存，不挂载尾部溢出观察器。
+const compact = $derived(canvasState?.zoomTier === 'summary')
 $effect(() => {
   if (open) return canvasState?.lockPreview()
 })
@@ -340,9 +342,10 @@ async function handleKeydown(event: KeyboardEvent) {
         aria-describedby={open ? contentId : undefined}>
         {#if onDismiss}{tail ? m.observation_usage_output() : m.observation_usage_input()}{:else}
           <div
-            {@attach trackTailOverflow}
+            {@attach compact ? undefined : trackTailOverflow}
             class={[
               'preview-viewport',
+              compact && 'compact',
               tail ? 'tail-preview' : 'input-preview',
               tail && tailOverflowTop && 'tail-preview-overflow',
               cardStatus === 'failed'
@@ -428,6 +431,10 @@ async function handleKeydown(event: KeyboardEvent) {
 .tail-preview {
   height: 3rem;
   justify-content: flex-end;
+}
+.preview-viewport.compact {
+  height: 2rem;
+  font-size: 0.875rem;
 }
 .tail-preview-overflow {
   mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);

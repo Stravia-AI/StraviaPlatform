@@ -19,8 +19,7 @@ let { data, selected }: NodeProps<InteractionNode> = $props()
 const canvas = getInteractionCanvasState()
 const interaction = $derived(data.interaction)
 const tier = $derived(canvas?.zoomTier ?? 'detail')
-// 小图中景仍可悬停查看原文；超过三排货架的图只保留按需入口，避免批量读取。
-const previews = $derived(tier === 'detail' || (tier === 'summary' && (canvas?.turns.size ?? 0) <= 12))
+const previews = $derived(tier !== 'overview')
 let requested = $state<'input' | 'output'>()
 function dismiss() {
   requested = undefined
@@ -42,6 +41,13 @@ const contextLabel = $derived.by(() => {
   if (events.some((event) => event.kind === 'compaction_operation')) return m.observation_compaction_operation()
   if (events.some((event) => event.kind === 'native_compaction_associated')) return m.observation_ancestry_native()
   return ''
+})
+const outputProps = $derived({
+  liveText: selected ? data.outputPreview?.text : undefined,
+  contextLabel,
+  active: selected && data.outputActive,
+  textStart: selected ? data.outputPreview?.start : 0,
+  snapshotKey: data.outputSnapshotKey,
 })
 const usage = $derived([
   [
@@ -109,6 +115,7 @@ const usage = $derived([
             summary={output ? interaction.output : interaction.input}
             separator={output ? OUTPUT_SEPARATOR : INPUT_SEPARATOR}
             {label}
+            {...output ? outputProps : {}}
             tail={output}
             emptyLabel={output ? observationEmptyOutputLabel(interaction) : m.observation_input_not_recorded()}
             onDismiss={dismiss} />
@@ -143,13 +150,9 @@ const usage = $derived([
     <InteractionPreview
       summary={interaction.output}
       separator={OUTPUT_SEPARATOR}
-      liveText={selected ? data.outputPreview?.text : undefined}
       label={m.observation_card_output()}
       emptyLabel={observationEmptyOutputLabel(interaction)}
-      {contextLabel}
-      active={selected && data.outputActive}
-      textStart={selected ? data.outputPreview?.start : 0}
-      snapshotKey={data.outputSnapshotKey}
+      {...outputProps}
       tail />
   {/if}
 </article>
@@ -230,12 +233,13 @@ const usage = $derived([
   max-width: 100%;
 }
 [data-zoom-tier='overview'] .turn {
-  font-size: 56px;
+  font-size: 48px;
   line-height: 1;
   color: inherit;
 }
 [data-zoom-tier='overview'] .status-label {
-  font-size: 24px;
+  font-size: 22px;
+  line-height: 1.15;
 }
 [data-zoom-tier='overview'] .status-dot {
   width: 20px;

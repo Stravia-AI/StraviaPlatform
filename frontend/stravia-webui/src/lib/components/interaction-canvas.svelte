@@ -24,7 +24,14 @@ import {
 import '@xyflow/svelte/dist/style.css'
 
 import { setInteractionCanvasState } from '#lib/interaction-canvas-context.js'
-import { abnormal, turnGraph, turnPath, projectSpines, type Capsule } from '#lib/interaction-spine-collapse.js'
+import {
+  shortcutTarget,
+  updateVisiblePins,
+  turnGraph,
+  turnPath,
+  projectSpines,
+  type Capsule,
+} from '#lib/interaction-spine-collapse.js'
 import InteractionCollapseNode from './interaction-collapse-node.svelte'
 import InteractionTurnRail from './interaction-turn-rail.svelte'
 import { formatLogTime } from '#lib/format.js'
@@ -442,7 +449,7 @@ async function acceptLayout(
 }
 
 function commitPlan() {
-  for (const id of graph.turns.keys()) if (!plan.hidden.has(id)) session.pins.add(id)
+  updateVisiblePins(session.pins, graph.turns, plan.hidden)
   session.hidden = plan.hidden
   committed = plan
 }
@@ -525,7 +532,7 @@ export async function focusNode(id: string, automatic = false, context = automat
       (!blockStationaryHover && !!canvasElement?.querySelector('.preview-trigger:hover')))
   if (blocked()) return
   activeTarget = automatic || context || id === selectedId ? undefined : id
-  const capsule = projection.hidden.get(id)
+  const capsule = plan.hidden.get(id) ?? projection.hidden.get(id)
   if (capsule) pin(capsule)
   const seq = ++cameraSeq
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
@@ -730,7 +737,9 @@ function shortcuts(event: KeyboardEvent) {
   if (
     event.target instanceof HTMLElement &&
     (event.target.isContentEditable ||
-      event.target.closest('input,textarea,select,[role="textbox"],[role="combobox"],[role="dialog"]'))
+      event.target.closest(
+        'input,textarea,select,[role="textbox"],[role="combobox"],[role="dialog"],[role="menu"],[role="listbox"],[data-no-shortcut]',
+      ))
   )
     return
   const key = event.key.toLowerCase()
@@ -741,16 +750,8 @@ function shortcuts(event: KeyboardEvent) {
   }
   if (!['[', ']', 'e', 'f'].includes(key) || !path.length) return
   event.preventDefault()
-  const from = path.findIndex((t) => t.item.id === (activeTarget ?? endpoint?.item.id))
-  const direction = key === '[' || event.shiftKey ? -1 : 1
-  for (let n = 1; n <= path.length; n++) {
-    const index = from + n * direction
-    if ((key === '[' || key === ']') && (index < 0 || index >= path.length)) return
-    const turn = path[(index + path.length) % path.length]
-    if ((key === 'e' && !abnormal(turn.item)) || (key === 'f' && turn.children.length < 2)) continue
-    jump(turn.item.id)
-    return
-  }
+  const target = shortcutTarget(path, activeTarget ?? endpoint?.item.id, key, event.shiftKey)
+  if (target) jump(target)
 }
 
 export async function fitAfterAllLoaded(): Promise<void> {

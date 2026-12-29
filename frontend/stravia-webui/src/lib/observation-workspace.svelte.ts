@@ -69,6 +69,7 @@ export class ObservationWorkspace {
   minRunStop = $state(0)
   minRunsFilter = $state(1)
   canvasEpoch = $state(0)
+  canvasFiltering = $state(false)
   revealedInteractions = $state.raw<ReadonlySet<string>>(new SvelteSet())
   activeFilterCount = $state(0)
   canvasRoots = $state.raw<ForestRoot[]>([])
@@ -188,6 +189,7 @@ export class ObservationWorkspace {
     this.minRunStop = snapshot.minRunStop
     this.minRunsFilter = snapshot.minRunsFilter
     this.canvasEpoch = snapshot.canvasEpoch
+    this.canvasFiltering = snapshot.canvasFiltering
     this.revealedInteractions = snapshot.revealedInteractions
     this.activeFilterCount = snapshot.activeFilterCount
     this.canvasRoots = snapshot.canvasRoots

@@ -162,6 +162,7 @@ export interface ObservationWorkspaceSnapshot {
   minRunStop: number
   minRunsFilter: number
   canvasEpoch: number
+  canvasFiltering: boolean
   revealedInteractions: ReadonlySet<string>
   activeFilterCount: number
   canvasRoots: ForestRoot[]
@@ -1300,7 +1301,6 @@ export class ObservationWorkspaceController {
   }
 
   async #reloadWindow(): Promise<void> {
-    this.#canvasEpoch++
     this.#rangeVersion += 1
     this.#resetRefreshState(true)
     this.closeInspector()
@@ -1330,6 +1330,8 @@ export class ObservationWorkspaceController {
     this.#snapshotSequence = page.snapshot_sequence
     this.#appliedSequence = Math.max(this.#appliedSequence, page.snapshot_sequence)
     if (replace) {
+      // 新快照到达前仍展示旧图，不能让旧图的可见轮次写进新会话。
+      this.#canvasEpoch++
       for (const [id, sequence] of this.#pendingRoots) {
         if (sequence <= page.snapshot_sequence) {
           this.#pendingRoots.delete(id)
@@ -1950,6 +1952,14 @@ export class ObservationWorkspaceController {
 
   #snapshot(): ObservationWorkspaceSnapshot {
     const minRunsFilter = this.#minRuns()
+    const sharedFilters = [
+      this.#providerFilter,
+      this.#workerFilter,
+      this.#modelFilter,
+      this.#apiKeyFilter,
+      this.#projectFilter,
+    ]
+    const sharedCount = sharedFilters.filter((value) => value !== 'all').length
     return {
       windowStart: this.#windowStart,
       windowEnd: this.#windowEnd,
@@ -1967,17 +1977,13 @@ export class ObservationWorkspaceController {
       minRunsFilter,
       canvasEpoch: this.#canvasEpoch,
       revealedInteractions: this.#revealedFailures,
+      canvasFiltering: sharedCount > 0 || this.#statusFilter !== 'all',
       activeFilterCount:
-        [
-          this.#providerFilter,
-          this.#workerFilter,
-          this.#modelFilter,
-          this.#apiKeyFilter,
-          this.#projectFilter,
-          ...(this.#activeTab === 'interactions' ? [this.#statusFilter] : []),
-          ...(this.#activeTab === 'client-errors' ? [this.#clientErrorTypeFilter] : []),
-          ...(this.#activeTab === 'upstream-errors' ? [this.#upstreamErrorOutcomeFilter] : []),
-        ].filter((value) => value !== 'all').length + Number(this.#activeTab === 'interactions' && minRunsFilter > 1),
+        sharedCount +
+        Number(this.#activeTab === 'interactions' && this.#statusFilter !== 'all') +
+        Number(this.#activeTab === 'interactions' && minRunsFilter > 1) +
+        Number(this.#activeTab === 'client-errors' && this.#clientErrorTypeFilter !== 'all') +
+        Number(this.#activeTab === 'upstream-errors' && this.#upstreamErrorOutcomeFilter !== 'all'),
       canvasRoots: this.#canvasView().canvasRoots,
       latestInteraction: this.#latestInteraction(),
       selectedPath: this.#selectedPath(),

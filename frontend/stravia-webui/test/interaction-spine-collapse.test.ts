@@ -1,5 +1,12 @@
 import { expect, test } from 'bun:test'
-import { projectSpines, turnGraph, turnPath, capsuleSummary } from '../src/lib/interaction-spine-collapse'
+import {
+  projectSpines,
+  turnGraph,
+  turnPath,
+  capsuleSummary,
+  shortcutTarget,
+  updateVisiblePins,
+} from '../src/lib/interaction-spine-collapse'
 import { zoomTier, contextViewport, compensateViewport } from '../src/lib/interaction-node-geometry'
 import { layoutForest } from '../src/lib/interaction-layout'
 import type { InteractionSummary } from '../src/lib/types/observation'
@@ -35,6 +42,27 @@ function chain(length: number): InteractionSummary[] {
   }))
 }
 const options = { revealed: new Set<string>(), filtering: false, pins: new Set<string>(), expandAll: false }
+test('reverse navigation falls back to the path end for an expired or off-branch highlight', () => {
+  const graph = turnGraph(chain(4))
+  const path = turnPath(graph.deepest)
+  for (const key of ['e', 'f']) expect(shortcutTarget(path, 'expired', key, true)).toBeUndefined()
+  expect(shortcutTarget(path, 'elsewhere', '[', false)).toBe('a2')
+  expect(shortcutTarget(path, 'a0', '[', false)).toBeUndefined()
+  path[3].item.failed_request = true
+  expect(shortcutTarget(path, 'elsewhere', 'e', true)).toBe('a3')
+  expect(shortcutTarget(path, 'a0', 'e', true)).toBe('a3')
+})
+test('pin retention uses the full loaded graph, not the folded or rendered subset', () => {
+  const graph = turnGraph(chain(7))
+  const pins = new Set(['expired', 'a2'])
+  const { hidden } = projectSpines(graph, options)
+  updateVisiblePins(pins, graph.turns, hidden)
+  expect([...pins].sort()).toEqual(['a0', 'a2', 'a6'])
+  const next = turnGraph(chain(10))
+  const projected = projectSpines(next, { ...options, pins })
+  expect(projected.hidden.has('a6')).toBe(false)
+  expect(projected.hidden.has('a2')).toBe(false)
+})
 test('only folds three or more ordinary turns and preserves both ends and token accounting', () => {
   expect(projectSpines(turnGraph(chain(4)), options).hidden.size).toBe(0)
   const graph = turnGraph(chain(5).reverse())

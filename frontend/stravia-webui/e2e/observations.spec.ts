@@ -5439,6 +5439,88 @@ test.describe('Interaction Observation canvas', () => {
     await expect(page).toHaveURL('/admin/logs')
   })
 
+  test('canvas ignores shortcuts inside menus and resolves a jump during collapse', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page, false, false, false, undefined, startedAt, [longCanvas()])
+    await page.goto('/logs')
+    await expect(page.locator('[data-id="turn-30"] .preview-trigger').first()).toBeVisible()
+    await page.getByRole('button', { name: 'More actions' }).click()
+    const menu = page.getByRole('menu')
+    await expect(menu).toBeVisible()
+    const before = await viewportTransform(page)
+    await menu.press('[')
+    expect(await viewportTransform(page)).toEqual(before)
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Expand all', exact: true }).click()
+    await expect(page.locator('.turn-rail button')).toHaveCount(30)
+    // 同一任务内先提交收起请求，再点击仍在屏幕上的旧轨道，worker 此时尚不能回传布局。
+    await page.evaluate(async () => {
+      document.querySelector<HTMLButtonElement>('.spine-controls button')!.click()
+      await Promise.resolve()
+      document.querySelector<HTMLButtonElement>('.turn-rail button[title^="Code 6 ·"]')!.click()
+    })
+    const target = page.locator('[data-id="turn-6"]')
+    await expect(target.locator('article')).toHaveClass(/node-selected/)
+    await expect(target).toBeInViewport()
+  })
+
+  test('overview preserves live output on demand and fits historical failure content', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page, false, false, false, undefined, startedAt, [longCanvas()])
+    await installPersistentObservationStream(page)
+    await page.goto('/logs?interaction=turn-30')
+    const inspector = page.getByRole('complementary', { name: 'Observation details' })
+    await expect(inspector).toBeVisible()
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    await expect(page.locator('.observation-canvas')).toHaveAttribute('data-zoom-tier', 'overview')
+    const block = {
+      block_id: 'zoom',
+      interaction_id: 'turn-30',
+      run_id: 'run-turn-30',
+      kind: 'client_visible_content_delta',
+      model_turn_id: 'turn',
+      attempt_id: 'attempt',
+      occurred_at: startedAt + 299000,
+      revision: 1,
+      text: 'Live until committed',
+    }
+    await sendObservation(page, 'live_content', block)
+    await expect(inspector.getByRole('log')).toContainText(block.text)
+    await page.locator('[data-id="turn-30"]').getByRole('button', { name: 'Model output' }).click()
+    await expect(page.getByRole('tooltip')).toContainText(block.text)
+    const issue = page.locator('[data-id="turn-19"] article')
+    await expect(issue.locator('.historical-failure-label')).toBeVisible()
+    expect(
+      await issue.evaluate((card) => {
+        const duration = card.querySelector<HTMLElement>('.duration')!
+        return (
+          duration.offsetTop + duration.offsetHeight + parseFloat(getComputedStyle(card).paddingBottom) <=
+          card.offsetHeight
+        )
+      }),
+    ).toBe(true)
+  })
+
+  test('summary remains stable as SSE adds the thirteenth interaction', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const fixture = await installObservationFixture(page)
+    for (const n of [11, 12])
+      fixture.addInteraction(
+        interaction(`item-${n}`, `root-${n}`, null, `More ${n}`, routeIds.atlas, 'completed', 240000 + n),
+      )
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const atlas = node(page, 'Atlas', 'completed')
+    await expect(atlas.locator('article')).toHaveAttribute('data-zoom-tier', 'summary')
+    const input = atlas.getByRole('button', { name: 'User input' })
+    await expect(input).toContainText('Atlas user question')
+    emitNova(fixture)
+    await expect(page.getByRole('button', { name: '3 active' })).toBeVisible()
+    await expect(atlas.locator('article')).toHaveAttribute('data-zoom-tier', 'summary')
+    await expect(input).toContainText('Atlas user question')
+  })
+
   test('long canvas folds branches, expands through rail and keyboard, and unloads distant previews', async ({
     page,
   }) => {

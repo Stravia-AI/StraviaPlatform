@@ -1115,6 +1115,55 @@ describe('selected detail catch-up', () => {
 })
 
 describe('canvas derivations', () => {
+  test('canvas epoch changes only with an accepted replacement, including unchanged topology', async () => {
+    const page = forestPage([root('r', [summary('old')])])
+    let next = deferred<ForestPage>()
+    const h = harness({ forest: () => next.promise })
+    next.resolve(page)
+    await h.controller.start()
+    for (const reload of [
+      () => h.controller.changeWindow(1),
+      () => h.controller.refreshAnchor(),
+      () => h.controller.applyFilters({ modelFilter: 'Code' }),
+      () => h.controller.applyFilters({ modelFilter: 'all' }),
+      () => h.controller.refreshData(),
+    ]) {
+      const epoch = h.snap().canvasEpoch
+      next = deferred<ForestPage>()
+      const pending = reload()
+      expect(h.snap().canvasEpoch).toBe(epoch)
+      next.resolve(page)
+      await pending
+      expect(h.snap().canvasEpoch).toBe(epoch + 1)
+    }
+    h.controller.dispose()
+  })
+
+  test('canvas filtering excludes root thresholds and error-only filters across tabs', async () => {
+    const h = harness()
+    await h.controller.start()
+    expect(h.snap().canvasFiltering).toBe(false)
+    await h.controller.applyFilters({ minRunStop: 0 })
+    await h.controller.tabChanged('client-errors')
+    await h.controller.applyFilters({ clientErrorTypeFilter: 'rejected' })
+    expect(h.snap().activeFilterCount).toBe(1)
+    expect(h.snap().canvasFiltering).toBe(false)
+    await h.controller.tabChanged('interactions')
+    for (const key of [
+      'providerFilter',
+      'workerFilter',
+      'modelFilter',
+      'apiKeyFilter',
+      'projectFilter',
+      'statusFilter',
+    ]) {
+      await h.controller.applyFilters({ [key]: 'value' })
+      expect(h.snap().canvasFiltering).toBe(true)
+      await h.controller.applyFilters({ [key]: 'all' })
+      expect(h.snap().canvasFiltering).toBe(false)
+    }
+    h.controller.dispose()
+  })
   test('latest interaction prefers a running chain over a newer finished one', async () => {
     const h = harness({
       forest: () =>
