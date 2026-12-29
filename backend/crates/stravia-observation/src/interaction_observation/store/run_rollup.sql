@@ -8,10 +8,10 @@ WITH run AS (
            AND NOT r.rejected_before_target AS terminal
     FROM inference_run_observations r
     JOIN interaction_observations i ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id)
-    WHERE r.id=$1 AND r.finished_at IS NOT NULL
+    WHERE r.id=$1 AND r.partition_day=$2 AND r.finished_at IS NOT NULL
 ), attempts AS MATERIALIZED (
     SELECT a.* FROM target_attempt_observations a JOIN run r
-      ON (a.partition_day,a.run_id)=(r.partition_day,r.id)
+      ON (a.partition_day,a.run_id)=(r.partition_day,r.id) WHERE a.partition_day=$2
 ), evidence AS (
     SELECT r.*, EXISTS (
         SELECT FROM attempts f JOIN attempts s ON f.model_turn_id=s.model_turn_id
@@ -43,4 +43,4 @@ SELECT 2,t.id,date_bin('15 minutes',t.started_at,timestamptz 'epoch'),
            'api_key_id',CASE WHEN r.cli_user_id IS NULL THEN t.api_key_id END,
            'project_id',CASE WHEN r.cli_user_id IS NULL THEN t.project_id END)
 FROM run r JOIN model_turn_observations t ON (t.partition_day,t.run_id)=(r.partition_day,r.id)
-WHERE t.finished_at IS NOT NULL
+WHERE t.partition_day=$2 AND t.finished_at IS NOT NULL

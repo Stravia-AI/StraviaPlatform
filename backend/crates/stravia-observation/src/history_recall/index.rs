@@ -583,46 +583,58 @@ pub(crate) async fn index_postgres_on(
     interaction: &str,
     partition: Option<chrono::NaiveDate>,
 ) -> anyhow::Result<bool> {
+    use crate::interaction_observation::{eligible_on, partition};
     use crate::pg18::history_search::{BATCH, InteractionKey, PgTsvectorSearchBackend};
-    let day = if partition.is_some() {
-        " AND i.partition_day=$2"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT i.partition_day,i.principal FROM interaction_observations i WHERE i.id=$1{day} AND ({})",
-        crate::interaction_observation::eligible_for(
-            "i",
-            Some(if partition.is_some() {
-                "$2"
-            } else {
-                "i.partition_day"
-            })
-        )
-    );
-    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(interaction);
-    if let Some(day) = partition {
-        query = query.bind(day);
+    let mut tx = pool.begin().await?;
+    sqlx::query(crate::pg18::CUSTOM_PLAN)
+        .execute(&mut *tx)
+        .await?;
+    // 命中但不符合检索条件也有可信的分区日，不应当作提示失效重扫全历史。
+    let mut key: Option<(chrono::NaiveDate, String, bool)> = None;
+    for hint in partition::candidates(interaction) {
+        // 分日对账传递的是确定的日期，不得回退到其他分区的同名交互。
+        let hint = partition.or(hint);
+        let sql = format!(
+            "SELECT i.partition_day,i.principal,({}) FROM interaction_observations i WHERE i.id=$1 AND ($2::date IS NULL OR i.partition_day=$2)",
+            eligible_on(
+                "i",
+                if hint.is_some() {
+                    "$2"
+                } else {
+                    "i.partition_day"
+                }
+            )
+        );
+        key = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(interaction)
+            .bind(hint)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if key.is_some() || partition.is_some() {
+            break;
+        }
     }
-    let key: Option<(chrono::NaiveDate, String)> = query.fetch_optional(pool).await?;
-    let Some((day, principal)) = key else {
-        let mut tx = pool.begin().await?;
-        for table in ["history_search_segments", "history_search_interactions"] {
-            let filter = if partition.is_some() {
-                " AND partition_day=$2"
-            } else {
-                ""
-            };
-            let sql = format!("DELETE FROM {table} WHERE interaction_id=$1{filter}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(interaction);
-            if let Some(day) = partition {
-                query = query.bind(day);
-            }
-            query.execute(&mut *tx).await?;
+    let Some((day, principal, true)) = key else {
+        // 只有未指定日期且回退后仍找不到交互时，才在所有日期清理孤立的索引。
+        let day = key.map(|(day, _, _)| day).or(partition);
+        for sql in [
+            "DELETE FROM history_search_segments WHERE interaction_id=$1 AND ($2::date IS NULL OR partition_day=$2)",
+            "DELETE FROM history_search_interactions WHERE interaction_id=$1 AND ($2::date IS NULL OR partition_day=$2)",
+        ] {
+            sqlx::query(sql)
+                .bind(interaction)
+                .bind(day)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
+        if let Some(day) = day {
+            partition::remember(interaction, day);
+        }
         return Ok(false);
     };
+    tx.commit().await?;
+    partition::remember(interaction, day);
     let n = PgTsvectorSearchBackend::consume(
         pool,
         InteractionKey {
@@ -637,14 +649,20 @@ pub(crate) async fn index_postgres_on(
     }
     // 短页甚至空页也可能被全库 xmin 挡住，终态之后未必再有通知。
     let behind = crate::interaction_observation::search_index_task::pg_behind("$1");
+    let mut tx = pool.begin().await?;
+    sqlx::query(crate::pg18::CUSTOM_PLAN)
+        .execute(&mut *tx)
+        .await?;
     let sql = format!("SELECT EXISTS(SELECT FROM interaction_observations i
         LEFT JOIN history_search_interactions p ON (p.partition_day,p.interaction_id)=(i.partition_day,i.id)
         WHERE i.partition_day=$1 AND i.id=$2 AND ({behind}))");
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let pending = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(day)
         .bind(interaction)
-        .fetch_one(pool)
-        .await?)
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(pending)
 }
 
 pub(crate) async fn index_postgres_batch_on(

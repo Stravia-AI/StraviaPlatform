@@ -41,6 +41,7 @@ struct RefRow {
 pub(super) struct EventWrites<'a> {
     interaction_id: &'a str,
     run_id: &'a str,
+    pub(super) day: Option<chrono::NaiveDate>,
     events: Vec<EventRow>,
     refs: Vec<RefRow>,
 }
@@ -51,9 +52,15 @@ impl<'a> EventWrites<'a> {
         Self {
             interaction_id,
             run_id,
+            day: None,
             events: Vec::new(),
             refs: Vec::new(),
         }
+    }
+
+    pub(super) fn on_day(mut self, day: Option<chrono::NaiveDate>) -> Self {
+        self.day = day;
+        self
     }
 
     /// 记录无规范块的事实；属性无法编码时不追加。
@@ -322,21 +329,18 @@ impl EventWrites<'_> {
         tx: &mut sqlx::PgConnection<'_>,
         progress: Option<Progress>,
     ) -> anyhow::Result<()> {
+        let day = self
+            .day
+            .ok_or_else(|| anyhow::anyhow!("missing event partition day"))?;
         for event in self.events.drain(..) {
             if event.attrs.is_none() && event.block.is_none() {
                 continue;
             }
             let b = event.block;
-            sqlx::query("UPDATE observation_events SET attrs=$2,tool_id=$3,operation_id=$4,model_turn_id=$5,attempt_id=$6,item_ordinal=$7,complete=$8,envelope=$9 WHERE sequence=$1 AND run_id=$10 RETURNING sequence")
-              .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).fetch_one(&mut *tx).await?;
+            sqlx::query("UPDATE observation_events SET attrs=$2,tool_id=$3,operation_id=$4,model_turn_id=$5,attempt_id=$6,item_ordinal=$7,complete=$8,envelope=$9 WHERE sequence=$1 AND run_id=$10 AND partition_day=$11 RETURNING sequence")
+              .bind(event.sequence).bind(event.attrs).bind(event.tool_id).bind(event.operation_id).bind(b.as_ref().and_then(|b|b.model_turn_id.as_deref())).bind(b.as_ref().and_then(|b|b.attempt_id.as_deref())).bind(b.as_ref().map(|b|b.item_ordinal)).bind(b.as_ref().map(|b|b.complete)).bind(b.as_ref().and_then(|b|b.envelope.as_deref())).bind(self.run_id).bind(day).fetch_one(&mut *tx).await?;
         }
         if !self.refs.is_empty() {
-            let day: chrono::NaiveDate = sqlx::query_scalar(
-                "SELECT partition_day FROM inference_run_observations WHERE id=$1",
-            )
-            .bind(self.run_id)
-            .fetch_one(&mut *tx)
-            .await?;
             for refs in self.refs.chunks(REF_ROWS_PER_INSERT) {
                 let mut q = QueryBuilder::<sqlx::Postgres>::new(
                     "INSERT INTO observation_event_contents(partition_day,sequence,ordinal,content_id,tool_id,is_error) ",
@@ -358,7 +362,7 @@ impl EventWrites<'_> {
         };
         let (sequence, at, delta) = match progress {
             Progress::RestoreAdmission(seq) => {
-                sqlx::query("UPDATE interaction_observations SET last_event_sequence=GREATEST(last_event_sequence,$1) WHERE id=$2").bind(seq).bind(self.interaction_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE interaction_observations SET last_event_sequence=GREATEST(last_event_sequence,$1) WHERE id=$2 AND partition_day=$3").bind(seq).bind(self.interaction_id).bind(day).execute(&mut *tx).await?;
                 (seq, None, 0)
             }
             Progress::Activity { sequence, at } => (sequence, Some(at), 0),
@@ -369,7 +373,7 @@ impl EventWrites<'_> {
                 ..
             } => (sequence, Some(at), i64::from(background_delta)),
         };
-        let row=sqlx::query_as("UPDATE inference_run_observations SET last_event_sequence=GREATEST(last_event_sequence,$1),last_active_at=GREATEST(last_active_at,$2),background_active=GREATEST(0,background_active+$3) WHERE id=$4 RETURNING status,background_active,(extract(epoch FROM last_active_at)*1000)::bigint").bind(sequence).bind(at.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)).bind(delta).bind(self.run_id).fetch_optional(&mut *tx).await?;
+        let row=sqlx::query_as("UPDATE inference_run_observations SET last_event_sequence=GREATEST(last_event_sequence,$1),last_active_at=GREATEST(last_active_at,$2),background_active=GREATEST(0,background_active+$3) WHERE id=$4 AND partition_day=$5 RETURNING status,background_active,(extract(epoch FROM last_active_at)*1000)::bigint").bind(sequence).bind(at.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)).bind(delta).bind(self.run_id).bind(day).fetch_optional(&mut *tx).await?;
         if let Progress::Refresh {
             input_sequence,
             defer_projection,
@@ -378,6 +382,7 @@ impl EventWrites<'_> {
         {
             super::store::project_touched_postgres(
                 tx,
+                day,
                 self.interaction_id,
                 sequence,
                 input_sequence,

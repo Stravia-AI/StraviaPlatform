@@ -1298,7 +1298,10 @@ async fn run_deferred_trace_actions(
 // Writer 只保存展示，直接调用 ObservationStore 的导入/修订路径仍需自行结算。
 tokio::task_local! { pub(super) static DISPLAY_ONLY: (); }
 
-pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<()>) {
+pub(super) fn spawn(
+    days: super::partition::DayHints,
+    deps: WriterDeps,
+) -> (WriterSender, tokio::task::JoinHandle<()>) {
     let WriterDeps {
         attempt_usage_sink,
         model_rollup,
@@ -2212,7 +2215,7 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
                     }
                     follow_ups.extend(decision.diagnostic_event.take());
                     match store
-                        .admit(Admission {
+                        .admit_assigned(Admission {
                             start: &start,
                             metadata: Some(&metadata),
                             interaction_id: &decision.interaction_id,
@@ -3049,9 +3052,12 @@ pub(super) fn spawn(deps: WriterDeps) -> (WriterSender, tokio::task::JoinHandle<
             }
         }
     };
-    let handle = tokio::spawn(DISPLAY_ONLY.scope(
-        (),
-        super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)),
+    let handle = tokio::spawn(super::partition::HINTS.scope(
+        days,
+        DISPLAY_ONLY.scope(
+            (),
+            super::attempt_usage::SINK.scope(attempt_usage_sink, Box::pin(run)),
+        ),
     ));
     (tx, handle)
 }

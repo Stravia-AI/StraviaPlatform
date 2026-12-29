@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub(super) struct ActivityBatch {
-    changes: BTreeMap<String, Activity>,
+    pub(super) days: BTreeMap<String, chrono::NaiveDate>,
+    // 同一批可以包含不同交互日；每个 UPDATE 只访问该日的叶子。
+    changes: BTreeMap<Option<chrono::NaiveDate>, BTreeMap<String, Activity>>,
     // 只在 SQLite 单写事务内分配，外部读者仍只能看到上次已提交水位。
     pub(super) sqlite_next: Option<i64>,
     // 准入成功仅代表命令保存点结算，分区提示必须等外层提交。
@@ -20,12 +22,17 @@ struct Activity {
 
 impl ActivityBatch {
     /// 可选诊断在自己的保存点内推进水位，不能盖掉此前尚未提交的状态变化。
-    pub(super) fn pending_status(&self, id: &str) -> Option<(i64, &'static str)> {
-        self.changes.get(id)?.status
+    pub(super) fn pending_status(
+        &self,
+        day: Option<chrono::NaiveDate>,
+        id: &str,
+    ) -> Option<(i64, &'static str)> {
+        self.changes.get(&day)?.get(id)?.status
     }
 
     pub(super) fn record(
         &mut self,
+        day: Option<chrono::NaiveDate>,
         id: &str,
         at: i64,
         sequence: i64,
@@ -33,7 +40,8 @@ impl ActivityBatch {
         input: Option<i64>,
     ) {
         let status = status.map(|value| (sequence, value));
-        if let Some(previous) = self.changes.get_mut(id) {
+        let changes = self.changes.entry(day).or_default();
+        if let Some(previous) = changes.get_mut(id) {
             previous.at = previous.at.max(at);
             previous.sequence = previous.sequence.max(sequence);
             if status.is_some() && status.map(|s| s.0) >= previous.status.map(|s| s.0) {
@@ -41,7 +49,7 @@ impl ActivityBatch {
             }
             previous.input = previous.input.max(input);
         } else {
-            self.changes.insert(
+            changes.insert(
                 id.to_owned(),
                 Activity {
                     at,
@@ -72,11 +80,11 @@ macro_rules! commit_activity {
             batch: ActivityBatch,
             batch_usage: bool,
         ) -> anyhow::Result<bool> {
-            if !batch.changes.is_empty() {
+            for (day, changes) in batch.changes {
                 let mut query = sqlx::QueryBuilder::<$db>::new(
                     "WITH changes(id,at,seq,status_seq,status,input_seq) AS (",
                 );
-                query.push_values(batch.changes, |mut row, (id, activity)| {
+                query.push_values(changes, |mut row, (id, activity)| {
                     row.push_bind(id)
                         .push_bind(($time)(activity.at))
                         .push_bind(activity.sequence)
@@ -85,6 +93,9 @@ macro_rules! commit_activity {
                         .push_bind(activity.input);
                 });
                 query.push(APPLY);
+                if let Some(day) = day {
+                    query.push(" AND i.partition_day=").push_bind(day);
+                }
                 if let Err(error) = query.build().execute(&mut *tx).await {
                     tx.rollback().await?;
                     return Err(error.into());
@@ -104,6 +115,9 @@ macro_rules! commit_activity {
             tx.commit().await?;
             for (slot, day) in batch.run_days {
                 super::remember_run_day(slot, day);
+            }
+            for (id, day) in batch.days {
+                super::partition::remember(&id, day);
             }
             Ok(true)
         }

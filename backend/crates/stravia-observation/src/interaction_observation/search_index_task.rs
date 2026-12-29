@@ -8,7 +8,7 @@ use stravia_runtime_contract::CancellationToken;
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::time::Instant;
 
-use super::{ObservationUpdate, eligible_for, store::ObservationStore};
+use super::{ObservationUpdate, eligible, eligible_on, store::ObservationStore};
 use crate::history_recall::index::{
     index_postgres, index_postgres_batch_on, index_postgres_on, index_sqlite, index_sqlite_batch,
 };
@@ -199,7 +199,11 @@ pub(crate) fn pg_behind(day: &str) -> String {
     )
 }
 fn reconcile_sql(pg: bool) -> String {
-    let member = eligible_for("i", pg.then_some("$3"));
+    let member = if pg {
+        eligible_on("i", "$3")
+    } else {
+        eligible("i")
+    };
     let day = if pg { " AND i.partition_day=$3" } else { "" };
     let segment_day = if pg { " AND s.partition_day=$3" } else { "" };
     let (progress, inconsistent) = if pg {

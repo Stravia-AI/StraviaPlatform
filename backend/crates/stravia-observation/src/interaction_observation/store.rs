@@ -2,8 +2,10 @@ mod activity;
 mod model_rollup;
 mod spend;
 
+use super::partition;
 use crate::flight_recorder::FlightRecorderEngine;
 use anyhow::Context;
+use chrono::NaiveDate;
 use serde_json::Value;
 use sqlx::{PgPool, Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
@@ -210,7 +212,73 @@ async fn begin_postgres_write(
     pool: &PgPool,
     _batch_usage: bool,
 ) -> anyhow::Result<sqlx::WriteTransaction<sqlx::Postgres>> {
-    Ok(pool.begin_write().await?)
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(crate::pg18::CUSTOM_PLAN)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+#[derive(sqlx::FromRow)]
+struct RunOwner {
+    partition_day: NaiveDate,
+    principal: String,
+    root_run_id: String,
+    last_event_sequence: i64,
+}
+
+// 同批可见的分区日优先于共享提示；命令取消或保存点回滚不能发布路由。
+tokio::task_local! {
+    static COMMAND_DAY: std::cell::RefCell<Option<(String, NaiveDate)>>;
+}
+
+fn stage_day(id: &str, day: NaiveDate) {
+    COMMAND_DAY.with(|entry| entry.replace(Some((id.to_owned(), day))));
+}
+
+fn publish_day(id: String, day: NaiveDate) {
+    if let Some(slot) = current_postgres_batch() {
+        slot.activity.lock().days.insert(id, day);
+    } else {
+        // 独立写由 batch_write! 在返回前提交。
+        partition::remember(&id, day);
+    }
+}
+
+fn write_candidates(id: &str) -> impl Iterator<Item = Option<NaiveDate>> {
+    let pending =
+        current_postgres_batch().and_then(|slot| slot.activity.lock().days.get(id).copied());
+    partition::candidates_with_pending(id, pending)
+}
+
+async fn run_owner(
+    tx: &mut sqlx::PgConnection<'_>,
+    iid: &str,
+    rid: &str,
+    lock: bool,
+) -> anyhow::Result<Option<RunOwner>> {
+    let sql = format!(
+        "SELECT r.partition_day,i.principal,i.root_run_id,r.last_event_sequence
+        FROM inference_run_observations r JOIN interaction_observations i
+          ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id)
+        WHERE r.id=$1 AND i.id=$2 AND ($3::date IS NULL OR r.partition_day=$3) {}",
+        if lock { "FOR UPDATE OF r" } else { "" }
+    );
+    for hint in write_candidates(iid) {
+        if let Some(owner) = sqlx::query_as::<_, RunOwner>(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(rid)
+            .bind(iid)
+            .bind(hint)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            if hint.is_none() {
+                stage_day(iid, owner.partition_day);
+            }
+            return Ok(Some(owner));
+        }
+    }
+    Ok(None)
 }
 
 // 首写失败时外层还没有其他修改，可直接回滚；后续写入各有一个保存点。
@@ -264,13 +332,39 @@ macro_rules! sqlite_write {
 }
 
 macro_rules! pg_write {
-    ($pool:expr, $($args:tt)*) => { batch_write!(current_postgres_batch, begin_postgres_write, $pool, $($args)*) };
+    ($pool:expr, $($args:tt)*) => {{
+        let mut command = std::pin::pin!(COMMAND_DAY.scope(Default::default(), async {
+            batch_write!(current_postgres_batch, begin_postgres_write, $pool, $($args)*)
+        }));
+        let result = command.as_mut().await;
+        if result.is_ok() && let Some((id, day)) = command.take_value().and_then(std::cell::RefCell::into_inner) {
+            publish_day(id, day);
+        }
+        result
+    }};
 }
 
 // PostgreSQL 的只读语句也可能令整笔事务进入 aborted 状态。可降级的归属查询
 // 必须既看见前一命令写入的证据，也能在查询失败时只回滚到自己的保存点。
 macro_rules! pg_read {
-    ($pool:expr, |$conn:ident| $body:block) => {{
+    ($pool:expr, |$conn:ident| $body:block) => {
+        $crate::interaction_observation::store::pg_read!(@read |$conn| $body, {
+            let mut pooled = $pool.acquire().await?;
+            let $conn: &mut sqlx::PgConnection<'_> = &mut *pooled;
+            $body
+        })
+    };
+    ($pool:expr, custom, |$conn:ident| $body:block) => {
+        $crate::interaction_observation::store::pg_read!(@read |$conn| $body, {
+            let mut read = $pool.begin_with("BEGIN READ ONLY").await?;
+            sqlx::query(crate::pg18::CUSTOM_PLAN).execute(&mut *read).await?;
+            let $conn: &mut sqlx::PgConnection<'_> = &mut *read;
+            let result = $body;
+            read.commit().await?;
+            result
+        })
+    };
+    (@read |$conn:ident| $body:block, $standalone:block) => {{
         let slot = $crate::interaction_observation::store::current_postgres_batch();
         let mut guard = match &slot {
             Some(slot) => Some(slot.tx.lock().await),
@@ -284,9 +378,7 @@ macro_rules! pg_read {
             slot.settle_read(read, result).await?
         } else {
             drop(guard);
-            let mut pooled = $pool.acquire().await?;
-            let $conn: &mut sqlx::PgConnection<'_> = &mut *pooled;
-            $body
+            $standalone
         }
     }};
 }
@@ -825,15 +917,27 @@ impl ObservationStore {
                 })
             }
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let Some((status, recorded_at)) =
-                    apply_client_completion_postgres(&mut tx, run_id, interaction_id, &completion)
-                        .await?
+                let Some(RunOwner {
+                    partition_day: day, ..
+                }) = run_owner(&mut tx, interaction_id, run_id, false).await?
+                else {
+                    return Ok(None);
+                };
+                let Some((status, recorded_at)) = apply_client_completion_postgres(
+                    &mut tx,
+                    day,
+                    run_id,
+                    interaction_id,
+                    &completion,
+                )
+                .await?
                 else {
                     return Ok(None);
                 };
                 let payload = state_payload(&status, None);
-                let seq = append_postgres(
+                let seq = append_on_day(
                     &mut tx,
+                    Some(day),
                     interaction_id,
                     run_id,
                     recorded_at,
@@ -841,8 +945,8 @@ impl ObservationStore {
                     &payload,
                 )
                 .await?;
-                set_run_sequence(&mut tx, run_id, seq).await?;
-                recompute_status_postgres(&mut tx, interaction_id, seq).await?;
+                set_run_sequence(&mut tx, day, run_id, seq).await?;
+                refresh_interaction_postgres(&mut tx, interaction_id, seq, None, Some(day)).await?;
                 Ok(Some(event(
                     seq,
                     recorded_at,
@@ -1122,12 +1226,32 @@ impl ObservationStore {
         })
     }
 
+    // 只有 GroupingIndex::assign 能证明无父 Run 或跨交互分支的 ID 是刚生成的。
+    // 直接传入的 Admission 允许同一交互内无父 Run 的兄弟，不能据此重定分区。
+    pub(super) async fn admit_assigned(
+        &self,
+        admission: Admission<'_>,
+    ) -> anyhow::Result<Admitted> {
+        // 两条路径共享一个准入 future，避免写入循环在栈上嵌套两份完整事务。
+        let fresh = admission.parent_run_id.is_none() || admission.parent_interaction_id.is_some();
+        Box::pin(self.persist_admission(admission, fresh)).await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn admit(&self, admission: Admission<'_>) -> anyhow::Result<Admitted> {
+        self.persist_admission(admission, false).await
+    }
+
     #[tracing::instrument(
         target = "stravia::perf",
         name = "observation.writer.admit_persist",
         skip_all
     )]
-    pub async fn admit(&self, admission: Admission<'_>) -> anyhow::Result<Admitted> {
+    async fn persist_admission(
+        &self,
+        admission: Admission<'_>,
+        fresh: bool,
+    ) -> anyhow::Result<Admitted> {
         let admitted = serde_json::json!({
             "inferred_retry": admission.inferred_retry,
             "grouping_reason": admission.grouping_reason,
@@ -1196,8 +1320,13 @@ impl ObservationStore {
                 if !admission.follow_ups.is_empty() {
                     // 随附事件是可选诊断：失败时只回滚到保存点，准入照常提交。
                     let mut savepoint = tx.begin().await?;
-                    match write_follow_ups_sqlite(&mut savepoint, &admission, &follow_up_sequences)
-                        .await
+                    match write_follow_ups_sqlite(
+                        &mut savepoint,
+                        &admission,
+                        &follow_up_sequences,
+                        None,
+                    )
+                    .await
                     {
                         Ok(events) => {
                             savepoint.commit().await?;
@@ -1227,20 +1356,26 @@ impl ObservationStore {
                 })
             }),
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                if admission.interrupt_parent
-                    && let Some(parent) = admission.parent_interaction_id
+                let ingress = pg_time(admission.ingress_received_at)?;
+                let mut root = None;
+                let mut parent_hint = None;
+                if let Some(parent) = admission.parent_interaction_id
+                    && let Some((day, root_id)) = interaction_location(&mut tx, parent).await?
                 {
-                    interrupt_predecessors_postgres(&mut tx, parent, admission.now).await?;
+                    if admission.interrupt_parent {
+                        interrupt_predecessors_postgres(&mut tx, parent, day, admission.now)
+                            .await?;
+                    }
+                    root = Some(root_id);
+                    parent_hint = Some(day);
                 }
                 let parent = match admission.parent_run_id {
                     Some(run) => {
-                        locate_postgres_run(
-                            &mut tx,
-                            run,
-                            None,
-                            pg_time(admission.ingress_received_at)?.date_naive(),
-                        )
-                        .await?
+                        // 同批父 Run 尚未发布槽位。先用已查到的父交互日或批内日探测，未命中仍复核。
+                        let hint = parent_hint
+                            .or_else(|| write_candidates(admission.interaction_id).next().flatten())
+                            .unwrap_or(ingress.date_naive());
+                        locate_postgres_run(&mut tx, run, None, hint).await?
                     }
                     None => None,
                 };
@@ -1258,10 +1393,21 @@ impl ObservationStore {
                     )
                     .await?;
                 }
-                let (sequence,day):(i64,chrono::NaiveDate) = sqlx::query_as(
+                let parent_day = parent
+                    .as_ref()
+                    .filter(|p| p.interaction_id == admission.interaction_id)
+                    .map(|p| p.partition_day);
+                let day = match parent_day {
+                    Some(day) => day,
+                    None if fresh => ingress.date_naive(),
+                    None => interaction_location(&mut tx, admission.interaction_id)
+                        .await?
+                        .map_or(ingress.date_naive(), |(day, _)| day),
+                };
+                let (sequence,day):(i64,NaiveDate) = sqlx::query_as(
 "WITH owner AS (
  INSERT INTO interaction_observations (partition_day,id,principal,api_key_id,api_key_name,project_id,project_name,cli_user_id,generation_root_id,parent_interaction_id,root_id,root_run_id,first_route_id,first_model_display_name,status,started_at,last_active_at,owner_replica_id,api_key_owner_user_id,tool_lineage_tip)
- SELECT COALESCE($25::date,(SELECT partition_day FROM interaction_observations WHERE id=$1 LIMIT 1),($18::timestamptz AT TIME ZONE 'UTC')::date),$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE((SELECT root_id FROM interaction_observations WHERE id=$8 LIMIT 1),$9,$1),$10,$11,$12,'running',$13,$13,$23,(SELECT owner_user_id FROM api_keys WHERE id=$3),$10
+ SELECT $25::date,$1,$2,$3,$4,$5,$6,$22,$7,$8,COALESCE($9,$1),$10,$11,$12,'running',$13,$13,$23,(SELECT owner_user_id FROM api_keys WHERE id=$3),$10
  ON CONFLICT (partition_day,id) DO UPDATE SET status='running',last_active_at=GREATEST(interaction_observations.last_active_at,EXCLUDED.last_active_at),owner_replica_id=EXCLUDED.owner_replica_id,
  tool_lineage_tip=CASE WHEN interaction_observations.tool_lineage_tip=$14 THEN EXCLUDED.tool_lineage_tip END
  RETURNING partition_day,id
@@ -1275,24 +1421,27 @@ impl ObservationStore {
                 .bind(admission.metadata.and_then(|m| m.project_id.as_deref()))
                 .bind(admission.metadata.and_then(|m| m.project_name.as_deref()))
                 .bind(admission.generation_root_id).bind(admission.parent_interaction_id)
-                .bind(generation_fallback).bind(&admission.start.id)
+                .bind(root.as_deref().or(generation_fallback)).bind(&admission.start.id)
                 .bind(&admission.start.route_id).bind(&admission.start.model_display_name).bind(pg_time(admission.now)?)
                 .bind(admission.parent_run_id).bind(admission.generation_parent_id)
-                .bind(&admission.start.ingress_protocol).bind(admission.debug_enabled).bind(pg_time(admission.ingress_received_at)?)
+                .bind(&admission.start.ingress_protocol).bind(admission.debug_enabled).bind(ingress)
                 .bind(admission.metadata.and_then(|metadata| metadata.model.as_deref()))
                 .bind(admission.grouping_reason).bind(encode_attrs(&admitted)?)
                 .bind(admission.metadata.and_then(|m| m.cli_user_id.as_deref()))
                 .bind(crate::replica_id())
                 .bind(parent.as_ref().map(|p| p.partition_day))
-                .bind(parent.filter(|p| p.interaction_id == admission.interaction_id).map(|p| p.partition_day))
+                .bind(day)
                 .fetch_one(&mut *tx).await?;
                 admitted_day = Some(day);
+                stage_day(admission.interaction_id, day);
                 let mut follow_ups = Vec::new();
                 let mut follow_up_failure = None;
                 if !admission.follow_ups.is_empty() {
                     // 随附事件是可选诊断：失败时只回滚到保存点，准入照常提交。
                     let mut savepoint = tx.begin().await?;
-                    match write_follow_ups_postgres(&mut savepoint, &admission, &[]).await {
+                    match write_follow_ups_postgres(&mut savepoint, &admission, &[], Some(day))
+                        .await
+                    {
                         Ok(events) => {
                             savepoint.commit().await?;
                             follow_ups = events;
@@ -1309,10 +1458,11 @@ impl ObservationStore {
                       jsonb_build_object('charged_at',r.started_at,'cli_user_id',i.cli_user_id,
                         'project_id',CASE WHEN i.cli_user_id IS NOT NULL THEN i.project_id END,'project_name',i.project_name)
                     FROM inference_run_observations r JOIN interaction_observations i
-                      ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id) WHERE r.id=$1")
-                    .bind(&admission.start.id).execute(&mut *tx).await?;
+                      ON (i.partition_day,i.id)=(r.partition_day,r.interaction_id) WHERE r.id=$1 AND r.partition_day=$2")
+                    .bind(&admission.start.id).bind(day).execute(&mut *tx).await?;
                 let last = follow_ups.last().map_or(sequence, |e| e.sequence);
                 EventWrites::new(admission.interaction_id, &admission.start.id)
+                    .on_day(Some(day))
                     .flush_postgres(&mut tx, Some(Progress::RestoreAdmission(last)))
                     .await?;
                 Ok(Admitted {
@@ -1412,6 +1562,7 @@ impl ObservationStore {
                     let sequences: Vec<i64> = (first..first + i64::try_from(count)?).collect();
                     let result = write_turn_start_sqlite(
                         &mut tx,
+                        None,
                         interaction_id,
                         run_id,
                         &principal,
@@ -1427,22 +1578,20 @@ impl ObservationStore {
                 }
             }),
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let owner: Option<(String, String)> = sqlx::query_as(
-"SELECT i.principal,i.root_run_id
-                     FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id
-                     WHERE r.id=$1 AND i.id=$2 FOR UPDATE OF r",
-                )
-                .bind(run_id)
-                .bind(interaction_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some((principal, root_run_id)) = owner else {
+                let Some(RunOwner {
+                    partition_day: day,
+                    principal,
+                    root_run_id,
+                    ..
+                }) = run_owner(&mut tx, interaction_id, run_id, true).await?
+                else {
                     return Ok(None);
                 };
                 let mut sequences = Vec::with_capacity(count);
                 sequences.push(
                     append_header(
                         &mut tx,
+                        day,
                         interaction_id,
                         run_id,
                         start.at,
@@ -1452,62 +1601,30 @@ impl ObservationStore {
                 );
                 for item in &prepared.leading {
                     sequences.push(
-                        append_header(&mut tx, interaction_id, run_id, item.at, &item.kind).await?,
+                        append_header(&mut tx, day, interaction_id, run_id, item.at, &item.kind)
+                            .await?,
                     );
                 }
-                if start.tools_first {
-                    if let Some(tools) = &prepared.tools {
-                        sequences.push(
-                            append_header(
-                                &mut tx,
-                                interaction_id,
-                                run_id,
-                                tools.first_at,
-                                "client_tool_result",
-                            )
-                            .await?,
-                        );
-                    }
-                    if prepared.input_units.is_some() {
-                        sequences.push(
-                            append_header(
-                                &mut tx,
-                                interaction_id,
-                                run_id,
-                                start.input_at,
-                                "user_input_recorded",
-                            )
-                            .await?,
-                        );
-                    }
+                let tools = prepared
+                    .tools
+                    .as_ref()
+                    .map(|t| (t.first_at, "client_tool_result"));
+                let input = prepared
+                    .input_units
+                    .as_ref()
+                    .map(|_| (start.input_at, "user_input_recorded"));
+                let headers = if start.tools_first {
+                    [tools, input]
                 } else {
-                    if prepared.input_units.is_some() {
-                        sequences.push(
-                            append_header(
-                                &mut tx,
-                                interaction_id,
-                                run_id,
-                                start.input_at,
-                                "user_input_recorded",
-                            )
-                            .await?,
-                        );
-                    }
-                    if let Some(tools) = &prepared.tools {
-                        sequences.push(
-                            append_header(
-                                &mut tx,
-                                interaction_id,
-                                run_id,
-                                tools.first_at,
-                                "client_tool_result",
-                            )
-                            .await?,
-                        );
-                    }
+                    [input, tools]
+                };
+                for (at, kind) in headers.into_iter().flatten() {
+                    sequences
+                        .push(append_header(&mut tx, day, interaction_id, run_id, at, kind).await?);
                 }
                 let result = write_turn_start_postgres(
                     &mut tx,
+                    Some(day),
                     interaction_id,
                     run_id,
                     &principal,
@@ -1792,15 +1909,17 @@ impl ObservationStore {
                 Ok(sequence)
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let mut writes = EventWrites::new(interaction_id, run_id);
-                let principal: String = sqlx::query_scalar(
-                    "SELECT principal FROM interaction_observations WHERE id=$1",
-                )
-                .bind(interaction_id)
-                .fetch_one(&mut *tx)
-                .await?;
+                let RunOwner {
+                    partition_day: day,
+                    principal,
+                    ..
+                } = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let mut writes = EventWrites::new(interaction_id, run_id).on_day(Some(day));
                 let sequence = append_header(
                     &mut tx,
+                    day,
                     interaction_id,
                     run_id,
                     tools.first_at,
@@ -1862,13 +1981,13 @@ impl ObservationStore {
                         !retention_detached
                     }
                     _ => {
-                        apply_sqlite(&mut tx, interaction_id, run_id, turn, seq, at).await?;
+                        apply_sqlite(&mut tx, None, interaction_id, run_id, turn, seq, at).await?;
                         false
                     }
                 };
                 let usage = match attempt {
                     Some((attempt, attempt_at)) => {
-                        finish_attempt_sqlite(&mut tx, attempt, seq, attempt_at).await?
+                        finish_attempt_sqlite(&mut tx, None, attempt, seq, attempt_at).await?
                     }
                     None => None,
                 };
@@ -1890,28 +2009,41 @@ impl ObservationStore {
                 Ok((seq, payload))
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let seq = append_header(&mut tx, interaction_id, run_id, at, "model_turn_finished")
-                    .await?;
+                let day = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?
+                    .partition_day;
+                let seq = append_header(
+                    &mut tx,
+                    day,
+                    interaction_id,
+                    run_id,
+                    at,
+                    "model_turn_finished",
+                )
+                .await?;
                 let background_delta = if let RunEvent::ModelTurnFinished {
                     model_turn_id,
                     status,
                     retention_detached,
                 } = turn
                 {
-                    sqlx::query("UPDATE model_turn_observations SET status=$1,finished_at=$2,last_event_sequence=$3 WHERE id=$4").bind(status).bind(pg_time(at)?).bind(seq).bind(model_turn_id).execute(&mut *tx).await?;
+                    sqlx::query("UPDATE model_turn_observations SET status=$1,finished_at=$2,last_event_sequence=$3 WHERE id=$4 AND partition_day=$5").bind(status).bind(pg_time(at)?).bind(seq).bind(model_turn_id).bind(day).execute(&mut *tx).await?;
                     if *retention_detached { 0 } else { -1 }
                 } else {
-                    apply_postgres(&mut tx, interaction_id, run_id, turn, seq, at).await?;
+                    apply_postgres(&mut tx, Some(day), interaction_id, run_id, turn, seq, at)
+                        .await?;
                     0
                 };
                 let usage = match attempt {
                     Some((attempt, attempt_at)) => {
-                        finish_attempt_postgres(&mut tx, attempt, seq, attempt_at).await?
+                        finish_attempt_postgres(&mut tx, Some(day), attempt, seq, attempt_at)
+                            .await?
                     }
                     None => None,
                 };
                 let payload = turn_finish_payload(turn, attempt, usage)?;
-                let mut writes = EventWrites::new(interaction_id, run_id);
+                let mut writes = EventWrites::new(interaction_id, run_id).on_day(Some(day));
                 writes.push_event(seq, at, "model_turn_finished", &payload)?;
                 writes
                     .flush_postgres(
@@ -1985,16 +2117,25 @@ impl ObservationStore {
                 )))
             }),
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let mut writes = EventWrites::new(interaction_id, run_id);
-                let (principal, is_root): (String, bool) = sqlx::query_as(
-                    "SELECT i.principal,i.root_run_id=$1 FROM interaction_observations i WHERE i.id=$2",
+                let RunOwner {
+                    partition_day: day,
+                    principal,
+                    root_run_id,
+                    ..
+                } = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let is_root = root_run_id == run_id;
+                let mut writes = EventWrites::new(interaction_id, run_id).on_day(Some(day));
+                let seq = append_header(
+                    &mut tx,
+                    day,
+                    interaction_id,
+                    run_id,
+                    at,
+                    "user_input_recorded",
                 )
-                .bind(run_id)
-                .bind(interaction_id)
-                .fetch_one(&mut *tx)
                 .await?;
-                let seq = append_header(&mut tx, interaction_id, run_id, at, "user_input_recorded")
-                    .await?;
                 let content_ids =
                     super::content_refs::intern_postgres(&mut tx, &principal, &mut units).await?;
                 writes.push_event(seq, at, "user_input_recorded", &Value::Null)?;
@@ -2065,6 +2206,7 @@ impl ObservationStore {
                 };
                 let result = write_ordered_sqlite(
                     &mut tx,
+                    None,
                     interaction_id,
                     run_id,
                     &principal,
@@ -2077,16 +2219,17 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
                 // 仅有用量确认时不预占序号，是否需要追加修订由事务内的尝试状态决定。
-                let (current_sequence, principal): (i64, String) = sqlx::query_as(
-"SELECT r.last_event_sequence,i.principal
-                     FROM inference_run_observations r JOIN interaction_observations i ON i.id=r.interaction_id WHERE i.id=$1 AND r.id=$2",
-                )
-                .bind(interaction_id)
-                .bind(run_id)
-                .fetch_one(&mut *tx)
-                .await?;
+                let RunOwner {
+                    partition_day: day,
+                    last_event_sequence: current_sequence,
+                    principal,
+                    ..
+                } = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
                 let result = write_ordered_postgres(
                     &mut tx,
+                    Some(day),
                     interaction_id,
                     run_id,
                     &principal,
@@ -2500,13 +2643,26 @@ impl ObservationStore {
             Self::Sqlite(pool, _) => sqlite_write!(pool, |tx| {
                 let seq = next_sqlite(&mut tx).await?;
                 insert_event_sqlite(&mut tx, receipt(seq)).await?;
-                finish_ordered_sqlite(&mut tx, interaction_id, i64::MIN, seq, true).await?;
+                finish_ordered_sqlite(&mut tx, None, interaction_id, i64::MIN, seq, true).await?;
                 Ok(seq)
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let seq =
-                    append_postgres(&mut tx, interaction_id, run_id, at, kind, &payload).await?;
-                finish_ordered_postgres(&mut tx, interaction_id, i64::MIN, seq, true).await?;
+                let day = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?
+                    .partition_day;
+                let seq = append_on_day(
+                    &mut tx,
+                    Some(day),
+                    interaction_id,
+                    run_id,
+                    at,
+                    kind,
+                    &payload,
+                )
+                .await?;
+                finish_ordered_postgres(&mut tx, Some(day), interaction_id, i64::MIN, seq, true)
+                    .await?;
                 Ok(seq)
             })?,
         };
@@ -2533,13 +2689,33 @@ impl ObservationStore {
         run_id: &str,
         now: i64,
     ) -> anyhow::Result<Option<ObservationEvent>> {
+        let mut day = None;
         let previous: Option<i64> = match self {
             Self::Sqlite(pool, _) => sqlite_read!(pool, |conn| {
                 sqlx::query_scalar("SELECT last_active_at FROM inference_run_observations r WHERE r.id=? AND (r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations m WHERE m.run_id=r.id AND m.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=r.id AND a.status='running'))").bind(run_id).fetch_optional(conn).await?
             }),
-            Self::Postgres(pool, _) => pg_read!(pool, |conn| {
-                sqlx::query_scalar("SELECT (extract(epoch from last_active_at)*1000)::bigint FROM inference_run_observations r WHERE r.id=$1 AND (r.background_active>0 OR EXISTS(SELECT 1 FROM model_turn_observations m WHERE m.run_id=r.id AND m.status='running') OR EXISTS(SELECT 1 FROM target_attempt_observations a WHERE a.run_id=r.id AND a.status='running'))").bind(run_id).fetch_optional(conn).await?
-            }),
+            Self::Postgres(pool, _) => {
+                let row: Option<(NaiveDate, i64, bool)> = pg_read!(pool, custom, |conn| {
+                    // 必须区分「提示失效」与「命中但已无活动」，后者无需再扫全历史。
+                    let mut row = None;
+                    for hint in write_candidates(interaction_id) {
+                        row = sqlx::query_as("SELECT r.partition_day,(extract(epoch from r.last_active_at)*1000)::bigint,
+                            r.background_active>0 OR EXISTS(SELECT FROM model_turn_observations m WHERE m.partition_day=r.partition_day AND ($2::date IS NULL OR m.partition_day=$2) AND m.run_id=r.id AND m.status='running')
+                            OR EXISTS(SELECT FROM target_attempt_observations a WHERE a.partition_day=r.partition_day AND ($2::date IS NULL OR a.partition_day=$2) AND a.run_id=r.id AND a.status='running')
+                            FROM inference_run_observations r WHERE r.id=$1 AND ($2::date IS NULL OR r.partition_day=$2) AND r.interaction_id=$3")
+                            .bind(run_id).bind(hint).bind(interaction_id).fetch_optional(&mut *conn).await?;
+                        if row.is_some() {
+                            break;
+                        }
+                    }
+                    row
+                });
+                let Some((owner_day, previous, true)) = row else {
+                    return Ok(None);
+                };
+                day = Some(owner_day);
+                Some(previous)
+            }
         };
         let Some(previous) = previous else {
             return Ok(None);
@@ -2617,15 +2793,16 @@ impl ObservationStore {
                 Ok(seq)
             })?,
             Self::Postgres(pool, _) => pg_write!(pool, |tx| {
-                let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,(extract(epoch from started_at)*1000)::bigint AS started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND status='running' ORDER BY id").bind(run_id).fetch_all(&mut *tx).await?;
+                let attempts = sqlx::query_as::<_, InterruptedAttempt>("SELECT id,model_turn_id,(extract(epoch from started_at)*1000)::bigint AS started_at,first_token_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,image_count,input_characters,audio_duration_ms,usage_recorded FROM target_attempt_observations WHERE run_id=$1 AND partition_day=$2 AND status='running' ORDER BY id").bind(run_id).bind(day).fetch_all(&mut *tx).await?;
                 let sink = super::attempt_usage::sink();
                 let mut deliveries = Vec::new();
                 for attempt in attempts {
                     let delivery = (attempt.usage_recorded && sink.is_some())
                         .then(|| (attempt.id.clone(), at.max(attempt.started_at)));
                     let terminal_payload = attempt.terminal_payload(at)?;
-                    let revision = append_postgres(
+                    let revision = append_on_day(
                         &mut tx,
+                        day,
                         interaction_id,
                         run_id,
                         at,
@@ -2638,8 +2815,9 @@ impl ObservationStore {
                     }
                 }
 
-                let seq = append_postgres(
+                let seq = append_on_day(
                     &mut tx,
+                    day,
                     interaction_id,
                     run_id,
                     at,
@@ -2647,7 +2825,7 @@ impl ObservationStore {
                     &payload,
                 )
                 .await?;
-                sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE target_attempt_observations SET status='interrupted',error_code=COALESCE(error_code,'observation_gap'),finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND partition_day=$4 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).bind(day).execute(&mut *tx).await?;
                 if let Some(sink) = sink {
                     for (id, revision, finished_at) in deliveries {
                         Box::pin(super::AttemptUsageTx::Postgres(&mut tx).deliver(
@@ -2659,13 +2837,13 @@ impl ObservationStore {
                         .await?;
                     }
                 }
-                sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).execute(&mut *tx).await?;
-                sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=$1 WHERE id=$2").bind(seq).bind(run_id).execute(&mut *tx).await?;
-                sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1")
-                    .bind(interaction_id)
+                sqlx::query("UPDATE model_turn_observations SET status='interrupted',finished_at=GREATEST(started_at,$1),last_event_sequence=$2 WHERE run_id=$3 AND partition_day=$4 AND status='running'").bind(pg_time(at)?).bind(seq).bind(run_id).bind(day).execute(&mut *tx).await?;
+                sqlx::query("UPDATE inference_run_observations SET background_active=0,last_event_sequence=$1 WHERE id=$2 AND partition_day=$3").bind(seq).bind(run_id).bind(day).execute(&mut *tx).await?;
+                sqlx::query("UPDATE interaction_observations SET observation_gap=TRUE WHERE id=$1 AND partition_day=$2")
+                    .bind(interaction_id).bind(day)
                     .execute(&mut *tx)
                     .await?;
-                recompute_status_postgres(&mut tx, interaction_id, seq).await?;
+                refresh_interaction_postgres(&mut tx, interaction_id, seq, None, day).await?;
 
                 Ok(seq)
             })?,
@@ -2822,9 +3000,14 @@ impl ObservationStore {
                 .await?;
                 // 必须是本保存点最后一步；前面的尾源或事件若失败，不能在外层提交虚假终态。
                 if let Some(slot) = projection {
-                    slot.activity
-                        .lock()
-                        .record(interaction_id, recorded_at, seq, rolled, None);
+                    slot.activity.lock().record(
+                        None,
+                        interaction_id,
+                        recorded_at,
+                        seq,
+                        rolled,
+                        None,
+                    );
                 }
                 Ok(event(
                     seq,
@@ -2853,15 +3036,19 @@ impl ObservationStore {
                     bool,
                     bool,
                 );
+                let day = run_owner(&mut tx, interaction_id, run_id, false)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?
+                    .partition_day;
                 let (interrupted, recorded_at, committed, parent, status, reason, delivered_at, background,only_run,first_finish): FinishedRunRow = sqlx::query_as(
                     "UPDATE inference_run_observations SET \
                         status=CASE \
                             WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' \
-                            WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' \
+                            WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=$12 AND c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded' \
                             ELSE $1 END,\
                         terminal_reason=CASE \
                             WHEN user_interrupted AND $1!='failed' THEN 'user_interrupted' \
-                            WHEN $1='superseded' OR ($1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)) THEN 'superseded' \
+                            WHEN $1='superseded' OR ($1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=$12 AND c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id)) THEN 'superseded' \
                             ELSE $2 END,\
                         generation_node_id=COALESCE($3,generation_node_id),\
                         finished_at=$4,stats_rolled_up=TRUE,\
@@ -2869,9 +3056,9 @@ impl ObservationStore {
                         rejected_before_target=rejected_before_target OR $7,\
                         delivery_completed_at=COALESCE(delivery_completed_at,$9),\
                         client_output_committed=client_output_committed OR $10 \
-                     WHERE id=$6 \
+                     WHERE id=$6 AND partition_day=$12 \
                      RETURNING user_interrupted,(extract(epoch from last_active_at)*1000)::bigint,client_output_committed,generation_parent_id,status,terminal_reason,(extract(epoch from delivery_completed_at)*1000)::bigint,background_active>0,
-                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.interaction_id=$11 AND sibling.id<>$6), NOT OLD.stats_rolled_up",
+                          NOT EXISTS(SELECT 1 FROM inference_run_observations sibling WHERE sibling.partition_day=$12 AND sibling.interaction_id=$11 AND sibling.id<>$6), NOT OLD.stats_rolled_up",
                 )
                 .bind(&outcome.status)
                 .bind(&outcome.terminal_reason)
@@ -2883,13 +3070,14 @@ impl ObservationStore {
                 .bind(completion_delivered_at.map(pg_time).transpose()?)
                 .bind(effective_delivered_at.map(pg_time).transpose()?)
                 .bind(outcome.client_output_committed)
-                .bind(interaction_id)
+                .bind(interaction_id).bind(day)
                 .fetch_one(&mut *tx)
                 .await?;
                 // 只有唯一 Run 且无需客户端工具证据时，RETURNING 已包含汇总所需的全部事实。
                 if first_finish {
                     sqlx::query(include_str!("store/run_rollup.sql"))
                         .bind(run_id)
+                        .bind(day)
                         .execute(&mut *tx)
                         .await?;
                 }
@@ -2912,8 +3100,9 @@ impl ObservationStore {
                 payload["delivery_completed_at"] = serde_json::to_value(delivered_at)?;
                 payload["client_output_committed"] = Value::Bool(committed);
                 payload["generation_parent_id"] = serde_json::to_value(parent)?;
-                let seq = append_postgres(
+                let seq = append_on_day(
                     &mut tx,
+                    Some(day),
                     interaction_id,
                     run_id,
                     recorded_at,
@@ -2921,13 +3110,15 @@ impl ObservationStore {
                     &payload,
                 )
                 .await?;
-                set_run_sequence(&mut tx, run_id, seq).await?;
+                set_run_sequence(&mut tx, day, run_id, seq).await?;
                 if projection.is_none() {
-                    recompute_status_postgres(&mut tx, interaction_id, seq).await?;
+                    refresh_interaction_postgres(&mut tx, interaction_id, seq, None, Some(day))
+                        .await?;
                 }
                 if let Some(tail) = completion.as_ref().and_then(|c| c.tail.as_ref()) {
                     write_tail_source_postgres(
                         &mut tx,
+                        day,
                         run_id,
                         interaction_id,
                         tail,
@@ -2936,18 +3127,23 @@ impl ObservationStore {
                     .await?;
                 } else if let Some(node) = outcome.generation_node_id.as_deref() {
                     sqlx::query(
-                        "UPDATE observation_tail_sources SET generation_node_id=$1 WHERE run_id=$2",
+                        "UPDATE observation_tail_sources SET generation_node_id=$1 WHERE run_id=$2 AND partition_day=$3",
                     )
                     .bind(node)
-                    .bind(run_id)
+                    .bind(run_id).bind(day)
                     .execute(&mut *tx)
                     .await?;
                 }
                 // 必须是本保存点最后一步；前面的尾源或事件若失败，不能在外层提交虚假终态。
                 if let Some(slot) = projection {
-                    slot.activity
-                        .lock()
-                        .record(interaction_id, recorded_at, seq, rolled, None);
+                    slot.activity.lock().record(
+                        Some(day),
+                        interaction_id,
+                        recorded_at,
+                        seq,
+                        rolled,
+                        None,
+                    );
                 }
                 Ok(event(
                     seq,
@@ -3039,14 +3235,14 @@ impl ObservationStore {
             }),
             Self::Postgres(pool, _) => {
                 pg_write!(pool, |tx| {
-                    sqlx::query("INSERT INTO rejected_request_observations (partition_day,id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name,project_id,project_name) VALUES (($2::timestamptz AT TIME ZONE 'UTC')::date,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::jsonb,$14,$15,$16,$17,$18)")
+                    let day: NaiveDate = sqlx::query_scalar("INSERT INTO rejected_request_observations (partition_day,id,occurred_at,method,path,ingress_protocol,stage,code,status_code,debug_enabled,last_event_sequence,started_at,duration_ms,failure_json,request_model,api_key_id,api_key_name,project_id,project_name) VALUES (($2::timestamptz AT TIME ZONE 'UTC')::date,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::text::jsonb,$14,$15,$16,$17,$18) RETURNING partition_day")
                     .bind(&ingress.id).bind(pg_time(now)?).bind(&ingress.method).bind(&ingress.path).bind(&ingress.protocol).bind(&outcome.stage).bind(&outcome.code).bind(i64::from(outcome.status_code)).bind(debug).bind(0_i64)
-                    .bind(pg_time(started_at)?).bind(duration_ms).bind(&failure).bind(&metadata.model).bind(&metadata.api_key_id).bind(&metadata.api_key_name).bind(&metadata.project_id).bind(&metadata.project_name).execute(&mut *tx).await?;
-                    let seq:i64=sqlx::query_scalar("INSERT INTO observation_events(partition_day,occurred_at,rejection_id,kind,attrs) SELECT partition_day,occurred_at,id,'request_rejected',$2 FROM rejected_request_observations WHERE id=$1 RETURNING sequence").bind(&ingress.id).bind(encode_attrs(&payload)?).fetch_one(&mut *tx).await?;
+                    .bind(pg_time(started_at)?).bind(duration_ms).bind(&failure).bind(&metadata.model).bind(&metadata.api_key_id).bind(&metadata.api_key_name).bind(&metadata.project_id).bind(&metadata.project_name).fetch_one(&mut *tx).await?;
+                    let seq:i64=sqlx::query_scalar("INSERT INTO observation_events(partition_day,occurred_at,rejection_id,kind,attrs) SELECT partition_day,occurred_at,id,'request_rejected',$2 FROM rejected_request_observations WHERE id=$1 AND partition_day=$3 RETURNING sequence").bind(&ingress.id).bind(encode_attrs(&payload)?).bind(day).fetch_one(&mut *tx).await?;
                     sqlx::query("INSERT INTO stats_rollup_outbox(source_kind,source_id,bucket_start,payload)
                         VALUES (4,$1,date_bin('15 minutes',$2::timestamptz,timestamptz 'epoch'),jsonb_build_object('charged_at',$2::timestamptz))")
                         .bind(&ingress.id).bind(pg_time(started_at)?).execute(&mut *tx).await?;
-                    sqlx::query("UPDATE rejected_request_observations SET last_event_sequence=$1 WHERE id=$2").bind(seq).bind(&ingress.id).execute(&mut *tx).await?;
+                    sqlx::query("UPDATE rejected_request_observations SET last_event_sequence=$1 WHERE id=$2 AND partition_day=$3").bind(seq).bind(&ingress.id).bind(day).execute(&mut *tx).await?;
                     Ok(event(
                         seq,
                         now,
@@ -3234,8 +3430,8 @@ impl ObservationStore {
                         old_status.as_str()
                     };
                     let attrs = encode_attrs(&state_payload(status, None))?;
-                    let seq: i64 = sqlx::query_scalar("INSERT INTO observation_events (partition_day,occurred_at,interaction_id,run_id,kind,attrs)
-                        SELECT partition_day,$1,interaction_id,id,'run_state_changed',$2 FROM inference_run_observations WHERE id=$3 AND interaction_id=$4 RETURNING sequence")
+                    let (seq,day): (i64,NaiveDate) = sqlx::query_as("INSERT INTO observation_events (partition_day,occurred_at,interaction_id,run_id,kind,attrs)
+                        SELECT partition_day,$1,interaction_id,id,'run_state_changed',$2 FROM inference_run_observations WHERE id=$3 AND interaction_id=$4 RETURNING sequence,partition_day")
                         .bind(now).bind(attrs).bind(rid).bind(iid).fetch_one(&mut *tx).await?;
                     let first_finish: bool = sqlx::query_scalar("UPDATE inference_run_observations SET status=$1,terminal_reason=CASE WHEN status='running' OR (status='waiting_client' AND $1='interrupted') THEN 'process_restarted' ELSE terminal_reason END,finished_at=CASE WHEN status='running' THEN COALESCE(finished_at,$2) ELSE finished_at END,background_active=0,last_event_sequence=$3,stats_rolled_up=TRUE WHERE id=$4 RETURNING NOT OLD.stats_rolled_up").bind(status).bind(now).bind(seq).bind(rid).fetch_one(&mut *tx).await?;
                     affected.insert(iid.clone(), seq);
@@ -3245,6 +3441,7 @@ impl ObservationStore {
                     if first_finish {
                         sqlx::query(include_str!("store/run_rollup.sql"))
                             .bind(rid)
+                            .bind(day)
                             .execute(&mut *tx)
                             .await?;
                     }
@@ -3430,12 +3627,27 @@ async fn interrupt_predecessors_sqlite(
     }
     Ok(())
 }
+async fn interaction_location(
+    tx: &mut sqlx::PgConnection<'_>,
+    id: &str,
+) -> anyhow::Result<Option<(NaiveDate, String)>> {
+    for hint in write_candidates(id) {
+        let row = sqlx::query_as("SELECT partition_day,root_id FROM interaction_observations WHERE id=$1 AND ($2::date IS NULL OR partition_day=$2)")
+            .bind(id).bind(hint).fetch_optional(&mut *tx).await?;
+        if row.is_some() {
+            return Ok(row);
+        }
+    }
+    Ok(None)
+}
+
 async fn interrupt_predecessors_postgres(
     tx: &mut sqlx::PgConnection<'_>,
     interaction_id: &str,
+    day: NaiveDate,
     now: i64,
 ) -> anyhow::Result<()> {
-    let runs:Vec<(String,String,bool)>=sqlx::query_as("SELECT id,status,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) FROM inference_run_observations WHERE interaction_id=$1 AND status IN ('running','waiting_client')").bind(interaction_id).fetch_all(&mut *tx).await?;
+    let runs:Vec<(String,String,bool)>=sqlx::query_as("SELECT id,status,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=$2 AND c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) FROM inference_run_observations WHERE interaction_id=$1 AND partition_day=$2 AND status IN ('running','waiting_client')").bind(interaction_id).bind(day).fetch_all(&mut *tx).await?;
     let mut last = None;
     for (rid, old_status, leaf) in runs {
         let (status, reason) = match (old_status.as_str(), leaf) {
@@ -3444,8 +3656,9 @@ async fn interrupt_predecessors_postgres(
             _ => (old_status.as_str(), "user_interrupted"),
         };
         let interrupted = reason == "user_interrupted";
-        let seq = append_postgres(
+        let seq = append_on_day(
             tx,
+            Some(day),
             interaction_id,
             &rid,
             now,
@@ -3453,12 +3666,12 @@ async fn interrupt_predecessors_postgres(
             &state_payload(status, None),
         )
         .await?;
-        sqlx::query("UPDATE inference_run_observations SET user_interrupted=$1,status=$2,terminal_reason=$3,finished_at=CASE WHEN $2='user_interrupted' THEN COALESCE(finished_at,$4) ELSE finished_at END,last_event_sequence=$5 WHERE id=$6").bind(interrupted).bind(status).bind(reason).bind(pg_time(now)?).bind(seq).bind(&rid).execute(&mut *tx).await?;
+        sqlx::query("UPDATE inference_run_observations SET user_interrupted=$1,status=$2,terminal_reason=$3,finished_at=CASE WHEN $2='user_interrupted' THEN COALESCE(finished_at,$4) ELSE finished_at END,last_event_sequence=$5 WHERE id=$6 AND partition_day=$7").bind(interrupted).bind(status).bind(reason).bind(pg_time(now)?).bind(seq).bind(&rid).bind(day).execute(&mut *tx).await?;
 
         last = Some(seq);
     }
     if let Some(seq) = last {
-        recompute_status_postgres(tx, interaction_id, seq).await?;
+        refresh_interaction_postgres(tx, interaction_id, seq, None, Some(day)).await?;
     }
     Ok(())
 }
@@ -3665,12 +3878,13 @@ fn pg_time(at: i64) -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
 // 事件的时间、类型与归属先写入，投影和正文引用使用数据库实际返回的序号。
 async fn append_header(
     tx: &mut sqlx::PgConnection<'_>,
+    day: NaiveDate,
     iid: &str,
     rid: &str,
     at: i64,
     kind: &str,
 ) -> anyhow::Result<i64> {
-    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind) SELECT partition_day,interaction_id,id,$3,$4 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).fetch_one(tx).await?)
+    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind) SELECT partition_day,interaction_id,id,$3,$4 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 AND partition_day=$5 RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).bind(day).fetch_one(tx).await?)
 }
 async fn append_postgres(
     tx: &mut sqlx::PgConnection<'_>,
@@ -3680,8 +3894,20 @@ async fn append_postgres(
     kind: &str,
     payload: &Value,
 ) -> anyhow::Result<i64> {
+    append_on_day(tx, None, iid, rid, at, kind, payload).await
+}
+
+async fn append_on_day(
+    tx: &mut sqlx::PgConnection<'_>,
+    day: Option<NaiveDate>,
+    iid: &str,
+    rid: &str,
+    at: i64,
+    kind: &str,
+    payload: &Value,
+) -> anyhow::Result<i64> {
     let attrs = attrs_value(payload);
-    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,attrs,tool_id,operation_id) SELECT partition_day,interaction_id,id,$3,$4,$5,$6,$7 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).bind(encode_attrs(payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).fetch_one(tx).await?)
+    Ok(sqlx::query_scalar("INSERT INTO observation_events(partition_day,interaction_id,run_id,occurred_at,kind,attrs,tool_id,operation_id) SELECT partition_day,interaction_id,id,$3,$4,$5,$6,$7 FROM inference_run_observations WHERE id=$2 AND interaction_id=$1 AND ($8::date IS NULL OR partition_day=$8) RETURNING sequence").bind(iid).bind(rid).bind(pg_time(at)?).bind(kind).bind(encode_attrs(payload)?).bind(event_tool_id(attrs)).bind(event_operation_id(attrs)).bind(day).fetch_one(tx).await?)
 }
 
 /// 一个复用事件最多 50 个映射 × 50 个位置；按块写入，绑定参数数留有余量。
@@ -3942,16 +4168,27 @@ fn missing_attempt_revision(
     Ok(Some(UsageChange::MissingAttempt(revision)))
 }
 
+macro_rules! bind_day {
+    (Sqlite, $query:expr, $day:expr) => {{
+        let _: Option<NaiveDate> = $day;
+        $query
+    }};
+    (Postgres, $query:expr, $day:expr) => {
+        $query.bind($day.context("missing observation partition day")?)
+    };
+}
+
 macro_rules! usage_change {
-    ($name:ident, $conn:ty, $predicate:literal, $terminal:literal, $finished_at:literal) => {
+    ($name:ident, $backend:ident, $conn:ty, $predicate:literal, $terminal:literal, $finished_at:literal, $scope:literal) => {
         async fn $name(
             tx: &mut $conn,
+            day: Option<NaiveDate>,
             run_id: &str,
             attempt_id: &str,
             usage: &ConfirmedUsage,
             pending: &[ObservationEvent],
         ) -> anyhow::Result<UsageChange> {
-            let row = sqlx::query(concat!(
+            let row = bind_day!($backend, sqlx::query(concat!(
                 "SELECT model_turn_id,status,status_code,error_code,",
                 $finished_at,
                 ",duration_ms,first_token_ms,",
@@ -3960,7 +4197,7 @@ macro_rules! usage_change {
                 $predicate
             ))
             .bind(attempt_id)
-            .bind(run_id)
+            .bind(run_id), day)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(row) = row else {
@@ -3970,9 +4207,9 @@ macro_rules! usage_change {
                         return Ok(change);
                     }
                 }
-                let mut rows = sqlx::query_as::<_,(String,Vec<u8>)>(
-                    "SELECT kind,attrs FROM observation_events WHERE run_id=$1 AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC"
-                ).bind(run_id).fetch(&mut *tx);
+                let mut rows = bind_day!($backend, sqlx::query_as::<_,(String,Vec<u8>)>(concat!(
+                    "SELECT kind,attrs FROM observation_events WHERE run_id=$1 ", $scope, " AND kind IN ('target_attempt_finished','model_turn_finished') AND attrs IS NOT NULL ORDER BY sequence DESC"
+                )).bind(run_id),day).fetch(&mut *tx);
                 while let Some((kind, bytes)) = rows.try_next().await? {
                     let payload = serde_json::from_slice(&crate::storage_codec::decode(&bytes)?)?;
                     if let Some(change) = missing_attempt_revision(&kind, &payload, attempt_id, usage)? {
@@ -4004,9 +4241,9 @@ macro_rules! usage_change {
             let terminal = match pending.binary_search_by_key(&sequence, |e| e.sequence) {
                 Ok(i) => Some((pending[i].kind.clone(), pending[i].payload.clone())),
                 Err(_) => {
-                    let stored: Option<(String, Vec<u8>)> = sqlx::query_as($terminal)
+                    let stored: Option<(String, Vec<u8>)> = bind_day!($backend,sqlx::query_as($terminal)
                         .bind(sequence)
-                        .bind(run_id)
+                        .bind(run_id),day)
                         .fetch_optional(&mut *tx)
                         .await?;
                     match stored {
@@ -4046,36 +4283,49 @@ macro_rules! usage_change {
 
 usage_change!(
     usage_change_sqlite,
+    Sqlite,
     sqlx::SqliteConnection<'_>,
     "id=? AND run_id=?",
     "SELECT kind,attrs FROM observation_events WHERE sequence=? AND run_id=? AND kind IN ('target_attempt_finished','model_turn_finished')",
-    "finished_at"
+    "finished_at",
+    ""
 );
 usage_change!(
     usage_change_postgres,
+    Postgres,
     sqlx::PgConnection<'_>,
-    "id=$1 AND run_id=$2 FOR UPDATE",
-    "SELECT kind,attrs FROM observation_events WHERE sequence=$1 AND run_id=$2 AND kind IN ('target_attempt_finished','model_turn_finished')",
-    "(extract(epoch from finished_at)*1000)::bigint AS finished_at"
+    "id=$1 AND run_id=$2 AND partition_day=$3 FOR UPDATE",
+    "SELECT kind,attrs FROM observation_events WHERE sequence=$1 AND run_id=$2 AND partition_day=$3 AND kind IN ('target_attempt_finished','model_turn_finished')",
+    "(extract(epoch from finished_at)*1000)::bigint AS finished_at",
+    "AND partition_day=$2"
 );
 async fn set_run_sequence(
     tx: &mut sqlx::PgConnection<'_>,
+    day: NaiveDate,
     rid: &str,
     seq: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE inference_run_observations SET last_event_sequence=$1 WHERE id=$2")
+    sqlx::query("UPDATE inference_run_observations SET last_event_sequence=$1 WHERE id=$2 AND partition_day=$3")
         .bind(seq)
-        .bind(rid)
+        .bind(rid).bind(day)
         .execute(tx)
         .await?;
     Ok(())
 }
 macro_rules! event_sequence {
-    (next_sqlite,$tx:expr,$iid:expr,$rid:expr,$at:expr,$kind:expr) => {
+    (next_sqlite,$tx:expr,$day:expr,$iid:expr,$rid:expr,$at:expr,$kind:expr) => {
         next_sqlite($tx).await?
     };
-    (next_postgres,$tx:expr,$iid:expr,$rid:expr,$at:expr,$kind:expr) => {
-        append_header($tx, $iid, $rid, $at, $kind).await?
+    (next_postgres,$tx:expr,$day:expr,$iid:expr,$rid:expr,$at:expr,$kind:expr) => {
+        append_header(
+            $tx,
+            $day.context("missing event partition day")?,
+            $iid,
+            $rid,
+            $at,
+            $kind,
+        )
+        .await?
     };
 }
 
@@ -4107,6 +4357,7 @@ macro_rules! insert_start {
     ($name:ident, $db:ty, $postgres:literal) => {
         async fn $name(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
+            day: Option<NaiveDate>,
             iid: &str,
             rid: &str,
             turn: Option<(&RunEvent, i64, i64)>,
@@ -4133,6 +4384,7 @@ macro_rules! insert_start {
                 sql.push(",").push_bind(seq).push(",").push_bind(*estimated_input_tokens);
                 if $postgres { sql.push(",partition_day"); }
                 sql.push(" FROM interaction_observations WHERE id=").push_bind(iid);
+                if $postgres { sql.push(" AND partition_day=").push_bind(day); }
                 if paired {
                     sql.push(if $postgres {
                         " RETURNING partition_day,id,run_id,interaction_id,project_id), attempted AS ("
@@ -4155,8 +4407,11 @@ macro_rules! insert_start {
                 } else {
                     sql.push(",").push_bind(model_turn_id).push(",").push_bind(rid).push(",").push_bind(iid)
                         .push(",COALESCE((SELECT project_id FROM model_turn_observations WHERE id=")
-                        .push_bind(model_turn_id).push("),(SELECT project_id FROM interaction_observations WHERE id=")
-                        .push_bind(iid).push(")),");
+                        .push_bind(model_turn_id);
+                    if $postgres { sql.push(" AND partition_day=").push_bind(day); }
+                    sql.push("),(SELECT project_id FROM interaction_observations WHERE id=").push_bind(iid);
+                    if $postgres { sql.push(" AND partition_day=").push_bind(day); }
+                    sql.push(")),");
                 }
                 sql.push_bind(target_id).push(",").push_bind(backend_kind.as_str()).push(",")
                     .push_bind(provider_id).push(",").push_bind(provider_name).push(",")
@@ -4170,7 +4425,7 @@ macro_rules! insert_start {
                     if paired {
                         sql.push(",partition_day");
                     } else {
-                        sql.push(",(SELECT partition_day FROM interaction_observations WHERE id=").push_bind(iid).push(")");
+                        sql.push(",").push_bind(day);
                     }
                     sql.push(if paired {
                         " FROM created ON CONFLICT (partition_day,id) DO NOTHING) SELECT 1 FROM created"
@@ -4193,8 +4448,8 @@ macro_rules! insert_start {
                             'owner_user_id',i.api_key_owner_user_id)
                     FROM model_turn_observations t JOIN interaction_observations i
                       ON (i.partition_day,i.id)=(t.partition_day,t.interaction_id)
-                    WHERE t.id=$1")
-                    .bind(model_turn_id).execute(&mut *tx).await?;
+                    WHERE t.id=$1 AND t.partition_day=$2")
+                    .bind(model_turn_id).bind(day).execute(&mut *tx).await?;
             }
             Ok(())
         }
@@ -4259,7 +4514,7 @@ macro_rules! settle_attempt {
 }
 macro_rules! finish_attempt {
     ($name:ident,$backend:ident,$conn:ty,$all:literal,$cost:literal,$tokens:literal,$plain:literal) => {
-        async fn $name(tx: &mut $conn,event:&RunEvent,seq:i64,now:i64)->anyhow::Result<Option<ConfirmedUsage>> {
+        async fn $name(tx: &mut $conn,day:Option<NaiveDate>,event:&RunEvent,seq:i64,now:i64)->anyhow::Result<Option<ConfirmedUsage>> {
         let RunEvent::TargetAttemptFinished {
             attempt_id,
             status,
@@ -4318,7 +4573,7 @@ macro_rules! finish_attempt {
                     .bind(usage.audio_duration_ms);
             }
 
-            let row=query.bind(seq).bind(attempt_id).fetch_optional(&mut *tx).await?;
+            let row=bind_day!($backend,query.bind(seq).bind(attempt_id),day).fetch_optional(&mut *tx).await?;
             settle_attempt!($backend,&mut *tx,attempt_id,amounts,row);
             if row.as_ref().is_some_and(|row| row.0) && let Some(sink) = super::attempt_usage::sink() {
                 Box::pin(super::AttemptUsageTx::$backend(tx).deliver(sink.as_ref(), attempt_id, seq, now)).await?;
@@ -4342,10 +4597,10 @@ finish_attempt!(
     finish_attempt_postgres,
     Postgres,
     sqlx::PgConnection<'_>,
-    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25",
-    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17",
-    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19",
-    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,last_event_sequence=$10 WHERE id=$11"
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,input_tokens=COALESCE($16,input_tokens),output_tokens=COALESCE($17,output_tokens),cache_read_tokens=COALESCE($18,cache_read_tokens),cache_write_tokens=COALESCE($19,cache_write_tokens),reasoning_tokens=COALESCE($20,reasoning_tokens),image_count=COALESCE($21,image_count),input_characters=COALESCE($22,input_characters),audio_duration_ms=COALESCE($23,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$24 WHERE id=$25 AND partition_day=$26",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,cost_basis=$10,cost_usd_nanos=$11,cost_custom_nanos=$12,billing_state=$13,billing_usd_nanos=$14,billing_custom_nanos=$15,last_event_sequence=$16 WHERE id=$17 AND partition_day=$18",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,input_tokens=COALESCE($10,input_tokens),output_tokens=COALESCE($11,output_tokens),cache_read_tokens=COALESCE($12,cache_read_tokens),cache_write_tokens=COALESCE($13,cache_write_tokens),reasoning_tokens=COALESCE($14,reasoning_tokens),image_count=COALESCE($15,image_count),input_characters=COALESCE($16,input_characters),audio_duration_ms=COALESCE($17,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$18 WHERE id=$19 AND partition_day=$20",
+    "UPDATE target_attempt_observations SET status=$1,status_code=$2,error_code=$3,error_source=$4,error_message=$5,upstream_error_code=$6,finished_at=to_timestamp($7::bigint/1000.0),duration_ms=$8,first_token_ms=$9,last_event_sequence=$10 WHERE id=$11 AND partition_day=$12"
 );
 
 macro_rules! mark_observation_gap {
@@ -4368,6 +4623,7 @@ mark_observation_gap!(gap_postgres, sqlx::PgConnection<'_>);
 
 async fn apply_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
+    day: Option<NaiveDate>,
     iid: &str,
     rid: &str,
     e: &RunEvent,
@@ -4385,7 +4641,7 @@ async fn apply_sqlite(
         RunEvent::ModelTurnStarted {
             retention_detached, ..
         } => {
-            insert_start_sqlite(tx, iid, rid, Some((e, now, seq)), None).await?;
+            insert_start_sqlite(tx, day, iid, rid, Some((e, now, seq)), None).await?;
             if !retention_detached {
                 sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
             }
@@ -4401,10 +4657,10 @@ async fn apply_sqlite(
             }
         }
         RunEvent::TargetAttemptStarted { .. } => {
-            insert_start_sqlite(tx, iid, rid, None, Some((e, now, seq))).await?;
+            insert_start_sqlite(tx, day, iid, rid, None, Some((e, now, seq))).await?;
         }
         RunEvent::TargetAttemptFinished { .. } => {
-            return finish_attempt_sqlite(tx, e, seq, now).await;
+            return finish_attempt_sqlite(tx, day, e, seq, now).await;
         }
         RunEvent::PlatformToolStarted { .. } => {
             sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=?").bind(rid).execute(&mut *tx).await?;
@@ -4426,6 +4682,7 @@ async fn apply_sqlite(
 
 async fn apply_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: Option<NaiveDate>,
     iid: &str,
     rid: &str,
     e: &RunEvent,
@@ -4434,18 +4691,18 @@ async fn apply_postgres(
 ) -> anyhow::Result<Option<ConfirmedUsage>> {
     match e {
         RunEvent::RequestFailed { error } => {
-            sqlx::query("UPDATE inference_run_observations SET failure_json=$1 WHERE id=$2")
+            sqlx::query("UPDATE inference_run_observations SET failure_json=$1 WHERE id=$2 AND partition_day=$3")
                 .bind(sqlx::types::Json(error))
-                .bind(rid)
+                .bind(rid).bind(day)
                 .execute(&mut *tx)
                 .await?;
         }
         RunEvent::ModelTurnStarted {
             retention_detached, ..
         } => {
-            insert_start_postgres(tx, iid, rid, Some((e, now, seq)), None).await?;
+            insert_start_postgres(tx, day, iid, rid, Some((e, now, seq)), None).await?;
             if !retention_detached {
-                sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
+                sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1 AND partition_day=$2").bind(rid).bind(day).execute(&mut *tx).await?;
             }
         }
         RunEvent::ModelTurnFinished {
@@ -4453,28 +4710,28 @@ async fn apply_postgres(
             model_turn_id,
             status,
         } => {
-            sqlx::query("UPDATE model_turn_observations SET status=$1,finished_at=$2,last_event_sequence=$3 WHERE id=$4").bind(status).bind(pg_time(now)?).bind(seq).bind(model_turn_id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE model_turn_observations SET status=$1,finished_at=$2,last_event_sequence=$3 WHERE id=$4 AND partition_day=$5").bind(status).bind(pg_time(now)?).bind(seq).bind(model_turn_id).bind(day).execute(&mut *tx).await?;
             if !retention_detached {
-                sqlx::query("UPDATE inference_run_observations SET background_active=GREATEST(background_active-1,0) WHERE id=$1").bind(rid).execute(&mut *tx).await?;
+                sqlx::query("UPDATE inference_run_observations SET background_active=GREATEST(background_active-1,0) WHERE id=$1 AND partition_day=$2").bind(rid).bind(day).execute(&mut *tx).await?;
             }
         }
         RunEvent::TargetAttemptStarted { .. } => {
-            insert_start_postgres(tx, iid, rid, None, Some((e, now, seq))).await?;
+            insert_start_postgres(tx, day, iid, rid, None, Some((e, now, seq))).await?;
         }
         RunEvent::TargetAttemptFinished { .. } => {
-            return finish_attempt_postgres(tx, e, seq, now).await;
+            return finish_attempt_postgres(tx, day, e, seq, now).await;
         }
         RunEvent::PlatformToolStarted { .. } => {
-            sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1").bind(rid).execute(&mut *tx).await?;
+            sqlx::query("UPDATE inference_run_observations SET background_active=background_active+1 WHERE id=$1 AND partition_day=$2").bind(rid).bind(day).execute(&mut *tx).await?;
         }
         RunEvent::PlatformToolFinished { .. } => {
-            sqlx::query("UPDATE inference_run_observations SET background_active=GREATEST(background_active-1,0) WHERE id=$1").bind(rid).execute(&mut *tx).await?;
+            sqlx::query("UPDATE inference_run_observations SET background_active=GREATEST(background_active-1,0) WHERE id=$1 AND partition_day=$2").bind(rid).bind(day).execute(&mut *tx).await?;
         }
         RunEvent::ClientToolHandoff { .. } => {
             sqlx::query(
-                "UPDATE inference_run_observations SET status='waiting_client' WHERE id=$1",
+                "UPDATE inference_run_observations SET status='waiting_client' WHERE id=$1 AND partition_day=$2",
             )
-            .bind(rid)
+            .bind(rid).bind(day)
             .execute(&mut *tx)
             .await?;
         }
@@ -4487,6 +4744,7 @@ async fn apply_postgres(
 // 仅更新已知字段与游标，不重写成本和计费；事务内已通过尝试主键确认归属并锁定。
 async fn usage_sqlite(
     tx: &mut sqlx::SqliteConnection<'_>,
+    _day: Option<NaiveDate>,
     aid: &str,
     u: &ConfirmedUsage,
     seq: i64,
@@ -4497,11 +4755,12 @@ async fn usage_sqlite(
 }
 async fn usage_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: Option<NaiveDate>,
     aid: &str,
     u: &ConfirmedUsage,
     seq: i64,
 ) -> anyhow::Result<()> {
-    let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).execute(&mut *tx).await?.rows_affected();
+    let updated = sqlx::query("UPDATE target_attempt_observations SET input_tokens=COALESCE($1,input_tokens),output_tokens=COALESCE($2,output_tokens),cache_read_tokens=COALESCE($3,cache_read_tokens),cache_write_tokens=COALESCE($4,cache_write_tokens),reasoning_tokens=COALESCE($5,reasoning_tokens),image_count=COALESCE($6,image_count),input_characters=COALESCE($7,input_characters),audio_duration_ms=COALESCE($8,audio_duration_ms),usage_recorded=TRUE,last_event_sequence=$9 WHERE id=$10 AND partition_day=$11").bind(u.input_tokens).bind(u.output_tokens).bind(u.cache_read_tokens).bind(u.cache_write_tokens).bind(u.reasoning_tokens).bind(u.image_count).bind(u.input_characters).bind(u.audio_duration_ms).bind(seq).bind(aid).bind(day).execute(&mut *tx).await?.rows_affected();
     anyhow::ensure!(updated == 1, "usage projection lost its attempt");
     Ok(())
 }
@@ -4550,6 +4809,7 @@ pub(super) async fn project_touched_sqlite(
     {
         if defer_projection && let Some(slot) = current_sqlite_batch() {
             slot.activity.lock().record(
+                None,
                 interaction_id,
                 run_last_active_at,
                 seq,
@@ -4575,6 +4835,7 @@ pub(super) async fn project_touched_sqlite(
 
 pub(super) async fn project_touched_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: NaiveDate,
     interaction_id: &str,
     seq: i64,
     input_sequence: Option<i64>,
@@ -4586,6 +4847,7 @@ pub(super) async fn project_touched_postgres(
     {
         if defer_projection && let Some(slot) = current_postgres_batch() {
             slot.activity.lock().record(
+                Some(day),
                 interaction_id,
                 run_last_active_at,
                 seq,
@@ -4595,16 +4857,16 @@ pub(super) async fn project_touched_postgres(
             return Ok(());
         }
         sqlx::query(
-            "UPDATE interaction_observations SET status='running',last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2,input_sequence=COALESCE($3,input_sequence) WHERE id=$4",
+            "UPDATE interaction_observations SET status='running',last_active_at=GREATEST(last_active_at,$1),last_event_sequence=$2,input_sequence=COALESCE($3,input_sequence) WHERE id=$4 AND partition_day=$5",
         )
         .bind(pg_time(run_last_active_at)?)
         .bind(seq)
         .bind(input_sequence)
-        .bind(interaction_id)
+        .bind(interaction_id).bind(day)
         .execute(&mut *tx)
         .await?;
     } else {
-        refresh_interaction_postgres(tx, interaction_id, seq, input_sequence).await?;
+        refresh_interaction_postgres(tx, interaction_id, seq, input_sequence, Some(day)).await?;
     }
     Ok(())
 }
@@ -4817,7 +5079,7 @@ async fn recompute_status_postgres(
     iid: &str,
     seq: i64,
 ) -> anyhow::Result<()> {
-    refresh_interaction_postgres(tx, iid, seq, None).await
+    refresh_interaction_postgres(tx, iid, seq, None, None).await
 }
 
 async fn refresh_interaction_postgres(
@@ -4825,9 +5087,10 @@ async fn refresh_interaction_postgres(
     iid: &str,
     seq: i64,
     input_sequence: Option<i64>,
+    day: Option<NaiveDate>,
 ) -> anyhow::Result<()> {
-    let runs: Vec<(String, String, bool, bool, chrono::DateTime<chrono::Utc>,chrono::NaiveDate)> = sqlx::query_as("SELECT r.id,r.status,r.background_active>0,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=r.partition_day AND c.parent_run_id=r.id AND c.interaction_id=r.interaction_id),r.last_active_at,r.partition_day FROM inference_run_observations r WHERE r.interaction_id=$1")
-        .bind(iid).fetch_all(&mut *tx).await?;
+    let runs: Vec<(String, String, bool, bool, chrono::DateTime<chrono::Utc>,NaiveDate)> = sqlx::query_as("SELECT r.id,r.status,r.background_active>0,NOT EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=r.partition_day AND ($2::date IS NULL OR c.partition_day=$2) AND c.parent_run_id=r.id AND c.interaction_id=r.interaction_id),r.last_active_at,r.partition_day FROM inference_run_observations r WHERE r.interaction_id=$1 AND ($2::date IS NULL OR r.partition_day=$2)")
+        .bind(iid).bind(day).fetch_all(&mut *tx).await?;
     let evidence = if let Some(run) = runs
         .iter()
         .find(|(_, status, _, leaf, ..)| status == "waiting_client" && *leaf)
@@ -4849,8 +5112,8 @@ async fn refresh_interaction_postgres(
             )
         }));
     let activity = runs.iter().map(|run| run.4).max();
-    sqlx::query("UPDATE interaction_observations SET status=$1,last_active_at=GREATEST(last_active_at,COALESCE($2,last_active_at)),last_event_sequence=GREATEST(last_event_sequence,$3),input_sequence=COALESCE($4,input_sequence) WHERE id=$5")
-        .bind(status).bind(activity).bind(seq).bind(input_sequence).bind(iid).execute(&mut *tx).await?;
+    sqlx::query("UPDATE interaction_observations SET status=$1,last_active_at=GREATEST(last_active_at,COALESCE($2,last_active_at)),last_event_sequence=GREATEST(last_event_sequence,$3),input_sequence=COALESCE($4,input_sequence) WHERE id=$5 AND ($6::date IS NULL OR partition_day=$6)")
+        .bind(status).bind(activity).bind(seq).bind(input_sequence).bind(iid).bind(day).execute(&mut *tx).await?;
     Ok(())
 }
 
@@ -4910,6 +5173,7 @@ async fn apply_client_completion_sqlite(
 
 async fn apply_client_completion_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: NaiveDate,
     run_id: &str,
     interaction_id: &str,
     completion: &ClientCompletionWrite<'_>,
@@ -4925,28 +5189,28 @@ async fn apply_client_completion_postgres(
                 WHEN status='failed' THEN status
                 WHEN user_interrupted THEN 'user_interrupted'
                 WHEN status NOT IN ('running','waiting_client') THEN status
-                WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded'
+                WHEN $1='waiting_client' AND EXISTS(SELECT 1 FROM inference_run_observations c WHERE c.partition_day=$4 AND c.parent_run_id=inference_run_observations.id AND c.interaction_id=inference_run_observations.interaction_id) THEN 'superseded'
                 ELSE $1 END,
             delivery_completed_at=$2,finished_at=COALESCE(finished_at,GREATEST(started_at,$2)),
             last_active_at=GREATEST(last_active_at,$2)
-        WHERE id=$3 AND delivery_completed_at IS NULL
+        WHERE id=$3 AND partition_day=$4 AND delivery_completed_at IS NULL
         RETURNING status,(extract(epoch from last_active_at)*1000)::bigint",
     )
     .bind(requested)
     .bind(pg_time(completion.delivered_at)?)
-    .bind(run_id)
+    .bind(run_id).bind(day)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(tail) = &completion.tail {
-        write_tail_source_postgres(tx, run_id, interaction_id, tail, None).await?;
+        write_tail_source_postgres(tx, day, run_id, interaction_id, tail, None).await?;
     }
     let Some((status, recorded_at)) = row else {
         return Ok(None);
     };
     if matches!(status.as_str(), "user_interrupted" | "superseded") {
-        sqlx::query("UPDATE inference_run_observations SET terminal_reason=$1 WHERE id=$2")
+        sqlx::query("UPDATE inference_run_observations SET terminal_reason=$1 WHERE id=$2 AND partition_day=$3")
             .bind(&status)
-            .bind(run_id)
+            .bind(run_id).bind(day)
             .execute(&mut *tx)
             .await?;
     }
@@ -5031,6 +5295,7 @@ async fn write_tail_source_sqlite(
 
 async fn write_tail_source_postgres(
     tx: &mut sqlx::PgConnection<'_>,
+    day: NaiveDate,
     run_id: &str,
     interaction_id: &str,
     tail: &TailSource<'_>,
@@ -5038,9 +5303,9 @@ async fn write_tail_source_postgres(
 ) -> anyhow::Result<()> {
     let expiry = pg_time(tail.expires_at)?;
     let day:chrono::NaiveDate=sqlx::query_scalar("INSERT INTO observation_tail_sources(partition_day,run_id,interaction_id,principal,last_unit_hash,generation_node_id,expires_at)
-SELECT partition_day,id,interaction_id,$3,$4,$5,$6 FROM inference_run_observations WHERE id=$1 AND interaction_id=$2
+SELECT partition_day,id,interaction_id,$3,$4,$5,$6 FROM inference_run_observations WHERE id=$1 AND interaction_id=$2 AND partition_day=$7
 ON CONFLICT(run_id,partition_day) DO UPDATE SET principal=excluded.principal,last_unit_hash=excluded.last_unit_hash,generation_node_id=COALESCE(excluded.generation_node_id,observation_tail_sources.generation_node_id),expires_at=excluded.expires_at RETURNING partition_day")
-.bind(run_id).bind(interaction_id).bind(tail.principal).bind(tail.last_unit_hash).bind(generation_node_id).bind(expiry).fetch_one(&mut *tx).await?;
+.bind(run_id).bind(interaction_id).bind(tail.principal).bind(tail.last_unit_hash).bind(generation_node_id).bind(expiry).bind(day).fetch_one(&mut *tx).await?;
     sqlx::query("DELETE FROM observation_ephemeral_refs WHERE run_id=$1 AND partition_day=$2")
         .bind(run_id)
         .bind(day)
@@ -5270,6 +5535,7 @@ macro_rules! backend_event_writers {
         ) -> anyhow::Result<ObservationEvent> {
             if let Some(usage) = $apply(
                 tx,
+                writes.day,
                 interaction_id,
                 run_id,
                 record.event,
@@ -5302,10 +5568,11 @@ macro_rules! backend_event_writers {
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
             admission: &Admission<'_>,
             sequences: &[i64],
+            day: Option<NaiveDate>,
         ) -> anyhow::Result<Vec<ObservationEvent>> {
             let interaction_id = admission.interaction_id;
             let run_id = admission.start.id.as_str();
-            let mut writes = EventWrites::new(interaction_id, run_id);
+            let mut writes = EventWrites::new(interaction_id, run_id).on_day(day);
             let mut events = Vec::with_capacity(sequences.len());
             for (index, follow_up) in admission.follow_ups.iter().enumerate() {
                 let payload = serde_json::to_value(follow_up)?;
@@ -5313,7 +5580,15 @@ macro_rules! backend_event_writers {
                 let sequence = match sequences.get(index) {
                     Some(s) => *s,
                     None => {
-                        event_sequence!($next, tx, interaction_id, run_id, admission.now, &kind)
+                        event_sequence!(
+                            $next,
+                            tx,
+                            day,
+                            interaction_id,
+                            run_id,
+                            admission.now,
+                            &kind
+                        )
                     }
                 };
                 let observed = $record(
@@ -5390,6 +5665,7 @@ macro_rules! backend_turn_start_writer {
         #[allow(clippy::too_many_arguments)]
         async fn $write(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
+            day: Option<NaiveDate>,
             interaction_id: &str,
             run_id: &str,
             principal: &str,
@@ -5407,7 +5683,7 @@ macro_rules! backend_turn_start_writer {
                 latest_at,
                 ..
             } = prepared;
-            let mut writes = EventWrites::new(interaction_id, run_id);
+            let mut writes = EventWrites::new(interaction_id, run_id).on_day(day);
             let mut result = Vec::with_capacity(sequences.len());
             let defer = defer_turn_increment(start);
             let paired = defer && matches!(
@@ -5418,15 +5694,15 @@ macro_rules! backend_turn_start_writer {
             );
             if defer {
                 $insert(
-                    tx, interaction_id, run_id,
+                    tx, day, interaction_id, run_id,
                     Some((start.turn, start.at, layout.turn)),
                     start.attempt.filter(|_| paired).map(|attempt| (attempt, start.attempt_at, layout.attempt)),
                 ).await?;
             } else {
-                $apply(tx, interaction_id, run_id, start.turn, layout.turn, start.at).await?;
+                $apply(tx, day, interaction_id, run_id, start.turn, layout.turn, start.at).await?;
             }
             if !paired && let Some(attempt) = start.attempt {
-                $apply(tx, interaction_id, run_id, attempt, layout.attempt, start.attempt_at).await?;
+                $apply(tx, day, interaction_id, run_id, attempt, layout.attempt, start.attempt_at).await?;
             }
             writes.push_event(layout.turn, start.at, "model_turn_started", &turn_payload)?;
             result.push(event(
@@ -5566,9 +5842,10 @@ struct PreparedBatch<'a> {
 // 可选事件的投影必须和事件本身共用保存点。若已有待提交的状态，按原序号门控
 // 一起带入；不提前移除批内值，诊断失败时仍由批末提交此前成功的命令。
 macro_rules! finish_ordered {
-    ($name:ident, $conn:ty, $current:ident,$time:expr) => {
+    ($name:ident, $backend:ident, $scope:literal, $conn:ty, $current:ident,$time:expr) => {
         async fn $name(
             tx: &mut $conn,
+            day: Option<NaiveDate>,
             interaction_id: &str,
             latest_at: i64,
             last_sequence: i64,
@@ -5578,17 +5855,17 @@ macro_rules! finish_ordered {
             if let Some(slot) = $current() {
                 let mut pending = slot.activity.lock();
                 if defer_projection {
-                    pending.record(interaction_id, latest_at, last_sequence, None, None);
+                    pending.record(day, interaction_id, latest_at, last_sequence, None, None);
                     return Ok(());
                 }
-                status = pending.pending_status(interaction_id);
+                status = pending.pending_status(day, interaction_id);
             }
-            sqlx::query("UPDATE interaction_observations SET
+            bind_day!($backend, sqlx::query(concat!("UPDATE interaction_observations SET
                 last_active_at=CASE WHEN $1 > last_active_at THEN $1 ELSE last_active_at END,
                 last_event_sequence=$2, status=CASE WHEN $3 >= last_event_sequence THEN $4 ELSE status END
-                WHERE id=$5")
+                WHERE id=$5",$scope))
                 .bind(($time)(latest_at)).bind(last_sequence).bind(status.map(|s| s.0))
-                .bind(status.map(|s| s.1)).bind(interaction_id).execute(&mut *tx).await?;
+                .bind(status.map(|s| s.1)).bind(interaction_id),day).execute(&mut *tx).await?;
             Ok(())
         }
     };
@@ -5596,12 +5873,16 @@ macro_rules! finish_ordered {
 
 finish_ordered!(
     finish_ordered_sqlite,
+    Sqlite,
+    "",
     sqlx::SqliteConnection<'_>,
     current_sqlite_batch,
     std::convert::identity
 );
 finish_ordered!(
     finish_ordered_postgres,
+    Postgres,
+    " AND partition_day=$6",
     sqlx::PgConnection<'_>,
     current_postgres_batch,
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis
@@ -5626,6 +5907,7 @@ macro_rules! backend_ordered_writer {
     ) => {
         async fn $write(
             tx: &mut sqlx::ConnectionHandle<'_, $db>,
+            day: Option<NaiveDate>,
             interaction_id: &str,
             run_id: &str,
             principal: &str,
@@ -5646,7 +5928,7 @@ macro_rules! backend_ordered_writer {
             let mut status_changed = false;
             let mut usage_bearing = false;
             let mut latest_at = i64::MIN;
-            let mut writes = EventWrites::new(interaction_id, run_id);
+            let mut writes = EventWrites::new(interaction_id, run_id).on_day(day);
             for PreparedEvent {
                 event: run_event,
                 at,
@@ -5662,11 +5944,15 @@ macro_rules! backend_ordered_writer {
                 let gap;
                 let run_event =
                     if let RunEvent::TargetAttemptStarted { model_turn_id, .. } = run_event {
-                        let exists: bool = sqlx::query_scalar($turn_exists)
-                            .bind(model_turn_id)
-                            .bind(run_id)
-                            .fetch_one(&mut *tx)
-                            .await?;
+                        let exists: bool = bind_day!(
+                            $backend,
+                            sqlx::query_scalar($turn_exists)
+                                .bind(model_turn_id)
+                                .bind(run_id),
+                            day
+                        )
+                        .fetch_one(&mut *tx)
+                        .await?;
                         if exists {
                             run_event
                         } else {
@@ -5685,12 +5971,12 @@ macro_rules! backend_ordered_writer {
                     attempt_id, usage, ..
                 } = run_event
                 {
-                    let change = $change(tx, run_id, attempt_id, usage, &result).await?;
+                    let change = $change(tx, day, run_id, attempt_id, usage, &result).await?;
                     missing_attempt = matches!(&change, UsageChange::MissingAttempt(_));
                     match change {
                         UsageChange::Unchanged => continue,
                         UsageChange::Early => {
-                            $usage(tx, attempt_id, usage, current_sequence).await?;
+                            $usage(tx, day, attempt_id, usage, current_sequence).await?;
                             continue;
                         }
                         UsageChange::Revised(revision) | UsageChange::MissingAttempt(revision) => {
@@ -5710,7 +5996,7 @@ macro_rules! backend_ordered_writer {
                 // 迟到修订与普通事件共用预占号，按实际写入顺序取号；耗尽后只补本条。
                 let sequence = match sequences.next() {
                     Some(sequence) => sequence,
-                    None => event_sequence!($next, tx, interaction_id, run_id, at, &kind),
+                    None => event_sequence!($next, tx, day, interaction_id, run_id, at, &kind),
                 };
                 current_sequence = sequence;
                 if let RunEvent::UsageConfirmed {
@@ -5720,7 +6006,7 @@ macro_rules! backend_ordered_writer {
                     if missing_attempt {
                         $gap(tx, interaction_id).await?;
                     } else {
-                        $usage(tx, attempt_id, usage, sequence).await?;
+                        $usage(tx, day, attempt_id, usage, sequence).await?;
                         if let Some(sink) = super::attempt_usage::sink() {
                             Box::pin(super::AttemptUsageTx::$backend(tx).deliver(
                                 sink.as_ref(),
@@ -5841,7 +6127,7 @@ macro_rules! backend_ordered_writer {
                         at: latest_at,
                     });
                     writes.$flush(tx, progress).await?;
-                    $finish(tx, interaction_id, latest_at, sequence, usage_bearing).await?;
+                    $finish(tx, day, interaction_id, latest_at, sequence, usage_bearing).await?;
                 }
             }
             Ok(result)
@@ -5875,7 +6161,7 @@ backend_ordered_writer!(
     gap_postgres,
     next_postgres,
     finish_ordered_postgres,
-    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=$1 AND run_id=$2)"
+    "SELECT EXISTS(SELECT 1 FROM model_turn_observations WHERE id=$1 AND run_id=$2 AND partition_day=$3)"
 );
 
 #[cfg(test)]
@@ -7251,6 +7537,123 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_events_prune_siblings_and_recheck_stale_partition_hints() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let id = "partition-route";
+        partition::HINTS.scope(Default::default(), async {
+            admit_tool_run(&store, id, None, "alice").await?;
+            let day: NaiveDate = sqlx::query_scalar("SELECT partition_day FROM interaction_observations WHERE id=$1").bind(id).fetch_one(&pool).await?;
+            let tomorrow = day.succ_opt().unwrap();
+            let after_midnight = tomorrow.and_hms_opt(0,0,1).unwrap().and_utc().timestamp_millis();
+            let content = RunEvent::ClientVisibleContent {
+                text: "cross midnight".into(), parts: Vec::new(), block_id: "partition:item:0".into(), item: Value::Null, complete: true,
+            };
+            let (writes, commit) = store.with_batch(true, async {
+                for _ in 0..7 {
+                    store.persist_run_event(id, id, &content, after_midnight).await?;
+                }
+                let locked: Vec<String> = pg_read!(pool, |conn| {
+                    sqlx::query_scalar("SELECT c.relname::text FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                        JOIN pg_inherits h ON h.inhrelid=c.oid WHERE l.pid=pg_backend_pid()
+                        AND h.inhparent IN ('interaction_observations'::regclass,'inference_run_observations'::regclass,'observation_events'::regclass,'observation_event_contents'::regclass)
+                        AND right(c.relname,8)<>to_char($1::date,'YYYYMMDD')")
+                        .bind(day).fetch_all(conn).await?
+                });
+                assert!(locked.is_empty(), "unexpected sibling locks: {locked:?}");
+                Ok::<_, anyhow::Error>(())
+            }).await;
+            writes?;
+            commit?;
+            partition::remember(id, tomorrow);
+            store.persist_run_event(id, id, &content, after_midnight + 1).await?;
+            partition::remember(id, tomorrow);
+            crate::history_recall::index::index_postgres(&pool, id).await?;
+            let counts: (i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM observation_events WHERE partition_day=$1 AND run_id=$2 AND kind='client_visible_content'), (SELECT count(*) FROM history_search_interactions WHERE partition_day=$1 AND interaction_id=$2)").bind(day).bind(id).fetch_one(&pool).await?;
+            assert_eq!(counts, (8,1));
+            // 已有索引变为不可检索时仍能取回真实分区，纠正陈旧路由并清理两表。
+            sqlx::query("UPDATE inference_run_observations SET ingress_protocol='cli' WHERE id=$1 AND partition_day=$2")
+                .bind(id).bind(day).execute(&pool).await?;
+            partition::remember(id, tomorrow);
+            assert!(!crate::history_recall::index::index_postgres(&pool, id).await?);
+            assert_eq!(partition::candidates(id).next(), Some(Some(day)));
+            let remaining: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM history_search_interactions WHERE interaction_id=$1) OR EXISTS(SELECT FROM history_search_segments WHERE interaction_id=$1)")
+                .bind(id).fetch_one(&pool).await?;
+            assert!(!remaining);
+            Ok::<_, anyhow::Error>(())
+        }).await?;
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
+    async fn pg18_admission_routes_publish_only_after_commit() -> anyhow::Result<()> {
+        let (_cluster, db) = crate::test_db::pg18().await?;
+        let pool = PgPool::from_native(db.pool().primary().clone());
+        let store = ObservationStore::Postgres(pool.clone(), FlightRecorderEngine::degraded());
+        let day = chrono::Utc::now().date_naive();
+        let tomorrow = day.succ_opt().unwrap();
+        let midnight = tomorrow
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let id = "before-midnight";
+        partition::HINTS.scope(Default::default(), async {
+            // 让错误发生在 COMMIT 而不是命令内，以覆盖批提交失败路径。
+            let (writes, commit) = store.with_batch(false, async {
+                admit_tool_run_at(&store, id, None, "alice", midnight - 1).await?;
+                assert_eq!(write_candidates(id).next(), Some(Some(day)));
+                assert_eq!(partition::candidates(id).next(), Some(None));
+                pg_write!(pool, |tx| {
+                    sqlx::raw_sql("CREATE TEMP TABLE reject_commit (v int UNIQUE DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP; INSERT INTO reject_commit VALUES (1),(1)")
+                        .execute(&mut *tx).await?;
+                    Ok(())
+                })
+            }).await;
+            writes?;
+            let error = commit.expect_err("deferred uniqueness must reject the batch");
+            assert!(error.downcast_ref::<sqlx::Error>().and_then(sqlx::Error::as_database_error).is_some_and(|e| e.is_unique_violation()));
+            assert_eq!(partition::candidates(id).next(), Some(None));
+            let (writes, commit) = store.with_batch(false, async {
+                admit_tool_run_at(&store, id, None, "alice", midnight - 1).await?;
+                assert!(store.finalize_activity(id, id, midnight).await?.is_none());
+                admit_new_user_after_receipt(&store, id, midnight).await?;
+                let days: Vec<String> = pg_read!(pool, |conn| {
+                    sqlx::query_scalar("SELECT DISTINCT right(c.relname,8) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation JOIN pg_inherits h ON h.inhrelid=c.oid WHERE l.pid=pg_backend_pid() AND h.inhparent IN ('interaction_observations'::regclass,'inference_run_observations'::regclass) ORDER BY 1")
+                        .fetch_all(conn).await?
+                });
+                assert_eq!(days, [day.format("%Y%m%d").to_string(), tomorrow.format("%Y%m%d").to_string()]);
+                Ok::<_,anyhow::Error>(())
+            }).await;
+            writes?;
+            assert!(commit?);
+            assert_eq!(partition::candidates(id).next(), Some(Some(day)));
+            let child = format!("{id}-new-user");
+            let root: String = sqlx::query_scalar("SELECT root_id FROM interaction_observations WHERE id=$1 AND partition_day=$2")
+                .bind(&child).bind(tomorrow).fetch_one(&pool).await?;
+            assert_eq!(root, id);
+            let (result, commit) = store.with_batch(false,store.finalize_activity(&child,&child,midnight)).await;
+            assert!(result?.is_none());
+            assert!(!commit?, "inactive read must not open a batch write");
+            Ok::<_,anyhow::Error>(())
+        }).await?;
+        // 调用方给定的交互 ID 即使没有父 Run，也能在无提示的情况下跨日复用。
+        admit_waiting_scenario_run(&store, id, "sibling", None).await?;
+        let sibling: NaiveDate = sqlx::query_scalar(
+            "SELECT partition_day FROM inference_run_observations WHERE id='sibling'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(sibling, day);
+        db.cleanup().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires private PostgreSQL 18 cluster"]
     async fn pg18_cross_midnight_lineage_survives_detach_but_not_row_deletion() -> anyhow::Result<()>
     {
         let (_cluster, db) = crate::test_db::pg18().await?;
@@ -7576,7 +7979,7 @@ mod tests {
         now: i64,
     ) -> anyhow::Result<()> {
         store
-            .admit(Admission {
+            .admit_assigned(Admission {
                 metadata: None,
                 start: &RunStart {
                     id: id.into(),
@@ -8342,7 +8745,7 @@ mod tests {
     ) -> anyhow::Result<()> {
         let child = format!("{parent}-new-user");
         store
-            .admit(Admission {
+            .admit_assigned(Admission {
                 metadata: None,
                 start: &RunStart {
                     id: child.clone(),
@@ -10542,7 +10945,7 @@ mod tests {
                                 }),
                             )
                             .await?;
-                        finish_ordered_sqlite(&mut tx, id, 25, 11, false).await
+                        finish_ordered_sqlite(&mut tx, None, id, 25, 11, false).await
                     })?;
                 }
                 sqlite_write!(pool, |tx| {

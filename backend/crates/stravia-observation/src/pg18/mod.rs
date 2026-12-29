@@ -10,6 +10,9 @@ pub mod rollup_worker;
 use sqlx::PgTransaction;
 use stravia_db::DbPool;
 
+// PG 在第六次执行时即使最终拒绝通用计划，也会为候选计划锁住全部日分区。
+pub(crate) const CUSTOM_PLAN: &str = "SET LOCAL plan_cache_mode = force_custom_plan";
+
 const TIER_B: &str = "SET LOCAL synchronous_commit = off";
 
 async fn tier_b(pool: &DbPool) -> Result<PgTransaction<'static>, sqlx::Error> {

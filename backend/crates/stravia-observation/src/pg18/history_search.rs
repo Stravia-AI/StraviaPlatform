@@ -287,6 +287,7 @@ impl PgTsvectorSearchBackend {
     async fn try_consume(pool: &PgPool, key: InteractionKey<'_>) -> Result<Option<usize>> {
         let mut tx = pool.begin().await?;
         sqlx::query(super::TIER_B).execute(&mut *tx).await?;
+        sqlx::query(super::CUSTOM_PLAN).execute(&mut *tx).await?;
         // 清理先锁交互再删索引。建索引也先锁父行，避免持有索引行后在片段 FK 检查时反向等锁。
         let state = sqlx::query_as::<_,(String,String,i32,bool,DateTime<Utc>,i64)>("SELECT i.root_id,coalesce(h.last_commit_xid::text,'0'),coalesce(pg_column_size(strip(h.merged_tokens)),0),
                 (i.status NOT IN ('running','waiting_client')) IS DISTINCT FROM coalesce(h.indexed_terminal,false),i.started_at,coalesce(h.last_event_sequence,0)

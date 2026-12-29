@@ -11,6 +11,7 @@ mod event_writes;
 mod grouping;
 mod hydrate;
 mod live;
+pub(crate) mod partition;
 mod query;
 #[cfg(test)]
 mod read_tests;
@@ -168,6 +169,7 @@ struct Inner {
     store: ObservationStore,
     attempt_usage_sink: attempt_usage::SinkSlot,
     writer: writer::WriterSender,
+    days: partition::DayHints,
     text_slots: Arc<tokio::sync::Semaphore>,
     writer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     // 同一实例的调试清理与历史清理共享文件标记。
@@ -246,18 +248,22 @@ impl InteractionObservation {
         let active_traces = Arc::new(Mutex::new(HashMap::new()));
         let model_rollup = Arc::new(tokio::sync::Notify::new());
         let attempt_usage_sink = attempt_usage::SinkSlot::default();
-        let (writer, task) = writer::spawn(writer::WriterDeps {
-            attempt_usage_sink: attempt_usage_sink.clone(),
-            model_rollup: Arc::clone(&model_rollup),
-            store: store.clone(),
-            flight_recorder: flight_recorder.clone(),
-            retention: retention.clone(),
-            updates: updates.clone(),
-            trace_sequence: Arc::clone(&trace_sequence),
-            active_traces: Arc::clone(&active_traces),
-            live: Arc::clone(&live_content),
-            generation_chains,
-        });
+        let days = partition::DayHints::default();
+        let (writer, task) = writer::spawn(
+            days.clone(),
+            writer::WriterDeps {
+                attempt_usage_sink: attempt_usage_sink.clone(),
+                model_rollup: Arc::clone(&model_rollup),
+                store: store.clone(),
+                flight_recorder: flight_recorder.clone(),
+                retention: retention.clone(),
+                updates: updates.clone(),
+                trace_sequence: Arc::clone(&trace_sequence),
+                active_traces: Arc::clone(&active_traces),
+                live: Arc::clone(&live_content),
+                generation_chains,
+            },
+        );
         let bundles = BundleExport::new(
             store.clone(),
             writer.clone(),
@@ -334,6 +340,7 @@ impl InteractionObservation {
                 store,
                 attempt_usage_sink,
                 writer,
+                days,
                 text_slots: Arc::new(tokio::sync::Semaphore::new(writer::TEXT_SLOTS)),
                 writer_task: Mutex::new(Some(task)),
                 clearing: tokio::sync::Mutex::new(()),
@@ -560,12 +567,15 @@ impl InteractionObservation {
         sweeps: mpsc::Receiver<()>,
         cancellation: stravia_runtime_contract::CancellationToken,
     ) -> impl Future<Output = ()> + Send + 'static {
-        search_index_task::run_with_pressure(
-            self.inner.store.clone(),
-            self.inner.updates.subscribe(),
-            sweeps,
-            cancellation,
-            self.inner.writer.pressure_probe(),
+        partition::HINTS.scope(
+            self.inner.days.clone(),
+            search_index_task::run_with_pressure(
+                self.inner.store.clone(),
+                self.inner.updates.subscribe(),
+                sweeps,
+                cancellation,
+                self.inner.writer.pressure_probe(),
+            ),
         )
     }
 
