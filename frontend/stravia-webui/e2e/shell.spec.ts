@@ -2,6 +2,8 @@ import { expect, test, type Page } from '@playwright/test'
 
 import { communityCapabilities, installDesktop, prepareApp } from './prepare-app'
 
+const mobileTitlebarHeight = 44
+
 test.beforeEach(async ({ page }) => {
   await prepareApp(page)
 })
@@ -276,8 +278,16 @@ test.describe('mobile navigation', () => {
       const search = bar.getByRole('button', { name: 'Jump to page' })
       const more = bar.getByRole('button', { name: 'More actions' })
       await expect(title).toBeVisible()
-      await expect(bar).toHaveCSS('height', '56px')
-      const boxes = await Promise.all([trigger, title, back, search, more].map((item) => item.boundingBox()))
+      await expect(bar).toHaveCSS('height', `${mobileTitlebarHeight}px`)
+      const items = [trigger, title, back, search, more]
+      const boxes = await Promise.all(items.map((item) => item.boundingBox()))
+      for (const [index, box] of boxes.entries()) {
+        expect(box!.y + box!.height / 2).toBe(mobileTitlebarHeight / 2)
+        if (items[index] !== title) {
+          expect(box!.height).toBe(44)
+          expect(box!.width).toBeGreaterThanOrEqual(44)
+        }
+      }
       expect(boxes[0]!.x).toBeLessThan(10)
       for (let i = 1; i < boxes.length; i++) {
         expect(boxes[i]!.x).toBeGreaterThanOrEqual(boxes[i - 1]!.x + boxes[i - 1]!.width)
@@ -683,18 +693,19 @@ for (const platform of ['Macintosh', 'Windows NT 10.0', 'Linux']) {
 
       await page.setViewportSize({ width: 320, height: 640 })
       await expect(bar.getByRole('button', { name: 'Open navigation' })).toBeVisible()
-      await expect(bar).toHaveCSS('height', '56px')
+      await expect(bar).toHaveCSS('height', `${mobileTitlebarHeight}px`)
       const boxes = await bar.locator('button, [data-slot="breadcrumb-page"]').evaluateAll((nodes) =>
         nodes.map((node) => {
           const { left, right, top, height } = node.getBoundingClientRect()
-          return { left, right, center: top + height / 2 }
+          return { left, right, top, height }
         }),
       )
       for (const [i, box] of boxes.entries()) {
         expect(box.left).toBeGreaterThanOrEqual(boxes[i - 1]?.right ?? (mac ? 80 : 0))
         expect(box.right).toBeGreaterThan(box.left)
         expect(box.right).toBeLessThanOrEqual(320)
-        expect(box.center).toBe(28)
+        expect(box.top).toBeGreaterThanOrEqual(0)
+        expect(box.top + box.height / 2).toBe(mobileTitlebarHeight / 2)
       }
       await search.click()
       await expect(page.getByRole('dialog', { name: 'Jump to page' }).getByRole('combobox')).toBeFocused()
@@ -940,7 +951,7 @@ test('shell insets stay symmetric when the mobile top bar replaces the desktop r
         }),
       )
       .toEqual({
-        top: width < 768 ? 56 : 40,
+        top: width < 768 ? mobileTitlebarHeight : 40,
         frame: width < 768 ? [0, 0] : [8, 8],
         rounded: width >= 768,
         insets: [16, 16, 16, 16],
@@ -959,9 +970,9 @@ test('workspace shadow extends past the sidebar and titlebar at both left corner
   const main = page.getByRole('main')
   await expect(page.getByRole('button', { name: 'Collapse navigation' })).toBeVisible()
   const frame = (await main.boundingBox())!
-  // 只采样面板左侧的留白。顶栏或侧栏遮住阴影时，靠近圆角的像素会与远端底色相同。
+  // 柔和阴影在圆角对角线最远端不可见。沿 12px 圆角的两条切边分别检查顶/底栏和侧栏，采样点均在面板外。
   const strip = await page.screenshot({
-    clip: { x: frame.x - 8, y: frame.y - 1, width: 8, height: frame.height + 2 },
+    clip: { x: frame.x - 8, y: frame.y - 1, width: 20, height: frame.height + 2 },
     scale: 'css',
   })
   const shaded = await page.evaluate(async (png) => {
@@ -973,12 +984,16 @@ test('workspace shadow extends past the sidebar and titlebar at both left corner
     canvas.height = image.height
     const ctx = canvas.getContext('2d')!
     ctx.drawImage(image, 0, 0)
-    return [0, image.height - 1].map((y) => {
-      const row = ctx.getImageData(0, y, image.width, 1).data
+    const shadedRow = (y: number, width: number) => {
+      const row = ctx.getImageData(0, y, width, 1).data
       return row[row.length - 3] < row[1]
-    })
+    }
+    return {
+      horizontal: [shadedRow(0, image.width), shadedRow(image.height - 1, image.width)],
+      sidebar: [shadedRow(12, 8), shadedRow(image.height - 13, 8)],
+    }
   }, strip.toString('base64'))
-  expect(shaded).toEqual([true, true])
+  expect(shaded).toEqual({ horizontal: [true, true], sidebar: [true, true] })
 })
 
 test('a long settings column keeps its bottom inset after scrolling to the end', async ({ page }) => {

@@ -726,7 +726,7 @@ onMount(() => {
 
       <ScrollArea.Root
         type="auto"
-        class="min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-xl md:shadow-card md:after:hidden">
+        class="shell-frame min-w-0 flex-1 overflow-hidden [container-type:inline-size] after:pointer-events-none after:absolute after:inset-0 after:z-30 after:shadow-[inset_0_1px_0_0_var(--shell-main-border)] md:me-(--shell-gutter) md:mb-(--shell-gutter) md:rounded-xl md:after:hidden">
         <ScrollArea.Viewport
           role="main"
           tabindex={0}
@@ -875,6 +875,21 @@ onMount(() => {
 
 .shell-navigation :global([data-sidebar='menu-item']:has([data-sidebar='menu-badge']) [data-sidebar='menu-button']) {
   padding-inline-end: 3rem;
+}
+
+/* DawnroofUI AppShell 的桌面工作区使用独立投影，不是普通卡片的 elevation-card。 */
+@media (width >= 48rem) {
+  :global(.shell-frame) {
+    box-shadow:
+      0 1px 2px rgb(17 20 23 / 0.04),
+      0 6px 20px -6px rgb(17 20 23 / 0.07);
+  }
+  :global(.dark .shell-frame) {
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.055),
+      0 1px 2px rgb(0 0 0 / 0.25),
+      0 8px 24px -8px rgb(0 0 0 / 0.45);
+  }
 }
 
 @media (width < 48rem) {

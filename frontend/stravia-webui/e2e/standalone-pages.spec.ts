@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test'
+import { expect, test, type Page, type Request, type Route } from '@playwright/test'
 import { once } from 'node:events'
 import { createServer, type ServerResponse } from 'node:http'
 
@@ -414,28 +414,24 @@ test.describe('Not found', () => {
 })
 
 test.describe('Global error', () => {
-  // 路由代码块由浏览器在客户端导航时按需加载；读取它自己的 resource timing，
-  // 不猜文件名，也不依赖 networkidle。
+  // 设置页就可能填满 Resource Timing 缓冲区。直接记录客户端导航实际请求的路由脚本，不猜构建文件名。
   async function statsNodes(page: Page): Promise<string[]> {
-    const scriptUrls = () =>
-      page.evaluate(() =>
-        performance
-          .getEntriesByType('resource')
-          .map((entry) => entry.name)
-          .filter((name) => /\/nodes\/[^/]+\.js$/.test(new URL(name).pathname)),
-      )
     await prepareApp(page)
     await page.goto('/admin/settings')
     await expect(page.getByRole('heading', { level: 1, name: 'System settings', exact: true })).toBeVisible()
-    const before = new Set(await scriptUrls())
+    const nodes = new Set<string>()
+    const recordNode = (request: Request) => {
+      if (/\/nodes\/[^/]+\.js$/.test(new URL(request.url()).pathname)) nodes.add(request.url())
+    }
+    page.on('request', recordNode)
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
       .getByRole('link', { name: 'Usage', exact: true })
       .click()
     await expect(page.getByRole('heading', { level: 1, name: 'Usage statistics', exact: true })).toBeVisible()
-    const nodes = (await scriptUrls()).filter((url) => !before.has(url))
-    expect(nodes.length).toBeGreaterThan(0)
-    return nodes
+    page.off('request', recordNode)
+    expect(nodes.size).toBeGreaterThan(0)
+    return [...nodes]
   }
 
   async function blockStatsNodes(page: Page, handler: (route: Route) => unknown): Promise<string[]> {
