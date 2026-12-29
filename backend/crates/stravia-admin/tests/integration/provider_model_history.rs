@@ -425,13 +425,11 @@ async fn postgres_admin_history_preserves_batches_and_retention() -> anyhow::Res
             .execute(&pool)
             .await?;
         stravia_core::migrations::migrate_postgres(&pool, None).await?;
-        let (target, v2) = stravia_core_test_support::upgrade_legacy_postgres(&isolated).await?;
-        let storage: DynStorage = Arc::new(Pg18DomainStore::new(v2.clone()));
-        upgrade_contract(storage.clone(), "existing-service").await?;
-        let result = history_contract(storage).await;
-        v2.close().await;
-        target.stop();
-        result
+        stravia_core_test_support::upgrade_legacy_postgres(&isolated, async |v2| {
+            let storage: DynStorage = Arc::new(Pg18DomainStore::new(v2.clone()));
+            upgrade_contract(storage.clone(), "existing-service").await?;
+            history_contract(storage).await
+        }).await
     }
     .await;
     isolated.cleanup().await?;

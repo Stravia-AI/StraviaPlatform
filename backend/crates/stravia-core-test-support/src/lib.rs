@@ -1273,7 +1273,17 @@ pub async fn legacy_postgres_db(
             .map_err(|err| DbError::Connection(format!("legacy template migration: {err:#}")))
     })
     .await?;
-    Ok(template.clone_isolated().await?)
+    clone_legacy_template(template).await
+}
+
+#[cfg(feature = "pg18")]
+async fn clone_legacy_template(
+    template: Arc<stravia_db::test_harness::TemplateDb>,
+) -> anyhow::Result<stravia_db::test_harness::IsolatedTestDb> {
+    let isolated = template.clone_isolated().await;
+    // 最后一个并发克隆完成后才回收模板，避免共享 CI 实例残留升级夹具。
+    template.drop_template().await?;
+    Ok(isolated?)
 }
 
 /// 基于 `stravia-db::test_harness` 的 PostgreSQL 18 Clean-Slate v2 测试数据库句柄（Layer 1–3）。
@@ -1285,25 +1295,29 @@ pub struct Pg18V2TestDb {
     isolated: stravia_db::test_harness::IsolatedTestDb,
 }
 
-/// 将已完成 v1 迁移的独立测试库导入空的 PG 18 集群，由当前运行时验证升级后的业务行为。
+/// 在共享测试实例的独立空库中完成升级，验证业务行为后回收目标库。
 #[cfg(feature = "pg18")]
 pub async fn upgrade_legacy_postgres(
     source: &stravia_db::test_harness::IsolatedTestDb,
-) -> anyhow::Result<(
-    stravia_db::test_harness::LocalPg18Cluster,
-    stravia_db::DbPool,
-)> {
+    verify: impl AsyncFnOnce(&stravia_db::DbPool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use stravia_db::test_harness::TemplateDb;
     use stravia_v1_to_v2::{MigrationSource, Progress, migrate_and_verify};
-    let target = stravia_db::test_harness::LocalPg18Cluster::start()?;
-    migrate_and_verify(
-        MigrationSource::Postgres(source.database_url()),
-        target.admin_url(),
-        &mut Progress::new(&std::sync::atomic::AtomicBool::new(false), |_| {}),
-    )
-    .await?;
-    let pool =
-        stravia_db::DbPool::connect(stravia_db::PgPoolConfig::server(target.admin_url())).await?;
-    Ok((target, pool))
+    // 迁移器要求目标为空，不能使用已经应用 v2 基线的模板。
+    let template = TemplateDb::legacy_shared("empty-upgrade-target", |_| async { Ok(()) }).await?;
+    let target = clone_legacy_template(template).await?;
+    let result = async {
+        migrate_and_verify(
+            MigrationSource::Postgres(source.database_url()),
+            target.database_url(),
+            &mut Progress::new(&std::sync::atomic::AtomicBool::new(false), |_| {}),
+        )
+        .await?;
+        verify(target.pool()).await
+    }
+    .await;
+    target.cleanup().await?;
+    result
 }
 
 #[cfg(feature = "pg18")]

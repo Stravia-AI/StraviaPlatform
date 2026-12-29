@@ -232,10 +232,9 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                 .await?;
         }
         crate::migrations::migrate_postgres(&pool, None).await?;
-        let (target, v2) = stravia_core_test_support::upgrade_legacy_postgres(&isolated).await?;
-        let config = v2.config().clone();
-        let storage = Pg18DomainStore::new(v2.clone());
-        let assertions = async {
+        stravia_core_test_support::upgrade_legacy_postgres(&isolated, async |v2| {
+            let config = v2.config().clone();
+            let storage = Pg18DomainStore::new(v2.clone());
             upgrade_and_preserve(&storage).await?;
             if version >= 21 {
                 assert_eq!(
@@ -243,27 +242,24 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                     Some(RoutePurpose::ImageGeneration)
                 );
             }
-            anyhow::Ok(())
-        }.await;
-        v2.close().await;
-        assertions?;
-        for invalid in ["", "audio", "TEXT"] {
-            assert!(
-                sqlx::query("UPDATE models SET purpose = $1 WHERE id = 'enabled-key'")
-                    .bind(invalid)
-                    .execute(&pool)
-                    .await
-                    .is_err()
-            );
-        }
-        crate::migrations::migrate_postgres(&pool, None).await?;
-        let reopened = stravia_db::DbPool::connect(config).await?;
-        stravia_db::apply_ce_baseline(&reopened).await?;
-        let reconstructed = Pg18DomainStore::new(reopened.clone());
-        let assertions = assert_reconstructed(&reconstructed).await;
-        reopened.close().await;
-        target.stop();
-        assertions
+            v2.close().await;
+            for invalid in ["", "audio", "TEXT"] {
+                assert!(
+                    sqlx::query("UPDATE models SET purpose = $1 WHERE id = 'enabled-key'")
+                        .bind(invalid)
+                        .execute(&pool)
+                        .await
+                        .is_err()
+                );
+            }
+            crate::migrations::migrate_postgres(&pool, None).await?;
+            let reopened = stravia_db::DbPool::connect(config).await?;
+            stravia_db::apply_ce_baseline(&reopened).await?;
+            let reconstructed = Pg18DomainStore::new(reopened.clone());
+            let assertions = assert_reconstructed(&reconstructed).await;
+            reopened.close().await;
+            assertions
+        }).await
     }
     .await;
     isolated.cleanup().await?;
@@ -273,6 +269,8 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
 #[tokio::test]
 async fn postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity()
 -> anyhow::Result<()> {
-    tokio::try_join!(postgres_upgrade(20), postgres_upgrade(21))?;
+    let (v20, v21) = tokio::join!(postgres_upgrade(20), postgres_upgrade(21));
+    v20?;
+    v21?;
     Ok(())
 }
