@@ -257,13 +257,20 @@ mod imp {
     ) -> Result<(), PluginError> {
         let provider_bytes = serde_json::to_vec(provider)
             .map_err(|e| invalid(format!("failed to serialize provider: {e}")))?;
-        let req_bytes = stravia_protocol_contract::json::to_vec(request)
-            .map_err(|e| invalid(format!("failed to serialize request: {e}")))?;
+        // 该 hostcall 只归一化参数、补充出站元数据，不读取历史。历史留在 guest，
+        // 序列化失败也必须先还原原请求；只有完整解码成功后才提交新参数。
+        let items = std::mem::take(&mut request.items);
+        let req_bytes = stravia_protocol_contract::json::to_vec(request);
+        request.items = items;
+        let req_bytes =
+            req_bytes.map_err(|e| invalid(format!("failed to serialize request: {e}")))?;
         let updated =
             anthropic_thinking::apply_anthropic_egress_metadata(&provider_bytes, &req_bytes)
                 .map_err(map_err)?;
-        *request = serde_json::from_slice(&updated)
+        let mut updated: AiRequest = serde_json::from_slice(&updated)
             .map_err(|e| invalid(format!("invalid updated request JSON: {e}")))?;
+        updated.items = std::mem::take(&mut request.items);
+        *request = updated;
         Ok(())
     }
 

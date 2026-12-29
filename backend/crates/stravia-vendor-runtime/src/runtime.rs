@@ -201,13 +201,14 @@ pub struct VendorRuntime {
     admissions: Option<Arc<AdmissionRecords>>,
     rejections: Arc<admission::Rejections>,
     cache: Option<Arc<CompilationCache>>,
-    /// 启用 Wasmtime 池化分配器时用于排队控制并发槽位，避免突发并发触发池满报错。
-    pool_slots: Option<Arc<Semaphore>>,
+    /// 池化及按需分配都必须有背压；回退不得变成无限并发。
+    pool_slots: Arc<Semaphore>,
     /// 仅在存在活动 Store 时以固定间隔递增 epoch，空闲零唤醒；随最后一个引用退出并回收线程。
     epoch_ticker: Arc<EpochTicker>,
 }
 
 const POOL_CONCURRENCY_LIMIT: u32 = 64;
+const ON_DEMAND_CONCURRENCY: usize = 16;
 const POOL_CORE_INSTANCES_PER_COMPONENT: u32 = 64;
 const POOL_MEMORIES_PER_COMPONENT: u32 = 4;
 const POOL_TABLES_PER_COMPONENT: u32 = 16;
@@ -318,7 +319,7 @@ impl Drop for EpochLease {
 /// 持有池化并发许可与 epoch 计时租约。调用方须在 `Store` 之前声明此守卫，
 /// 使 `Store` 先析构归还池槽位后再释放并发许可。
 struct ExecutionSlot {
-    _pool_permit: Option<OwnedSemaphorePermit>,
+    _pool_permit: OwnedSemaphorePermit,
     _epoch_lease: EpochLease,
 }
 
@@ -336,7 +337,7 @@ fn base_engine_config() -> Config {
     engine_config
 }
 
-fn build_engine() -> Result<(Engine, Option<Arc<Semaphore>>), LoadError> {
+fn build_engine() -> Result<(Engine, Arc<Semaphore>), LoadError> {
     if cfg!(target_pointer_width = "64") {
         let mut pooled_config = base_engine_config();
         pooled_config.memory_reservation(POOL_MAX_MEMORY_BYTES);
@@ -363,7 +364,7 @@ fn build_engine() -> Result<(Engine, Option<Arc<Semaphore>>), LoadError> {
             Ok(engine) => {
                 return Ok((
                     engine,
-                    Some(Arc::new(Semaphore::new(POOL_CONCURRENCY_LIMIT as usize))),
+                    Arc::new(Semaphore::new(POOL_CONCURRENCY_LIMIT as usize)),
                 ));
             }
             Err(error) => {
@@ -374,10 +375,13 @@ fn build_engine() -> Result<(Engine, Option<Arc<Semaphore>>), LoadError> {
             }
         }
     }
-    let config = base_engine_config();
-    let engine =
-        Engine::new(&config).map_err(|error| LoadError::InvalidComponent(error.to_string()))?;
-    Ok((engine, None))
+    on_demand_engine()
+}
+
+fn on_demand_engine() -> Result<(Engine, Arc<Semaphore>), LoadError> {
+    let engine = Engine::new(&base_engine_config())
+        .map_err(|error| LoadError::InvalidComponent(error.to_string()))?;
+    Ok((engine, Arc::new(Semaphore::new(ON_DEMAND_CONCURRENCY))))
 }
 
 struct CompiledEntry {
@@ -440,8 +444,14 @@ impl VendorRuntime {
     }
 
     fn build(cache_directory: Option<PathBuf>) -> Result<Self, LoadError> {
+        Self::from_engine(cache_directory, build_engine()?)
+    }
+
+    fn from_engine(
+        cache_directory: Option<PathBuf>,
+        (engine, pool_slots): (Engine, Arc<Semaphore>),
+    ) -> Result<Self, LoadError> {
         let idle_unload = cache_directory.is_some().then_some(IDLE_UNLOAD);
-        let (engine, pool_slots) = build_engine()?;
         let epoch_ticker = Arc::new(EpochTicker::start(engine.clone())?);
         let cache = cache_directory
             .map(|directory| CompilationCache::new(&directory, &engine).map(Arc::new))
@@ -463,18 +473,11 @@ impl VendorRuntime {
         cancellation: &CancellationToken,
         deadline: &Deadline,
     ) -> Result<ExecutionSlot, RuntimeError> {
-        let permit = match &self.pool_slots {
-            Some(semaphore) => {
-                let acquire = Arc::clone(semaphore).acquire_owned();
-                let permit = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
-                    () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
-                    result = acquire => result.map_err(|_| RuntimeError::Cancelled)?,
-                };
-                Some(permit)
-            }
-            None => None,
+        let permit = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(RuntimeError::Cancelled),
+            () = deadline.wait() => return Err(RuntimeError::DeadlineExceeded),
+            result = Arc::clone(&self.pool_slots).acquire_owned() => result.map_err(|_| RuntimeError::Cancelled)?,
         };
         Ok(ExecutionSlot {
             _pool_permit: permit,
@@ -2824,6 +2827,38 @@ mod profile_admission_tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn on_demand_backpressure_honors_deadline_and_releases_permits() {
+        let runtime = VendorRuntime::from_engine(None, on_demand_engine().unwrap()).unwrap();
+        let cancel = CancellationToken::new();
+        let deadline = Deadline::from_now(Duration::from_secs(1));
+        let mut busy = vec![];
+        for _ in 0..ON_DEMAND_CONCURRENCY {
+            busy.push(
+                runtime
+                    .acquire_execution_slot(&cancel, &deadline)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            runtime.acquire_execution_slot(&cancel, &deadline).await,
+            Err(RuntimeError::DeadlineExceeded)
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            runtime
+                .acquire_execution_slot(&cancel, &Deadline::from_now(Duration::from_secs(1)))
+                .await,
+            Err(RuntimeError::Cancelled)
+        ));
+        drop(busy);
+        assert_eq!(
+            runtime.pool_slots.available_permits(),
+            ON_DEMAND_CONCURRENCY
+        );
+    }
+
     #[tokio::test]
     async fn pooling_preserves_memory_growth_beyond_256_mib() {
         let runtime = VendorRuntime::new().expect("runtime");
@@ -2925,7 +2960,7 @@ mod profile_admission_tests {
         let runtime = VendorRuntime::new().expect("runtime");
         if cfg!(target_pointer_width = "64") {
             assert!(
-                runtime.pool_slots.is_some(),
+                runtime.engine.pooling_allocator_metrics().is_some(),
                 "64-bit host should initialize pooling allocator"
             );
         }
