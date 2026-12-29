@@ -1,6 +1,5 @@
 use crate::db::models::{PutRoute, RouteConfig, RoutePurpose};
-use crate::storage::sql::config::SqlBackendConfig;
-use crate::storage::{PostgresStorage, SqliteStorage, Storage};
+use crate::storage::{SqliteStorage, Storage, pg18::Pg18DomainStore};
 use serde_json::{Value, json};
 
 const HISTORICAL_ROUTES: &str = r#"
@@ -219,16 +218,12 @@ async fn sqlite_upgrade_defaults_unconfigured_routes_to_text_and_preserves_ident
 }
 
 async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
-    let url = std::env::var("DB_URL")?;
-    let isolated = crate::test_support::IsolatedPostgresSchema::connect_through(
-        &url,
-        "stravia_route_modality",
-        version,
-        1,
+    let isolated = stravia_core_test_support::legacy_postgres_db(
+        &crate::test_support::CoreMigrations,
+        Some(version),
     )
     .await?;
-    let pool = isolated.pool.clone();
-    let storage_url = isolated.isolated_url()?;
+    let pool = sqlx::PgPool::from_native(isolated.pool().primary().clone());
     let result = async {
         sqlx::raw_sql(HISTORICAL_ROUTES).execute(&pool).await?;
         if version >= 21 {
@@ -237,8 +232,9 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
                 .await?;
         }
         crate::migrations::migrate_postgres(&pool, None).await?;
-        let config = SqlBackendConfig::with_url(storage_url);
-        let storage = PostgresStorage::connect(config.clone()).await?;
+        let (target, v2) = stravia_core_test_support::upgrade_legacy_postgres(&isolated).await?;
+        let config = v2.config().clone();
+        let storage = Pg18DomainStore::new(v2.clone());
         let assertions = async {
             upgrade_and_preserve(&storage).await?;
             if version >= 21 {
@@ -249,7 +245,7 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
             }
             anyhow::Ok(())
         }.await;
-        storage.pool().close().await;
+        v2.close().await;
         assertions?;
         for invalid in ["", "audio", "TEXT"] {
             assert!(
@@ -261,18 +257,20 @@ async fn postgres_upgrade(version: i64) -> anyhow::Result<()> {
             );
         }
         crate::migrations::migrate_postgres(&pool, None).await?;
-        let reconstructed = PostgresStorage::connect(config).await?;
+        let reopened = stravia_db::DbPool::connect(config).await?;
+        stravia_db::apply_ce_baseline(&reopened).await?;
+        let reconstructed = Pg18DomainStore::new(reopened.clone());
         let assertions = assert_reconstructed(&reconstructed).await;
-        reconstructed.pool().close().await;
+        reopened.close().await;
+        target.stop();
         assertions
     }
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }
 
 #[tokio::test]
-#[ignore = "requires DB_URL pointing to an isolated PostgreSQL test server"]
 async fn postgres_upgrade_defaults_unconfigured_routes_to_text_and_preserves_identity()
 -> anyhow::Result<()> {
     tokio::try_join!(postgres_upgrade(20), postgres_upgrade(21))?;

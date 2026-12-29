@@ -1,14 +1,20 @@
+//! 仅用于校验 v1 PostgreSQL 触发器的历史统计结果；v2 使用异步汇总，不能替代这些断言。
 use crate::{
     db::models::{StatsFilter, StatsQueryError, StatsWindow},
     storage::RouteSchedulingUsage,
 };
 
-use super::*;
+use crate::db::models::{
+    ApiKeyStats, ModelStats, ProjectStats, ProviderStats, StatsOverview, StatsSeries, WorkerStats,
+};
+use crate::storage::traits::{StorageBackend, UsageStatsStore};
+use async_trait::async_trait;
+use sqlx::{Pool, Postgres};
 
 #[derive(Clone)]
-pub(super) struct PostgresUsageStatsStore {
-    pub(super) pool: Pool<Postgres>,
-    pub(super) route_snapshot: crate::storage::RouteSnapshotCache,
+pub(crate) struct LegacyUsageReader {
+    pub(crate) pool: Pool<Postgres>,
+    pub(crate) route_snapshot: crate::storage::RouteSnapshotCache,
 }
 
 const BASE_BUCKET_MS: i64 = 900_000;
@@ -139,7 +145,7 @@ fn display_bucket_ms(start: i64, end: i64, requested: i64) -> i64 {
 }
 
 #[async_trait]
-impl UsageStatsStore for PostgresUsageStatsStore {
+impl UsageStatsStore for LegacyUsageReader {
     async fn route_scheduling_snapshot(&self) -> RouteSchedulingUsage {
         self.route_snapshot
             .get_or_refresh(|| {
@@ -755,7 +761,7 @@ mod tests {
     }
 
     async fn verify_final_failure_counts(pool: &Pool<Postgres>) -> anyhow::Result<()> {
-        let baseline_store = PostgresUsageStatsStore {
+        let baseline_store = LegacyUsageReader {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
@@ -895,7 +901,7 @@ mod tests {
                 .bind(id).bind(now - 1_800_000).bind(code).bind(status_code)
                 .execute(pool).await?;
         }
-        let store = PostgresUsageStatsStore {
+        let store = LegacyUsageReader {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
@@ -1107,7 +1113,7 @@ mod tests {
         )
         .await?;
         let result = async {
-            let store = PostgresUsageStatsStore {
+            let store = LegacyUsageReader {
                 pool: isolated.pool.clone(),
                 route_snapshot: crate::storage::RouteSnapshotCache::default(),
             };
@@ -1162,7 +1168,7 @@ mod tests {
         .await?;
         let pool = isolated.pool.clone();
         let result = async {
-            let store = PostgresUsageStatsStore {
+            let store = LegacyUsageReader {
                 pool: pool.clone(),
                 route_snapshot: crate::storage::RouteSnapshotCache::default(),
             };
@@ -1378,7 +1384,7 @@ mod tests {
             start_at: Some(900_000),
             end_at: Some(2_700_000),
         };
-        let store = PostgresUsageStatsStore {
+        let store = LegacyUsageReader {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
@@ -1553,7 +1559,7 @@ mod tests {
             start_at: Some(bucket),
             end_at: Some(bucket + 10 * BASE_BUCKET_MS),
         };
-        let store = PostgresUsageStatsStore {
+        let store = LegacyUsageReader {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
@@ -1887,7 +1893,7 @@ mod tests {
         }
         sqlx::query("UPDATE target_attempt_observations SET output_tokens=CASE id WHEN 'durable-first' THEN 20 ELSE 30 END, duration_ms=CASE id WHEN 'durable-first' THEN 1000 ELSE 9000 END, first_token_ms=CASE id WHEN 'durable-first' THEN 0 ELSE 100 END WHERE id IN ('durable-first','durable-last')")
             .execute(pool).await?;
-        let store = PostgresUsageStatsStore {
+        let store = LegacyUsageReader {
             pool: pool.clone(),
             route_snapshot: crate::storage::RouteSnapshotCache::default(),
         };
@@ -2039,7 +2045,7 @@ mod tests {
         .await?;
         let pool = isolated.pool.clone();
         let result = async {
-            let store = PostgresUsageStatsStore {
+            let store = LegacyUsageReader {
                 pool: pool.clone(),
                 route_snapshot: crate::storage::RouteSnapshotCache::default(),
             };
@@ -2258,7 +2264,7 @@ mod tests {
         .await?;
         let pool = isolated.pool.clone();
         let result = async {
-            let store = PostgresUsageStatsStore {
+            let store = LegacyUsageReader {
                 pool: pool.clone(),
                 route_snapshot: crate::storage::RouteSnapshotCache::default(),
             };

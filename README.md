@@ -111,7 +111,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 > **Upgrading an existing instance:** Stop Stravia and back up **both** the complete data directory (including installed Wasm plugins and local files) **and** any external database — a remote PostgreSQL dump alone is incomplete.
 > - **Inbound MCP has been retired.** Before upgrading, retrieve any private results you need with the original API Key. They stay with that Key and do not migrate to the CLI. Existing `/mcp` configurations no longer work; update clients manually. Stravia does not rewrite third-party settings automatically.
 > - **Upload instructions may turn on automatically.** If transparent injection is enabled for a Key and a usable upload URL is configured, upgrading can enable upload instructions and temporary upload grants even if instructions were previously off.
-> - **PostgreSQL instances** must configure Redis before upgrading ([details](docs/design/data-layout-performance.md#统一派生缓存与-server-配置)).
+> - **Upgrading from v0.8.x:** Upgrade to **v0.9.0** before installing any later version. It is the last release with automatic SQLite migration to PostgreSQL 18. If your server has no bundled PostgreSQL runtime, configure an external PostgreSQL 18 target first. For a legacy PostgreSQL database, use `stravia-tools migrate-v2` offline and verify with `stravia-tools verify-v2`. Redis is optional.
 > - **Route purpose upgrades** preserve existing chat routes while separating image-generation and external web-search routes ([details](docs/design/media-generation.md#route-与-provider-接入)).
 > - **History storage upgrades** rewrite conversation and request history once at startup; larger histories require proportionally more time and temporary disk space, and older binaries cannot read upgraded databases. Rollback requires restoring your backup.
 
@@ -216,7 +216,7 @@ Both editions share the exact same Rust core and embedded Svelte 5 WebUI on a si
 | [Glossary (`GLOSSARY.md`)](GLOSSARY.md) | Domain terminology & concept map (Chinese-first with canonical English terms) |
 | [Design Docs (`docs/design/`)](docs/design/README.md) | Authoritative current system architecture & subsystem contracts |
 | [Architecture Decisions (`docs/adr/`)](docs/adr/README.md) | Active ADRs explaining key engineering trade-offs |
-| [Database Schemas](docs/database/) | Generated reference schemas: [SQLite](docs/database/sqlite.sql) · [PostgreSQL](docs/database/postgres.sql) |
+| [PostgreSQL 18 schema](docs/database/postgres.sql) | Generated reference for database administrators |
 | [Releasing & Signing](docs/releasing.md) | Release pipeline, Desktop updater signing, macOS notes & plugin catalog publishing |
 | [Releases & Changelog](https://github.com/Stravia-AI/StraviaPlatform/releases) | Version history and bilingual user-facing release notes |
 
@@ -252,7 +252,7 @@ Before invoking `cargo` directly or opening the workspace in an IDE, run `task p
 | `task check` | Run WebUI check, ESLint, `rustfmt`, and Cargo checks |
 | `task test` | Run WebUI and Rust unit tests |
 | `task test:all` | Run the full local test matrix (isolated Docker PG/Redis + E2E) |
-| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | Run the full backend Proxy, Admin, SQLite, and PostgreSQL E2E suite |
+| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | Run Proxy, Admin, PostgreSQL 18 storage, and v1 upgrade E2E tests |
 
 ---
 

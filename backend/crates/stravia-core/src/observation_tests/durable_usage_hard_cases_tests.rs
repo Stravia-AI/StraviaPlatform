@@ -8,7 +8,9 @@ use crate::interaction_observation::{
 use crate::{
     db::models::{StatsFilter, StatsWindow},
     pricing::{Amount, AttemptAmounts, BillingOutcome, CostBasis},
-    storage::{Storage, UsageStatsStore, postgres::PostgresStorage, sqlite::SqliteStorage},
+    storage::{
+        Storage, UsageStatsStore, legacy_usage_tests::LegacyUsageReader, sqlite::SqliteStorage,
+    },
 };
 
 mod pg18;
@@ -1140,15 +1142,14 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
     let isolated_url = isolated.isolated_url()?;
     let schema = isolated.schema().to_owned();
     let result = async {
-        // Connect through PostgresStorage to preserve the real storage URL parser contract.
-        let storage = PostgresStorage::connect(crate::storage::sql::config::SqlBackendConfig {
-            url: isolated_url,
-            max_connections: 1,
-            min_connections: 0,
-            ..Default::default()
-        })
-        .await?;
-        let pool = storage.pool().clone();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&isolated_url)
+            .await?;
+        let stats = LegacyUsageReader {
+            pool: pool.clone(),
+            route_snapshot: Default::default(),
+        };
         let result = async {
             // Fail before data changes if isolation is ever lost again.
             let current_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()")
@@ -1160,7 +1161,7 @@ async fn postgres_durable_usage_hard_cases() -> anyhow::Result<()> {
             );
             // 保留原有 URL 解析和隔离校验，并验证 v1 PG 触发器生成的加权历史口径。
             let db = Database::Postgres(pool.clone());
-            cross_quarter_and_weighted_metrics(&db, storage.usage_stats()).await?;
+            cross_quarter_and_weighted_metrics(&db, &stats).await?;
             pg18::exercise().await
         }
         .await;

@@ -246,7 +246,6 @@ macro_rules! store {
 }
 
 store!(sqlite, sqlx::SqlitePool, sqlx::SqliteConnection<'_>);
-store!(postgres, sqlx::PgPool, sqlx::PgConnection<'_>);
 
 #[cfg(test)]
 mod account_tests {

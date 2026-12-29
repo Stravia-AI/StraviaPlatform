@@ -19,7 +19,7 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 
 - `stravia-core` 不依赖 Tauri、Axum 请求类型或 WebUI 逻辑；传输层把请求适配到 Core API。
 - 管理业务规则在 Core 服务中；服务端路由和桌面命令是薄适配层，WebUI 不复制后端业务规则。Provider 适配器不承担客户端传输或 UI 行为。
-- SQLite 与 PostgreSQL 行为一致，除非已有文档决策明确缩小支持范围。
+- 按 ADR-0120，服务端与桌面端统一使用 PostgreSQL 18。v0.9.0 是最后一个内置 v1 自动升级的跳板版，发布前保留 SQLite 与旧 PostgreSQL 的迁移链和回归测试。
 - 优先干净切换：迁移受影响的调用方并移除废弃路径，不加别名、兼容垫片或平行实现。
 
 ## 任务入口
@@ -65,8 +65,7 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 | 仓库静态检查 / 单元测试 | `task check` / `task test` |
 | 完整本地测试矩阵（限时五分钟） | `task test:all` |
 | 代理 / 管理 E2E | `task test:e2e:proxy` / `task test:e2e:admin` |
-| SQLite 存储 E2E | `task test:e2e:storage:sqlite` |
-| PostgreSQL 存储 E2E | 设 `DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 后 `task test:e2e:storage:postgres` |
+| PostgreSQL 18 存储与 v1 升级 E2E | 设 `DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 后 `task test:e2e:storage:postgres` |
 | 完整后端 E2E 矩阵 | 设 `DB_URL` 与 `STRAVIA_TEST_REDIS_URL` 后 `task test:e2e` |
 | Chromium WebUI E2E | `task test:e2e:web` |
 | 桌面冒烟测试（Linux / Windows 原生） | `task test:e2e:desktop` |
@@ -113,19 +112,13 @@ Stravia 是本地运行、可自托管的 Agent 基础设施（模型接入、�
 
 ## 数据库变更
 
-修改 `backend/crates/stravia-core/migrations/sqlite/` 或 `migrations/postgres/` 中的 SQLx 迁移文件即触发，每次新增或修改 migration 都必须：
+新增或修改 `backend/migrations/postgres-v2/` 迁移时：
 
-1. 同步更新所有支持该功能的后端。
-2. 用 `stravia-tools dump-schema` 从全部迁移重新生成参考 schema，与 migration 一并交付：
+1. 同步更新 `backend/crates/stravia-db/src/baseline.rs` 的迁移清单。
+2. 在隔离的 PostgreSQL 18 空库按版本顺序应用全部 CE 迁移，按 `docs/database/postgres.sql` 文件头的 `pg_dump` 参数重新导出结构，与迁移一并交付。参考结构仅供 DBA 查阅，不含业务数据，不用于初始化部署；正文不手改。
+3. 验证相关 PostgreSQL 18 存储测试。影响升级的改动还须验证对应的 v1 数据迁移。
 
-   ```bash
-   stravia-tools dump-schema --backend sqlite --output docs/database/sqlite.sql
-   stravia-tools dump-schema --backend postgres --output docs/database/postgres.sql
-   ```
-
-3. 验证相关 SQLite 与 PostgreSQL 存储测试。
-
-`docs/database/*.sql` 是面向 DBA 的最终结构参考，不含业务数据或迁移历史，不能用于初始化部署（部署由服务端应用 migrations）；正文不手改，仅文件头注释可编辑。PostgreSQL 导出需要指向非生产开发服务器的 `DATABASE_URL`（角色需 `CREATEDB` 权限）与 PATH 中兼容的 `pg_dump`；工具自建并清理独立临时数据库。目录选择、隔离方式与跨环境比较见 `docs/design/architecture.md` 的数据库章节。
+`backend/crates/stravia-core/migrations/{sqlite,postgres}/` 与 `docs/database/sqlite.sql` 是冻结的 v1 历史资料。`stravia-tools dump-schema` 默认读取 v1 迁移，不要用它覆盖 PostgreSQL 18 参考结构。
 
 ## 交付
 

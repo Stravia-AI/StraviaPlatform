@@ -1,5 +1,5 @@
 //! CLI 独立授权：待兑换的授权码和访问令牌互斥，数据库仅存摘要。
-use super::{PostgresStorage, SqliteStorage};
+use super::SqliteStorage;
 use anyhow::Result;
 use async_trait::async_trait;
 
@@ -191,4 +191,3 @@ macro_rules! store {
 }
 
 store!(SqliteStorage, begin_write);
-store!(PostgresStorage, begin);

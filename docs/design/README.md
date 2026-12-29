@@ -4,7 +4,7 @@
 
 - **名词定义**见根目录 [`GLOSSARY.md`](../../GLOSSARY.md)
 - **架构决策（为什么这么选）**见 [`docs/adr/`](../adr/README.md)
-- **数据库最终结构参考**见 [`docs/database/sqlite.sql`](../database/sqlite.sql) 与 [`docs/database/postgres.sql`](../database/postgres.sql)
+- **PostgreSQL 18 结构参考**见 [`docs/database/postgres.sql`](../database/postgres.sql)；[SQLite 历史快照](../database/sqlite.sql)仅供核对 v1 升级源。
 - **发版与插件目录签名流程**见 [`docs/releasing.md`](../releasing.md)
 - **上游协议抓包与基准证据**见 [`docs/research/`](../research/README.md)
 

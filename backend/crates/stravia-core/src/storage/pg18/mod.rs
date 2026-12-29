@@ -27,6 +27,10 @@ pub mod plugins;
 mod projects;
 mod prompt_admissions;
 pub mod provider_allowances;
+#[cfg(test)]
+mod provider_contract_tests;
+#[cfg(test)]
+mod provider_model_tests;
 mod provider_models;
 mod providers;
 mod routes;

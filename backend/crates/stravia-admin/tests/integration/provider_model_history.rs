@@ -7,8 +7,7 @@ use stravia_core::provider_models::{
     ModelChangeItem, ModelChangeOutcome, ModelChangeQuery, ModelChangeRecord, ModelChangeSource,
     ModelChangeType, ModelSpecificationDiff, ProviderModelPresence, ProviderModelSyncSummary,
 };
-use stravia_core::storage::sql::config::SqlBackendConfig;
-use stravia_core::storage::{DynStorage, MemoryStorage, PostgresStorage, SqliteStorage};
+use stravia_core::storage::{DynStorage, MemoryStorage, SqliteStorage, pg18::Pg18DomainStore};
 use stravia_core::{Gateway, config::GatewayConfig};
 
 fn provider_input(name: &str) -> CreateProviderRecord {
@@ -414,32 +413,27 @@ async fn upgrade_contract(storage: DynStorage, existing_id: &str) -> anyhow::Res
 }
 
 #[tokio::test]
-#[ignore = "requires isolated DB_URL and STRAVIA_TEST_REDIS_URL"]
 async fn postgres_admin_history_preserves_batches_and_retention() -> anyhow::Result<()> {
-    let url = std::env::var("DB_URL")?;
-    let isolated = stravia_core::test_support::IsolatedPostgresSchema::connect_through(
-        &url,
-        "stravia_model_history",
-        18,
-        4,
+    let isolated = stravia_core_test_support::legacy_postgres_db(
+        &stravia_core::test_support::CoreMigrations,
+        Some(18),
     )
     .await?;
-    let pool = isolated.pool.clone();
-    let storage_url = isolated.isolated_url()?;
+    let pool = sqlx::PgPool::from_native(isolated.pool().primary().clone());
     let result = async {
         sqlx::query("INSERT INTO providers (id, name, protocol, base_url, api_key) VALUES ('existing-service', 'Existing service', 'openai-compatible', 'http://127.0.0.1:1', '')")
             .execute(&pool)
             .await?;
-        let postgres =
-            PostgresStorage::connect(SqlBackendConfig::with_url(storage_url)).await?;
-        let storage: DynStorage = Arc::new(postgres.clone());
         stravia_core::migrations::migrate_postgres(&pool, None).await?;
+        let (target, v2) = stravia_core_test_support::upgrade_legacy_postgres(&isolated).await?;
+        let storage: DynStorage = Arc::new(Pg18DomainStore::new(v2.clone()));
         upgrade_contract(storage.clone(), "existing-service").await?;
         let result = history_contract(storage).await;
-        postgres.pool().close().await;
+        v2.close().await;
+        target.stop();
         result
     }
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }

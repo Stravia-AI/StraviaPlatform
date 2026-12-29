@@ -7832,6 +7832,7 @@ dependencies = [
  "stravia-db",
  "stravia-runtime-contract",
  "stravia-sql",
+ "stravia-v1-to-v2",
  "stravia-web-access",
  "stravia-workspace-hack",
  "tempfile",

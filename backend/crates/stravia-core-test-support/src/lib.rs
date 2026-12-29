@@ -1040,7 +1040,7 @@ impl<M: Migrations + Default> IsolatedPostgresSchema<M> {
         &self.schema
     }
 
-    /// 返回携带 `-csearch_path=<schema>` 的连接串，供 `PostgresStorage::connect` 等入口使用。
+    /// 返回携带 `-csearch_path=<schema>` 的连接串，供测试重连隔离 schema。
     pub fn isolated_url(&self) -> anyhow::Result<String> {
         let mut parsed = url::Url::parse(&self.base_url)?;
         parsed.query_pairs_mut().append_pair(
@@ -1283,6 +1283,27 @@ pub async fn legacy_postgres_db(
 #[cfg(feature = "pg18")]
 pub struct Pg18V2TestDb {
     isolated: stravia_db::test_harness::IsolatedTestDb,
+}
+
+/// 将已完成 v1 迁移的独立测试库导入空的 PG 18 集群，由当前运行时验证升级后的业务行为。
+#[cfg(feature = "pg18")]
+pub async fn upgrade_legacy_postgres(
+    source: &stravia_db::test_harness::IsolatedTestDb,
+) -> anyhow::Result<(
+    stravia_db::test_harness::LocalPg18Cluster,
+    stravia_db::DbPool,
+)> {
+    use stravia_v1_to_v2::{MigrationSource, Progress, migrate_and_verify};
+    let target = stravia_db::test_harness::LocalPg18Cluster::start()?;
+    migrate_and_verify(
+        MigrationSource::Postgres(source.database_url()),
+        target.admin_url(),
+        &mut Progress::new(&std::sync::atomic::AtomicBool::new(false), |_| {}),
+    )
+    .await?;
+    let pool =
+        stravia_db::DbPool::connect(stravia_db::PgPoolConfig::server(target.admin_url())).await?;
+    Ok((target, pool))
 }
 
 #[cfg(feature = "pg18")]
