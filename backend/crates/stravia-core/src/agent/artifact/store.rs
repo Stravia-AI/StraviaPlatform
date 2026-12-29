@@ -136,9 +136,18 @@ impl LocalArtifactStore {
         }
     }
 
+    pub const LOCK_MAX_CONNECTIONS: u32 = 8;
+
     pub fn postgres(pool: PgPool, root: impl Into<PathBuf>) -> Self {
         let lock_pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy_with((*pool.connect_options()).clone())
+            .max_connections(Self::LOCK_MAX_CONNECTIONS)
+            .idle_timeout(Duration::from_secs(30))
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_lazy_with(
+                (*pool.connect_options())
+                    .clone()
+                    .application_name("stravia-artifact-lock"),
+            )
             .named("artifact_lock");
         Self {
             database: ArtifactDatabase::Postgres(pool),
@@ -164,6 +173,19 @@ impl LocalArtifactStore {
 
     pub(super) fn object_path(&self, artifact_id: &str) -> PathBuf {
         self.root.join("objects").join(artifact_id)
+    }
+
+    // 流式读、上传和 S3 删除可能超过 30 秒。只有保护对象 I/O 的事务需要
+    // 持续保有 advisory lock；服务端静默断开会使清理与读写并发。
+    pub(super) async fn begin_object_io(
+        pool: &PgPool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ArtifactError> {
+        let mut transaction = pool.begin().await.map_err(storage_error)?;
+        sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0")
+            .execute(&mut *transaction)
+            .await
+            .map_err(storage_error)?;
+        Ok(transaction)
     }
 
     async fn lock_upload(
@@ -206,13 +228,9 @@ impl LocalArtifactStore {
                 UploadLock::Local(file)
             }
             ArtifactDatabase::Postgres(_) => {
-                let mut transaction = self
-                    .lock_pool
-                    .as_ref()
-                    .expect("PostgreSQL lock pool")
-                    .begin()
-                    .await
-                    .map_err(storage_error)?;
+                let mut transaction =
+                    Self::begin_object_io(self.lock_pool.as_ref().expect("PostgreSQL lock pool"))
+                        .await?;
                 sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
                     .bind(upload_id)
                     .execute(&mut *transaction)
@@ -1169,7 +1187,7 @@ impl LocalArtifactStore {
         let artifact_id = artifact_id.to_owned();
         Self::complete_guarded(async move {
             let settings = store.transfer_settings(None).await?;
-            let mut transaction = pool.begin().await.map_err(storage_error)?;
+            let mut transaction = Self::begin_object_io(&pool).await?;
             let locked: bool =
                 sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 1))")
                     .bind(&artifact_id)
@@ -1179,17 +1197,17 @@ impl LocalArtifactStore {
             if !locked {
                 return Ok(0);
             }
-            let location = store.object_location(&artifact_id).await?;
-            let claimed = sqlx::query(
-    "UPDATE artifacts SET expires_at = expires_at WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0))",
+            // 认领时直接取回位置。物理删除失败必须回滚以保留清理依据；
+            // 删除前也不能释放独占锁，否则同内容重新发布可能复用该对象。
+            let location = sqlx::query_as(
+    "UPDATE artifacts SET expires_at = expires_at WHERE id = $1 AND state = 'ready' AND expires_at <= to_timestamp($2::bigint/1000.0) AND NOT EXISTS (SELECT 1 FROM artifact_download_grants g WHERE g.artifact_id=artifacts.id AND g.expires_at>to_timestamp($2::bigint/1000.0)) RETURNING storage_backend,storage_endpoint,storage_bucket,backend_key",
             )
             .bind(&artifact_id)
             .bind(now)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
-            .map_err(storage_error)?
-            .rows_affected();
-            if claimed == 0 {
+            .map_err(storage_error)?;
+            if location.is_none() {
                 return Ok(0);
             }
             store
@@ -1594,6 +1612,82 @@ impl LocalArtifactStore {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn artifact_lock_pool_has_an_explicit_budget() {
+    let pool = PgPool::connect_lazy_with(Default::default());
+    let local = LocalArtifactStore::postgres(pool, "unused");
+    let lock = local.lock_pool.unwrap();
+    let options = lock.migration_pool().options();
+    assert_eq!(
+        options.get_max_connections(),
+        LocalArtifactStore::LOCK_MAX_CONNECTIONS
+    );
+    assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(30)));
+    assert_eq!(options.get_acquire_timeout(), Duration::from_secs(10));
+    assert_eq!(
+        lock.connect_options().get_application_name(),
+        Some("stravia-artifact-lock")
+    );
+}
+
+#[tokio::test]
+async fn profile_lookup_with_one_lock_connection() -> anyhow::Result<()> {
+    use crate::storage::pg18::Pg18DomainStore;
+    use stravia_media::store::MediaDerivativeStore;
+    let db = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
+    let dir = tempfile::tempdir()?;
+    let result = async {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with((*db.pool().primary().connect_options()).clone());
+        let mut local = LocalArtifactStore::postgres(pool.clone(), dir.path());
+        local.lock_pool = Some(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect_lazy_with((*pool.connect_options()).clone()),
+        );
+        let store = MediaDerivativeStore::new(
+            Arc::new(Pg18DomainStore::new(db.pool().clone())),
+            Arc::new(crate::media::ArtifactHost(Arc::new(local.clone()))),
+        );
+        let owner = stravia_runtime_contract::Principal::new("profile-owner");
+        let ttl = Duration::from_secs(60);
+        let source = store
+            .create_source(&owner, "image/png", Bytes::from_static(b"source"), ttl)
+            .await?;
+        let expected = store
+            .get_or_create_profile_derivative(
+                &owner,
+                &source.id,
+                "jpeg",
+                Bytes::from_static(b"compressed"),
+                ttl,
+                "image/jpeg",
+            )
+            .await?;
+        let hit = store
+            .find_profile_derivative(&owner, &source.id, "jpeg")
+            .await?
+            .unwrap();
+        assert_eq!(hit.artifact().id, expected.artifact().id);
+        let winner = store
+            .record_keep_original(&owner, &source.id, "jpeg")
+            .await?;
+        assert_eq!(winner.artifact().id, expected.artifact().id);
+        assert_eq!(
+            local
+                .sweep_ready_postgres(&pool, source.id.as_str(), local.now() + 120_000)
+                .await?,
+            1
+        );
+        pool.close().await;
+        Ok(())
+    }
+    .await;
+    db.cleanup().await?;
+    result
 }
 
 fn now_millis() -> i64 {

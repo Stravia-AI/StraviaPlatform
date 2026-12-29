@@ -43,6 +43,11 @@ async fn cold_start_and_fast_shutdown() -> Result<()> {
     let root = temp.path().join("本地 数据");
     let pg = Arc::new(PgSidecarSupervisor::new(&root, bin()));
     pg.start().await?;
+    assert_eq!(query(&root, "SHOW max_connections")?, "32");
+    assert_eq!(
+        query(&root, "SHOW idle_in_transaction_session_timeout")?,
+        "30s"
+    );
     assert_eq!(
         query(
             &root,
@@ -93,6 +98,16 @@ async fn cold_start_and_fast_shutdown() -> Result<()> {
     assert!(stopped["last_clean_shutdown_at"].is_string());
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::AlreadyStopped);
     assert_eq!(state(&root)?, stopped);
+    let server = PgSidecarSupervisor::new(&root, bin())
+        .with_profile(stravia_pg_sidecar::RuntimeProfile::Server);
+    server.start().await?;
+    assert_eq!(query(&root, "SHOW max_connections")?, "64");
+    assert_eq!(query(&root, "SHOW max_wal_size")?, "1GB");
+    assert!(
+        fs::read_to_string(root.join("pg-data/18/postgresql.auto.conf"))?
+            .contains("max_connections = 64")
+    );
+    assert_eq!(server.shutdown().await?, ShutdownOutcome::Clean);
     Ok(())
 }
 

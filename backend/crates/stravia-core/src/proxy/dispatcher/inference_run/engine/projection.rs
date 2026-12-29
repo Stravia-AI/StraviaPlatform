@@ -115,6 +115,9 @@ struct PendingUploadPrefix {
 #[derive(Default)]
 struct UploadProjection {
     gateway: Option<crate::Gateway>,
+    #[cfg(test)]
+    authorization_reads: usize,
+    checked: bool,
     enabled: bool,
     grant: Option<crate::agent::upload_grant::UploadGrant>,
     pending: HashMap<UploadCarrier, PendingUploadPrefix>,
@@ -126,10 +129,15 @@ struct UploadProjection {
 impl UploadProjection {
     async fn refresh(&mut self, principal: &Principal) -> Result<(), HistoryMarkerError> {
         if let Some(gateway) = &self.gateway {
+            #[cfg(test)]
+            {
+                self.authorization_reads += 1;
+            }
             self.enabled = crate::agent::upload_grant::upload_prompt_base(gateway, principal)
                 .await
                 .map_err(|error| HistoryMarkerError::Storage(error.to_string()))?
                 .is_some();
+            self.checked = true;
         }
         Ok(())
     }
@@ -276,22 +284,43 @@ impl UploadProjection {
             }))
     }
 
-    fn candidate(delta: &AiStreamDelta) -> bool {
+    // The session owns one immutable principal. Cache the eligibility probe for
+    // ordinary text, but reauthorize actual grants (including split markers)
+    // so revocation still applies to an already open stream.
+    fn needs_refresh(&self, delta: &mut AiStreamDelta) -> bool {
+        if self.gateway.is_none() {
+            return false;
+        }
+        let needle = if self.checked {
+            UPLOAD_PLACEHOLDER
+        } else {
+            "<"
+        };
+        if let Some(prefix) = Self::carrier(delta).and_then(|carrier| self.pending.get(&carrier)) {
+            let text = Self::text(delta);
+            if UPLOAD_PLACEHOLDER_JSON_NEEDLES.iter().any(|marker| {
+                marker
+                    .strip_prefix(&prefix.text)
+                    .is_some_and(|rest| text.starts_with(rest))
+            }) {
+                return true;
+            }
+        }
         match delta {
             AiStreamDelta::TextDelta(text) | AiStreamDelta::TextDeltaWithMetadata { text, .. } => {
-                text.contains('<')
+                text.contains(needle)
             }
             AiStreamDelta::ToolCallDelta {
                 arguments: text, ..
-            } => contains_upload_placeholder_candidate(text, "<"),
+            } => contains_upload_placeholder_candidate(text, needle),
             AiStreamDelta::ToolCallComplete { tool_call, .. } => {
                 if tool_call.format.is_plain_text() {
-                    tool_call.arguments.contains('<')
+                    tool_call.arguments.contains(needle)
                 } else {
-                    contains_upload_placeholder_candidate(&tool_call.arguments, "<")
+                    contains_upload_placeholder_candidate(&tool_call.arguments, needle)
                 }
             }
-            AiStreamDelta::ItemDone { item, .. } => Self::item_candidate(item, "<"),
+            AiStreamDelta::ItemDone { item, .. } => Self::item_candidate(item, needle),
             _ => false,
         }
     }
@@ -1271,11 +1300,13 @@ impl ClientProjectionSession {
         model_leg_completed: bool,
     ) -> Result<Vec<ProjectedDeltaBatch>, HistoryMarkerError> {
         deltas = self.filter_platform_deltas(deltas);
-        if !self.upload.pending.is_empty() || deltas.iter().any(UploadProjection::candidate) {
-            self.upload.refresh(&self.principal).await?;
-        }
         let mut ready = Vec::new();
-        for delta in deltas {
+        let mut refreshed = false;
+        for mut delta in deltas {
+            if !refreshed && self.upload.needs_refresh(&mut delta) {
+                self.upload.refresh(&self.principal).await?;
+                refreshed = true;
+            }
             ready.extend(self.upload.push(delta, &self.principal)?);
         }
         if model_leg_completed {
@@ -4491,6 +4522,19 @@ mod tests {
         let (session, _, principal) = projection_session_fixture(&owner.id).await;
         let mut session = session.with_upload_gateway(gateway.clone());
         begin_openai_leg(&mut session);
+        for text in ["Vec<T>", "if x < 2", "<", "<", "div>"] {
+            for batch in session
+                .project_live_deltas(vec![AiStreamDelta::TextDelta(text.into())], false)
+                .await
+                .unwrap()
+            {
+                session
+                    .report_delivery(batch, ProjectionDelivery::Sent)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(session.upload.authorization_reads, 1);
         let first = deliver(&mut session).await;
         assert_eq!(
             gateway.upload_grants.authenticate(&first).unwrap(),

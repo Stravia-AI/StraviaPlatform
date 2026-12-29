@@ -27,6 +27,7 @@ pub struct SqlStorageConfig {
 }
 
 impl SqlStorageConfig {
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
     pub fn configured_url(&self) -> Option<String> {
         self.url
             .as_deref()
@@ -41,7 +42,7 @@ impl Default for SqlStorageConfig {
         Self {
             url: None,
             direct_url: None,
-            max_connections: 10,
+            max_connections: Self::DEFAULT_MAX_CONNECTIONS,
             min_connections: 1,
             idle_timeout: Some(Duration::from_secs(300)),
         }

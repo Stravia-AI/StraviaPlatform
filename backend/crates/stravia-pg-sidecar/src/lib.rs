@@ -10,7 +10,7 @@ mod supervisor;
 #[cfg(all(test, windows))]
 mod windows_tests;
 
-pub use config::{Config, PgEndpoint, PgEndpointFingerprint, SocketPathTooLong};
+pub use config::{Config, PgEndpoint, PgEndpointFingerprint, RuntimeProfile, SocketPathTooLong};
 pub use state::{ExternalUpgrade, migration_completed};
 pub use supervisor::{PgLifecycle, PgSidecarSupervisor, ShutdownOutcome};
 

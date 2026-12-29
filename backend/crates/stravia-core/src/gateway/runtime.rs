@@ -123,6 +123,12 @@ impl PreparedGateway {
         self
     }
 
+    /// 服务端在接收请求前加载 PG 18 路由快照；SQLite 不建立监听连接。
+    pub fn with_pg18_availability(mut self) -> Self {
+        self.runtime.pg18_availability = true;
+        self
+    }
+
     /// 使用保留的配置与连接池启动 Gateway；初始化错误原样返回。
     /// 不重新连接、迁移数据库，也不把持久存储当作内存存储装配。
     pub async fn start(self) -> anyhow::Result<Gateway> {
@@ -371,10 +377,22 @@ impl Gateway {
         storage.vendor_plugins().attach_volatile_store(
             crate::plugin::volatile_state::VolatileStore::for_installation(&client_installation_id),
         );
-        // 多副本无外部缓存时，给已有 ArcSwap<RouteCache> 使用短周期对账；
-        // 保留显式禁用轮询的语义。先取代际再装载，避免吞掉启动期间的提交。
+        // LISTEN 必须早于读取初始代际，否则装载期间的提交只能等下次轮询。
+        let hub = match persistence.db() {
+            Some(pool) if persistence.pg18_availability => {
+                Some(Arc::new(pool.connect_notify_hub().await?))
+            }
+            _ => None,
+        };
+        let mut epoch_events = None;
+        if let Some(hub) = &hub
+            && !config.config_poll_interval.is_zero()
+        {
+            epoch_events = Some(hub.subscribe());
+            hub.listen(crate::storage::CONFIG_EPOCH_KEY).await?;
+        }
         let local_pg_epoch = if storage_kind == RuntimeStorageKind::Postgres
-            && external_cache_url(&config).is_none()
+            && (hub.is_some() || external_cache_url(&config).is_none())
             && !config.config_poll_interval.is_zero()
         {
             Some(
@@ -701,6 +719,21 @@ impl Gateway {
             worker_transfer_service,
             lifecycle_owner: true,
         };
+        if let (Some(hub), Some(pool)) = (hub, persistence.db()) {
+            let projection = storage::pg18::routing_availability::RoutingAvailability::attach(
+                pool.clone(),
+                &hub,
+            )
+            .await?;
+            gw.attach_pg18_availability(Arc::new(projection))?;
+            let cancellation = gw.shutdown_token();
+            gw.lifecycle.spawn(async move {
+                cancellation.cancelled().await;
+                if let Some(hub) = Arc::into_inner(hub) {
+                    hub.shutdown().await;
+                }
+            });
+        }
         crate::startup_progress::report(
             "gateway_initialize",
             "Preparing provider integrations",
@@ -910,7 +943,9 @@ impl Gateway {
             let cancellation = gw.lifecycle.cancellation.clone();
             gw.lifecycle.spawn(async move {
                 let initial_epoch = if let Some(epoch) = local_pg_epoch {
-                    poll_interval = poll_interval.min(Duration::from_millis(200));
+                    if epoch_events.is_none() {
+                        poll_interval = poll_interval.min(Duration::from_millis(200));
+                    }
                     Ok(epoch)
                 } else {
                     tokio::select! {
@@ -934,6 +969,15 @@ impl Gateway {
                     tokio::select! {
                         _ = cancellation.cancelled() => return,
                         _ = interval.tick() => {}
+                        signal = async { epoch_events.as_mut().expect("listener enabled").recv().await }, if epoch_events.is_some() => {
+                            use stravia_db::PgNotifySignal;
+                            match signal {
+                                Ok(PgNotifySignal::Message(event)) if event.channel != crate::storage::CONFIG_EPOCH_KEY => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => epoch_events = None,
+                                // 重连或丢消息时立即对账，不信任通知载荷。
+                                _ => {}
+                            }
+                        }
                     }
                     let current_result = tokio::select! {
                         _ = cancellation.cancelled() => return,
@@ -1668,7 +1712,12 @@ mod tests {
         config.marketplace_background_refresh = false;
         config.allowance_background_refresh = false;
         let result = async {
-            let gw = Gateway::new(config).await?;
+            let gw = Gateway::prepare(config)
+                .await?
+                .with_pg18_availability()
+                .start()
+                .await?;
+            assert!(gw.route_policy_state.availability_snapshot().is_some());
             let previous = gw.model_cache.load_full();
             gw.storage
                 .settings()

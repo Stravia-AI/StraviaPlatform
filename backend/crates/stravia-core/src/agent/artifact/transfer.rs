@@ -91,13 +91,9 @@ impl LocalArtifactStore {
                 Ok(Arc::new(file) as Arc<dyn ArtifactReadGuard>)
             }
             ArtifactDatabase::Postgres(_) => {
-                let mut transaction = self
-                    .lock_pool
-                    .as_ref()
-                    .expect("PostgreSQL lock pool")
-                    .begin()
-                    .await
-                    .map_err(storage_error)?;
+                let mut transaction =
+                    Self::begin_object_io(self.lock_pool.as_ref().expect("PostgreSQL lock pool"))
+                        .await?;
                 sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 1))")
                     .bind(id.as_str())
                     .execute(&mut *transaction)

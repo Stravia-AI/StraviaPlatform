@@ -65,6 +65,6 @@ async fn embedded_150_days() -> Result<()> {
         AND NOT EXISTS (SELECT FROM pg_proc WHERE pronamespace=quote_ident(current_schema())::regnamespace AND starts_with(proname,'_stravia_v1_'))").fetch_one(&db).await?);
     db.close().await;
     assert_eq!(pg.shutdown().await?, ShutdownOutcome::Clean);
-    assert_eq!(counts, (16, 256, 150, 12));
+    assert_eq!(counts, (32, 256, 150, 12));
     Ok(())
 }

@@ -1102,7 +1102,7 @@ pub(super) async fn bump_config_epoch(tx: &mut Connection) -> anyhow::Result<()>
         .unwrap_or(0)
         .checked_add(1)
         .context("config epoch overflow")?;
-    sqlx::query("UPDATE settings SET value = $1, updated_at = CURRENT_TIMESTAMP WHERE name = $2")
+    sqlx::query("UPDATE settings SET value = $1, updated_at = CURRENT_TIMESTAMP WHERE name = $2 RETURNING pg_notify($2, '')")
         .bind(next_epoch.to_string())
         .bind(crate::storage::CONFIG_EPOCH_KEY)
         .execute(&mut *tx)

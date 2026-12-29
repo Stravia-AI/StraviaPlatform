@@ -54,6 +54,7 @@ impl PersistenceBackend {
 pub(crate) struct PersistenceRuntime {
     pub storage: DynStorage,
     pub kind: RuntimeStorageKind,
+    pub pg18_availability: bool,
     backend: Backend,
 }
 
@@ -95,6 +96,7 @@ impl PersistenceRuntime {
         Ok(Self {
             storage,
             kind,
+            pg18_availability: false,
             backend,
         })
     }

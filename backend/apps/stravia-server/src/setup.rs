@@ -295,7 +295,8 @@ pub(crate) async fn prepare_with_shutdown(
             legacy_upgrade::run(&root, &target, shutdown).await?;
         }
         if let UpgradeTarget::Embedded(bin) = target {
-            let pg = stravia_pg_sidecar::PgSidecarSupervisor::new(&root, bin);
+            let pg = stravia_pg_sidecar::PgSidecarSupervisor::new(&root, bin)
+                .with_profile(stravia_pg_sidecar::RuntimeProfile::Server);
             pg.start().await?;
             let endpoint = pg
                 .try_socket_or_dsn()
@@ -978,8 +979,19 @@ fn redacted_database_error(error: &anyhow::Error) -> String {
     }
 }
 
+// 嵌入式实例以初始化用户连接，不能仅依赖 PG 的超级用户预留槽位。
+const _: () = {
+    use stravia_pg_sidecar::RuntimeProfile;
+    let budget = SqlStorageConfig::DEFAULT_MAX_CONNECTIONS
+        + stravia_core::agent::LocalArtifactStore::LOCK_MAX_CONNECTIONS
+        + 1 // LISTEN
+        + 8; // 运维、启动与停机探活
+    assert!(budget <= RuntimeProfile::Server.max_connections());
+    assert!(budget <= RuntimeProfile::Desktop.max_connections());
+};
+
 fn default_max_connections() -> u32 {
-    10
+    SqlStorageConfig::DEFAULT_MAX_CONNECTIONS
 }
 
 fn default_min_connections() -> u32 {
@@ -1548,6 +1560,14 @@ mod tests {
             .as_ref()
             .context("setup must retain its Gateway for shutdown")?
             .clone();
+        async fn listener_count(gateway: &Gateway) -> anyhow::Result<i64> {
+            Ok(sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='stravia-listen'",
+            )
+            .fetch_one(gateway.postgres_pool().context("PostgreSQL pool")?)
+            .await?)
+        }
+        assert_eq!(listener_count(&gateway).await?, 1);
         gateway.admin().observation_flush().await?;
         gateway
             .storage
@@ -1572,6 +1592,7 @@ mod tests {
             .as_ref()
             .context("configured startup must retain its Gateway for shutdown")?
             .clone();
+        assert_eq!(listener_count(&gateway).await?, 1);
         assert_eq!(
             gateway
                 .storage

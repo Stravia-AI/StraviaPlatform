@@ -30,6 +30,7 @@ const MIGRATION_FAST_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct PgSidecarSupervisor {
     pub(super) root: PathBuf,
     bin: PathBuf,
+    profile: super::RuntimeProfile,
     running: Arc<Mutex<Option<Running>>>,
 }
 
@@ -261,9 +262,15 @@ impl PgSidecarSupervisor {
             .unwrap_or(bin);
         Self {
             root: root.into(),
+            profile: super::RuntimeProfile::Desktop,
             bin,
             running: Arc::default(),
         }
+    }
+
+    pub fn with_profile(mut self, profile: super::RuntimeProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// 非阻塞快照。未运行或生命周期变更（暂停、启动、恢复、关机）期间返回 None。
@@ -442,7 +449,7 @@ impl PgSidecarSupervisor {
 
     async fn launch_in(&self, layout: Layout, version: String) -> Result<Running> {
         let mut state = layout.load(version)?;
-        let config = Config::new(&layout.run)?;
+        let config = Config::for_profile(&layout.run, self.profile)?;
         // 代次与本次配置生成的临时口令绑定；换端口重试或重复读取指纹不生成新代次。
         #[cfg(windows)]
         let credential_generation = {

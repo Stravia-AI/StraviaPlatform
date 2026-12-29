@@ -217,7 +217,9 @@ impl HttpAppExtensions {
         let mut extensions = self.gateway_extensions.clone();
         start_with_host(self.host_extension.clone(), |host| {
             extensions.extend(host);
-            prepared.start_with_extensions(extensions)
+            prepared
+                .with_pg18_availability()
+                .start_with_extensions(extensions)
         })
         .await
     }

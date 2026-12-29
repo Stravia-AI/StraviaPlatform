@@ -20,7 +20,7 @@ use url::Url;
 pub enum DbConnectProfile {
     /// 生产/开发外部 PostgreSQL 18（默认主池 32 连接）。
     Server,
-    /// 桌面端嵌入式 PG 18 Sidecar（默认主池 8 连接，匹配 Sidecar `max_connections = 12–16`）。
+    /// 桌面端嵌入式 PG 18 Sidecar（默认主池 8 连接）。
     DesktopSidecar,
 }
 

@@ -933,13 +933,13 @@ async fn materialize_source(
         )));
     }
     if let Some(registry) = inline_registry {
-        let reader = access.store.open(access.principal, &id).await?;
+        let artifact = access.store.open(access.principal, &id).await?.artifact;
         if let Some(target) = target
-            && !inline_media_type_supported(target, kind, &reader.artifact.mime_type)
+            && !inline_media_type_supported(target, kind, &artifact.mime_type)
         {
             return Err(ArtifactError::Invalid(format!(
                 "Target protocol does not accept {} as inline {} input",
-                reader.artifact.mime_type,
+                artifact.mime_type,
                 kind.as_str()
             )));
         }
@@ -955,14 +955,14 @@ async fn materialize_source(
         }
         let token = registry.register(
             id,
-            reader.artifact.size,
+            artifact.size,
             Arc::clone(&access.store_arc),
             access.principal.clone(),
             access.retention,
         );
-        let annotate = hint_allowed(&reader.artifact.mime_type);
+        let annotate = hint_allowed(&artifact.mime_type);
         let inline = MediaSource::Base64 {
-            media_type: reader.artifact.mime_type,
+            media_type: artifact.mime_type,
             data: token,
         };
         let original = std::mem::replace(source, inline);

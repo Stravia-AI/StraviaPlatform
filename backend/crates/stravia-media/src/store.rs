@@ -223,24 +223,24 @@ impl MediaDerivativeStore {
         source_id: &ArtifactId,
         profile_key: &str,
     ) -> Result<SourceLookup<ProfileDerivativeLookup>, MediaStoreError> {
-        let source = self.artifacts.open(principal, source_id).await?;
+        // Only metadata escapes this scope. A derivative open must not wait for
+        // a second connection while holding the source's physical read guard.
+        let (artifact, expires_at) = {
+            let source = self.artifacts.open(principal, source_id).await?;
+            (source.artifact, source.expires_at)
+        };
         let cached = match self
             .mapped_derivative(principal, source_id, profile_key)
             .await?
         {
             None => None,
-            Some(id) if id == *source_id => {
-                Some(ProfileDerivativeLookup::KeepOriginal(source.artifact))
-            }
+            Some(id) if id == *source_id => Some(ProfileDerivativeLookup::KeepOriginal(artifact)),
             Some(id) => Some(ProfileDerivativeLookup::Derivative(
                 self.verified_profile_derivative(principal, &id, profile_key)
                     .await?,
             )),
         };
-        Ok(SourceLookup {
-            cached,
-            expires_at: source.expires_at,
-        })
+        Ok(SourceLookup { cached, expires_at })
     }
 
     pub async fn get_or_create_derivative(
@@ -326,18 +326,12 @@ impl MediaDerivativeStore {
         source_id: &ArtifactId,
         profile_key: &str,
     ) -> Result<ProfileDerivativeLookup, MediaStoreError> {
-        let source_reader = self
-            .artifacts
-            .open(principal, source_id)
-            .await
-            .map_err(MediaStoreError::from)?;
+        let artifact = self.inspect_artifact(principal, source_id).await?;
         if self
             .insert_mapping(principal, source_id, profile_key, source_id)
             .await?
         {
-            return Ok(ProfileDerivativeLookup::KeepOriginal(
-                source_reader.artifact,
-            ));
+            return Ok(ProfileDerivativeLookup::KeepOriginal(artifact));
         }
         self.find_profile_derivative(principal, source_id, profile_key)
             .await?
@@ -406,10 +400,16 @@ impl MediaDerivativeStore {
                 .await
                 .map(|(artifact, _)| artifact);
         }
-        let artifact = self
-            .inspect_artifact(principal, id)
-            .await
-            .map_err(|_| MediaStoreError::Corrupt)?;
+        Self::verify_profile_metadata(self.inspect_artifact(principal, id).await)
+    }
+
+    fn verify_profile_metadata(
+        result: Result<ArtifactRef, MediaStoreError>,
+    ) -> Result<ArtifactRef, MediaStoreError> {
+        let artifact = result.map_err(|error| match error {
+            MediaStoreError::Unavailable => MediaStoreError::Corrupt,
+            other => other,
+        })?;
         if artifact.size == 0 || artifact.mime_type != "image/jpeg" {
             return Err(MediaStoreError::Corrupt);
         }
@@ -446,6 +446,30 @@ impl MediaDerivativeStore {
             _ => return Err(MediaStoreError::Corrupt),
         };
         Ok((artifact, manifest))
+    }
+}
+
+#[test]
+fn profile_metadata_distinguishes_storage_failure_from_corruption() {
+    let verify = MediaDerivativeStore::verify_profile_metadata;
+    let error = "pool timed out";
+    assert!(
+        matches!(verify(Err(MediaStoreError::Storage(error.into()))), Err(MediaStoreError::Storage(message)) if message == error)
+    );
+    assert!(matches!(
+        verify(Err(MediaStoreError::Unavailable)),
+        Err(MediaStoreError::Corrupt)
+    ));
+    for (size, mime_type) in [(0, "image/jpeg"), (1, "image/png")] {
+        let artifact = ArtifactRef {
+            id: ArtifactId::new("derivative"),
+            size,
+            mime_type: mime_type.into(),
+        };
+        assert!(matches!(
+            verify(Ok(artifact)),
+            Err(MediaStoreError::Corrupt)
+        ));
     }
 }
 

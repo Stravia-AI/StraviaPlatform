@@ -512,7 +512,7 @@ impl RoutePolicyState {
             .map_err(|_| anyhow::anyhow!("PG 18 availability already attached"))
     }
 
-    pub(super) fn availability_snapshot(&self) -> Option<Arc<RoutingAvailabilityIndex>> {
+    pub(crate) fn availability_snapshot(&self) -> Option<Arc<RoutingAvailabilityIndex>> {
         self.pg18.get().map(|projection| projection.snapshot())
     }
 

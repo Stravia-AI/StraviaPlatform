@@ -90,8 +90,12 @@ impl Config {
         Ok(path)
     }
 
-    #[cfg(unix)]
     pub fn new(run: &Path) -> Result<Self> {
+        Self::for_profile(run, RuntimeProfile::Desktop)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn for_profile(run: &Path, profile: RuntimeProfile) -> Result<Self> {
         let path = Self::socket_path(run)?;
         // 显式空密码覆盖 SQLx 继承的 PGPASSWORD 并阻止其读取 PGPASSFILE，UDS 仅做 peer 认证。
         let mut url = Url::parse("postgres://localhost:5432/postgres?sslmode=disable&password=")?;
@@ -108,12 +112,12 @@ impl Config {
             base: format!(
                 "listen_addresses = ''\nport = 5432\nunix_socket_directories = '\"{dir}\"'\n"
             ),
-            tuning: runtime_tuning(),
+            tuning: profile.tuning(),
         })
     }
 
     #[cfg(windows)]
-    pub fn new(_run: &Path) -> Result<Self> {
+    pub(super) fn for_profile(_run: &Path, profile: RuntimeProfile) -> Result<Self> {
         let password = hex::encode(rand::random::<[u8; 32]>());
         let mut url = Url::parse(
             "postgres://postgres@127.0.0.1/postgres?sslmode=disable&hostaddr=127.0.0.1",
@@ -123,7 +127,7 @@ impl Config {
         Ok(Self {
             endpoint: PgEndpoint(url),
             base: "listen_addresses = '127.0.0.1'\npassword_encryption = 'scram-sha-256'\n".into(),
-            tuning: runtime_tuning(),
+            tuning: profile.tuning(),
         })
     }
     #[cfg(windows)]
@@ -163,25 +167,51 @@ fn memory_bytes() -> u64 {
     info.ullTotalPhys
 }
 
-pub(super) fn runtime_tuning() -> String {
-    tuning(memory_bytes())
+#[derive(Clone, Copy, Debug)]
+pub enum RuntimeProfile {
+    Desktop,
+    Server,
 }
 
-// 只在可丢弃的迁移集群追加覆盖项。预算按并发连接分摊，未知容量采用下限。
-pub(super) fn migration_tuning(normal: &str) -> String {
+impl RuntimeProfile {
+    pub const fn max_connections(self) -> u32 {
+        match self {
+            Self::Desktop => 32,
+            Self::Server => 64,
+        }
+    }
+
+    pub(super) fn tuning(self) -> String {
+        tuning(self, memory_mb())
+    }
+}
+
+pub(super) fn runtime_tuning() -> String {
+    RuntimeProfile::Desktop.tuning()
+}
+
+fn memory_mb() -> u64 {
     let mb = memory_bytes() >> 20;
     #[cfg(target_os = "linux")]
     let mb = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .map_or(mb, |limit| mb.min(limit >> 20));
+    mb
+}
+
+// 只在可丢弃的迁移集群追加覆盖项。预算按并发连接分摊，未知容量采用下限。
+pub(super) fn migration_tuning(normal: &str) -> String {
+    let mb = memory_mb();
     let workers = stravia_v1_to_v2::parallelism() as u64;
     let shared = (mb / 16).clamp(32, 2048);
     let work = (mb / 128 / workers).clamp(4, 128);
     let maintenance = (mb / 12 / workers).clamp(16, 1024);
     let parallel = workers.min(4);
     format!(
-        "{normal}shared_buffers = {shared}MB
+        "{normal}max_connections = 16
+idle_in_transaction_session_timeout = 0
+shared_buffers = {shared}MB
 work_mem = {work}MB
 maintenance_work_mem = {maintenance}MB
 max_parallel_maintenance_workers = {parallel}
@@ -200,19 +230,39 @@ temp_buffers = 256MB
     )
 }
 
-fn tuning(memory: u64) -> String {
-    let buffers = if memory >= 16 << 30 { 64 } else { 32 };
+fn tuning(profile: RuntimeProfile, mb: u64) -> String {
+    let connections = profile.max_connections();
+    let (buffers, cache, work, maintenance, max_wal, min_wal) = match profile {
+        RuntimeProfile::Desktop => (
+            if mb >= 16 << 10 { 64 } else { 32 },
+            256,
+            4,
+            32,
+            "256MB",
+            64,
+        ),
+        RuntimeProfile::Server => (
+            (mb / 4).clamp(256, 2048),
+            (mb / 2).max(256),
+            8,
+            128,
+            "1GB",
+            256,
+        ),
+    };
     // 保持 pglz/off；待六平台 Sidecar 回归验通后再通过独立开关启用 LZ4。
     format!(
         "shared_buffers = {buffers}MB
-work_mem = 4MB
-maintenance_work_mem = 32MB
-effective_cache_size = 256MB
+work_mem = {work}MB
+maintenance_work_mem = {maintenance}MB
+effective_cache_size = {cache}MB
 lc_messages = 'C'
-max_connections = 16
+max_connections = {connections}
+superuser_reserved_connections = 3
+idle_in_transaction_session_timeout = '30s'
 max_locks_per_transaction = 256
-max_wal_size = 256MB
-min_wal_size = 64MB
+max_wal_size = {max_wal}
+min_wal_size = {min_wal}MB
 checkpoint_timeout = 10min
 io_method = 'worker'
 io_workers = 2
@@ -262,7 +312,21 @@ impl PgEndpointFingerprint {
 mod tests {
     #[test]
     fn memory_boundary() {
-        assert!(super::tuning((16 << 30) - 1).contains("shared_buffers = 32MB"));
-        assert!(super::tuning(16 << 30).contains("shared_buffers = 64MB"));
+        use super::{
+            RuntimeProfile::{Desktop, Server},
+            tuning,
+        };
+        assert!(tuning(Desktop, (16 << 10) - 1).contains("shared_buffers = 32MB"));
+        assert!(tuning(Desktop, 16 << 10).contains("shared_buffers = 64MB"));
+        for (mb, expected) in [(0, 256), (512, 256), (4096, 1024), (16384, 2048)] {
+            assert!(tuning(Server, mb).contains(&format!("shared_buffers = {expected}MB")));
+        }
+        assert!(tuning(Server, 4096).contains("effective_cache_size = 2048MB"));
+        for (profile, max) in [(Server, 64), (Desktop, 32)] {
+            let settings = tuning(profile, 4096);
+            assert!(settings.contains(&format!("max_connections = {max}\n")));
+            assert!(settings.contains("superuser_reserved_connections = 3"));
+            assert!(settings.contains("idle_in_transaction_session_timeout = '30s'"));
+        }
     }
 }
