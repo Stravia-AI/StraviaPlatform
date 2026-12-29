@@ -43,6 +43,13 @@ fn same_install(left: &InstalledPlugin, right: &InstalledPlugin) -> bool {
 }
 
 impl VendorPlugins {
+    fn has_loaded_install(&self, record: &InstalledPlugin) -> bool {
+        self.entries
+            .read()
+            .get(&record.vendor_id)
+            .is_some_and(|entry| same_install(&entry.record, record) && entry.loaded.is_some())
+    }
+
     /// Reconciles all committed installations for management reads and background
     /// maintenance. Recovery failures leave the exact committed record unavailable
     /// and are retried after 30 seconds or an explicit source refresh. Storage or
@@ -88,6 +95,9 @@ impl VendorPlugins {
             let _update = self.updates.lock().await;
             if let Some(vendor_id) = vendor_id {
                 match self.store.get(vendor_id).await? {
+                    // This read already holds updates, just like the post-queue check.
+                    // Only a fully loaded, unchanged install can skip recovery and its reread.
+                    Some(record) if self.has_loaded_install(&record) => return Ok(()),
                     Some(record) => vec![record],
                     None => {
                         self.entries.write().remove(vendor_id);
@@ -176,12 +186,7 @@ impl VendorPlugins {
             // becomes available, rather than redownloading an obsolete revision.
             record = current;
             identity = InstallIdentity::from(&record);
-            if self
-                .entries
-                .read()
-                .get(&record.vendor_id)
-                .is_some_and(|entry| same_install(&entry.record, &record) && entry.loaded.is_some())
-            {
+            if self.has_loaded_install(&record) {
                 return Ok(());
             }
             // An observed committed revision must never execute as an older local

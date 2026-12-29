@@ -309,7 +309,19 @@ impl SnapshotReader {
     async fn commit(self) -> anyhow::Result<()> {
         match self {
             Self::Sqlite(tx) => tx.commit().await?,
-            Self::Postgres(tx) => tx.commit().await?,
+            Self::Postgres(tx) => {
+                #[cfg(test)]
+                let mut tx = tx;
+                #[cfg(test)]
+                if tests::ASSERT_AUTO_PLAN.try_with(|_| ()).is_ok() {
+                    let mode: String =
+                        sqlx::query_scalar("SELECT current_setting('plan_cache_mode')")
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    assert_eq!(mode, "auto");
+                }
+                tx.commit().await?;
+            }
         }
         Ok(())
     }
@@ -2844,18 +2856,33 @@ async fn interactions_for_roots_postgres(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_INTERACTION_SELECT);
-    b.push("WHERE i.root_id IN (");
-    let mut s = b.separated(",");
-    for id in ids {
-        s.push_bind(id);
+    // 同一 REPEATABLE READ 快照中先定位整根的成员日。活动窗口只决定根入选，
+    // 不能代替分区日：历史成员可能在窗口外，旧交互也可能今天仍在运行。
+    let days: Vec<chrono::NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT partition_day FROM interaction_observations \
+         WHERE root_id=ANY($1) AND ($2::text IS NULL OR project_id=$2)",
+    )
+    .bind(ids)
+    .bind(project_id)
+    .fetch_all(&mut *p)
+    .await?;
+    if days.is_empty() {
+        return Ok(Vec::new());
     }
-    s.push_unseparated(")");
+    // Run、Attempt 与所属交互同日。三个父表都显式绑定日期，让规划期剪枝；
+    // Attempt 约束必须留在 LEFT JOIN 的 ON 中，以保留尚无尝试的 Run。
+    let mut b = QueryBuilder::<sqlx::Postgres>::new(PG_INTERACTION_SELECT);
+    b.push("AND a.partition_day=ANY(")
+        .push_bind(&days)
+        .push(") WHERE r.partition_day=ANY($1) AND i.partition_day=ANY($1) AND i.root_id=ANY(")
+        .push_bind(ids)
+        .push(")");
     if let Some(project) = project_id {
         b.push(" AND i.project_id=").push_bind(project);
     }
     b.push(" GROUP BY i.partition_day,i.id");
-    Ok(b.build_query_as().fetch_all(p).await?)
+    // 仅此投影使用未命名语句，按本批日期规划，不改变共享快照后续查询的计划策略。
+    Ok(b.build_query_as().persistent(false).fetch_all(p).await?)
 }
 async fn interaction_sqlite(
     p: &sqlx::SqlitePool,
@@ -4808,7 +4835,30 @@ mod tests {
                          ('new-a','a','one','completed',$1+interval '2 seconds'),
                          ('new-b','b','one','completed',$1+interval '1 second')) v(id,root_id,project_id,status,at_time)")
             .bind(start).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO inference_run_observations
+            (partition_day,id,interaction_id,ingress_protocol,route_id,status,debug_enabled,started_at,last_active_at)
+            SELECT partition_day,root_run_id,id,'test',first_route_id,status,false,started_at,last_active_at
+            FROM interaction_observations")
+            .execute(&mut *tx).await?;
         for (project_id, expected) in [(None, 2), (Some("one".to_owned()), 1)] {
+            let mut members = interactions_for_roots_postgres(
+                &mut tx,
+                &["a".into(), "b".into()],
+                project_id.as_deref(),
+            )
+            .await?;
+            members.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut expected_ids = vec!["new-a", "new-b", "old-a"];
+            if project_id.is_none() {
+                expected_ids.push("old-b");
+            }
+            assert_eq!(
+                members
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected_ids
+            );
             let filters = ForestQuery {
                 project_id,
                 status: Some("failed".into()),
@@ -4836,6 +4886,9 @@ mod tests {
         Ok(())
     }
 
+    // 必须在同一读快照提交前检查，提交后 SET LOCAL 已自动恢复。
+    tokio::task_local! { pub(super) static ASSERT_AUTO_PLAN: (); }
+
     #[tokio::test]
     async fn forest_run_filter_postgres_when_configured() -> anyhow::Result<()> {
         let Ok(url) = std::env::var("DB_URL") else {
@@ -4853,8 +4906,12 @@ mod tests {
                 )?,
             );
             cleared_snapshot_scenario(&store).await?;
-            root_changes_scenario(&store).await?;
-            batched_debug_scenario(&store).await?;
+            ASSERT_AUTO_PLAN
+                .scope((), root_changes_scenario(&store))
+                .await?;
+            ASSERT_AUTO_PLAN
+                .scope((), batched_debug_scenario(&store))
+                .await?;
             management_known_input_scenario(&store).await?;
             outside_window_run_scenario(&store).await?;
             combined_filter_scenario(&store).await?;

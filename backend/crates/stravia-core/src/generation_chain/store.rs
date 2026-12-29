@@ -1172,30 +1172,33 @@ impl GenerationChainStore {
                     continue;
                 }
 
-                let mut candidates = self
-                    .turn_chain
-                    .find_reusable_prefixes(
-                        principal,
-                        TurnNodeKind::Response,
-                        &ReusablePrefixQuery {
-                            namespace: format!(
-                                "{}{}",
-                                GENERATION_PREFIX_NAMESPACE, controls_fingerprint
-                            ),
-                            projection: Some(projection.clone()),
-                            fingerprints: projection.context_fingerprints.clone(),
-                        },
-                    )
-                    .await?;
-                let cross_session = self
-                    .turn_chain
-                    .find_reusable_prefixes_by_projection(
-                        principal,
-                        TurnNodeKind::Response,
-                        &session_namespace,
-                        &projection,
-                    )
-                    .await?;
+                let exact = ReusablePrefixQuery {
+                    namespace: format!("{}{}", GENERATION_PREFIX_NAMESPACE, controls_fingerprint),
+                    projection: Some(projection.clone()),
+                    fingerprints: projection.context_fingerprints.clone(),
+                };
+                let (mut candidates, cross_session) = if let Some(store) = &self.sql_turn_chain
+                    && let Some(batch) = store
+                        .generation_prefix_batch(principal, &exact, &session_namespace)
+                        .await?
+                {
+                    batch
+                } else {
+                    let direct = self
+                        .turn_chain
+                        .find_reusable_prefixes(principal, TurnNodeKind::Response, &exact)
+                        .await?;
+                    let cross = self
+                        .turn_chain
+                        .find_reusable_prefixes_by_projection(
+                            principal,
+                            TurnNodeKind::Response,
+                            &session_namespace,
+                            &projection,
+                        )
+                        .await?;
+                    (direct, cross)
+                };
                 if !cross_session.is_empty() {
                     let seen = &mut verified_session_ids;
                     seen.extend(candidates.iter().map(|c| c.node_id.clone()));

@@ -37,18 +37,52 @@ async fn postgres_prefix_batch(
     namespace: &str,
     lookup: PrefixLookup<'_>,
 ) -> Result<PrefixRows, sqlx::Error> {
-    let pairs = match lookup {
+    let mut sql = postgres_prefix_pairs(match lookup {
         PrefixLookup::Exact(query) => &query.fingerprints,
         PrefixLookup::Projection(query) => &query.context_fingerprints,
-    };
+    });
+    sql.push("SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint FROM (");
+    push_postgres_prefix_scan(&mut sql, principal, kind, namespace, lookup);
+    sql.push(PG_PREFIX_ORDER);
+    sql.build_query_as().fetch_all(pool).await
+}
+
+const PG_PREFIX_ORDER: &str =
+    ") q ORDER BY q.prefix_item_count DESC,q.prefix_completed_at DESC,q.id DESC";
+
+fn push_prefix_inputs(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, pairs: &[(String, u32)]) {
     let (hashes, lengths): (Vec<_>, Vec<_>) = pairs
         .iter()
         .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
         .unzip();
-    let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint FROM (SELECT DISTINCT * FROM unnest(",
-    );
-    sql.push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]) AS p(hash,items)) u \
+    sql.push("unnest(")
+        .push_bind(hashes)
+        .push("::text[],")
+        .push_bind(lengths)
+        .push("::bigint[])");
+}
+
+fn postgres_prefix_pairs(pairs: &[(String, u32)]) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    // 普通指纹、投影证明和跨会话查找共享同一批输入，只传输、去重一次。
+    let mut sql = sqlx::QueryBuilder::new("WITH pairs AS (SELECT DISTINCT * FROM ");
+    push_prefix_inputs(&mut sql, pairs);
+    sql.push(" AS p(hash,items)) ");
+    sql
+}
+
+fn push_postgres_prefix_scan(
+    sql: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    principal: &str,
+    kind: TurnNodeKind,
+    namespace: &str,
+    lookup: PrefixLookup<'_>,
+) {
+    sql.push("SELECT q.*,")
+        .push(match lookup {
+            PrefixLookup::Exact(_) => "false",
+            PrefixLookup::Projection(_) => "true",
+        })
+        .push(" AS projected FROM pairs u \
         CROSS JOIN LATERAL (SELECT n.id,n.prefix_item_count,n.prefix_completed_at FROM turn_nodes n \
         WHERE n.scope_id=(SELECT id FROM content_scopes WHERE principal=")
         .push_bind(principal).push(") AND n.kind=").push_bind(kind.as_str())
@@ -69,23 +103,33 @@ async fn postgres_prefix_batch(
                 .as_ref()
                 .filter(|p| p.version == REUSABLE_PREFIX_PROJECTION_VERSION)
             {
-                let (hashes, lengths): (Vec<_>, Vec<_>) = proof
-                    .context_fingerprints
-                    .iter()
-                    .map(|(hash, n)| (hash.as_str(), i64::from(*n)))
-                    .unzip();
                 sql.push(" AND (n.prefix_projection_version IS NULL OR n.prefix_projection_version<>")
                     .push_bind(i64::from(proof.version))
                     .push(" OR n.prefix_controls_fingerprint IS NULL OR n.prefix_context_fingerprint IS NULL OR (n.prefix_controls_fingerprint=")
                     .push_bind(&proof.controls_fingerprint)
-                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM unnest(")
-                    .push_bind(hashes).push("::text[],").push_bind(lengths).push("::bigint[]))))");
+                    .push(" AND (n.prefix_context_fingerprint,n.prefix_item_count) IN (SELECT * FROM ");
+                if proof.context_fingerprints == query.fingerprints {
+                    sql.push("pairs");
+                } else {
+                    // 同会话查询的主指纹是会话标识，不能当作上下文证明。
+                    push_prefix_inputs(sql, &proof.context_fingerprints);
+                }
+                sql.push(")))");
             }
         }
     }
     // 保留参数化内层扫描；否则规划器可能拉平 JOIN，退回整段命名空间扫描。
-    sql.push(" OFFSET 0) q ORDER BY q.prefix_item_count DESC,q.prefix_completed_at DESC,q.id DESC");
-    sql.build_query_as().fetch_all(pool).await
+    sql.push(" OFFSET 0) q");
+}
+
+fn prefix_candidate(
+    (id, count, completed_at): (String, i64, i64),
+) -> Result<ReusablePrefixCandidate, TurnUnavailable> {
+    Ok(ReusablePrefixCandidate {
+        node_id: TurnNodeId::new(id),
+        item_count: u32::try_from(count).map_err(storage)?,
+        completed_at,
+    })
 }
 
 fn storage(error: impl std::fmt::Display) -> TurnUnavailable {
@@ -309,6 +353,63 @@ impl SqlTurnChainStore {
             retention,
             sqlite_groups: Default::default(),
         }
+    }
+
+    /// 同会话优先查完后，普通指纹与跨会话投影总是成对查询。长批共用一次
+    /// 快照和往返，保留来源供调用方按原规则排除已验证的会话候选。
+    #[tracing::instrument(
+        target = "stravia::perf",
+        name = "turn_chain.generation_prefix_batch",
+        skip_all,
+        fields(candidate_count = 0_u64)
+    )]
+    pub(crate) async fn generation_prefix_batch(
+        &self,
+        principal: &Principal,
+        exact: &ReusablePrefixQuery,
+        session_namespace: &str,
+    ) -> Result<Option<(Vec<ReusablePrefixCandidate>, Vec<ReusablePrefixCandidate>)>, TurnUnavailable>
+    {
+        let (Backend::Postgres(pool), Some(projection)) = (&self.backend, &exact.projection) else {
+            return Ok(None);
+        };
+        if exact.fingerprints.len() < PG_PREFIX_BATCH
+            || projection.context_fingerprints != exact.fingerprints
+            || projection.version != REUSABLE_PREFIX_PROJECTION_VERSION
+        {
+            return Ok(None);
+        }
+        let principal = principal.continuation_key();
+        let mut sql = postgres_prefix_pairs(&exact.fingerprints);
+        sql.push("SELECT q.id,q.prefix_item_count,(extract(epoch FROM q.prefix_completed_at)*1000)::bigint,q.projected FROM (");
+        push_postgres_prefix_scan(
+            &mut sql,
+            &principal,
+            TurnNodeKind::Response,
+            &exact.namespace,
+            PrefixLookup::Exact(exact),
+        );
+        sql.push(" UNION ALL ");
+        push_postgres_prefix_scan(
+            &mut sql,
+            &principal,
+            TurnNodeKind::Response,
+            session_namespace,
+            PrefixLookup::Projection(projection),
+        );
+        sql.push(PG_PREFIX_ORDER);
+        let rows = sql
+            .build_query_as::<(String, i64, i64, bool)>()
+            .fetch_all(pool)
+            .await
+            .map_err(read_sql("turn_chain.generation_prefix_batch"))?;
+        tracing::Span::current().record("candidate_count", rows.len() as u64);
+        let (mut direct, mut cross) = (Vec::new(), Vec::new());
+        for (id, count, at, projected) in rows {
+            let candidates = if projected { &mut cross } else { &mut direct };
+            candidates.push(prefix_candidate((id, count, at))?);
+        }
+        Ok(Some((direct, cross)))
     }
 
     /// 共享正文回收句柄，供 `HistoryMaintenance` 在所有引用方回收之后使用。
@@ -1731,15 +1832,7 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         .map_err(read_sql("turn_chain.find_reusable_prefixes"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
-        rows.into_iter()
-            .map(|(id, count, completed_at)| {
-                Ok(ReusablePrefixCandidate {
-                    node_id: TurnNodeId::new(id),
-                    item_count: u32::try_from(count).map_err(storage)?,
-                    completed_at,
-                })
-            })
-            .collect()
+        rows.into_iter().map(prefix_candidate).collect()
     }
 
     #[tracing::instrument(
@@ -1818,15 +1911,7 @@ impl TurnChainStore for SqlTurnChainStore {
         }
         .map_err(read_sql("turn_chain.find_reusable_prefixes_by_projection"))?;
         tracing::Span::current().record("candidate_count", rows.len() as u64);
-        rows.into_iter()
-            .map(|(id, count, completed_at)| {
-                Ok(ReusablePrefixCandidate {
-                    node_id: TurnNodeId::new(id),
-                    item_count: u32::try_from(count).map_err(storage)?,
-                    completed_at,
-                })
-            })
-            .collect()
+        rows.into_iter().map(prefix_candidate).collect()
     }
 
     async fn list_child_prefixes(

@@ -235,6 +235,30 @@ async fn builtin_upgrade_reconcile_persists_artifacts_without_missing_artifact_w
 }
 
 #[tokio::test]
+async fn vendor_sync_rechecks_loaded_install_on_every_admission() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let gw = Gateway::new(crate::config::GatewayConfig {
+        data_dir: dir.path().to_owned(),
+        update_source_url: Some("https://127.0.0.1:1".into()),
+        ..Default::default()
+    })
+    .await?;
+    gw.stop_background_tasks_for_test().await;
+    let vendor =
+        crate::plugin::test_support::install_test_fixture_vendor(&gw, "lifecycle-v1").await?;
+    let plugins = &gw.vendor_plugins;
+    let record = plugins.store.get(&vendor).await?.unwrap();
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert!(plugins.acquire_package(&vendor).is_ok());
+    // 模拟另一实例卸载；即使本地组件已加载，下一次同步也必须立即撤销它。
+    plugins.store.uninstall(&vendor, record.revision).await?;
+    plugins.synchronize_vendor(&gw, &vendor).await?;
+    assert!(plugins.acquire_package(&vendor).is_err());
+    gw.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn plugin_uninstall_stale_revision_after_cancellation() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let gw = Gateway::new(crate::config::GatewayConfig {

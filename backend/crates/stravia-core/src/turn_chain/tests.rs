@@ -1979,6 +1979,32 @@ async fn assert_projection_lookup_and_recent_ids_contract(store: &SqlTurnChainSt
         .unwrap();
     assert_eq!(expanded, hits);
 
+    if matches!(&store.backend, Backend::Postgres(_)) {
+        // 一次读取的两路必须分别与独立读相同，包括重复输入、同一节点
+        // 同时命中两路、投影不兼容和其他 Principal 的节点。
+        long.context_fingerprints.extend([
+            ("fp-proj-short".into(), 2),
+            ("fp-proj-other-ctrl".into(), 4),
+            ("fp-proj-other-owner".into(), 4),
+        ]);
+        let exact = ReusablePrefixQuery {
+            namespace: "generation:session-a".into(),
+            fingerprints: long.context_fingerprints.clone(),
+            projection: Some(long),
+        };
+        let direct = store
+            .find_reusable_prefixes(&owner, TurnNodeKind::Response, &exact)
+            .await
+            .unwrap();
+        assert_eq!(direct, hits[1..]);
+        let batch = store
+            .generation_prefix_batch(&owner, &exact, "generation:session-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch, (direct, hits));
+    }
+
     let unknown_version_hits = store
         .find_reusable_prefixes_by_projection(
             &owner,
