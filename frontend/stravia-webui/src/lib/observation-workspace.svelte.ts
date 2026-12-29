@@ -68,6 +68,8 @@ export class ObservationWorkspace {
   statusFilter = $state('all')
   minRunStop = $state(0)
   minRunsFilter = $state(1)
+  canvasEpoch = $state(0)
+  revealedInteractions = $state.raw<ReadonlySet<string>>(new SvelteSet())
   activeFilterCount = $state(0)
   canvasRoots = $state.raw<ForestRoot[]>([])
   readonly chainNames = $derived(chainNames(this.canvasRoots.map((root) => root.id)))
@@ -185,6 +187,8 @@ export class ObservationWorkspace {
     this.statusFilter = snapshot.statusFilter
     this.minRunStop = snapshot.minRunStop
     this.minRunsFilter = snapshot.minRunsFilter
+    this.canvasEpoch = snapshot.canvasEpoch
+    this.revealedInteractions = snapshot.revealedInteractions
     this.activeFilterCount = snapshot.activeFilterCount
     this.canvasRoots = snapshot.canvasRoots
     this.latestInteraction = snapshot.latestInteraction

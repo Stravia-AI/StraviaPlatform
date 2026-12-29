@@ -74,6 +74,9 @@ const canvasEmpty = $derived(ws.canvasRoots.length === 0)
         <InteractionCanvas
           bind:this={canvas}
           roots={ws.canvasRoots}
+          epoch={ws.canvasEpoch}
+          revealed={ws.revealedInteractions}
+          filtering={ws.activeFilterCount > Number(ws.minRunsFilter > 1)}
           chainNames={ws.chainNames}
           selectedId={ws.selectedInteraction?.id}
           {selectedOutputPreview}

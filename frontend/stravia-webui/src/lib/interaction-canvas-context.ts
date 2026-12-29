@@ -2,6 +2,8 @@ import { getContext, setContext } from 'svelte'
 
 export interface InteractionCanvasState {
   readonly chainNames: ReadonlyMap<string, string>
+  readonly zoomTier: import('./interaction-node-geometry').ZoomTier
+  readonly turns: ReadonlyMap<string, import('./interaction-spine-collapse').Turn>
   readonly highlightedId?: string
   readonly suppressPreviewHover: boolean
   lockPreview(): () => void

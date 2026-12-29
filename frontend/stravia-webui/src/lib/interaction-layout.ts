@@ -6,9 +6,8 @@ import {
   interactionNodeWidth as nodeWidth,
   interactionNodeHeight as nodeHeight,
 } from './interaction-node-geometry'
-import type { InteractionSummary } from '#lib/types.js'
-
 export interface LayoutPosition {
+  height: number
   id: string
   rootId: string
   x: number
@@ -18,7 +17,7 @@ export interface LayoutPosition {
 export interface LayoutRoot {
   id: string
   startedAt: number
-  interactions: Pick<InteractionSummary, 'id'>[]
+  interactions: { id: string; height?: number }[]
 }
 
 export interface LayoutRequest {
@@ -100,12 +99,13 @@ export function layoutForest(request: LayoutRequest, layouts: Map<string, Cached
       graph.setGraph({ rankdir: 'TB', ranksep: 76, nodesep: 40, marginx: 0, marginy: 0 })
       graph.setDefaultEdgeLabel(() => ({}))
       for (const interaction of root.interactions)
-        graph.setNode(interaction.id, { width: nodeWidth, height: nodeHeight })
+        graph.setNode(interaction.id, { width: nodeWidth, height: interaction.height ?? nodeHeight })
       for (const edge of edges) graph.setEdge(edge.source, edge.target)
       dagre.layout(graph)
       const laidOut = root.interactions.map((interaction) => {
         const point = graph.node(interaction.id) as { x: number; y: number }
-        return { id: interaction.id, rootId: root.id, x: point.x - nodeWidth / 2, y: point.y - nodeHeight / 2 }
+        const height = interaction.height ?? nodeHeight
+        return { id: interaction.id, rootId: root.id, height, x: point.x - nodeWidth / 2, y: point.y - height / 2 }
       })
       const minX = Math.min(...laidOut.map((position) => position.x))
       const maxX = Math.max(...laidOut.map((position) => position.x + nodeWidth))
@@ -126,7 +126,7 @@ export function layoutForest(request: LayoutRequest, layouts: Map<string, Cached
     layout.slot = { x: columnX, y: rowY }
     for (const position of layout.positions) {
       positions.push({ ...position, x: columnX + position.x, y: rowY + position.y })
-      rowHeight = Math.max(rowHeight, position.y + nodeHeight)
+      rowHeight = Math.max(rowHeight, position.y + position.height)
     }
     columnX += layout.width + rootGap
   }

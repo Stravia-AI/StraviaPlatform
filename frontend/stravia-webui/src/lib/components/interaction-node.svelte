@@ -5,7 +5,7 @@ import InteractionChainName from './interaction-chain-name.svelte'
 import { getInteractionCanvasState } from '#lib/interaction-canvas-context.js'
 import InteractionPreview from './interaction-preview.svelte'
 
-import { formatLogTime } from '#lib/format.js'
+import { formatLogTime, formatDuration } from '#lib/format.js'
 import { separateInputTokens } from '#lib/stats-chart.js'
 import UsageCount from './usage-count.svelte'
 import { hasHistoricalFailure, interactionDisplayStatus } from '#lib/observation-chain-visibility.js'
@@ -18,6 +18,15 @@ let { data, selected }: NodeProps<InteractionNode> = $props()
 
 const canvas = getInteractionCanvasState()
 const interaction = $derived(data.interaction)
+const tier = $derived(canvas?.zoomTier ?? 'detail')
+// 小图中景仍可悬停查看原文；超过三排货架的图只保留按需入口，避免批量读取。
+const previews = $derived(tier === 'detail' || (tier === 'summary' && (canvas?.turns.size ?? 0) <= 12))
+let requested = $state<'input' | 'output'>()
+function dismiss() {
+  requested = undefined
+}
+const turn = $derived(canvas?.turns.get(interaction.id)?.number)
+const duration = $derived(formatDuration(interaction.last_active_at - interaction.started_at))
 const highlighted = $derived(canvas?.highlightedId === interaction.id)
 const title = $derived(interaction.first_model_display_name?.trim() || interaction.first_route_id)
 const displayStatus = $derived(interactionDisplayStatus(interaction))
@@ -53,14 +62,20 @@ const usage = $derived([
     data.onSelectedPath && 'node-spine',
     data.subdued && !highlighted && 'node-subdued',
   ]}
+  data-zoom-tier={tier}
+  data-status={displayStatus}
+  data-issue={historicalFailure || interaction.observation_gap || undefined}
   aria-label={cardLabel}>
   <header class="flex h-10 min-w-0 shrink-0 items-start justify-between gap-3">
     <div class="min-w-0">
-      <time
-        class="font-technical block truncate text-[11px] text-muted-foreground tabular-nums"
-        datetime={new Date(interaction.started_at).toISOString()}>
-        {formatLogTime(interaction.started_at)}
-      </time>
+      <div class="flex items-center gap-1.5">
+        <strong class="turn">T{turn}</strong>
+        {#if tier !== 'overview'}<time
+            class="font-technical block truncate text-[11px] text-muted-foreground tabular-nums"
+            datetime={new Date(interaction.started_at).toISOString()}>
+            {formatLogTime(interaction.started_at)}
+          </time>{/if}
+      </div>
       <div class="mt-1 flex items-center gap-1.5">
         <h3 class="font-structural truncate text-sm font-semibold">{title}</h3>
         <InteractionChainName item={interaction} name={canvas?.chainNames.get(interaction.root_id)} />
@@ -78,34 +93,65 @@ const usage = $derived([
     </div>
   </header>
 
-  <InteractionPreview
-    summary={interaction.input}
-    separator={INPUT_SEPARATOR}
-    label={m.observation_card_input()}
-    emptyLabel={m.observation_input_not_recorded()} />
-
-  <div class="usage-grid" aria-label={m.observation_confirmed_usage()}>
-    {#each usage as item (item[0])}
-      <span class="usage-item" title={item[0]}>
-        <span>{item[0]}</span>
-        <strong title={item[1] == null ? m.observation_usage_unknown() : undefined}>
-          <UsageCount value={item[1]} digits={3} />
-        </strong>
-      </span>
-    {/each}
-  </div>
-
-  <InteractionPreview
-    summary={interaction.output}
-    separator={OUTPUT_SEPARATOR}
-    liveText={selected ? data.outputPreview?.text : undefined}
-    label={m.observation_card_output()}
-    emptyLabel={observationEmptyOutputLabel(interaction)}
-    {contextLabel}
-    active={selected && data.outputActive}
-    textStart={selected ? data.outputPreview?.start : 0}
-    snapshotKey={data.outputSnapshotKey}
-    tail />
+  {#if previews}
+    <InteractionPreview
+      summary={interaction.input}
+      separator={INPUT_SEPARATOR}
+      label={m.observation_card_input()}
+      emptyLabel={m.observation_input_not_recorded()} />
+  {:else}
+    <div class="summary-actions">
+      {#each ['input', 'output'] as side (side)}
+        {@const output = side === 'output'}
+        {@const label = output ? m.observation_card_output() : m.observation_card_input()}
+        {#if requested === side}
+          <InteractionPreview
+            summary={output ? interaction.output : interaction.input}
+            separator={output ? OUTPUT_SEPARATOR : INPUT_SEPARATOR}
+            {label}
+            tail={output}
+            emptyLabel={output ? observationEmptyOutputLabel(interaction) : m.observation_input_not_recorded()}
+            onDismiss={dismiss} />
+        {:else}
+          <button
+            class="preview-action"
+            aria-label={label}
+            onclick={(event) => {
+              event.stopPropagation()
+              requested = output ? 'output' : 'input'
+            }}>
+            {output ? m.observation_usage_output() : m.observation_usage_input()}
+          </button>
+        {/if}
+      {/each}
+    </div>
+    <strong class="duration">{duration}</strong>
+  {/if}
+  {#if tier !== 'overview'}
+    <div class="usage-grid" aria-label={m.observation_confirmed_usage()}>
+      {#each usage as item (item[0])}
+        <span class="usage-item" title={item[0]}>
+          <span>{item[0]}</span>
+          <strong title={item[1] == null ? m.observation_usage_unknown() : undefined}>
+            <UsageCount value={item[1]} digits={3} />
+          </strong>
+        </span>
+      {/each}
+    </div>
+  {/if}
+  {#if previews}
+    <InteractionPreview
+      summary={interaction.output}
+      separator={OUTPUT_SEPARATOR}
+      liveText={selected ? data.outputPreview?.text : undefined}
+      label={m.observation_card_output()}
+      emptyLabel={observationEmptyOutputLabel(interaction)}
+      {contextLabel}
+      active={selected && data.outputActive}
+      textStart={selected ? data.outputPreview?.start : 0}
+      snapshotKey={data.outputSnapshotKey}
+      tail />
+  {/if}
 </article>
 <Handle type="source" position={Position.Bottom} class="observation-handle" aria-hidden="true" />
 
@@ -132,6 +178,71 @@ const usage = $derived([
     border-color 120ms ease,
     opacity 120ms ease,
     box-shadow 120ms ease;
+}
+.turn,
+.duration {
+  font-family: var(--font-technical);
+  font-variant-numeric: tabular-nums;
+}
+.turn {
+  font-size: 11px;
+  color: var(--primary);
+}
+.summary-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+}
+.summary-actions :global(.preview-action) {
+  font-size: 20px;
+  line-height: 32px;
+  background: var(--card);
+  color: var(--primary);
+  border-radius: var(--radius);
+  flex: 1;
+  cursor: pointer;
+}
+.duration {
+  margin: auto;
+  font-size: 1.5rem;
+}
+[data-zoom-tier='overview'] {
+  --tone: var(--muted-foreground);
+  background: color-mix(in oklab, var(--tone) 17%, var(--card));
+  border-top: 16px solid var(--tone);
+  justify-content: space-between;
+}
+[data-zoom-tier='overview'][data-status='running'] {
+  --tone: var(--success);
+}
+[data-zoom-tier='overview'][data-status='waiting_client'] {
+  --tone: var(--warning);
+}
+[data-zoom-tier='overview']:is([data-status='failed'], [data-issue]) {
+  --tone: var(--destructive);
+}
+[data-zoom-tier='overview'] header {
+  height: auto;
+  flex-direction: column;
+  gap: 6px;
+}
+[data-zoom-tier='overview'] header > div {
+  max-width: 100%;
+}
+[data-zoom-tier='overview'] .turn {
+  font-size: 56px;
+  line-height: 1;
+  color: inherit;
+}
+[data-zoom-tier='overview'] .status-label {
+  font-size: 24px;
+}
+[data-zoom-tier='overview'] .status-dot {
+  width: 20px;
+  height: 20px;
+}
+[data-zoom-tier='summary'] .usage-item strong {
+  font-size: 1rem;
 }
 .node-selected,
 .node-spine {

@@ -641,7 +641,7 @@ async function refreshWindowAnchor(): Promise<void> {
       <Select.Trigger aria-label={m.observation_locate_interaction()}>
         {m.observation_locate_interaction()}
       </Select.Trigger>
-      <Select.Content>
+      <Select.Content class="max-h-[min(60dvh,var(--bits-select-content-available-height))] overscroll-contain">
         {#if locatorOpen}
           <Select.Group>
             {#each ws.canvasRoots.flatMap((root) => root.interactions).sort(navigationOrder) as item (item.id)}

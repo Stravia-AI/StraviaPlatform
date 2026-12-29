@@ -949,6 +949,39 @@ async function viewportTransform(page: Page): Promise<{ x: number; y: number; zo
   })
 }
 
+function longCanvas() {
+  const id = 'MapleRidgeClearRiverStonePathOpen'
+  const interactions = Array.from({ length: 30 }, (_, i) => {
+    const n = i + 1
+    const item = interaction(
+      `turn-${n}`,
+      id,
+      i ? `turn-${i}` : null,
+      `Code ${n}`,
+      routeIds.cinder,
+      n === 30 ? 'running' : 'completed',
+      n * 9000,
+    )
+    item.tool_call_count = n % 3
+    item.failed_request = n === 19
+    return item
+  })
+  for (const parent of [12, 23])
+    for (const model of ['Atlas', 'Ember', 'Delta']) {
+      const item = interaction(
+        `side-${parent}-${model}`,
+        id,
+        `turn-${parent}`,
+        model,
+        routeIds.atlas,
+        'completed',
+        (parent + 1) * 9000,
+      )
+      interactions.push(item)
+    }
+  return { id, interactions, last_active_at: interactions[29].last_active_at }
+}
+
 test.describe('Interaction Observation canvas', () => {
   test.beforeEach(async ({ page }) => {
     await prepareApp(page)
@@ -5404,6 +5437,138 @@ test.describe('Interaction Observation canvas', () => {
     expect(completed.suggestedFilename()).toBe('observation.zip')
     expect(await completed.failure()).toBeNull()
     await expect(page).toHaveURL('/admin/logs')
+  })
+
+  test('long canvas folds branches, expands through rail and keyboard, and unloads distant previews', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
+    const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, [longCanvas()])
+    await page.goto('/logs')
+    const canvas = page.locator('.observation-canvas')
+    const card = (n: number) => page.locator(`.svelte-flow__node[data-id="turn-${n}"]`)
+    const rail = page.locator('.turn-rail')
+    await expect(card(30).locator('.preview-trigger').first()).toBeVisible()
+    await expect(card(29)).toBeInViewport()
+    expect((await viewportTransform(page)).zoom).toBeGreaterThanOrEqual(0.72)
+    const fit = page.getByRole('button', { name: 'Load and show all chains' })
+    await fit.click()
+    await expect(canvas).toHaveAttribute('data-zoom-tier', 'overview')
+    await expect(canvas.locator('.preview-trigger')).toHaveCount(0)
+    await expect(canvas.locator('.capsule')).toHaveCount(4)
+    await expect(canvas.locator('.capsule').first()).toContainText('T2–T11')
+    const reads = fixture.contentRequests.length
+    await page.getByRole('button', { name: 'Expand all', exact: true }).click()
+    await expect(rail.locator('button')).toHaveCount(30)
+    await expect(canvas.locator('.capsule')).toHaveCount(0)
+    await expect(card(19)).toBeInViewport()
+    expect(fixture.contentRequests.length).toBe(reads)
+    await page.getByRole('button', { name: 'Collapse chains' }).click()
+    await expect(rail.locator('.grouped')).toHaveCount(4)
+    await rail.locator('.grouped').first().click()
+    await expect(card(2).locator('article')).toHaveClass(/node-selected/)
+    await expect(card(2)).toBeInViewport()
+    await page.keyboard.press(']')
+    await expect(card(3).locator('article')).toHaveClass(/node-selected/)
+    await page.keyboard.press('[')
+    await expect(card(2).locator('article')).toHaveClass(/node-selected/)
+    await page.keyboard.press('e')
+    await expect(card(19).locator('article')).toHaveClass(/node-selected/)
+    await page.keyboard.press('f')
+    await expect(card(23).locator('article')).toHaveClass(/node-selected/)
+    await page.keyboard.press('Shift+F')
+    await expect(card(12).locator('article')).toHaveClass(/node-selected/)
+    await page.keyboard.press('0')
+    await expect(card(30)).toBeInViewport()
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toHaveCount(0)
+  })
+
+  test('long canvas keeps capsule keyboard anchor and expanded turns through live append', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' })
+    const root = longCanvas()
+    const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, [root])
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    const capsule = page.locator('.capsule').first()
+    await expect(capsule).toBeInViewport()
+    await capsule.focus()
+    const box = (await capsule.boundingBox())!
+    await capsule.press('Enter')
+    const first = page.locator('[data-id="turn-2"]')
+    await expect(first).toBeFocused()
+    const after = (await first.boundingBox())!
+    expect(Math.abs(after.y + after.height / 2 - box.y - box.height / 2)).toBeLessThan(1)
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toHaveCount(0)
+    const added = interaction('turn-31', root.id, 'turn-30', 'Code 31', routeIds.cinder, 'running', 287000)
+    fixture.addInteraction(added)
+    fixture.emit({
+      sequence: 11,
+      occurred_at: startedAt + 298000,
+      interaction_id: added.id,
+      run_id: 'run-turn-31',
+      rejection_id: null,
+      kind: 'run_started',
+      payload: {},
+    })
+    await expect(page.getByRole('button', { name: '2 active' })).toBeVisible()
+    await expect(first).toBeInViewport()
+    await page.getByRole('button', { name: '2 active' }).click()
+    await page
+      .locator('.active-list')
+      .getByRole('button', { name: /Code 31/ })
+      .click()
+    await expect(page.locator('[data-id="turn-31"] article')).toHaveClass(/node-selected/)
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toHaveCount(0)
+  })
+
+  test('long canvas centers a newly active folded turn without opening details', async ({ page }) => {
+    // 让折叠全景放得下整链，确保第六轮所在胶囊确实已挂载。
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    const root = longCanvas()
+    const fixture = await installObservationFixture(page, false, false, false, undefined, startedAt, [root])
+    await page.goto('/logs')
+    await page.getByRole('button', { name: 'Load and show all chains' }).click()
+    await expect(page.locator('.capsule').first()).toContainText('T2–T11')
+    fixture.emit({
+      sequence: 11,
+      occurred_at: startedAt + 298000,
+      interaction_id: 'turn-6',
+      run_id: 'run-turn-6',
+      rejection_id: null,
+      kind: 'run_started',
+      payload: {},
+    })
+    await page.getByRole('button', { name: '2 active' }).click()
+    await page
+      .locator('.active-list')
+      .getByRole('button', { name: /Code 6\b/ })
+      .click()
+    const target = page.locator('[data-id="turn-6"]')
+    await expect(target.locator('article')).toHaveClass(/node-selected/)
+    await expect(target.locator('.preview-trigger').first()).toBeVisible()
+    const card = (await target.boundingBox())!,
+      pane = (await page.locator('.svelte-flow__pane').boundingBox())!
+    expect(Math.abs(card.y + card.height / 2 - pane.y - pane.height / 2)).toBeLessThan(1)
+    await expect(page.getByRole('complementary', { name: 'Observation details' })).toHaveCount(0)
+  })
+
+  test('long canvas fits mobile and locates a folded interaction', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await installObservationFixture(page, false, false, false, undefined, startedAt, [longCanvas()])
+    await page.goto('/logs')
+    await expect(page.locator('.turn-rail')).toBeHidden()
+    await expect(page.locator('[data-id="turn-30"]')).toBeInViewport({ ratio: 0.999 })
+    await page.getByRole('combobox', { name: 'Locate interaction' }).click()
+    await page.getByRole('option', { name: /Code 6\b/ }).click()
+    const target = page.locator('[data-id="turn-6"]')
+    await expect(target.locator('article')).toHaveClass(/node-selected/)
+    const box = (await target.boundingBox())!,
+      pane = (await page.locator('.svelte-flow__pane').boundingBox())!
+    expect(Math.abs(box.x + box.width / 2 - pane.x - pane.width / 2)).toBeLessThan(1)
   })
 
   test('lays out complete root trees and keeps pointer, keyboard, inspector, and overview controls operable', async ({

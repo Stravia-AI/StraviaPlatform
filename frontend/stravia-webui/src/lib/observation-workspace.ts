@@ -1,5 +1,5 @@
 import { CanvasLinkIndex } from '#lib/interaction-canvas-links.js'
-import { hiddenFailureNode } from '#lib/observation-chain-visibility.js'
+import { hiddenFailureNode, isActiveInteraction } from '#lib/observation-chain-visibility.js'
 import { mergeObservationRuns, retainLiveBlocks, withoutCommittedBlocks } from '#lib/observation-state.js'
 import type { ObservationSubscription } from '#lib/observation-stream.js'
 import type {
@@ -161,6 +161,8 @@ export interface ObservationWorkspaceSnapshot {
   statusFilter: string
   minRunStop: number
   minRunsFilter: number
+  canvasEpoch: number
+  revealedInteractions: ReadonlySet<string>
   activeFilterCount: number
   canvasRoots: ForestRoot[]
   latestInteraction?: InteractionSummary
@@ -303,6 +305,7 @@ export class ObservationWorkspaceController {
   readonly #listener: (snapshot: ObservationWorkspaceSnapshot) => void
   readonly #now: () => number
 
+  #canvasEpoch = 0
   #rangeVersion = 0
   #forestRequest = 0
   #detailRequest = 0
@@ -864,6 +867,7 @@ export class ObservationWorkspaceController {
     this.#publish()
     try {
       this.#applySelectedDetail(await this.#api.interaction(id), selection)
+      if (selection === this.#selectionVersion && this.#rootIndex().byId.has(id)) await this.#hooks.focusNode(id)
       await this.#refreshSelectedEvents(id, selection)
     } catch (error) {
       if (selection === this.#selectionVersion && !this.#denied(error)) this.#hooks.onError(error)
@@ -1246,7 +1250,7 @@ export class ObservationWorkspaceController {
     return next
   }
 
-  /** 回到最新优先定位新入画布的根；初次加载时优先运行中的交互。 */
+  /** 回到最新优先定位新入画布的根；初次加载时优先活跃交互。 */
   #latestInteraction(): InteractionSummary | undefined {
     const view = this.#canvasView()
     const cached = this.#latestCache
@@ -1261,8 +1265,8 @@ export class ObservationWorkspaceController {
         latest = interaction
         continue
       }
-      const runningDelta = Number(interaction.status === 'running') - Number(latest.status === 'running')
-      if (runningDelta > 0 || (runningDelta === 0 && interaction.last_active_at > latest.last_active_at))
+      const activeDelta = Number(isActiveInteraction(interaction)) - Number(isActiveInteraction(latest))
+      if (activeDelta > 0 || (activeDelta === 0 && interaction.last_active_at > latest.last_active_at))
         latest = interaction
     }
     this.#latestCache = { canvasRoots: view.canvasRoots, value: latest }
@@ -1296,6 +1300,7 @@ export class ObservationWorkspaceController {
   }
 
   async #reloadWindow(): Promise<void> {
+    this.#canvasEpoch++
     this.#rangeVersion += 1
     this.#resetRefreshState(true)
     this.closeInspector()
@@ -1960,6 +1965,8 @@ export class ObservationWorkspaceController {
       statusFilter: this.#statusFilter,
       minRunStop: this.#minRunStop,
       minRunsFilter,
+      canvasEpoch: this.#canvasEpoch,
+      revealedInteractions: this.#revealedFailures,
       activeFilterCount:
         [
           this.#providerFilter,

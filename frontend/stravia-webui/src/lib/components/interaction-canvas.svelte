@@ -24,10 +24,16 @@ import {
 import '@xyflow/svelte/dist/style.css'
 
 import { setInteractionCanvasState } from '#lib/interaction-canvas-context.js'
-import { canvasLinks } from '#lib/interaction-canvas-links.js'
+import { abnormal, turnGraph, turnPath, projectSpines, type Capsule } from '#lib/interaction-spine-collapse.js'
+import InteractionCollapseNode from './interaction-collapse-node.svelte'
+import InteractionTurnRail from './interaction-turn-rail.svelte'
 import { formatLogTime } from '#lib/format.js'
 import {
   canonicalLayout,
+  capsuleHeight,
+  contextViewport,
+  zoomTier,
+  type ZoomTier,
   compensateViewport,
   shelfWidth,
   interactionNodeWidth,
@@ -48,9 +54,12 @@ import InteractionNode from '#lib/components/interaction-node.svelte'
 import { Button } from '#lib/components/ui/button/index.js'
 import { Progress } from '#lib/components/ui/progress/index.js'
 
-type FlowInteractionNode = Node<InteractionNodeData, 'interaction'>
+type FlowInteractionNode = Node<InteractionNodeData, 'interaction' | 'collapse'>
 
 interface Props {
+  epoch: number
+  filtering: boolean
+  revealed: ReadonlySet<string>
   roots: ForestRoot[]
   chainNames: ReadonlyMap<string, string>
   selectedId?: string
@@ -74,6 +83,9 @@ interface Props {
 
 let {
   roots,
+  epoch,
+  filtering,
+  revealed,
   chainNames,
   selectedId,
   selectedOutputPreview,
@@ -95,7 +107,7 @@ let {
 }: Props = $props()
 
 const { setViewport, zoomIn, zoomOut, getViewport, getNode } = useSvelteFlow<FlowInteractionNode, Edge>()
-const nodeTypes = { interaction: InteractionNode }
+const nodeTypes = { interaction: InteractionNode, collapse: InteractionCollapseNode }
 const minZoom = 0.18
 const interactionNodeHandles: NodeHandle[] = [
   { type: 'target', position: Position.Top, x: interactionNodeWidth / 2 - 0.5, y: -0.5, width: 1, height: 1 },
@@ -108,6 +120,10 @@ const interactionNodeHandles: NodeHandle[] = [
     height: 1,
   },
 ]
+const capsuleHandles = interactionNodeHandles.map((handle) =>
+  handle.type === 'source' ? { ...handle, y: capsuleHeight - 0.5 } : handle,
+)
+let tier = $state<ZoomTier>('overview')
 let positions = $state.raw(new Map<string, LayoutPosition>())
 let canvasElement = $state<HTMLDivElement>()
 let minimapOpen = $state(false)
@@ -120,6 +136,12 @@ let activeOpen = $state(false)
 // 只高亮定位目标，不写入 XYFlow 的 selected，避免触发检查器。
 let activeTarget = $state<string>()
 setInteractionCanvasState({
+  get turns() {
+    return graph.turns
+  },
+  get zoomTier() {
+    return tier
+  },
   get chainNames() {
     return chainNames
   },
@@ -153,21 +175,45 @@ const activeItems = $derived(
     .sort(navigationOrder),
 )
 
-// 拓扑骨架只随 roots/positions 失效；选中与正文更新不重建它，也不触发画布布局。
+const graph = $derived(turnGraph(roots.flatMap((root) => root.interactions)))
+const endpoint = $derived(graph.turns.get(selectedId ?? '') ?? graph.active ?? graph.deepest)
+const path = $derived(turnPath(endpoint))
+// 会话记忆只在提交投影时追加；显式展开/收起通过替换会话触发布局。
+let session = $derived.by(() => ({
+  epoch,
+  pins: new Set<string>(),
+  expandAll: false,
+  hidden: new Map<string, Capsule>(),
+}))
+const plan = $derived.by(() => {
+  const selected = session.hidden.get(selectedId ?? '')
+  const pins = selected ? new Set([...session.pins, ...selected.members.map((t) => t.item.id)]) : session.pins
+  return projectSpines(graph, { latestId, selectedId, filtering, revealed, pins, expandAll: session.expandAll })
+})
+let anchor: { from: string; to: string } | undefined
+// 等待 worker 时沿用上一次投影，避免先卸载胶囊、下一帧才出现新卡片。
+let committed = $state.raw<ReturnType<typeof projectSpines>>()
+const projection = $derived(committed ?? plan)
+
+// 选中正文更新不重建拓扑骨架。
 let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
   const result: FlowInteractionNode[] = []
   for (const root of roots) {
     for (const interaction of root.interactions) {
-      const position = positions.get(interaction.id)
+      const capsule = projection.hidden.get(interaction.id)
+      if (capsule && capsule.members[0].item.id !== interaction.id) continue
+      const id = capsule?.id ?? interaction.id
+      const position = positions.get(id)
       // 布局未返回时不把新节点堆在原点；已知几何让裁剪不再依赖全量 DOM 测量。
       if (!position) continue
-      const current = untrack(() => getNode(interaction.id))
+      const current = untrack(() => getNode(id))
       const title = interaction.first_model_display_name || interaction.first_route_id
       const statusLabel = observationStatusLabel(interactionDisplayStatus(interaction))
       const ariaLabel = hasHistoricalFailure(interaction)
         ? m.observation_interaction_previous_failure_label({ title, status: statusLabel })
         : `${title}, ${statusLabel}`
       if (
+        !capsule &&
         current &&
         current.data.interaction === interaction &&
         current.position.x === position.x &&
@@ -178,15 +224,17 @@ let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
         continue
       }
       result.push({
-        id: interaction.id,
-        type: 'interaction' as const,
+        id,
+        type: capsule ? 'collapse' : 'interaction',
         position,
         width: interactionNodeWidth,
-        height: interactionNodeHeight,
-        handles: interactionNodeHandles,
+        height: position.height,
+        handles: capsule ? capsuleHandles : interactionNodeHandles,
         measured: current?.measured,
         data: {
           interaction,
+          capsule,
+          expand: expandCapsule,
           onSelectedPath: false,
           subdued: false,
           outputPreview: undefined,
@@ -197,10 +245,11 @@ let baseNodes = $derived.by<FlowInteractionNode[]>(() => {
         draggable: false,
         connectable: false,
         deletable: false,
-        focusable: true,
-        domAttributes: { 'data-observation-key': `interaction:${interaction.id}` },
-        ariaRole: 'button' as const,
-        ariaLabel,
+        focusable: !capsule,
+        selectable: !capsule,
+        domAttributes: capsule ? undefined : { 'data-observation-key': `interaction:${interaction.id}` },
+        ariaRole: capsule ? 'group' : 'button',
+        ariaLabel: capsule ? undefined : ariaLabel,
       })
     }
   }
@@ -221,7 +270,7 @@ let styledView: SelectionView | undefined
 
 function styleNode(node: FlowInteractionNode, view: SelectionView): FlowInteractionNode {
   const selected = node.id === view.id
-  const onSelectedPath = view.path.has(node.id)
+  const onSelectedPath = view.path.has(node.data.interaction.id)
   const subdued = (view.id != null && !onSelectedPath) || (!node.data.interaction.matched && hasMatches)
   const outputPreview = selected ? view.preview : undefined
   const outputActive = selected && view.active
@@ -311,14 +360,16 @@ const keyboardIndexes = $derived.by(() => {
 })
 let renderedNodes = $derived(keyboardIndexes ? keyboardIndexes.map((index) => nodes[index]) : nodes)
 
-let links = $derived.by(() => canvasLinks(roots.flatMap((root) => root.interactions)))
+let links = $derived(projection.links)
 let previousEdges: Edge[] = []
 let edges = $derived.by<Edge[]>(() => {
   const cached = new Map(previousEdges.map((edge) => [edge.id, edge]))
   const next = links
     .toSorted((a, b) => a.id.localeCompare(b.id))
     .map((link) => {
-      const onPath = selectedPath.has(link.source) && selectedPath.has(link.target)
+      const onPath = [link.source, link.target].every((id) =>
+        selectedPath.has(projection.capsules.get(id)?.members[0].item.id ?? id),
+      )
       const stroke =
         link.kind === 'native'
           ? 'var(--muted-foreground)'
@@ -329,7 +380,13 @@ let edges = $derived.by<Edge[]>(() => {
       const style = `stroke: ${stroke}; stroke-width: 1.5${dash ? `; stroke-dasharray: ${dash}` : ''}`
       const label = link.kind === 'native' ? m.observation_ancestry_native() : undefined
       const previous = cached.get(link.id)
-      if (previous?.style === style && previous.label === label) return previous
+      if (
+        previous?.style === style &&
+        previous.label === label &&
+        previous.source === link.source &&
+        previous.target === link.target
+      )
+        return previous
       return {
         id: link.id,
         source: link.source,
@@ -357,9 +414,19 @@ async function acceptLayout(
   const next = new Map(message.data.positions.map((position) => [position.id, position]))
   if (canvasElement && hasFramedViewport) {
     const camera = getViewport()
-    const adjusted = compensateViewport(positions, next, camera, canvasElement.clientWidth, canvasElement.clientHeight)
+    const adjusted = compensateViewport(
+      positions,
+      next,
+      camera,
+      canvasElement.clientWidth,
+      canvasElement.clientHeight,
+      anchor,
+      (id) => plan.visibleId(projection.capsules.get(id)?.members[0].item.id ?? id),
+    )
     if (camera.x !== adjusted.x || camera.y !== adjusted.y) void setViewport(adjusted, { duration: 0 })
   }
+  anchor = undefined
+  commitPlan()
   positions = next
   await tick()
   if (message.data.requestId !== requestId) return
@@ -367,9 +434,17 @@ async function acceptLayout(
   resolveLayout = undefined
   if (!initialized && nodes.length > 0) {
     initialized = true
-    if (latestId && !followPaused) await focusNode(latestId, true)
+    if (selectedId && positions.has(selectedId)) await focusNode(selectedId)
+    else if (followPaused && revealed.size) await fitLoaded()
+    else if (latestId) await focusNode(latestId, !followPaused, true)
     else await fitLoaded()
   }
+}
+
+function commitPlan() {
+  for (const id of graph.turns.keys()) if (!plan.hidden.has(id)) session.pins.add(id)
+  session.hidden = plan.hidden
+  committed = plan
 }
 
 function requestLayout(): void {
@@ -377,12 +452,19 @@ function requestLayout(): void {
   const layoutRoots = roots.map((root) => ({
     id: root.id,
     startedAt: Math.min(...root.interactions.map((interaction) => interaction.started_at)),
-    interactions: root.interactions.map(({ id }) => ({ id })),
+    interactions: root.interactions.flatMap(({ id }) => {
+      const capsule = plan.hidden.get(id)
+      if (!capsule) return [{ id, height: interactionNodeHeight }]
+      return capsule.members[0].item.id === id ? [{ id: capsule.id, height: capsuleHeight }] : []
+    }),
   }))
-  const layoutEdges = links.map(({ source, target }) => ({ source, target }))
+  const layoutEdges = plan.links.map(({ source, target }) => ({ source, target }))
   const layout = canonicalLayout(layoutRoots, layoutEdges)
   const topology = JSON.stringify(layout)
-  if (topology === requestedTopology) return
+  if (topology === requestedTopology) {
+    if (!resolveLayout) commitPlan()
+    return
+  }
   requestedTopology = topology
   if (!resolveLayout) pendingLayout = new Promise<void>((resolve) => (resolveLayout = resolve))
   requestId += 1
@@ -433,7 +515,7 @@ async function fitLoaded(): Promise<void> {
 }
 
 /** Center the requested interaction in the rendered canvas after the inspector takes its space. */
-export async function focusNode(id: string, automatic = false): Promise<void> {
+export async function focusNode(id: string, automatic = false, context = automatic): Promise<void> {
   const blocked = () =>
     automatic &&
     (followPaused ||
@@ -442,11 +524,14 @@ export async function focusNode(id: string, automatic = false): Promise<void> {
       (activeOpen && activeItems.length > 0) ||
       (!blockStationaryHover && !!canvasElement?.querySelector('.preview-trigger:hover')))
   if (blocked()) return
-  if (activeTarget !== id) activeTarget = undefined
+  activeTarget = automatic || context || id === selectedId ? undefined : id
+  const capsule = projection.hidden.get(id)
+  if (capsule) pin(capsule)
   const seq = ++cameraSeq
   // 显式定位优先于首轮自动取景，避免新挂载画布覆盖目标节点。
   keyboardOrder = null
   initialized = true
+  await tick()
   await pendingLayout
   const instant = !hasFramedViewport
   await tick()
@@ -477,12 +562,20 @@ export async function focusNode(id: string, automatic = false): Promise<void> {
       (height - 2 * insetY) / (shelf ? 2 * interactionNodeHeight + 64 : interactionNodeHeight),
     ),
   )
-  const camera = { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom }
+  let camera = { x: width / 2 - centerX * zoom, y: height / 2 - centerY * zoom, zoom }
   if (shelf) {
     if (target.x + interactionNodeWidth <= shelfWidth) camera.x = (width - shelfWidth * zoom) / 2
     camera.y = Math.min(insetY, height - insetY - (target.y + interactionNodeHeight) * zoom)
+  } else if (context) {
+    const parent = graph.turns.get(id)?.parent
+    if (parent?.parent) {
+      const previous = [parent, parent.parent]
+        .map((turn) => positions.get(projection.visibleId(turn.item.id)))
+        .filter((p) => p !== undefined)
+      camera = contextViewport(target, previous, width, height, insetY)
+    }
   }
-  blockStationaryHover = true
+  blockStationaryHover = !instant
   await setViewport(camera, { duration: instant ? 0 : cameraDuration(260) })
 }
 
@@ -545,7 +638,7 @@ function revealKeyboardFocus(event: FocusEvent): void {
   }
   const dx = offset(x + position.x * zoom, interactionNodeWidth, canvasElement.clientWidth)
   const top = y + position.y * zoom
-  let dy = offset(top, interactionNodeHeight, canvasElement.clientHeight)
+  let dy = offset(top, position.height, canvasElement.clientHeight)
   if (target !== card) {
     const controls = canvasElement.querySelector<HTMLElement>('.canvas-controls')
     const preview = target.getBoundingClientRect()
@@ -566,6 +659,7 @@ function revealKeyboardFocus(event: FocusEvent): void {
 
 function chooseNode(node: FlowInteractionNode): void {
   activeTarget = undefined
+  if (node.type === 'collapse') return
   const interaction = node.data.interaction
   cameraSeq++
   onmanualmove()
@@ -587,7 +681,76 @@ function resumeFollow(): void {
   activeTarget = undefined
   activeOpen = false
   onfollow()
-  if (latestId) void focusNode(latestId)
+  if (latestId) void focusNode(latestId, false, true)
+}
+
+function pin(capsule: Capsule) {
+  session = { ...session, pins: new Set([...session.pins, ...capsule.members.map((t) => t.item.id)]) }
+}
+
+async function expandCapsule(capsule: Capsule, keyboard: boolean) {
+  onmanualmove()
+  keyboardOrder = null
+  const seq = ++cameraSeq
+  const id = capsule.members[0].item.id
+  anchor = { from: capsule.id, to: id }
+  pin(capsule)
+  await tick()
+  await pendingLayout
+  if (keyboard && seq === cameraSeq)
+    canvasElement
+      ?.querySelector<HTMLElement>(`.svelte-flow__node[data-id="${CSS.escape(id)}"]`)
+      ?.focus({ preventScroll: true })
+}
+
+function toggleSpines() {
+  cameraSeq++
+  keyboardOrder = null
+  onmanualmove()
+  session = { epoch, pins: new Set(), expandAll: projection.capsules.size > 0, hidden: new Map() }
+}
+
+function jump(id: string) {
+  onmanualmove()
+  activeOpen = false
+  void focusNode(id)
+}
+function shortcuts(event: KeyboardEvent) {
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.altKey ||
+    event.metaKey ||
+    event.ctrlKey ||
+    !canvasElement?.offsetWidth ||
+    canvasElement.closest('[inert]') ||
+    document.querySelector(':modal,[role="dialog"][aria-modal="true"],[role="alertdialog"]')
+  )
+    return
+  if (
+    event.target instanceof HTMLElement &&
+    (event.target.isContentEditable ||
+      event.target.closest('input,textarea,select,[role="textbox"],[role="combobox"],[role="dialog"]'))
+  )
+    return
+  const key = event.key.toLowerCase()
+  if (key === '0') {
+    event.preventDefault()
+    resumeFollow()
+    return
+  }
+  if (!['[', ']', 'e', 'f'].includes(key) || !path.length) return
+  event.preventDefault()
+  const from = path.findIndex((t) => t.item.id === (activeTarget ?? endpoint?.item.id))
+  const direction = key === '[' || event.shiftKey ? -1 : 1
+  for (let n = 1; n <= path.length; n++) {
+    const index = from + n * direction
+    if ((key === '[' || key === ']') && (index < 0 || index >= path.length)) return
+    const turn = path[(index + path.length) % path.length]
+    if ((key === 'e' && !abnormal(turn.item)) || (key === 'f' && turn.children.length < 2)) continue
+    jump(turn.item.id)
+    return
+  }
 }
 
 export async function fitAfterAllLoaded(): Promise<void> {
@@ -598,9 +761,11 @@ export async function focusLatest(): Promise<void> {
 }
 </script>
 
+<svelte:window onkeydown={shortcuts} />
 <div
   bind:this={canvasElement}
   class="observation-canvas"
+  data-zoom-tier={tier}
   data-panning={panning ? '' : undefined}
   onpointerdowncapture={(event) => {
     if (event.target instanceof Element && !event.target.closest('.canvas-progress')) activeOpen = false
@@ -653,6 +818,9 @@ export async function focusLatest(): Promise<void> {
       const node = selected[0]
       if (node && node.id !== selectedId) chooseNode(node)
     }}
+    onmove={(_, viewport) => {
+      tier = zoomTier(viewport.zoom, tier)
+    }}
     onmovestart={handleMoveStart}
     onmoveend={handleMoveEnd}
     onpaneclick={() => {
@@ -700,6 +868,13 @@ export async function focusLatest(): Promise<void> {
         <Progress value={fitProgress} max={100} class="h-1.5 w-20" aria-label={m.observation_loading_all_roots()} />
       {/if}
     </Panel>
+    {#if projection.canCollapse}
+      <Panel position="top-right" class="spine-controls">
+        <Button variant="secondary" size="sm" onclick={toggleSpines} title={m.observation_turn_help()}>
+          {projection.capsules.size ? m.observation_expand_all() : m.observation_collapse_spine()}
+        </Button>
+      </Panel>
+    {/if}
     <Panel position="bottom-left" class="canvas-controls">
       <Button
         variant="secondary"
@@ -755,6 +930,11 @@ export async function focusLatest(): Promise<void> {
       </Panel>
     {/if}
   </SvelteFlow>
+  {#if !minimapOpen}<InteractionTurnRail
+      {path}
+      hidden={projection.hidden}
+      current={activeTarget ?? endpoint?.item.id}
+      {jump} />{/if}
 </div>
 
 <style>
@@ -762,6 +942,7 @@ export async function focusLatest(): Promise<void> {
   position: absolute;
   inset: 0;
   overflow: hidden;
+  container-type: inline-size;
   contain: layout paint;
   /* 隔断全局 body 的 text-wrap: pretty 与 optimizeLegibility，避免虚拟化节点挂载时对卡片预览执行高开销排版。 */
   text-wrap: wrap;
@@ -777,6 +958,17 @@ export async function focusLatest(): Promise<void> {
   --xy-minimap-background-color: var(--card);
   --xy-edge-label-background-color: var(--background);
   --xy-edge-label-color: var(--muted-foreground);
+}
+.observation-canvas[data-zoom-tier='overview'] :global(.svelte-flow__edge-path) {
+  vector-effect: non-scaling-stroke;
+}
+.observation-canvas[data-zoom-tier='overview'] :global(.canvas-dot-grid-host) {
+  opacity: 0.35;
+}
+/* 位移由 XYFlow 控制。减弱动画时全局极短过渡仍会把 transform 推迟一帧。 */
+.observation-canvas :global(.svelte-flow__viewport),
+.observation-canvas :global(.svelte-flow__node) {
+  transition-property: none;
 }
 .observation-canvas :global(.svelte-flow__viewport) {
   will-change: transform;
@@ -855,6 +1047,7 @@ export async function focusLatest(): Promise<void> {
   background: var(--accent);
 }
 @container observation (width < 34rem) {
+  .observation-canvas :global(.spine-controls),
   .observation-canvas :global(.canvas-controls),
   .observation-canvas :global(.canvas-progress) {
     margin: 0.375rem;

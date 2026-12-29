@@ -34,7 +34,10 @@ let {
   active = false,
   textStart = 0,
   snapshotKey = 0,
+  onDismiss,
 }: {
+  /** 概览只在用户点按后临时挂载一个浮层，不读取卡片摘要。 */
+  onDismiss?: () => void
   /** 列表摘要：有序正文引用。卡片与 Tooltip 都按引用经内容端点读取。 */
   summary: ObservationContentSummary
   /** 引用正文的拼接分隔符，与服务端 `input_text` / `output_text` 一致。 */
@@ -80,13 +83,23 @@ $effect(() => {
 })
 let pointerOrigin: { id: number; x: number; y: number } | null = null
 onMount(() => {
+  // 概览点按时才创建组件。先让浮层注册锚点，再打开，以免按未定位的触发器计算位置。
+  if (onDismiss) {
+    pinned = true
+    void tick().then(() => {
+      if (trigger && pinned) open = true
+    })
+  }
   function resetText() {
     previewText = fullText = null
     previewError = fullError = null
     retryBoth()
   }
   authenticationRefresh.addEventListener('start', resetText)
-  return () => authenticationRefresh.removeEventListener('start', resetText)
+  return () => {
+    authenticationRefresh.removeEventListener('start', resetText)
+    if (pinned) onDismiss?.()
+  }
 })
 
 let suppressClick = false
@@ -128,7 +141,7 @@ $effect(() => {
 $effect(() => {
   void refsKey
   void attempts.preview
-  if (liveText !== undefined || empty) return
+  if (onDismiss || liveText !== undefined || empty) return
   return untrack(() => {
     const refs = summary.refs
     const options = {
@@ -173,6 +186,7 @@ const failure = $derived(tooltipStatus === 'failed' ? fullError : cardStatus ===
 function close() {
   pinned = false
   open = false
+  onDismiss?.()
 }
 
 /** 仅在尾部预览正文实际高于 3 行视口时启用顶部淡出，短文本保持完整清晰。 */
@@ -294,7 +308,7 @@ async function handleKeydown(event: KeyboardEvent) {
     bind:ref={trigger}
     type="button"
     aria-label={label}
-    class="preview-trigger"
+    class={onDismiss ? 'preview-action' : 'preview-trigger'}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerEnd}
@@ -324,18 +338,20 @@ async function handleKeydown(event: KeyboardEvent) {
           if (!canvasState?.suppressPreviewHover) props.onpointerenter?.(event)
         }}
         aria-describedby={open ? contentId : undefined}>
-        <div
-          {@attach trackTailOverflow}
-          class={[
-            'preview-viewport',
-            tail ? 'tail-preview' : 'input-preview',
-            tail && tailOverflowTop && 'tail-preview-overflow',
-            cardStatus === 'failed'
-              ? 'text-destructive'
-              : (cardStatus === 'loading' || !hasVisibleText) && 'text-muted-foreground',
-          ]}>
-          {@render markdown(cardText, cardStatus, active, tail, previewError, false)}
-        </div>
+        {#if onDismiss}{tail ? m.observation_usage_output() : m.observation_usage_input()}{:else}
+          <div
+            {@attach trackTailOverflow}
+            class={[
+              'preview-viewport',
+              tail ? 'tail-preview' : 'input-preview',
+              tail && tailOverflowTop && 'tail-preview-overflow',
+              cardStatus === 'failed'
+                ? 'text-destructive'
+                : (cardStatus === 'loading' || !hasVisibleText) && 'text-muted-foreground',
+            ]}>
+            {@render markdown(cardText, cardStatus, active, tail, previewError, false)}
+          </div>
+        {/if}
       </button>
     {/snippet}
   </Tooltip.Trigger>
