@@ -215,11 +215,35 @@ function trackTailOverflow(viewport: HTMLDivElement) {
   }
 }
 
+function updateFades(viewport: HTMLDivElement) {
+  const { scrollTop, scrollHeight, clientHeight } = viewport
+  viewport.toggleAttribute('data-fade-top', scrollTop > 2)
+  viewport.toggleAttribute('data-fade-bottom', scrollHeight - clientHeight - scrollTop > 2)
+}
+
+function trackFades(viewport: HTMLDivElement) {
+  if (!open) return
+  $effect(() => {
+    void tooltipText
+    void tooltipStatus
+    void failure
+    updateFades(viewport)
+  })
+  // 流式正文继续增高时，已达到限高的滚动视口尺寸不会再变化。
+  const observer = new ResizeObserver(() => updateFades(viewport))
+  observer.observe(viewport)
+  if (viewport.firstElementChild) observer.observe(viewport.firstElementChild)
+  return () => observer.disconnect()
+}
+
 function dismissPinnedOnOutside(element: HTMLDivElement) {
   if (!pinned) return
+  const panel = element.closest('[role="tooltip"]') ?? element
   const dismiss = (event: PointerEvent) => {
-    const target = event.target as Node
-    if (!element.contains(target) && !trigger?.contains(target)) close()
+    // 触屏可能把槽外的点按吸附到可滚动区域；按实际落点判断是否点在浮层外。
+    const target =
+      event.pointerType === 'touch' ? document.elementFromPoint(event.clientX, event.clientY) : (event.target as Node)
+    if (!panel.contains(target) && !trigger?.contains(target)) close()
   }
   // 点按固定的预览按 pointerdown 关闭，不依赖 hover Tooltip 的合成 click 时序。
   window.addEventListener('pointerdown', dismiss, true)
@@ -367,7 +391,8 @@ async function handleKeydown(event: KeyboardEvent) {
     collisionPadding={16}
     strategy="fixed"
     updatePositionStrategy="optimized"
-    class="max-w-[min(32rem,calc(100vw-2rem))]"
+    class="flex max-w-[min(32rem,calc(100vw-2rem))] flex-col items-stretch gap-0 rounded-lg border border-border bg-popover p-0 text-popover-foreground shadow-md"
+    arrowClasses="bg-popover border-border border-r border-b"
     onInteractOutside={(event: Event) => {
       if (trigger?.contains(event.target as Node)) event.preventDefault()
       else close()
@@ -380,21 +405,25 @@ async function handleKeydown(event: KeyboardEvent) {
       event.stopPropagation()
       close()
     }}>
-    <div
-      id={contentId}
-      bind:this={content}
-      {@attach dismissPinnedOnOutside}
-      class="expanded-preview nowheel"
-      role="region"
-      aria-label={label}
-      tabindex="-1">
-      <p class="preview-label">{label}</p>
-      {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError, true)}
-      {#if failure !== null}
-        <Button class="preview-retry" variant="outline" size="sm" onclick={retryBoth}>
-          {m.common_retry()}
-        </Button>
-      {/if}
+    <div class="preview-header">{label}</div>
+    <div class="preview-scroll-frame">
+      <div
+        id={contentId}
+        bind:this={content}
+        {@attach dismissPinnedOnOutside}
+        {@attach trackFades}
+        onscroll={(event) => updateFades(event.currentTarget)}
+        class="expanded-preview nowheel"
+        role="region"
+        aria-label={label}
+        tabindex="-1">
+        {@render markdown(tooltipText, tooltipStatus, active && open, liveTooltip && tail, fullError, true)}
+        {#if failure !== null}
+          <Button class="preview-retry" variant="outline" size="sm" onclick={retryBoth}>
+            {m.common_retry()}
+          </Button>
+        {/if}
+      </div>
     </div>
   </Tooltip.Content>
 </Tooltip.Root>
@@ -440,17 +469,45 @@ async function handleKeydown(event: KeyboardEvent) {
   mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
   -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 0.7rem, #000 100%);
 }
+.preview-header {
+  flex: none;
+  padding: 0.5rem 0.875rem 0.375rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted-foreground);
+  border-bottom: 1px solid color-mix(in oklch, var(--border) 70%, transparent);
+}
+.preview-scroll-frame {
+  padding: 0.25rem 0.375rem 0.5rem 0;
+  min-height: 0;
+}
 .expanded-preview {
+  --scrollbar-thumb: color-mix(in oklch, var(--popover-foreground) 22%, transparent);
+  --scrollbar-thumb-hover: color-mix(in oklch, var(--popover-foreground) 40%, transparent);
   width: min(29rem, calc(100vw - 4rem));
-  max-height: min(24rem, calc(100dvh - 4rem), var(--bits-tooltip-content-available-height));
+  max-height: min(22rem, calc(100dvh - 7rem), calc(var(--bits-tooltip-content-available-height) - 2.75rem));
+  padding: 0.25rem 0.5rem 0.25rem 0.875rem;
   overflow: auto;
   overscroll-behavior: contain;
   overflow-wrap: anywhere;
   line-height: 1.5;
 }
-.preview-label {
-  margin-bottom: 0.5rem;
-  font-weight: 600;
+.expanded-preview[data-fade-top] {
+  --fade-top: transparent;
+}
+.expanded-preview[data-fade-bottom] {
+  --fade-bottom: transparent;
+}
+.expanded-preview:is([data-fade-top], [data-fade-bottom]) {
+  --fade-mask: linear-gradient(
+    to bottom,
+    var(--fade-top, #000),
+    #000 14px,
+    #000 calc(100% - 14px),
+    var(--fade-bottom, #000)
+  );
+  mask-image: var(--fade-mask);
+  -webkit-mask-image: var(--fade-mask);
 }
 .preview-error {
   display: inline-flex;

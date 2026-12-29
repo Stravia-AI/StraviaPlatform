@@ -311,8 +311,15 @@
 @layer base {
   * {
     @apply border-border outline-ring/50;
-    scrollbar-color: var(--border) transparent;
+    --scrollbar-thumb: var(--border);
+    --scrollbar-thumb-hover: var(--muted-foreground);
+    scrollbar-color: var(--scrollbar-thumb) transparent;
     scrollbar-width: thin;
+  }
+
+  [data-slot='tooltip-content'] {
+    --scrollbar-thumb: color-mix(in oklch, var(--background) 28%, transparent);
+    --scrollbar-thumb-hover: color-mix(in oklch, var(--background) 48%, transparent);
   }
 
   @supports selector(::-webkit-scrollbar) {
@@ -336,12 +343,12 @@
       min-height: 32px;
       border: 2px solid transparent;
       border-radius: 9999px;
-      background-color: var(--border);
+      background-color: var(--scrollbar-thumb);
       background-clip: content-box;
     }
 
     *::-webkit-scrollbar-thumb:hover {
-      background-color: var(--muted-foreground);
+      background-color: var(--scrollbar-thumb-hover);
     }
 
     *::-webkit-scrollbar-button,
