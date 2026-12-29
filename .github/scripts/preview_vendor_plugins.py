@@ -64,6 +64,7 @@ def preview(binary, directory, guests):
             r"Stravia startup listener opened .*?(127\.0\.0\.1:\d+)", line)))
         base = f"http://{address}"
         wait_until_ready(f"{base}/api/v1/auth/state")
+        # backend/vendor-plugins.toml 目前声明的最低宿主都是 v0.8.x，使用这些发行版的首次设置契约。
         session = initialize_server(base, token, {"backend": "sqlite"})
         for guest in guests:
             component = Path(guest["file"]).read_bytes()

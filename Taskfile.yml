@@ -285,7 +285,7 @@ tasks:
       - cargo build --locked -p stravia-cli
 
   test:e2e:cli-parity:
-    desc: Exercise the same CLI on SQLite/PostgreSQL Server and native Linux Desktop with Chromium and the real omp client.
+    desc: Exercise the same CLI on PostgreSQL 18 Server and native Linux Desktop with Chromium and the real omp client.
     platforms: [linux]
     requires:
       vars: [DB_URL, STRAVIA_TEST_REDIS_URL, OMP_BINARY]
@@ -370,18 +370,9 @@ tasks:
     cmds:
       - CARGO_TARGET_DIR="{{.ROOT_DIR}}/target/test-development" bun tests/common/run-in-tempdir.ts uv run --locked --default-index https://pypi.org/simple --group test python -m pytest tests/e2e/admin -q -n auto --dist loadscope -m admin
 
-  test:e2e:storage:sqlite:
-    desc: Run the SQLite storage E2E tests.
-    deps: [build:test:services, build:vendor-fixtures]
-    env:
-      STRAVIA_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-server{{if eq OS "windows"}}.exe{{end}}'
-      STRAVIA_TOOLS_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-tools{{if eq OS "windows"}}.exe{{end}}'
-      STRAVIA_STORAGE_HARNESS_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-storage-test-harness{{if eq OS "windows"}}.exe{{end}}'
-    cmds:
-      - bun tests/common/run-in-tempdir.ts uv run --locked --default-index https://pypi.org/simple --group test python -m pytest tests/e2e/storage -q -n auto --dist loadgroup --durations=0 -m storage -k sqlite
-
   test:e2e:storage:postgres:
-    desc: Run the PostgreSQL storage E2E tests.
+    desc: Run PostgreSQL 18 storage tests and v1 upgrade regressions.
+    # SQLite 仍标识升级源、Core 对照夹具和部分已改用 PG 18 的历史用例。
     requires:
       vars: [DB_URL, STRAVIA_TEST_REDIS_URL]
     deps: [build:test:services, build:vendor-fixtures]
@@ -390,7 +381,7 @@ tasks:
       STRAVIA_TOOLS_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-tools{{if eq OS "windows"}}.exe{{end}}'
       STRAVIA_STORAGE_HARNESS_BINARY: '{{.ROOT_DIR}}/target/test-artifacts/services/stravia-storage-test-harness{{if eq OS "windows"}}.exe{{end}}'
     cmds:
-      - bun tests/common/run-in-tempdir.ts uv run --locked --default-index https://pypi.org/simple --group test python -m pytest tests/e2e/storage -q --durations=0 -m storage -k postgres
+      - bun tests/common/run-in-tempdir.ts uv run --locked --default-index https://pypi.org/simple --group test python -m pytest tests/e2e/storage -q --durations=0 -m storage -k 'postgres or sqlite'
 
   test:e2e:web:
     desc: Run Chromium WebUI E2E tests using the cached embedded server and test-host support.
@@ -403,11 +394,10 @@ tasks:
       - bun tests/common/run-in-tempdir.ts bun run test:e2e:web
 
   test:e2e:
-    desc: Run proxy, Admin service, SQLite, and PostgreSQL E2E tests.
+    desc: Run proxy, Admin service, PostgreSQL 18 storage and v1 upgrade E2E tests.
     requires:
       vars: [DB_URL, STRAVIA_TEST_REDIS_URL]
     cmds:
       - task: test:e2e:proxy
       - task: test:e2e:admin
-      - task: test:e2e:storage:sqlite
       - task: test:e2e:storage:postgres

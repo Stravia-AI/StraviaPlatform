@@ -10,8 +10,9 @@ pub mod money;
 mod persistence;
 pub use persistence::PersistenceBackend;
 pub(crate) use persistence::PersistenceRuntime;
+#[cfg(test)]
+pub(crate) mod legacy_usage_tests;
 pub mod pg18;
-pub mod postgres;
 #[cfg(test)]
 mod prompt_admission_tests;
 mod spend;
@@ -288,7 +289,6 @@ pub async fn bump_config_epoch(store: &dyn SettingsStore) -> anyhow::Result<()> 
 
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::MemoryStorage;
-pub use postgres::PostgresStorage;
 pub use sqlite::SqliteStorage;
 
 const ROUTE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(1);

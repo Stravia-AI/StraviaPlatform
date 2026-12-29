@@ -179,26 +179,20 @@ async fn sqlite_concurrent_theme_reports_conflict() -> anyhow::Result<()> {
     .await
 }
 #[tokio::test]
-#[ignore = "requires STRAVIA_TEST_POSTGRES_URL pointing to an isolated test PostgreSQL"]
 async fn postgres_rejected_preference_write_preserves_both_keys() -> anyhow::Result<()> {
-    use stravia_core::storage::{PostgresStorage, WorkerStorage, sql::config::SqlBackendConfig};
-    use stravia_core::test_support::IsolatedPostgresSchema;
-
-    let url = std::env::var("STRAVIA_TEST_POSTGRES_URL")?;
-    let isolated = IsolatedPostgresSchema::connect_latest(&url, "account_preferences", 2).await?;
+    use stravia_core::storage::pg18::Pg18DomainStore;
+    let isolated = stravia_core_test_support::Pg18V2TestDb::open_from_env_or_local(&[]).await?;
     let result = async {
-        let config = SqlBackendConfig::with_url(isolated.isolated_url()?);
-        let storage = PostgresStorage::connect(config).await?;
-        let schema: String = sqlx::query_scalar("SELECT current_schema()")
-            .fetch_one(storage.pool())
+        let storage = Pg18DomainStore::new(isolated.pool().clone());
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(isolated.pool().primary())
             .await?;
-        anyhow::ensure!(schema == isolated.schema());
+        anyhow::ensure!(database == isolated.database_name());
         let store = storage.settings();
         let key = key(&principal("postgres"));
-        let peer =
-            PostgresStorage::connect(SqlBackendConfig::with_url(isolated.isolated_url()?)).await?;
+        let peer = Pg18DomainStore::connect(isolated.pool().config().clone()).await?;
         concurrent_theme(storage.settings(), peer.settings()).await?;
-        peer.pool().close().await;
+        drop(peer);
         let image = format!("{key}:image");
         let create = Some((image.as_str(), Some("raster")));
         let remove = Some((image.as_str(), None));
@@ -218,11 +212,10 @@ async fn postgres_rejected_preference_write_preserves_both_keys() -> anyhow::Res
         );
         assert_eq!(store.get(&key).await?.as_deref(), Some("second"));
         assert!(store.get(&image).await?.is_none());
-        storage.pool().close().await;
         Ok(())
     }
     .await;
-    isolated.close().await?;
+    isolated.cleanup().await?;
     result
 }
 

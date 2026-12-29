@@ -111,7 +111,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 > **升级已有实例前必读：** 请先停机，并**配套备份**完整数据目录（含已安装的 Wasm 插件与本地文件）以及外部数据库 —— 仅备份远程 PostgreSQL 并不完整。
 > - **入站 MCP 已停用。** 升级前请用原 API Key 取回所需的私有结果，它们仍归原 Key，不会迁入 CLI。原 `/mcp` 配置已失效，请手动更新客户端，Stravia 不会自动改写第三方配置。
 > - **上传指引可能自动开启。** 若 API Key 已开启透明注入且配置了可用上传地址，即使先前关闭了上传指引，升级后也可能开始提供指引并签发临时上传授权。
-> - **既有 PostgreSQL 实例** 升级前必须先配置 Redis（[详见此处](docs/design/data-layout-performance.md#统一派生缓存与-server-配置)）。
+> - **从 v0.8.x 升级** 时，请先升级到 **v0.9.0**，再安装后续版本。这是最后一个支持将 SQLite 自动迁移到 PostgreSQL 18 的版本。服务端若未内置 PostgreSQL，请先配置外部 PostgreSQL 18 目标库。旧 PostgreSQL 库请用 `stravia-tools migrate-v2` 离线迁移，再用 `stravia-tools verify-v2` 校验。Redis 为可选项。
 > - **路由用途迁移** 会保留原有对话路由，并将图片生成与外部联网搜索路由独立区分（[详见此处](docs/design/media-generation.md#route-与-provider-接入)）。
 > - **历史存储升级** 会在启动时一次性改写已有对话与请求历史；历史越大耗时越长、所需临时空间越多，且旧版本无法读取升级后的数据库。回退必须恢复备份。
 
@@ -216,7 +216,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | [领域术语词典 (`GLOSSARY.md`)](GLOSSARY.md) | 面向中文阅读的核心概念关系图与标准术语定义 |
 | [设计文档 (`docs/design/`)](docs/design/README.md) | 当前生效的系统架构与各子系统权威契约 |
 | [架构决策记录 (`docs/adr/`)](docs/adr/README.md) | 记录关键架构权衡与不可逆技术决策 |
-| [数据库结构参考 (`docs/database/`)](docs/database/) | 自动导出的最终表结构：[SQLite](docs/database/sqlite.sql) · [PostgreSQL](docs/database/postgres.sql) |
+| [PostgreSQL 18 数据库结构](docs/database/postgres.sql) | 自动导出，供数据库管理员查阅 |
 | [发布与签名指南 (`docs/releasing.md`)](docs/releasing.md) | 发版流程、Desktop 更新签名、macOS 提示与插件目录发布 |
 | [发布与更新日志 (GitHub Releases)](https://github.com/Stravia-AI/StraviaPlatform/releases) | 版本演进与面向用户的双语更新说明 |
 
@@ -252,7 +252,7 @@ curl http://127.0.0.1:23471/v1/chat/completions \
 | `task check` | 运行 WebUI 类型检查、ESLint、`rustfmt` 与 Cargo 检查 |
 | `task test` | 运行 WebUI 与 Rust 单元测试 |
 | `task test:all` | 运行完整本地测试矩阵（隔离 Docker PG/Redis + E2E） |
-| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | 运行完整后端 Proxy、Admin、SQLite 与 PostgreSQL E2E 套件 |
+| `DB_URL=… STRAVIA_TEST_REDIS_URL=… task test:e2e` | 运行 Proxy、Admin、PostgreSQL 18 存储与 v1 升级 E2E 测试 |
 
 ---
 

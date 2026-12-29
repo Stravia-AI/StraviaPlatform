@@ -249,3 +249,24 @@ pub(super) fn bindable_timestamptz(value: Option<&str>) -> String {
         .map(|parsed| parsed.to_rfc3339())
         .unwrap_or_else(|| value.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindable_timestamptz_normalizes_to_rfc3339() {
+        assert_eq!(bindable_timestamptz(None), "");
+        assert_eq!(bindable_timestamptz(Some("  ")), "");
+        assert_eq!(
+            bindable_timestamptz(Some("2025-01-02 03:04:05")),
+            "2025-01-02T03:04:05+00:00"
+        );
+        assert_eq!(
+            bindable_timestamptz(Some("2025-01-02T03:04:05+08:00")),
+            "2025-01-01T19:04:05+00:00"
+        );
+        // 无法解析的值原样下传，由数据库拒绝而非静默改写
+        assert_eq!(bindable_timestamptz(Some("garbage")), "garbage");
+    }
+}

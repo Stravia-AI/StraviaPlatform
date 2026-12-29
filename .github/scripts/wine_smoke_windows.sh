@@ -2,7 +2,7 @@
 # Layer 1 Windows verification on Linux x64 via Wine (no Windows host required).
 # Exercises:
 #   1. Cross-compiled Windows PE `stravia-server.exe` startup + /healthz HTTP response + clean shutdown.
-#   2. Cross-compiled Windows PE `stravia-desktop.exe --smoke-test-runtime` (real Wasmtime/SQLite runtime without WebView2).
+#   2. Cross-compiled Windows PE `stravia-desktop.exe --smoke-test-runtime` (executes the bundled Base Wasm plugin without WebView2).
 #   3. Optional Windows Rust unit test binaries via Wine.
 set -euo pipefail
 

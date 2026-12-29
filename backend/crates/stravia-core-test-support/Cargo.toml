@@ -10,7 +10,7 @@ publish = false
 workspace = true
 
 [features]
-pg18 = ["dep:stravia-db"]
+pg18 = ["dep:stravia-db", "dep:stravia-v1-to-v2"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -20,6 +20,7 @@ sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["sqlite-deserialize"] }
 stravia-db = { workspace = true, features = ["test-harness"], optional = true }
 stravia-runtime-contract = { workspace = true }
+stravia-v1-to-v2 = { path = "../stravia-v1-to-v2", optional = true }
 stravia-web-access = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }

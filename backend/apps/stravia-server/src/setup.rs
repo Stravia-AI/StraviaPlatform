@@ -189,15 +189,13 @@ pub async fn prepare_server_app(startup: ServerStartupConfig) -> anyhow::Result<
     prepare_with_shutdown(startup, receiver).await
 }
 
-const ALLOW_V1_SQLITE: bool = false;
-
 fn external_target(
     database: &DatabaseConfig,
     legacy: bool,
-    allow_v1_sqlite: bool,
+    embedded_available: bool,
 ) -> anyhow::Result<Option<stravia_db::PgPoolConfig>> {
     match database {
-        DatabaseConfig::Sqlite {} if legacy && !allow_v1_sqlite => bail!(
+        DatabaseConfig::Sqlite {} if legacy && !embedded_available => bail!(
             "Existing SQLite data detected. Configure an external PostgreSQL 18 url in server.toml and restart, or use a distribution with embedded PostgreSQL 18."
         ),
         DatabaseConfig::Sqlite {} => Ok(None),
@@ -268,19 +266,15 @@ fn upgrade_target(
     }
     let legacy = stravia_v1_to_v2::orchestrator::detect_legacy_sqlite(root, migrated)?;
     let database = database.unwrap_or(&DatabaseConfig::Sqlite {});
-    if matches!(database, DatabaseConfig::Sqlite { .. }) {
-        if legacy && let Some(bin) = runtime {
-            return Ok(Some(UpgradeTarget::Embedded(bin)));
-        }
-        // publishing 有原库和运行时时允许重试，其他残留状态绝不进入首次设置。
-        if cluster || (!migrated && root.join("pg-state.json").try_exists()?) {
-            bail!(legacy_upgrade::MISSING_TARGET);
-        }
+    let embedded = runtime.filter(|_| legacy);
+    // publishing 有原库和运行时时允许重试，其他残留状态绝不进入首次设置。
+    if !postgres && embedded.is_none() && (cluster || root.join("pg-state.json").try_exists()?) {
+        bail!(legacy_upgrade::MISSING_TARGET);
     }
-    Ok(
-        external_target(database, legacy || migrated, ALLOW_V1_SQLITE && !migrated)?
-            .map(|target| UpgradeTarget::External(Box::new(target))),
-    )
+    if let Some(target) = external_target(database, legacy || migrated, embedded.is_some())? {
+        return Ok(Some(UpgradeTarget::External(Box::new(target))));
+    }
+    Ok(embedded.map(UpgradeTarget::Embedded))
 }
 
 pub(crate) async fn prepare_with_shutdown(
